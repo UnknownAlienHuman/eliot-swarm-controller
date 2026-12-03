@@ -190,6 +190,221 @@ pub const MAX_TASK_REASON_BYTES: usize = 4096;
 
 #[derive(Clone, Debug, PartialEq, Eq, JsonSchema, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
+pub struct TaskManagerStartRequest {
+    pub id: String,
+    pub task_id: String,
+    pub expected_rev: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, JsonSchema, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct TaskManagerStartResponse {
+    pub id: String,
+    pub task_id: String,
+    pub rev: i64,
+    pub attempt: Option<crate::TaskAttempt>,
+    pub claim_blocker: Option<crate::ClaimBlocker>,
+}
+
+impl TaskManagerStartRequest {
+    pub fn validate(&self) -> Result<()> {
+        validate_ulid(&self.id)?;
+        validate_ulid(&self.task_id)?;
+        if self.expected_rev < 1 {
+            return Err(Error::invalid_field(
+                "expected_rev",
+                "positive Task revision",
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn validate_response(&self, reply: &TaskManagerStartResponse) -> Result<()> {
+        if reply.id != self.id
+            || reply.task_id != self.task_id
+            || reply.rev != self.expected_rev
+            || reply.attempt.is_some() == reply.claim_blocker.is_some()
+            || reply.attempt.as_ref().is_some_and(|attempt| {
+                attempt.task != self.task_id
+                    || attempt.authorized_rev != self.expected_rev
+                    || attempt.role != crate::AttemptRole::Manager
+                    || attempt.r#gen < 0
+                    || attempt.n < 1
+                    || validate_ulid(&attempt.id).is_err()
+            })
+        {
+            return Err(invalid_reply());
+        }
+        Ok(())
+    }
+}
+
+pub const MAX_TASK_PLAN_CHILDREN: usize = 10;
+
+#[derive(Clone, Debug, PartialEq, JsonSchema, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct TaskPlanAllocation {
+    pub attempts: u32,
+    pub wall_ms: u64,
+    pub usd: Option<f64>,
+}
+
+#[derive(Clone, Debug, PartialEq, JsonSchema, Deserialize, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum TaskPlanChild {
+    Retained {
+        task_id: String,
+        expected_rev: i64,
+        criteria: Vec<String>,
+        allocation: Option<TaskPlanAllocation>,
+    },
+    New {
+        definition: TaskDefinition,
+        criteria: Vec<String>,
+        allocation: TaskPlanAllocation,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, JsonSchema, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct TaskPlanRequest {
+    pub id: String,
+    pub task_id: String,
+    pub rev: i64,
+    pub r#gen: i64,
+    pub attempt_id: String,
+    pub full_next_child_set: Vec<TaskPlanChild>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, JsonSchema, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskPlanStatus {
+    AcceptedPending,
+    AppliedRevision,
+    Rejected,
+    Superseded,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, JsonSchema, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct TaskPlanResponse {
+    pub status: TaskPlanStatus,
+    pub plan_pending_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rev: Option<i64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub child_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+impl TaskPlanRequest {
+    pub fn validate(&self) -> Result<()> {
+        for id in [&self.id, &self.task_id, &self.attempt_id] {
+            validate_ulid(id)?;
+        }
+        if self.rev < 1 || self.r#gen < 0 {
+            return Err(Error::invalid_field(
+                "scope",
+                "Task revision and generation",
+            ));
+        }
+        if !(1..=MAX_TASK_PLAN_CHILDREN).contains(&self.full_next_child_set.len()) {
+            return Err(Error::invalid_field(
+                "full_next_child_set",
+                "one to ten children",
+            ));
+        }
+        let mut retained = BTreeSet::new();
+        for child in &self.full_next_child_set {
+            let (criteria, allocation) = match child {
+                TaskPlanChild::Retained {
+                    task_id,
+                    expected_rev,
+                    criteria,
+                    allocation,
+                } => {
+                    validate_ulid(task_id)?;
+                    if task_id == &self.task_id || *expected_rev < 1 || !retained.insert(task_id) {
+                        return Err(Error::invalid_field(
+                            "full_next_child_set",
+                            "unique retained children at positive revisions",
+                        ));
+                    }
+                    (criteria, allocation.as_ref())
+                }
+                TaskPlanChild::New {
+                    definition,
+                    criteria,
+                    allocation,
+                } => {
+                    definition.validate()?;
+                    (criteria, Some(allocation))
+                }
+            };
+            if criteria.is_empty()
+                || criteria.len() > MAX_TASK_DEFINITION_ITEMS
+                || criteria.iter().collect::<BTreeSet<_>>().len() != criteria.len()
+                || criteria.iter().any(|id| !valid_text(id) || id.len() > 64)
+            {
+                return Err(Error::invalid_field(
+                    "criteria",
+                    "unique owner criterion IDs",
+                ));
+            }
+            if allocation.is_some_and(|value| {
+                value.wall_ms > i64::MAX as u64
+                    || value.usd.is_some_and(|usd| !usd.is_finite() || usd < 0.0)
+            }) {
+                return Err(Error::invalid_field(
+                    "allocation",
+                    "nonnegative bounded budget",
+                ));
+            }
+        }
+        let size = serde_json::to_vec(self)
+            .map_err(|_| Error::new(ErrorCode::Internal, "Task plan encoding failed"))?
+            .len();
+        if size > MAX_TASK_DEFINITION_BYTES {
+            return Err(Error::new(
+                ErrorCode::FrameTooLarge,
+                "Task plan exceeds the byte limit",
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn validate_response(&self, reply: &TaskPlanResponse) -> Result<()> {
+        let valid = match reply.status {
+            TaskPlanStatus::AcceptedPending => {
+                reply.rev.is_none() && reply.child_ids.is_empty() && reply.reason.is_none()
+            }
+            TaskPlanStatus::AppliedRevision => {
+                reply.rev.is_some()
+                    && reply.rev == self.rev.checked_add(1)
+                    && reply.child_ids.len() == self.full_next_child_set.len()
+                    && reply.child_ids.iter().collect::<BTreeSet<_>>().len()
+                        == reply.child_ids.len()
+                    && reply.child_ids.iter().all(|id| validate_ulid(id).is_ok())
+                    && reply.reason.is_none()
+            }
+            TaskPlanStatus::Rejected | TaskPlanStatus::Superseded => {
+                reply.rev.is_none()
+                    && reply.child_ids.is_empty()
+                    && reply.reason.as_ref().is_some_and(|reason| {
+                        valid_text(reason) && reason.len() <= MAX_TASK_REASON_BYTES
+                    })
+            }
+        };
+        if reply.plan_pending_id != self.id || !valid {
+            return Err(invalid_reply());
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, JsonSchema, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct TaskMutationResponse {
     pub id: String,
     pub task_id: String,
