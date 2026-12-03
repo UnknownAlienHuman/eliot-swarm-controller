@@ -143,6 +143,9 @@ impl Store {
                     let owner_gate = approved && task_verdict_workflow(tx,&scope.task)?.gate.accept_review == "owner";
                     let code_candidate = matches!(review.subject, TaskVerdictSubject::CodeCandidate { .. });
                     let gate = owner_gate.then(|| "accept_review".to_owned());
+                    if owner_gate {
+                        super::super::tasks::record_review_gate_tx(tx, scope, request, code_candidate)?;
+                    }
                     let transition = reduce_task_execution(&state,&TaskExecutionEvent::ReviewVerdictAccepted {
                         scope:scope.clone(),stop_op_id:format!("verdict-stop-{}",request.id),approved,owner_gate,code_candidate,
                     })?;
@@ -169,6 +172,10 @@ impl Store {
             if request.verdict == TaskVerdictDecision::Accept && verdict.gate.is_none() {
                 events.push(insert_daemon_event(tx,now,"task.review_accepted","task",None,None,
                     json!({"scope":scope,"verdict_id":request.id,"subject":request.subject,"decided_by":"auto"}))?);
+            }
+            if transition.state.status == TaskStatus::Done {
+                events.push(insert_daemon_event(tx,now,"task.done","task",None,None,
+                    json!({"scope":scope,"verdict_id":request.id,"subject":request.subject}))?);
             }
             if let Some(gate) = verdict.gate.as_deref() {
                 events.push(insert_daemon_event(tx,now,"task.verdict_gate","task",None,None,
@@ -701,11 +708,11 @@ fn require_review_input(
             base,
             tree,
             commit,
-            check_run_id,
+            check_run_ids,
             secret_scan,
             ..
         } => {
-            check_review_run(conn, &scope, check_run_id.as_deref())?;
+            verify_review_checks(conn, &scope, check_run_ids.as_deref())?;
             let clean_scan_key =
                 secret_scan.filter(|key| key.base == base && key.tree == tree && key.tip == commit);
             Ok(ReviewInput {
@@ -729,9 +736,9 @@ fn require_review_input(
             explanation,
             payload_digest,
             workflow_rev,
-            check_run_id,
+            check_run_ids,
         } => {
-            check_review_run(conn, &scope, check_run_id.as_deref())?;
+            let checks = verify_review_checks(conn, &scope, check_run_ids.as_deref())?;
             Ok(ReviewInput {
                 subject: TaskVerdictSubject::NoChange {
                     task_id,
@@ -741,7 +748,7 @@ fn require_review_input(
                     tree,
                     payload_digest,
                     workflow_rev,
-                    checkrun_refs: check_run_id.into_iter().collect(),
+                    checkrun_refs: checks.to_vec(),
                 },
                 author: scope,
                 artifact: Some(explanation),
@@ -796,22 +803,32 @@ fn require_assigned_review_input(
     Ok(review)
 }
 
-fn check_review_run(conn: &Connection, scope: &CommandScope, check: Option<&str>) -> Result<()> {
-    if let Some(check) = check {
-        let green: bool = db!(conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM check_runs WHERE id=?1 AND task_id=?2 AND rev=?3
-               AND gen=?4 AND attempt_id=?5 AND check_id='project_policy' AND status='passed')",
-            params![check, scope.task, scope.rev, scope.r#gen, scope.attempt_id],
-            |row| row.get(0),
+fn verify_review_checks<'a>(
+    conn: &Connection,
+    scope: &CommandScope,
+    checks: Option<&'a [String]>,
+) -> Result<&'a [String]> {
+    let checks = checks.ok_or_else(|| {
+        Error::new(
+            ErrorCode::StaleSubject,
+            "Review has no frozen required check set",
+        )
+    })?;
+    let green: usize =
+        db!(conn.query_row(
+        "SELECT COUNT(*) FROM check_runs WHERE task_id=?1 AND rev=?2 AND gen=?3 AND attempt_id=?4
+           AND check_id<>'secret_scan' AND status='passed'
+           AND id IN (SELECT value FROM json_each(?5))",
+        params![scope.task, scope.rev, scope.r#gen, scope.attempt_id, encode_json(checks)?],
+        |row| row.get(0),
+    ));
+    if green != checks.len() {
+        return Err(Error::new(
+            ErrorCode::StaleSubject,
+            "Review requires every frozen CheckRun to pass",
         ));
-        if !green {
-            return Err(Error::new(
-                ErrorCode::StaleSubject,
-                "Review has no green CheckRun for its frozen result",
-            ));
-        }
     }
-    Ok(())
+    Ok(checks)
 }
 
 fn task_verdict_workflow(conn: &Connection, task: &str) -> Result<WorkflowDefinition> {

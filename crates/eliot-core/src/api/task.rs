@@ -399,10 +399,15 @@ impl TaskVerdictRequest {
             }
         };
         validate_ulid(task_id)?;
-        let needs_executor = matches!(self.subject,
-            TaskVerdictSubject::CodeCandidate { .. } | TaskVerdictSubject::NoChange { .. });
+        let needs_executor = matches!(
+            self.subject,
+            TaskVerdictSubject::CodeCandidate { .. } | TaskVerdictSubject::NoChange { .. }
+        );
         if rev < 1 || r#gen < 0 || (needs_executor && r#gen == 0) {
-            return Err(Error::invalid_field("subject", "valid Task revision and generation"));
+            return Err(Error::invalid_field(
+                "subject",
+                "valid Task revision and generation",
+            ));
         }
         if self.kind != subject_kind {
             return Err(Error::invalid_field("kind", "matches the typed subject"));
@@ -934,6 +939,10 @@ pub enum TaskResult {
         tree: String,
         commit: String,
         workflow_rev: i64,
+        /// The full required set. An empty list is distinct from legacy evidence.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        check_run_ids: Option<Vec<String>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         check_run_id: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         secret_scan: Option<SecretScanKey>,
@@ -945,7 +954,7 @@ pub enum TaskResult {
         explanation: String,
         payload_digest: String,
         workflow_rev: i64,
-        check_run_id: Option<String>,
+        check_run_ids: Option<Vec<String>>,
     },
     Report {
         scope: crate::CommandScope,

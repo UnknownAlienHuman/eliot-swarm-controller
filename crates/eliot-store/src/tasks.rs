@@ -1494,6 +1494,31 @@ pub(super) fn task_result_on(conn: &Connection, task: &str) -> Result<Option<Tas
     raw.as_deref().map(decode).transpose()
 }
 
+pub(super) fn bind_task_secret_scan_tx(
+    tx: &Transaction<'_>,
+    scope: &eliot_core::CommandScope,
+    key: &eliot_core::api::SecretScanKey,
+) -> Result<()> {
+    let changed = db!(tx.execute(
+        "UPDATE tasks SET result=json_set(result,'$.secret_scan',json(?5))
+         WHERE id=?1 AND rev=?2 AND gen=?3 AND current_attempt_id=?4 AND status='checking'",
+        params![
+            scope.task,
+            scope.rev,
+            scope.r#gen,
+            scope.attempt_id,
+            encode_json(key)?
+        ],
+    ));
+    if changed != 1 {
+        return Err(Error::new(
+            ErrorCode::StaleSubject,
+            "Task result changed before scan settlement",
+        ));
+    }
+    Ok(())
+}
+
 pub(super) fn settle_task_submission_tx(
     tx: &Transaction<'_>,
     scope: &eliot_core::CommandScope,
@@ -1643,6 +1668,36 @@ pub(super) fn record_report_gate_tx(
         "UPDATE tasks SET gate_wait=json_set(?4,'$.policy_rev',policy_rev),prev_status='running'
          WHERE id=?1 AND rev=?2 AND gen=?3",
         params![scope.task, scope.rev, scope.r#gen, encode_json(&gate)?],
+    ));
+    Ok(())
+}
+
+pub(super) fn record_review_gate_tx(
+    tx: &Transaction<'_>,
+    scope: &eliot_core::CommandScope,
+    request: &eliot_core::api::TaskVerdictRequest,
+    code_candidate: bool,
+) -> Result<()> {
+    let gate = json!({
+        "id":request.id,
+        "kind":"accept_review",
+        "to":if code_candidate { "queued" } else { "done" },
+        "rev":scope.rev,
+        "gen":scope.r#gen,
+        "subject":request.subject,
+        "author_attempt_id":scope.attempt_id,
+    });
+    db!(tx.execute(
+        "UPDATE tasks SET gate_wait=json_set(?4,'$.policy_rev',policy_rev,
+            '$.workflow_rev',COALESCE(workflow_rev,creation_workflow_rev)),prev_status='review'
+         WHERE id=?1 AND rev=?2 AND gen=?3 AND current_attempt_id=?5 AND status='review'",
+        params![
+            scope.task,
+            scope.rev,
+            scope.r#gen,
+            encode_json(&gate)?,
+            scope.attempt_id
+        ],
     ));
     Ok(())
 }
