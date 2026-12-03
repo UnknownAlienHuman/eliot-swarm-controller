@@ -4558,6 +4558,15 @@ why = "The original control receipt is read through the existing Task admission 
 src = "checked"
 
 [[entry]]
+path = "crates/eliot-store/src/task_attempts/corrections.rs"
+fate = "keep"
+stage = 8
+target = "hooks.md"
+take = "Freeze correction delivery under the original Task admission and Runtime outbox, then settle it by the exact native input receipt."
+why = "The Task Attempt writer owns correction input admission, revision fencing and source settlement."
+src = "checked"
+
+[[entry]]
 path = "crates/eliot-store/src/schema.rs"
 fate = "rewrite"
 stage = 7

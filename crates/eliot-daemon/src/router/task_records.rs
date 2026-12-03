@@ -478,6 +478,7 @@ impl Router {
         // A repeated input only reads the previous result, even if that
         // operation never made it to the Runtime or its reply was lost.
         if !change.events.is_empty()
+            && change.value.receipt.state != TaskTurnControlState::Queued
             && let Err(error) = self
                 .inner
                 .plugin_host
