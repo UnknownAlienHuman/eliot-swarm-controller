@@ -941,6 +941,68 @@ fn verify_review_checks<'a>(
     Ok(checks)
 }
 
+pub(crate) fn accepted_code_review_on(
+    conn: &Connection,
+    subject: &TaskVerdictSubject,
+) -> Result<Option<(String, String)>> {
+    let TaskVerdictSubject::CodeCandidate {
+        task_id,
+        rev,
+        r#gen,
+        ..
+    } = subject
+    else {
+        return Ok(None);
+    };
+    let mut statement = db!(conn.prepare_cached(
+        "SELECT a.id,a.receipt FROM task_admissions a
+         WHERE a.task_id=?1 AND a.method='task.verdict'
+           AND json_extract(a.receipt,'$.verdict.request.verdict')='accept'
+           AND json_extract(a.receipt,'$.verdict.request.subject.rev')=?2
+           AND json_extract(a.receipt,'$.verdict.request.subject.gen')=?3
+         ORDER BY a.id DESC"
+    ));
+    let mut rows = db!(statement.query(params![task_id, rev, r#gen]));
+    while let Some(row) = db!(rows.next()) {
+        let id: String = db!(row.get(0));
+        let raw: String = db!(row.get(1));
+        let receipt: VerdictReceipt = serde_json::from_str(&raw).map_err(|_| {
+            Error::new(
+                ErrorCode::SourceIntegrity,
+                "Stored Task Verdict receipt is invalid",
+            )
+        })?;
+        let VerdictReceipt::Recorded { verdict, .. } = receipt else {
+            continue;
+        };
+        if verdict.request.id != id
+            || verdict.request.kind != TaskVerdictKind::Review
+            || verdict.request.verdict != TaskVerdictDecision::Accept
+            || verdict.request.subject != *subject
+            || verdict.gate.is_some()
+        {
+            continue;
+        }
+        let valid: bool = db!(conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM task_attempts
+             WHERE task_id=?1 AND gen=?2 AND authorized_rev=?3 AND attempt_id=?4
+               AND role='reviewer' AND status='stopped' AND independence=?5)",
+            params![
+                task_id,
+                r#gen,
+                rev,
+                verdict.author_attempt_id,
+                enum_text(verdict.independence)?
+            ],
+            |row| row.get(0),
+        ));
+        if valid {
+            return Ok(Some((id, verdict.author_attempt_id)));
+        }
+    }
+    Ok(None)
+}
+
 fn task_verdict_workflow(conn: &Connection, task: &str) -> Result<WorkflowDefinition> {
     let raw: String = db!(conn.query_row(
         "SELECT w.definition FROM tasks t JOIN accepted_definitions w ON w.kind='workflow'

@@ -421,6 +421,12 @@ legacy_writers = []
 callers = ["src/git_integration.rs", "src/git_integration/custody.rs", "src/router/command_verbs.rs"]
 
 [[table]]
+name = "integration_steps"
+owner = "src/task_integration.rs"
+legacy_writers = []
+callers = ["src/router/task_publication.rs", "src/git_integration/custody.rs"]
+
+[[table]]
 name = "git_work_state"
 owner = "src/git.rs"
 legacy_writers = []

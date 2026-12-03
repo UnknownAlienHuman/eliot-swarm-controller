@@ -14,6 +14,7 @@ use std::{
 pub(crate) struct IntegrationLease {
     store: crate::rpc_latency::StoreHandle,
     command_id: String,
+    task_step: bool,
     #[cfg(windows)]
     scratch_id: String,
 }
@@ -26,8 +27,19 @@ impl IntegrationLease {
         Self {
             store: Arc::clone(store),
             command_id: record.command_id.clone(),
+            task_step: false,
             #[cfg(windows)]
             scratch_id: record.scratch_id.clone(),
+        }
+    }
+
+    pub(crate) fn for_task_step(store: &crate::rpc_latency::StoreHandle, id: &str) -> Self {
+        Self {
+            store: Arc::clone(store),
+            command_id: id.to_owned(),
+            task_step: true,
+            #[cfg(windows)]
+            scratch_id: id.to_owned(),
         }
     }
 
@@ -41,13 +53,20 @@ impl IntegrationLease {
     ) -> std::result::Result<OwnedChild, AgentSpawnError> {
         let mut store = self.store.lock().await;
         // An existing arm marker may describe an earlier, unproven spawn.
-        store
-            .arm_integration_process(&self.command_id)
-            .map_err(AgentSpawnError::Uncertain)?;
+        let armed = if self.task_step {
+            store.arm_task_integration_sender(&self.command_id)
+        } else {
+            store.arm_integration_process(&self.command_id)
+        };
+        armed.map_err(AgentSpawnError::Uncertain)?;
         #[cfg(windows)]
         {
             OwnedChild::spawn_integration(command, &self.scratch_id, |identity| {
-                store.record_integration_process(&self.command_id, identity)
+                if self.task_step {
+                    store.record_task_integration_sender(&self.command_id, identity)
+                } else {
+                    store.record_integration_process(&self.command_id, identity)
+                }
             })
         }
         #[cfg(not(windows))]
@@ -58,17 +77,21 @@ impl IntegrationLease {
 
     #[cfg(target_os = "linux")]
     pub(crate) async fn record_process(&self, process: &eliot_core::ProcessIdentity) -> Result<()> {
-        self.store
-            .lock()
-            .await
-            .record_integration_process(&self.command_id, process)
+        let mut store = self.store.lock().await;
+        if self.task_step {
+            store.record_task_integration_sender(&self.command_id, process)
+        } else {
+            store.record_integration_process(&self.command_id, process)
+        }
     }
 
     pub(crate) async fn process_closed(&self) -> Result<()> {
-        self.store
-            .lock()
-            .await
-            .clear_integration_process(&self.command_id)
+        let mut store = self.store.lock().await;
+        if self.task_step {
+            store.close_task_integration_sender(&self.command_id)
+        } else {
+            store.clear_integration_process(&self.command_id)
+        }
     }
 
     pub(super) async fn ref_pending(&self, pending: bool) -> Result<()> {
@@ -130,7 +153,7 @@ impl Scratch {
     }
 }
 
-pub(super) fn boot_id() -> Result<String> {
+pub(crate) fn boot_id() -> Result<String> {
     #[cfg(windows)]
     {
         crate::platform::windows::host_boot_id()
@@ -148,17 +171,41 @@ pub(super) fn boot_id() -> Result<String> {
 }
 
 fn process_closed(record: &IntegrationCustody) -> Result<bool> {
-    if !record.armed {
+    sender_closed(
+        &record.scratch_id,
+        &record.boot_id,
+        record.armed,
+        record.process.as_ref(),
+    )
+}
+
+pub(crate) fn sender_closed(
+    #[cfg_attr(
+        not(windows),
+        expect(unused_variables, reason = "Windows uses the named Job id")
+    )]
+    scratch_id: &str,
+    #[cfg_attr(
+        not(target_os = "linux"),
+        expect(
+            unused_variables,
+            reason = "Linux fences the process group by host boot"
+        )
+    )]
+    sender_boot: &str,
+    armed: bool,
+    process: Option<&eliot_core::ProcessIdentity>,
+) -> Result<bool> {
+    if !armed {
         return Ok(true);
     }
     #[cfg(windows)]
     {
-        let name =
-            crate::platform::custody::agent_custody_name("integration", &record.scratch_id, 1);
+        let name = crate::platform::custody::agent_custody_name("integration", scratch_id, 1);
         if !crate::platform::windows::named_job_closed(&name)? {
             return Ok(false);
         }
-        if let Some(process) = &record.process {
+        if let Some(process) = process {
             return eliot_client::platform::windows::recorded_process_alive(
                 process.pid,
                 process.start_time,
@@ -169,10 +216,10 @@ fn process_closed(record: &IntegrationCustody) -> Result<bool> {
     }
     #[cfg(target_os = "linux")]
     {
-        if boot_id()? != record.boot_id {
+        if boot_id()? != sender_boot {
             return Ok(true);
         }
-        let Some(process) = &record.process else {
+        let Some(process) = process else {
             return Ok(false);
         };
         if eliot_client::platform::linux_process::recorded_process_alive(

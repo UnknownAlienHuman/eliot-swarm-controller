@@ -1339,8 +1339,27 @@ fn task_owner_wait(reason: &str) -> eliot_core::api::OwnerWait {
     let (reason, next_step, owner_action) = match reason {
         "queued" => (
             "queued",
-            "The checked change waits in queued for integration, which arrives with Stage 4. No owner action is needed.",
+            "The integrator will prepare this change when its repository is available.",
             None,
+        ),
+        "integration_unknown" => (
+            "integration_unknown",
+            "The recorded publication has no proven outcome. Swarm will read the recorded origin ref again before allowing another push.",
+            None,
+        ),
+        "integration_preflight" => (
+            "integration_preflight",
+            "Swarm will recheck the frozen Candidate, its admissions and the registered publication target.",
+            Some(
+                "If the wait persists, inspect the Task's workflow, review evidence and approved origin endpoint.",
+            ),
+        ),
+        "integration_unexpected" => (
+            "integration_unexpected",
+            "Publication preparation or a confirmed unsent retry stopped.",
+            Some(
+                "Check the Task integration events and restore any missing admission or Git inputs.",
+            ),
         ),
         "gate" => (
             "gate",
@@ -1442,7 +1461,7 @@ fn task_owner_wait(reason: &str) -> eliot_core::api::OwnerWait {
             "Wait for the required permission.",
             Some("Review the reported operation and grant the required permission if appropriate."),
         ),
-        "integration_unknown" | "integration_unexpected" | "integration_failed" => (
+        "integration_failed" => (
             reason,
             "Reconcile the recorded integration step with the remote branch.",
             Some("Inspect the integration receipt and resolve any reported remote failure."),
@@ -2707,6 +2726,19 @@ pub(super) fn record_task_queue_ticket_tx(
     db!(tx.execute(
         "UPDATE tasks SET queue_ticket=?2 WHERE id=?1 AND status='queued' AND queue_ticket=0",
         params![task, seq]
+    ));
+    Ok(())
+}
+
+pub(super) fn set_publication_result_tx(
+    tx: &Transaction<'_>,
+    task: &str,
+    ticket: i64,
+    merged_oid: Option<&str>,
+) -> Result<()> {
+    db!(tx.execute(
+        "UPDATE tasks SET queue_ticket=?2,merged_oid=?3 WHERE id=?1",
+        params![task, ticket, merged_oid],
     ));
     Ok(())
 }
