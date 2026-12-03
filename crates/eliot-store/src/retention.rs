@@ -964,6 +964,25 @@ fn event_prune_end(
         end = pinned - 1;
         blocker = Some("project_check_obligation");
     }
+    // Older read-only Stores may not have a Task done cursor yet.
+    let has_task_checks: bool = db!(tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='check_runs' AND type='table')",
+        [],
+        |row| row.get(0),
+    ));
+    if has_task_checks {
+        let sql = format!(
+            "SELECT MIN(e.seq) {} AND t.status IN ('claimed','running','held')
+             AND e.seq>?1 AND e.seq<=?2",
+            super::tasks::PENDING_TASK_DONE
+        );
+        let first_done: Option<i64> =
+            db!(tx.query_row(&sql, params![pruned_through, end], |row| row.get(0)));
+        if let Some(pinned) = first_done {
+            end = pinned - 1;
+            blocker = Some("task_done_submission");
+        }
+    }
     // `source.gap` events carry no native_id, so the native pin never covers
     // them — yet the Git coverage check re-reads the retained gap event by
     // `gap_seq` while its boundary is still live. Keep every event at or

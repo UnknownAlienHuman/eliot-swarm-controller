@@ -252,6 +252,47 @@ pub(super) fn outside_scope<'a>(
         .collect()
 }
 
+pub(super) fn task_result_finding(
+    paths: &[String],
+    scope: &[String],
+    policy: Option<&eliot_core::api::ProjectPolicyConfig>,
+) -> Option<String> {
+    let project_scope = policy.map_or(&[][..], |policy| policy.scope.as_slice());
+    let scopes = [scope, project_scope].map(normalized);
+    let outside = paths
+        .iter()
+        .map(String::as_str)
+        .filter(|path| {
+            *path == ".swarm/task.md"
+                || scopes
+                    .iter()
+                    .filter(|scope| !scope.is_empty())
+                    .any(|scope| {
+                        !scope
+                            .iter()
+                            .any(|glob| claim_glob_matches_normalized(glob, path))
+                    })
+        })
+        .collect::<Vec<_>>();
+    if !outside.is_empty() {
+        return Some(finding(
+            "Task result changes paths outside its write scope",
+            &outside,
+        ));
+    }
+    let inputs = normalized(policy.map_or(&[][..], |policy| policy.check_inputs.as_slice()));
+    let changed = paths
+        .iter()
+        .map(String::as_str)
+        .filter(|path| {
+            inputs
+                .iter()
+                .any(|glob| claim_glob_matches_normalized(glob, path))
+        })
+        .collect::<Vec<_>>();
+    (!changed.is_empty()).then(|| finding("Task result changes protected check inputs", &changed))
+}
+
 /// Changed paths that are the check's own inputs.
 pub(super) fn changed_check_inputs<'a>(
     definition: &GoalDefinition,
