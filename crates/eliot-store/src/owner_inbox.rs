@@ -4,7 +4,7 @@ use crate::{context::UNDISPATCHED_SWARM_NOTE_SQL, sql_error};
 use eliot_core::ErrorCode;
 use eliot_core::api::{
     GoalMode, GoalStatus, LaunchIntentState, LaunchIntentView, OwnerAction, OwnerInboxItem,
-    OwnerInboxKind, OwnerWait, SwarmLiveness,
+    OwnerInboxKind, OwnerWait, SwarmLiveness, TaskGateState, TaskGateSubject,
 };
 use eliot_core::liveness::{self, AgentWaitEvidence, LivenessObject, Mover};
 use rusqlite::{CachedStatement, Connection, OptionalExtension, ToSql};
@@ -439,16 +439,45 @@ fn project_task_scoped_waits(
         let custody_unknown: bool = row.get(4).map_err(sql_error)?;
         let envelope = super::coordination::owner_wait_envelope_on(db, delivery.clone())?;
         let check_custody = envelope.wait.reason == "check_custody_unproven";
+        let mut choices = vec![action("inspect", "task.get", json!({"task_id":task}))];
+        let mut binding = delivery;
+        let mut detail = None;
+        if envelope.wait.reason == "task_cleanup_cleanup_gate"
+            && let Some(workspace) = subject.strip_prefix("task-cleanup:")
+            && let Some(gate) =
+                super::task_integration::task_cleanup_gate_on(db, &task, Some(workspace))?
+            && gate.state == TaskGateState::Open
+            && let TaskGateSubject::Cleanup {
+                archive_ref,
+                archive_oid,
+                ..
+            } = &gate.subject
+        {
+            binding = json!([binding, gate.id]).to_string();
+            detail = Some(format!(
+                "Workspace {workspace}\nArchive {archive_ref} at {archive_oid}"
+            ));
+            choices[0] = action(
+                "inspect",
+                "task.gate.get",
+                json!({"task_id":task,"workspace_id":workspace}),
+            );
+            let mut args = json!({"task_id":task,"expected_rev":gate.rev,"gate_id":gate.id});
+            choices.push(action("approve_removal", "task.gate.decide", args.clone()));
+            args["reject"] = json!("Keep the archived Workspace.");
+            choices.push(action("keep_workspace", "task.gate.decide", args));
+        }
         let mut entry = item(
             OwnerInboxKind::TaskWait,
             subject,
-            delivery.clone(),
+            binding,
             now,
             changed_at,
             &envelope.wait.reason,
             None,
-            vec![action("inspect", "task.get", json!({"task_id":task}))],
+            choices,
         );
+        entry.detail = detail;
         entry.envelope = Some(envelope);
         entry.blocks_work = custody_unknown || check_custody;
         entry.outcome_unknown = entry.blocks_work || row.get(5).map_err(sql_error)?;

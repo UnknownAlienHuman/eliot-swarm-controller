@@ -170,6 +170,7 @@ impl Router {
                 | "launch.queue"
                 | "timer.get"
                 | "task.get"
+                | "task.gate.get"
                 | "provider.holds"
                 | "settings.read"
                 | "diagnose"
@@ -256,6 +257,10 @@ impl Router {
                             .map(RpcReply::into_value),
                         "task.budget.approve" => self
                             .task_budget_approve(RpcParams::new(&action.args), principal)
+                            .await
+                            .map(RpcReply::into_value),
+                        "task.gate.decide" => self
+                            .task_gate_decide(RpcParams::new(&action.args), principal)
                             .await
                             .map(RpcReply::into_value),
                         "provider.clear_hold" => self
@@ -353,6 +358,10 @@ impl Router {
                 .map(RpcReply::into_value),
             "task.get" => self
                 .task_get(RpcParams::new(params))
+                .await
+                .map(RpcReply::into_value),
+            "task.gate.get" => self
+                .task_gate_get(RpcParams::new(params))
                 .await
                 .map(RpcReply::into_value),
             "provider.holds" => self

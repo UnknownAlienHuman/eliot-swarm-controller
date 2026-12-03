@@ -63,6 +63,7 @@ impl Router {
         let request = params.decode()?;
         let policy = self.secret_policy_snapshot();
         let mut store = self.inner.store.lock().await;
+        super::owner_inbox::check_binding(&store)?;
         self.flush_task_controls(&mut store)?;
         let change =
             store.decide_task_gate(&principal_name(principal), &request, &policy, now_ms())?;

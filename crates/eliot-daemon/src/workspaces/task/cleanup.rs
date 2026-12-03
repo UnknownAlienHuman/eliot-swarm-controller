@@ -128,6 +128,7 @@ impl WorkspaceManager {
         }
         let admission = self.inner.store.lock().await.begin_task_cleanup_effect(
             &step.id,
+            step.effect,
             &tip,
             &boot_id()?,
             now_ms(),

@@ -2241,14 +2241,20 @@ mod cleanup {
         pub fn begin_task_cleanup_effect(
             &mut self,
             id: &str,
+            effect: TaskCleanupEffect,
             tip: &str,
             boot: &str,
             now: i64,
         ) -> Result<Change<bool>> {
             self.ensure_task_control_durable()?;
             self.task_write(|tx| {
-                let mut step = read_cleanup(tx, id)?;
-                if step.reconciling || !is_git_oid(tip) || step.tip.as_deref().is_some_and(|saved| saved != tip) {
+                let Some(mut step) = read_active_cleanup(tx, id)? else {
+                    return Ok(Change { value: false, events: Vec::new() });
+                };
+                if step.reconciling || step.effect != effect {
+                    return Ok(Change { value: false, events: Vec::new() });
+                }
+                if !is_git_oid(tip) || step.tip.as_deref().is_some_and(|saved| saved != tip) {
                     return Err(cleanup_integrity());
                 }
                 require_cleanup_workspace_tx(tx, &step)?;
@@ -2353,7 +2359,9 @@ mod cleanup {
             now: i64,
         ) -> Result<Vec<Event>> {
             self.task_write(|tx| {
-                let step = read_cleanup(tx, id)?;
+                let Some(step) = read_active_cleanup(tx, id)? else {
+                    return Ok(Vec::new());
+                };
                 wait_cleanup_tx(tx, &step, reason, now, false)
             })
         }
@@ -2507,12 +2515,19 @@ mod cleanup {
     }
 
     fn read_cleanup(conn: &Connection, id: &str) -> Result<TaskCleanupStep> {
-        let (input, admission, state, tip, boot, armed, process, rev, common) = db!(conn.query_row(
+        read_active_cleanup(conn, id)?.ok_or_else(|| stale("Cleanup Step is no longer active"))
+    }
+
+    fn read_active_cleanup(conn: &Connection, id: &str) -> Result<Option<TaskCleanupStep>> {
+        let row = db!(conn.query_row(
             "SELECT input,admissions,state,new_oid,sender_boot,sender_armed,sender_process,rev,common_dir
              FROM integration_steps WHERE id=?1 AND kind='cleanup' AND state IN ('planned','sending','unknown')",
             [id], |row| Ok((row.get::<_, String>(0)?,row.get::<_, String>(1)?,row.get::<_, String>(2)?,
                 row.get(3)?,row.get(4)?,row.get(5)?,row.get::<_, Option<String>>(6)?,row.get(7)?,row.get::<_, String>(8)?)),
-        ));
+        ).optional());
+        let Some((input, admission, state, tip, boot, armed, process, rev, common)) = row else {
+            return Ok(None);
+        };
         let input: CleanupInput = decode_step(&input)?;
         let admission: CleanupAdmission = decode_step(&admission)?;
         let (workspace, archive_tip, quiescent) = task_cleanup_workspace_on(conn, &input.scope)?;
@@ -2527,7 +2542,7 @@ mod cleanup {
         let suffix = branch
             .strip_prefix("swarm/")
             .ok_or_else(cleanup_integrity)?;
-        Ok(TaskCleanupStep {
+        Ok(Some(TaskCleanupStep {
             id: id.to_owned(),
             workspace,
             quiescent,
@@ -2541,7 +2556,7 @@ mod cleanup {
             sender_process: process.as_deref().map(decode_step).transpose()?,
             task_rev: rev,
             admission,
-        })
+        }))
     }
 
     pub(super) fn require_cleanup_sender_tx(conn: &Transaction<'_>, id: &str) -> Result<()> {
