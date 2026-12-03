@@ -8463,8 +8463,8 @@ impl Router {
             .await
     }
 
-    /// Settle a dispatched or already-unknown stop only after Store-owned
-    /// process-custody exit and native-source drain proof both read back true.
+    /// Read back generation custody and the captured turn before settling a
+    /// dispatched or unknown stop.
     pub(crate) async fn settle_stop_with_proof(
         &self,
         id: &str,

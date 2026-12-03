@@ -2183,6 +2183,14 @@ impl Store {
             } else {
                 core::apply(&projection, native_event, now)?
             };
+            // Session closure retires the native binding. The open stop still
+            // owns final generation settlement from turn and custody evidence.
+            if !observed
+                && native_event.kind == "session.ended"
+                && has_in_flight_stop_tx(tx, agent_num, batch.generation)?
+            {
+                next.state = core::AgentState::Lost;
+            }
             let family = family_for_kind(&native_event.kind)?;
             // Deduplication still binds the exact redacted source payload.
             let event_digest = &event_payload_digests[index];
