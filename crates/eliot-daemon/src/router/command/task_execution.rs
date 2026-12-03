@@ -1281,7 +1281,10 @@ impl Router {
         intent: TaskRuntimeIntent,
         qualification: RouteQualificationBinding,
         executable: eliot_core::api::RouteExecutableIdentity,
-        workspace: std::path::PathBuf,
+        (workspace, handoff): (
+            std::path::PathBuf,
+            Option<eliot_store::TaskWorkspaceHandoff>,
+        ),
         card_digest: String,
     ) -> Result<TaskAttemptRuntime> {
         let binding = &intent.attempt.route_binding;
@@ -1363,7 +1366,8 @@ impl Router {
             &profile,
             target_environment.as_object(),
         )?;
-        let initial_input = if intent.attempt.role == AttemptRole::Reviewer {
+        let handoff = handoff.filter(|_| intent.continuation.is_none() && resume_session.is_none());
+        let mut initial_input = if intent.attempt.role == AttemptRole::Reviewer {
             let (subject, artifact) = self
                 .inner
                 .store
@@ -1433,6 +1437,18 @@ impl Router {
                 TASK_INITIAL_INPUT.to_owned()
             }
         };
+        if let Some(handoff) = handoff {
+            initial_input.push_str(&format!(
+                "\n\nTask handoff from executor Attempt {} (generation {}, revision {}). \
+                 This Workspace started at its verified committed tip {}. Continue the remaining work \
+                 from that commit using the current task card. The Task comparison base is {}.",
+                handoff.source.attempt_id,
+                handoff.source.r#gen,
+                handoff.source_revision,
+                handoff.tip,
+                handoff.comparison_base,
+            ));
+        }
         Ok(TaskAttemptRuntime {
             scope: intent.scope,
             qualification,

@@ -753,6 +753,7 @@ mod runtime {
         }
         let workspace = workspace_json
             .map(|workspace_json| {
+                let stored: StoredTaskWorkspace = decode_runtime_json(&workspace_json)?;
                 let workspace_scope = original_start_scope_json
                     .as_deref()
                     .map(decode_runtime_json)
@@ -762,7 +763,8 @@ mod runtime {
                     scope: workspace_scope,
                     project_id: project_id.clone(),
                     attempt: attempt.clone(),
-                    preparation: Some(decode_runtime_json(&workspace_json)?),
+                    preparation: Some(stored.preparation),
+                    handoff: stored.handoff,
                     ready: workspace_ready,
                     state: workspace_state.clone(),
                     workspace_process: workspace_process_json
@@ -2955,10 +2957,21 @@ mod workspaces {
     use super::*;
 
     impl Store {
+        pub fn task_workspace_predecessor(
+            &self,
+            scope: &CommandScope,
+            now: i64,
+        ) -> Result<Option<TaskWorkspaceCustody>> {
+            self.ensure_committed_reads()?;
+            let intent = planned_workspace_intent(&self.connection, scope, now)?;
+            workspace_predecessor(&self.connection, &intent)
+        }
+
         pub fn reserve_task_workspace(
             &mut self,
             scope: &CommandScope,
             input: &WorkspacePreparationInput,
+            handoff: Option<&TaskWorkspaceHandoff>,
             now: i64,
         ) -> Result<TaskWorkspaceCustody> {
             self.task_write(|tx| {
@@ -2973,16 +2986,32 @@ mod workspaces {
             {
                 return Err(Error::new(ErrorCode::Invalid, "Task Workspace reservation is invalid"));
             }
-            if let Some(saved) = intent.workspace.and_then(|workspace| workspace.preparation) {
-                if &saved == input {
+            if let Some(saved) = &intent.workspace {
+                if saved.preparation.as_ref() == Some(input) && saved.handoff.as_ref() == handoff {
                     return read_workspace(tx, scope);
                 }
                 return Err(Error::new(ErrorCode::IdentityChanged, "Task Workspace reservation changed"));
             }
+            let predecessor = workspace_predecessor(tx, &intent)?;
+            match (predecessor.as_ref(), handoff) {
+                (None, None) => {}
+                (Some(source), Some(handoff))
+                    if source.scope == handoff.source
+                        && source.attempt.authorized_rev == handoff.source_revision
+                        && source.comparison_base() == Some(handoff.comparison_base.as_str())
+                        && core::api::is_git_oid(&handoff.comparison_base)
+                        && input.base_oid == handoff.tip
+                        && source.preparation.as_ref().is_some_and(|prior|
+                            core::workspace_path_key(&prior.repo_common_dir)
+                                == core::workspace_path_key(&input.repo_common_dir)) => {}
+                _ => return Err(Error::new(ErrorCode::SourceIntegrity,
+                    "Task Workspace handoff does not match verified predecessor custody")),
+            }
+            let stored = StoredTaskWorkspace { preparation: input.clone(), handoff: handoff.cloned() };
             require_workspace_change(tx.execute(
                 "UPDATE task_attempt_custody SET workspace_json=?4,workspace_state='reserved',updated_at=?5
                  WHERE task_id=?1 AND gen=?2 AND attempt_id=?3 AND workspace_json IS NULL",
-                params![scope.task, scope.r#gen, scope.attempt_id, encode_json(input)?, now],
+                params![scope.task, scope.r#gen, scope.attempt_id, encode_json(&stored)?, now],
             ))?;
             super::super::coordination::sync_owner_wait_tx(
                 tx, &format!("task-workspace:{}", scope.task), None, now,
@@ -3201,6 +3230,82 @@ mod workspaces {
             .collect()
     }
 
+    fn workspace_predecessor(
+        conn: &Connection,
+        start: &TaskRuntimeIntent,
+    ) -> Result<Option<TaskWorkspaceCustody>> {
+        if start.attempt.role != AttemptRole::Executor || start.scope.r#gen <= 1 {
+            return Ok(None);
+        }
+        let scope = &start.scope;
+        let source: Option<(i64, Option<String>, bool)> = db!(conn.query_row(
+            "SELECT a.gen,
+                    (SELECT i.scope_json FROM task_runtime_intents i
+                     WHERE i.task_id=a.task_id AND i.gen=a.gen AND i.attempt_id=a.attempt_id
+                       AND i.kind='start' ORDER BY i.created_at,i.rev,i.op_id LIMIT 1),
+                    EXISTS(SELECT 1 FROM task_runtime_intents i
+                      WHERE i.task_id=a.task_id AND i.gen=a.gen AND i.attempt_id=a.attempt_id
+                        AND i.kind IN ('start','stop') AND i.state IN ('planned','sending','unknown'))
+             FROM task_attempts a JOIN task_attempt_custody c
+               USING(task_id,gen,attempt_id)
+             WHERE a.task_id=?1 AND a.gen<?2 AND a.role='executor'
+               AND c.workspace_json IS NOT NULL AND c.workspace_state<>'removed'
+               AND (c.workspace_ready=1 OR c.workspace_process_json IS NOT NULL)
+             ORDER BY a.gen DESC,a.n DESC LIMIT 1",
+            params![scope.task, scope.r#gen],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        ).optional());
+        let Some((generation, source_scope, has_open_effect)) = source else {
+            return Ok(None);
+        };
+        if super::analysis::restart_clean_applied_on(conn, scope, generation)? {
+            return Ok(None);
+        }
+        let unproven = || {
+            Error::new(
+                ErrorCode::ProcessCustodyUnproven,
+                "Previous Task Workspace requires verified process exit before handoff",
+            )
+        };
+        let prior = source_scope
+            .as_deref()
+            .map(parse_workspace_scope)
+            .transpose()?
+            .ok_or_else(unproven)?;
+        let source = load_task_runtime_intent_on(conn, &prior)?.ok_or_else(unproven)?;
+        let workspace = source.workspace.ok_or_else(unproven)?;
+        let stopped = match (&workspace.stop_proof, &source.process_identity) {
+            (Some(TaskStopProof::ProcessExited { identity, .. }), Some(recorded)) => {
+                identity == recorded
+            }
+            (Some(TaskStopProof::ConfirmedAbsent { .. }), None) => true,
+            // A refused launch with no process or native work can reach Lost
+            // directly, without a separate stop intent and stop receipt.
+            (None, None) => {
+                source.attempt.status == AttemptStatus::Lost
+                    && source.attempt.native_work == NativeWorkEvidence::ConfirmedAbsent
+            }
+            _ => false,
+        };
+        if has_open_effect
+            || !stopped
+            || !workspace.ready
+            || workspace.state != "ready"
+            || workspace.scope != prior
+            || prior.task != scope.task
+            || prior.r#gen != generation
+            || workspace.project_id != start.project_id
+            || workspace.attempt.role != AttemptRole::Executor
+            || !matches!(
+                workspace.attempt.status,
+                AttemptStatus::Stopped | AttemptStatus::Parked | AttemptStatus::Lost
+            )
+        {
+            return Err(unproven());
+        }
+        Ok(Some(workspace))
+    }
+
     fn planned_workspace_intent(
         conn: &Connection,
         scope: &CommandScope,
@@ -3326,17 +3431,49 @@ pub enum TaskDispatchState {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct StoredTaskWorkspace {
+    #[serde(flatten)]
+    pub(crate) preparation: WorkspacePreparationInput,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) handoff: Option<TaskWorkspaceHandoff>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TaskWorkspaceHandoff {
+    pub source: CommandScope,
+    pub source_revision: i64,
+    pub tip: String,
+    pub comparison_base: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TaskWorkspaceCustody {
     pub scope: CommandScope,
     pub project_id: String,
     pub attempt: TaskAttempt,
     pub preparation: Option<WorkspacePreparationInput>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handoff: Option<TaskWorkspaceHandoff>,
     pub ready: bool,
     pub state: String,
     pub workspace_process: Option<ProcessIdentity>,
     pub task_definition: Option<TaskDefinition>,
     pub stop_proof: Option<TaskStopProof>,
+}
+
+impl TaskWorkspaceCustody {
+    pub fn comparison_base(&self) -> Option<&str> {
+        self.handoff
+            .as_ref()
+            .map(|handoff| handoff.comparison_base.as_str())
+            .or_else(|| {
+                self.preparation
+                    .as_ref()
+                    .map(|input| input.base_oid.as_str())
+            })
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

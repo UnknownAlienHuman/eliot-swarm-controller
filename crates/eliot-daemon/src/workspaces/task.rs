@@ -1,7 +1,7 @@
 use super::*;
 use crate::git_actions::task_publication;
 use eliot_core::{CommandScope, ProcessIdentity, api::ProjectRegistrationView};
-use eliot_store::TaskWorkspaceCustody;
+use eliot_store::{TaskWorkspaceCustody, TaskWorkspaceHandoff};
 
 pub(crate) struct TaskWorkspaceResult {
     pub commit: String,
@@ -120,10 +120,10 @@ impl WorkspaceManager {
         saved: Option<TaskWorkspaceCustody>,
         task_md: &str,
         shutdown: watch::Receiver<bool>,
-    ) -> Result<PathBuf> {
+    ) -> Result<(PathBuf, Option<TaskWorkspaceHandoff>)> {
         scope.validate()?;
         let git = WorkspaceGit::new()?;
-        let (input, git_scope, ready, prior_process) = if let Some(saved) = saved {
+        let (input, git_scope, ready, prior_process, handoff) = if let Some(saved) = saved {
             let input = saved.preparation.ok_or_else(|| {
                 problem(
                     ErrorCode::SourceIntegrity,
@@ -134,7 +134,13 @@ impl WorkspaceManager {
                 prove_task_workspace_mutator_exit(&saved.scope, saved.workspace_process.as_ref())
                     .await?;
             }
-            (input, saved.scope, saved.ready, saved.workspace_process)
+            (
+                input,
+                saved.scope,
+                saved.ready,
+                saved.workspace_process,
+                saved.handoff,
+            )
         } else {
             let branch = scope.workspace_branch(role);
             let path = self.inner.data_root.join("worktrees").join(&branch);
@@ -144,8 +150,29 @@ impl WorkspaceManager {
                     "managed Task workspace path is not UTF-8",
                 )
             })?;
+            let predecessor = self
+                .inner
+                .store
+                .lock()
+                .await
+                .task_workspace_predecessor(scope, now_ms())?;
+            let handoff = if let Some(predecessor) = predecessor {
+                Some(
+                    self.read_task_workspace_handoff(&git, registration, predecessor)
+                        .await?,
+                )
+            } else {
+                None
+            };
             let frozen = git
-                .freeze(&registration.checkout, &branch, None, None, path, false)
+                .freeze(
+                    &registration.checkout,
+                    &branch,
+                    handoff.as_ref().map(|handoff| handoff.tip.as_str()),
+                    None,
+                    path,
+                    false,
+                )
                 .await?;
             if eliot_core::workspace_path_key(&frozen.repo_common_dir)
                 != eliot_core::workspace_path_key(&registration.repo_common_dir)
@@ -155,7 +182,9 @@ impl WorkspaceManager {
                     "Task repository registration changed",
                 ));
             }
-            let base_oid = if task_publication::origin_endpoint(registration).is_some() {
+            let base_oid = if handoff.is_some() {
+                frozen.base_oid
+            } else if task_publication::origin_endpoint(registration).is_some() {
                 task_publication::fetch_workspace_base(
                     &self.inner.data_root,
                     registration,
@@ -198,8 +227,8 @@ impl WorkspaceManager {
                     "Task Project registration changed before reserving its Workspace",
                 ));
             }
-            let saved = store.reserve_task_workspace(scope, &input, now_ms())?;
-            (input, saved.scope, false, None)
+            let saved = store.reserve_task_workspace(scope, &input, handoff.as_ref(), now_ms())?;
+            (input, saved.scope, false, None, handoff)
         };
         if input.project != registration.id
             || eliot_core::workspace_path_key(&input.repo_common_dir)
@@ -240,7 +269,83 @@ impl WorkspaceManager {
         tokio::task::spawn_blocking(move || copy_task_definition(&copy_path, &contents))
             .await
             .map_err(|_| problem(ErrorCode::Internal, "Task definition copy did not complete"))??;
-        Ok(path)
+        Ok((path, handoff))
+    }
+
+    async fn read_task_workspace_handoff(
+        &self,
+        git: &WorkspaceGit,
+        registration: &ProjectRegistrationView,
+        source: TaskWorkspaceCustody,
+    ) -> Result<TaskWorkspaceHandoff> {
+        use crate::git_monitor::{GitBinding, GitProbe};
+
+        let comparison_base = source
+            .comparison_base()
+            .ok_or_else(|| {
+                problem(
+                    ErrorCode::SourceIntegrity,
+                    "Previous Task Workspace comparison base is missing",
+                )
+            })?
+            .to_owned();
+        let input = source.preparation.ok_or_else(|| {
+            problem(
+                ErrorCode::SourceIntegrity,
+                "Previous Task Workspace preparation is missing",
+            )
+        })?;
+        let branch = source.scope.workspace_branch(source.attempt.role);
+        let path = self.inner.data_root.join("worktrees").join(&branch);
+        if input.project != registration.id
+            || eliot_core::workspace_path_key(&input.repo_common_dir)
+                != eliot_core::workspace_path_key(&registration.repo_common_dir)
+            || input.requested_branch != branch
+            || path.to_str().is_none_or(|path| {
+                eliot_core::workspace_path_key(path)
+                    != eliot_core::workspace_path_key(&input.worktree_path)
+            })
+            || !eliot_core::api::is_git_oid(&comparison_base)
+        {
+            return Err(problem(
+                ErrorCode::IdentityChanged,
+                "Previous Task Workspace is outside its repository reservation",
+            ));
+        }
+        prove_task_workspace_mutator_exit(&source.scope, source.workspace_process.as_ref()).await?;
+        let preparation = task_git_preparation(&source.scope, input);
+        let WorkspaceCreationOutcome::Verified { head: tip, .. } =
+            git.inspect_retained(&preparation).await
+        else {
+            return Err(problem(
+                ErrorCode::Unavailable,
+                "Previous Task Workspace branch tip could not be verified for handoff",
+            ));
+        };
+        let common = Path::new(&preparation.repo_common_dir);
+        let ancestry = GitProbe::new()?
+            .workspace_command_bound(
+                Path::new(&preparation.repo_path),
+                &["merge-base", "--is-ancestor", &comparison_base, &tip],
+                GitBinding {
+                    git_dir: common,
+                    common_dir: common,
+                },
+                Instant::now() + CLEANUP_TIME,
+            )
+            .await?;
+        if ancestry.code != 0 {
+            return Err(problem(
+                ErrorCode::IdentityChanged,
+                "Previous Task Workspace tip is not proven to descend from its comparison base",
+            ));
+        }
+        Ok(TaskWorkspaceHandoff {
+            source: source.scope,
+            source_revision: source.attempt.authorized_rev,
+            tip,
+            comparison_base,
+        })
     }
 
     /// Refresh the task card in an already prepared Workspace without
