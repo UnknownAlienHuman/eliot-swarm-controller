@@ -24,7 +24,7 @@ impl Router {
         let mut store = self.inner.store.lock().await;
         store.reserve_agent_delete(&request.id, &request.agent, &agents, now_ms())?;
         let apply = CleanupApplyRequest {
-            id: ulid::Ulid::new().to_string(),
+            id: ulid::Ulid::generate().to_string(),
             plan_id: plan.plan_id.clone(),
             delete_remote: false,
             artifacts: None,
@@ -168,7 +168,7 @@ impl Router {
             }
         }
         Ok(CleanupPlan {
-            plan_id: ulid::Ulid::new().to_string(),
+            plan_id: ulid::Ulid::generate().to_string(),
             created_at: now_ms(),
             items,
             inventory_issues: Vec::new(),

@@ -1537,7 +1537,7 @@ fn accepted_task_route(
 }
 
 fn operation_id() -> String {
-    Ulid::new().to_string()
+    Ulid::generate().to_string()
 }
 
 fn transient_admission_change(error: &Error) -> bool {

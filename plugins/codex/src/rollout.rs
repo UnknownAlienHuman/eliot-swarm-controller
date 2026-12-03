@@ -927,11 +927,7 @@ fn live_optional_id<'a>(
 }
 
 fn native_timestamp(value: &str) -> Result<i64> {
-    // Dependency, not copied parser code: chrono 0.4.45, MIT OR Apache-2.0,
-    // MSRV 1.62; https://docs.rs/chrono/0.4.45/chrono/struct.DateTime.html#method.parse_from_rfc3339
-    chrono::DateTime::parse_from_rfc3339(value)
-        .map(|value| value.timestamp_millis())
-        .map_err(|_| integrity())
+    eliot_core::parse_rfc3339_timestamp_ms(value).ok_or_else(integrity)
 }
 
 fn live_unsupported() -> Error {

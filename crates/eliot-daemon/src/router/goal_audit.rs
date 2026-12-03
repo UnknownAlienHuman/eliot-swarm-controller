@@ -151,7 +151,7 @@ impl Router {
             (branch, base, evidence)
         };
         let policy = self.secret_policy_snapshot();
-        let launch = ulid::Ulid::new().to_string();
+        let launch = ulid::Ulid::generate().to_string();
         let (_, changes) =
             crate::work_truth::handoff_facts(workspace, Some(&base), None, None, &policy).await?;
         let check = serde_json::to_string(&evidence.definition.check)

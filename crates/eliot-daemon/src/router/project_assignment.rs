@@ -36,7 +36,8 @@ impl Router {
                     let workspace = source.workspace.as_deref().ok_or_else(|| {
                         Error::new(ErrorCode::BadState, "source workspace is missing")
                     })?;
-                    let mut launch = SubmitCommand::new(ulid::Ulid::new().to_string(), "launch");
+                    let mut launch =
+                        SubmitCommand::new(ulid::Ulid::generate().to_string(), "launch");
                     launch.args = json!({"workspace": workspace, "profile": profile});
                     normalize_launch(&mut launch, principal)?;
                     launch.args["project"] = json!(source.project_scope());

@@ -160,7 +160,7 @@ impl Warnings {
         Ok(Some(WarningBatch {
             id,
             data,
-            nonce: Ulid::new().to_string(),
+            nonce: Ulid::generate().to_string(),
         }))
     }
 }

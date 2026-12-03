@@ -74,19 +74,13 @@ pub fn reset(value: Option<&Value>) -> Option<i64> {
                 Some(at)
             }
         }),
-        Value::String(text) => chrono::DateTime::parse_from_rfc3339(text)
-            .ok()
-            .map(|at| at.timestamp_millis())
-            .filter(|at| *at >= 0),
+        Value::String(text) => eliot_core::parse_rfc3339_timestamp_ms(text).filter(|at| *at >= 0),
         _ => None,
     }
 }
 /// Unix milliseconds of a native RFC 3339 frame timestamp.
 pub fn rfc3339_ms(value: Option<&Value>) -> Option<i64> {
-    chrono::DateTime::parse_from_rfc3339(value?.as_str()?)
-        .ok()
-        .map(|at| at.timestamp_millis())
-        .filter(|at| *at > 0)
+    eliot_core::parse_rfc3339_timestamp_ms(value?.as_str()?).filter(|at| *at > 0)
 }
 pub fn window(
     label: &str,

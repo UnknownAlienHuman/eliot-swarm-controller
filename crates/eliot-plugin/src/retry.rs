@@ -210,7 +210,7 @@ impl Retry {
         }
         let delay = match self.operation {
             RetryOperation::NativeStartup if fact == RetryFact::BeforeEffect => {
-                let random_byte = ulid::Ulid::new().to_bytes()[15];
+                let random_byte = ulid::Ulid::generate().to_bytes()[15];
                 Duration::from_millis(25 + u64::from(random_byte) % 76)
             }
             RetryOperation::NativeStartup => return false,

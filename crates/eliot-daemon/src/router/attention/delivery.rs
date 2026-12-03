@@ -16,7 +16,7 @@ const REPORT_SETTLEMENT_TIMEOUT: Duration = Duration::from_secs(15);
 
 impl Router {
     pub(crate) async fn report_daemon_attention(&self, message: String) -> Result<()> {
-        let id = ulid::Ulid::new().to_string();
+        let id = ulid::Ulid::generate().to_string();
         self.report_daemon_attention_with_id(&id, message).await
     }
 
@@ -345,7 +345,7 @@ impl Router {
     ) -> Result<()> {
         // Bind the report before routing. The manager's attention thread
         // needs this committed subject to make its one eligible wake.
-        let emit_id = ulid::Ulid::new().to_string();
+        let emit_id = ulid::Ulid::generate().to_string();
         let args = EmitDefinitionArgs {
             topic: ATTENTION_TOPIC.to_owned(),
             data: json!({
@@ -364,7 +364,7 @@ impl Router {
         )
         .await?;
         wait_for_applied(self, &emit_id).await?;
-        let id = ulid::Ulid::new().to_string();
+        let id = ulid::Ulid::generate().to_string();
         let text = format!(
             "{} has session growth. Can you check it with `swarm show {} --json`?",
             agent.id, agent.id
@@ -419,7 +419,7 @@ async fn send_loss_notice(router: &Router, delivery: &FrozenReport) -> Result<()
                 && !loss_notice_exists(router, delivery).await? =>
         {
             // The old id was refused without dispatch after the retry window.
-            let id = ulid::Ulid::new().to_string();
+            let id = ulid::Ulid::generate().to_string();
             send_notice(router, report, &id, &id).await
         }
         result => result,

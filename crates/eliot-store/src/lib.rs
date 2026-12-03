@@ -759,7 +759,7 @@ impl Store {
             retention_processes_cursor: None,
             retention_attention_advisory_cursor: None,
             git_observed_at: BTreeMap::new(),
-            goal_holder: Ulid::new().to_string(),
+            goal_holder: Ulid::generate().to_string(),
             hierarchy_limits: core::api::HierarchyLimits::default(),
             capacity_policy: None,
             remote_manager_policy: None,

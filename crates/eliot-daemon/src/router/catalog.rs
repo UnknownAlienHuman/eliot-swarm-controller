@@ -1938,7 +1938,7 @@ impl Router {
         let expires = expires.min(completed.saturating_add(ttl as i64));
         Ok(catalog::CachedAggregate {
             key,
-            revision: ulid::Ulid::new().to_string(),
+            revision: ulid::Ulid::generate().to_string(),
             harnesses,
             models,
             quotas,
@@ -2801,7 +2801,7 @@ impl PersistedCatalogue {
         }
         Some(CachedAggregate {
             key: key.clone(),
-            revision: ulid::Ulid::new().to_string(),
+            revision: ulid::Ulid::generate().to_string(),
             harnesses: self.harnesses,
             models: self.models,
             quotas: HashMap::new(),

@@ -343,7 +343,7 @@ impl Router {
             ));
         }
 
-        let mut request = SubmitCommand::new(ulid::Ulid::new().to_string(), "launch");
+        let mut request = SubmitCommand::new(ulid::Ulid::generate().to_string(), "launch");
         request.args = json!({
             "profile": candidate.profile,
             "chat": true,
@@ -542,7 +542,7 @@ impl Router {
             ));
         }
         if !agent.state.is_terminal() {
-            let mut stop = SubmitCommand::new(ulid::Ulid::new().to_string(), "stop");
+            let mut stop = SubmitCommand::new(ulid::Ulid::generate().to_string(), "stop");
             stop.target = Some(agent.id.clone());
             stop.expected_generation = Some(agent.generation);
             let prepared = self.prepare_submission(stop, &Principal::Owner).await?;
@@ -580,7 +580,7 @@ impl Router {
             return Ok(());
         }
         let request = eliot_core::api::AgentDeleteRequest {
-            id: ulid::Ulid::new().to_string(),
+            id: ulid::Ulid::generate().to_string(),
             agent: agent_id.to_owned(),
         };
         let params = serde_json::to_value(request).map_err(|_| {

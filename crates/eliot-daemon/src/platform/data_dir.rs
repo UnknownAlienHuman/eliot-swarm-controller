@@ -182,7 +182,7 @@ impl DataDir {
         let target = self.path.join("config.toml");
         let temporary = self
             .path
-            .join(format!(".config.toml.{}.tmp", ulid::Ulid::new()));
+            .join(format!(".config.toml.{}.tmp", ulid::Ulid::generate()));
         let mut file = create_new_private_file(&temporary)
             .map_err(|error| io_error("create retention configuration", error))?;
         let result = (|| {
@@ -359,7 +359,7 @@ impl DataDir {
 
             let temporary = self
                 .path
-                .join(format!(".daemon.json.{}.tmp", ulid::Ulid::new()));
+                .join(format!(".daemon.json.{}.tmp", ulid::Ulid::generate()));
             let mut temporary_created = false;
             let result = (|| {
                 let mut file = create_new_private_file(&temporary)
@@ -571,7 +571,7 @@ pub(crate) fn rotate_private_log_file(path: &Path, backup: &Path) -> Result<File
 
 fn load_or_create_owner_token(root: &Path) -> Result<String> {
     let path = root.join(OWNER_TOKEN_FILE);
-    let token = format!("{}{}", ulid::Ulid::new(), ulid::Ulid::new());
+    let token = format!("{}{}", ulid::Ulid::generate(), ulid::Ulid::generate());
     match create_new_private_file(&path) {
         Ok(mut file) => {
             if let Err(error) = ensure_private_file(&path) {
@@ -852,7 +852,7 @@ pub(crate) fn replace_file_atomically(
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => return Err(io_error("inspect replaced file", error)),
         }
-        let temporary = dir.join(format!(".{name}.{}.tmp", ulid::Ulid::new()));
+        let temporary = dir.join(format!(".{name}.{}.tmp", ulid::Ulid::generate()));
         let mut temporary_created = false;
         let result = (|| {
             let mut file = if private {
