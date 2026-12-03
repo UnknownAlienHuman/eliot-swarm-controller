@@ -884,7 +884,7 @@ fn plan_profile_routes(
     }
     changed.sort_unstable_by_key(|(name, _)| name.as_str());
     for (name, profile) in changed {
-        seed_configured_profile(&mut definition, &config, name, profile.get_ref());
+        seed_configured_profile(&mut definition, &config, name, profile.get_ref(), true);
     }
     definition.validate()?;
     require_definition_safe(&definition, policy)?;

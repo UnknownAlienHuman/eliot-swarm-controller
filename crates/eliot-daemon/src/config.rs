@@ -2308,7 +2308,7 @@ pub(crate) fn bootstrap_definitions(
     store: &mut eliot_store::Store,
     policy: &core::SecretPolicy,
 ) -> core::Result<()> {
-    use core::api::{RoutesDefinition, WorkflowDefinition};
+    use core::api::WorkflowDefinition;
     let workflow = if store.workflow_definition()?.workflow_rev == 0 {
         Some(
             read_definition_source(data_root, "workflow.toml")?
@@ -2320,21 +2320,72 @@ pub(crate) fn bootstrap_definitions(
     } else {
         None
     };
-    let (routes, seed_retained_routes) = if store.routes_definition()?.routes_rev == 0 {
-        match read_definition_source(data_root, "routes.toml")? {
-            Some(source) => (Some(RoutesDefinition::from_toml(&source)?), false),
-            None => (Some(seed_configured_routes(data_root)?), true),
-        }
+    let accepted = store.routes_definition()?;
+    let (routes, seed_retained_routes) = if accepted.routes_rev == 0 {
+        let (definition, seed_retained_routes) =
+            match read_definition_source(data_root, "routes.toml")? {
+                Some(source) => (core::api::RoutesDefinition::from_toml(&source)?, false),
+                None => (seed_configured_routes(data_root)?, true),
+            };
+        (
+            Some(eliot_store::SettingsRouteUpdate {
+                expected_rev: 0,
+                definition,
+            }),
+            seed_retained_routes,
+        )
     } else {
-        (None, false)
+        (
+            plan_loaded_profile_routes(data_root, store, accepted)?,
+            false,
+        )
     };
     if let Some(workflow) = &workflow {
         require_definition_safe(workflow, policy)?;
     }
     if let Some(routes) = &routes {
-        require_definition_safe(routes, policy)?;
+        require_definition_safe(&routes.definition, policy)?;
     }
     store.bootstrap_definitions(workflow.as_ref(), routes, seed_retained_routes)
+}
+
+fn plan_loaded_profile_routes(
+    data_root: &Path,
+    store: &mut eliot_store::Store,
+    accepted: core::api::RoutesGetResponse,
+) -> core::Result<Option<eliot_store::SettingsRouteUpdate>> {
+    let Some((config, source)) = read_config(data_root)? else {
+        return Ok(None);
+    };
+    let plan = |accepted: core::api::RoutesGetResponse| {
+        let mut definition = accepted.definition?;
+        let before = definition.route.len();
+        seed_configured_profiles(&mut definition, &config);
+        (definition.route.len() > before).then_some(eliot_store::SettingsRouteUpdate {
+            expected_rev: accepted.routes_rev,
+            definition,
+        })
+    };
+    let Some(update) = plan(accepted) else {
+        return Ok(None);
+    };
+    // A crash-left settings save may be waiting to publish against this head.
+    // Settle it against the file we loaded before accepting a new revision.
+    store.reconcile_settings_history(Some(&profiles_edit::revision_of(&source)))?;
+    let current = store.routes_definition()?;
+    Ok(if current.routes_rev == update.expected_rev {
+        Some(update)
+    } else {
+        plan(current)
+    })
+}
+
+fn seed_configured_profiles(routes: &mut core::api::RoutesDefinition, config: &FileConfig) {
+    let mut profiles: Vec<_> = config.profiles.iter().collect();
+    profiles.sort_unstable_by_key(|(name, _)| name.as_str());
+    for (name, entry) in profiles {
+        seed_configured_profile(routes, config, name, entry.get_ref(), false);
+    }
 }
 
 fn seed_configured_routes(data_root: &Path) -> core::Result<core::api::RoutesDefinition> {
@@ -2344,11 +2395,7 @@ fn seed_configured_routes(data_root: &Path) -> core::Result<core::api::RoutesDef
             &source,
             &["profiles", "accounts"],
         ))?;
-        let mut profiles: Vec<_> = config.profiles.iter().collect();
-        profiles.sort_unstable_by_key(|(name, _)| name.as_str());
-        for (name, entry) in profiles {
-            seed_configured_profile(&mut routes, &config, name, entry.get_ref());
-        }
+        seed_configured_profiles(&mut routes, &config);
     }
     // Existing Owner ad-hoc entry points use these profile identities.
     // Native discovery still runs through ordinary launch preparation.
@@ -2364,6 +2411,7 @@ fn seed_configured_profile(
     config: &FileConfig,
     name: &str,
     profile: &ProfileEntry,
+    update_model: bool,
 ) {
     let harness = profile.harness.trim();
     if !core::api::is_supported_harness(harness) || validate_profile_name(name).is_err() {
@@ -2382,9 +2430,10 @@ fn seed_configured_profile(
         .as_deref()
         .map(str::trim)
         .filter(|model| !model.is_empty());
-    routes
-        .seed_legacy_profile(name, harness, model, account, max_live)
-        .set_legacy_model(model);
+    let route = routes.seed_legacy_profile(name, harness, model, account, max_live);
+    if update_model {
+        route.set_legacy_model(model);
+    }
 }
 
 pub(crate) fn load_routing_config(data_root: &Path) -> core::Result<RoutingConfig> {
