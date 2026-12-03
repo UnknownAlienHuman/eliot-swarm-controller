@@ -104,9 +104,9 @@ pub use agent_views::{
     PatchDigestFile, ProcessPageCursor, ProjectCheckoutView, ProjectDiscoverResponse,
     ProjectGitHubCliView, ProjectGitPublicationView, ProjectGitView, ProjectPolicyOptOutView,
     ProjectPolicyUsageView, ProjectRegistrationView, RetainedUnknownSummary, RetentionView,
-    RunningTurnSummary, SourceOwner, SourceState, StatusBlocker, UnsettledCommandSummary,
-    WorkerTaskHealth, WorkerTaskStatus, WorkspaceCustodyView, activity_state_name,
-    agent_state_name, agent_status_line, diagnosis_reason, process_state_name,
+    RunningTurnSummary, SourceOwner, SourceState, StatusBlocker, TaskPublicationMode,
+    UnsettledCommandSummary, WorkerTaskHealth, WorkerTaskStatus, WorkspaceCustodyView,
+    activity_state_name, agent_state_name, agent_status_line, diagnosis_reason, process_state_name,
     repository_name_from_url, sanitize_project_policy_opt_out_reason, stats_coverage_name,
     valid_project_policy_opt_out_reason,
 };

@@ -7,7 +7,8 @@ use crate::git_integration::{IntegrationLease, boot_id, prepare_secret_scan, sen
 use eliot_core::{Error, ErrorCode, Result};
 use eliot_store::{
     IntegrationOutcome, IntegrationPhase, IntegrationRebuildInput, SecretScanOutcome,
-    SecretScanWork, TaskCheckStep, TaskIntegrationStep, TaskPublicationCandidate,
+    SecretScanWork, TaskCheckStep, TaskForgeIntent, TaskForgeOutcome, TaskIntegrationStep,
+    TaskPublicationCandidate,
 };
 use std::{collections::HashSet, time::Duration};
 use tokio::{sync::watch, task::JoinSet, time::Instant};
@@ -174,7 +175,7 @@ impl Router {
         shutdown: watch::Receiver<bool>,
     ) -> Result<()> {
         use IntegrationPhase::*;
-        if !matches!(step.phase, PushSending | PushUnknown) {
+        if !step.phase.effect_pending() {
             let events = self
                 .inner
                 .store
@@ -260,6 +261,10 @@ impl Router {
             }
             PushPlanned => self.send_publication(&step, shutdown).await?,
             PushSending | PushUnknown => self.reconcile_publication(&step, shutdown).await?,
+            BranchPlanned | BranchSending | BranchUnknown => {
+                self.drive_branch_publication(&step, shutdown).await?
+            }
+            PrPlanned | PrSending | PrUnknown => self.drive_pr_publication(&step, shutdown).await?,
         }
         Ok(())
     }
@@ -529,6 +534,424 @@ impl Router {
         let current = self.inner.store.lock().await.integration_step(&step.id)?;
         self.read_publication(&current, &git, matches!(reply, Ok(PushReply::AccessDenied)))
             .await
+    }
+
+    async fn drive_branch_publication(
+        &self,
+        step: &TaskIntegrationStep,
+        shutdown: watch::Receiver<bool>,
+    ) -> Result<()> {
+        if !matches!(step.phase, IntegrationPhase::BranchPlanned) {
+            let TaskForgeIntent::Branch { head_ref, .. } =
+                step.forge.as_ref().ok_or_else(|| {
+                    Error::new(
+                        ErrorCode::SourceIntegrity,
+                        "Branch publication intent is missing",
+                    )
+                })?
+            else {
+                return Err(Error::new(
+                    ErrorCode::SourceIntegrity,
+                    "Branch publication has the wrong forge intent",
+                ));
+            };
+            let git = match PublicationGit::open(&self.inner.data_root, step, shutdown).await {
+                Ok(git) => git,
+                Err(_) => return self.settle_forge(step, TaskForgeOutcome::Unreadable).await,
+            };
+            let new_oid = outgoing_oid(step)?;
+            return self
+                .reconcile_branch_forge(step, &git, head_ref, new_oid, false)
+                .await;
+        }
+        let new_oid = outgoing_oid(step)?.to_owned();
+        let (mut git, observed_main) = match self
+            .qualify_publication_send(step, &new_oid, &shutdown)
+            .await
+        {
+            Ok(value) => value,
+            Err(error) => return self.defer_unsent_publication(step, error, &shutdown).await,
+        };
+        if observed_main != step.candidate.base {
+            return self.requalify_moved_publication(step).await;
+        }
+        let scan = match self
+            .scan_integration_range(
+                step,
+                &step.candidate.base,
+                &step.candidate.tree,
+                &new_oid,
+                shutdown.clone(),
+            )
+            .await
+        {
+            Ok(value) => value,
+            Err(error) => return self.defer_unsent_publication(step, error, &shutdown).await,
+        };
+        let Some(scan) = scan else {
+            return self.finish_unsent_forge_scan(step, &shutdown).await;
+        };
+        if !match git.ancestor(&step.candidate.base, &new_oid).await {
+            Ok(value) => value,
+            Err(error) => return self.defer_unsent_publication(step, error, &shutdown).await,
+        } {
+            return self
+                .finish_publication(step, IntegrationOutcome::Unexpected, None, true)
+                .await;
+        }
+        let plan = self
+            .inner
+            .store
+            .lock()
+            .await
+            .integration_branch_plan(&step.id);
+        let (head_ref, expected_old) = match plan {
+            Ok(plan) => plan,
+            Err(error) => return self.defer_unsent_publication(step, error, &shutdown).await,
+        };
+        let observed_branch = match git.branch_tip(&head_ref).await {
+            Ok(tip) => tip,
+            Err(_) => return self.settle_forge(step, TaskForgeOutcome::Unreadable).await,
+        };
+        if observed_branch != expected_old {
+            return self.settle_forge(step, TaskForgeOutcome::LeaseLost).await;
+        }
+        let intent = TaskForgeIntent::Branch {
+            head_ref: head_ref.clone(),
+            old_oid: expected_old.clone(),
+        };
+        let sender_boot = boot_id()?;
+        let committed = self.inner.store.lock().await.begin_integration_forge(
+            &step.id,
+            &intent,
+            &observed_main,
+            &scan,
+            &sender_boot,
+            now_ms(),
+        );
+        if let Err(error) = committed {
+            return self.defer_unsent_publication(step, error, &shutdown).await;
+        }
+        let lease = IntegrationLease::for_task_step(&self.inner.store, &step.id);
+        let result = git
+            .push_branch(
+                &step.candidate.author.task,
+                &head_ref,
+                expected_old.as_deref(),
+                &new_oid,
+                lease,
+                self.secret_policy_snapshot(),
+            )
+            .await;
+        self.reconcile_branch_forge(
+            step,
+            &git,
+            &head_ref,
+            &new_oid,
+            matches!(result, Ok(PushReply::LeaseLost)),
+        )
+        .await
+    }
+
+    async fn reconcile_branch_forge(
+        &self,
+        step: &TaskIntegrationStep,
+        git: &PublicationGit,
+        head_ref: &str,
+        new_oid: &str,
+        lease_rejected: bool,
+    ) -> Result<()> {
+        let current = self.inner.store.lock().await.integration_step(&step.id)?;
+        let sender_gone = sender_closed(
+            &current.id,
+            current.sender_boot.as_deref().unwrap_or_default(),
+            current.sender_armed,
+            current.sender_process.as_ref(),
+        )
+        .unwrap_or(false);
+        let expected_old = match current.forge.as_ref() {
+            Some(TaskForgeIntent::Branch { old_oid, .. }) => old_oid.as_deref(),
+            _ => None,
+        };
+        match git.branch_tip(head_ref).await {
+            Ok(Some(tip)) => match git.branch_reachability(head_ref, new_oid, &tip).await {
+                Ok((observed, true)) => {
+                    self.settle_forge(&current, TaskForgeOutcome::BranchPublished(observed))
+                        .await
+                }
+                Ok((_, false)) if lease_rejected => {
+                    self.settle_forge(&current, TaskForgeOutcome::LeaseLost)
+                        .await
+                }
+                Ok((observed, false))
+                    if observed == expected_old.unwrap_or_default()
+                        && sender_gone
+                        && (!current.sender_started || git.local_endpoint()) =>
+                {
+                    self.settle_forge(&current, TaskForgeOutcome::NotSent).await
+                }
+                Ok(_) => self.settle_forge(&current, TaskForgeOutcome::Unknown).await,
+                Err(_) => {
+                    self.settle_forge(&current, TaskForgeOutcome::Unreadable)
+                        .await
+                }
+            },
+            Ok(None) if lease_rejected => {
+                self.settle_forge(&current, TaskForgeOutcome::LeaseLost)
+                    .await
+            }
+            Ok(None)
+                if expected_old.is_none()
+                    && sender_gone
+                    && (!current.sender_started || git.local_endpoint()) =>
+            {
+                self.settle_forge(&current, TaskForgeOutcome::NotSent).await
+            }
+            Ok(None) => self.settle_forge(&current, TaskForgeOutcome::Unknown).await,
+            Err(_) => {
+                self.settle_forge(&current, TaskForgeOutcome::Unreadable)
+                    .await
+            }
+        }
+    }
+
+    async fn drive_pr_publication(
+        &self,
+        step: &TaskIntegrationStep,
+        shutdown: watch::Receiver<bool>,
+    ) -> Result<()> {
+        if !matches!(step.phase, IntegrationPhase::PrPlanned) {
+            let TaskForgeIntent::PullRequest { github, intent } =
+                step.forge.as_ref().ok_or_else(|| {
+                    Error::new(
+                        ErrorCode::SourceIntegrity,
+                        "PR publication intent is missing",
+                    )
+                })?
+            else {
+                return Err(Error::new(
+                    ErrorCode::SourceIntegrity,
+                    "PR publication has the wrong forge intent",
+                ));
+            };
+            return self
+                .reconcile_pr_forge(step, github, intent, shutdown)
+                .await;
+        }
+        let new_oid = outgoing_oid(step)?.to_owned();
+        let (git, observed_main) = match self
+            .qualify_publication_send(step, &new_oid, &shutdown)
+            .await
+        {
+            Ok(value) => value,
+            Err(error) => return self.defer_unsent_publication(step, error, &shutdown).await,
+        };
+        if observed_main != step.candidate.base {
+            return self.requalify_moved_publication(step).await;
+        }
+        let scan = match self
+            .scan_integration_range(
+                step,
+                &step.candidate.base,
+                &step.candidate.tree,
+                &new_oid,
+                shutdown.clone(),
+            )
+            .await
+        {
+            Ok(value) => value,
+            Err(error) => return self.defer_unsent_publication(step, error, &shutdown).await,
+        };
+        let Some(scan) = scan else {
+            return self.finish_unsent_forge_scan(step, &shutdown).await;
+        };
+        if !match git.ancestor(&step.candidate.base, &new_oid).await {
+            Ok(value) => value,
+            Err(error) => return self.defer_unsent_publication(step, error, &shutdown).await,
+        } {
+            return self
+                .finish_publication(step, IntegrationOutcome::Unexpected, None, true)
+                .await;
+        }
+        let config = self
+            .inner
+            .store
+            .lock()
+            .await
+            .integration_pr_config(&step.id);
+        let gh = match config {
+            Ok(config) => config,
+            Err(error) => return self.defer_unsent_publication(step, error, &shutdown).await,
+        };
+        let policy = self.secret_policy_snapshot();
+        let repository_id = match crate::publication::task_pr_repository(
+            &gh,
+            &step.transport.endpoint,
+            &step.transport.canonical_checkout,
+            &policy,
+            shutdown.clone(),
+        )
+        .await
+        {
+            Ok(id) => id,
+            Err(_) => return self.settle_forge(step, TaskForgeOutcome::Unreadable).await,
+        };
+        let plan = self
+            .inner
+            .store
+            .lock()
+            .await
+            .integration_pr_plan(&step.id, repository_id);
+        let intent = match plan {
+            Ok(plan) => plan,
+            Err(error) => return self.defer_unsent_publication(step, error, &shutdown).await,
+        };
+        let full_ref = format!("refs/heads/{}", intent.head_ref);
+        match git.branch_tip(&full_ref).await {
+            Ok(tip) if tip.as_deref() == Some(new_oid.as_str()) => {}
+            Ok(_) => return self.settle_forge(step, TaskForgeOutcome::Conflict).await,
+            Err(_) => return self.settle_forge(step, TaskForgeOutcome::Unreadable).await,
+        }
+        let preflight = crate::publication::read_task_pr(
+            &gh,
+            &intent,
+            &step.transport.canonical_checkout,
+            &policy,
+            shutdown.clone(),
+        )
+        .await;
+        let preflight = match preflight {
+            Ok(value) => value,
+            Err(_) => return self.settle_forge(step, TaskForgeOutcome::Unreadable).await,
+        };
+        if matches!(preflight, crate::publication::TaskPrRead::Match(_))
+            || matches!(preflight, crate::publication::TaskPrRead::Conflict)
+            || matches!(
+                (&preflight, &intent.previous),
+                (crate::publication::TaskPrRead::Prior, None)
+                    | (crate::publication::TaskPrRead::Absent, Some(_))
+            )
+        {
+            return self.settle_forge(step, TaskForgeOutcome::Conflict).await;
+        }
+        let forge_intent = TaskForgeIntent::PullRequest {
+            github: gh.clone(),
+            intent: Box::new(intent.clone()),
+        };
+        let sender_boot = boot_id()?;
+        let committed = self.inner.store.lock().await.begin_integration_forge(
+            &step.id,
+            &forge_intent,
+            &observed_main,
+            &scan,
+            &sender_boot,
+            now_ms(),
+        );
+        if let Err(error) = committed {
+            return self.defer_unsent_publication(step, error, &shutdown).await;
+        }
+        self.inner
+            .store
+            .lock()
+            .await
+            .arm_task_integration_sender(&step.id)?;
+        let _ = crate::publication::send_task_pr(
+            &gh,
+            &intent,
+            &step.transport.canonical_checkout,
+            &policy,
+            shutdown.clone(),
+        )
+        .await;
+        let _ = self
+            .inner
+            .store
+            .lock()
+            .await
+            .close_task_integration_sender(&step.id);
+        self.reconcile_pr_forge(step, &gh, &intent, shutdown).await
+    }
+
+    async fn reconcile_pr_forge(
+        &self,
+        step: &TaskIntegrationStep,
+        gh: &eliot_core::api::ProjectGitHubCliView,
+        intent: &eliot_store::TaskPrIntent,
+        shutdown: watch::Receiver<bool>,
+    ) -> Result<()> {
+        let current = self.inner.store.lock().await.integration_step(&step.id)?;
+        let policy = self.secret_policy_snapshot();
+        let read = crate::publication::read_task_pr(
+            gh,
+            intent,
+            &step.transport.canonical_checkout,
+            &policy,
+            shutdown,
+        )
+        .await;
+        let outcome = match read {
+            Ok(crate::publication::TaskPrRead::Match(receipt)) => {
+                TaskForgeOutcome::PrPublished(receipt)
+            }
+            Ok(crate::publication::TaskPrRead::Conflict) => TaskForgeOutcome::Conflict,
+            Ok(crate::publication::TaskPrRead::Prior)
+            | Ok(crate::publication::TaskPrRead::Absent)
+                if !current.sender_started =>
+            {
+                TaskForgeOutcome::NotSent
+            }
+            Ok(crate::publication::TaskPrRead::Prior)
+            | Ok(crate::publication::TaskPrRead::Absent) => TaskForgeOutcome::Unknown,
+            Err(_) => TaskForgeOutcome::Unreadable,
+        };
+        self.settle_forge(&current, outcome).await
+    }
+
+    async fn requalify_moved_publication(&self, step: &TaskIntegrationStep) -> Result<()> {
+        let events = self
+            .inner
+            .store
+            .lock()
+            .await
+            .requalify_unpublished_integration(&step.id, "integration_origin_changed", now_ms())?;
+        self.publish_locked(&events);
+        self.cleanup_publication_view(&step.id);
+        Ok(())
+    }
+
+    async fn finish_unsent_forge_scan(
+        &self,
+        step: &TaskIntegrationStep,
+        shutdown: &watch::Receiver<bool>,
+    ) -> Result<()> {
+        if *shutdown.borrow() {
+            return Ok(());
+        }
+        self.finish_publication(step, IntegrationOutcome::Unexpected, None, true)
+            .await
+    }
+
+    async fn settle_forge(
+        &self,
+        step: &TaskIntegrationStep,
+        outcome: TaskForgeOutcome,
+    ) -> Result<()> {
+        let retain_view = matches!(
+            &outcome,
+            TaskForgeOutcome::Unknown | TaskForgeOutcome::Unreadable | TaskForgeOutcome::Conflict
+        );
+        let events =
+            self.inner
+                .store
+                .lock()
+                .await
+                .settle_integration_forge(&step.id, outcome, now_ms())?;
+        let settled = !events.is_empty();
+        self.publish_locked(&events);
+        if settled && !retain_view {
+            self.cleanup_publication_view(&step.id);
+        }
+        Ok(())
     }
 
     async fn qualify_publication_send(
@@ -818,6 +1241,7 @@ fn publication_wait_reason(error: &Error) -> &'static str {
         Some("publication.admission.owner_gate") => "integration_owner_gate",
         Some("publication.admission.workflow") => "integration_workflow_changed",
         Some("publication.hardened.target") => "integration_hardened_target",
+        Some("publication.hardened.forge_steps") => "integration_hardened_forge_steps",
         Some("publication.hardened.credential") => "integration_hardened_credential",
         Some("publication.hardened.scope") => "integration_hardened_scope",
         Some("publication.hardened.os") => "integration_hardened_os",
