@@ -43,7 +43,7 @@ mod runtime {
     const REVISION_BOUNDARY_WAIT_MS: i64 = 30_000;
 
     const TASK_CLAIM_EXPIRATIONS: &str = "
-        SELECT i.scope_json, i.op_id, MAX(a.deadline_ms, COALESCE(CASE WHEN json_valid(i.reason)
+        SELECT i.scope_json, i.task_id, i.op_id, MAX(a.deadline_ms, COALESCE(CASE WHEN json_valid(i.reason)
             THEN json_extract(i.reason,'$.wait.expire_at_ms') END, 0)) AS deadline
         FROM tasks t
         JOIN task_attempts a ON a.task_id=t.id AND a.gen=t.gen AND a.attempt_id=t.current_attempt_id
@@ -56,7 +56,7 @@ mod runtime {
 
     const TASK_RUNTIME_DISPATCH: &str = "
         WITH dispatch AS (
-          SELECT i.scope_json, i.op_id, i.created_at,
+          SELECT i.scope_json, i.task_id, i.op_id, i.created_at,
                  COALESCE(CASE WHEN json_valid(i.reason)
                      THEN json_extract(i.reason,'$.wait.retry_at_ms') END, CASE
                     WHEN i.kind='revision_changed' AND i.state<>'applied'
@@ -73,7 +73,8 @@ mod runtime {
           JOIN tasks t ON t.id=i.task_id
           JOIN task_attempts a ON a.task_id=i.task_id AND a.gen=i.gen AND a.attempt_id=i.attempt_id
           JOIN task_attempt_custody c ON c.task_id=i.task_id AND c.gen=i.gen AND c.attempt_id=i.attempt_id
-          WHERE i.attempt_id NOT IN (SELECT value FROM json_each(?2)) AND (
+          WHERE (?3 IS NULL OR i.task_id=?3)
+          AND i.task_id NOT IN (SELECT value FROM json_each(?2)) AND (
             i.kind IN ('start','stop') AND i.state='planned'
             OR (i.kind='stop' AND i.state IN ('sending','unknown') AND
                 CASE WHEN json_valid(i.reason) THEN json_extract(i.reason,'$.reason')
@@ -355,33 +356,24 @@ mod runtime {
             load_task_runtime_intent_on(&self.connection, scope)
         }
 
-        pub fn pending_task_runtime_intents(
+        pub fn next_task_runtime_intent(
             &self,
-            limit: usize,
+            task_id: &str,
             now: i64,
-            in_flight: &std::collections::HashSet<String>,
-        ) -> Result<Vec<CommandScope>> {
+        ) -> Result<Option<CommandScope>> {
             self.ensure_committed_reads()?;
-            if limit == 0 || limit > MAX_PAGE_ENTRIES {
-                return Err(Error::invalid_field("limit", "Task runtime page size"));
-            }
-            let excluded = encode_runtime_json(in_flight)?;
-            let mut statement = self
+            let scope: Option<String> = self
                 .connection
                 .prepare_cached(&format!(
                     "{TASK_RUNTIME_DISPATCH}
                  SELECT scope_json FROM dispatch WHERE deadline<=?1
-                 ORDER BY priority,deadline,created_at,op_id LIMIT ?3",
+                 ORDER BY priority,deadline,created_at,op_id LIMIT 1",
                 ))
-                .map_err(sql_error)?;
-            let scopes = statement
-                .query_map(params![now, excluded, limit as i64], |row| {
-                    row.get::<_, String>(0)
-                })
                 .map_err(sql_error)?
-                .collect::<rusqlite::Result<Vec<_>>>()
+                .query_row(params![now, "[]", task_id], |row| row.get(0))
+                .optional()
                 .map_err(sql_error)?;
-            scopes.iter().map(|raw| decode_runtime_json(raw)).collect()
+            scope.as_deref().map(decode_runtime_json).transpose()
         }
 
         /// Commit a revision.changed dispatch only while the current Attempt
@@ -1716,30 +1708,23 @@ mod runtime {
         })
         }
 
-        pub fn due_task_claim_expirations(
+        pub fn due_task_claim_expiration(
             &self,
+            task_id: &str,
             now: i64,
-            limit: usize,
-        ) -> Result<Vec<CommandScope>> {
+        ) -> Result<Option<CommandScope>> {
             self.ensure_committed_reads()?;
-            if limit == 0 || limit > MAX_PAGE_ENTRIES {
-                return Err(Error::invalid_field("limit", "Task expiry page size"));
-            }
-            let mut statement = self
+            let scope: Option<String> = self
                 .connection
                 .prepare_cached(&format!(
                     "SELECT scope_json FROM ({TASK_CLAIM_EXPIRATIONS})
-                 WHERE deadline<=?1 ORDER BY deadline,op_id LIMIT ?2"
+                 WHERE deadline<=?1 AND task_id=?2"
                 ))
+                .map_err(sql_error)?
+                .query_row(params![now, task_id], |row| row.get(0))
+                .optional()
                 .map_err(sql_error)?;
-            let rows = statement
-                .query_map(params![now, limit as i64], |row| row.get::<_, String>(0))
-                .map_err(sql_error)?;
-            rows.map(|row| {
-                let raw = row.map_err(sql_error)?;
-                decode_runtime_json(&raw)
-            })
-            .collect()
+            scope.as_deref().map(decode_runtime_json).transpose()
         }
 
         pub fn expire_task_claim(
@@ -1824,31 +1809,76 @@ mod runtime {
         })
         }
 
-        pub fn next_task_scheduler_deadline(
+        /// Rebuild the controller's queue from committed facts, including pending
+        /// work with a future deadline. Shared wakes only need the ready set.
+        pub fn task_controller_keys(&self, now: i64, ready_only: bool) -> Result<Vec<String>> {
+            self.ensure_committed_reads()?;
+            let ready = "SELECT id AS task_id FROM tasks WHERE status='ready' AND mode='direct'";
+            let sql = if ready_only {
+                format!("{ready} ORDER BY task_id")
+            } else {
+                format!(
+                    "{TASK_RUNTIME_DISPATCH}
+                     {ready}
+                     UNION SELECT task_id FROM ({TASK_CLAIM_EXPIRATIONS})
+                     UNION SELECT task_id FROM dispatch
+                     UNION SELECT task_id FROM ({TASK_WORKSPACE_ARCHIVES})
+                     ORDER BY task_id"
+                )
+            };
+            let mut statement = self.connection.prepare_cached(&sql).map_err(sql_error)?;
+            let mut rows = if ready_only {
+                statement.query([])
+            } else {
+                statement.query(params![now, "[]", Option::<&str>::None])
+            }
+            .map_err(sql_error)?;
+            let mut keys = Vec::new();
+            while let Some(row) = rows.next().map_err(sql_error)? {
+                keys.push(row.get(0).map_err(sql_error)?);
+            }
+            Ok(keys)
+        }
+
+        pub fn next_task_controller_deadline(
             &self,
             now: i64,
             in_flight: &std::collections::HashSet<String>,
+            queued_or_deferred: &std::collections::HashSet<String>,
             dispatch_capacity: bool,
-        ) -> Result<Option<i64>> {
+        ) -> Result<Option<(String, i64)>> {
             self.ensure_committed_reads()?;
-            let excluded = encode_runtime_json(in_flight)?;
-            self.connection.query_row(
-                &format!("{TASK_RUNTIME_DISPATCH}
-                    SELECT MIN(deadline) FROM (
-                        SELECT deadline FROM ({TASK_CLAIM_EXPIRATIONS})
-                        UNION ALL
-                        SELECT json_extract(b.value,'$.retry_at_ms') FROM tasks t
+            self.connection.prepare_cached(
+                &format!("{TASK_RUNTIME_DISPATCH},
+                    claim_waits AS (
+                        SELECT t.id AS task_id,r.created_at,b.value AS blocker FROM tasks t
                         JOIN task_admissions r ON r.id=(SELECT id FROM task_admissions
                           WHERE task_id=t.id AND method='task.claim' ORDER BY created_at DESC,id DESC LIMIT 1)
                         JOIN json_each(r.receipt,'$.claim_blockers') b
-                        WHERE t.status='ready' AND json_extract(r.receipt,'$.task.rev')=t.rev
-                          AND json_extract(b.value,'$.retry_at_ms')>r.created_at
-                        UNION ALL SELECT deadline FROM dispatch WHERE ?3
-                        UNION ALL SELECT deadline FROM ({TASK_WORKSPACE_ARCHIVES})
-                    )"),
-                params![now, excluded, dispatch_capacity],
-                |row| row.get(0),
-            ).map_err(sql_error)
+                        WHERE t.status='ready' AND t.mode='direct'
+                          AND json_extract(r.receipt,'$.task.rev')=t.rev
+                    ),
+                    deadlines AS (
+                        SELECT task_id,deadline FROM ({TASK_CLAIM_EXPIRATIONS})
+                        UNION ALL SELECT task_id,json_extract(blocker,'$.retry_at_ms') FROM claim_waits
+                          WHERE json_extract(blocker,'$.retry_at_ms')>created_at
+                        UNION ALL SELECT w.task_id,COALESCE(h.retry_after,h.next_probe_at)
+                          FROM claim_waits w
+                          JOIN json_each(w.blocker,'$.blocking_ids') ids
+                          JOIN provider_holds h ON h.scope=ids.value
+                          WHERE json_extract(w.blocker,'$.reason')='hold' AND h.state='held'
+                            AND COALESCE(h.retry_after,h.next_probe_at)>w.created_at
+                        UNION ALL SELECT task_id,deadline FROM dispatch WHERE ?4
+                        UNION ALL SELECT task_id,deadline FROM ({TASK_WORKSPACE_ARCHIVES})
+                    )
+                    SELECT task_id,deadline FROM deadlines
+                    WHERE task_id NOT IN (SELECT value FROM json_each(?5))
+                    ORDER BY deadline,task_id LIMIT 1")
+            ).map_err(sql_error)?.query_row(
+                params![now, encode_runtime_json(in_flight)?, Option::<&str>::None,
+                    dispatch_capacity, encode_runtime_json(queued_or_deferred)?],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            ).optional().map_err(sql_error)
         }
     }
 
@@ -2337,6 +2367,7 @@ mod workspaces {
 
         pub fn pending_task_workspace_archives(
             &self,
+            task_id: &str,
             now: i64,
             limit: usize,
         ) -> Result<Vec<CommandScope>> {
@@ -2345,10 +2376,10 @@ mod workspaces {
                 .connection
                 .prepare_cached(&format!(
                     "SELECT scope_json FROM ({TASK_WORKSPACE_ARCHIVES})
-                 WHERE deadline<=?1 ORDER BY deadline,task_id,gen LIMIT ?2"
+                 WHERE deadline<=?1 AND task_id=?2 ORDER BY deadline,gen LIMIT ?3"
                 ))
                 .map_err(sql_error)?
-                .query_map(params![now, workspace_page_size(limit)?], |row| {
+                .query_map(params![now, task_id, workspace_page_size(limit)?], |row| {
                     row.get::<_, String>(0)
                 })
                 .map_err(sql_error)?
@@ -3442,33 +3473,22 @@ impl Store {
 
     /// Return ready direct Tasks, including historical rows with a blank
     /// project binding so they receive a durable Definition blocker.
-    pub fn list_ready_direct_tasks(
-        &self,
-        after: Option<&str>,
-        limit: usize,
-    ) -> Result<Vec<TaskClaimCandidate>> {
-        if !(1..=MAX_PAGE_ENTRIES).contains(&limit) {
-            return Err(Error::invalid_field("limit", "Task scheduler page size"));
-        }
+    pub fn ready_direct_task(&self, task_id: &str) -> Result<Option<TaskClaimCandidate>> {
         self.ensure_committed_reads()?;
-        let mut statement = self
-            .connection
+        self.connection
             .prepare_cached(
                 "SELECT id,project_id,rev FROM tasks
-             WHERE id>?1 AND status='ready' AND mode='direct'
-             ORDER BY id LIMIT ?2",
+                 WHERE id=?1 AND status='ready' AND mode='direct'",
             )
-            .map_err(sql_error)?;
-        let rows = statement
-            .query_map(params![after.unwrap_or(""), limit as i64], |row| {
+            .map_err(sql_error)?
+            .query_row([task_id], |row| {
                 Ok(TaskClaimCandidate {
                     task_id: row.get(0)?,
                     project_id: row.get(1)?,
                     rev: row.get(2)?,
                 })
             })
-            .map_err(sql_error)?;
-        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .optional()
             .map_err(sql_error)
     }
 

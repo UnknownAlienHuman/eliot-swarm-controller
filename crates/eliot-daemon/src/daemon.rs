@@ -838,15 +838,15 @@ async fn spawn_workers(
             }
         },
     ));
-    let task_scheduler_router = router.clone();
+    let task_controller_router = router.clone();
     workers.spawn(crate::daemon::workers::supervise(
-        "task_scheduler",
+        Router::TASK_CONTROLLER,
         worker_reporter.clone(),
         worker_stop.subscribe(),
         move |shutdown: watch::Receiver<bool>| {
-            let router = task_scheduler_router.clone();
+            let router = task_controller_router.clone();
             async move {
-                let result = router.run_task_scheduler(shutdown.clone()).await;
+                let result = router.run_task_controller(shutdown.clone()).await;
                 crate::daemon::workers::from_result(result, &shutdown)
             }
         },
