@@ -149,6 +149,7 @@ fn main() -> ExitCode {
                 "store_schema": eliot_daemon::operator::STORE_SCHEMA_VERSION,
                 "backup_update": true,
                 "update_readiness_v1": true,
+                "container_runtime_protocol": u8::from(cfg!(target_os = "linux")),
             }),
             true,
         );
@@ -346,7 +347,7 @@ fn report_exit(result: Result<u8, Failure>) -> ExitCode {
 
 async fn run_plugin_command(command: PluginCommand, detached_runtime: bool) -> Result<u8, Failure> {
     if detached_runtime {
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         if matches!(command, PluginCommand::Codex) {
             eliot_daemon::run_detached_codex_runtime(eliot_plugin_codex::run_attached_codex)
                 .await
@@ -355,7 +356,7 @@ async fn run_plugin_command(command: PluginCommand, detached_runtime: bool) -> R
         }
         return Err(Failure::new(
             1,
-            "Detached Runtime is only available for Codex on Windows",
+            "Detached Runtime requires Codex on Windows or the supervised Linux image",
         ));
     }
     match command {

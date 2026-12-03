@@ -138,8 +138,12 @@ pub(super) async fn settle_observed_root_exit(
     // NTSTATUS for crash statuses) with the redacted stderr tail is recorded
     // on `agent.lost` below. A killed process has no code; the tail still
     // says what it last reported.
-    let exit =
-        eliot_core::ProcessExit::from_code(status.as_ref().ok().and_then(|status| status.code()));
+    let exit = eliot_core::ProcessExit::from_code(
+        status
+            .as_ref()
+            .ok()
+            .and_then(|status| child.reported_exit_code(*status)),
+    );
     let stderr_tail = stderr.snapshot().text;
     if status.is_ok() {
         let _ = monitoring.sample_generation(agent).await;
