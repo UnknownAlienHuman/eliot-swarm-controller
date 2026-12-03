@@ -475,7 +475,7 @@ stage = 11
 target = "remote-mcp.md"
 take = "только супервизия процесса и туннеля; облачный экран без общего токена"
 why = "cloud_mcp.rs сохраняется по reuse-map (этап 11)"
-src = "reuse-map"
+src = "checked"
 
 [[entry]]
 path = "apps/swarm-desktop/src/ui/settings_ui/usage.rs"
@@ -1264,7 +1264,7 @@ stage = 11
 target = "remote-mcp.md"
 take = "только супервизия процесса и туннеля cloudflared"
 why = "удалённый MCP возвращён (этап 11); reuse-map: оставить супервизию"
-src = "migration"
+src = "checked"
 
 [[entry]]
 path = "crates/eliot-daemon/src/command_guard.rs"
@@ -3637,8 +3637,8 @@ path = "crates/eliot-store/src/remote_managers.rs"
 fate = "rewrite"
 stage = 11
 target = "remote-mcp.md"
-why = "делегированные полномочия и удалённые эндпоинты протокола передачи проекта; Grant живёт в config.toml (config.rs:2519), файл переписывается под принципал remote; этап 11"
-src = "inventory"
+why = "Current remote-manager grants are loaded from config.toml by crates/eliot-daemon/src/config.rs:2564. Adapt the project, membership and transfer authorization checks to the Stage 11 remote principal and Grant in remote-mcp.md."
+src = "checked"
 
 [[entry]]
 path = "crates/eliot-store/src/reparent.rs"
@@ -4152,7 +4152,7 @@ stage = 11
 target = "remote-mcp.md"
 take = "проверка Cloudflare Access и JWT на origin без изменений"
 why = "проверка Access оставляется по reuse-map; удалённый MCP на этапе 11"
-src = "reuse-map"
+src = "checked"
 
 [[entry]]
 path = "plugins/antigravity/src/capabilities.rs"
