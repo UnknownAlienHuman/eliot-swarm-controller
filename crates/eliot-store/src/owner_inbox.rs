@@ -2803,6 +2803,19 @@ fn project_task_owner_waits(
                 detail.push('.');
             }
             projected.detail = Some(detail);
+            if intent_kind.as_deref() == Some("start")
+                && dispatch_state.as_deref() == Some("planned")
+                && let Some(id) = super::coordination::owner_wait_delivery_on(
+                    db,
+                    &format!("task-workspace:{}", row.task_id),
+                )?
+            {
+                let wait = super::task_attempts::task_workspace_owner_wait(row.retry_at_ms);
+                projected.reason.clone_from(&wait.reason);
+                apply_owner_wait(&mut projected, Some(id), wait);
+                items.push(projected);
+                continue;
+            }
             if intent_kind.is_none()
                 && let Some(id) = super::coordination::owner_wait_delivery_on(
                     db,

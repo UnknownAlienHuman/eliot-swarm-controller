@@ -1147,6 +1147,15 @@ mod runtime {
                 {
                     return Ok(Vec::new());
                 }
+                if work == TaskIntentWork::WorkspaceBase
+                    && (kind != "start" || state != "planned"
+                        || load_task_runtime_intent_on(tx, scope)?.is_none_or(|intent| {
+                            intent.attempt.status != AttemptStatus::Starting
+                                || scope.validate_for(&intent.attempt).is_err()
+                        }))
+                {
+                    return Ok(Vec::new());
+                }
                 let mut reason = TaskIntentReason::read(reason)?;
                 let failures = reason.wait.as_ref().map_or(0, |wait| wait.failures);
                 let mut events = Vec::new();
@@ -1200,6 +1209,13 @@ mod runtime {
                     "UPDATE task_runtime_intents SET state=?2,reason=?3,updated_at=?4 WHERE op_id=?1",
                     params![scope.op_id, next_state, encode_runtime_json(&reason)?, now],
                 ).map_err(sql_error)?;
+                if work == TaskIntentWork::WorkspaceBase {
+                    super::super::coordination::sync_owner_wait_tx(
+                        tx, &format!("task-workspace:{}", scope.task),
+                        Some(&task_workspace_owner_wait(Some(retry_at_ms))), now,
+                    )?;
+                    return Ok(events);
+                }
                 if failures != 0 {
                     return Ok(events);
                 }
@@ -2968,6 +2984,9 @@ mod workspaces {
                  WHERE task_id=?1 AND gen=?2 AND attempt_id=?3 AND workspace_json IS NULL",
                 params![scope.task, scope.r#gen, scope.attempt_id, encode_json(input)?, now],
             ))?;
+            super::super::coordination::sync_owner_wait_tx(
+                tx, &format!("task-workspace:{}", scope.task), None, now,
+            )?;
             read_workspace(tx, scope)
         })
         }
@@ -3362,11 +3381,24 @@ pub struct TaskRuntimeIntent {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum TaskIntentWork {
     Dispatch,
+    WorkspaceBase,
     RevisionBoundary,
     Readback,
     RecoverStart,
     ExpireClaim,
     Archive,
+}
+
+pub(super) fn task_workspace_owner_wait(retry_at_ms: Option<i64>) -> core::api::OwnerWait {
+    core::api::OwnerWait {
+        reason: "task_workspace_base_unavailable".into(),
+        next_step: "Swarm will retry the approved origin/main fetch before reserving a Workspace."
+            .into(),
+        next_at_ms: retry_at_ms,
+        owner_action: Some(
+            "Check the Project's approved origin endpoint and its availability.".into(),
+        ),
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -3723,6 +3755,19 @@ pub(crate) fn persist_task_execution_transition_tx(
 ) -> Result<Vec<Event>> {
     let manager_failed = record_manager_exit_tx(tx, transition, now)?;
     super::tasks::apply_task_execution_state_tx(tx, &transition.state, now)?;
+    if transition
+        .state
+        .current_attempt
+        .as_ref()
+        .is_none_or(|attempt| attempt.status != AttemptStatus::Starting)
+    {
+        super::coordination::sync_owner_wait_tx(
+            tx,
+            &format!("task-workspace:{}", transition.state.task_id),
+            None,
+            now,
+        )?;
+    }
     if let Some(attempt) = &transition.state.current_attempt {
         let route_binding = encode_json(&attempt.route_binding)?;
         db!(tx.execute(

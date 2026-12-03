@@ -838,7 +838,7 @@ impl Router {
                 return self
                     .defer_task_intent(
                         &scope,
-                        TaskIntentWork::Readback,
+                        TaskIntentWork::WorkspaceBase,
                         "task.workspace_base_unavailable",
                         &error,
                     )
