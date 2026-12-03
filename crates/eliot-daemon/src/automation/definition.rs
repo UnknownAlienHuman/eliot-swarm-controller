@@ -1,12 +1,13 @@
+use crate::config::{AutomationConfig, ProjectRegistrationConfig};
 use eliot_core::ErrorCode;
 use eliot_core::{
     Error, Event, SubmitCommand,
     api::{
-        CatchUp, CommandSubmitRequest, EmitDefinitionArgs, GitFetchDefinitionArgs,
-        GitIntegrateDefinitionArgs, GitPublishDefinitionArgs, GitPublishTrigger,
-        MAX_MAIL_TEXT_BYTES, MAX_RULE_FILE_BYTES, MailDefinitionArgs, NotifyDefinitionArgs,
-        ProjectCheckPassed, RuleLimit, RuleLimitScope, RunDefinitionArgs, TimerSchedule,
-        VarDefinitionArgs,
+        AssignmentGoal, CatchUp, CommandSubmitRequest, EmitDefinitionArgs,
+        FolderDefinitionCompatibility, GitFetchDefinitionArgs, GitIntegrateDefinitionArgs,
+        GitPublishDefinitionArgs, GitPublishTrigger, MAX_MAIL_TEXT_BYTES, MAX_RULE_FILE_BYTES,
+        MailDefinitionArgs, NotifyDefinitionArgs, ProjectCheckPassed, ProjectPolicyCheck,
+        RuleLimit, RuleLimitScope, RunDefinitionArgs, TimerSchedule, VarDefinitionArgs,
     },
     canonical_json_sha256,
     limits::{MAX_EVENT_BYTES, MAX_TEXT_BYTES},
@@ -21,6 +22,7 @@ use std::{
     borrow::Cow,
     collections::{BTreeMap, HashSet},
     io::Read,
+    path::Path,
 };
 
 // Canonical Agent IDs are `a` plus at most 19 positive-i64 decimal digits.
@@ -283,6 +285,195 @@ struct AssignmentActionDefinition {
     max_busy: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     goal: Option<eliot_core::api::AssignmentGoal>,
+}
+
+pub(crate) struct FolderTaskChecks {
+    pub(crate) revision: i64,
+    pub(crate) required: Vec<(String, ProjectPolicyCheck)>,
+}
+
+/// Classify the configured legacy contract for the later admission switch.
+pub(super) fn folder_compatibility(
+    rules: &[RuleDefinition],
+    config: &AutomationConfig,
+    projects: &[ProjectRegistrationConfig],
+    workflow: &Result<FolderTaskChecks, Error>,
+) -> Vec<FolderDefinitionCompatibility> {
+    rules
+        .iter()
+        .filter_map(|timer| {
+            let Some(ActionDefinition::Agent(AgentActionDefinition::Launch(launch))) =
+                timer.actions.first()
+            else {
+                return None;
+            };
+            let assignment = launch.assignment.as_ref()?;
+            let mut result = FolderDefinitionCompatibility {
+                key: assignment.key.clone(),
+                timer: timer.id.clone(),
+                enabled: timer.enabled,
+                mappings: Vec::new(),
+                blockers: Vec::new(),
+            };
+            if launch.goal.is_some() {
+                result.blockers.push("An inline launch Goal override has no folder Task mapping.".into());
+            }
+            if !Path::new(&assignment.folder).is_absolute() {
+                result.blockers.push("The brief folder must be an absolute path.".into());
+            }
+            if let Some(goal) = &assignment.goal {
+                match goal_check_mapping(goal, &launch.workspace, projects, workflow) {
+                    Ok((check, revision)) => result.mappings.push(format!(
+                        "Goal check argv → required workflow check {check} (revision {revision}) with a frozen CheckRun and committed check outcome.",
+                    )),
+                    Err(reason) => result.blockers.push(reason.into()),
+                }
+            }
+            map_folder_retirement(rules, timer, assignment, &mut result);
+            if config.assignments.get(&assignment.key).is_some_and(|entry| entry.cleanup_on_retire) {
+                result.blockers.push(
+                    "cleanup_on_retire removes build, temp and managed-worktree artifacts after Agent stop; Task Workspace archive has no equivalent cleanup receipt.".into(),
+                );
+            }
+            Some(result)
+        })
+        .collect()
+}
+
+fn goal_check_mapping<'a>(
+    goal: &AssignmentGoal,
+    workspace: &str,
+    projects: &[ProjectRegistrationConfig],
+    workflow: &'a Result<FolderTaskChecks, Error>,
+) -> Result<(&'a str, i64), &'a str> {
+    if goal.validate().is_err() {
+        return Err("The folder Goal check or its bounds are invalid.");
+    }
+    if goal.check_timeout_retry_safe {
+        return Err(
+            "The Goal retries a closed check timeout; Task CheckRun does not preserve that retry policy.",
+        );
+    }
+    let canonical_key = |path: &Path| {
+        std::fs::canonicalize(path)
+            .ok()
+            .map(|canonical| eliot_client::data_dir::path_comparison_key(&canonical))
+    };
+    let workspace = canonical_key(Path::new(workspace))
+        .ok_or("The Goal workspace cannot be resolved to a configured project checkout.")?;
+    let mut matching = projects
+        .iter()
+        .filter(|project| canonical_key(Path::new(&project.path)).as_ref() == Some(&workspace));
+    if matching.next().is_none() || matching.next().is_some() {
+        return Err("The Goal workspace must match exactly one configured project checkout.");
+    }
+    let workflow = workflow.as_ref().map_err(|error| error.message.as_str())?;
+    let mut matching = workflow
+        .required
+        .iter()
+        .filter(|(_, check)| check.argv == goal.check);
+    let (name, check) = match (matching.next(), matching.next()) {
+        (Some((name, check)), None) => (name, check),
+        (None, _) => {
+            return Err(
+                "No required check in the accepted Task workflow matches the Goal check argv.",
+            );
+        }
+        _ => return Err("More than one required Task workflow check matches the Goal check argv."),
+    };
+    if goal
+        .check_timeout_ms
+        .is_some_and(|timeout| timeout != check.fixed_deadline_ms())
+    {
+        return Err(
+            "The explicit Goal check timeout differs from the accepted Task workflow deadline.",
+        );
+    }
+    Ok((name, workflow.revision))
+}
+
+fn map_folder_retirement(
+    rules: &[RuleDefinition],
+    timer: &RuleDefinition,
+    assignment: &AssignmentActionDefinition,
+    result: &mut FolderDefinitionCompatibility,
+) {
+    let launch_id = format!("assignment-{}", assignment.key);
+    let completion_id = format!("{launch_id}.complete");
+    let completion = rules.iter().find(|rule| rule.id == completion_id);
+    let goal_owned = assignment.goal.is_some();
+    let event = if goal_owned {
+        "goal.changed"
+    } else {
+        "turn.completed"
+    };
+    if timer.id != launch_id
+        || !completion.is_some_and(|rule| rule.is_folder_retirement(&launch_id, event))
+    {
+        result.blockers.push(format!(
+            "Expected an enabled {completion_id} rule for {event} that stops the exact generation launched by {launch_id}."
+        ));
+    } else if goal_owned {
+        result.mappings.push(
+            "goal.changed → stop after committed Task done with the matching passed CheckRun, or a committed hold supported by scoped check evidence or task.verdict_recorded. Retirement requires settled Attempt custody.".into(),
+        );
+    } else {
+        result.blockers.push(
+            "turn.completed → stop has no committed Task result requirement. A finished turn cannot authorize Task retirement.".into(),
+        );
+    }
+    for rule in rules {
+        if rule.id != completion_id && rule.can_match_folder_completion(&timer.id) {
+            result.blockers.push(format!(
+                "Rule {} can act on this folder's legacy completion and has no folder Task mapping.",
+                rule.id.escape_default()
+            ));
+        }
+    }
+}
+
+impl RuleDefinition {
+    fn is_folder_retirement(&self, timer: &str, event: &str) -> bool {
+        self.enabled
+            && self.trigger.event.as_deref() == Some(event)
+            && self.limit.is_none()
+            && self.once_per.is_none()
+            && !self.allow_self
+            && self.trigger.matches.len() == 1
+            && matches!(
+                self.trigger.matches.get("event.cause.rule").and_then(Value::as_str),
+                Some(cause) if cause == timer
+            )
+            && matches!(
+                self.actions.as_slice(),
+                [ActionDefinition::Agent(AgentActionDefinition::Stop(stop))]
+                    if stop.target.as_str() == Some("${event.agent}")
+                        && stop.expected_generation.as_str() == Some("${event.generation}")
+            )
+    }
+
+    fn can_match_folder_completion(&self, timer: &str) -> bool {
+        if !self.enabled
+            || !matches!(
+                self.trigger.event.as_deref(),
+                Some("goal.changed" | "turn.completed")
+            )
+        {
+            return false;
+        }
+        let cause = Value::String(timer.to_owned());
+        // Other predicates can depend on values known only after launching an
+        // Agent. Only rule-cause predicates that exclude this timer are proof.
+        let allows_cause = |group: &MatchGroup| {
+            group.iter().all(|(path, matcher)| {
+                !matches!(path.as_str(), "event.cause.rule" | "cause.rule")
+                    || matcher.matches(Some(&cause))
+            })
+        };
+        allows_cause(&self.trigger.compiled_matches)
+            && (self.trigger.compiled_any_of.is_empty()
+                || self.trigger.compiled_any_of.iter().any(allows_cause))
+    }
 }
 
 #[derive(schemars::JsonSchema, Clone, Debug, Serialize, Deserialize)]

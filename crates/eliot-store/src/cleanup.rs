@@ -591,6 +591,26 @@ impl Store {
             if same_known_custody(&existing, &artifact) {
                 return commit_transaction(tx, &self.write_faulted);
             }
+            if let Some(workspace) = superseding_workspace(&tx, &existing, &artifact)? {
+                require_daemon_custody_room(&tx, agent_num, artifact.generation)?;
+                artifact.id.clone_from(&existing.id);
+                tx.execute(
+                    "UPDATE artifacts SET generation=?1,body=?2 WHERE id=?3",
+                    params![artifact.generation, encode_json(&artifact)?, artifact.id],
+                )
+                .map_err(sql_error)?;
+                super::insert_daemon_event(
+                    &tx,
+                    workspace.updated_at,
+                    "artifact.custody_rebound",
+                    "cleanup",
+                    Some(agent_num),
+                    Some(artifact.generation),
+                    json!({"artifact_id":artifact.id,"previous_generation":existing.generation,
+                        "workspace_start_command":workspace.start_command_id}),
+                )?;
+                return commit_transaction(tx, &self.write_faulted);
+            }
             if existing.kind == ArtifactKind::Branch
                 && artifact.kind == ArtifactKind::Branch
                 && existing.agent == artifact.agent
@@ -863,12 +883,28 @@ impl Store {
                 .connection
                 .prepare(
                     "SELECT body, seq, agent, generation FROM artifacts
-                     WHERE seq > ?1 AND seq <= ?2 ORDER BY seq ASC LIMIT ?3",
+                     WHERE seq > ?1 AND seq <= ?2
+                       AND CASE
+                         WHEN NOT json_valid(body) THEN 0
+                         WHEN ?4 AND json_extract(body,'$.kind')='native_session' THEN 0
+                         WHEN ?4 AND json_extract(body,'$.kind')='other'
+                           AND json_extract(body,'$.purpose')='Swarm chat directory' THEN 1
+                         WHEN json_extract(body,'$.kind')='worktree' THEN 1
+                         WHEN json_extract(body,'$.kind') IN ('branch','native_session') THEN 2
+                         ELSE 0
+                       END=?5
+                     ORDER BY seq ASC LIMIT ?3",
                 )
                 .map_err(sql_error)?;
             let rows = statement
                 .query_map(
-                    params![after_seq.unwrap_or(0), snapshot, (remaining + 1) as i64],
+                    params![
+                        after_seq.unwrap_or(0),
+                        snapshot,
+                        (remaining + 1) as i64,
+                        bulk,
+                        rank
+                    ],
                     |row| {
                         Ok((
                             row.get::<_, String>(0)?,
@@ -1497,6 +1533,16 @@ impl Store {
         plan: &CleanupPlan,
         now: i64,
     ) -> Result<()> {
+        self.retain_cleanup_plan_page(principal, plan, None, now)
+    }
+
+    pub fn retain_cleanup_plan_page(
+        &mut self,
+        principal: &str,
+        plan: &CleanupPlan,
+        listing: Option<&str>,
+        now: i64,
+    ) -> Result<()> {
         self.ensure_writer_healthy()?;
         if plan.items.len() > MAX_CLEANUP_ITEMS {
             return Err(Error::new(ErrorCode::Invalid, "cleanup plan exceeds bound"));
@@ -1525,12 +1571,17 @@ impl Store {
             }
         }
         let assignment_binding = project_assignment::coordination_binding(&tx, principal)?;
+        let mut body = serde_json::to_value(plan)
+            .map_err(|_| Error::new(ErrorCode::Internal, "cleanup plan cannot encode"))?;
+        if let Some(listing) = listing {
+            body["listing"] = json!(listing);
+        }
         tx.execute(
             "INSERT INTO cleanup_plans(id,principal,body,assignment_binding) VALUES (?1,?2,?3,?4)",
             params![
                 plan.plan_id,
                 principal,
-                encode_json(plan)?,
+                encode_json(&body)?,
                 assignment_binding
             ],
         )
@@ -1558,6 +1609,50 @@ impl Store {
         }
         serde_json::from_str(&body)
             .map_err(|_| Error::new(ErrorCode::SourceIntegrity, "invalid cleanup plan row"))
+    }
+
+    // Keep each persisted page bounded and carry over only the explicit
+    // selection when the Owner or Agent applies across the same listing.
+    fn cleanup_listing_selection(
+        &self,
+        principal: &str,
+        plan: &CleanupPlan,
+        selected: &[String],
+    ) -> Result<Vec<CleanupCandidate>> {
+        let mut candidates: BTreeMap<String, CleanupCandidate> = plan
+            .items
+            .iter()
+            .filter(|item| selected.contains(&item.artifact.id))
+            .map(|item| (item.artifact.id.clone(), item.clone()))
+            .collect();
+        let mut stmt = self.connection.prepare_cached(
+            "SELECT item.value FROM cleanup_plans base JOIN cleanup_plans page
+              ON page.principal=base.principal AND page.assignment_binding IS base.assignment_binding
+              AND json_extract(page.body,'$.listing')=json_extract(base.body,'$.listing')
+             CROSS JOIN json_each(page.body,'$.items') item
+             WHERE base.id=?1 AND base.principal=?2 AND page.id<>base.id AND page.apply_id IS NULL
+               AND json_extract(item.value,'$.artifact.id') IN (SELECT value FROM json_each(?3))
+             ORDER BY page.rowid DESC",
+        ).map_err(sql_error)?;
+        let mut rows = stmt
+            .query(params![plan.plan_id, principal, encode_json(&selected)?])
+            .map_err(sql_error)?;
+        while candidates.len() < selected.len() {
+            let Some(row) = rows.next().map_err(sql_error)? else {
+                break;
+            };
+            let raw: String = row.get(0).map_err(sql_error)?;
+            let candidate: CleanupCandidate = serde_json::from_str(&raw)
+                .map_err(|_| Error::new(ErrorCode::SourceIntegrity, "invalid cleanup candidate"))?;
+            candidates
+                .entry(candidate.artifact.id.clone())
+                .or_insert(candidate);
+        }
+        selected.iter().map(|id| {
+            candidates.remove(id).filter(|candidate| candidate.verdict == "safe").ok_or_else(|| {
+                Error::new(ErrorCode::Invalid, "cleanup selection names an artifact that is not a safe candidate of the plan")
+            })
+        }).collect()
     }
 
     /// Persist unknown outcomes before any external effect. A consumed plan cannot
@@ -1626,8 +1721,9 @@ impl Store {
             }
             return Ok((plan, response, None));
         }
-        let plan = self.cleanup_plan(principal, &request.plan_id)?;
+        let mut plan = self.cleanup_plan(principal, &request.plan_id)?;
         validate_id_age(&request.id, now)?;
+        let mut selected_plan = None;
         if let Some(selected) = &request.artifacts
             && selected.iter().any(|id| {
                 !plan
@@ -1636,10 +1732,8 @@ impl Store {
                     .any(|item| item.verdict == "safe" && item.artifact.id == *id)
             })
         {
-            return Err(Error::new(
-                ErrorCode::Invalid,
-                "cleanup selection names an artifact that is not a safe candidate of the plan",
-            ));
+            plan.items = self.cleanup_listing_selection(principal, &plan, selected)?;
+            selected_plan = Some(encode_json(&plan)?);
         }
         let attempted =
             |item: &CleanupCandidate| item.verdict == "safe" && request.selects(&item.artifact.id);
@@ -1695,8 +1789,8 @@ impl Store {
         }
         let changed = tx
             .execute(
-                "UPDATE cleanup_plans SET apply_id=?1 WHERE id=?2 AND apply_id IS NULL",
-                params![request.id, request.plan_id],
+                "UPDATE cleanup_plans SET apply_id=?1,body=COALESCE(?3,body) WHERE id=?2 AND apply_id IS NULL",
+                params![request.id, request.plan_id, selected_plan],
             )
             .map_err(sql_error)?;
         if changed != 1 {
@@ -2135,6 +2229,61 @@ fn same_known_custody(existing: &ArtifactView, artifact: &ArtifactView) -> bool 
                     "frozen CARGO_TARGET_DIR" | "frozen profile scratch"
                 )))
         && existing.identity == artifact.identity
+}
+
+fn superseding_workspace(
+    tx: &Transaction<'_>,
+    existing: &ArtifactView,
+    artifact: &ArtifactView,
+) -> Result<Option<core::WorkspacePreparation>> {
+    if !matches!(artifact.kind, ArtifactKind::Worktree | ArtifactKind::Branch)
+        || existing.kind != artifact.kind
+        || existing.agent != artifact.agent
+        || existing.generation >= artifact.generation
+        || existing.state != "registered"
+        || artifact.state != "registered"
+        || existing.purpose != artifact.purpose
+        || (artifact.kind == ArtifactKind::Worktree && existing.identity != artifact.identity)
+    {
+        return Ok(None);
+    }
+    let (Some(previous), Some(current)) = (&existing.git, &artifact.git) else {
+        return Ok(None);
+    };
+    if cleanup_path(&previous.worktree) != cleanup_path(&current.worktree)
+        || cleanup_path(&previous.repo) != cleanup_path(&current.repo)
+        || cleanup_path(&previous.common) != cleanup_path(&current.common)
+        || previous.branch != current.branch
+        || cleanup_path(&previous.admin) != cleanup_path(&current.admin)
+        || previous.admin_identity != current.admin_identity
+    {
+        return Ok(None);
+    }
+    let Some(workspace) = workspace::load_workspace_by_path(tx, &current.worktree)? else {
+        return Ok(None);
+    };
+    if workspace.agent != artifact.agent
+        || workspace.target_generation != artifact.generation
+        || !matches!(
+            workspace.phase,
+            core::WorkspacePhase::Ready | core::WorkspacePhase::Failed
+        )
+        || cleanup_path(&workspace.repo_path) != cleanup_path(&current.repo)
+        || cleanup_path(&workspace.repo_common_dir) != cleanup_path(&current.common)
+        || workspace.requested_branch != current.branch
+    {
+        return Ok(None);
+    }
+    let agent_num = parse_agent_id(&artifact.agent)?;
+    let mut prior = workspace.clone();
+    prior.target_generation = existing.generation;
+    prior.outcome = None;
+    if workspace::workspace_removal_fence_tx(tx, agent_num, &workspace)?.is_some()
+        || workspace::workspace_removal_fence_tx(tx, agent_num, &prior)?.is_some()
+    {
+        return Ok(None);
+    }
+    Ok(Some(workspace))
 }
 
 fn require_daemon_custody_room(connection: &Connection, agent: i64, generation: i64) -> Result<()> {

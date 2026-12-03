@@ -450,13 +450,13 @@ impl OwnedRootWalk {
                 }
                 continue;
             };
-            remaining -= 1;
             let path = directory.path.join(entry.file_name());
             if !entry.file_type().is_ok_and(|kind| kind.is_dir())
                 || validate_cleanup_path(&path).is_err()
             {
                 continue;
             }
+            remaining -= 1;
             let modified = directory
                 .entry_metadata(&entry)
                 .ok()

@@ -7,7 +7,7 @@ use eliot_core::api::{
 use eliot_core::{
     AnalysisSubject, AttemptRole, AttemptStatus, BudgetCharge, CommandScope, NativeWorkEvidence,
     RouteIndependence, TaskAttempt, TaskExecutionEvent,
-    api::{RouteQualificationBinding, RouteQualificationStatus, TaskStatus, WorkflowDefinition},
+    api::{RouteQualificationBinding, TaskStatus, WorkflowDefinition},
 };
 
 #[derive(Serialize, Deserialize)]
@@ -356,8 +356,6 @@ impl Store {
                 |row| row.get(0),
             )
             .map_err(sql_error)?;
-        let project = crate::projects::project_registration_tx(tx, &project_id)?
-            .ok_or_else(|| Error::new(ErrorCode::NotFound, "Task Project is not registered"))?;
         let routes = definitions::routes(tx)?;
         let workflow = task_verdict_workflow(tx, &subject.task_id)?;
         let author_family = analysis_author_family_on(tx, &executor.route_binding)?;
@@ -376,25 +374,13 @@ impl Store {
             }) else {
                 continue;
             };
-            if choice.binding.routes_rev != routes.routes_rev
-                || route.harness != choice.binding.harness
-                || route.model != choice.binding.model
-                || route.account != choice.binding.account_id
-                || choice.independence
-                    != RouteIndependence::compare(
-                        &executor.route_binding.model,
-                        author_family.as_deref(),
-                        &route.model,
-                        &route.family,
-                    )
-                || (!project.profiles.is_empty()
-                    && !project
-                        .profiles
-                        .iter()
-                        .any(|profile| profile == route.qualification_profile()))
-                || !choice.qualification.target.matches_route(route)
-                || definitions::check_route_qualification(tx, &choice.qualification)?
-                    != RouteQualificationStatus::Qualified
+            if choice.independence
+                != RouteIndependence::compare(
+                    &executor.route_binding.model,
+                    author_family.as_deref(),
+                    &route.model,
+                    &route.family,
+                )
             {
                 continue;
             }
@@ -406,7 +392,16 @@ impl Store {
                 attempt_id: attempt_id.to_owned(),
             };
             scope.validate()?;
-            if super::task_account_blocker_on(tx, &choice.binding, Some(&scope))?.is_some() {
+            if super::role_route_admission_blocker_on(
+                tx,
+                &project_id,
+                &choice.binding,
+                &choice.qualification,
+                usd_left.is_some(),
+                Some(&scope),
+            )?
+            .is_some()
+            {
                 continue;
             }
             selected = Some(choice);
@@ -436,17 +431,12 @@ impl Store {
             native_work: NativeWorkEvidence::NotObserved,
             independence: Some(choice.independence),
         };
-        let transition = reduce_task_execution(
-            &state,
-            &TaskExecutionEvent::AssignAnalyst {
-                attempt,
-                start_op_id: start_op_id.to_owned(),
-            },
-        )?;
-        let mut events = super::persist_task_execution_transition_tx(
+        let mut events = super::admit_auxiliary_attempt_tx(
             tx,
-            &transition,
-            Some(&choice.qualification),
+            &state,
+            attempt,
+            start_op_id,
+            &choice.qualification,
             now,
         )?;
         let changed = db!(tx.execute(
