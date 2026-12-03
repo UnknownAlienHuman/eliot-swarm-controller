@@ -1929,9 +1929,12 @@ pub(super) fn append_task_pending_tx(
     );
     let mut pending: Vec<Value> = decode(&raw)?;
     pending.push(value.clone());
+    let edit_id = value["id"]
+        .as_str()
+        .filter(|_| value["kind"].as_str() == Some("edit"));
     db!(tx.execute(
-        "UPDATE tasks SET pending=?2,updated_at=?3 WHERE id=?1",
-        params![task, encode_json(&pending)?, now],
+        "UPDATE tasks SET pending=?2,updated_at=?3,pending_edit_id=COALESCE(?4,pending_edit_id) WHERE id=?1",
+        params![task, encode_json(&pending)?, now, edit_id],
     ));
     Ok(())
 }

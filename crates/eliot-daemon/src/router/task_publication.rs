@@ -220,7 +220,12 @@ impl Router {
             Err(_) if *shutdown.borrow() => Ok(()),
             Err(error)
                 if publication_preflight_wait(&error)
-                    || error.code == ErrorCode::SecretInConfig =>
+                    || matches!(
+                        error.code,
+                        ErrorCode::SecretInConfig
+                            | ErrorCode::UnsafeDataDir
+                            | ErrorCode::UnsafePrivateFile
+                    ) =>
             {
                 self.finish_publication(step, IntegrationOutcome::Unexpected, None, true)
                     .await

@@ -238,6 +238,12 @@ impl PublicationGit {
                 commit_date: None,
             },
         };
+        let dir = checkout.view.join(".git");
+        // Git's ordinary mkdir inherits access. The alternates writer
+        // requires a directory created with Eliot's private ACL/mode.
+        for path in [dir.clone(), dir.join("objects"), dir.join("objects/info")] {
+            create_private_directory_new(&path)?;
+        }
         let template = format!(
             "--template={}",
             git_path_argument(&checkout.process.environment.template)?
@@ -250,7 +256,6 @@ impl PublicationGit {
         checkout
             .require_success(&["init", "--quiet", &template, object_format])
             .await?;
-        let dir = checkout.view.join(".git");
         let objects = self
             .process
             .binding

@@ -4587,10 +4587,6 @@ impl Store {
                         &json!({"kind":"edit","id":request.id}),
                         now,
                     )?;
-                    db!(tx.execute(
-                        "UPDATE tasks SET pending_edit_id=?2 WHERE id=?1",
-                        params![request.task_id, request.id],
-                    ));
                     return Ok(TaskMutationResponse {
                         id: request.id.clone(),
                         task_id: request.task_id.clone(),
