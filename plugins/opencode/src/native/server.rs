@@ -124,9 +124,8 @@ pub const SWARM_MCP_SERVER_NAME: &str = eliot_plugin::native_cli::WORKER_SWARM_M
 /// The generated per-Agent config: the frozen profile model when one was
 /// requested, otherwise no `model` key so the configured native default
 /// applies. The Agent-scoped swarm MCP server (below). On the cloud path there are no
-/// providers or credentials in this document: the Agent runs the server
-/// defaults, and the selected native credential arrives through the pre-serve
-/// auth transfer into the isolated store, never through this document. On the
+/// providers or credentials in this document: OpenCode resolves login from
+/// the selected native store and provider environment. On the
 /// local-provider path the typed provider renders the installed
 /// native schema (`providers`, `package`, `settings`, model limits)
 /// with `{env:NAME}` references only, so key values stay runtime-only;
@@ -349,8 +348,7 @@ pub struct ServerLaunch {
 /// Launch of a short-lived archive reader server: the same owned `serve`
 /// lifecycle on the exact retained per-Agent store, with a minimal
 /// per-reader config (no model turn, no inference, no MCP server, no
-/// context-hook plugin, no skill copy). Credentials already live in the
-/// retained store from the Agent's own launches, so no auth transfer runs.
+/// context-hook plugin, no skill copy).
 pub struct ArchiveServerLaunch {
     pub program: OsString,
     pub workspace: PathBuf,

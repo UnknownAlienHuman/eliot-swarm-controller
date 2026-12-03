@@ -91,9 +91,7 @@ const DAEMON_START_TIMEOUT: std::time::Duration = std::time::Duration::from_secs
 /// daemon's 25 s reader deadline; cancellation kills the helper and never replays.
 const ARCHIVE_ENVELOPE: std::time::Duration = std::time::Duration::from_secs(18);
 
-/// Spawn/readiness share of the archive envelope: the retained store is
-/// already warm and no auth transfer runs, so readiness needs no credential
-/// import time.
+/// Spawn/readiness share of the archive envelope for the retained store.
 const ARCHIVE_SPAWN_BUDGET: std::time::Duration = std::time::Duration::from_secs(12);
 
 /// Clamp one start-phase budget to the dispatch envelope: the phase gets its
@@ -129,11 +127,8 @@ fn create_deadline(cutoff: Instant) -> Instant {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum StartPhase {
     Admission,
-    /// Credential transfer, serve spawn, or serve readiness: no HTTP write
-    /// has run and no server is necessarily up. The transfer may already
-    /// have touched the isolated credential store, so an uncertain transfer
-    /// outcome (code `unknown`) is not proven-no-effect even though no
-    /// native session or prompt exists.
+    /// Selected login readback, serve spawn, or serve readiness, before
+    /// native session creation.
     Spawn,
     /// Event subscription: read-only, before session create.
     Subscribe,
@@ -178,7 +173,7 @@ struct PhaseFailure {
 /// endpoints, or native text in the persisted outcome.
 impl StartPhase {
     /// Stable pre-session location for failed-start outcome values:
-    /// `plugin.opencode.start.<phase>`. The credential transfer shares the
+    /// `plugin.opencode.start.<phase>`. Login readback shares the
     /// `spawn` phase but reports its own `auth_list` step in the reason.
     fn as_str(self) -> &'static str {
         match self {
