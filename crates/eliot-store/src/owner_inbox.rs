@@ -2520,8 +2520,13 @@ fn project_task_owner_waits(
             let intent_kind = row.intent_kind.as_ref().and_then(task_wait_label);
             let dispatch_state = row.dispatch_state.as_ref().and_then(task_wait_label);
             let outcome_unknown = dispatch_state.as_deref() == Some("unknown");
-            let reason = if let Some(kind) = intent_kind.as_deref().filter(|_| outcome_unknown) {
-                format!("task_{kind}_unknown")
+            let reason = if let Some(kind) = intent_kind.as_deref() {
+                let state = if outcome_unknown {
+                    "unknown"
+                } else {
+                    "blocked"
+                };
+                format!("task_{kind}_{state}")
             } else if let Some(claim_reason) = &row.claim_reason {
                 let Some(reason) = task_wait_label(claim_reason) else {
                     return Err(crate::Error::new(

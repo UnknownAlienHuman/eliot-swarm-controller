@@ -387,8 +387,8 @@ pub(crate) mod task_attempts;
 mod tasks;
 pub use task_attempts::{
     TaskClaimBlockerTransition, TaskClaimCandidate, TaskClaimInput, TaskClaimOutcome,
-    TaskDispatchState, TaskIntentKind, TaskRuntimeIntent, TaskStopProof, TaskWorkspaceCustody,
-    TaskWorkspaceCustodyRow,
+    TaskDispatchState, TaskIntentKind, TaskIntentWork, TaskRuntimeIntent, TaskStopProof,
+    TaskWorkspaceCustody, TaskWorkspaceCustodyRow,
 };
 pub use tasks::{TaskExport, TaskExportNotice};
 mod work_truth;
