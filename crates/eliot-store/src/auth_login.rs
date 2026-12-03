@@ -183,7 +183,7 @@ impl Store {
                     tx.execute(
                         "INSERT INTO harness_auth_holds(harness,scope,updated_at)
                          SELECT ?1,scope,updated_at FROM provider_holds
-                         WHERE kind='auth' AND state='held' AND task_route_json IS NOT NULL
+                         WHERE kind='auth' AND state='held' AND task_only=1
                            AND task_probe_op IS NULL AND probe_outcome_unknown=0
                            AND next_probe_at IS NULL AND json_extract(source,'$.harness')=?1
                          ON CONFLICT(harness,scope) DO UPDATE SET updated_at=excluded.updated_at",
@@ -522,7 +522,7 @@ fn settle_auth_holds(tx: &Transaction<'_>, harness: &str, now: i64) -> Result<Ve
         let mut statement = tx
             .prepare(
                 "DELETE FROM provider_holds WHERE kind='auth' AND state='held'
-                 AND task_route_json IS NULL
+                 AND task_only=0
                  AND probe_command IS NULL AND probe_outcome_unknown=0
                  AND json_extract(source, '$.harness')=?1
                  AND (scope, updated_at) IN

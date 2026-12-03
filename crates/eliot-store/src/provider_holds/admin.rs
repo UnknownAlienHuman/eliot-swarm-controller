@@ -164,7 +164,14 @@ pub(super) fn clear_hold_tx(
         };
     };
 
-    if hold.state == ProviderHoldState::Probing && hold.probe_command.is_some() {
+    let task_probe: bool = transaction
+        .query_row(
+            "SELECT task_probe_op IS NOT NULL FROM provider_holds WHERE scope=?1",
+            [scope],
+            |row| row.get(0),
+        )
+        .map_err(sql_error)?;
+    if task_probe || (hold.state == ProviderHoldState::Probing && hold.probe_command.is_some()) {
         return Err(Error::new(
             ErrorCode::BadState,
             "provider hold probe is unresolved",
@@ -180,7 +187,7 @@ pub(super) fn clear_hold_tx(
     let changed = transaction
         .execute(
             "DELETE FROM provider_holds
-             WHERE scope = ?1 AND state = 'held' AND probe_command IS NULL",
+             WHERE scope = ?1 AND state = 'held' AND probe_command IS NULL AND task_probe_op IS NULL",
             [scope],
         )
         .map_err(sql_error)?;

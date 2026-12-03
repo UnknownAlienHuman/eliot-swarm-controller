@@ -40,6 +40,21 @@ const MAIL_SEND_METHOD: &str = "mail.send";
 const MAIL_ACK_METHOD: &str = "mail.ack";
 const VAR_SET_METHOD: &str = "var.set";
 
+pub(super) fn owner_wait_delivery_on(
+    connection: &rusqlite::Connection,
+    blocker: &str,
+) -> Result<Option<String>> {
+    connection
+        .query_row(
+            "SELECT delivery_id FROM messages
+         WHERE recipient=0 AND thread=?1 AND owner_wait_closed_at IS NULL",
+            [blocker],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(sql_error)
+}
+
 /// The owner mailbox uses recipient zero, which cannot be an Agent id.
 pub(super) fn sync_owner_wait_tx(
     tx: &Transaction<'_>,

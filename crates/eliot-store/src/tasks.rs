@@ -909,6 +909,12 @@ pub(super) fn edit_task_definition_tx(
         ],
     ));
     insert_revision(tx, &task.task_id, rev, Some(task.rev), &definition)?;
+    super::coordination::sync_owner_wait_tx(
+        tx,
+        &format!("task-claim:{}", task.task_id),
+        None,
+        now,
+    )?;
     Ok(TaskMutationResponse {
         id: request.id.clone(),
         task_id: task.task_id,
@@ -951,6 +957,14 @@ pub(super) fn apply_task_execution_state_tx(
             ErrorCode::StaleRevision,
             "Task execution state changed during transition",
         ));
+    }
+    if state.status != TaskStatus::Ready {
+        super::coordination::sync_owner_wait_tx(
+            tx,
+            &format!("task-claim:{}", state.task_id),
+            None,
+            now,
+        )?;
     }
     sync_task_wait_tx(
         tx,

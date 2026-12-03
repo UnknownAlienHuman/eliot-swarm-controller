@@ -878,7 +878,7 @@ take = "локальные команды notify и emit и уведомлени
 why = "в файле нет почтового кода; plugins/notify.md: notify остаётся, swarm notify при исчерпании (backlog этап 6); почта и её уведомления уходят, но не в этом файле"
 src = "checked"
 edits = [
-  { stage = 3, what = "Reuse bounded notification payload validation for the owner Envelope bridge while retaining legacy notify/emit callers until their migration.", refs = ["crates/eliot-core/src/api/notify.rs:21", "crates/eliot-core/src/api/notify.rs:86", "crates/eliot-core/src/api/notify.rs:103", "crates/eliot-core/src/api/notify.rs:115", "crates/eliot-core/src/api/notify.rs:134", "crates/eliot-core/src/api/notify.rs:147"], symbols = ["UserEventCommand", "NotifyDefinitionArgs"] },
+  { stage = 3, what = "Define the typed content of a committed owner wait. Keep the retained notify and emit payloads.", refs = ["crates/eliot-core/src/api/notify.rs:17", "crates/eliot-core/src/api/notify.rs:96"], symbols = ["OwnerWait", "UserEventCommand"] },
 ]
 
 [[entry]]
@@ -899,7 +899,7 @@ take = "аудит цикла цели с заблокированной цел�
 why = "старый owner inbox уходит, а аудит целей — требование владельца, переезжает на Task"
 src = "checked"
 edits = [
-  { stage = 3, what = "Project Stage 3 Task wait and Hold Envelopes into the current owner inbox with actionable reason and stable item identity. Preserve legacy item shapes through the later UI migration.", refs = ["crates/eliot-core/src/api/owner_inbox.rs:12", "crates/eliot-core/src/api/owner_inbox.rs:71", "crates/eliot-core/src/api/owner_inbox.rs:85", "crates/eliot-core/src/api/owner_inbox.rs:182", "crates/eliot-core/src/api/owner_inbox.rs:212"], symbols = ["OwnerInboxItemRef", "OwnerInboxKind", "OwnerInboxResponse"] },
+  { stage = 3, what = "Expose the stable owner Envelope and current automatic step through the existing Owner inbox.", refs = ["crates/eliot-core/src/api/owner_inbox.rs:85", "crates/eliot-core/src/api/owner_inbox.rs:112"], symbols = ["OwnerInboxItem", "OwnerWaitEnvelope"] },
 ]
 
 [[entry]]
@@ -2436,7 +2436,7 @@ edits = [
   { stage = 0, what = "после разрешения legacy probe повторить ту же Store cleanup неподдерживаемого Antigravity quota hold; hint не читать", refs = ["crates/eliot-daemon/src/router/provider_resilience.rs:160-230"], symbols = ["maintain_provider_holds"] },
   { stage = 12, what = "при подключении структурных ACP quota-событий удалить retired_text_quota_holds capability, clear_retired_text_quota_holds и его startup/maintenance вызывающих; новые структурные Hold не очищать как legacy text warnings" },
   { stage = 2, what = "Wake Task readiness from Hold transitions through the existing supervisor and Store owner. Keep retry-after, probes and unknown effect readback bound to their original owner and scope.", refs = ["crates/eliot-daemon/src/router/provider_resilience.rs:169", "crates/eliot-daemon/src/router/provider_resilience.rs:118"], symbols = ["maintain_provider_holds", "refresh_model_hold_for_dispatch"] },
-  { stage = 3, what = "Use the current Hold maintenance/probe worker with scoped Task evidence and probe intents. Preserve legacy Agent probe readback and settle unknown outcomes before permitting another probe.", refs = ["crates/eliot-daemon/src/router/provider_resilience.rs:175", "crates/eliot-daemon/src/router/provider_resilience.rs:274", "crates/eliot-daemon/src/router/provider_resilience.rs:303", "crates/eliot-daemon/src/router/provider_resilience.rs:432", "crates/eliot-daemon/src/router/provider_resilience.rs:480"], symbols = ["maintain_provider_holds", "start_provider_probe", "finish_provider_probe"] },
+  { stage = 3, what = "Drive Task Hold reconciliation through the existing supervisor and keep retained Agent probe custody.", refs = ["crates/eliot-daemon/src/router/provider_resilience.rs:175", "crates/eliot-daemon/src/router/provider_resilience.rs:309", "crates/eliot-daemon/src/router/provider_resilience.rs:438"], symbols = ["maintain_provider_holds", "start_provider_probe", "recover_ended_provider_probes"] },
 ]
 
 [[entry]]
@@ -3227,7 +3227,7 @@ take = "retain_write_tx и Sender переносятся в keep-файл хра
 why = "Владельческие требования «пробуждение по ответу» и «пробуждение по завершению фонового процесса» сохраняются; файл содержит shared notice gate, а не только почту и переменные (заголовок файла); почта удаляется, пробуждение переносится."
 src = "checked"
 edits = [
-  { stage = 3, what = "Extract stable recipient/delivery reservation, cooldown and terminal settlement patterns for owner Envelopes. Existing mail notice rows continue serving retained Agent recipients.", refs = ["crates/eliot-store/src/coordination.rs:978", "crates/eliot-store/src/coordination.rs:994", "crates/eliot-store/src/coordination.rs:1027", "crates/eliot-store/src/coordination.rs:1090", "crates/eliot-store/src/coordination.rs:2301"], symbols = ["notice_claim", "notice_release", "due_mail_notice_recipients", "settle_notice_terminal_tx"] },
+  { stage = 3, what = "Write and retire owner wait Envelopes in the transaction that changes the underlying blocker.", refs = ["crates/eliot-store/src/coordination.rs:44"], symbols = ["sync_owner_wait_tx"] },
 ]
 
 [[entry]]
@@ -3599,7 +3599,7 @@ why = "старый owner inbox удаляется на этапе 7; gate и sw
 src = "checked"
 edits = [
   { stage = 4, what = "Project the live folder Task wait and next action from its committed Event and owner notification. Keep retained timer wait readback for ordinary timer callers during their migration. The retained Owner inbox combines Task and assignment wait projections.", refs = ["crates/eliot-store/src/owner_inbox.rs:133", "crates/eliot-store/src/owner_inbox.rs:134", "crates/eliot-store/src/owner_inbox.rs:2490", "crates/eliot-store/src/owner_inbox.rs:2617"], symbols = ["project_assignment_waits"] },
-  { stage = 3, what = "Project current Task waits and route/Account Hold Envelopes from the same committed transition and delivery records. Replace the legacy repeat-failure projection where retired, preserving readback for prior Agents and ordinary timers.", refs = ["crates/eliot-store/src/owner_inbox.rs:100", "crates/eliot-store/src/owner_inbox.rs:115", "crates/eliot-store/src/owner_inbox.rs:366", "crates/eliot-store/src/owner_inbox.rs:1501", "crates/eliot-store/src/owner_inbox.rs:2490", "crates/eliot-store/src/owner_inbox.rs:2617"], symbols = ["project_repeated_failures", "project_holds", "project_task_owner_waits", "project_assignment_waits"] },
+  { stage = 3, what = "Project committed Task wait and provider Hold Envelopes with live probe timing. Preserve retained inbox subjects.", refs = ["crates/eliot-store/src/owner_inbox.rs:328", "crates/eliot-store/src/owner_inbox.rs:1561", "crates/eliot-store/src/owner_inbox.rs:2596"], symbols = ["project_held_tasks", "project_holds", "project_task_owner_waits"] },
   { stage = 4, what = "Move recorded_missing_work and its reconciliation predicate with the proof donor. Keep legacy unresolved-work projection tied to authoritative retained evidence.", refs = ["crates/eliot-store/src/owner_inbox.rs:1418", "crates/eliot-store/src/owner_inbox.rs:1425"], symbols = ["owner_decisions::recorded_missing_work"] },
   { stage = 5, what = "Keep unknown legacy check obligations visible to the owner until their retained evidence is settled or migrated.", refs = ["crates/eliot-store/src/owner_inbox.rs:329"] },
 ]
@@ -3671,7 +3671,7 @@ edits = [
   { stage = 0, what = "общим Store API по переданному harness атомарно очистить только доказанные quota held rows без retry_after/probe_command с durable hold_cleared; сохранить unknown probe claim и неоднозначную атрибуцию", refs = ["crates/eliot-store/src/provider_holds.rs:28-130", "crates/eliot-store/src/provider_holds.rs:1276-1388", "crates/eliot-store/src/provider_holds/admin.rs:148-165"], symbols = ["attribute_legacy_provider_holds"] },
   { stage = 12, what = "при подключении структурных ACP quota-событий удалить retired_text_quota_holds capability, clear_retired_text_quota_holds и его startup/maintenance вызывающих; новые структурные Hold не очищать как legacy text warnings" },
   { stage = 2, what = "Use one Hold owner for claim and retained Agent admission. Check the selected route and qualified Account together, preserve attribution and retry/probe ownership, and keep unqualified 429 or text from becoming Account-wide restrictions.", refs = ["crates/eliot-store/src/provider_holds.rs:89", "crates/eliot-store/src/provider_holds.rs:213", "crates/eliot-store/src/provider_holds.rs:1018", "crates/eliot-store/src/provider_holds.rs:1271", "crates/eliot-store/src/provider_holds.rs:1628"], symbols = ["attribute_legacy_provider_holds", "provider_holds_for_scopes", "require_unheld_tx", "require_dispatch_tx", "record_restriction_tx"] },
-  { stage = 3, what = "Extend the existing Hold owner with a deduplicated owner Envelope on a new Hold, durable scoped breaker evidence and one reserved probe per cause. Reuse existing expiry, due probe, deferral and readback without widening route scope.", refs = ["crates/eliot-store/src/provider_holds.rs:137", "crates/eliot-store/src/provider_holds.rs:556", "crates/eliot-store/src/provider_holds.rs:638", "crates/eliot-store/src/provider_holds.rs:706", "crates/eliot-store/src/provider_holds.rs:786", "crates/eliot-store/src/provider_holds.rs:905", "crates/eliot-store/src/provider_holds.rs:1194", "crates/eliot-store/src/provider_holds.rs:1777", "crates/eliot-store/src/provider_holds.rs:2045", "crates/eliot-store/src/provider_holds.rs:2077"], symbols = ["applicable_holds", "record_restriction_tx", "due_provider_probes", "defer_provider_probe"] },
+  { stage = 3, what = "Read authenticated terminal Attempt facts, count route failures, and reserve or settle the exact Task probe. Commit one owner Envelope per Hold episode.", refs = ["crates/eliot-store/src/provider_holds.rs:223", "crates/eliot-store/src/provider_holds.rs:454", "crates/eliot-store/src/provider_holds.rs:111", "crates/eliot-store/src/provider_holds.rs:332"], symbols = ["read_task_turn_outcomes", "apply_task_turn_outcome_tx", "reserve_task_probe_tx", "settle_task_provider_probe_tx"] },
 ]
 
 [[entry]]
@@ -4885,7 +4885,7 @@ why = "реестр генерирует диспетчер, роли и MCP, н
 src = "checked"
 edits = [
   { stage = 7, what = "use eliot_core::api::{...OwnerInbox...} (coord.rs:16): команды owner inbox уходят на этапе 7" },
-  { stage = 3, what = "Expose reason, next step and owner action from the current inbox through the registered client. Use typed Gate approval for Stage 3 budget extension and retain stable reply/replay identity.", refs = ["crates/eliot/src/cli/coord.rs:381", "crates/eliot/src/cli/coord.rs:460", "crates/eliot/src/cli/coord.rs:491", "crates/eliot/src/cli/coord.rs:821"], symbols = ["run_inbox", "decide_inbox", "print_owner_inbox"] },
+  { stage = 3, what = "Read owner Envelopes and the next automatic step, due time and owner action through the existing inbox client.", refs = ["crates/eliot/src/cli/coord.rs:381", "crates/eliot/src/cli/coord.rs:821"], symbols = ["run_inbox", "print_owner_inbox"] },
 ]
 
 [[entry]]

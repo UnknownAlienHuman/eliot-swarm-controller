@@ -333,9 +333,11 @@ fn project_held_tasks(
 ) -> eliot_core::Result<()> {
     let mut stmt = db
         .prepare_cached(
-            "SELECT t.id,t.held_reason,t.updated_at,m.delivery_id,m.admitted_at
+            "SELECT t.id,t.held_reason,t.updated_at,m.delivery_id,m.admitted_at,
+                COALESCE(h.next_probe_at,h.retry_after)
          FROM tasks t LEFT JOIN messages m ON m.thread='task:' || t.id
             AND m.recipient=0 AND m.owner_wait_closed_at IS NULL
+         LEFT JOIN provider_holds h ON h.scope=t.provider_wait_scope
          WHERE t.status='held' AND (?1 IS NULL OR t.id=?1)",
         )
         .map_err(sql_error)?;
@@ -346,7 +348,8 @@ fn project_held_tasks(
         let updated: i64 = row.get(2).map_err(sql_error)?;
         let delivery: Option<String> = row.get(3).map_err(sql_error)?;
         let admitted: Option<i64> = row.get(4).map_err(sql_error)?;
-        let wait = super::tasks::task_owner_wait(reason.as_deref().unwrap_or_default());
+        let mut wait = super::tasks::task_owner_wait(reason.as_deref().unwrap_or_default());
+        wait.next_at_ms = row.get(5).map_err(sql_error)?;
         let mut entry = item(
             OwnerInboxKind::LaunchQueue,
             format!("held_task:{task}"),
@@ -1570,7 +1573,7 @@ fn project_holds(
                   AND e.kind IN ('provider.hold_updated','provider.hold_probe_started','provider.hold_probe_budget_exhausted',
                     'provider.hold_probe_outcome_unknown','provider.hold_cleared','provider.hold_probe_deferred')),0),
                 EXISTS(SELECT 1 FROM commands c WHERE c.id=h.probe_command AND c.state IN ('accepted','queued','dispatched')),
-                h.source, m.delivery_id
+                h.source, m.delivery_id, h.task_probe_op IS NOT NULL
          FROM provider_holds h
          LEFT JOIN messages m ON m.thread='hold:' || h.scope
             AND m.recipient=0 AND m.owner_wait_closed_at IS NULL
@@ -1592,6 +1595,7 @@ fn project_holds(
                 r.get::<_, bool>(11)?,
                 r.get::<_, Option<String>>(12)?,
                 r.get::<_, Option<String>>(13)?,
+                r.get::<_, bool>(14)?,
             ))
         })
         .map_err(sql_error)?;
@@ -1611,6 +1615,7 @@ fn project_holds(
             probe_active,
             source,
             delivery,
+            task_probe,
         ) = row.map_err(sql_error)?;
         let state = match raw_state.as_str() {
             "held" => eliot_core::ProviderHoldState::Held,
@@ -1663,7 +1668,7 @@ fn project_holds(
                 .map_err(|_| {
                     crate::Error::new(ErrorCode::Corrupt, "invalid provider Hold source")
                 })?;
-            let wait = super::provider_holds::hold_owner_wait(&eliot_core::ProviderHold {
+            let mut wait = super::provider_holds::hold_owner_wait(&eliot_core::ProviderHold {
                 scope: scope.clone(),
                 kind,
                 source,
@@ -1676,6 +1681,10 @@ fn project_holds(
                 automatic_probes: u32::try_from(attempts).unwrap_or_default(),
                 probe_outcome_unknown: unknown,
             });
+            if task_probe && !unknown {
+                wait.next_step = "Read the result of the in-flight Task probe.".to_owned();
+                wait.owner_action = None;
+            }
             let mut projected = item(
                 OwnerInboxKind::Hold,
                 scope,
@@ -2678,6 +2687,25 @@ fn project_task_owner_waits(
                 detail.push('.');
             }
             projected.detail = Some(detail);
+            if intent_kind.is_none()
+                && let Some(id) = super::coordination::owner_wait_delivery_on(
+                    db,
+                    &format!("task-claim:{}", row.task_id),
+                )?
+            {
+                apply_owner_wait(
+                    &mut projected,
+                    Some(id),
+                    OwnerWait {
+                        reason,
+                        next_step: row.next_step,
+                        next_at_ms: row.retry_at_ms,
+                        owner_action: row.owner_action,
+                    },
+                );
+                items.push(projected);
+                continue;
+            }
             let mut instructions = row.next_step;
             if let Some(owner_action) = row.owner_action {
                 if !instructions.is_empty() {

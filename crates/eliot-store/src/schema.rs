@@ -3197,12 +3197,12 @@ impl Store {
                      attention_notified INTEGER NOT NULL DEFAULT 0 CHECK(attention_notified IN (0,1)),
                      source TEXT,
                      mapped_scope TEXT,
-                     task_route_json TEXT CHECK(task_route_json IS NULL OR json_valid(task_route_json)),
+                     task_only INTEGER NOT NULL DEFAULT 0 CHECK(task_only IN (0,1)),
                      task_probe_op TEXT REFERENCES task_runtime_intents(op_id),
                      CHECK((state='held' AND probe_command IS NULL)
                         OR (state='probing' AND probe_command IS NOT NULL)),
                      CHECK(task_probe_op IS NULL OR
-                        (task_route_json IS NOT NULL AND state='held' AND next_probe_at IS NULL))
+                        (task_only=1 AND state='held' AND next_probe_at IS NULL))
                  );
                  INSERT INTO provider_holds_new (
                      scope,kind,retry_after,probe_command,state,updated_at,next_probe_at,
@@ -3226,6 +3226,11 @@ impl Store {
                  CREATE INDEX provider_holds_task_probe ON provider_holds(task_probe_op)
                      WHERE task_probe_op IS NOT NULL;
                  ALTER TABLE tasks ADD COLUMN provider_wait_scope TEXT;
+                 CREATE INDEX tasks_provider_wait ON tasks(provider_wait_scope,id)
+                     WHERE status='held' AND provider_wait_scope IS NOT NULL;
+                 CREATE INDEX events_task_provider_turn ON events(seq)
+                     WHERE kind='turn.completed' AND source='runtime'
+                       AND task_id IS NOT NULL AND native_id IS NOT NULL;
                  CREATE TABLE task_provider_cursor (
                      id INTEGER PRIMARY KEY CHECK(id=1),
                      seq INTEGER NOT NULL CHECK(seq>=0)

@@ -317,6 +317,9 @@ pub enum TaskExecutionEvent {
         scope: CommandScope,
         trial: bool,
     },
+    ProviderTrialRefused {
+        scope: CommandScope,
+    },
     LaunchRefused {
         scope: CommandScope,
         route_failure: bool,
@@ -517,7 +520,9 @@ lifecycle_rules! {
         ATTEMPT_EXIT: [Stopping] "stop_confirmed" ["no_retry"] => Some(AttemptStatus::Stopped);
         ATTEMPT_RETRY: [Stopping,Lost] "stop_confirmed" ["same_attempt_retry"] => Some(AttemptStatus::Starting);
         ATTEMPT_PROVIDER_PARK: [Stopping,Lost] "park_confirmed" ["provider_and_spent"] => Some(AttemptStatus::Parked);
-        ATTEMPT_PROVIDER_RESUME: [Parked,Stopped] "provider_continue" ["same_spent_attempt"] => Some(AttemptStatus::Starting);
+        ATTEMPT_PROVIDER_RESUME: [Parked] "provider_continue" ["same_spent_attempt"] => Some(AttemptStatus::Starting);
+        ATTEMPT_PROVIDER_PROBE_ABSENT: [Starting] "provider_probe_refused" ["probe_effect_absent"] => Some(AttemptStatus::Parked);
+        ATTEMPT_CANCEL_PARKED: [Parked] "cancel" ["parked_custody_is_closed"] => Some(AttemptStatus::Stopped);
         ATTEMPT_GONE: [Lost] "confirmed_gone" ["no_retry"] => Some(AttemptStatus::Stopped);
         ATTEMPT_TIMEOUT: [Stopping] "stop_timeout" ["unconditional"] => Some(AttemptStatus::Lost);
         ATTEMPT_RESUME_GONE: [Starting,Running] "start_readback_absent" ["running_task"] => Some(AttemptStatus::Lost);
@@ -807,18 +812,24 @@ pub fn reduce_task_execution(
         TaskExecutionEvent::ProviderHold { scope, stop_op_id } => {
             PROVIDER_HOLD.apply_task(&mut state)?;
             let attempt = current_attempt_mut(&mut state, scope)?;
-            if attempt.status != AttemptStatus::Running
-                || attempt.budget_charge != BudgetCharge::Spent
-            {
-                return Err(invalid_transition(
-                    "provider Hold requires a running spent Attempt",
-                ));
+            if attempt.budget_charge != BudgetCharge::Spent {
+                return Err(invalid_transition("provider Hold requires a spent Attempt"));
             }
-            ATTEMPT_STOP.apply(&mut attempt.status)?;
-            intents.push(TaskExecutionIntent::Stop {
-                scope: stop_scope(attempt, stop_op_id.clone())?,
-                reason: "provider_hold".to_owned(),
-            });
+            match attempt.status {
+                AttemptStatus::Running => {
+                    ATTEMPT_STOP.apply(&mut attempt.status)?;
+                    intents.push(TaskExecutionIntent::Stop {
+                        scope: stop_scope(attempt, stop_op_id.clone())?,
+                        reason: "provider_hold".to_owned(),
+                    });
+                }
+                AttemptStatus::Stopping | AttemptStatus::Lost => {}
+                _ => {
+                    return Err(invalid_transition(
+                        "provider Hold requires active custody or its recorded stop",
+                    ));
+                }
+            }
             facts.push(TaskExecutionFact::ProviderHeld {
                 scope: scope.clone(),
             });
@@ -844,6 +855,19 @@ pub fn reduce_task_execution(
             facts.push(TaskExecutionFact::ProviderContinued {
                 scope: scope.clone(),
                 trial: *trial,
+            });
+        }
+        TaskExecutionEvent::ProviderTrialRefused { scope } => {
+            PROVIDER_HOLD.apply_task(&mut state)?;
+            let attempt = current_attempt_mut(&mut state, scope)?;
+            if attempt.budget_charge != BudgetCharge::Spent {
+                return Err(invalid_transition(
+                    "provider trial requires a spent Attempt",
+                ));
+            }
+            ATTEMPT_PROVIDER_PROBE_ABSENT.apply(&mut attempt.status)?;
+            facts.push(TaskExecutionFact::ProviderHeld {
+                scope: scope.clone(),
             });
         }
         TaskExecutionEvent::LaunchRefused {
@@ -955,21 +979,25 @@ pub fn reduce_task_execution(
                     "Cancellation during integration is not supported until integration exists",
                 ));
             }
+            let provider_parked = state.status == TaskStatus::Held
+                && state.held_reason.as_deref() == Some("provider");
             if CANCEL_HELD.applies(state.status) {
                 CANCEL_HELD.apply_task(&mut state)?;
             } else {
                 CANCEL.apply_task(&mut state)?;
             }
             state.pending_cancel = false;
-            if let Some(attempt) = state.current_attempt.as_mut()
-                && ATTEMPT_STOP.applies(attempt.status)
-            {
-                ATTEMPT_STOP.apply(&mut attempt.status)?;
-                let scope = stop_scope(attempt, stop_op_id.clone())?;
-                intents.push(TaskExecutionIntent::Stop {
-                    scope,
-                    reason: "cancel".to_owned(),
-                });
+            if let Some(attempt) = state.current_attempt.as_mut() {
+                if provider_parked && ATTEMPT_CANCEL_PARKED.applies(attempt.status) {
+                    ATTEMPT_CANCEL_PARKED.apply(&mut attempt.status)?;
+                } else if ATTEMPT_STOP.applies(attempt.status) {
+                    ATTEMPT_STOP.apply(&mut attempt.status)?;
+                    let scope = stop_scope(attempt, stop_op_id.clone())?;
+                    intents.push(TaskExecutionIntent::Stop {
+                        scope,
+                        reason: "cancel".to_owned(),
+                    });
+                }
             }
             facts.push(TaskExecutionFact::Cancelled {
                 task_id: state.task_id.clone(),

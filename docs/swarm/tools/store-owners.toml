@@ -701,6 +701,18 @@ legacy_writers = ["src/agent_lifecycle.rs", "src/auth_login.rs", "src/provider_h
 callers = ["src/daemon.rs", "src/router.rs", "src/router/provider_resilience.rs"]
 
 [[table]]
+name = "provider_route_streaks"
+owner = "src/provider_holds.rs"
+legacy_writers = []
+callers = ["src/router/provider_resilience.rs"]
+
+[[table]]
+name = "task_provider_cursor"
+owner = "src/provider_holds.rs"
+legacy_writers = []
+callers = ["src/router/provider_resilience.rs"]
+
+[[table]]
 name = "repeat_failure_alerts"
 owner = "src/repeat_failure_alerts.rs"
 legacy_writers = []

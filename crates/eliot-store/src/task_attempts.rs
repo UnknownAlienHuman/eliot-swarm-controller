@@ -913,7 +913,7 @@ mod runtime {
                 &intent.attempt.route_binding,
                 qualification,
                 executable,
-                &scope.attempt_id,
+                scope,
             )
         }
 
@@ -1148,6 +1148,18 @@ mod runtime {
                 if !command_allowed {
                     return Ok(false);
                 }
+                if provider_holds::task_route_hold_on(
+                    tx,
+                    &intent.attempt.route_binding,
+                    Some(scope),
+                )?
+                .is_some()
+                {
+                    return Err(Error::new(
+                        ErrorCode::ProviderHeld,
+                        "Task route entered a provider Hold",
+                    ));
+                }
                 let changed = tx.execute(
                     "UPDATE task_attempt_custody SET turn_start_op_id=?4,turn_start_state='sending',
                          turn_id=NULL,updated_at=?5
@@ -1333,6 +1345,32 @@ mod runtime {
             let current_start_absent = native_work == NativeWorkEvidence::ConfirmedAbsent;
             if intent.dispatch_state == TaskDispatchState::Superseded {
                 return Ok(Change { value: false, events: Vec::new() });
+            }
+            if current_start_absent
+                && intent.process_identity.is_none()
+                && intent.initial_turn_state.is_none()
+                && provider_holds::is_task_probe_on(tx, &scope.op_id)?
+            {
+                let state = load_task_execution_state_on(tx, &scope.task)?;
+                if state.status == TaskStatus::Running {
+                    let parked = reduce_task_execution(
+                        &state,
+                        &TaskExecutionEvent::ProviderTrialRefused { scope: scope.clone() },
+                    )?;
+                    let mut events = persist_task_execution_transition_tx(tx, &parked, None, now)?;
+                    tx.execute(
+                        "UPDATE task_attempt_custody SET stop_proof_json=?4,updated_at=?5
+                         WHERE task_id=?1 AND gen=?2 AND attempt_id=?3",
+                        params![scope.task, scope.r#gen, scope.attempt_id,
+                            encode_runtime_json(&TaskStopProof::ConfirmedAbsent { observed_at_ms: now })?, now],
+                    ).map_err(sql_error)?;
+                    tx.execute(
+                        "UPDATE task_runtime_intents SET state='refused',updated_at=?2 WHERE op_id=?1",
+                        params![scope.op_id, now],
+                    ).map_err(sql_error)?;
+                    events.push(provider_holds::settle_absent_task_probe_tx(tx, scope, now)?);
+                    return Ok(Change { value: true, events });
+                }
             }
             let mut native_work = native_work;
             if current_start_absent {
@@ -1676,7 +1714,7 @@ mod runtime {
                 change.value = false;
                 return Ok(change);
             }
-            let (stopping, stop_scope, mut events) = if matches!(intent.attempt.status, AttemptStatus::Stopping | AttemptStatus::Lost) {
+            let (mut stopping, stop_scope, mut events) = if matches!(intent.attempt.status, AttemptStatus::Stopping | AttemptStatus::Lost) {
                 let raw: String = tx.query_row(
                     "SELECT scope_json FROM task_runtime_intents WHERE task_id=?1 AND gen=?2 AND attempt_id=?3
                      AND kind='stop' AND state IN ('planned','sending','unknown') ORDER BY created_at DESC,op_id DESC LIMIT 1",
@@ -1699,7 +1737,16 @@ mod runtime {
             } else {
                 NativeWorkEvidence::Unknown
             };
-            let retry = intent.native_scope.is_some() && intent.native_ref.is_some()
+            let trial_pending = provider_holds::is_task_probe_on(tx, &start.op_id)?;
+            if trial_pending && stopping.status == TaskStatus::Running {
+                let held = reduce_task_execution(&stopping, &TaskExecutionEvent::ProviderHold {
+                    scope: CommandScope { rev: stopping.rev, ..stop_scope.clone() },
+                    stop_op_id: stop_scope.op_id.clone(),
+                })?;
+                events.extend(persist_task_execution_transition_tx(tx, &held, None, now)?);
+                stopping = held.state;
+            }
+            let retry = !trial_pending && intent.native_scope.is_some() && intent.native_ref.is_some()
                 && (stopping.status == TaskStatus::Running
                     || (stopping.status == TaskStatus::Claimed && now < intent.attempt.deadline_ms));
             let current = stopping.current_attempt.as_ref().ok_or_else(||
@@ -2056,7 +2103,7 @@ mod runtime {
         accepted: &AcceptedRouteBinding,
         qualification: &RouteQualificationBinding,
         executable: &RouteExecutableIdentity,
-        attempt_id: &str,
+        scope: &CommandScope,
     ) -> Result<bool> {
         let target = &qualification.target;
         if !(target.route_id == accepted.route_id
@@ -2071,7 +2118,7 @@ mod runtime {
         {
             return Ok(false);
         }
-        Ok(super::task_account_blocker_on(conn, accepted, Some(attempt_id))?.is_none())
+        Ok(super::task_account_blocker_on(conn, accepted, Some(scope))?.is_none())
     }
 
     fn validate_process_identity(identity: &ProcessIdentity) -> Result<()> {
@@ -2261,7 +2308,7 @@ mod runtime {
             &intent.attempt.route_binding,
             qualification,
             executable,
-            &scope.attempt_id,
+            scope,
         )?;
         if !exact {
             return Err(Error::new(
@@ -3394,27 +3441,9 @@ fn task_writer_scope_blockers_on(
 pub(crate) fn task_account_blocker_on(
     conn: &Connection,
     binding: &AcceptedRouteBinding,
-    attempt_id: Option<&str>,
+    command: Option<&CommandScope>,
 ) -> Result<Option<ClaimBlocker>> {
-    let route_scope = binding.scope()?;
-    let account_scope = AcceptedRouteBinding::account_scope(&binding.account_id);
-    let hold: Option<(String, Option<i64>)> = conn
-        .query_row(
-            "SELECT scope,retry_after FROM provider_holds
-         WHERE (scope IN (?1,?2) OR mapped_scope IN (?1,?2)) AND state IN ('held','probing')
-           AND NOT EXISTS (
-               SELECT 1 FROM task_runtime_intents probe
-               JOIN tasks t ON t.id=probe.task_id AND t.rev=probe.rev AND t.gen=probe.gen
-                   AND t.current_attempt_id=probe.attempt_id AND t.status='running'
-               WHERE probe.op_id=provider_holds.task_probe_op AND probe.attempt_id=?3
-                 AND probe.state IN ('planned','sending','applied')
-           )
-         ORDER BY CASE WHEN scope=?1 OR mapped_scope=?1 THEN 0 ELSE 1 END LIMIT 1",
-            params![route_scope, account_scope, attempt_id],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .optional()
-        .map_err(sql_error)?;
+    let hold = provider_holds::task_route_hold_on(conn, binding, command)?;
     if let Some((scope, retry_at_ms)) = hold {
         return Ok(Some(ClaimBlocker {
             reason: ClaimBlockerReason::Hold,
@@ -3423,14 +3452,21 @@ pub(crate) fn task_account_blocker_on(
             detail: Some("A provider Hold blocks the selected route".into()),
         }));
     }
+    task_account_capacity_blocker_on(conn, binding, command)
+}
+
+fn task_account_capacity_blocker_on(
+    conn: &Connection,
+    binding: &AcceptedRouteBinding,
+    command: Option<&CommandScope>,
+) -> Result<Option<ClaimBlocker>> {
     let routes = definitions::routes(conn)?;
     let account = routes
         .definition
         .as_ref()
         .and_then(|definition| definition.account.get(&binding.account_id))
         .ok_or_else(|| Error::new(ErrorCode::SourceIntegrity, "Task route account is missing"))?;
-    let requested =
-        attempt_id.map(|attempt_id| CapacityIdentity::TaskAttempt(attempt_id.to_owned()));
+    let requested = command.map(|scope| CapacityIdentity::TaskAttempt(scope.attempt_id.clone()));
     if let Err(error) = capacity::require_account_room(
         conn,
         &binding.account_id,
@@ -3464,7 +3500,7 @@ impl Store {
             .connection
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM tasks WHERE provider_wait_scope IS NOT NULL
-               AND status='held')",
+               AND status='held') OR EXISTS(SELECT 1 FROM provider_holds WHERE task_probe_op IS NOT NULL)",
                 [],
                 |row| row.get(0),
             )
@@ -3476,6 +3512,9 @@ impl Store {
             let policy = provider_holds::task_probe_policy(tx)?;
             let mut events = Vec::new();
             for (seq, turn) in &turns {
+                if provider_holds::task_turn_start_receipt_pending(tx, turn)? {
+                    break;
+                }
                 let change = provider_holds::apply_task_turn_outcome_tx(tx, turn, &policy, now)?;
                 events.extend(change.events);
                 if let Some(hold) = change.value {
@@ -3483,6 +3522,7 @@ impl Store {
                 }
                 provider_holds::record_task_provider_cursor_tx(tx, *seq)?;
             }
+            provider_holds::refresh_unknown_task_probes_tx(tx)?;
             if available == 0 {
                 return Ok(events);
             }
@@ -3493,8 +3533,8 @@ impl Store {
                      JOIN task_attempts a ON a.attempt_id=t.current_attempt_id
                      LEFT JOIN provider_holds h ON h.scope=t.provider_wait_scope
                      WHERE t.status='held' AND t.held_reason='provider'
-                       AND t.provider_wait_scope IS NOT NULL AND a.status IN ('parked','stopped')
-                       AND (h.scope IS NULL OR (h.task_route_json IS NOT NULL
+                       AND t.provider_wait_scope IS NOT NULL AND a.status='parked'
+                       AND (h.scope IS NULL OR (h.task_only=1
                          AND h.next_probe_at<=?1 AND h.task_probe_op IS NULL
                          AND h.state='held' AND h.probe_outcome_unknown=0))
                      ORDER BY h.next_probe_at,t.updated_at,t.id LIMIT ?2",
@@ -3567,10 +3607,7 @@ pub(super) fn continue_task_provider_tx(
     };
     if state.status != TaskStatus::Held
         || state.held_reason.as_deref() != Some("provider")
-        || !matches!(
-            attempt.status,
-            AttemptStatus::Parked | AttemptStatus::Stopped
-        )
+        || attempt.status != AttemptStatus::Parked
         || attempt.budget_charge != core::BudgetCharge::Spent
     {
         return Ok(Vec::new());
@@ -3582,11 +3619,25 @@ pub(super) fn continue_task_provider_tx(
             (scope IN (?1,?2) OR mapped_scope IN (?1,?2)) AND scope IS NOT ?3)
           OR NOT EXISTS(SELECT 1 FROM task_attempt_custody
             WHERE task_id=?4 AND attempt_id=?5 AND native_ref IS NOT NULL AND stop_proof_json IS NOT NULL)
-          OR EXISTS(SELECT 1 FROM tasks WHERE id=?4 AND (wall_left_min=0 OR usd_left=0))",
+          OR EXISTS(SELECT 1 FROM tasks t WHERE id=?4 AND (wall_left_min=0 OR usd_left=0
+            OR EXISTS(SELECT 1 FROM json_each(t.depends) dep
+              WHERE NOT EXISTS(SELECT 1 FROM tasks d WHERE d.id=dep.value AND d.status='done'))))",
         params![route, account, probe_hold, task, attempt.id],
         |row| row.get(0)
     ));
     if blocked {
+        return Ok(Vec::new());
+    }
+    let definition: String = db!(tx.query_row(
+        "SELECT definition FROM export_pending WHERE task_id=?1 AND rev=?2",
+        params![task, state.rev],
+        |row| row.get(0)
+    ));
+    let definition = serde_json::from_str(&definition)
+        .map_err(|_| Error::new(ErrorCode::SourceIntegrity, "Task definition is invalid"))?;
+    if !task_writer_scope_blockers_on(tx, task, &definition)?.is_empty()
+        || task_account_capacity_blocker_on(tx, &attempt.route_binding, None)?.is_some()
+    {
         return Ok(Vec::new());
     }
     let scope = CommandScope {
@@ -4318,25 +4369,20 @@ impl Store {
                 &input.task_id,&value,now)?;
             if let Some(blocker)=value.claim_blocker.as_ref() {
                 events.clear();
+                let key = format!("task-claim:{}", input.task_id);
                 if changed_blocker {
                     events.push(insert_daemon_event(tx,now,"task.claim_blocked","task",None,None,json!(blocker))?);
-                    let transition=value.blocker_transition.as_ref().ok_or_else(||Error::new(
-                        ErrorCode::Internal,"Task blocker transition was not persisted"))?;
-                    let action=transition.owner_action.as_deref().unwrap_or("No Owner action is needed.");
-                    events.push(insert_daemon_event(tx,now,"x.user.notify","daemon",None,None,json!({
-                        "title":"Task claim is waiting",
-                        "message":format!("Task {} is waiting because {:?}: {} Next step: {} Action: {}",
-                            input.task_id,blocker.reason,blocker.detail.as_deref().unwrap_or("admission is blocked"),
-                            transition.next_step,action),
-                        "task_id":input.task_id.clone(),
-                        "rev":input.expected_rev,
-                        "reason":blocker.reason,
-                        "blocking_ids":blocker.blocking_ids.clone(),
-                        "next_step":transition.next_step.clone(),
-                        "owner_action":transition.owner_action.clone(),
-                        "transition_key":transition.transition_key.clone(),
-                    }))?);
+                    coordination::sync_owner_wait_tx(tx, &key, None, now)?;
                 }
+                let transition=value.blocker_transition.as_ref().ok_or_else(||Error::new(
+                    ErrorCode::Internal,"Task blocker transition was not persisted"))?;
+                let wait = core::api::OwnerWait {
+                    reason: format!("task_claim_blocked_{}", enum_text(blocker.reason)?),
+                    next_step: transition.next_step.clone(),
+                    next_at_ms: transition.retry_at_ms,
+                    owner_action: transition.owner_action.clone(),
+                };
+                coordination::sync_owner_wait_tx(tx, &key, Some(&wait), now)?;
             }
             Ok(Change { value,events })
         })
