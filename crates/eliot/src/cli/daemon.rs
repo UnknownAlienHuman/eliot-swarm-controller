@@ -137,7 +137,36 @@ pub(crate) async fn run_daemon(
             }
             super::autostart::uninstall(&data_dir, json_output, dry_run).await
         }
+        #[cfg(target_os = "linux")]
+        None if args.container_supervisor => {
+            let bridge = mcp::AgentMcpBridge::bind(data_dir.clone())
+                .await
+                .map_err(Failure::new_from_message)?;
+            let url = bridge.url();
+            tokio::select! {
+                result = eliot_daemon::run_container_supervisor(data_dir, url) => {
+                    result.map_err(Failure::for_read)?;
+                }
+                result = bridge.serve() => {
+                    result.map_err(Failure::new_from_message)?;
+                }
+            }
+            Ok(0)
+        }
         None if foreground => {
+            #[cfg(target_os = "linux")]
+            if let Ok(url) = std::env::var("ELIOT_CONTAINER_MCP_URL") {
+                let result = match args.upgrade_attempt.as_deref() {
+                    Some(attempt) => {
+                        eliot_daemon::operator::run_for_update_with_agent_mcp_url(
+                            data_dir, attempt, url,
+                        )
+                        .await
+                    }
+                    None => eliot_daemon::run_with_agent_mcp_url(data_dir, url).await,
+                };
+                return result.map(|_| 0).map_err(Failure::for_read);
+            }
             let bridge = mcp::AgentMcpBridge::bind(data_dir.clone())
                 .await
                 .map_err(Failure::new_from_message)?;
