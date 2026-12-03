@@ -381,7 +381,13 @@ Agent generations and uses the same guarded cleanup path.
 Manual previews can backfill older ownership records. The [Owner settings]
 (configuration.md#daemon-and-automation-settings) control the age and enablement.
 Both the directory record and its exact finished generation must be older than
-the configured window. Automatic apply starts after the first complete plan-only
+the configured window, except for verified Cargo caches and early worktree
+reclaim. The sweep can reclaim a clean, quiescent stopped Agent's worktree early
+when its exact tip is reachable from origin's freshly verified default branch. The
+sweep checks the remote again at removal and preserves the tip in
+`refs/eliot/archive/<branch>` before removing the checkout. An unavailable
+remote proof leaves the worktree subject to the ordinary age policy.
+Automatic apply starts after the first complete plan-only
 sweep of each daemon startup. Each completed paged
 sweep updates aggregate status and sends one Owner `notify` with plan and outcome
 totals and enablement. Intermediate pages do not send notices. Per-item
@@ -390,9 +396,13 @@ The completed status sweep includes known planned, would-remove, removed and kep
 bytes by class, plus a count of unmeasured entries in each class.
 Eligible paths include managed worktrees, recorded per-generation plugin directories,
 and artifacts under exact Swarm-created generation roots, including archived terminal
-Agents. Automatic worktree removal requires a clean checkout and a local Git ancestry
-proof that the current base contains the branch. Dirty or unmerged worktrees are
-kept with their sizes for the Owner. Disjoint owned artifacts can age out independently.
+Agents. After the retention window, the ordinary removal path requires a clean
+checkout and local Git ancestry proof that the current base contains the branch.
+Pending custody and unresolved commands or turns keep a worktree. Dirty or unmerged worktrees are
+kept with their sizes for the Owner. The Owner inbox shows one item for worktrees
+kept because they are dirty, unmerged, or contain untracked or ignored files.
+It lists the reason and the generation-bound removal command and is replaced
+after the next completed sweep. Disjoint owned artifacts can age out independently.
 Manual and automatic plans discover candidates before freezing the inventory.
 Discovery looks for Cargo targets up to three levels below durable owned
 artifact roots, without crossing repository or stand boundaries. A Cargo lock

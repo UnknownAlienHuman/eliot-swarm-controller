@@ -25,11 +25,12 @@ pub enum OwnerInboxKind {
     /// Work that is not fully recorded in Git.
     WorkNotInGit,
     ArtifactCapacity,
+    CleanupWorktrees,
     ProjectCheck,
 }
 
 impl OwnerInboxKind {
-    pub const ALL: [Self; 14] = [
+    pub const ALL: [Self; 15] = [
         Self::HarnessRequest,
         Self::UnknownCommand,
         Self::UnknownTurn,
@@ -43,6 +44,7 @@ impl OwnerInboxKind {
         Self::Handoff,
         Self::WorkNotInGit,
         Self::ArtifactCapacity,
+        Self::CleanupWorktrees,
         Self::ProjectCheck,
     ];
 
@@ -61,6 +63,7 @@ impl OwnerInboxKind {
             Self::Handoff => "handoff",
             Self::WorkNotInGit => "work_not_in_git",
             Self::ArtifactCapacity => "artifact_capacity",
+            Self::CleanupWorktrees => "cleanup_worktrees",
             Self::ProjectCheck => "project_check",
         }
     }

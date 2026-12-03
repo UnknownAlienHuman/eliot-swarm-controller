@@ -214,7 +214,7 @@ impl Router {
                     .ok_or_else(|| {
                         Error::new(ErrorCode::MergeProofUnavailable, "no current worktree tip")
                     })?;
-                self.automatic_cleanup_worktree_merged(&artifact, &tip)
+                self.automatic_cleanup_worktree_merged(&artifact, &tip, false)
                     .await?;
                 if let Some(git) = artifact.git.as_mut() {
                     git.planned_tip = Some(tip);

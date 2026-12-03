@@ -17,6 +17,31 @@ pub(crate) struct BranchClassification {
     pub(crate) tip: String,
 }
 
+pub(super) async fn prove_default_remote_ancestry(
+    probe: &GitProbe,
+    data_root: &Path,
+    checkout: &str,
+    common: &Path,
+    tip: &str,
+    deadline: Instant,
+) -> Result<()> {
+    // Match the project default readback: origin's default branch, resolved
+    // at the remote itself instead of through the local origin/HEAD ref.
+    let remote = "origin";
+    let url = branch_remote_url(probe, common, remote, deadline).await?;
+    let (branch, advertised) = branch_default(data_root, checkout, remote, &url, deadline).await?;
+    crate::git_actions::prove_remote_cleanup_ancestry(
+        data_root,
+        checkout,
+        common,
+        &url,
+        (&branch, &advertised),
+        tip,
+        deadline,
+    )
+    .await
+}
+
 pub(crate) async fn prove_containment(
     probe: &GitProbe,
     repo: &Path,
