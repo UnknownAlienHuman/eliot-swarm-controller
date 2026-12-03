@@ -4792,7 +4792,7 @@ target = "plugins/opencode.md"
 take = "capability declaration сохраняется с Console selector opencode; устаревший opencode-go получает unsupported"
 why = "opencode-go quota/export удаляется на этапе 0, но Console route и адаптер остаются"
 src = "checked"
-edits = [{ stage = 10, what = "LIST_ARGUMENTS (native/auth.rs:151, capabilities.rs:26) переносится сюда до удаления native/auth.rs" }, { stage = 0, what = "adhoc_integration становится Some(opencode); убрать мёртвую Go note branch; Console login и usage сохраняются", refs = ["plugins/opencode/src/capabilities.rs:80-96"], symbols = ["NativeQuotaReadback::adhoc_integration"] }, { stage = 1, what = "Declare profile choices alongside the native subagent policy, provider strategy and native-auth availability used by the daemon projection. The sibling swarm helper uses the same resolve and classify callbacks where supplied.", symbols = ["capabilities::declaration"] }]
+edits = [{ stage = 10, what = "LIST_ARGUMENTS (native/auth.rs:151, capabilities.rs:26) переносится сюда до удаления native/auth.rs", refs = ["plugins/opencode/src/capabilities.rs:26", "plugins/opencode/src/capabilities.rs:35"], symbols = ["LIST_ARGUMENTS", "list_argv"] }, { stage = 0, what = "adhoc_integration становится Some(opencode); убрать мёртвую Go note branch; Console login и usage сохраняются", refs = ["plugins/opencode/src/capabilities.rs:80-96"], symbols = ["NativeQuotaReadback::adhoc_integration"] }, { stage = 1, what = "Declare profile choices alongside the native subagent policy, provider strategy and native-auth availability used by the daemon projection. The sibling swarm helper uses the same resolve and classify callbacks where supplied.", symbols = ["capabilities::declaration"] }]
 
 [[entry]]
 path = "plugins/opencode/src/native/mod.rs"
@@ -4802,7 +4802,7 @@ target = "plugins/opencode.md"
 take = "HTTP-клиент одного agent-сервера, prompt_with_delivery, interrupt, типизированный HttpOutcome, SSE-насос с backpressure"
 why = "reuse-map: переписать хост, оставить клиент; файлы без явного решения сохраняются по умолчанию"
 src = "checked"
-edits = [{ stage = 10, what = "pub(crate) mod auth; (native/mod.rs:1) убирается вместе с native/auth.rs (этап 10)" }]
+edits = [{ stage = 10, what = "pub(crate) mod auth; (native/mod.rs:1) убирается вместе с native/auth.rs (этап 10)", refs = ["plugins/opencode/src/native/mod.rs:1", "plugins/opencode/src/native/mod.rs:11-13"], symbols = ["AuthSetup", "AuthTransfer", "IntegrationSelector", "transfer_selected_integration"] }]
 
 [[entry]]
 path = "plugins/opencode/src/native/server.rs"
@@ -4812,7 +4812,7 @@ target = "plugins/opencode.md"
 take = "HTTP-клиент одного agent-сервера, prompt_with_delivery, interrupt, типизированный HttpOutcome, SSE-насос с backpressure"
 why = "reuse-map: переписать хост, оставить клиент; файлы без явного решения сохраняются по умолчанию"
 src = "checked"
-edits = [{ stage = 10, what = "use crate::native::{...auth::AuthSetup} (server.rs:51) и поле auth: Option<AuthSetup> (server.rs:318) переходят на шлюз подстановки до удаления native/auth.rs (этап 10)" }]
+edits = [{ stage = 10, what = "use crate::native::{...auth::AuthSetup} (server.rs:51) и поле auth: Option<AuthSetup> (server.rs:318) переходят на шлюз подстановки до удаления native/auth.rs (этап 10)", refs = ["plugins/opencode/src/native/server.rs:52-56", "plugins/opencode/src/native/server.rs:319"], symbols = ["AuthSetup", "AuthTransfer", "transfer_selected_integration"] }]
 
 [[entry]]
 path = "apps/swarm-desktop/src/ui/settings_ui.rs"
