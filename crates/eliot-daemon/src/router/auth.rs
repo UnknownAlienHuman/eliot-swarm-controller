@@ -21,6 +21,7 @@ use serde_json::Value;
 impl Router {
     pub(super) async fn authenticate(
         &self,
+        method: &str,
         wire_params: Value,
         peer: Option<LocalPeer>,
     ) -> Result<(Principal, Value, Option<LocalPeer>)> {
@@ -74,13 +75,24 @@ impl Router {
         let authenticated = match kind {
             "attempt" => {
                 let digest = eliot_core::api::inference::sha256_hex(credential.as_bytes());
-                let scope = self
-                    .inner
-                    .store
-                    .lock()
-                    .await
-                    .task_credential_scope(&digest)?;
-                if !self.inner.plugin_host.controls_task_attempt(&scope) {
+                let (scope, replay) = {
+                    let store = self.inner.store.lock().await;
+                    let replay = if method == "task.verdict" {
+                        payload
+                            .get("id")
+                            .and_then(Value::as_str)
+                            .map(|id| store.task_verdict_replay_scope(&digest, id))
+                            .transpose()?
+                            .flatten()
+                    } else {
+                        None
+                    };
+                    match replay {
+                        Some(scope) => (scope, true),
+                        None => (store.task_credential_scope(&digest)?, false),
+                    }
+                };
+                if !replay && !self.inner.plugin_host.controls_task_attempt(&scope) {
                     return Err(Error::new(
                         ErrorCode::StaleGeneration,
                         "Task Attempt has no live Runtime",
