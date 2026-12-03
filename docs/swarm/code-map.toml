@@ -142,6 +142,7 @@ take = "Schedule direct Task claims and dispatch committed Attempt commands afte
 why = "The daemon owns scheduling and recovers prior start effects before it opens dispatch."
 src = "checked"
 edits = [
+  { stage = 11, what = "Route one qualified provider through the existing start, readback and result controller. Keep the original Attempt scope, stop outcome and deferred recovery on the same Task path.", refs = ["crates/eliot-daemon/src/router/command/task_execution.rs:608-631", "crates/eliot-daemon/src/router/command/task_execution.rs:943-1075"], symbols = ["recover_task_start", "dispatch_task_start"] },
   { stage = 4, what = "Admit a reviewer on a qualified independent route after result verification and start a fresh scoped session with the bound review input.", symbols = ["claim_task_reviewer", "task_independent_route_choices", "task_attempt_runtime"] },
   { stage = 3, what = "Wake the budget decision before claim and dispatch, including recovery and workflow changes.", symbols = ["reconcile_task"] },
   { stage = 4, what = "Use the bounded Task dispatch lane to scan the parked executor's committed range before admitting an analyst.", symbols = ["claim_task_analyst"] },
@@ -179,6 +180,7 @@ take = "Own Task Attempt admission, edit authorization and custody. Fence each r
 why = "The same writer transaction owns claim, accounting, capacity and durable effect intents."
 src = "checked"
 edits = [
+  { stage = 11, what = "Extend the Attempt's existing Store Runtime start intent to retain the provider session reference, polling position, last observation, provider state and original operation marker. Use the existing start recovery and exact custody settlement for terminal and orphan readback.", refs = ["crates/eliot-store/src/task_attempts.rs:1683", "crates/eliot-store/src/task_attempts.rs:2572", "crates/eliot-store/src/task_attempts.rs:2708"], symbols = ["begin_task_start", "plan_task_start_readback", "settle_task_start_recovery"] },
   { stage = 4, what = "Schedule reviewer TTL on the existing deadline queue and reuse exact stop custody for revocation and recovery.", symbols = ["task_controller_keys", "expire_task_claim", "record_task_stop_proof", "settle_task_start_recovery"] },
   { stage = 3, what = "Reserve wall before dispatch and settle the exact originating Attempt receipt, preserving uncertain balances.", symbols = ["begin_task_initial_turn", "settle_task_budget_receipt_tx", "advance_task_budget", "approve_task_budget"] },
   { stage = 9, what = "Keep edit, cancel and claim fences, state changes, receipts and intents in their writer transaction. Resolve retries by the original IDs.", refs = ["crates/eliot-store/src/task_attempts.rs:3478", "crates/eliot-store/src/task_attempts.rs:3799", "crates/eliot-store/src/task_attempts.rs:3927", "crates/eliot-store/src/task_attempts.rs:3992-3997"], symbols = ["edit_task", "cancel_task", "claim_task"] },
@@ -631,8 +633,8 @@ path = "apps/swarm-desktop/src/ui/settings_ui/cloud_mcp.rs"
 fate = "keep"
 stage = 11
 target = "remote-mcp.md"
-take = "только супервизия процесса и туннеля; облачный экран без общего токена"
-why = "cloud_mcp.rs сохраняется по reuse-map (этап 11)"
+take = "Keep the existing tunnel status display. Show qualified status or refusal without exposing credentials."
+why = "The cloud MCP settings page renders the existing tunnel supervision status."
 src = "checked"
 
 [[entry]]
@@ -737,6 +739,7 @@ take = "Discovery DTOs and a single operation registry with typed bindings, requ
 why = "All RPC frontends share the registry and read-only and caller-retained mutation-ID queries."
 src = "checked"
 edits = [
+  { stage = 11, what = "Use the existing METHODS registry to declare the minimal remote-eligible method set, with remote authority denied by default.", refs = ["crates/eliot-core/src/api/discovery.rs:929"] },
   { stage = 1, what = "Derive is_read_only and is_mutation_id_method from METHODS and the request schema. Expand the same declarations into typed daemon dispatch bindings.", symbols = ["is_read_only", "is_mutation_id_method"] },
   { stage = 1, what = "Own the shared Checked trait and request and response validators used by desktop RPC." },
   { stage = 2, what = "Keep binding.list and binding.get for retained Agent work. Register durable Task methods separately. The daemon macro dispatcher, CLI, desktop and MCP discovery share the registry and its Checked contracts and principal visibility.", refs = ["crates/eliot-core/src/api/discovery.rs:386", "crates/eliot-core/src/api/discovery.rs:828", "crates/eliot-core/src/api/discovery.rs:883", "crates/eliot-core/src/api/discovery.rs:412", "crates/eliot-core/src/api/discovery.rs:415", "crates/eliot-core/src/api/discovery.rs:620", "crates/eliot-core/src/api/discovery.rs:998", "crates/eliot-core/src/api/discovery.rs:761"], symbols = ["swarm_methods", "define_methods", "checked_requests", "is_mutation_id_method"] },
@@ -1294,8 +1297,8 @@ path = "crates/eliot-core/src/remote_call.rs"
 fate = "keep"
 stage = 11
 target = "remote-mcp.md"
-take = "провенанс удалённого вызова из HTTP-моста"
-why = "удалённый MCP возвращается на этапе 11"
+take = "Keep nonsecret HTTP provenance and the exact verified identity through the remote call boundary. Resolve the effective Grant in daemon and Store admission."
+why = "RemoteIdentity and RemoteCallContext carry identity and request provenance. The legacy RemoteManagerGrant needs the owner-defined method and project scope."
 src = "checked"
 
 [[entry]]
@@ -1531,8 +1534,8 @@ path = "crates/eliot-daemon/src/cloud_mcp.rs"
 fate = "keep"
 stage = 11
 target = "remote-mcp.md"
-take = "только супервизия процесса и туннеля cloudflared"
-why = "удалённый MCP возвращён (этап 11); reuse-map: оставить супервизию"
+take = "Reuse the supervised loopback MCP child and cloudflared process. Qualify the installed release and the explicitly normalized Access ingress."
+why = "supervise, spawn_tunnel and write_tunnel_config own tunnel custody and configuration. The Task controller owns cloud execution."
 src = "checked"
 
 [[entry]]
@@ -1561,6 +1564,7 @@ target = "config.md"
 why = "Remove growth thresholds and reaction settings with their consumers. Keep saved configuration readable and retain unrelated settings."
 src = "checked"
 edits = [
+  { stage = 11, what = "Load the effective owner-approved versioned Grant for the existing Access configuration and preserve tunnel and local settings. Keep Grant changes at the configuration authority boundary.", refs = ["crates/eliot-daemon/src/config.rs:2582", "crates/eliot-daemon/src/config.rs:2626", "crates/eliot-daemon/src/config.rs:2654"], symbols = ["load_cloud_mcp_config", "load_remote_manager_grants"] },
   { stage = 0, what = "до default freeze отклонять явно заданный reserve (включая 0) и hold для no-readback; absent Option остаётся default и не материализуется при save", refs = ["crates/eliot-daemon/src/config.rs:1728-1742", "crates/eliot-daemon/src/config.rs:2000", "crates/eliot-daemon/src/config.rs:2035-2082"], symbols = ["freeze_profile_quota_policy", "ProfileEntry"] },
   { stage = 2, what = "Reuse selected profile/executable and explicit account-binding evidence when accepting minimal workflow/routes definitions. Map old per-harness accounts explicitly, and point the Task and retained chat capacity readers at the accepted policy.", refs = ["crates/eliot-daemon/src/config.rs:2402", "crates/eliot-daemon/src/config.rs:3031", "crates/eliot-daemon/src/config.rs:2019", "crates/eliot-daemon/src/config.rs:2417"], symbols = ["configured_provider_account_scopes", "bind_route_and_capacity"] },
   { stage = 3, what = "Retire the repeated command failure attention toggle with its worker; update owner config and desktop settings.", refs = ["crates/eliot-daemon/src/config.rs:1288"], symbols = ["repeated_command_failure"] },
@@ -2326,7 +2330,7 @@ target = "cli-mcp.md"
 take = "список ролей генерировать из METHODS (auth.rs:242-287)"
 why = "этап 1 генерирует роли из реестра"
 src = "migration"
-edits = [{ stage = 1, what = "Derive admitted principals and remote eligibility from Core METHODS, before invoking a registered handler.", symbols = ["authorize_rpc_method"] }, { stage = 9, what = "Read authentication bindings from committed Store state and keep the final mutation's authority checks in its writer operation.", refs = ["crates/eliot-daemon/src/router/auth.rs:79-80", "crates/eliot-daemon/src/router/auth.rs:113-114", "crates/eliot-daemon/src/router/auth.rs:203", "crates/eliot-daemon/src/router/auth.rs:216"], symbols = ["authenticate"] }]
+edits = [{ stage = 1, what = "Derive admitted principals and remote eligibility from Core METHODS, before invoking a registered handler.", symbols = ["authorize_rpc_method"] }, { stage = 9, what = "Read authentication bindings from committed Store state and keep the final mutation's authority checks in its writer operation.", refs = ["crates/eliot-daemon/src/router/auth.rs:79-80", "crates/eliot-daemon/src/router/auth.rs:113-114", "crates/eliot-daemon/src/router/auth.rs:203", "crates/eliot-daemon/src/router/auth.rs:216"], symbols = ["authenticate"] }, { stage = 11, what = "Bind public HTTP provenance to remote authority and require the live Grant for invocation. Retain the existing local Owner and Agent admission paths.", refs = ["crates/eliot-daemon/src/router/auth.rs:25", "crates/eliot-daemon/src/router/auth.rs:180-211", "crates/eliot-daemon/src/router/auth.rs:323"], symbols = ["authorize_rpc_method"] }]
 
 [[entry]]
 path = "crates/eliot-daemon/src/router/auth_login.rs"
@@ -2620,7 +2624,7 @@ target = "cli-mcp.md"
 take = "Keep the authenticated discovery handlers and project diagnostics. Use the Core METHODS schemas, flags, docs and derived queries."
 why = "Daemon discovery uses the same Core method metadata and authorization as dispatch."
 src = "migration"
-edits = [{ stage = 1, what = "Keep handlers daemon-side. Move metadata and mutation-ID lookup to Core with typed bindings and principal and remote flags. Remove the daemon metadata, query and re-export.", symbols = ["method_help", "caller_identity"] }, { stage = 9, what = "Read identity and authorized bindings from a committed snapshot.", refs = ["crates/eliot-daemon/src/router/discovery.rs:160"], symbols = ["Router::identity"] }]
+edits = [{ stage = 1, what = "Keep handlers daemon-side. Move metadata and mutation-ID lookup to Core with typed bindings and principal and remote flags. Remove the daemon metadata, query and re-export.", symbols = ["method_help", "caller_identity"] }, { stage = 9, what = "Read identity and authorized bindings from a committed snapshot.", refs = ["crates/eliot-daemon/src/router/discovery.rs:160"], symbols = ["Router::identity"] }, { stage = 11, what = "Use the invocation eligibility decision for API discovery, help and method suggestions. Keep remote results within the effective Grant.", refs = ["crates/eliot-daemon/src/router/discovery.rs:11", "crates/eliot-daemon/src/router/discovery.rs:66", "crates/eliot-daemon/src/router/discovery.rs:110"], symbols = ["method_suggestions"] }]
 
 [[entry]]
 path = "crates/eliot-daemon/src/router/disk_usage.rs"
@@ -3128,6 +3132,7 @@ take = "Separate durable task.list/task.get from legacy binding.list/binding.get
 why = "Binding handlers authorize retained Agent work and read the Store work-record index or pinned Git sections."
 src = "checked"
 edits = [
+  { stage = 11, what = "Feed the verified provider OID and original import outcome into the same Candidate and secret scan path as local work. Keep the existing checking and review gates.", refs = ["crates/eliot-daemon/src/router/task_records.rs:728", "crates/eliot-daemon/src/router/task_records.rs:942"], symbols = ["drive_task_result", "ensure_task_secret_scan"] },
   { stage = 4, what = "Verify and run required checks on the frozen base for no-change submissions. Route authenticated Verdicts through the shared Store settlement.", symbols = ["observe_task_done", "drive_task_check", "task_verdict"] },
   { stage = 3, what = "Read the current budget and publish an Owner approval after its control journal is durable.", symbols = ["task_budget_get", "task_budget_approve"] },
   { stage = 9, what = "Submit Task create, edit and cancel through the writer. Wait for the ordered owner journal boundary before replying and serve Task and Binding reads from committed snapshots.", refs = ["crates/eliot-daemon/src/router/task_records.rs:17", "crates/eliot-daemon/src/router/task_records.rs:41", "crates/eliot-daemon/src/router/task_records.rs:57", "crates/eliot-daemon/src/router/task_records.rs:70", "crates/eliot-daemon/src/router/task_records.rs:74-85", "crates/eliot-daemon/src/router/task_records.rs:94", "crates/eliot-daemon/src/router/task_records.rs:118", "crates/eliot-daemon/src/router/task_records.rs:147", "crates/eliot-daemon/src/router/task_records.rs:169"], symbols = ["task_create", "task_edit", "task_cancel", "task_list", "task_get", "binding_list", "binding_get", "flush_task_controls"] },
@@ -4416,7 +4421,7 @@ path = "crates/eliot-store/src/remote_managers.rs"
 fate = "rewrite"
 stage = 11
 target = "remote-mcp.md"
-why = "Current remote-manager grants are loaded from config.toml by crates/eliot-daemon/src/config.rs:2564. Adapt the project, membership and transfer authorization checks to the Stage 11 remote principal and Grant in remote-mcp.md."
+why = "Replace legacy remote allowlists with the current Grant at Store admission. Reuse check_command and existing project assignment and membership fences. Settle only the original admitted mutation and keep its redacted audit fact."
 src = "checked"
 
 [[entry]]
@@ -5014,6 +5019,7 @@ take = "Expose swarm_search and swarm_run over the authorized api.methods and ap
 why = "Replace the old swarm tool and its method and params envelope with searchable method schemas and a typed command and args envelope."
 src = "checked"
 edits = [
+  { stage = 11, what = "Carry verified HTTP provenance through discovery and invocation and preserve the caller's original mutation ID. Keep the existing local frontends on the common dispatcher.", refs = ["crates/eliot/src/mcp.rs:251-339", "crates/eliot/src/mcp.rs:487-566"], symbols = ["list_tools", "call_tool", "search_methods", "verified_remote"] },
   { stage = 1, what = "Use the Core mutation-ID query and retain and echo the caller ID across timeout and readback. Update the bundled Swarm skill for the two tools.", symbols = ["is_mutation_id_method", "search_methods"] },
   { stage = 2, what = "Discover Task and binding methods through api.methods and invoke through common authorized RPC dispatch.", refs = ["crates/eliot/src/mcp.rs:250", "crates/eliot/src/mcp.rs:477"], symbols = ["call_tool", "search_methods"] },
   { stage = 4, what = "Keep timer.run on registered, owner-authorized dispatch and retain its caller mutation ID through typed folder Task receipt readback. Generic MCP discovery and call_tool consume the shared registry. The Owner timer override remains a daemon admission decision.", refs = ["crates/eliot/src/mcp.rs:250", "crates/eliot/src/mcp.rs:477"], symbols = ["call_tool", "search_methods"] },
@@ -5024,8 +5030,8 @@ path = "crates/eliot/src/mcp/"
 fate = "keep"
 stage = 11
 target = "remote-mcp.md"
-take = "HTTP-мост и рамки кадров; проверка полномочий через Grant"
-why = "удалённый MCP возвращается на этапе 11 (INVENTORY, 10а)"
+take = "Keep the bounded HTTP bridge and existing session handling. Qualify the public /mcp route with origin authentication and the common daemon Grant decision."
+why = "mcp/http.rs owns the loopback listener, request limits and HTTP provenance. The local Agent bridge keeps its existing authority."
 src = "checked"
 
 [[entry]]
@@ -5033,8 +5039,8 @@ path = "crates/eliot/src/mcp/origin_auth.rs"
 fate = "keep"
 stage = 11
 target = "remote-mcp.md"
-take = "проверка Cloudflare Access и JWT на origin без изменений"
-why = "проверка Access оставляется по reuse-map; удалённый MCP на этапе 11"
+take = "Reuse the signed Access assertion verifier, bounded JWKS refresh and session identity binding. Qualify human identity, key outage and expiry."
+why = "OriginAuth::authenticate turns a verified assertion into nonsecret provenance. This boundary proves identity while the daemon checks the current Grant."
 src = "checked"
 
 [[entry]]
