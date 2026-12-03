@@ -518,7 +518,6 @@ fn add_attention_settings_defaults(value: &mut Value, legacy_secs: i64) {
         ("agent_lost", false),
         ("provider_refusal", false),
         ("session_growth", false),
-        ("repeated_command_failure", false),
     ] {
         let config = attention
             .entry(name)

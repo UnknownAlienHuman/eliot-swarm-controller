@@ -44,9 +44,9 @@ take = "Share typed Task startup parameters and revision acknowledgments alongsi
 why = "A scoped startup can record native session custody before sending the first Task business input."
 src = "checked"
 edits = [
-  { stage = 3, what = "Bind the native turn request to its Store-admitted wall deadline.", symbols = ["TaskAttemptInitialSendParams"] },
   { stage = 3, what = "Deliver the revision-bound Task credential and data directory binding in the private startup frame.", symbols = ["TaskAttemptStartParams"] },
   { stage = 6, what = "Freeze profile and scoped identity in the typed launch/resume payload, preserving Task startup and revision-ACK compatibility.", refs = ["crates/eliot-core/src/agent_start.rs:12", "crates/eliot-core/src/agent_start.rs:54", "crates/eliot-core/src/agent_start.rs:79", "crates/eliot-core/src/agent_start.rs:100", "crates/eliot-core/src/agent_start.rs:121", "crates/eliot-daemon/src/plugin_host/host/task_runtime.rs:431"] },
+  { stage = 3, what = "Bind the native turn request to its Store-admitted wall deadline.", symbols = ["TaskAttemptInitialSendParams"] },
 ]
 
 [[entry]]
@@ -116,6 +116,15 @@ edits = [
   { stage = 4, what = "Reuse Task key/deadline recovery and queue-pressure accounting from the existing Task scheduler. Feed it committed queue and merge outcomes; repository FIFO remains the projection of Tasks and IntegrationSteps.", refs = ["crates/eliot-store/src/task_attempts.rs:1814", "crates/eliot-store/src/task_attempts.rs:1843", "crates/eliot-store/src/task_attempts.rs:3610", "crates/eliot-store/src/task_attempts.rs:3614", "crates/eliot-daemon/src/router/command/task_execution.rs:181"], symbols = ["task_controller_keys", "next_task_controller_deadline"] },
   { stage = 6, what = "Record one scoped Runtime identity and separate spawn/resume and stop proofs under the existing intent owner. Replace interim restart settlement with live adoption, preserving frozen revision, Workspace and capacity fences. Preserve source registration and committed business credential rotation.", refs = ["crates/eliot-store/src/task_attempts.rs:795", "crates/eliot-store/src/task_attempts.rs:826", "crates/eliot-store/src/task_attempts.rs:875", "crates/eliot-store/src/task_attempts.rs:992", "crates/eliot-store/src/task_attempts.rs:1554", "crates/eliot-store/src/task_attempts.rs:1590", "crates/eliot-store/src/task_attempts.rs:1642-1748", "crates/eliot-store/src/task_attempts.rs:3542", "crates/eliot-store/src/task_attempts.rs:3576"] },
 ]
+
+[[entry]]
+path = "crates/eliot-store/src/task_attempts/"
+fate = "keep"
+stage = 3
+target = "task-controller.md"
+take = "Own Task analysis subjects and detector counter observations/steer dedupe as Store extensions of the Task Attempt writer."
+why = "The Stage 3 detector records immutable analysis subjects and fenced counter observations through the same serialized Store ownership as Task Attempts."
+src = "checked"
 
 [[entry]]
 path = "apps/swarm-desktop/build.rs"
@@ -4180,14 +4189,10 @@ src = "checked"
 
 [[entry]]
 path = "crates/eliot-store/src/repeat_failure_alerts.rs"
-fate = "rewrite"
+fate = "delete"
 stage = 3
-target = "task-controller.md"
-why = "The router flush, owner inbox and owner decisions use this legacy alert store. Move Task stops and reminders to Envelopes, preserving history required by retained readback."
+why = "Task detector stops and owner Envelopes replace the legacy alert writer. Existing alert rows remain available to the inbox and decision read paths."
 src = "checked"
-edits = [
-  { stage = 3, what = "Switch new Task stops and notifications to the Store transaction that records the transition and Envelope. Keep occurrence dedupe and bounded evidence.", refs = ["crates/eliot-store/src/repeat_failure_alerts.rs:61-124", "crates/eliot-store/src/repeat_failure_alerts.rs:134-167"] },
-]
 
 [[entry]]
 path = "crates/eliot-store/src/resolution.rs"
@@ -5051,8 +5056,9 @@ take = "Preserve bounded native fact handling. Route refusal and warning evidenc
 why = "reuse-map: флаг выводится из отсутствия работы и решает failover в Store; перенос в демон при смене протокола (этап 6)"
 src = "checked"
 edits = [
-  { stage = 3, what = "Bind elapsed time and final per-turn usage to the exact Task terminal notification.", symbols = ["TaskFactState", "task_native_fact"] },
   { stage = 6, what = "Keep Codex event correlation and convert native refusal/work evidence into structured Runtime errors before moving route decisions to the daemon. Retire the old warning and branch-scan path.", refs = ["plugins/codex/src/events/mod.rs:2", "plugins/codex/src/events/mod.rs:2269", "plugins/codex/src/events/mod.rs:3143"] },
+  { stage = 3, what = "Bind elapsed time and final per-turn usage to the exact Task terminal notification.", symbols = ["TaskFactState", "task_native_fact"] },
+  { stage = 6, what = "mod warnings; (events/mod.rs:2) убирается: предупреждения Codex идут событием runtime (этап 6)" },
   { stage = 3, what = "Reuse the real native notification parsing and exact thread/turn checks from the Agent event actor for the Task source; retain existing Agent event settlement.", refs = ["plugins/codex/src/events/mod.rs:626", "plugins/codex/src/events/mod.rs:1848", "plugins/codex/src/events/mod.rs:2182", "plugins/codex/src/events/mod.rs:2199"] },
 ]
 
