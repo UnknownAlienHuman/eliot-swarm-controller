@@ -998,7 +998,7 @@ pub(crate) enum TaskCommand {
         )]
         definition_json: Option<String>,
     },
-    /// Edit a ready Task with a complete JSON definition. Requires --id.
+    /// Edit a ready, claimed, running, or held Task. Requires --id and a complete JSON definition.
     Edit {
         #[arg(long)]
         task_id: String,

@@ -51,6 +51,7 @@ impl Router {
         principal: &Principal,
     ) -> Result<RpcReply<TaskMutationResponse>> {
         let request = params.decode()?;
+        let scope_admission = self.task_scope_admission(&request.definition).await;
         let policy = self.secret_policy_snapshot();
         let mut store = self.inner.store.lock().await;
         self.flush_task_controls(&mut store)?;
@@ -61,6 +62,7 @@ impl Router {
             &principal_name(principal),
             &request,
             workflow,
+            scope_admission,
             &policy,
             now_ms(),
         )?;
@@ -75,13 +77,68 @@ impl Router {
         principal: &Principal,
     ) -> Result<RpcReply<TaskMutationResponse>> {
         let request = params.decode()?;
+        let scope_admission = self.task_scope_admission(&request.definition).await;
         let policy = self.secret_policy_snapshot();
         let mut store = self.inner.store.lock().await;
         self.flush_task_controls(&mut store)?;
-        let change = store.edit_task(&principal_name(principal), &request, &policy, now_ms())?;
+        let change = store.edit_task(
+            &principal_name(principal),
+            &request,
+            scope_admission,
+            &policy,
+            now_ms(),
+        )?;
         self.flush_task_controls(&mut store)?;
         self.publish_locked(&change.events);
         task_reply(change.value)
+    }
+
+    async fn task_scope_admission(
+        &self,
+        definition: &eliot_core::api::TaskDefinition,
+    ) -> Result<()> {
+        let registration = self
+            .inner
+            .store
+            .lock()
+            .await
+            .get_project_registration("owner", &definition.project_id)?;
+        let Some(registration) = registration else {
+            return Ok(());
+        };
+        let entries = definition.scope.clone();
+        tokio::task::spawn_blocking(move || {
+            let checkout = std::path::Path::new(&registration.checkout);
+            for entry in entries {
+                let literal = eliot_core::api::normalize_claim_glob(&entry)?;
+                if literal.contains(['*', '?']) {
+                    continue;
+                }
+                let path = std::path::Path::new(&literal);
+                if !path.components().all(|part| matches!(part, std::path::Component::Normal(_))) {
+                    return Err(Error::invalid_field("definition.scope", "project-relative path glob"));
+                }
+                match std::fs::metadata(checkout.join(path)) {
+                    Ok(metadata) if metadata.is_dir() => {
+                        return Err(Error::new(
+                            ErrorCode::Invalid,
+                            format!(r#"Task write scope entry {entry:?} names a directory. Use "{literal}/**" to include its contents."#),
+                        ));
+                    }
+                    Ok(_) => {}
+                    Err(error) if matches!(error.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => {}
+                    Err(_) => {
+                        return Err(Error::new(
+                            ErrorCode::Unavailable,
+                            format!("Could not inspect Task write scope entry {entry:?} in the registered checkout."),
+                        ));
+                    }
+                }
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|_| Error::new(ErrorCode::Internal, "Task scope inspection did not complete"))?
     }
 
     pub(super) async fn task_cancel(
@@ -306,20 +363,18 @@ impl Router {
                     "The Task project is no longer configured",
                 )
             })?;
-        if let Some(finding) = super::goal_scope::task_result_finding(
+        let verification_rejection = super::goal_scope::task_result_finding(
             &workspace.paths,
             &definition.scope,
             project.policy.as_ref(),
-        ) {
-            return Ok(TaskDoneObservation::Unavailable(
-                self.secret_policy_snapshot().redact_text(&finding),
-            ));
-        }
+        )
+        .map(|finding| self.secret_policy_snapshot().redact_text(&finding));
         Ok(TaskDoneObservation::Change {
             base: input.base_oid,
             detector_fingerprint: crate::git_monitor::clean_task_turn_fingerprint(&workspace.tree),
             tree: workspace.tree,
             commit: workspace.commit,
+            verification_rejection,
         })
     }
 
@@ -329,6 +384,12 @@ impl Router {
         mut work: TaskCheckWork,
         shutdown: tokio::sync::watch::Receiver<bool>,
     ) -> Result<()> {
+        if matches!(work.step, TaskCheckStep::Rejected(_)) {
+            let mut store = self.inner.store.lock().await;
+            let events = store.settle_task_check(task_id, None, None, now_ms())?;
+            self.publish_locked(&events);
+            return Ok(());
+        }
         let TaskResult::Change {
             scope,
             base,
@@ -356,7 +417,7 @@ impl Router {
             return Ok(());
         };
         let completed = match &mut work.step {
-            TaskCheckStep::Empty | TaskCheckStep::Missing(_) => None,
+            TaskCheckStep::Empty | TaskCheckStep::Rejected(_) | TaskCheckStep::Missing(_) => None,
             TaskCheckStep::Run(run) if run.running => Some((
                 &*run,
                 TaskCheckOutcome::Error(
@@ -387,7 +448,7 @@ impl Router {
             }
         };
         let mut store = self.inner.store.lock().await;
-        let events = store.settle_task_check(task_id, completed, &scan, now_ms())?;
+        let events = store.settle_task_check(task_id, completed, Some(&scan), now_ms())?;
         self.publish_locked(&events);
         Ok(())
     }

@@ -46,6 +46,7 @@ pub enum TaskDoneObservation {
         tree: String,
         commit: String,
         detector_fingerprint: String,
+        verification_rejection: Option<String>,
     },
     MissingChange,
     Report,
@@ -64,6 +65,7 @@ pub struct TaskCheckRun {
 pub enum TaskCheckStep {
     Run(TaskCheckRun),
     Empty,
+    Rejected(String),
     Missing(String),
 }
 
@@ -81,6 +83,7 @@ pub enum TaskCheckOutcome {
         findings: String,
         output_digest: Option<String>,
     },
+    Rejected(String),
     Error(String),
 }
 
@@ -181,7 +184,7 @@ impl Store {
             let task = task_summary(tx, &scope.task)?;
             let mut result = None;
             let (disposition, event_kind, detail) = match observation {
-                TaskDoneObservation::Change { base, tree, commit, detector_fingerprint } if task.kind == TaskKind::Change => {
+                TaskDoneObservation::Change { base, tree, commit, detector_fingerprint, verification_rejection } if task.kind == TaskKind::Change => {
                     let workflow_rev = db!(tx.query_row(
                         "SELECT COALESCE(workflow_rev,creation_workflow_rev) FROM tasks WHERE id=?1",
                         [&scope.task], |row| row.get::<_, i64>(0),
@@ -191,7 +194,9 @@ impl Store {
                             "kind": "change", "base": base, "tree": tree, "commit": commit,
                             "workflow_rev": workflow_rev,
                     });
-                    let (check_run_ids, disposition) = match required_task_checks(tx, workflow_rev) {
+                    let (check_run_ids, disposition) = if verification_rejection.is_some() {
+                        (None, (TaskResultTransition::Change, "task.result_change", verification_rejection.clone()))
+                    } else { match required_task_checks(tx, workflow_rev) {
                         Ok(checks) => {
                             let mut ids = Vec::with_capacity(checks.len());
                             for (check_id, command) in checks {
@@ -203,11 +208,10 @@ impl Store {
                             (None, (TaskResultTransition::Unavailable, "task.result_unavailable", Some(*error.message)))
                         }
                         Err(error) => return Err(error),
-                    };
+                    }};
                     result = Some(TaskResult::Change {
                         scope: scope.clone(), base, tree, commit, workflow_rev,
-                        check_run_ids, check_run_id: None,
-                        secret_scan: None,
+                        check_run_ids, check_run_id: None, secret_scan: None,
                     });
                     disposition
                 }
@@ -239,10 +243,10 @@ impl Store {
                 park_op_id: format!("result-park-{}", scope.op_id),
             })?;
             settle_task_submission_tx(tx, scope, submission.seq, result.as_ref())?;
-            let mut events = persist_task_execution_transition_tx(tx, &transition, None, now)?;
             let fact = insert_daemon_event(tx, now, event_kind, "task", None, None, json!({
                 "scope":scope,"submission_seq":submission.seq,"detail":detail,"false_done":transition.state.false_done,
             }))?;
+            let mut events = persist_task_execution_transition_tx(tx, &transition, None, now)?;
             if event_kind == "task.false_done" && transition.state.false_done >= 2 {
                 events.extend(enter_task_analysis_tx(tx,scope,&fact,now)?);
             }
@@ -263,14 +267,7 @@ impl Store {
             .connection
             .query_row(&sql, [task], |row| row.get::<_, bool>(0)))
         {
-            self.task_write(|tx| {
-                let sql = format!(
-                    "UPDATE check_runs SET status='superseded',finished_at=?2
-                                   WHERE id IN (SELECT r.id {STALE_CHECK} AND t.id=?1)"
-                );
-                db!(tx.execute(&sql, params![task, now]));
-                Ok(())
-            })?;
+            self.task_write(|tx| supersede_stale_task_checks_tx(tx, task, now))?;
         }
         Ok(())
     }
@@ -324,7 +321,7 @@ impl Store {
         &mut self,
         task: &str,
         completed: Option<(&TaskCheckRun, TaskCheckOutcome)>,
-        scan: &SecretScanKey,
+        scan: Option<&SecretScanKey>,
         now: i64,
     ) -> Result<Vec<Event>> {
         self.task_write(|tx| {
@@ -338,14 +335,16 @@ impl Store {
                 (TaskCheckStep::Run(current), Some((run, outcome))) if same_check(&current, run) => {
                     (Some(current), outcome)
                 }
-                (TaskCheckStep::Empty, None) => (None, TaskCheckOutcome::Passed { output_digest: None }),
-                (TaskCheckStep::Missing(reason), None) => (None, TaskCheckOutcome::Error(reason)),
+                (TaskCheckStep::Empty, None) if scan.is_some() => (None, TaskCheckOutcome::Passed { output_digest: None }),
+                (TaskCheckStep::Rejected(detail), None) if scan.is_none() => (None, TaskCheckOutcome::Rejected(detail)),
+                (TaskCheckStep::Missing(reason), None) if scan.is_some() => (None, TaskCheckOutcome::Error(reason)),
                 _ => return Ok(Vec::new()),
             };
             let state = load_task_execution_state_on(tx, task)?;
             let task_summary = task_summary(tx, task)?;
             let (status, exit_code, findings, reason, output_digest, disposition, event_kind) = match outcome {
                 TaskCheckOutcome::Passed { output_digest } => {
+                    let scan = scan.ok_or_else(|| Error::new(ErrorCode::SourceIntegrity, "Task result has no secret scan key"))?;
                     if scan.base != base || scan.tree != tree || scan.tip != commit {
                         return Err(Error::new(ErrorCode::SourceIntegrity, "Task result has no exact secret scan key"));
                     }
@@ -362,6 +361,9 @@ impl Store {
                 TaskCheckOutcome::Failed { exit_code, findings, output_digest } => (
                     "failed", Some(exit_code), Some(findings), None, output_digest,
                     TaskCheckTransition::Red, "task.checks_red",
+                ),
+                TaskCheckOutcome::Rejected(findings) => (
+                    "failed", None, Some(findings), None, None, TaskCheckTransition::Red, "task.checks_red",
                 ),
                 TaskCheckOutcome::Error(reason) => (
                     "error", None, None, Some(reason), None, TaskCheckTransition::Error, "task.check_infra",
@@ -394,16 +396,19 @@ impl Store {
                 tx,
                 task,
                 format!("result-resume-{}",scope.op_id),
-                format!("Swarm's required check {} failed with exit code {}. Address the findings in this workspace, then submit done again.\n\n{findings}", run.as_ref().map_or("", |run| run.check_id.as_str()), exit_code.unwrap_or_default()),
+                match (run.as_ref(), exit_code) {
+                    (Some(run), Some(code)) => format!("Swarm's required check {} failed with exit code {code}. Address the findings in this workspace, then submit done again.\n\n{findings}", run.check_id),
+                    _ => format!("Swarm could not accept the Task result. Address the findings in this workspace, then submit done again.\n\n{findings}"),
+                },
             )).transpose()?;
             let transition = reduce_task_execution(&state, &TaskExecutionEvent::ChecksSettled {
                 scope: scope.clone(), outcome: disposition, continuation,
             })?;
-            let mut events = persist_task_result_transition_tx(tx, &transition, now)?;
             let event = insert_daemon_event(tx, now, event_kind, "task", None, None, json!({
                 "scope":scope,"check_run_id":run.as_ref().map(|run| &run.id),"check_run_ids":check_run_ids,
-                "exit_code":exit_code,"reason":reason,"false_done":transition.state.false_done,
+                "exit_code":exit_code,"reason":reason,"detail":findings,"false_done":transition.state.false_done,
             }))?;
+            let mut events = persist_task_result_transition_tx(tx, &transition, now)?;
             if transition.state.status == TaskStatus::Queued {
                 record_task_queue_ticket_tx(tx, task, event.seq)?;
             }
@@ -620,6 +625,15 @@ pub(crate) fn clean_secret_scan_receipt_on(
         .optional()))
 }
 
+fn supersede_stale_task_checks_tx(tx: &Transaction<'_>, task: &str, now: i64) -> Result<()> {
+    let sql = format!(
+        "UPDATE check_runs SET status='superseded',finished_at=?2
+         WHERE id IN (SELECT r.id {STALE_CHECK} AND t.id=?1)"
+    );
+    db!(tx.execute(&sql, params![task, now]));
+    Ok(())
+}
+
 fn decode<T: serde::de::DeserializeOwned>(raw: &str) -> Result<T> {
     serde_json::from_str(raw).map_err(|_| {
         Error::new(
@@ -733,13 +747,40 @@ fn read_check_work(conn: &Connection, task: &str) -> Result<Option<TaskCheckWork
         ));
     };
     let step = match check_run_ids {
-        None => {
-            TaskCheckStep::Missing("The frozen Task result has no required check set.".to_owned())
-        }
+        None => match captured_result_finding(conn, scope)? {
+            Some(detail) => TaskCheckStep::Rejected(detail),
+            None => TaskCheckStep::Missing(
+                "The frozen Task result has no required check set.".to_owned(),
+            ),
+        },
         Some(ids) if ids.is_empty() => TaskCheckStep::Empty,
         Some(ids) => read_required_run(conn, scope, ids)?,
     };
     Ok(Some(TaskCheckWork { result, step }))
+}
+
+fn captured_result_finding(conn: &Connection, scope: &CommandScope) -> Result<Option<String>> {
+    Ok(db!(conn
+        .query_row(
+            "SELECT json_extract(e.data,'$.detail')
+         FROM tasks t JOIN events e ON e.seq>t.done_seq
+         WHERE t.id=?1 AND e.source='daemon' AND e.kind='task.result_change'
+           AND json_extract(e.data,'$.submission_seq')=t.done_seq
+           AND json_extract(e.data,'$.scope.op_id')=?2
+           AND json_extract(e.data,'$.scope.attempt_id')=?3
+           AND json_extract(e.data,'$.scope.rev')=?4 AND json_extract(e.data,'$.scope.gen')=?5
+           AND json_extract(e.data,'$.scope.task')=t.id",
+            params![
+                scope.task,
+                scope.op_id,
+                scope.attempt_id,
+                scope.rev,
+                scope.r#gen
+            ],
+            |row| row.get(0),
+        )
+        .optional())
+    .flatten())
 }
 
 fn read_required_run(

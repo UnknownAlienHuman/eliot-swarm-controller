@@ -556,7 +556,7 @@ mod runtime {
                  OR (a.role='manager' AND t.status='held' AND t.held_reason='children')
                  OR (a.role='reviewer' AND t.status='review'))))
             OR (i.kind='stop' AND i.state IN ('sending','unknown') AND
-                (i.op_id GLOB 'result-park-*' OR i.op_id GLOB 'detector-park-*' OR i.op_id GLOB 'verdict-stop-*' OR
+                (i.op_id GLOB 'result-park-*' OR i.op_id GLOB 'detector-park-*' OR i.op_id GLOB 'verdict-stop-*' OR i.op_id GLOB 'edit-stop-*' OR
                  CASE WHEN json_valid(i.reason) THEN json_extract(i.reason,'$.reason')
                       ELSE i.reason END = 'revision_boundary_timeout'))
             OR (
@@ -1242,7 +1242,7 @@ mod runtime {
                AND NOT EXISTS (SELECT 1 FROM task_runtime_intents park
                  WHERE park.attempt_id=i.attempt_id AND park.kind='stop'
                    AND (park.op_id GLOB 'result-park-*' OR park.op_id GLOB 'detector-park-*'
-                     OR park.op_id GLOB 'verdict-stop-*') AND park.state IN ('planned','sending','unknown'))
+                     OR park.op_id GLOB 'verdict-stop-*' OR park.op_id GLOB 'edit-stop-*') AND park.state IN ('planned','sending','unknown'))
                AND i.op_id=(SELECT newest.op_id FROM task_runtime_intents newest
                  WHERE newest.task_id=i.task_id AND newest.gen=i.gen
                    AND newest.attempt_id=i.attempt_id AND newest.kind='start'
@@ -2015,7 +2015,7 @@ mod runtime {
             ).map_err(sql_error)?)?.reason;
             let result_stop = matches!(stop_reason.as_deref(), Some("task_result" | "false_done"));
             let park = native_session && (state.held_reason.as_deref() == Some("budget")
-                || result_stop && !matches!(state.status, TaskStatus::Cancelled | TaskStatus::Done))
+                || result_stop && !matches!(state.status, TaskStatus::Ready | TaskStatus::Cancelled | TaskStatus::Done))
                 && state.current_attempt.as_ref().is_some_and(|attempt|
                     attempt.budget_charge == core::BudgetCharge::Spent
                         && (attempt.status == AttemptStatus::Stopping
@@ -2028,7 +2028,15 @@ mod runtime {
                 now_ms: now,
                 retry_start_op_id: None,
             }};
-            let transition = reduce_task_execution(&state, &event)?;
+            let mut transition = reduce_task_execution(&state, &event)?;
+            if let Some(attempt) = transition.state.current_attempt.as_mut()
+                && attempt.role == AttemptRole::Executor
+                && attempt.status == AttemptStatus::Parked
+                && attempt.authorized_rev < state.rev
+            {
+                attempt.authorized_rev = state.rev;
+                authorize_edited_attempt_tx(tx, attempt, now)?;
+            }
             let mut events = persist_task_execution_transition_tx(tx, &transition, None, now)?;
             tx.execute(
                 "UPDATE task_runtime_intents SET state='confirmed_absent',updated_at=?2
@@ -2064,7 +2072,7 @@ mod runtime {
                  WHERE op_id=?1 AND task_id=?3 AND rev=?4 AND gen=?5 AND attempt_id=?6
                    AND kind='stop' AND scope_json=?7
                    AND (state='planned' OR (state IN ('sending','unknown') AND
-                       (op_id GLOB 'result-park-*' OR op_id GLOB 'detector-park-*' OR op_id GLOB 'verdict-stop-*')))",
+                       (op_id GLOB 'result-park-*' OR op_id GLOB 'detector-park-*' OR op_id GLOB 'verdict-stop-*' OR op_id GLOB 'edit-stop-*')))",
                         params![
                             scope.op_id,
                             now,
@@ -2507,7 +2515,7 @@ mod runtime {
         }
     }
 
-    fn decode_runtime_json<T: serde::de::DeserializeOwned>(value: &str) -> Result<T> {
+    pub(super) fn decode_runtime_json<T: serde::de::DeserializeOwned>(value: &str) -> Result<T> {
         serde_json::from_str(value).map_err(|_| {
             Error::new(
                 ErrorCode::SourceIntegrity,
@@ -3870,12 +3878,11 @@ fn insert_task_intent_tx(
 
 fn edit_task_execution_tx(
     tx: &Transaction<'_>,
-    task_id: &str,
-    expected_rev: i64,
+    request: &TaskEditRequest,
     definition: &TaskDefinition,
     unmet_dependency: Option<String>,
-    now: i64,
-) -> Result<i64> {
+) -> Result<core::TaskExecutionTransition> {
+    let task_id = &request.task_id;
     let state = load_task_execution_state_on(tx, task_id)?;
     let active = matches!(state.status, TaskStatus::Claimed | TaskStatus::Running);
     let scope_conflict = if active && unmet_dependency.is_none() {
@@ -3885,7 +3892,23 @@ fn edit_task_execution_tx(
     } else {
         None
     };
-    let runtime = if active && unmet_dependency.is_none() && scope_conflict.is_none() {
+    let runtime = if state.status == TaskStatus::Held {
+        let aggregate = definition.mode == TaskMode::Aggregate;
+        let legacy_scope_repaired = !aggregate
+            && state.held_reason.as_deref() == Some("infra")
+            && super::tasks::legacy_task_scope_repaired_on(tx, task_id, &definition.scope)?;
+        let resume = if !aggregate && state.held_edit_can_resume(legacy_scope_repaired) {
+            task_held_edit_resume_on(tx, &state, definition, &request.id)?.map(Box::new)
+        } else {
+            None
+        };
+        Some(TaskEditRuntime::Held {
+            aggregate,
+            legacy_scope_repaired,
+            resume,
+            stop_op_id: format!("edit-stop-{}", request.id),
+        })
+    } else if active && unmet_dependency.is_none() && scope_conflict.is_none() {
         state
             .current_attempt
             .as_ref()
@@ -3914,47 +3937,111 @@ fn edit_task_execution_tx(
     } else {
         None
     };
-    let edited = reduce_task_execution(
+    reduce_task_execution(
         &state,
         &TaskExecutionEvent::Edit {
-            expected_rev,
+            expected_rev: request.expected_rev,
             unmet_dependency,
             scope_conflict,
             runtime,
         },
-    )?;
-    if active && let Some(attempt) = &edited.state.current_attempt {
-        db!(tx.execute(
-            "UPDATE task_attempts SET authorized_rev=?4,updated_at=?5
-             WHERE task_id=?1 AND gen=?2 AND attempt_id=?3 AND authorized_rev=?6",
-            params![
-                task_id,
-                attempt.r#gen,
-                attempt.id,
-                attempt.authorized_rev,
-                now,
-                expected_rev
-            ],
-        ));
-        supersede_unsent_task_commands(tx, attempt, now)?;
-        for intent in &edited.intents {
-            match intent {
-                TaskExecutionIntent::Start { scope } => {
-                    insert_task_intent_tx(tx, scope, TaskIntentKind::Start, None, now)?;
-                }
-                TaskExecutionIntent::RevisionChanged { scope } => {
-                    insert_task_intent_tx(tx, scope, TaskIntentKind::RevisionChanged, None, now)?;
-                }
-                _ => {
-                    return Err(Error::new(
-                        ErrorCode::SourceIntegrity,
-                        "Unexpected Task edit intent",
-                    ));
-                }
-            }
-        }
+    )
+}
+
+pub(super) fn persist_task_edit_tx(
+    tx: &Transaction<'_>,
+    edited: &core::TaskExecutionTransition,
+    previous_rev: i64,
+    now: i64,
+) -> Result<()> {
+    let task_id = &edited.state.task_id;
+    if let Some(attempt) = &edited.state.current_attempt
+        && attempt.authorized_rev == edited.state.rev
+    {
+        authorize_edited_attempt_tx(tx, attempt, now)?;
     }
-    Ok(edited.state.rev)
+    analysis::supersede_task_analysis_tx(tx, task_id, previous_rev, now)?;
+    persist_task_execution_transition_tx(tx, edited, None, now)?;
+    Ok(())
+}
+
+fn authorize_edited_attempt_tx(
+    tx: &Transaction<'_>,
+    attempt: &TaskAttempt,
+    now: i64,
+) -> Result<()> {
+    db!(tx.execute(
+        "UPDATE task_attempts SET authorized_rev=?4,updated_at=?5
+         WHERE task_id=?1 AND gen=?2 AND attempt_id=?3 AND authorized_rev<?4",
+        params![
+            attempt.task,
+            attempt.r#gen,
+            attempt.id,
+            attempt.authorized_rev,
+            now
+        ],
+    ));
+    supersede_unsent_task_commands(tx, attempt, now)
+}
+
+fn task_held_edit_resume_on(
+    tx: &Transaction<'_>,
+    state: &core::TaskExecutionState,
+    definition: &TaskDefinition,
+    edit_id: &str,
+) -> Result<Option<(TaskAttempt, core::TaskCheckContinuation)>> {
+    if state.current_attempt.as_ref().is_some_and(|attempt| {
+        !matches!(
+            attempt.status,
+            AttemptStatus::Parked | AttemptStatus::Stopped
+        ) && !(attempt.status == AttemptStatus::Lost
+            && attempt.native_work == NativeWorkEvidence::ConfirmedAbsent)
+    }) || !task_writer_scope_blockers_on(tx, &state.task_id, definition)?.is_empty()
+    {
+        return Ok(None);
+    }
+    let blocked: bool = db!(tx.query_row(
+        "SELECT provider_wait_scope IS NOT NULL OR EXISTS(SELECT 1 FROM json_each(?2) dep
+             WHERE NOT EXISTS(SELECT 1 FROM tasks d WHERE d.id=dep.value AND d.status='done'))
+         FROM tasks WHERE id=?1",
+        params![state.task_id, encode_json(&definition.depends)?],
+        |row| row.get(0),
+    ));
+    if blocked {
+        return Ok(None);
+    }
+    let raw: Option<String> = db!(tx.query_row(
+        "SELECT i.scope_json FROM task_attempts a
+         JOIN task_attempt_custody c ON c.task_id=a.task_id AND c.gen=a.gen AND c.attempt_id=a.attempt_id
+         JOIN task_runtime_intents i ON i.task_id=a.task_id AND i.gen=a.gen AND i.attempt_id=a.attempt_id
+         WHERE a.task_id=?1 AND a.gen=?2 AND a.role='executor' AND a.status='parked'
+           AND a.budget_charge='spent' AND c.stop_proof_json IS NOT NULL
+           AND c.native_scope IS NOT NULL AND c.native_ref IS NOT NULL AND c.workspace_ready=1
+           AND i.kind='start' AND i.state NOT IN ('sending','unknown')
+           AND NOT EXISTS(SELECT 1 FROM task_runtime_intents p WHERE p.attempt_id=a.attempt_id
+             AND p.kind='stop' AND p.state IN ('planned','sending','unknown'))
+         ORDER BY a.n DESC,i.created_at DESC LIMIT 1",
+        params![state.task_id, state.r#gen],
+        |row| row.get(0),
+    ).optional());
+    let Some(raw) = raw else { return Ok(None) };
+    let scope: CommandScope = runtime::decode_runtime_json(&raw)?;
+    let Some(runtime) = runtime::load_task_runtime_intent_on(tx, &scope)? else {
+        return Ok(None);
+    };
+    match task_account_blocker_on(tx, &runtime.attempt.route_binding, Some(&scope)) {
+        Ok(None) => {}
+        Ok(Some(_)) => return Ok(None),
+        Err(error) if error.code == ErrorCode::SourceIntegrity => return Ok(None),
+        Err(error) => return Err(error),
+    }
+    let continuation = task_check_continuation_on(
+        tx,
+        &state.task_id,
+        format!("edit-resume-{edit_id}"),
+        "The Owner updated the Task. Read the new Task definition before continuing.".to_owned(),
+    )?;
+    Ok((!continuation.wait_for_budget).then_some((runtime.attempt, continuation)))
 }
 
 fn supersede_unsent_task_commands(
@@ -4382,6 +4469,7 @@ impl Store {
         &mut self,
         principal: &str,
         request: &TaskEditRequest,
+        scope_admission: Result<()>,
         secrets: &core::SecretPolicy,
         now: i64,
     ) -> Result<Change<TaskMutationResponse>> {
@@ -4393,19 +4481,13 @@ impl Store {
             secrets,
             now,
             |tx| {
+                scope_admission?;
                 super::tasks::edit_task_definition_tx(
                     tx,
                     request,
                     now,
                     |definition, unmet_dependency| {
-                        edit_task_execution_tx(
-                            tx,
-                            &request.task_id,
-                            request.expected_rev,
-                            definition,
-                            unmet_dependency,
-                            now,
-                        )
+                        edit_task_execution_tx(tx, request, definition, unmet_dependency)
                     },
                 )
             },

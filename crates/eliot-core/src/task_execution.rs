@@ -418,6 +418,24 @@ pub struct TaskExecutionState {
     pub pending_cancel: bool,
 }
 
+impl TaskExecutionState {
+    pub fn held_edit_can_resume(&self, legacy_scope_repaired: bool) -> bool {
+        self.status == TaskStatus::Held
+            && (matches!(
+                self.held_reason.as_deref(),
+                Some(
+                    "blocked:unclear"
+                        | "analysis"
+                        | "gate"
+                        | "gate:accept_review"
+                        | "gate:merge"
+                        | "gate:replace_executor"
+                        | "gate:analysis_verdict"
+                )
+            ) || (self.held_reason.as_deref() == Some("infra") && legacy_scope_repaired))
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, JsonSchema, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum TaskExecutionEvent {
@@ -578,9 +596,19 @@ pub enum RecoveryEvidence {
 #[derive(Clone, Debug, PartialEq, Eq, JsonSchema, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum TaskEditRuntime {
-    ReplacePlanned { op_id: String },
+    ReplacePlanned {
+        op_id: String,
+    },
     AwaitStart,
-    Existing { op_id: String },
+    Existing {
+        op_id: String,
+    },
+    Held {
+        aggregate: bool,
+        legacy_scope_repaired: bool,
+        resume: Option<Box<(TaskAttempt, TaskCheckContinuation)>>,
+        stop_op_id: String,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, JsonSchema, Serialize, Deserialize)]
@@ -716,6 +744,16 @@ lifecycle_rules! {
         CLAIM: [Ready] "claim" ["admitted"] => Some(TaskStatus::Claimed);
         EDIT_READY: [Ready] "edit" ["ready_edit"] => None;
         EDIT_ACTIVE: [Claimed,Running] "edit" ["active_edit"] => None;
+        EDIT_HELD_AGGREGATE: [Held] "edit" ["held_aggregate"] => None;
+        EDIT_HELD_RESUME: [Held] "edit" ["held_resume"] => Some(TaskStatus::Running);
+        EDIT_HELD_READY: [Held] "edit" ["held_ready"] => Some(TaskStatus::Ready);
+        EDIT_HELD_CLAIM_GATE: [Held] "edit" ["held_claim_gate"] => Some(TaskStatus::Ready);
+        EDIT_HELD_GATE_RESUME: [Held] "edit" ["held_gate_resume"] => Some(TaskStatus::Running);
+        EDIT_HELD_GATE_READY: [Held] "edit" ["held_gate_ready"] => Some(TaskStatus::Ready);
+        EDIT_HELD_SCOPE_RESUME: [Held] "edit" ["held_legacy_scope_resume"] => Some(TaskStatus::Running);
+        EDIT_HELD_SCOPE_READY: [Held] "edit" ["held_legacy_scope_ready"] => Some(TaskStatus::Ready);
+        EDIT_HELD_KEEP: [Held] "edit" ["held_keep"] => None;
+        EDIT_HELD_OTHER: [Held] "edit" ["held_other"] => None;
         LAUNCH_OK: [Claimed] "launch_ok" ["first_running"] => Some(TaskStatus::Running);
         LAUNCH_ROUTE: [Claimed] "launch_failed" ["route_failure"] => Some(TaskStatus::Held), "provider";
         LAUNCH_RETRY: [Claimed] "launch_failed" ["other_below_limit"] => Some(TaskStatus::Ready);
@@ -1110,6 +1148,106 @@ pub fn reduce_task_execution(
                             TaskEditRuntime::Existing { op_id } => {
                                 let scope = edit_scope(&state, next_rev, op_id.clone())?;
                                 intents.push(TaskExecutionIntent::RevisionChanged { scope });
+                            }
+                            TaskEditRuntime::Held { .. } => {
+                                return Err(invalid_transition(
+                                    "active Task edit received held runtime facts",
+                                ));
+                            }
+                        }
+                    }
+                }
+                TaskStatus::Held => {
+                    let Some(TaskEditRuntime::Held {
+                        aggregate,
+                        legacy_scope_repaired,
+                        resume,
+                        stop_op_id,
+                    }) = runtime
+                    else {
+                        return Err(invalid_transition(
+                            "held Task edit requires held runtime facts",
+                        ));
+                    };
+                    let can_resume =
+                        !aggregate && state.held_edit_can_resume(*legacy_scope_repaired);
+                    let reopens = can_resume
+                        || !aggregate && state.held_reason.as_deref() == Some("gate:claim");
+                    let rule = match (*aggregate, state.held_reason.as_deref(), resume.is_some()) {
+                        (true, _, _) => EDIT_HELD_AGGREGATE,
+                        (false, Some("infra"), true) if *legacy_scope_repaired => {
+                            EDIT_HELD_SCOPE_RESUME
+                        }
+                        (false, Some("infra"), false) if *legacy_scope_repaired => {
+                            EDIT_HELD_SCOPE_READY
+                        }
+                        (false, Some("blocked:unclear" | "analysis"), true) => EDIT_HELD_RESUME,
+                        (false, Some("blocked:unclear" | "analysis"), false) => EDIT_HELD_READY,
+                        (false, Some("gate:claim"), _) => EDIT_HELD_CLAIM_GATE,
+                        (false, _, true) if can_resume => EDIT_HELD_GATE_RESUME,
+                        (false, _, false) if can_resume => EDIT_HELD_GATE_READY,
+                        (
+                            false,
+                            Some(
+                                "blocked:owner_stop" | "budget" | "provider" | "infra"
+                                | "dependency" | "children" | "gate:budget_extend",
+                            ),
+                            _,
+                        ) => EDIT_HELD_KEEP,
+                        _ => EDIT_HELD_OTHER,
+                    };
+                    rule.apply_task(&mut state)?;
+                    state.rev = next_rev;
+                    if reopens {
+                        state.held_reason = None;
+                    } else if *aggregate
+                        && !matches!(
+                            state.held_reason.as_deref(),
+                            Some(
+                                "blocked:owner_stop"
+                                    | "budget"
+                                    | "provider"
+                                    | "infra"
+                                    | "dependency"
+                            )
+                        )
+                    {
+                        state.held_reason = Some("children".to_owned());
+                    }
+                    if let Some(resume) = resume {
+                        let (attempt, continuation) = resume.as_ref();
+                        if !can_resume
+                            || attempt.role != AttemptRole::Executor
+                            || attempt.task != state.task_id
+                            || attempt.r#gen != state.r#gen
+                            || continuation.wait_for_budget
+                        {
+                            return Err(invalid_transition(
+                                "held Task edit cannot use this resume",
+                            ));
+                        }
+                        let mut attempt = attempt.clone();
+                        attempt.authorized_rev = next_rev;
+                        let scope = stop_scope(&attempt, continuation.op_id.clone())?;
+                        state.current_attempt = Some(attempt);
+                        intents.push(check_continuation(&mut state, &scope, continuation)?);
+                    } else if let Some(attempt) = state.current_attempt.as_mut() {
+                        if (reopens || attempt.role != AttemptRole::Executor)
+                            && matches!(
+                                attempt.status,
+                                AttemptStatus::Starting | AttemptStatus::Running
+                            )
+                        {
+                            ATTEMPT_STOP.apply(&mut attempt.status)?;
+                            intents.push(TaskExecutionIntent::Stop {
+                                scope: stop_scope(attempt, stop_op_id.clone())?,
+                                reason: "task_edit".to_owned(),
+                            });
+                        } else if attempt.status == AttemptStatus::Parked {
+                            if reopens || attempt.role != AttemptRole::Executor {
+                                ATTEMPT_CANCEL_PARKED.apply(&mut attempt.status)?;
+                            } else {
+                                attempt.authorized_rev = next_rev;
                             }
                         }
                     }
