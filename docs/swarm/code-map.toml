@@ -5367,6 +5367,15 @@ edits = [
 ]
 
 [[entry]]
+path = "plugins/codex/src/task_hooks.rs"
+fate = "keep"
+stage = 8
+target = "hooks.md"
+take = "Read back the trusted Task hook declarations and correlate bounded callback diagnostics to the original Codex turn."
+why = "The selected app-server owns the timeout and continues the turn. The existing authenticated Task source carries observations."
+src = "checked"
+
+[[entry]]
 path = "plugins/codex/src/live_recovery.rs"
 fate = "donor"
 stage = 12
