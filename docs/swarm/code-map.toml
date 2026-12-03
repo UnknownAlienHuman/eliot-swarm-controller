@@ -1536,8 +1536,8 @@ path = "crates/eliot-daemon/src/command_guard.rs"
 fate = "keep"
 stage = 10
 target = "security.md"
-take = "без правок"
-why = "статические защиты команд при нативных запросах разрешений; approval сохраняются"
+take = "Keep the native command approval guards."
+why = "The request classifier at command_guard.rs:85 applies the accepted command policy. Credential isolation belongs to the qualified process boundary."
 src = "checked"
 
 [[entry]]
@@ -2362,6 +2362,7 @@ edits = [
   { stage = 2, what = "Inspect one selected route, settle its Store request and show Owner qualification status without running fleet discovery.", symbols = ["requalify_route", "routes_qualification"] },
   { stage = 8, what = "Keep quota readback diagnostic. Functional Task restrictions use the scoped Hold writer.", refs = ["crates/eliot-daemon/src/router/catalog.rs:1132", "crates/eliot-daemon/src/router/catalog.rs:1321"], symbols = ["quota_for_snapshot", "overlay_quota_observation"] },
   { stage = 6, what = "Pin validated ProcessProfile revision and executable identity with each route. Surface capability refusal through doctor and revalidate the binding before spawn or resume.", refs = ["crates/eliot-daemon/src/router/catalog.rs:210-230", "crates/eliot-daemon/src/router/catalog.rs:2244-2246"] },
+  { stage = 10, what = "Reuse the selected route qualification for opt-in Claude shell protection. Keep the receipt limited to nonsecret profile and capability evidence, with an explicit refusal for an unavailable required restriction.", refs = ["crates/eliot-daemon/src/router/catalog.rs:143", "crates/eliot-daemon/src/config.rs:1795", "crates/eliot-daemon/src/config.rs:1818", "crates/eliot-daemon/src/plugin_host/host.rs:5109"], symbols = ["requalify_route", "check_selected_route"] },
   { stage = 12, what = "Preserve the bounded models readback through the qualified harness catalogue when native-session discovery moves to read-only inventory.", refs = ["crates/eliot-daemon/src/router/catalog.rs:850"], symbols = ["models"] },
   { stage = 12, what = "Preserve catalogue map traversal during the ACP cutover. The scanner matches entry by name against the Antigravity profile.", refs = ["crates/eliot-daemon/src/router/catalog.rs:1372"], symbols = ["serde_json::Map::entry"] },
   { stage = 1, what = "Project adapter declarations into the read-only harness inventory while retaining installation and source diagnostics. Enforce adapter workspace and configure policy server-side.", symbols = ["harness_inventory", "harness_models_until"] },
@@ -5222,7 +5223,10 @@ target = "plugins/claude-code.md"
 take = "Preserve the callback initialization, native resume and compaction. Record version-specific capability for the surface that was qualified."
 why = "read_effective_profile installs three ordinary tool callbacks at host.rs:931-950. Native compaction is dispatched at :1406."
 src = "checked"
-edits = [{ stage = 0, what = "quota.read returns unsupported at host.rs:562 after removal of the standalone quota reader.", refs = ["plugins/claude/src/host.rs:562"] }]
+edits = [
+  { stage = 0, what = "quota.read returns unsupported at host.rs:562 after removal of the standalone quota reader.", refs = ["plugins/claude/src/host.rs:562"] },
+  { stage = 10, what = "Qualify the effective, explicitly selected native sandbox settings through the existing launch and readback. Check the shell protection separately from file tools, hooks and MCP.", refs = ["plugins/claude/src/host.rs:2105", "plugins/claude/src/host.rs:2197-2217"], symbols = ["launch_session"] },
+]
 
 [[entry]]
 path = "plugins/claude/src/inference.rs"
@@ -5520,7 +5524,7 @@ target = "plugins/opencode.md"
 take = "Preserve prompt and interrupt behavior and the exact retained-session proofs required before safe resume."
 why = "Replace legacy host orchestration once detached Runtime carries its session and operation fences. Retire steer_input_removed only after equivalent uncertainty handling is wired."
 src = "checked"
-edits = [{ stage = 6, what = "Reuse prompt_with_delivery and interrupt; move session/readiness evidence into the shared resume flow and keep approval, MCP and retained-session checks until equivalent evidence is wired.", refs = ["plugins/opencode/src/host.rs:1744", "plugins/opencode/src/host.rs:1918", "plugins/opencode/src/host.rs:1967", "plugins/opencode/src/host.rs:2047", "plugins/opencode/src/host.rs:2137", "plugins/opencode/src/host.rs:2183", "plugins/opencode/src/host.rs:3248", "plugins/opencode/src/host.rs:3752", "plugins/opencode/src/native/client.rs:590", "plugins/opencode/src/native/client.rs:647"] }, { stage = 10, what = "Replace selected integration transfer in both the isolated model reader and the owned server start/resume path only after the OpenCode replacement is qualified. Keep explicit credential selection and the separate local-provider path.", refs = ["plugins/opencode/src/host.rs:2-15", "plugins/opencode/src/host.rs:351", "plugins/opencode/src/host.rs:874-887", "plugins/opencode/src/host.rs:1232-1235", "plugins/opencode/src/host.rs:3905-3933"], symbols = ["AuthSetup", "AuthTransfer", "IntegrationSelector", "transfer_selected_integration", "start_auth_selector", "launch_start_session"] }]
+edits = [{ stage = 6, what = "Reuse prompt_with_delivery and interrupt; move session/readiness evidence into the shared resume flow and keep approval, MCP and retained-session checks until equivalent evidence is wired.", refs = ["plugins/opencode/src/host.rs:1744", "plugins/opencode/src/host.rs:1918", "plugins/opencode/src/host.rs:1967", "plugins/opencode/src/host.rs:2047", "plugins/opencode/src/host.rs:2137", "plugins/opencode/src/host.rs:2183", "plugins/opencode/src/host.rs:3248", "plugins/opencode/src/host.rs:3752", "plugins/opencode/src/native/client.rs:590", "plugins/opencode/src/native/client.rs:647"] }, { stage = 10, what = "Move the isolated model reader and ordinary Agent start/resume onto the same qualified credential selection. Preserve selector validation and the separate local-provider path before deleting native/auth.rs.", refs = ["plugins/opencode/src/host.rs:5-14", "plugins/opencode/src/host.rs:1027-1068", "plugins/opencode/src/host.rs:1284", "plugins/opencode/src/host.rs:1434-1447", "plugins/opencode/src/host.rs:4148-4174"], symbols = ["AuthSetup", "AuthTransfer", "IntegrationSelector", "transfer_selected_integration", "start_auth_selector", "launch_start_session"] }]
 
 [[entry]]
 path = "plugins/opencode/src/host/task.rs"
@@ -5530,12 +5534,13 @@ target = "plugins/opencode.md"
 take = "Use the Task Attempt binding and retain exact native source and control receipts."
 why = "Binds the bounded OpenCode native transport and journal to one Task Attempt."
 src = "checked"
+edits = [{ stage = 10, what = "Move Task start and retained-session recovery to the selected credential replacement before removing the transfer. Keep the exact Attempt, native session and server custody binding.", refs = ["plugins/opencode/src/host/task.rs:781-786", "plugins/opencode/src/host/task.rs:838-864"], symbols = ["task_start", "AuthSetup", "start_auth_selector"] }]
 
 [[entry]]
 path = "plugins/opencode/src/native/auth.rs"
 fate = "delete"
 stage = 10
-why = "The isolated native-login transfer is the explicit security.md exception. Retire this file only after a working OpenCode replacement covers its callers in Stage 10."
+why = "The bounded native export and import at auth.rs:166, :497 and :591 pass one selected credential through Swarm memory into an isolated OpenCode store. Retire the transfer after its replacement covers model discovery, ordinary Agent start/resume and the Task Runtime. Preserve native auth-list metadata and selector validation at their remaining callers."
 src = "checked"
 edits = [{ stage = 0, what = "quota_credential_for/quota_credential и импорт BoundedReadError удаляются вместе с веткой opencode-go; изоляционный код auth.rs остаётся до этапа 10", refs = ["plugins/opencode/src/native/auth.rs:43", "plugins/opencode/src/native/auth.rs:679-770", "plugins/opencode/src/quota.rs:53-55"], symbols = ["quota_credential_for", "quota_credential", "BoundedReadError"] }]
 
@@ -5874,7 +5879,7 @@ target = "plugins/opencode.md"
 take = "capability declaration сохраняется с Console selector opencode; устаревший opencode-go получает unsupported"
 why = "opencode-go quota/export удаляется на этапе 0, но Console route и адаптер остаются"
 src = "checked"
-edits = [{ stage = 10, what = "Move the native auth-list arguments and argv construction here before removing the isolation transfer module. Preserve the Console auth-list capability.", refs = ["plugins/opencode/src/capabilities.rs:26", "plugins/opencode/src/capabilities.rs:35"], symbols = ["LIST_ARGUMENTS", "list_argv"] }, { stage = 0, what = "adhoc_integration становится Some(opencode); убрать мёртвую Go note branch; Console login и usage сохраняются", refs = ["plugins/opencode/src/capabilities.rs:80-96"], symbols = ["NativeQuotaReadback::adhoc_integration"] }, { stage = 1, what = "Declare profile choices alongside the native subagent policy, provider strategy and native-auth availability used by the daemon projection. The sibling swarm helper uses the same resolve and classify callbacks where supplied.", symbols = ["capabilities::declaration"] }]
+edits = [{ stage = 10, what = "Move the native auth-list arguments and argv construction here before removing the transfer module. Preserve the Console login and nonsecret auth-list metadata.", refs = ["plugins/opencode/src/capabilities.rs:31-53", "plugins/opencode/src/capabilities.rs:148-181", "plugins/opencode/src/native/auth.rs:152-155"], symbols = ["LIST_ARGUMENTS", "list_argv"] }, { stage = 0, what = "adhoc_integration становится Some(opencode); убрать мёртвую Go note branch; Console login и usage сохраняются", refs = ["plugins/opencode/src/capabilities.rs:80-96"], symbols = ["NativeQuotaReadback::adhoc_integration"] }, { stage = 1, what = "Declare profile choices alongside the native subagent policy, provider strategy and native-auth availability used by the daemon projection. The sibling swarm helper uses the same resolve and classify callbacks where supplied.", symbols = ["capabilities::declaration"] }]
 
 [[entry]]
 path = "plugins/opencode/src/native/mod.rs"
@@ -5884,7 +5889,7 @@ target = "plugins/opencode.md"
 take = "HTTP-клиент одного agent-сервера, prompt_with_delivery, interrupt, типизированный HttpOutcome, SSE-насос с backpressure"
 why = "reuse-map: переписать хост, оставить клиент; файлы без явного решения сохраняются по умолчанию"
 src = "checked"
-edits = [{ stage = 10, what = "Remove the auth module declaration and transfer re-exports after all users move to the working replacement.", refs = ["plugins/opencode/src/native/mod.rs:1", "plugins/opencode/src/native/mod.rs:11-13"], symbols = ["AuthSetup", "AuthTransfer", "IntegrationSelector", "transfer_selected_integration"] }]
+edits = [{ stage = 10, what = "Remove the auth module declaration and transfer re-exports after model discovery and both Runtime scopes use the replacement.", refs = ["plugins/opencode/src/native/mod.rs:1", "plugins/opencode/src/native/mod.rs:11-13"], symbols = ["AuthSetup", "AuthTransfer", "IntegrationSelector", "transfer_selected_integration"] }]
 
 [[entry]]
 path = "plugins/opencode/src/native/server.rs"
@@ -5894,7 +5899,7 @@ target = "plugins/opencode.md"
 take = "HTTP-клиент одного agent-сервера, prompt_with_delivery, interrupt, типизированный HttpOutcome, SSE-насос с backpressure"
 why = "reuse-map: переписать хост, оставить клиент; файлы без явного решения сохраняются по умолчанию"
 src = "checked"
-edits = [{ stage = 10, what = "Move the launch credential setup and pre-serve transfer to the qualified replacement before removing native/auth.rs. Preserve typed start outcomes and the separate local-provider path.", refs = ["plugins/opencode/src/native/server.rs:52-56", "plugins/opencode/src/native/server.rs:319", "plugins/opencode/src/native/server.rs:560-606"], symbols = ["AuthSetup", "AuthTransfer", "transfer_selected_integration"] }]
+edits = [{ stage = 10, what = "Replace the pre-serve credential transfer for both Agent and Task callers. Preserve typed refusal and unknown outcomes, isolated roots, readiness and the separate local-provider path.", refs = ["plugins/opencode/src/native/server.rs:52-56", "plugins/opencode/src/native/server.rs:327", "plugins/opencode/src/native/server.rs:557-617", "plugins/opencode/src/native/server.rs:690-703"], symbols = ["AuthSetup", "AuthTransfer", "transfer_selected_integration"] }]
 
 [[entry]]
 path = "apps/swarm-desktop/src/ui/settings_ui.rs"

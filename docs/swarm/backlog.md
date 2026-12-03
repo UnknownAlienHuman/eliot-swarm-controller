@@ -321,23 +321,31 @@ Open alongside earlier stages.
 
 ## Этап 10. Секреты второго уровня
 
-Контекст: [security.md](implementation/security.md), [plugins/claude-code.md](implementation/plugins/claude-code.md).
+Context — [security.md](implementation/security.md), [config.md](implementation/config.md), [runtime.md](implementation/runtime.md), [OpenCode](implementation/plugins/opencode.md), [Claude Code](implementation/plugins/claude-code.md).
 
-**Цель.** Усилить изоляцию credential там, где механизм харнесса реально доступен и проверен.
+**Цель.** Only the harness reads its native credential files. Keep resolved secrets out of Swarm configuration, Store records, journals, fixtures and logs. The default local profile uses the owner's OS account with native login, tools, MCP and network access. Hardened protection is an explicit choice backed by evidence on the selected route.
 
-**Что появляется.** При измеренной необходимости — credential gateway с подстановкой вне процесса агента. Узнаваемые формы и payload redaction уже входят в этап 0; ProcessProfile, allowlist и SecretRef задаются на этапе 6.
+**Что появляется.** An OpenCode credential path that retires the remaining transfer, plus qualified opt-in protection where the harness and OS can enforce it. Reuse Stage 0 payload rejection and redaction, Stage 5 check and forge boundaries, and Stage 6 launch profiles and selected environment SecretRefs.
 
-- [ ] Проверить имена настроек и поведение sandbox на точной версии Claude; Linux/WSL2, macOS и native Windows оценивать отдельно.
-- [ ] Шлюз вводить после замера: агент получает заменитель, реальный ключ подставляется вне его процесса; отражённый заголовок не попадает в ответ.
-- [ ] Убирать старый путь изоляционного переноса входа только после работающей замены для конкретного харнесса.
+Base — `63c08251b289277a878940b2080a4ed88cc8434c`, 2026-12-03.
+Open alongside earlier stages.
 
-**Что удаляется.** Файлы с сырым credential внутри доступной агенту области там, где квалифицирована замена; прежние auth-пути по карте. Перечень по текущему коду: `python3 -I docs/swarm/tools/codemap.py --stage 10`.
+- [ ] **Replace the OpenCode login isolation transfer.** Use a qualified OpenCode-owned login path or the selected provider's approved environment SecretRef. Carry the same credential selection through model discovery, ordinary Agent start and resume, and the Task Runtime's owned server. Preserve the separate local-provider route, Console auth-list metadata, exact session readback and bounded custody. Report a missing or ambiguous selection at the existing admission boundary with its recovery action. Reconcile uncertain effects through the original native binding. Retire the selected export/import path once the replacement serves all callers, and use existing custody and cleanup to reclaim only retired stores created for the transfer.
+  Needs: Stage 6 items 1 and 9 and the existing native session and Workspace custody paths.
 
-**Критерии приёмки.** Канарейка не читается агентом и не возвращается отражённым заголовком. Неподдержанная платформа сохраняет явно названное исключение security, а не фиктивный успех критерия. Сценарий 8. Подробности сценариев — [scenarios.md](implementation/scenarios.md); проверки документации не заменяют эти наблюдения.
+- [ ] **Qualify an explicitly selected Claude Code shell credential policy.** Use the existing route doctor and the effective settings of the exact executable. For Claude Code 2.1.335, verify `sandbox.enabled`, `sandbox.failIfUnavailable`, `sandbox.allowUnsandboxedCommands`, and `sandbox.credentials.envVars` or `sandbox.credentials.files` on the selected supported shell surface. Masking requires trusted settings, a qualified `sandbox.network.tlsTerminate` configuration and the intended injection hosts. Linux and WSL2 document sentinel file masking. macOS documents file denial for that mode and needs separate Swarm qualification. Native Windows lacks the vendor shell sandbox. Qualify any required protection for file tools, hooks and MCP separately. Refuse an unverified required restriction with its reason and recovery action. [Sandbox scope and startup](https://code.claude.com/docs/en/sandboxing#what-runs-outside-the-sandbox), [credential masking](https://code.claude.com/docs/en/sandboxing#mask-credentials), [file behavior](https://code.claude.com/docs/en/sandboxing#mask-credential-files), [2.1.335 release](https://github.com/anthropics/claude-code/releases/tag/v2.1.335).
+  Needs: Stage 6 item 1 and a selected Claude route, executable and OS to qualify.
 
-**Зависимости.** Этап 6; проверенные capability и реальное основание стоимости шлюза.
+- [ ] **Use a credential gateway only for a measured gap.** If an explicitly selected hardened route cannot meet its required protection with a qualified native mechanism, record the gap and the cost before introducing a gateway for that route. Resolve the selected SecretRef in the gateway and give the agent a scoped substitute bound to the approved destination. Verify that the real value stays out of agent processes, reflected responses and Swarm persistence and diagnostics. Use the existing wait and readback paths for gateway unavailability and uncertain effects. Close as `no_change` when the native mechanism covers the measured need.
+  Needs: Stage 6 item 1 and measured evidence of the selected route's gap. For Claude, use item 2's qualification.
 
-**На реальной машине.** Каждая заявленная ОС/версия харнесса. Native Windows без маски остаётся ограничением, пока не проверен другой механизм.
+**Что удаляется.** The OpenCode transfer and its superseded callers, once the replacement is live. Native credential handling stays with the harness. See `python -I docs/swarm/tools/codemap.py --stage 10`.
+
+**Критерии приёмки.** Walk [scenario 8](implementation/scenarios.md). Exercise OpenCode model discovery, ordinary start and resume, and Task launch on the replacement. Verify selected and unavailable credentials and inspect Swarm events, journals, logs and exports for leakage using ephemeral canaries. For a claimed hardened route, prove the requested boundary and refusal when it is unavailable. Test that a masked value cannot be recovered from a response or diagnostics. Verify the default local route under the current owner account.
+
+**Зависимости.** The OpenCode replacement and Claude qualification can proceed independently. Gateway work is conditional on the measured gap.
+
+**На реальной машине.** Record the executable version, OS, policy surface and outcome for each claimed capability. Treat the Claude 2.1.335 vendor settings as documentation evidence until the selected Swarm route is exercised.
 
 ## Этап 11. Облако и удалённый MCP
 
