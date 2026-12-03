@@ -2130,11 +2130,22 @@ impl Router {
             args.remove("task_intake");
         }
         let replay_request = request.clone();
-        if let Some(result) = self
+        match self
             .replay_command_submission(&mut request, principal, remote)
-            .await?
+            .await
         {
-            return Ok(result);
+            Ok(Some(result)) => return Ok(result),
+            Ok(None) => {}
+            Err(error) if task_intake && error.code == ErrorCode::IdConflict => {
+                let receipt = self
+                    .inner
+                    .store
+                    .lock()
+                    .await
+                    .launch_task_receipt(&replay_request)?;
+                return receipt.map(task_launch_submit_result).ok_or(error);
+            }
+            Err(error) => return Err(error),
         }
         if task_intake
             && let Some(receipt) = self.admit_managed_goal_launch(&replay_request).await?
