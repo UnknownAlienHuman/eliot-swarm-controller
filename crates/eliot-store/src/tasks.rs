@@ -908,7 +908,7 @@ pub(super) fn commit_task_plan_tx(
                 criteria,
                 ..
             } => {
-                let child_id = ulid::Ulid::new().to_string();
+                let child_id = ulid::Ulid::generate().to_string();
                 events.push(insert_task_plan_child_tx(
                     tx, parent, &child_id, definition, now,
                 )?);
@@ -3000,7 +3000,7 @@ pub(super) fn settle_deferred_integration_controls_tx(
                 )
             })?;
         let parent = task_summary(tx, task)?;
-        let child_id = ulid::Ulid::new().to_string();
+        let child_id = ulid::Ulid::generate().to_string();
         insert_task_plan_child_tx(tx, &parent, &child_id, &request.definition, now)?;
         let (attempts, wall_ms, usd): (i64, i64, Option<f64>) = db!(tx.query_row(
             "SELECT attempts_left,wall_left_ms,usd_left FROM tasks WHERE id=?1",

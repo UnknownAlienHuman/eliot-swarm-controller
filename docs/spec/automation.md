@@ -369,8 +369,8 @@ literal targetless coordination DTOs as event rules (no templates; bounded, secr
 payloads) through the existing CAS and mailbox path with rule principal attribution and
 rule-action limits.
 
-An interval `every` value uses the humantime duration grammar and must be positive with
-whole-millisecond precision; it is normalized to signed `period_ms`. An explicit interval
+An interval `every` value uses the [elapsed-duration grammar](../../crates/eliot-core/src/presentation.rs)
+and must be positive with whole-millisecond precision. It is normalized to signed `period_ms`. An explicit interval
 `anchor` is a signed Unix epoch millisecond integer. Registration captures one
 signed epoch-millisecond sample and uses that same value to resolve an omitted interval
 anchor, compute the initial `next_due_at`, and initialize Store state. Store commits the
@@ -1436,7 +1436,7 @@ exists, with no ambient SSH configuration fallback.
 
 The raw arguments are Core [`GitFetchDefinitionArgs`](../../crates/eliot-core/src/api/git.rs);
 all supplied values are literal and do not accept event or subject templates. Optional
-`timeout` uses humantime, must be positive with whole-millisecond precision and fit a
+`timeout` uses the timer interval grammar, must be positive with whole-millisecond precision and fit a
 checked platform `Instant` deadline (unrepresentable values are `invalid`, never panic),
 and defaults to 10 minutes when omitted. This registered-project timer example uses the
 `app` owner configuration in [configuration](configuration.md#project-registration-and-rule-authority).
@@ -1516,7 +1516,7 @@ do = [{ action = "git.publish", repository = "app", remote = "qa" }]
 
 Omit `remote` for local commit only. `create_pr` defaults to `false`; enabling it requires
 both a named approved publication remote and the Owner's `github_cli` settings. `timeout`
-uses humantime, positive whole milliseconds, and defaults to 10 minutes. The action's
+uses the timer interval grammar, requires positive whole milliseconds, and defaults to 10 minutes. The action's
 literal arguments and the event's retained snapshot become Core `GitPublishTrigger` and
 `FrozenGitPublish` values in the ordinary command args. No separate publication queue or
 effect table is added. Rule-event replay resolves the retained child first; an unknown
@@ -1610,7 +1610,7 @@ safe canonical directory. Script entry resolution always uses the approved scrip
 On Windows, Run passes the ordinary display path as the working directory after checking
 that it resolves to the same admitted canonical directory.
 
-`timeout` uses the humantime duration grammar and positive-millisecond validation already
+`timeout` uses the elapsed-duration grammar and positive-millisecond validation already
 used for timer intervals. It must represent a positive whole number of milliseconds and
 allow a checked runtime deadline; when omitted it defaults to `10m`. This contract adds
 no fixed run-specific maximum. `env`, when present, is a bounded map of literal nonsecret strings. Project Run names

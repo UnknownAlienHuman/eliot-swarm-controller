@@ -17,6 +17,9 @@ const SECONDS_PER_DAY: u64 = 86_400;
 /// Months and years are fixed elapsed lengths. Fractions must be exactly
 /// representable at the precision of the unit.
 pub fn parse_elapsed_duration(value: &str) -> Option<Duration> {
+    if value == "0" {
+        return Some(Duration::ZERO);
+    }
     let mut remaining = value.trim_start();
     let mut elapsed = Duration::ZERO;
     loop {
@@ -26,7 +29,7 @@ pub fn parse_elapsed_duration(value: &str) -> Option<Duration> {
             .find(|c: char| !c.is_ascii_alphabetic() && c != 'µ')
             .unwrap_or(unit_and_rest.len());
         let (unit, rest) = unit_and_rest.split_at(unit_end);
-        elapsed = elapsed.checked_add(elapsed_component(number, unit)?)?;
+        elapsed = add_elapsed_component(elapsed, number, unit)?;
         remaining = rest.trim_start();
         if remaining.is_empty() {
             return Some(elapsed);
@@ -34,7 +37,7 @@ pub fn parse_elapsed_duration(value: &str) -> Option<Duration> {
     }
 }
 
-fn elapsed_component(number: &str, unit: &str) -> Option<Duration> {
+fn add_elapsed_component(elapsed: Duration, number: &str, unit: &str) -> Option<Duration> {
     let (integer, fraction) = number
         .split_once('.')
         .map_or((number, None), |(integer, fraction)| {
@@ -54,25 +57,39 @@ fn elapsed_component(number: &str, unit: &str) -> Option<Duration> {
         "y" | "yr" | "yrs" | "year" | "years" => (SECONDS_PER_YEAR, 0),
         _ => return None,
     };
-    let whole = Duration::from_secs(integer.checked_mul(seconds)?)
-        .checked_add(Duration::from_nanos(integer.checked_mul(nanos)?))?;
+    let whole = add_elapsed_parts(
+        elapsed,
+        integer.checked_mul(seconds)?,
+        integer.checked_mul(nanos)?,
+    )?;
     let Some(fraction) = fraction else {
         return Some(whole);
     };
     let (digits, places) = duration_digits(fraction)?;
     let divisor = 10_u64.checked_pow(places)?;
-    let (scale, from_units): (u64, fn(u64) -> Duration) = match (seconds, nanos) {
+    let (scale, fractional_nanos) = match (seconds, nanos) {
         (0, 1) => return None, // Fractional nanoseconds are invalid.
-        (0, nanos) => (nanos, Duration::from_nanos),
-        (1 | 60, 0) => (seconds * 1_000_000_000, Duration::from_nanos),
-        (seconds, 0) => (seconds, Duration::from_secs),
-        _ => return None,
+        (0, nanos) => (nanos, true),
+        (1 | 60, _) => (seconds * 1_000_000_000, true),
+        (seconds, _) => (seconds, false),
     };
     let scaled = digits.checked_mul(scale)?;
     if !scaled.is_multiple_of(divisor) {
         return None;
     }
-    whole.checked_add(from_units(scaled / divisor))
+    let fraction = scaled / divisor;
+    if fractional_nanos {
+        add_elapsed_parts(whole, 0, fraction)
+    } else {
+        whole.checked_add(Duration::from_secs(fraction))
+    }
+}
+
+fn add_elapsed_parts(elapsed: Duration, seconds: u64, nanos: u64) -> Option<Duration> {
+    // The input grammar bounds each nanosecond sum before carrying seconds.
+    let nanos = nanos.checked_add(elapsed.subsec_nanos().into())?;
+    Duration::from_secs(elapsed.as_secs().checked_add(seconds)?)
+        .checked_add(Duration::from_nanos(nanos))
 }
 
 fn duration_digits(value: &str) -> Option<(u64, u32)> {

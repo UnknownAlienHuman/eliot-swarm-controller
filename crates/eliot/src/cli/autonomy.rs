@@ -47,9 +47,14 @@ fn parse_since_utc(value: &str) -> Option<i64> {
     if date_time.as_bytes()[10] != b'T' || !(suffix.ends_with('Z') || suffix.ends_with("+00:00")) {
         return None;
     }
+    // Preserve the older UTC parser's treatment of an empty fraction and a
+    // short suffix beginning and ending with Z.
     let normalized;
     let value = if matches!(suffix, ".Z" | ".+00:00") {
         normalized = format!("{date_time}{}", &suffix[1..]);
+        normalized.as_str()
+    } else if suffix.starts_with('Z') && (2..=6).contains(&suffix.len()) {
+        normalized = format!("{date_time}Z");
         normalized.as_str()
     } else {
         value

@@ -630,7 +630,7 @@ impl Store {
             let event = integration_event(tx, task, id, event_kind, now)?;
             supersede_integration_checks_tx(tx, &step.rebuild_checks, now)?;
             if result == IntegrationTaskOutcome::NotSent && transition.state.status == TaskStatus::Integrating {
-                insert_step(tx, &ulid::Ulid::new().to_string(), "push_main", &step.candidate, &step.transport, step.new_oid.as_deref(), now)?;
+                insert_step(tx, &ulid::Ulid::generate().to_string(), "push_main", &step.candidate, &step.transport, step.new_oid.as_deref(), now)?;
             } else {
                 let ticket = if transition.state.status == TaskStatus::Queued { event.seq } else { 0 };
                 let merged = if outcome == Published { step.new_oid.as_deref() } else { None };

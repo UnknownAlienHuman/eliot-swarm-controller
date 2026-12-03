@@ -220,7 +220,7 @@ impl PublicationGit {
         {
             return Err(not_allowed("Rebuild checkout requires full Git object IDs"));
         }
-        let view = self.view.join(format!("check-{}", Ulid::new()));
+        let view = self.view.join(format!("check-{}", Ulid::generate()));
         create_private_directory_new(&view)?;
         let mut checkout = Self {
             view,

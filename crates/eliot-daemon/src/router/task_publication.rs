@@ -146,7 +146,7 @@ impl Router {
         crate::automation::verify_project_registration(&self.inner.data_root, &registration)
             .await?;
         let transport = task_publication::freeze(&registration, &candidate.base).await?;
-        let id = Ulid::new().to_string();
+        let id = Ulid::generate().to_string();
         let mut store = self.inner.store.lock().await;
         let event = store.plan_task_integration(&id, &candidate, &transport, now_ms())?;
         self.publish_locked(&[event]);
@@ -212,7 +212,7 @@ impl Router {
                 .await;
                 match result {
                     Ok(new_oid) => {
-                        let next = Ulid::new().to_string();
+                        let next = Ulid::generate().to_string();
                         let events = self.inner.store.lock().await.record_integration_squash(
                             &step.id,
                             &next,
@@ -300,7 +300,7 @@ impl Router {
             }
         };
         if step.candidate.base == base {
-            let next = Ulid::new().to_string();
+            let next = Ulid::generate().to_string();
             let events = self
                 .inner
                 .store
@@ -604,7 +604,7 @@ impl Router {
             .lock()
             .await
             .integration_scan_scope(&step.id)?;
-        let attempt_id = Ulid::new().to_string();
+        let attempt_id = Ulid::generate().to_string();
         let work = self.inner.store.lock().await.begin_secret_scan(
             &scope,
             &scan.key,
