@@ -333,23 +333,27 @@ fn project_held_tasks(
 ) -> eliot_core::Result<()> {
     let mut stmt = db
         .prepare_cached(
-            "SELECT t.id,t.held_reason,t.updated_at,m.delivery_id,m.admitted_at,
-                COALESCE(h.next_probe_at,h.retry_after)
+        "SELECT t.id,COALESCE(t.held_reason,'provider'),t.updated_at,m.delivery_id,m.admitted_at,
+                COALESCE(h.next_probe_at,h.retry_after),h.task_probe_op IS NOT NULL
          FROM tasks t LEFT JOIN messages m ON m.thread='task:' || t.id
             AND m.recipient=0 AND m.owner_wait_closed_at IS NULL
          LEFT JOIN provider_holds h ON h.scope=t.provider_wait_scope
-         WHERE t.status='held' AND (?1 IS NULL OR t.id=?1)",
+         WHERE (t.status='held' OR (t.status='running' AND h.task_probe_op IS NOT NULL))
+           AND (?1 IS NULL OR t.id=?1)",
         )
         .map_err(sql_error)?;
     let mut rows = stmt.query([exact]).map_err(sql_error)?;
     while let Some(row) = rows.next().map_err(sql_error)? {
         let task: String = row.get(0).map_err(sql_error)?;
-        let reason: Option<String> = row.get(1).map_err(sql_error)?;
+        let reason: String = row.get(1).map_err(sql_error)?;
         let updated: i64 = row.get(2).map_err(sql_error)?;
         let delivery: Option<String> = row.get(3).map_err(sql_error)?;
         let admitted: Option<i64> = row.get(4).map_err(sql_error)?;
-        let mut wait = super::tasks::task_owner_wait(reason.as_deref().unwrap_or_default());
+        let mut wait = super::tasks::task_owner_wait(&reason);
         wait.next_at_ms = row.get(5).map_err(sql_error)?;
+        if row.get::<_, bool>(6).map_err(sql_error)? {
+            wait.next_step = "Read the result of the current provider probe.".to_owned();
+        }
         let mut entry = item(
             OwnerInboxKind::LaunchQueue,
             format!("held_task:{task}"),

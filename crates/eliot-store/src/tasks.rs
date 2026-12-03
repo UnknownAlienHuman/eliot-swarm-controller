@@ -966,6 +966,16 @@ pub(super) fn apply_task_execution_state_tx(
             now,
         )?;
     }
+    if state.status == TaskStatus::Running {
+        let trial: bool = db!(tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM tasks t JOIN provider_holds h ON h.scope=t.provider_wait_scope
+               WHERE t.id=?1)",
+            [&state.task_id], |row| row.get(0)
+        ));
+        if trial {
+            return Ok(());
+        }
+    }
     sync_task_wait_tx(
         tx,
         &state.task_id,

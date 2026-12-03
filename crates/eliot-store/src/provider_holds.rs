@@ -218,6 +218,11 @@ pub(super) struct TaskTurnOutcome {
     provider_restriction: Option<ProviderRestriction>,
 }
 
+pub(super) enum TaskProviderTransition {
+    Held(String),
+    ProbeSucceeded,
+}
+
 // Item 2 admits these immutable facts from an authenticated Runtime. A start
 // receipt only identifies the turn to read back. It supplies no outcome.
 pub(super) fn read_task_turn_outcomes(
@@ -334,7 +339,7 @@ fn settle_task_provider_probe_tx(
     outcome: &TaskTurnOutcome,
     policy: &core::api::ProbeDefinition,
     now: i64,
-) -> Result<Change<Option<String>>> {
+) -> Result<Change<Option<TaskProviderTransition>>> {
     let binding = &outcome.runtime_id;
     let mut events = Vec::new();
     if outcome.outcome == core::TurnOutcome::Unknown {
@@ -389,8 +394,13 @@ fn settle_task_provider_probe_tx(
             now,
         )?);
     }
+    let transition = if lifted {
+        TaskProviderTransition::ProbeSucceeded
+    } else {
+        TaskProviderTransition::Held(hold.to_owned())
+    };
     Ok(Change {
-        value: (!lifted).then(|| hold.to_owned()),
+        value: Some(transition),
         events,
     })
 }
@@ -455,7 +465,7 @@ pub(super) fn apply_task_turn_outcome_tx(
     outcome: &TaskTurnOutcome,
     policy: &core::api::ProbeDefinition,
     now: i64,
-) -> Result<Change<Option<String>>> {
+) -> Result<Change<Option<TaskProviderTransition>>> {
     let scope = &outcome.scope;
     let route: Option<(String, bool)> = tx.query_row(
         "SELECT a.route_binding_json,
@@ -556,7 +566,7 @@ pub(super) fn apply_task_turn_outcome_tx(
         now,
     )?);
     Ok(Change {
-        value: Some(route_scope),
+        value: Some(TaskProviderTransition::Held(route_scope)),
         events,
     })
 }
@@ -799,6 +809,11 @@ impl Store {
                 let mut query = tx.prepare(
                     "SELECT scope, kind, probe_outcome_unknown FROM provider_holds
                      WHERE attention_notified = 0 AND state = 'held'
+                       AND NOT EXISTS (
+                         SELECT 1 FROM messages m WHERE m.recipient=0
+                           AND m.thread='hold:' || provider_holds.scope
+                           AND m.owner_wait_closed_at IS NULL
+                       )
                        AND (probe_outcome_unknown = 1 OR (retry_after IS NULL AND automatic_probes >= ?1))
                      ORDER BY held_since, scope LIMIT 4",
                 ).map_err(sql_error)?;

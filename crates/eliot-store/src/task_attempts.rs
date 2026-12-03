@@ -3517,8 +3517,32 @@ impl Store {
                 }
                 let change = provider_holds::apply_task_turn_outcome_tx(tx, turn, &policy, now)?;
                 events.extend(change.events);
-                if let Some(hold) = change.value {
-                    events.extend(enter_task_provider_hold_tx(tx, &turn.scope, &hold, now)?);
+                match change.value {
+                    Some(provider_holds::TaskProviderTransition::Held(hold)) => {
+                        events.extend(enter_task_provider_hold_tx(tx, &turn.scope, &hold, now)?);
+                    }
+                    Some(provider_holds::TaskProviderTransition::ProbeSucceeded) => {
+                        let state = load_task_execution_state_on(tx, &turn.scope.task)?;
+                        if state.status == TaskStatus::Running
+                            && state
+                                .current_attempt
+                                .as_ref()
+                                .is_some_and(|attempt| turn.scope.validate_for(attempt).is_ok())
+                        {
+                            super::tasks::set_provider_wait_tx(tx, &turn.scope.task, None)?;
+                            super::tasks::sync_task_wait_tx(tx, &turn.scope.task, None, now)?;
+                            events.push(insert_daemon_event(
+                                tx,
+                                now,
+                                "task.hold_lifted",
+                                "task",
+                                None,
+                                None,
+                                json!({"scope":turn.scope}),
+                            )?);
+                        }
+                    }
+                    None => {}
                 }
                 provider_holds::record_task_provider_cursor_tx(tx, *seq)?;
             }

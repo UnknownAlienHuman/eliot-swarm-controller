@@ -3227,7 +3227,7 @@ take = "retain_write_tx и Sender переносятся в keep-файл хра
 why = "Владельческие требования «пробуждение по ответу» и «пробуждение по завершению фонового процесса» сохраняются; файл содержит shared notice gate, а не только почту и переменные (заголовок файла); почта удаляется, пробуждение переносится."
 src = "checked"
 edits = [
-  { stage = 3, what = "Write and retire owner wait Envelopes in the transaction that changes the underlying blocker.", refs = ["crates/eliot-store/src/coordination.rs:44"], symbols = ["sync_owner_wait_tx"] },
+  { stage = 3, what = "Write and retire owner wait Envelopes in the transaction that changes the underlying blocker.", refs = ["crates/eliot-store/src/coordination.rs:59"], symbols = ["sync_owner_wait_tx"] },
 ]
 
 [[entry]]
@@ -3599,7 +3599,7 @@ why = "старый owner inbox удаляется на этапе 7; gate и sw
 src = "checked"
 edits = [
   { stage = 4, what = "Project the live folder Task wait and next action from its committed Event and owner notification. Keep retained timer wait readback for ordinary timer callers during their migration. The retained Owner inbox combines Task and assignment wait projections.", refs = ["crates/eliot-store/src/owner_inbox.rs:133", "crates/eliot-store/src/owner_inbox.rs:134", "crates/eliot-store/src/owner_inbox.rs:2490", "crates/eliot-store/src/owner_inbox.rs:2617"], symbols = ["project_assignment_waits"] },
-  { stage = 3, what = "Project committed Task wait and provider Hold Envelopes with live probe timing. Preserve retained inbox subjects.", refs = ["crates/eliot-store/src/owner_inbox.rs:328", "crates/eliot-store/src/owner_inbox.rs:1561", "crates/eliot-store/src/owner_inbox.rs:2596"], symbols = ["project_held_tasks", "project_holds", "project_task_owner_waits"] },
+  { stage = 3, what = "Project committed Task wait and provider Hold Envelopes with live probe timing. Preserve retained inbox subjects.", refs = ["crates/eliot-store/src/owner_inbox.rs:328", "crates/eliot-store/src/owner_inbox.rs:1565", "crates/eliot-store/src/owner_inbox.rs:2600"], symbols = ["project_held_tasks", "project_holds", "project_task_owner_waits"] },
   { stage = 4, what = "Move recorded_missing_work and its reconciliation predicate with the proof donor. Keep legacy unresolved-work projection tied to authoritative retained evidence.", refs = ["crates/eliot-store/src/owner_inbox.rs:1418", "crates/eliot-store/src/owner_inbox.rs:1425"], symbols = ["owner_decisions::recorded_missing_work"] },
   { stage = 5, what = "Keep unknown legacy check obligations visible to the owner until their retained evidence is settled or migrated.", refs = ["crates/eliot-store/src/owner_inbox.rs:329"] },
 ]
@@ -3671,7 +3671,7 @@ edits = [
   { stage = 0, what = "общим Store API по переданному harness атомарно очистить только доказанные quota held rows без retry_after/probe_command с durable hold_cleared; сохранить unknown probe claim и неоднозначную атрибуцию", refs = ["crates/eliot-store/src/provider_holds.rs:28-130", "crates/eliot-store/src/provider_holds.rs:1276-1388", "crates/eliot-store/src/provider_holds/admin.rs:148-165"], symbols = ["attribute_legacy_provider_holds"] },
   { stage = 12, what = "при подключении структурных ACP quota-событий удалить retired_text_quota_holds capability, clear_retired_text_quota_holds и его startup/maintenance вызывающих; новые структурные Hold не очищать как legacy text warnings" },
   { stage = 2, what = "Use one Hold owner for claim and retained Agent admission. Check the selected route and qualified Account together, preserve attribution and retry/probe ownership, and keep unqualified 429 or text from becoming Account-wide restrictions.", refs = ["crates/eliot-store/src/provider_holds.rs:89", "crates/eliot-store/src/provider_holds.rs:213", "crates/eliot-store/src/provider_holds.rs:1018", "crates/eliot-store/src/provider_holds.rs:1271", "crates/eliot-store/src/provider_holds.rs:1628"], symbols = ["attribute_legacy_provider_holds", "provider_holds_for_scopes", "require_unheld_tx", "require_dispatch_tx", "record_restriction_tx"] },
-  { stage = 3, what = "Read authenticated terminal Attempt facts, count route failures, and reserve or settle the exact Task probe. Commit one owner Envelope per Hold episode.", refs = ["crates/eliot-store/src/provider_holds.rs:223", "crates/eliot-store/src/provider_holds.rs:454", "crates/eliot-store/src/provider_holds.rs:111", "crates/eliot-store/src/provider_holds.rs:332"], symbols = ["read_task_turn_outcomes", "apply_task_turn_outcome_tx", "reserve_task_probe_tx", "settle_task_provider_probe_tx"] },
+  { stage = 3, what = "Read authenticated terminal Attempt facts, count route failures, and reserve or settle the exact Task probe. Commit one owner Envelope per Hold episode.", refs = ["crates/eliot-store/src/provider_holds.rs:228", "crates/eliot-store/src/provider_holds.rs:463", "crates/eliot-store/src/provider_holds.rs:111", "crates/eliot-store/src/provider_holds.rs:336"], symbols = ["read_task_turn_outcomes", "apply_task_turn_outcome_tx", "reserve_task_probe_tx", "settle_task_provider_probe_tx"] },
 ]
 
 [[entry]]
