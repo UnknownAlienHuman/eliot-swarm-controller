@@ -520,6 +520,7 @@ pub struct HarnessCapabilities {
     pub native_route: NativeRoute,
     pub task_route_minimum: Option<[u64; 3]>,
     pub task_route_capabilities: &'static [super::TaskRouteCapability],
+    pub launch_capabilities: Option<super::HarnessLaunchCapabilities>,
     pub native_auth: Option<NativeAuthCapability>,
     pub auth_inventory: Option<NativeAuthInventory>,
     /// How to freeze a launch without a saved profile and seed its installed preset.
