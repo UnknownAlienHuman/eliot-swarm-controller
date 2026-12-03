@@ -211,7 +211,7 @@ Open alongside earlier stages.
   Needs: item 2 and the retained Store backup and control-log boundary.
 - [ ] **Preserve settings and approval on both scopes.** Freeze the config revision with each send. Keep Store-only effort separate from launch effort and a native setter. Wait for an earlier setter to settle at a safe boundary and read back unknown against its original scope, op_id and native session. Retain ordinary chat settings and approval. A new Task model requires a new bounded Attempt.
   Needs: items 1 and 2 and the existing configure and dispatch owners.
-- [ ] **Qualify OpenCode on the common Runtime.** Port the existing [OpenCode](implementation/plugins/opencode.md) start, delivery, interrupt and retained-session evidence onto the shared path. Prove both ExecutionScopes on an installed version and expose unsupported capabilities explicitly. Keep the bounded native history and transport readers. General ACP extraction belongs with its first qualified ACP route.
+- [x] **Qualify OpenCode on the common Runtime.** Port the existing [OpenCode](implementation/plugins/opencode.md) start, delivery, interrupt and retained-session evidence onto the shared path. Prove both ExecutionScopes on an installed version and expose unsupported capabilities explicitly. Keep the bounded native history and transport readers. General ACP extraction belongs with its first qualified ACP route.
   Needs: items 3–8.
 - [ ] **Report exhausted daemon restarts outside the daemon.** Keep the per-user service managers and their existing retry limits. Make the native failure evidence visible with the reason and recovery action even when the daemon is down. On recovery, import the stable crash identity into one redacted owner Envelope. Prove the Windows and Linux paths without a running daemon.
   Needs: items 5 and 6 and the existing crash records and owner inbox.
@@ -270,25 +270,34 @@ Open alongside earlier stages.
 
 ## Этап 8. Хуки
 
-Контекст: [hooks.md](implementation/hooks.md), [task-controller.md](implementation/task-controller.md), [runtime.md](implementation/runtime.md), [plugins/claude-code.md](implementation/plugins/claude-code.md), [plugins/codex.md](implementation/plugins/codex.md).
+Context — [hooks.md](implementation/hooks.md), [task-controller.md](implementation/task-controller.md), [runtime.md](implementation/runtime.md), [automata.md](implementation/automata.md), [Claude Code](implementation/plugins/claude-code.md), [Codex](implementation/plugins/codex.md).
 
-**Цель.** Доставлять поручения/поправки в ход с ограниченным Stop, не превращая хук в источник истины.
+**Цель.** Keep a Task moving toward a verified update of main or an accepted result when the harness ends a turn, compacts, or misses a callback. Direct the owner to decisions only they can make.
 
-**Что появляется.** swarm hook через свой runtime, stop_blocks с дедупликацией событий, восстановление после compact, квалифицированные provider-события.
+**Что появляется.** A qualified Task hook path on the existing Codex Runtime, one Store-owned Stop decision, and revision-bound correction and context delivery. Native hooks, approvals, explicit compaction and wake delivery for ordinary Agent chats retain their existing authorities.
 
-- [ ] Согласовать F/K и сброс Stop с automata; после трёх блокировок без прогресса отпустить ход и передать решение детектору.
-- [ ] При недоступном демоне отвечать в deadline из runtime-журнала/кэша; позднюю доставку перенести в следующий вход, не терять сообщение.
-- [ ] После компакции доставить текущую task rev и пакет передачи; ревизия/attempt_id берутся из аутентифицированной привязки.
-- [ ] Проверить failure/timeout каждого hook на установленной версии. Обновление харнесса проходит автоматическую переквалификацию и не рвёт resume; Hold(version) — только при её провале. onFailure передавать только поддерживаемому событию; неизвестное поле не считать надёжным блокированием.
-- [ ] Подключить структурированные quota/rate-limit события квалифицированных адаптеров; текстовый provider_hint не становится Hold.
+Base — `a62d20ddcf7a59fc9d588e51aa9c1b6228d6dd78`, 2026-12-03.
+Open alongside earlier stages.
 
-**Что удаляется.** Отдельные контекстные вставки и факты доставки после переноса в общий путь runtime/hook. Перечень по текущему коду: `python3 -I docs/swarm/tools/codemap.py --stage 8`.
+- [ ] **Qualify bounded Codex callbacks on the current Task Runtime.** Extend the existing route doctor and authenticated Runtime binding for the Codex app-server surface. Qualify the installed executable, effective hook configuration and each event this stage uses together. Admit only the bound Runtime and current authorized revision, with exact native correlation where the event supports it. Initially return the native continue response and prove arrival, duplicate identity, timeout, command error and missing callback behavior. Requalify changed inputs before use and keep the exact native session when the route still qualifies. An optional callback failure falls back to existing Task recovery. A failed required route capability uses the existing wait, reason and growing probe interval. Keep provider evidence on the existing typed source and Hold path.
+  Needs: Stage 2 item 4 and Stage 6 items 1, 2, 4 and 5 for the Windows route. Linux qualification uses Stage 6 item 6 in place of item 5.
 
-**Критерии приёмки.** Четвёртый Stop без прогресса не блокирует ход; дубликат hook не удваивает счётчик. После compact приходит актуальная rev. Таймаут/ошибка имеет явный fallback. Сценарии 4, 12, 24, 26; нагрузочный прогон с 10 агентами и сопоставление throughput/p95 с записанной базой; оптимизация транспорта выбирается по измеренному узкому месту. Подробности сценариев — [scenarios.md](implementation/scenarios.md); проверки документации не заменяют эти наблюдения.
+- [ ] **Deliver retained Task corrections at the next eligible input.** Bind the original Envelope, Delivery, revision and Attempt before native input. Use the existing continuation, command journal and exact source receipt to settle in Store order. Keep qualified current-turn steer through its existing scoped operation. Queue only work that has no started effect or has proven absence under the same fence. A lost native reply stays unknown and is read by the original ID. An edit or revoke fences new use of the old correction. A late authenticated receipt settles only its original Delivery.
+  Needs: Stage 2 item 6, Stage 3 items 2 and 6, and Stage 6 items 2 and 3. Stage 7 item 11 supplies current-turn steer on Windows. Starts independently of the callback slice.
 
-**Зависимости.** Этап 7; один источник счётчиков в automata и журнал runtime.
+- [ ] **Admit one bounded Task Stop continuation.** Apply the existing F/K definitions and Task counter in the Store transaction that retains the outcome by original callback key and digest. Bind the exact executor, turn and current revision. Give a continuation only for an actionable committed correction, such as the current red CheckRun. A Note can supply evidence. Duplicate callbacks return the retained outcome within the original live deadline, and a changed digest conflicts. After three committed blocks without a proven change in both F and K, allow the fourth Stop and let the existing turn detector decide. Timeout, stale scope and Store outage release the callback. Retained observations can be reconciled after reconnect without a delayed block or a second counter. Keep submitted-result checks and false-done recovery independent.
+  Needs: Stage 3 items 6 and 7, Stage 6 item 2, and Stage 8 item 1. A continuation that carries a durable correction uses Stage 8 item 2.
 
-**На реальной машине.** Версия каждого харнесса, настоящие Stop/compact/error события и нагрузка с 10 агентами. Успех Claude не закрывает другие адаптеры.
+- [ ] **Restore the current Task context after native compaction.** Use the committed Task snapshot and Stage 6 safe revision boundary. Use one qualified post-compaction context path per route, or attach the scoped packet to the next eligible input when the event is absent or fails. Recheck the current authorized revision before returning the bounded brief and relevant evidence. Discard a stale packet and reread after revision acknowledgement. Preserve original start, turn and Delivery receipts and the existing compaction lifecycle.
+  Needs: Stage 2 items 2 and 6, Stage 6 item 2, and Stage 8 items 1 and 2.
+
+**Что удаляется.** The opening drops the proposed migration of ordinary Agent context and wakes, the second provider intake and the explicit-compaction rewrite. The Stage 8 [code map](code-map.toml) records the existing owners.
+
+**Критерии приёмки.** Walk [scenarios 4, 12, 24 and 26](implementation/scenarios.md). Prove one effect per retained correction through lost replies and daemon replacement. Prove the fourth Stop yields, stale or timed-out callbacks cause no new effect, and post-compaction input uses only the current revision without extending deadlines.
+
+**Зависимости.** Each item names its own prerequisites. The existing Runtime journal, deadlines, scoped stop, exact turn controls and provider Hold probes keep their effect ownership.
+
+**На реальной машине.** Exercise real hooks on each claimed adapter and OS. Compare callback p95 and Task throughput on the same ten-Agent workload and base before changing the transport.
 
 ## Этап 9. Эволюция писателя Store
 

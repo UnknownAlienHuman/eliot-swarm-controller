@@ -288,8 +288,8 @@ fn runtime_exited() -> Error {
     )
 }
 
-/// Internal executable entrypoint for the detached Codex adapter.
-pub async fn run_detached_codex_runtime<F, R>(run: R) -> Result<()>
+/// Internal executable entrypoint for a detached native adapter.
+pub async fn run_detached_runtime<F, R>(run: R) -> Result<()>
 where
     F: std::future::Future<Output = Result<()>>,
     R: FnOnce(
