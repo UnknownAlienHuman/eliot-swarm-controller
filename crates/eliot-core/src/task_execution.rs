@@ -478,7 +478,7 @@ pub enum TaskExecutionEvent {
     ReviewRejectionResolved {
         scope: CommandScope,
         has_children: bool,
-        analysis_author: Option<TaskAttempt>,
+        analysis_author: Option<Box<TaskAttempt>>,
         resume: Option<(TaskAttempt, TaskCheckContinuation)>,
     },
     ReviewExpired {
@@ -1440,7 +1440,7 @@ pub fn reduce_task_execution(
                         "review escalation requires the drained result author",
                     ));
                 }
-                state.current_attempt = Some(author.clone());
+                state.current_attempt = Some(author.as_ref().clone());
                 state.status = TaskStatus::Held;
                 state.held_reason = Some("analysis".to_owned());
             } else if *has_children {

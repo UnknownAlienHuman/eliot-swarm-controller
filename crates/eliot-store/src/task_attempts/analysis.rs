@@ -18,6 +18,16 @@ struct RecordedVerdict {
     gate: Option<String>,
 }
 
+#[derive(Serialize, Deserialize)]
+#[serde(untagged)]
+enum VerdictReceipt {
+    Recorded {
+        response: TaskMutationResponse,
+        verdict: Box<RecordedVerdict>,
+    },
+    Legacy(TaskMutationResponse),
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TaskRoleAdmission<S> {
     pub subject: S,
@@ -33,6 +43,8 @@ struct ReviewInput {
     author: CommandScope,
     artifact: Option<String>,
 }
+
+const REVIEW_ASSIGNMENT: &str = "task.review.assign";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TaskAnalysisRoute {
@@ -76,7 +88,10 @@ impl Store {
         let principal = format!("attempt:{}:{}", scope.attempt_id, scope.rev);
         let digest = canonical::digest(&json!({"scope":scope,"request":request}))?;
         self.task_write(|tx| {
-            if let Some(value) = replay(tx,&request.id,&principal,"task.verdict",&digest)? {
+            if let Some(receipt) = replay(tx,&request.id,&principal,"task.verdict",&digest)? {
+                let value = match receipt {
+                    VerdictReceipt::Recorded { response, .. } | VerdictReceipt::Legacy(response) => response,
+                };
                 return Ok(Change {value,events:Vec::new()});
             }
             if Self::task_credential_scope_on(tx,credential_digest)? != *scope {
@@ -118,7 +133,7 @@ impl Store {
                     if now >= attempt.deadline_ms {
                         return Err(Error::new(ErrorCode::StaleSubject, "Reviewer assignment has expired"));
                     }
-                    let review = require_review_input(tx, &state)?;
+                    let review = require_assigned_review_input(tx, &state, scope)?;
                     if review.subject != request.subject || review.author.attempt_id == attempt.id {
                         return Err(Error::new(ErrorCode::StaleSubject, "Verdict subject differs from the assigned review result"));
                     }
@@ -160,7 +175,8 @@ impl Store {
             let summary = task_summary(tx,&scope.task)?;
             let value = TaskMutationResponse {id:request.id.clone(),task_id:summary.task_id,rev:summary.rev,
                 status:summary.status,budget_root_id:summary.budget_root_id,held_reason:summary.held_reason,plan_ready:summary.plan_ready};
-            insert_task_admission_tx(tx,&request.id,&principal,"task.verdict",&digest,&scope.task,&value,now)?;
+            let receipt = VerdictReceipt::Recorded { response: value.clone(), verdict: Box::new(verdict) };
+            insert_task_admission_tx(tx,&request.id,&principal,"task.verdict",&digest,&scope.task,&receipt,now)?;
             Ok(Change {value,events})
         })
     }
@@ -262,6 +278,10 @@ impl Store {
                 super::super::tasks::sync_task_wait_tx(tx, &scope.task, Some(reason), now)?;
                 return Ok(Vec::new());
             };
+            insert_task_admission_tx(
+                tx, &scope.op_id, &format!("attempt:{}:{}", scope.attempt_id, scope.rev),
+                REVIEW_ASSIGNMENT, &canonical::digest_serializable(subject)?, &scope.task, subject, now,
+            )?;
             if independence == RouteIndependence::SameModel {
                 events.push(insert_daemon_event(
                     tx, now, "x.user.notify", "daemon", None, None,
@@ -296,7 +316,7 @@ impl Store {
                 "Reviewer assignment is no longer current",
             ));
         }
-        let review = require_review_input(&self.connection, &state)?;
+        let review = require_assigned_review_input(&self.connection, &state, scope)?;
         Ok((review.subject, review.artifact))
     }
     /// Read the currently active analysis subject and its parked executor.
@@ -676,7 +696,7 @@ fn require_review_input(
     if state.status != TaskStatus::Review {
         return Err(stale());
     }
-    let result = super::super::check_runs::read_result(conn, &state.task_id)?.ok_or_else(stale)?;
+    let result = super::super::tasks::task_result_on(conn, &state.task_id)?.ok_or_else(stale)?;
     let (task_id, rev, r#gen) = (state.task_id.clone(), state.rev, state.r#gen);
     match result {
         TaskResult::Change {
@@ -741,6 +761,36 @@ fn require_review_input(
             artifact: Some(artifact),
         }),
     }
+}
+
+fn require_assigned_review_input(
+    conn: &Connection,
+    state: &core::TaskExecutionState,
+    scope: &CommandScope,
+) -> Result<ReviewInput> {
+    let assigned: Option<String> = conn.query_row(
+        "SELECT receipt FROM task_admissions WHERE id=?1 AND task_id=?2 AND principal=?3 AND method=?4",
+        params![scope.op_id, scope.task, format!("attempt:{}:{}", scope.attempt_id, scope.rev), REVIEW_ASSIGNMENT],
+        |row| row.get(0),
+    ).optional().map_err(sql_error)?;
+    let assigned: Option<TaskVerdictSubject> = assigned
+        .as_deref()
+        .map(serde_json::from_str)
+        .transpose()
+        .map_err(|_| {
+            Error::new(
+                ErrorCode::SourceIntegrity,
+                "Stored review assignment is invalid",
+            )
+        })?;
+    let review = require_review_input(conn, state)?;
+    if assigned.as_ref() != Some(&review.subject) {
+        return Err(Error::new(
+            ErrorCode::StaleSubject,
+            "The frozen review assignment has changed",
+        ));
+    }
+    Ok(review)
 }
 
 fn check_review_run(conn: &Connection, scope: &CommandScope, check: Option<&str>) -> Result<()> {
@@ -866,28 +916,28 @@ pub(super) fn resolve_review_stop_tx(
             "Review stop has no Verdict identity",
         )
     })?;
-    let verdict: String = db!(tx.query_row(
-        "SELECT json_extract(data,'$.verdict') FROM events
-         WHERE kind='task.verdict_recorded' AND source='daemon'
-           AND json_extract(data,'$.verdict.request.id')=?1
-           AND json_extract(data,'$.verdict.author_attempt_id')=?2
-           AND json_extract(data,'$.scope.task')=?3 AND json_extract(data,'$.scope.rev')=?4
-           AND json_extract(data,'$.scope.gen')=?5",
+    let receipt: String = db!(tx.query_row(
+        "SELECT receipt FROM task_admissions
+         WHERE id=?1 AND principal=?2 AND task_id=?3 AND method='task.verdict'",
         params![
             verdict_id,
-            scope.attempt_id,
-            scope.task,
-            scope.rev,
-            scope.r#gen
+            format!("attempt:{}:{}", scope.attempt_id, scope.rev),
+            scope.task
         ],
         |row| row.get(0),
     ));
-    let verdict: RecordedVerdict = serde_json::from_str(&verdict).map_err(|_| {
+    let receipt: VerdictReceipt = serde_json::from_str(&receipt).map_err(|_| {
         Error::new(
             ErrorCode::SourceIntegrity,
             "Stored review Verdict is invalid",
         )
     })?;
+    let VerdictReceipt::Recorded { verdict, .. } = receipt else {
+        return Err(Error::new(
+            ErrorCode::SourceIntegrity,
+            "Review stop has no retained Verdict",
+        ));
+    };
     let review = require_review_input(tx, &state)?;
     if verdict.request.verdict != TaskVerdictDecision::Reject
         || verdict.request.subject != review.subject
@@ -911,20 +961,38 @@ pub(super) fn resolve_review_stop_tx(
         .or(verdict.request.evidence.as_deref())
         .unwrap_or_default();
     let analysis_author = if rejects >= 3 {
-        original.as_ref().map(|runtime| runtime.attempt.clone())
+        original
+            .as_ref()
+            .map(|runtime| Box::new(runtime.attempt.clone()))
     } else {
         None
     };
-    let resume = original.filter(|runtime| {
-        rejects < 3 && !has_children && runtime.attempt.role == AttemptRole::Executor
-            && runtime.attempt.status == AttemptStatus::Parked
-            && runtime.attempt.budget_charge == BudgetCharge::Spent
-            && runtime.workspace.as_ref().is_some_and(|workspace| workspace.ready && workspace.stop_proof.is_some())
-            && runtime.native_scope.is_some() && runtime.native_ref.is_some()
-    }).map(|runtime| (runtime.attempt, core::TaskCheckContinuation {
-        op_id: format!("review-resume-{verdict_id}"),
-        text: format!("Address the independent review findings, then submit done again.\n\n{findings}"),
-    }));
+    let resume = original
+        .filter(|runtime| {
+            rejects < 3
+                && !has_children
+                && runtime.attempt.role == AttemptRole::Executor
+                && runtime.attempt.status == AttemptStatus::Parked
+                && runtime.attempt.budget_charge == BudgetCharge::Spent
+                && runtime
+                    .workspace
+                    .as_ref()
+                    .is_some_and(|workspace| workspace.ready && workspace.stop_proof.is_some())
+                && runtime.native_scope.is_some()
+                && runtime.native_ref.is_some()
+        })
+        .map(|runtime| {
+            let continuation = task_check_continuation_on(
+                tx,
+                &scope.task,
+                format!("review-resume-{verdict_id}"),
+                format!(
+                    "Address the independent review findings, then submit done again.\n\n{findings}"
+                ),
+            )?;
+            Ok::<_, Error>((runtime.attempt, continuation))
+        })
+        .transpose()?;
     let transition = reduce_task_execution(
         &state,
         &TaskExecutionEvent::ReviewRejectionResolved {
@@ -937,7 +1005,7 @@ pub(super) fn resolve_review_stop_tx(
     if has_children {
         super::super::tasks::reopen_rejected_parent_plan_tx(tx, &scope.task)?;
     }
-    let mut events = persist_task_execution_transition_tx(tx, &transition, None, now)?;
+    let mut events = persist_task_result_transition_tx(tx, &transition, now)?;
     let event = insert_daemon_event(
         tx,
         now,
