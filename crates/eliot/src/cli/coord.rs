@@ -853,6 +853,16 @@ fn print_owner_inbox(response: &OwnerInboxResponse, json_output: bool) -> Result
             if let Some(detail) = &item.detail {
                 outln!("  {detail}");
             }
+            if let Some(envelope) = &item.envelope {
+                outln!("  Envelope {}", envelope.id);
+                outln!("  Next automatic step: {}", envelope.wait.next_step);
+                if let Some(at) = envelope.wait.next_at_ms {
+                    outln!("  Due: {}", super::daemon::provider_timestamp(at));
+                }
+                if let Some(action) = &envelope.wait.owner_action {
+                    outln!("  Owner action: {action}");
+                }
+            }
             if let Some(history) = &item.audit_history {
                 for entry in history {
                     outln!("  Audit cycle {} · auditor {}", entry.cycle, entry.auditor);

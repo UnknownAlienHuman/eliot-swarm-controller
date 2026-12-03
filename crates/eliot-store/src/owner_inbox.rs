@@ -4,7 +4,7 @@ use crate::{context::UNDISPATCHED_SWARM_NOTE_SQL, sql_error};
 use eliot_core::ErrorCode;
 use eliot_core::api::{
     GoalMode, GoalStatus, LaunchIntentState, LaunchIntentView, OwnerAction, OwnerInboxItem,
-    OwnerInboxKind, SwarmLiveness,
+    OwnerInboxKind, OwnerWait, OwnerWaitEnvelope, SwarmLiveness,
 };
 use eliot_core::liveness::{self, AgentWaitEvidence, LivenessObject, Mover};
 use rusqlite::{CachedStatement, Connection, ToSql};
@@ -90,6 +90,7 @@ fn artifact_capacity_item(connection: &Connection) -> eliot_core::Result<Option<
         instructions: Some(
             "Review safe candidates with swarm cleanup plan --scope all.".to_owned(),
         ),
+        envelope: None,
         group: None,
         blocks_work: false,
         outcome_unknown: false,
@@ -131,6 +132,7 @@ pub(super) fn project_into(
     project_goals(connection, now, items, &mut liveness, &[])?;
     project_launch_intents(connection, now, items, &mut liveness, &[])?;
     project_task_owner_waits(connection, now, items, None)?;
+    project_held_tasks(connection, now, items, None)?;
     project_assignment_waits(connection, now, items, &mut liveness, &[])?;
     project_timers(connection, now, items, &mut liveness, &[])?;
     project_handoffs(connection, now, items, &mut liveness, &[])?;
@@ -159,6 +161,13 @@ pub(crate) fn project_item(
     {
         let mut items = Vec::new();
         project_repeated_failures(db, now, &mut items, Some(cause))?;
+        return Ok(items.pop());
+    }
+    if kind == OwnerInboxKind::LaunchQueue
+        && let Some(task_id) = subject.strip_prefix("held_task:")
+    {
+        let mut items = Vec::new();
+        project_held_tasks(db, now, &mut items, Some(task_id))?;
         return Ok(items.pop());
     }
     if kind == OwnerInboxKind::LaunchQueue
@@ -314,6 +323,61 @@ pub(crate) fn project_item(
     Ok(items
         .into_iter()
         .find(|item| item.kind == kind && item.subject == subject))
+}
+
+fn project_held_tasks(
+    db: &Connection,
+    now: i64,
+    items: &mut dyn OwnerInboxItemSink,
+    exact: Option<&str>,
+) -> eliot_core::Result<()> {
+    let mut stmt = db
+        .prepare_cached(
+        "SELECT t.id,COALESCE(t.held_reason,'provider'),t.updated_at,m.delivery_id,m.admitted_at,
+                COALESCE(h.next_probe_at,h.retry_after),h.task_probe_op IS NOT NULL
+         FROM tasks t LEFT JOIN messages m ON m.thread='task:' || t.id
+            AND m.recipient=0 AND m.owner_wait_closed_at IS NULL
+         LEFT JOIN provider_holds h ON h.scope=t.provider_wait_scope
+         WHERE (t.status='held' OR (t.status='running' AND h.task_probe_op IS NOT NULL))
+           AND (?1 IS NULL OR t.id=?1)",
+        )
+        .map_err(sql_error)?;
+    let mut rows = stmt.query([exact]).map_err(sql_error)?;
+    while let Some(row) = rows.next().map_err(sql_error)? {
+        let task: String = row.get(0).map_err(sql_error)?;
+        let reason: String = row.get(1).map_err(sql_error)?;
+        let updated: i64 = row.get(2).map_err(sql_error)?;
+        let delivery: Option<String> = row.get(3).map_err(sql_error)?;
+        let admitted: Option<i64> = row.get(4).map_err(sql_error)?;
+        let mut wait = super::tasks::task_owner_wait(&reason);
+        wait.next_at_ms = row.get(5).map_err(sql_error)?;
+        if row.get::<_, bool>(6).map_err(sql_error)? {
+            wait.next_step = "Read the result of the current provider probe.".to_owned();
+        }
+        let mut entry = item(
+            OwnerInboxKind::LaunchQueue,
+            format!("held_task:{task}"),
+            delivery.clone().unwrap_or_else(|| updated.to_string()),
+            now,
+            admitted.unwrap_or(updated),
+            &wait.reason,
+            None,
+            vec![action("inspect", "task.get", json!({"task_id":task}))],
+        );
+        apply_owner_wait(&mut entry, delivery, wait);
+        items.push(entry);
+    }
+    Ok(())
+}
+
+fn apply_owner_wait(item: &mut OwnerInboxItem, delivery: Option<String>, wait: OwnerWait) {
+    item.blocks_work = true;
+    if let Some(id) = delivery {
+        item.envelope = Some(OwnerWaitEnvelope { id, wait });
+    } else {
+        item.detail = Some(wait.next_step);
+        item.instructions = wait.owner_action;
+    }
 }
 
 fn project_unknown_project_checks(
@@ -1513,8 +1577,11 @@ fn project_holds(
                   AND e.kind IN ('provider.hold_updated','provider.hold_probe_started','provider.hold_probe_budget_exhausted',
                     'provider.hold_probe_outcome_unknown','provider.hold_cleared','provider.hold_probe_deferred')),0),
                 EXISTS(SELECT 1 FROM commands c WHERE c.id=h.probe_command AND c.state IN ('accepted','queued','dispatched')),
-                h.source
-         FROM provider_holds h WHERE h.state IN ('held','probing')", "h.scope=?1", bindings)?;
+                h.source, m.delivery_id, h.task_probe_op IS NOT NULL
+         FROM provider_holds h
+         LEFT JOIN messages m ON m.thread='hold:' || h.scope
+            AND m.recipient=0 AND m.owner_wait_closed_at IS NULL
+         WHERE h.state IN ('held','probing')", "h.scope=?1", bindings)?;
     let rows = stmt
         .query_map(bindings, |r| {
             Ok((
@@ -1531,6 +1598,8 @@ fn project_holds(
                 r.get::<_, i64>(10)?,
                 r.get::<_, bool>(11)?,
                 r.get::<_, Option<String>>(12)?,
+                r.get::<_, Option<String>>(13)?,
+                r.get::<_, bool>(14)?,
             ))
         })
         .map_err(sql_error)?;
@@ -1549,6 +1618,8 @@ fn project_holds(
             seq,
             probe_active,
             source,
+            delivery,
+            task_probe,
         ) = row.map_err(sql_error)?;
         let state = match raw_state.as_str() {
             "held" => eliot_core::ProviderHoldState::Held,
@@ -1566,6 +1637,7 @@ fn project_holds(
             "auth" => eliot_core::ProviderRestrictionKind::Auth,
             "model_removed" => eliot_core::ProviderRestrictionKind::ModelRemoved,
             "model_mismatch" => eliot_core::ProviderRestrictionKind::ModelMismatch,
+            "breaker" => eliot_core::ProviderRestrictionKind::Breaker,
             _ => {
                 return Err(crate::Error::new(
                     ErrorCode::Corrupt,
@@ -1592,7 +1664,45 @@ fn project_holds(
             now,
         );
         tally(stats, &result);
-        if needs_owner {
+        if let Some(delivery) = delivery {
+            let source = source
+                .as_deref()
+                .map(serde_json::from_str)
+                .transpose()
+                .map_err(|_| {
+                    crate::Error::new(ErrorCode::Corrupt, "invalid provider Hold source")
+                })?;
+            let mut wait = super::provider_holds::hold_owner_wait(&eliot_core::ProviderHold {
+                scope: scope.clone(),
+                kind,
+                source,
+                retry_after: retry,
+                next_probe_at: next_probe,
+                probe_command,
+                state,
+                updated_at: updated,
+                held_since: since,
+                automatic_probes: u32::try_from(attempts).unwrap_or_default(),
+                probe_outcome_unknown: unknown,
+            });
+            if task_probe && !unknown {
+                wait.next_step = "Read the result of the in-flight Task probe.".to_owned();
+                wait.owner_action = None;
+            }
+            let mut projected = item(
+                OwnerInboxKind::Hold,
+                scope,
+                delivery.clone(),
+                now,
+                since,
+                &wait.reason,
+                None,
+                vec![action("inspect", "provider.holds", json!({}))],
+            );
+            projected.outcome_unknown = unknown;
+            apply_owner_wait(&mut projected, Some(delivery), wait);
+            items.push(projected);
+        } else if needs_owner {
             let choices = if state == eliot_core::ProviderHoldState::Held && probe_command.is_none()
             {
                 vec![action(
@@ -2581,6 +2691,25 @@ fn project_task_owner_waits(
                 detail.push('.');
             }
             projected.detail = Some(detail);
+            if intent_kind.is_none()
+                && let Some(id) = super::coordination::owner_wait_delivery_on(
+                    db,
+                    &format!("task-claim:{}", row.task_id),
+                )?
+            {
+                apply_owner_wait(
+                    &mut projected,
+                    Some(id),
+                    OwnerWait {
+                        reason,
+                        next_step: row.next_step,
+                        next_at_ms: row.retry_at_ms,
+                        owner_action: row.owner_action,
+                    },
+                );
+                items.push(projected);
+                continue;
+            }
             let mut instructions = row.next_step;
             if let Some(owner_action) = row.owner_action {
                 if !instructions.is_empty() {
@@ -2842,6 +2971,7 @@ fn item(
         recommended,
         choices,
         instructions: None,
+        envelope: None,
         group: None,
         blocks_work: false,
         outcome_unknown: false,

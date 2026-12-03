@@ -40,6 +40,61 @@ const MAIL_SEND_METHOD: &str = "mail.send";
 const MAIL_ACK_METHOD: &str = "mail.ack";
 const VAR_SET_METHOD: &str = "var.set";
 
+pub(super) fn owner_wait_delivery_on(
+    connection: &rusqlite::Connection,
+    blocker: &str,
+) -> Result<Option<String>> {
+    connection
+        .query_row(
+            "SELECT delivery_id FROM messages
+         WHERE recipient=0 AND thread=?1 AND owner_wait_closed_at IS NULL",
+            [blocker],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(sql_error)
+}
+
+/// The owner mailbox uses recipient zero, which cannot be an Agent id.
+pub(super) fn sync_owner_wait_tx(
+    tx: &Transaction<'_>,
+    blocker: &str,
+    wait: Option<&eliot_core::api::OwnerWait>,
+    now: i64,
+) -> Result<()> {
+    let current: Option<String> = tx
+        .query_row(
+            "SELECT json_extract(text,'$.reason') FROM messages
+             WHERE recipient=0 AND thread=?1 AND owner_wait_closed_at IS NULL",
+            [blocker],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(sql_error)?;
+    if current.as_deref() == wait.map(|wait| wait.reason.as_str()) {
+        return Ok(());
+    }
+    if current.is_some() {
+        db!(tx.execute(
+            "UPDATE messages SET owner_wait_closed_at=?2
+             WHERE recipient=0 AND thread=?1 AND owner_wait_closed_at IS NULL",
+            params![blocker, now],
+        ));
+    }
+    if let Some(wait) = wait {
+        let body = encode_json(wait)?;
+        let digest = canonical::digest_serializable(wait)?;
+        let delivery = format!("{}/owner", ulid::Ulid::new());
+        db!(tx.execute(
+            "INSERT INTO messages(delivery_id,sender,recipient,recipient_generation,
+                                  thread,mode,text,content_digest,admitted_at,wake)
+             VALUES (?1,'swarm',0,0,?2,'queue',?3,?4,?5,0)",
+            params![delivery, blocker, body, digest, now],
+        ));
+    }
+    Ok(())
+}
+
 macro_rules! self_completion_mail {
     () => {
         "m.sender = 'swarm' AND EXISTS (

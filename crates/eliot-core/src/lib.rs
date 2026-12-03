@@ -2708,6 +2708,7 @@ impl Error {
             crate::ProviderRestrictionKind::Auth => ErrorCode::ProviderUnauthorized,
             crate::ProviderRestrictionKind::ModelRemoved => ErrorCode::ModelUnavailable,
             crate::ProviderRestrictionKind::ModelMismatch => ErrorCode::ModelMismatch,
+            crate::ProviderRestrictionKind::Breaker => ErrorCode::ProviderHeld,
         };
         Self::new(
             code,
@@ -2720,6 +2721,7 @@ impl Error {
                     crate::ProviderRestrictionKind::ModelRemoved =>
                         "no longer serves the model for",
                     crate::ProviderRestrictionKind::ModelMismatch => "changed the model for",
+                    crate::ProviderRestrictionKind::Breaker => "held the route for",
                 }
             ),
         )

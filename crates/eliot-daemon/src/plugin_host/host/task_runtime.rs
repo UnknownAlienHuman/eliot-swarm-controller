@@ -3,7 +3,8 @@
 
 use super::{
     PluginEndpoint, PluginHost, RunningPlugin, TaskPluginEntry, TaskPluginProcess,
-    build_process_environment, diagnose_error, source_secret_snapshot, write_plugin_crash_nonce,
+    build_process_environment, diagnose_error, prepend_controller_path, source_secret_snapshot,
+    write_plugin_crash_nonce,
 };
 use crate::common::now_ms;
 use crate::platform;
@@ -348,7 +349,7 @@ impl PluginHost {
     /// returns structured progress on every refusal or uncertain effect.
     pub(crate) async fn start_task(
         &self,
-        request: TaskAttemptRuntime,
+        mut request: TaskAttemptRuntime,
     ) -> std::result::Result<TaskRuntimeReceipt, Box<TaskRuntimeError>> {
         let mut receipt = TaskRuntimeReceipt {
             scope: request.scope.clone(),
@@ -384,7 +385,7 @@ impl PluginHost {
                 ));
             }
             let built = build_process_environment(&request.profile)?;
-            let supplied: Map<String, Value> = request
+            let mut supplied: Map<String, Value> = request
                 .target_environment
                 .as_object()
                 .cloned()
@@ -397,6 +398,8 @@ impl PluginHost {
                     "Task target environment differs from the approved process profile",
                 ));
             }
+            prepend_controller_path(&mut supplied)?;
+            request.target_environment = Value::Object(supplied);
             self.start_task_process(&request, &mut receipt).await
         }
         .await;

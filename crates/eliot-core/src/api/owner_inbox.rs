@@ -96,6 +96,8 @@ pub struct OwnerInboxItem {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub instructions: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub envelope: Option<OwnerWaitEnvelope>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group: Option<OwnerInboxGroup>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub blocks_work: bool,
@@ -104,6 +106,13 @@ pub struct OwnerInboxItem {
     /// Retained A10 audit and continuation history for a blocked Goal.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audit_history: Option<Vec<GoalAuditHistoryEntry>>,
+}
+
+#[derive(JsonSchema, Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub struct OwnerWaitEnvelope {
+    pub id: String,
+    #[serde(flatten)]
+    pub wait: super::OwnerWait,
 }
 
 /// One bounded audit cycle as shown to the Owner with the blocked Goal.
