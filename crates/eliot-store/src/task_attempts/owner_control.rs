@@ -20,6 +20,26 @@ struct PauseEvidence {
 }
 
 impl Store {
+    /// Read back the explicit Owner pause that created this Stop.
+    pub fn retained_owner_pause_for_stop(&self, scope: &CommandScope, rev: i64) -> Result<bool> {
+        self.ensure_committed_reads()?;
+        let Some(id) = scope.op_id.strip_prefix("owner-stop-") else {
+            return Ok(false);
+        };
+        if current_pause_admission_on(&self.connection, &scope.task)?
+            .is_none_or(|(admission, pause)| admission != id || pause.rev != rev)
+        {
+            return Ok(false);
+        }
+        let raw: Option<String> = db!(self.connection.query_row(
+            "SELECT reason FROM task_runtime_intents WHERE op_id=?1 AND task_id=?2 AND rev=?3
+             AND gen=?4 AND attempt_id=?5 AND kind='stop' AND state IN ('planned','sending','unknown')",
+            params![scope.op_id, scope.task, scope.rev, scope.r#gen, scope.attempt_id],
+            |row| row.get::<_, Option<String>>(0),
+        ).optional()).flatten();
+        Ok(TaskIntentReason::read(raw)?.reason.as_deref() == Some("owner_stop"))
+    }
+
     pub fn stop_task(
         &mut self,
         principal: &str,
@@ -364,18 +384,26 @@ fn previous_hold(tx: &Transaction<'_>, task: &str) -> Result<(Option<TaskStatus>
 }
 
 fn pause_evidence(tx: &Transaction<'_>, task: &str) -> Result<Option<PauseEvidence>> {
-    let raw: Option<String> = db!(tx
+    Ok(current_pause_admission_on(tx, task)?.map(|(_, evidence)| evidence))
+}
+
+fn current_pause_admission_on(
+    conn: &Connection,
+    task: &str,
+) -> Result<Option<(String, PauseEvidence)>> {
+    let raw: Option<(String, String)> = db!(conn
         .query_row(
-            "SELECT json_extract(receipt,'$.pause') FROM task_admissions
-         WHERE task_id=?1 AND method='task.stop' AND json_type(receipt,'$.pause')='object'
+            "SELECT id,json_extract(receipt,'$.pause') FROM task_admissions
+         WHERE task_id=?1 AND method='task.stop' AND principal='owner'
+           AND json_type(receipt,'$.pause')='object'
            AND control_seq > COALESCE((SELECT MAX(control_seq) FROM task_admissions
-             WHERE task_id=?1 AND method='task.resume'),0)
+             WHERE task_id=?1 AND method='task.resume' AND principal='owner'),0)
          ORDER BY control_seq DESC LIMIT 1",
             [task],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional());
-    raw.as_deref().map(decode).transpose()
+    raw.map(|(id, raw)| Ok((id, decode(&raw)?))).transpose()
 }
 
 fn current_definition(tx: &Transaction<'_>, task: &str, rev: i64) -> Result<TaskDefinition> {
