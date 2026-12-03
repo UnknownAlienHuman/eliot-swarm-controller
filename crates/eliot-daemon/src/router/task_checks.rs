@@ -10,8 +10,8 @@ use crate::scripts::process::{
 use eliot_core::{Error, ErrorCode, Result};
 use eliot_store::{TaskCheckOutcome, TaskCheckReceipt, TaskCheckRun};
 use sha2::{Digest, Sha256};
-use std::{sync::Arc, time::Duration};
-use tokio::sync::watch;
+use std::{path::PathBuf, sync::Arc, time::Duration};
+use tokio::sync::{OwnedMutexGuard, watch};
 
 pub(super) enum CheckPhase<'a> {
     Initial(&'a str),
@@ -26,6 +26,30 @@ pub(super) struct FrozenCheckInput<'a> {
     pub(super) commit: &'a str,
 }
 
+struct CargoCheckTarget {
+    key: String,
+    path: PathBuf,
+    permit: Arc<OwnedMutexGuard<()>>,
+}
+
+impl CargoCheckTarget {
+    async fn maintain(&self, create: bool) -> Result<()> {
+        let path = self.path.clone();
+        let permit = self.permit.clone();
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            task_publication::maintain_check_cargo_target(&path, create)
+        })
+        .await
+        .map_err(|_| {
+            Error::new(
+                ErrorCode::WorkerTaskFailed,
+                "Cargo check target cleanup worker stopped",
+            )
+        })?
+    }
+}
+
 impl Router {
     pub(super) async fn execute_frozen_check(
         &self,
@@ -38,14 +62,41 @@ impl Router {
             return self.recover_frozen_check(run).await;
         }
         let root = &self.inner.data_root;
+        let cargo = if run.shared_cargo {
+            let key = eliot_core::api::inference::sha256_hex(
+                eliot_core::workspace_path_key(input.common_dir).as_bytes(),
+            );
+            let target = self.lock_check_cargo_target(key).await?;
+            let mut store = self.inner.store.lock().await;
+            if store.cargo_check_target_has_writer(&target.key)? {
+                store.set_check_custody_wait(run, true, now_ms())?;
+                return match phase {
+                    CheckPhase::Initial(_) => Err(Error::new(
+                        ErrorCode::CustodyUnproven,
+                        "Cargo check target still has an unsettled writer",
+                    )),
+                    CheckPhase::Rebuild(_) => Ok(None),
+                };
+            }
+            store.set_check_custody_wait(run, false, now_ms())?;
+            Some(target)
+        } else {
+            None
+        };
         let job_id = ulid::Ulid::new().to_string();
-        let mut environment = PublicationGit::check_process_environment(root, &job_id)?;
+        let mut environment = PublicationGit::check_process_environment(
+            root,
+            &job_id,
+            cargo.as_ref().map(|target| target.path.as_path()),
+        )?;
         environment.set(TASK_BASE_ENV, input.base);
         let now = now_ms();
         let receipt = TaskCheckReceipt {
             job_id,
             boot_id: boot_id()?,
             deadline_at: now.saturating_add(run.command.fixed_deadline_ms()),
+            cargo_cache_key: cargo.as_ref().map(|target| target.key.clone()),
+            cleanup_pending: true,
             armed: false,
             process: None,
             completed: None,
@@ -88,6 +139,9 @@ impl Router {
                 return Ok(Some(TaskCheckOutcome::Error(
                     "The check command contains a known credential.".to_owned(),
                 )));
+            }
+            if let Some(cargo) = &cargo {
+                cargo.maintain(true).await?;
             }
             let checkout = PublicationGit::prepare_check_checkout(
                 root,
@@ -162,18 +216,26 @@ impl Router {
         }
         .await;
         match outcome {
-            Ok(Some(outcome)) => self
-                .finish_frozen_check(run, &receipt, outcome)
-                .await
-                .map(Some),
-            Ok(None) => self.recover_frozen_check(run).await,
+            Ok(Some(outcome)) => {
+                self.finish_frozen_check(run, &receipt, outcome, cargo.as_ref())
+                    .await
+            }
+            Ok(None) => self.recover_check_outcome(run, cargo.as_ref()).await,
             Err(error) => {
                 let outcome = TaskCheckOutcome::Error(policy.redact_bounded(&error.message, 4096));
-                self.finish_frozen_check(run, &receipt, outcome)
+                self.finish_frozen_check(run, &receipt, outcome, cargo.as_ref())
                     .await
-                    .map(Some)
             }
         }
+    }
+
+    async fn lock_check_cargo_target(&self, key: String) -> Result<CargoCheckTarget> {
+        let path = task_publication::check_cargo_target(&self.inner.data_root, &key)?;
+        let lock = self.workspace_check_lock(path.to_str().ok_or_else(|| {
+            Error::new(ErrorCode::Invalid, "Cargo check target path is not UTF-8")
+        })?);
+        let permit = Arc::new(lock.lock_owned().await);
+        Ok(CargoCheckTarget { key, path, permit })
     }
 
     async fn watch_frozen_check(&self, run: &TaskCheckRun, mut shutdown: watch::Receiver<bool>) {
@@ -204,10 +266,24 @@ impl Router {
         run: &TaskCheckRun,
     ) -> Result<Option<TaskCheckOutcome>> {
         let saved = self.inner.store.lock().await.local_check_receipt(run)?;
+        let cargo = match saved.and_then(|receipt| receipt.cargo_cache_key) {
+            Some(key) => Some(self.lock_check_cargo_target(key).await?),
+            None => None,
+        };
+        self.recover_check_outcome(run, cargo.as_ref()).await
+    }
+
+    async fn recover_check_outcome(
+        &self,
+        run: &TaskCheckRun,
+        cargo: Option<&CargoCheckTarget>,
+    ) -> Result<Option<TaskCheckOutcome>> {
+        let saved = self.inner.store.lock().await.local_check_receipt(run)?;
         if let Some(receipt) = saved {
-            if let Some(outcome) = receipt.completed {
-                task_publication::cleanup(&self.inner.data_root, &receipt.job_id);
-                return Ok(Some(outcome));
+            if let Some(outcome) = receipt.completed.clone() {
+                return self
+                    .release_check_resources(run, &receipt, outcome, cargo)
+                    .await;
             }
             if matches!(check_writer_stopped(&receipt), Ok(true)) {
                 let outcome = TaskCheckOutcome::Error(
@@ -215,9 +291,8 @@ impl Router {
                         .to_owned(),
                 );
                 return self
-                    .finish_frozen_check(run, &receipt, outcome)
-                    .await
-                    .map(Some);
+                    .finish_frozen_check(run, &receipt, outcome, cargo)
+                    .await;
             }
         }
         self.inner
@@ -233,14 +308,66 @@ impl Router {
         run: &TaskCheckRun,
         receipt: &TaskCheckReceipt,
         outcome: TaskCheckOutcome,
-    ) -> Result<TaskCheckOutcome> {
+        cargo: Option<&CargoCheckTarget>,
+    ) -> Result<Option<TaskCheckOutcome>> {
         self.inner
             .store
             .lock()
             .await
             .record_local_check_outcome(run, outcome.clone(), now_ms())?;
-        task_publication::cleanup(&self.inner.data_root, &receipt.job_id);
-        Ok(outcome)
+        self.release_check_resources(run, receipt, outcome, cargo)
+            .await
+    }
+
+    async fn release_check_resources(
+        &self,
+        run: &TaskCheckRun,
+        receipt: &TaskCheckReceipt,
+        outcome: TaskCheckOutcome,
+        cargo: Option<&CargoCheckTarget>,
+    ) -> Result<Option<TaskCheckOutcome>> {
+        let root = self.inner.data_root.clone();
+        let job = receipt.job_id.clone();
+        let released = async {
+            tokio::task::spawn_blocking(move || {
+                task_publication::cleanup_check_checkout(&root, &job)
+            })
+            .await
+            .map_err(|_| {
+                Error::new(
+                    ErrorCode::WorkerTaskFailed,
+                    "Check scratch cleanup worker stopped",
+                )
+            })??;
+            if let Some(cargo) = cargo {
+                if self
+                    .inner
+                    .store
+                    .lock()
+                    .await
+                    .cargo_check_target_has_writer(&cargo.key)?
+                {
+                    return Err(Error::new(
+                        ErrorCode::CustodyUnproven,
+                        "Cargo check target still has an unsettled writer",
+                    ));
+                }
+                cargo.maintain(false).await?;
+            }
+            Ok(())
+        }
+        .await;
+        let mut store = self.inner.store.lock().await;
+        if let Err(error) = released {
+            let detail = self
+                .secret_policy_snapshot()
+                .redact_bounded(&error.message, 2048);
+            store.set_check_cleanup_wait(run, &detail, now_ms())?;
+            return Ok(None);
+        }
+        store.finish_local_check_cleanup(run)?;
+        store.set_check_custody_wait(run, false, now_ms())?;
+        Ok(Some(outcome))
     }
 }
 

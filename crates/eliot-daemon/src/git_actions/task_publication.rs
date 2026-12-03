@@ -12,6 +12,66 @@ use std::sync::Arc;
 const MAIN: &str = "refs/heads/main";
 const READBACK_REF: &str = "refs/eliot/readback/main";
 const PUBLICATION_TIMEOUT_MS: i64 = 60_000;
+const CHECK_CARGO_TARGET_CAP: u64 = 24 * 1024 * 1024 * 1024;
+
+pub(crate) fn check_cargo_target(root: &Path, key: &str) -> Result<PathBuf> {
+    if key.len() != 64
+        || !key
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+    {
+        return Err(not_allowed("Cargo check target key is invalid"));
+    }
+    let root = canonical_root(
+        root.to_str()
+            .ok_or_else(|| not_allowed("Check data directory is not UTF-8"))?,
+    )?;
+    Ok(root.join("task-check-target").join(key))
+}
+
+pub(crate) fn maintain_check_cargo_target(path: &Path, create: bool) -> Result<()> {
+    use crate::platform::script_file::Directory;
+    let parent = path
+        .parent()
+        .expect("the check Cargo target is a child of its cache root");
+    match fs::symlink_metadata(path) {
+        Ok(_) => {
+            validate_private_root(parent)?;
+            validate_private_root(path)?;
+            crate::router::prune_check_cargo_target(
+                Directory::open(parent)?,
+                path,
+                CHECK_CARGO_TARGET_CAP,
+            )?;
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return Err(unavailable("Cargo check target identity is unavailable")),
+    }
+    if create {
+        ensure_private_root(parent)?;
+        ensure_private_root(path)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn cleanup_check_checkout(root: &Path, job_id: &str) -> Result<()> {
+    use crate::platform::script_file::Directory;
+    let path = private_view_path(root, job_id)?;
+    match fs::symlink_metadata(&path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(_) => {
+            return Err(unavailable(
+                "Check scratch directory identity is unavailable",
+            ));
+        }
+        Ok(_) => {}
+    }
+    let parent = path.parent().expect("the check job has an owned parent");
+    validate_private_root(parent)?;
+    validate_private_root(&path)?;
+    crate::router::remove_dir_all(&Directory::open(parent)?, &path)
+        .map_err(|_| unavailable("Check checkout and temporary directory could not be removed"))
+}
 
 pub(crate) fn cleanup(root: &Path, id: &str) {
     if let Ok(view) = private_view_path(root, id) {
@@ -234,7 +294,6 @@ impl PublicationGit {
         let view = job.join("checkout");
         create_private_directory_new(&view)?;
         create_private_directory_new(&job.join("temporary"))?;
-        create_private_directory_new(&job.join("target"))?;
         let mut checkout = Self {
             view,
             shutdown,
@@ -294,6 +353,7 @@ impl PublicationGit {
     pub(crate) fn check_process_environment(
         root: &Path,
         job_id: &str,
+        cargo_target: Option<&Path>,
     ) -> Result<LocalProcessEnvironment> {
         let job = private_view_path(root, job_id)?;
         let mut environment = LocalProcessEnvironment::capture()?;
@@ -307,7 +367,10 @@ impl PublicationGit {
         for name in ["TEMP", "TMP", "TMPDIR"] {
             environment.set(name, &temporary);
         }
-        environment.set("CARGO_TARGET_DIR", git_path_argument(&job.join("target"))?);
+        let isolated_target = job.join("target");
+        let target = git_path_argument(cargo_target.unwrap_or(&isolated_target))?;
+        environment.set("CARGO_TARGET_DIR", &target);
+        environment.set("CARGO_BUILD_BUILD_DIR", &target);
         Ok(environment)
     }
 

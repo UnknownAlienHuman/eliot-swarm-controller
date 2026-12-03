@@ -56,7 +56,8 @@ const STALE_CHECK: &str = "
         )))";
 
 const SUPERSEDED_CHECK_WRITER: &str = "FROM check_runs r WHERE r.status='superseded'
-    AND r.local_receipt IS NOT NULL AND json_type(r.local_receipt,'$.completed')='null'";
+    AND r.local_receipt IS NOT NULL AND (json_type(r.local_receipt,'$.completed')='null'
+        OR json_extract(r.local_receipt,'$.cleanup_pending')=1)";
 
 pub struct TaskDoneSubmission {
     pub scope: CommandScope,
@@ -86,6 +87,7 @@ pub struct TaskCheckRun {
     pub running: bool,
     pub local_receipt: Option<Box<TaskCheckReceipt>>,
     pub output_limit: u64,
+    pub shared_cargo: bool,
     last: bool,
 }
 
@@ -95,6 +97,10 @@ pub struct TaskCheckReceipt {
     pub job_id: String,
     pub boot_id: String,
     pub deadline_at: i64,
+    #[serde(default)]
+    pub cargo_cache_key: Option<String>,
+    #[serde(default)]
+    pub cleanup_pending: bool,
     #[serde(default)]
     pub armed: bool,
     #[serde(default)]
@@ -206,6 +212,7 @@ impl Store {
                 local_receipt: Some(Box::new(decode(&receipt)?)),
                 running: true,
                 output_limit: 0,
+                shared_cargo: false,
                 last: false,
             })
         })
@@ -482,6 +489,25 @@ impl Store {
         raw.as_deref().map(decode).transpose()
     }
 
+    pub fn cargo_check_target_has_writer(&self, cache_key: &str) -> Result<bool> {
+        self.ensure_committed_reads()?;
+        Ok(db!(self.connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM check_runs
+             WHERE status IN ('running','superseded')
+               AND json_extract(local_receipt,'$.cargo_cache_key')=?1
+               AND json_extract(local_receipt,'$.completed') IS NULL)",
+            [cache_key],
+            |row| row.get(0),
+        )))
+    }
+
+    pub fn finish_local_check_cleanup(&mut self, run: &TaskCheckRun) -> Result<()> {
+        self.write_local_check_receipt(run, |receipt| {
+            receipt.cleanup_pending = false;
+            Ok(())
+        })
+    }
+
     pub fn set_check_custody_wait(
         &mut self,
         run: &TaskCheckRun,
@@ -491,7 +517,7 @@ impl Store {
         let wait = waiting.then(|| core::api::OwnerWait {
             reason: "check_custody_unproven".to_owned(),
             next_step: format!(
-                "Swarm will recheck process custody for CheckRun {} before settling it.",
+                "Swarm will recheck the process writer before starting or settling CheckRun {}.",
                 run.id
             ),
             next_at_ms: None,
@@ -502,6 +528,31 @@ impl Store {
                 tx,
                 &format!("task-check:{}", run.id),
                 wait.as_ref(),
+                now,
+            )
+        })
+    }
+
+    pub fn set_check_cleanup_wait(
+        &mut self,
+        run: &TaskCheckRun,
+        detail: &str,
+        now: i64,
+    ) -> Result<()> {
+        let wait = core::api::OwnerWait {
+            reason: "check_resource_cleanup".to_owned(),
+            next_step: format!(
+                "Swarm will retry releasing resources for CheckRun {}. {detail}",
+                run.id
+            ),
+            next_at_ms: None,
+            owner_action: None,
+        };
+        self.task_write(|tx| {
+            super::coordination::sync_owner_wait_tx(
+                tx,
+                &format!("task-check:{}", run.id),
+                Some(&wait),
                 now,
             )
         })
@@ -924,14 +975,14 @@ fn required_task_checks(conn: &Connection, rev: i64) -> Result<Vec<(String, Proj
         // Stage 3 runs direct argv. Shell constructs could turn an incomplete
         // invocation into a successful exit without executing the whole check.
         if !matches!(check.gate.as_str(), "merge" | "accept_review")
-            || check.exclusive.is_some()
+            || check.exclusive.as_deref().is_some_and(|resource| resource != "cargo")
             || check.run.contains(['\'', '&', '|', '<', '>', ';', '$', '`', '%', '\r', '\n', '\0'])
             || check.run.contains(r#"\""#)
             || !check.run.matches('"').count().is_multiple_of(2)
             || argv.first().is_none_or(|program| program.trim().is_empty())
         {
             return Err(Error::new(ErrorCode::Unsupported, format!(
-                "Required check {id} in workflow revision {rev} needs a supported verification gate and a direct command without shell syntax or an exclusive resource."
+                "Required check {id} in workflow revision {rev} needs a supported verification gate, a direct command, and a supported exclusive resource if one is specified."
             )));
         }
         Ok((id, ProjectPolicyCheck {
@@ -1237,6 +1288,10 @@ fn read_required_run(
                     })?;
                     next = Some(TaskCheckRun {
                         id: id.clone(),
+                        shared_cargo: workflow
+                            .checks
+                            .get(&check_id)
+                            .is_some_and(|check| check.exclusive.as_deref() == Some("cargo")),
                         check_id,
                         subject_key,
                         command: decode(&command)?,
