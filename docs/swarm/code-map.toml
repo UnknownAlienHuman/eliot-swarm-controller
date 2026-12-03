@@ -5407,7 +5407,7 @@ take = "Extend the authenticated Task Runtime for qualified callbacks and curren
 why = "The managed Task adapter publishes scoped facts at host.rs:858 and :1418. Revision acknowledgement starts at :2905; ordinary explicit compact starts at :4856."
 src = "checked"
 edits = [
-  { stage = 12, what = "Move legacy polling and attach preflight onto scoped source receipts and bounded inventory. Keep managed Runtime identity checks before reading or attaching.", refs = ["plugins/codex/src/host.rs:1749", "plugins/codex/src/host.rs:2345", "plugins/codex/src/host.rs:2357"] },
+  { stage = 12, what = "Move legacy polling and attach preflight onto scoped source receipts and bounded inventory. Keep managed Runtime identity checks before reading or attaching.", refs = ["plugins/codex/src/host.rs:1749", "plugins/codex/src/host.rs:2345", "plugins/codex/src/host.rs:2357"], symbols = ["Option::poll_live", "crate::observe::validate_attach_binding", "crate::observe::validate_attach_preparation"] },
   { stage = 8, what = "Qualify Task callbacks on the existing Runtime and restore current context at a safe revision boundary. Keep the native turn-control and ordinary Agent compaction receipts.", refs = ["plugins/codex/src/host.rs:858","plugins/codex/src/host.rs:1418","plugins/codex/src/host.rs:2905","plugins/codex/src/host.rs:3098","plugins/codex/src/host.rs:4856"], symbols = ["serve_task_facts","task_revision_changed","task_turn_control","compact_command"] },
   { stage = 3, what = "Enforce the reserved Task turn deadline and commit the terminal receipt through the source journal.", symbols = ["serve_task_facts", "commit_task_notification"] },
   { stage = 12, what = "use crate::{observe...} (host.rs:2) и attach наблюдателя сессии (host.rs:929-985) отключаются на этапе 12" },
@@ -5451,7 +5451,7 @@ path = "plugins/codex/src/observe.rs"
 fate = "donor"
 stage = 12
 target = "operations.md"
-take = "attach наблюдателя сессии (host.rs:929-985) как донор для «наблюдение сессий» этапа 12; до этапа 12 не подключать"
+take = "Reuse exact session binding and attach preflight for read-only inventory. Move the live polling and attach callers before retiring this donor."
 why = "observe.rs — «Exact-subject, read-only Codex observation», то есть наблюдение нативных сессий, которое по спецификации возвращается только на этапе 12 (operations.md:27, список удалений в migration.md)"
 src = "checked"
 edits = [
