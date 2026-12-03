@@ -173,10 +173,12 @@ pub async fn verify_explicit_agent_identity(
 fn required_agent_identity_for(target: &Path) -> Result<ClientIdentity> {
     match caller_identity_for_target(target)? {
         identity @ ClientIdentity::Agent { .. } => Ok(identity),
-        ClientIdentity::Owner | ClientIdentity::Run { .. } => Err(Error::new(
-            ErrorCode::NotAllowed,
-            "a complete Agent identity is required; Owner and Run contexts are rejected",
-        )),
+        ClientIdentity::Owner | ClientIdentity::Run { .. } | ClientIdentity::Attempt { .. } => {
+            Err(Error::new(
+                ErrorCode::NotAllowed,
+                "a complete Agent identity is required; Owner, Run and Task Attempt contexts are rejected",
+            ))
+        }
     }
 }
 
@@ -343,6 +345,10 @@ fn authenticated_parts(
         } => json!({
             "kind": "run",
             "run_command_id": run_command_id,
+            "credential": token,
+        }),
+        ClientIdentity::Attempt { token } => json!({
+            "kind": "attempt",
             "credential": token,
         }),
     };

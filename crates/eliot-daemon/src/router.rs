@@ -465,6 +465,7 @@ enum Principal {
         id: String,
         generation: i64,
     },
+    Attempt(eliot_core::CommandScope, String),
     ProjectRule {
         registration: Box<ProjectRegistrationView>,
     },
@@ -1066,6 +1067,56 @@ impl Router {
     ) -> Result<Value> {
         let binding = operation.handler;
         eliot_core::swarm_methods!(dispatch_rpc, self, binding, params, principal, context)
+    }
+
+    async fn task_fact(
+        &self,
+        params: RpcParams<'_, eliot_core::TaskFactRequest>,
+        principal: &Principal,
+        method: &str,
+    ) -> Result<RpcReply<eliot_core::TaskFactReceipt>> {
+        use eliot_core::TaskFactKind;
+
+        let Principal::Attempt(scope, credential_digest) = principal else {
+            return Err(Error::new(
+                ErrorCode::NotAllowed,
+                "Task submission requires an Attempt",
+            ));
+        };
+        let kind = match method {
+            "task.done" => TaskFactKind::Done,
+            "task.note" => TaskFactKind::Note,
+            "task.blocked" => TaskFactKind::Blocked,
+            _ => {
+                return Err(Error::new(
+                    ErrorCode::Internal,
+                    "invalid Task submission method",
+                ));
+            }
+        };
+        let request = params.decode()?;
+        request.validate(kind)?;
+        let policy = self.secret_policy_snapshot();
+        if policy.contains_text(&request.id)
+            || request
+                .text
+                .as_deref()
+                .is_some_and(|text| policy.contains_native_secret(text))
+        {
+            return Err(Error::new(
+                ErrorCode::SecretInPayload,
+                "Task submission contains a credential",
+            ));
+        }
+        let mut store = self.inner.store.lock().await;
+        let change = store.submit_task_fact(scope, credential_digest, kind, &request, now_ms())?;
+        self.publish_locked(&change.events);
+        RpcReply::encode(change.value).map_err(|_| {
+            Error::new(
+                ErrorCode::Internal,
+                "Task submission receipt could not be encoded",
+            )
+        })
     }
 
     async fn handle_authorized(
@@ -5507,6 +5558,7 @@ impl Router {
             | Principal::ProjectRule { .. }
             | Principal::RemoteManager(_)
             | Principal::MemoryInference { .. }
+            | Principal::Attempt(..)
             | Principal::Swarm(_) => {
                 return Err(Error::new(
                     ErrorCode::NotAllowed,
@@ -6404,6 +6456,7 @@ impl Router {
                 | Principal::ProjectRule { .. }
                 | Principal::RemoteManager(_)
                 | Principal::MemoryInference { .. }
+                | Principal::Attempt(..)
                 | Principal::Swarm(_) => {
                     return Err(Error::new(
                         ErrorCode::NotAllowed,
@@ -6494,6 +6547,7 @@ impl Router {
             Principal::Run { .. }
             | Principal::MemoryInference { .. }
             | Principal::RemoteManager(_)
+            | Principal::Attempt(..)
             | Principal::Swarm(_) => {
                 return Err(Error::new(
                     ErrorCode::NotAllowed,
@@ -7054,6 +7108,7 @@ impl Router {
             Principal::Run { .. }
             | Principal::MemoryInference { .. }
             | Principal::RemoteManager(_)
+            | Principal::Attempt(..)
             | Principal::Swarm(_) => {
                 return Err(Error::new(
                     ErrorCode::NotAllowed,
@@ -10337,6 +10392,7 @@ fn diagnostic_principal(principal: &Principal) -> String {
         Principal::Swarm(name) => (*name).to_owned(),
         Principal::MemoryInference { client_id, .. } => format!("memory_inference:{client_id}"),
         Principal::Agent { id, generation } => format!("{id}#{generation}"),
+        Principal::Attempt(scope, _) => format!("attempt:{}:{}", scope.attempt_id, scope.rev),
         Principal::ProjectRule { registration } => format!("project:{}", registration.id),
         Principal::Run { run_command_id } => format!("run:{run_command_id}"),
     }
@@ -10348,6 +10404,7 @@ fn principal_name(principal: &Principal) -> String {
         Principal::Swarm(name) => (*name).to_owned(),
         Principal::MemoryInference { client_id, .. } => format!("memory_inference:{client_id}"),
         Principal::Agent { id, generation } => format!("agent:{id}:{generation}"),
+        Principal::Attempt(scope, _) => format!("attempt:{}:{}", scope.attempt_id, scope.rev),
         Principal::ProjectRule { registration } => format!("project:{}", registration.id),
         Principal::Run { run_command_id, .. } => format!("run:{run_command_id}"),
     }

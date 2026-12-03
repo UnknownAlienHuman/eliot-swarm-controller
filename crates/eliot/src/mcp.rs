@@ -5,9 +5,12 @@
 //! and `tools/call`), so no macro feature is required.
 //! No embedded Router/Store/second daemon; ordinary MCP uses the existing
 //! `eliot_client::client_call`, while `--require-agent` stdio uses its
-//! Agent-only sibling. Both resolve inherited process identity; the restricted
-//! path rejects missing/partial/conflicting or Owner/Run context before any
-//! Owner token lookup.
+//! Agent-only sibling. `--require-attempt` is a strict local stdio bootstrap:
+//! it requires both Task Attempt environment bindings before using the same
+//! client call path. All paths resolve inherited process identity (including a
+//! target-scoped Task Attempt credential); restricted paths reject
+//! missing/partial/conflicting or Owner/Run/Attempt context before any Owner
+//! token lookup.
 //!
 //! Auth boundary: the `_auth`/`_payload` envelope is built server-side by
 //! the daemon client from the inherited environment. Tool arguments
@@ -90,9 +93,18 @@ struct RunArgs {
 
 /// MCP stdio entry point. The `data_dir` already comes from `--data-dir` /
 /// `ELIOT_HOME` resolution in `main.rs`; no daemon is started here.
-pub async fn run_stdio(data_dir: PathBuf, require_agent: bool) -> Result<(), String> {
+pub async fn run_stdio(
+    data_dir: PathBuf,
+    require_agent: bool,
+    require_attempt: bool,
+) -> Result<(), String> {
     if require_agent {
         eliot_client::require_agent_identity(&data_dir)
+            .map_err(|error| format!("{}: {}", error.code, error.message))?;
+    } else if require_attempt {
+        // Codex may start the MCP transport while applying a revision. Its
+        // first business call still authenticates against the Store.
+        eliot_client::require_attempt_identity(&data_dir)
             .map_err(|error| format!("{}: {}", error.code, error.message))?;
     } else {
         eliot_client::client_call(&data_dir, "api.identity", json!({}))
@@ -473,7 +485,9 @@ fn mcp_error_response_fits(error_value: &Value, request_id: &Value) -> bool {
 
 /// Search only methods visible to this authenticated caller. `api.methods`
 /// and each `api.help` pass through the same local/Agent/remote client path as
-/// `swarm_run`; full schemas are fetched only for a bounded result page.
+/// `swarm_run`; full schemas are fetched only for a bounded result page. Local
+/// Task Attempt stdio therefore uses the same Attempt principal for discovery
+/// and execution, rather than falling back to Owner authority.
 async fn search_methods(
     data_dir: &Path,
     query: &str,

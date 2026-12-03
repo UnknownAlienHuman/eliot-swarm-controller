@@ -437,6 +437,9 @@ pub(crate) struct McpArgs {
     /// Require a complete inherited Agent identity for stdio calls; never use Owner or Run.
     #[arg(long)]
     pub(crate) require_agent: bool,
+    /// Require a complete inherited Task Attempt identity for stdio calls; never use Owner or Run.
+    #[arg(long)]
+    pub(crate) require_attempt: bool,
     /// Loopback port for --http; 0 selects an ephemeral port (actual address is printed in the ready frame).
     #[arg(long, default_value_t = 0)]
     pub(crate) port: u16,
@@ -934,8 +937,43 @@ pub(crate) struct TaskArgs {
     pub(crate) command: TaskCommand,
 }
 
+#[derive(Args)]
+pub(crate) struct TaskDoneArgs {
+    /// Optional completion text.
+    #[arg(value_name = "TEXT", conflicts_with = "text_file")]
+    pub(crate) text: Option<String>,
+    /// Read completion text from FILE. Use - to read stdin.
+    #[arg(long = "text-file", value_name = "PATH", conflicts_with = "text")]
+    pub(crate) text_file: Option<PathBuf>,
+}
+
+#[derive(Args)]
+pub(crate) struct TaskFactArgs {
+    /// Fact text.
+    #[arg(
+        value_name = "TEXT",
+        required_unless_present = "text_file",
+        conflicts_with = "text_file"
+    )]
+    pub(crate) text: Option<String>,
+    /// Read fact text from FILE. Use - to read stdin.
+    #[arg(
+        long = "text-file",
+        value_name = "PATH",
+        required_unless_present = "text",
+        conflicts_with = "text"
+    )]
+    pub(crate) text_file: Option<PathBuf>,
+}
+
 #[derive(Subcommand)]
 pub(crate) enum TaskCommand {
+    /// Record successful completion for the authenticated Task Attempt.
+    Done(TaskDoneArgs),
+    /// Record a note for the authenticated Task Attempt.
+    Note(TaskFactArgs),
+    /// Record a blocking reason for the authenticated Task Attempt.
+    Blocked(TaskFactArgs),
     /// Create a Task under a registered Project from a complete JSON definition. Requires --project and --id.
     Create {
         /// Registered Project ID that owns the Task.
