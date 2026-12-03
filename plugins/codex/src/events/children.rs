@@ -4,6 +4,7 @@
 //! usage attribution, frame buffering and gap settlement for child threads.
 //! The shared runtime owns child registration and turn state.
 use super::*;
+use crate::native::types::ThreadReadback;
 use eliot_core::ErrorCode;
 use eliot_plugin::native_child::ChildLifecycle;
 /// Bound on tracked child threads, unconfirmed threads and in-flight spawns per
@@ -182,23 +183,27 @@ impl ChildState {
     }
 }
 
-/// Native subagent threads of the owned thread. Their frames are not this
-/// generation's lifecycle. A 0.167.1 child's first frames can precede both
-/// its `thread/started` and the parent's `spawnAgent` announcement, so frames
-/// of an unannounced thread are always taken and held as unconfirmed in the
-/// bounded early buffer; a non-owned thread's frame never routes to the owned
-/// path. Such a thread must still be confirmed (spawn result or
-/// `thread/started` parent link) before the window settles, or the settle
-/// records a source gap.
+/// Native subagent threads of the owned thread. Early frames stay in the
+/// bounded child buffer until a spawn announcement or native thread metadata
+/// proves their parent. Only the owned thread enters the parent turn path.
 #[derive(Default)]
 pub(super) struct ChildThreads {
     confirmed: HashSet<String>,
     pending_spawns: HashMap<String, HashMap<String, Option<String>>>,
-    unconfirmed: HashMap<String, Option<String>>,
+    unconfirmed: HashSet<String>,
     bound: HashSet<String>,
+    settlement: ChildSettlement,
     pub(super) parents: HashMap<String, String>,
     pub(super) spawn_items: HashMap<String, String>,
     pub(super) spawn_turns: HashMap<String, String>,
+}
+
+#[derive(Default, PartialEq, Eq)]
+enum ChildSettlement {
+    #[default]
+    Open,
+    ReadbackPending,
+    Draining,
 }
 
 impl ChildThreads {
@@ -206,18 +211,14 @@ impl ChildThreads {
         if self.confirmed.contains(thread) || self.bound.contains(thread) {
             return Ok(true);
         }
-        if self.unconfirmed.contains_key(thread) {
+        if self.unconfirmed.contains(thread) {
             return Ok(true);
         }
-        // No spawn-window gate: a 0.167.1 child's first frames can arrive
-        // before the parent's `spawnAgent` item opens a window. Admit the
-        // thread as unconfirmed so the child path buffers it; confirmation
-        // (spawn result or `thread/started` parent link) or a settle-point gap
-        // decides it later. The owned path never sees this frame.
-        if self.unconfirmed.len() >= MAX_CHILD_THREADS && !self.unconfirmed.contains_key(thread) {
+        // A child can emit frames before the parent publishes a spawn item.
+        if self.unconfirmed.len() >= MAX_CHILD_THREADS {
             return Err("Codex sent frames from more unannounced threads than are tracked");
         }
-        self.unconfirmed.insert(thread.to_owned(), None);
+        self.unconfirmed.insert(thread.to_owned());
         Ok(true)
     }
     fn has_pending(&self) -> bool {
@@ -231,36 +232,6 @@ impl ChildThreads {
         let item = items.next()?;
         items.next().is_none().then_some(item.as_str())
     }
-    pub(super) fn producers(&self) -> Vec<String> {
-        self.pending_spawns
-            .iter()
-            .filter(|(_, items)| !items.is_empty())
-            .map(|(producer, _)| producer.clone())
-            .collect()
-    }
-    fn settle_all(&mut self) -> std::result::Result<(), &'static str> {
-        let producers = self.producers();
-        if !self.has_pending() && self.unconfirmed.is_empty() {
-            return Ok(());
-        }
-        if !self.has_pending() {
-            self.unconfirmed.clear();
-            return Err("Codex sent frames from a thread no spawn announced");
-        }
-        let mut error = None;
-        for producer in &producers {
-            if let Err(reason) = self.settle(producer)
-                && error.is_none()
-            {
-                error = Some(reason);
-            }
-        }
-        match error {
-            Some(reason) => Err(reason),
-            None => Ok(()),
-        }
-    }
-
     pub(super) fn is_parent(&self, owned: &str, parent: &str) -> bool {
         parent == owned || self.confirmed.contains(parent) || self.bound.contains(parent)
     }
@@ -273,10 +244,10 @@ impl ChildThreads {
         if thread == owned {
             return Err("Codex named the owned thread as a spawned child");
         }
-        self.unconfirmed.remove(thread);
         if self.confirmed.len() >= MAX_CHILD_THREADS && !self.confirmed.contains(thread) {
             return Err("Codex announced more native child threads than are tracked");
         }
+        self.unconfirmed.remove(thread);
         self.confirmed.insert(thread.to_owned());
         self.bound.insert(thread.to_owned());
         Ok(())
@@ -327,32 +298,12 @@ impl ChildThreads {
                     .or_insert_with(|| turn.to_owned());
             }
         }
-        let items = self.pending_spawns.get(producer);
-        if items.is_none_or(|items| items.is_empty()) {
-            return self.settle(producer);
-        }
-        Ok(())
-    }
-
-    fn settle(&mut self, producer: &str) -> std::result::Result<(), &'static str> {
-        self.settle_with_retain(producer, false)
-    }
-
-    fn settle_with_retain(
-        &mut self,
-        producer: &str,
-        retain_unattributed: bool,
-    ) -> std::result::Result<(), &'static str> {
-        self.pending_spawns.remove(producer);
-        if retain_unattributed {
-            return Ok(());
-        }
-        if self.producers().is_empty() {
-            let count = self.unconfirmed.len();
-            self.unconfirmed.clear();
-            if count > 0 {
-                return Err("Codex sent frames from a thread no spawn announced");
-            }
+        if self
+            .pending_spawns
+            .get(producer)
+            .is_some_and(HashMap::is_empty)
+        {
+            self.pending_spawns.remove(producer);
         }
         Ok(())
     }
@@ -362,7 +313,7 @@ impl ChildThreads {
     }
 
     fn is_unconfirmed(&self, thread: &str) -> bool {
-        self.unconfirmed.contains_key(thread)
+        self.unconfirmed.contains(thread)
     }
 
     fn parent_of(&self, thread: &str) -> Option<String> {
@@ -480,27 +431,104 @@ impl EventProcessor {
     }
 
     fn settle_spawn_window_for(&mut self, producer: &str) {
-        let retain = self.retain_unattributed_excluding(producer);
-        if let Err(reason) = self.children.settle_with_retain(producer, retain) {
-            self.defer_gap(reason);
+        self.children.pending_spawns.remove(producer);
+        if !self.children.unconfirmed.is_empty()
+            && !self.children.has_pending()
+            && !self.retain_unattributed_excluding(producer)
+            && self.children.settlement == ChildSettlement::Open
+        {
+            self.children.settlement = ChildSettlement::ReadbackPending;
+        }
+    }
+
+    pub(super) async fn reconcile_unannounced_children(
+        &mut self,
+        frames: &mpsc::Receiver<NativeFrame>,
+    ) {
+        if self.children.settlement == ChildSettlement::Open || self.children.has_pending() {
+            return;
+        }
+        if self.children.settlement == ChildSettlement::ReadbackPending {
+            self.children.settlement = ChildSettlement::Draining;
+            if self.loss_reason.is_none() && !self.writes_blocked && !self.gap_reported {
+                self.read_unannounced_child_parents().await;
+            }
+        }
+        // A spawn announcement can arrive while thread/read is in flight.
+        if frames.is_empty() {
+            self.finish_unannounced_children();
+        }
+    }
+
+    async fn read_unannounced_child_parents(&mut self) {
+        let Some(owned) = self.status.thread_id.clone() else {
+            return;
+        };
+        let deadline = Instant::now() + EVENT_DEADLINE;
+        let mut candidates = BTreeMap::new();
+        for child in &self.children.unconfirmed {
+            if Instant::now() >= deadline {
+                break;
+            }
+            let response = self
+                .native
+                .call(
+                    "thread/read",
+                    json!({"threadId": child, "includeTurns": false}),
+                    deadline,
+                )
+                .await;
+            if let Ok(value) = response
+                && let Ok(ThreadReadback { thread }) = serde_json::from_value(value)
+                && thread["id"].as_str() == Some(child)
+                && let Some(parent) = readback_parent(&thread)
+            {
+                candidates.insert(child.clone(), parent.to_owned());
+            }
+        }
+        // A readback only proves the immediate parent. Register a descendant
+        // after its own parent is bound to this generation and acknowledged.
+        while let Some((child, parent)) = candidates
+            .iter()
+            .find(|(_, parent)| {
+                *parent == &owned
+                    || self
+                        .child_states
+                        .get(*parent)
+                        .is_some_and(|s| s.ready_committed)
+            })
+            .map(|(child, parent)| (child.clone(), parent.clone()))
+        {
+            candidates.remove(&child);
+            if self.children.is_unconfirmed(&child) && self.children.confirm(&owned, &child).is_ok()
+            {
+                // thread/read carries ancestry, without the initiating turn.
+                self.children.parents.insert(child.clone(), parent);
+                if let Err(error) = self.ensure_child_registered(&child).await {
+                    let reason = format!(
+                        "Codex child readback could not be committed ({})",
+                        error.code
+                    );
+                    self.stream_source()
+                        .note_event_failure(&error, &reason)
+                        .await;
+                }
+            }
+        }
+    }
+
+    fn finish_unannounced_children(&mut self) {
+        self.children.settlement = ChildSettlement::Open;
+        if !self.children.unconfirmed.is_empty() {
+            self.children.unconfirmed.clear();
+            self.defer_gap("Codex sent frames from a thread no spawn announced");
         }
         self.collect_orphan_child_state();
     }
 
     pub(super) fn settle_child_tracking(&mut self) {
-        let producers: Vec<String> = self.children.producers();
-        if producers.is_empty() {
-            if let Err(reason) = self.children.settle_all() {
-                self.defer_gap(reason);
-            }
-        } else {
-            for producer in &producers {
-                if let Err(reason) = self.children.settle(producer) {
-                    self.defer_gap(reason);
-                }
-            }
-        }
-        self.collect_orphan_child_state();
+        self.children.pending_spawns.clear();
+        self.finish_unannounced_children();
         if !self.child_pending.is_empty() {
             self.defer_gap("Codex child registration acknowledgement is unresolved");
             let abandoned: Vec<String> = self.child_pending.keys().cloned().collect();
@@ -539,10 +567,7 @@ impl EventProcessor {
                 .get(thread)
                 .is_some_and(|state| state.ready_committed);
         }
-        // A thread already retained as unconfirmed while a spawn window was
-        // open must keep routing to the child after that window closes
-        // (e.g. the root turn completed while A was still active). New
-        // unannounced threads still require an open window below.
+        // Keep routing already-buffered threads while their parent is being resolved.
         if self.children.is_unconfirmed(thread) {
             return true;
         }
@@ -1743,6 +1768,15 @@ fn frame_thread_id(params: &Value) -> Option<&str> {
             .and_then(|thread| thread.get("id"))
             .and_then(Value::as_str)
     })
+}
+
+fn readback_parent(thread: &Value) -> Option<&str> {
+    let source_parent = spawned_parent_thread(thread);
+    let thread_parent = top_level_parent_thread(thread);
+    match (source_parent, thread_parent) {
+        (Some(source), Some(parent)) if source != parent => None,
+        _ => thread_parent.or(source_parent),
+    }
 }
 
 pub(super) fn spawned_item_id(thread: &Value) -> Option<&str> {

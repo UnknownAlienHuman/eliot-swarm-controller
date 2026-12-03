@@ -2876,7 +2876,6 @@ async fn run(
                     Err(_) => StreamState::Closed,
                 };
                 processor.handle_stream_state(current).await;
-                processor.report_gap_if_queue_empty(frames.is_empty()).await;
             }
             control = controls.recv() => {
                 match control {
@@ -2894,8 +2893,13 @@ async fn run(
                     processor.handle_stream_state(current).await;
                 }
                 processor.handle_frame(frame).await;
-                processor.report_gap_if_queue_empty(frames.is_empty()).await;
             }
+        }
+        if frames.is_empty() {
+            // Give any already queued spawn announcements first claim on the
+            // early frames, then resolve remaining ancestry by native readback.
+            processor.reconcile_unannounced_children(&frames).await;
+            processor.report_gap_if_queue_empty(frames.is_empty()).await;
         }
         // Full gaps close the Store gate when committed. A batch failure can
         // latch input locally without such a gap. Report that before exposing
