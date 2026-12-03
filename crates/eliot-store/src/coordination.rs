@@ -81,6 +81,8 @@ pub(super) fn acknowledge_owner_wait_tx(
     envelope: &eliot_core::api::OwnerWaitEnvelope,
     now: i64,
 ) -> Result<()> {
+    // The caller resolved this Envelope from the exact Inbox revision in the
+    // same transaction. Keep the original delivery separate from live guidance.
     let digest = canonical::digest_serializable(&envelope.wait)?;
     let updated = db!(tx.execute(
         "UPDATE messages SET read_at=COALESCE(read_at,?3)

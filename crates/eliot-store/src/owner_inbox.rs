@@ -186,7 +186,7 @@ pub(super) fn project_into(
     project_goals(connection, now, items, &mut liveness, &[])?;
     project_launch_intents(connection, now, items, &mut liveness, &[])?;
     project_task_owner_waits(connection, now, items, None)?;
-    project_task_workspace_waits(connection, now, items, None)?;
+    project_task_scoped_waits(connection, now, items, None)?;
     project_runtime_journal_waits(connection, now, items, None)?;
     project_assignment_waits(connection, now, items, &mut liveness, &[])?;
     project_folder_timer_waits(connection, now, items, None)?;
@@ -222,13 +222,6 @@ pub(crate) fn project_item(
         project_repeated_failures(db, now, &mut items, Some(cause))?;
         return Ok(items.pop());
     }
-    if kind == OwnerInboxKind::LaunchQueue
-        && (subject.starts_with("task-cleanup:") || subject.starts_with("task-custody:"))
-    {
-        let mut items = Vec::new();
-        project_task_workspace_waits(db, now, &mut items, Some(subject))?;
-        return Ok(items.pop());
-    }
     if kind == OwnerInboxKind::Stuck && subject.starts_with("runtime-journal:") {
         let mut items = Vec::new();
         project_runtime_journal_waits(db, now, &mut items, Some(subject))?;
@@ -242,11 +235,12 @@ pub(crate) fn project_item(
         return Ok(items.pop());
     }
     if kind == OwnerInboxKind::TaskWait {
-        let Some(task) = subject.strip_prefix("task:") else {
-            return Ok(None);
-        };
         let mut items = Vec::new();
-        project_task_owner_waits(db, now, &mut items, Some(task))?;
+        if let Some(task) = subject.strip_prefix("task:") {
+            project_task_owner_waits(db, now, &mut items, Some(task))?;
+        } else {
+            project_task_scoped_waits(db, now, &mut items, Some(subject))?;
+        }
         return Ok(items.pop().filter(|item| item.subject == subject));
     }
     type Projector = fn(
@@ -402,7 +396,7 @@ pub(crate) fn project_item(
         .find(|item| item.kind == kind && item.subject == subject))
 }
 
-fn project_task_workspace_waits(
+fn project_task_scoped_waits(
     db: &Connection,
     now: i64,
     items: &mut dyn OwnerInboxItemSink,
@@ -410,15 +404,30 @@ fn project_task_workspace_waits(
 ) -> eliot_core::Result<()> {
     let mut statement = db
         .prepare_cached(
-            "SELECT m.thread,m.delivery_id,m.admitted_at,m.text,c.task_id,
-                    m.thread GLOB 'task-custody:*', EXISTS (
+            "SELECT m.thread,m.delivery_id,m.admitted_at,
+                    COALESCE(c.task_id,r.task_id,s.task_id,a.task_id,t.id),
+                    m.thread GLOB 'task-custody:*' OR COALESCE(s.state='unknown',0),
+                    EXISTS (
              SELECT 1 FROM integration_steps s WHERE s.task_id=c.task_id AND s.gen=c.gen
                AND s.kind='cleanup' AND s.state='unknown'
                AND json_extract(s.input,'$.scope.attempt_id')=c.attempt_id)
-         FROM messages m JOIN task_attempt_custody c ON c.attempt_id=substr(m.thread,14)
+         FROM messages m
+         LEFT JOIN task_attempt_custody c
+           ON (m.thread GLOB 'task-cleanup:*' OR m.thread GLOB 'task-custody:*')
+           AND c.attempt_id=substr(m.thread,length('task-custody:')+1)
+         LEFT JOIN check_runs r ON m.thread GLOB 'task-check:*'
+           AND r.id=substr(m.thread,length('task-check:')+1)
+         LEFT JOIN task_detector_steers s ON m.thread GLOB 'task-steer:*'
+           AND s.op_id=substr(m.thread,length('task-steer:')+1)
+           AND s.state IN ('refused','unknown')
+         LEFT JOIN task_analysis_subjects a ON m.thread GLOB 'task-analysis-route:*'
+           AND a.packet_digest=substr(m.thread,length('task-analysis-route:')+1)
+           AND a.closed_at IS NULL
+         LEFT JOIN tasks t ON m.thread GLOB 'task-review-route:*'
+           AND t.id=substr(m.thread,length('task-review-route:')+1) AND t.status='review'
          WHERE m.recipient=0 AND m.owner_wait_closed_at IS NULL
-           AND (m.thread GLOB 'task-cleanup:*' OR m.thread GLOB 'task-custody:*')
-           AND (?1 IS NULL OR m.thread=?1)",
+           AND (?1 IS NULL OR m.thread=?1)
+           AND COALESCE(c.task_id,r.task_id,s.task_id,a.task_id,t.id) IS NOT NULL",
         )
         .map_err(sql_error)?;
     let mut rows = statement.query([exact]).map_err(sql_error)?;
@@ -426,28 +435,23 @@ fn project_task_workspace_waits(
         let subject: String = row.get(0).map_err(sql_error)?;
         let delivery: String = row.get(1).map_err(sql_error)?;
         let changed_at: i64 = row.get(2).map_err(sql_error)?;
-        let body: String = row.get(3).map_err(sql_error)?;
-        let task: String = row.get(4).map_err(sql_error)?;
-        let custody_unknown: bool = row.get(5).map_err(sql_error)?;
-        let wait: OwnerWait = serde_json::from_str(&body).map_err(|_| {
-            eliot_core::Error::new(
-                ErrorCode::SourceIntegrity,
-                "Stored Task Workspace wait Envelope is invalid",
-            )
-        })?;
+        let task: String = row.get(3).map_err(sql_error)?;
+        let custody_unknown: bool = row.get(4).map_err(sql_error)?;
+        let envelope = super::coordination::owner_wait_envelope_on(db, delivery.clone())?;
+        let check_custody = envelope.wait.reason == "check_custody_unproven";
         let mut entry = item(
-            OwnerInboxKind::LaunchQueue,
+            OwnerInboxKind::TaskWait,
             subject,
             delivery.clone(),
             now,
             changed_at,
-            &wait.reason,
+            &envelope.wait.reason,
             None,
             vec![action("inspect", "task.get", json!({"task_id":task}))],
         );
-        apply_owner_wait(db, &mut entry, Some(delivery), wait)?;
-        entry.blocks_work = custody_unknown;
-        entry.outcome_unknown = custody_unknown || row.get(6).map_err(sql_error)?;
+        entry.envelope = Some(envelope);
+        entry.blocks_work = custody_unknown || check_custody;
+        entry.outcome_unknown = entry.blocks_work || row.get(5).map_err(sql_error)?;
         items.push(entry);
     }
     Ok(())
@@ -2896,15 +2900,29 @@ fn project_task_owner_wait(
         (wait, delivery, row.changed_at_ms)
     };
 
-    let mut choices = vec![action(
-        "inspect",
-        "task.get",
-        json!({"task_id": row.task_id}),
-    )];
+    let mut choices = Vec::new();
     if row.status == TaskStatus::Held && wait.reason == "budget" {
         project_budget_gate(db, &row.task_id, &mut wait, &mut choices)?;
     }
+    choices.push(action(
+        "inspect",
+        "task.get",
+        json!({"task_id": row.task_id}),
+    ));
     let mut detail = row.detail;
+    if let Some(id) = &delivery
+        && row.status == TaskStatus::Held
+    {
+        let recorded = owner_wait_envelope_on(db, id.clone())?.wait;
+        if recorded.reason == wait.reason && wait.next_at_ms.is_none() {
+            wait.next_at_ms = recorded.next_at_ms;
+        } else if recorded.reason != wait.reason {
+            detail = Some(match detail {
+                Some(evidence) => format!("{}\n{evidence}", recorded.reason),
+                None => recorded.reason,
+            });
+        }
+    }
     if !row.blocking_ids.is_empty() {
         let evidence = format!("Blocking IDs: {}.", row.blocking_ids.join(", "));
         detail = Some(detail.map_or_else(

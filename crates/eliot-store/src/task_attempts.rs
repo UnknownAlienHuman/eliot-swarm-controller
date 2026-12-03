@@ -3896,13 +3896,18 @@ pub(super) fn owner_inbox_task_waits(
             WHEN t.status='running' AND h.task_probe_op IS NOT NULL THEN 'provider'
             WHEN t.status IN ('queued','review','integrating','checking') AND m.delivery_id IS NOT NULL
               THEN t.status END,
-          m.delivery_id,COALESCE(m.admitted_at,t.updated_at),
+          COALESCE(manager.delivery_id,m.delivery_id),
+          COALESCE(manager.admitted_at,m.admitted_at,t.updated_at),
           COALESCE(h.next_probe_at,h.retry_after),h.task_probe_op IS NOT NULL
         FROM tasks t
         LEFT JOIN messages m ON m.thread='task:' || t.id
           AND m.recipient=0 AND m.owner_wait_closed_at IS NULL
+        LEFT JOIN messages manager ON manager.thread='task-manager:' || t.id
+          AND manager.recipient=0 AND manager.owner_wait_closed_at IS NULL
+          AND t.status='held' AND t.held_reason='children'
+          AND json_extract(t.counters,'$.aux_restarts')>=3
         LEFT JOIN provider_holds h ON h.scope=t.provider_wait_scope
-        LEFT JOIN task_admissions receipt ON receipt.id=(
+        LEFT JOIN task_admissions receipt ON t.status='ready' AND receipt.id=(
           SELECT a2.id FROM task_admissions a2 WHERE a2.task_id=t.id AND a2.method='task.claim'
           ORDER BY a2.created_at DESC,a2.id DESC LIMIT 1)
         LEFT JOIN task_attempts a ON a.task_id=t.id AND a.gen=t.gen AND a.attempt_id=t.current_attempt_id

@@ -123,6 +123,7 @@ pub struct OwnerWaitEnvelope {
     pub id: String,
     #[serde(flatten)]
     pub wait: super::OwnerWait,
+    /// Explicitly acknowledged by the Owner. The wait can still be active.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub seen: bool,
 }
@@ -249,6 +250,7 @@ pub struct OwnerInboxResponse {
 pub struct OwnerDecideRequest {
     pub id: String,
     pub item: OwnerInboxItemRef,
+    /// Use `acknowledge` to mark this revision's open Envelope as seen.
     pub choice: String,
     pub args: Option<Value>,
 }
