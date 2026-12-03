@@ -1849,6 +1849,7 @@ impl DesktopApp {
         if self.main != Main::Conversation {
             let content = match self.main {
                 Main::Project => self.project_view(context),
+                Main::Task => self.task_view(context),
                 Main::Inbox => self.inbox_view(context),
                 Main::Agents => self.monitor_view(context),
                 Main::Automations => self.automations_page(context),

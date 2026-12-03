@@ -1642,10 +1642,11 @@ process statistics nor model progress.
 
 ## Command admission
 
-A direct Owner CLI launch with a compatible registered Git Project Goal returns
-the admitted Task receipt, including its `task_id`. Read and control it with
-`swarm task`. The `command.submit` launch opts into this response with
-`args.task_intake` and the retained receipt is returned in `outcome.task`.
+A direct Owner CLI or Fluent launch with a compatible registered Git Project
+Goal returns the admitted Task receipt, including its `task_id`. Read and
+control it with `swarm task` or open its Fluent Task detail. The
+`command.submit` launch opts into this response with `args.task_intake` and
+returns the retained receipt in `outcome.task`.
 
 `swarm launch --queue` calls `launch.enqueue` with a mutation ID and ordinary launch
 arguments. `args.goal`, when present, is a partial Goal object. The Owner may
