@@ -6177,3 +6177,12 @@ take = "Reuse bounded audit and confirmed drain patterns."
 edits = [
   { stage = 3, what = "Create Task analysis through the shared Store transition path and retain legacy audit readback until Agent migration.", refs = ["crates/eliot-store/src/goals/audit.rs:224", "crates/eliot-store/src/goals/audit.rs:450", "crates/eliot-store/src/goals/audit.rs:522", "crates/eliot-store/src/goals/audit.rs:718", "crates/eliot-store/src/goals/audit.rs:833", "crates/eliot-store/src/goals/audit.rs:857"], symbols = ["goal_audit_candidates", "goal_audit_evidence", "settle_goal_audit"] },
 ]
+
+[[entry]]
+path = "crates/eliot-store/src/check_runs.rs"
+fate = "keep"
+stage = 3
+target = "plugins/checks.md"
+take = "Persist frozen Task check intents and settle CheckRuns under their original fences."
+why = "One owner records and recovers check execution for Task verification and integration."
+src = "checked"

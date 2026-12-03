@@ -2,11 +2,11 @@
 
 **Зачем.** Выполнять workflow checks в общем runner как команды, а не как отдельные vendor plugins. Демон сам собирает доказательство результата Candidate и не принимает сообщение исполнителя «готово» за успех проверки.
 
-**Владеет.** Runner исполняет отдельный процесс проверки и собирает evidence. Интегратор выводит обязательный набор проверок и единолично создаёт/обновляет CheckRun через Store. Task controller/reducer применяет результат к Task и Gate по [automata.md](../automata.md). Config API принимает и ревизует workflow schema; runner получает только уже принятую конфигурацию. Уровень изоляции процесса выбирается профилем запуска; локальный режим не обещает изоляцию от кода кандидата.
+**Владеет.** Runner исполняет отдельный процесс проверки и собирает evidence. The check runner owns CheckRun writes through Store. Task verification uses that writer from Stage 3, and the Stage 4 integrator uses it for integration checks. Task controller/reducer применяет результат к Task и Gate по [automata.md](../automata.md). Config API принимает и ревизует workflow schema; runner получает только уже принятую конфигурацию. Уровень изоляции процесса выбирается профилем запуска; локальный режим не обещает изоляцию от кода кандидата.
 
 **Вход.** Существующий `check_run_id` и неизменный `subject_key` {task, rev, gen, kind, base, tree, commit, payload_digest?}: Candidate для change либо замороженная база и объяснение no_change; принятая workflow revision из main/work-truth; список команд и project resource policy.
 
-**Выход.** Результат исполнения с теми же `check_run_id` и `subject_key`, передаваемый интегратору. Интегратор записывает его в существующий CheckRun {check_run_id, subject_key, check_id, attempt_n, status, exit_code, output_digest, reason, started_at, finished_at}; статусы queued, running, passed, failed, error, superseded.
+**Выход.** Результат исполнения с теми же `check_run_id` и `subject_key`, persisted by the check runner against the existing CheckRun {check_run_id, subject_key, check_id, attempt_n, status, exit_code, output_digest, reason, started_at, finished_at}; статусы queued, running, passed, failed, error, superseded.
 
 **Статус проверки.** Target CheckRun schema. Локальный runner на Windows не требует отдельной учётной записи или сетевого jail; это выполняемый владельцем локальный процесс с доступом к обычному toolchain и сети. Hardened runner — отдельный профиль, его механизмы на Windows и других ОС ещё не квалифицированы. Приёмка runner — этап 5.
 

@@ -133,10 +133,10 @@ pub use source_handoff::{SourceHandoff, SourceHandoffAck, SourceHandoffGap};
 pub use task_execution::{
     AttemptRole, AttemptStatus, BudgetCharge, ClaimBlocker, ClaimBlockerReason, ClaimFacts,
     CommandScope, ExecutionScope, NativeWorkEvidence, RecoveryEvidence, TaskAttempt,
-    TaskEditRuntime, TaskExecutionEvent, TaskExecutionFact, TaskExecutionIntent,
-    TaskExecutionState, TaskExecutionTransition, TaskFactKind, TaskFactReceipt, TaskFactRequest,
-    TaskSourceBatch, reduce_task_execution, task_execution_transition_table,
-    task_source_pending_name,
+    TaskCheckContinuation, TaskCheckTransition, TaskEditRuntime, TaskExecutionEvent,
+    TaskExecutionFact, TaskExecutionIntent, TaskExecutionState, TaskExecutionTransition,
+    TaskFactKind, TaskFactReceipt, TaskFactRequest, TaskResultTransition, TaskSourceBatch,
+    reduce_task_execution, task_execution_transition_table, task_source_pending_name,
 };
 pub use verbatim::{display_path, verbatim_path, workspace_path_key};
 

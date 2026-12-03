@@ -333,12 +333,14 @@ fn project_held_tasks(
 ) -> eliot_core::Result<()> {
     let mut stmt = db
         .prepare_cached(
-        "SELECT t.id,COALESCE(t.held_reason,'provider'),t.updated_at,m.delivery_id,m.admitted_at,
+        "SELECT t.id,CASE WHEN t.status='queued' THEN 'queued' ELSE COALESCE(t.held_reason,'provider') END,
+                t.updated_at,m.delivery_id,m.admitted_at,
                 COALESCE(h.next_probe_at,h.retry_after),h.task_probe_op IS NOT NULL
          FROM tasks t LEFT JOIN messages m ON m.thread='task:' || t.id
             AND m.recipient=0 AND m.owner_wait_closed_at IS NULL
          LEFT JOIN provider_holds h ON h.scope=t.provider_wait_scope
-         WHERE (t.status='held' OR (t.status='running' AND h.task_probe_op IS NOT NULL))
+         WHERE (t.status='held' OR (t.status='running' AND h.task_probe_op IS NOT NULL)
+                               OR (t.status='queued' AND m.delivery_id IS NOT NULL))
            AND (?1 IS NULL OR t.id=?1)",
         )
         .map_err(sql_error)?;
