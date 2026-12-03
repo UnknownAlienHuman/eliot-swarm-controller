@@ -71,9 +71,12 @@ const TURN_PAGE_SIZE: u32 = 1000;
 const MAX_TURN_PAGES: usize = 16;
 const ITEM_PAGE_SIZE: u32 = 1000;
 const MAX_ITEM_PAGES: usize = 16;
-const TASK_REPORTING_INSTRUCTIONS: &str = r#"Report progress with `swarm task note "<text>"`, completion with `swarm task done "<summary>"`, and a blocker with `swarm task blocked "<reason>"`. These commands inherit this Attempt's authority.
+const TASK_REPORTING_INSTRUCTIONS: &str = r#"Call the managed Swarm tool `swarm_run` with one of these arguments:
+- Progress: `{"command":"task.note","args":{"text":"<progress>"}}`
+- Completion: `{"command":"task.done","args":{"text":"<summary>"}}`
+- Blocker: `{"command":"task.blocked","args":{"text":"<reason>"}}`
 
-If your shell sandbox denies access to the daemon, use this Attempt's managed Swarm MCP server. Call `swarm_run` with `{"command":"task.note","args":{"text":"<text>"}}` or use `task.done` or `task.blocked` with the same argument shape. Keep the returned receipt and operation ID."#;
+The tool inherits this Attempt's authority. Keep the returned receipt and operation ID. If the shell can reach the daemon, `swarm task note "<progress>"`, `swarm task done "<summary>"`, and `swarm task blocked "<reason>"` also work."#;
 
 #[derive(Default)]
 struct CodexPlugin {
@@ -1622,6 +1625,13 @@ impl CodexPlugin {
             &format!("mcp_servers.{server}.env_vars"),
             "[\"ELIOT_TASK_CREDENTIAL\", \"ELIOT_TASK_DATA_SCOPE\", \"ELIOT_HOME\"]".to_owned(),
         );
+        // Codex can require approval for write tools even when the server is
+        // connected. This tool's daemon authority is limited to the Attempt.
+        push_task_override(
+            &mut mcp,
+            &format!("mcp_servers.{server}.tools.swarm_run.approval_mode"),
+            "\"approve\"".to_owned(),
+        );
         let app_server = args
             .iter()
             .position(|arg| arg == OsStr::new("app-server"))
@@ -1671,6 +1681,9 @@ impl CodexPlugin {
             },
         )
         .await?;
+        let developer_instructions = format!(
+            "Use this Attempt's MCP server `{server}`. In Code Mode the tool is `mcp__{server}__swarm_run`.\n\n{TASK_REPORTING_INSTRUCTIONS}"
+        );
         let thread_method;
         let thread_params = if let Some(session) = &params.native_session {
             session.validate()?;
@@ -1689,7 +1702,7 @@ impl CodexPlugin {
                 cwd: Some(workspace.to_string_lossy().into_owned()),
                 sandbox: Some(sandbox_mode),
                 approval_policy: Some(json!(approval_policy)),
-                developer_instructions: Some(TASK_REPORTING_INSTRUCTIONS.to_owned()),
+                developer_instructions: Some(developer_instructions),
                 config: NativeThreadConfigOverrides::from_profile(
                     selected.effort.clone(),
                     fields.native_subagents.as_deref(),
@@ -1705,7 +1718,7 @@ impl CodexPlugin {
                 model_provider: Some(route.provider().to_owned()),
                 sandbox: Some(sandbox_mode),
                 approval_policy: Some(json!(approval_policy)),
-                developer_instructions: Some(TASK_REPORTING_INSTRUCTIONS.to_owned()),
+                developer_instructions: Some(developer_instructions),
                 config: NativeThreadConfigOverrides::from_profile(
                     selected.effort.clone(),
                     fields.native_subagents.as_deref(),
