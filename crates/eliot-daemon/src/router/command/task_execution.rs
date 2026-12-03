@@ -1,4 +1,4 @@
-//! Dispatches committed Task Attempt intents and schedules ready direct Tasks.
+//! Reconciles Task wakes against Store and dispatches committed Attempt intents.
 
 use crate::common::now_ms;
 use crate::router::Router;
@@ -15,7 +15,7 @@ use eliot_store::{
     TaskClaimInput, TaskIntentKind, TaskIntentWork, TaskRuntimeIntent, TaskStopProof,
 };
 use serde_json::{Value, json};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::Duration;
 use tokio::sync::{broadcast, watch};
 use tokio::task::JoinSet;
@@ -24,39 +24,135 @@ use ulid::Ulid;
 
 const BATCH: usize = 32;
 const DISPATCH_LIMIT: usize = 4;
+const WAKE_RECOVERY_INTERVAL: Duration = Duration::from_secs(30);
 const TASK_INITIAL_INPUT: &str = "Read .swarm/task.md and carry out the task in this workspace. Keep the task file outside your changes.";
 
+#[derive(Default)]
+struct TaskQueue {
+    order: VecDeque<String>,
+    keys: HashSet<String>,
+}
+
+impl TaskQueue {
+    fn push(&mut self, key: String) {
+        if self.keys.insert(key.clone()) {
+            self.order.push_back(key);
+        }
+    }
+
+    fn pop(&mut self) -> Option<String> {
+        let key = self.order.pop_front()?;
+        self.keys.remove(&key);
+        Some(key)
+    }
+}
+
 impl Router {
-    pub(crate) async fn run_task_scheduler(
+    pub(crate) const TASK_CONTROLLER: &str = "task_controller";
+
+    pub(crate) async fn run_task_controller(
         &self,
         mut shutdown: watch::Receiver<bool>,
     ) -> Result<()> {
         let mut events = self.subscribe_rule_events();
         let mut configuration = self.launch_arbitration_receiver();
-        self.recover_task_starts().await?;
-        self.note_worker_task_running("task_scheduler");
+        let mut deferred = HashSet::new();
+        self.recover_task_starts(&mut deferred).await?;
+        let mut queue = TaskQueue::default();
+        let mut cursor = self.rebuild_task_queue(&mut queue).await?;
+        let mut recovery_at = Instant::now() + WAKE_RECOVERY_INTERVAL;
+        self.note_worker_task_running(Self::TASK_CONTROLLER);
         let mut workers = JoinSet::new();
-        let mut dispatches = HashMap::new();
+        let mut dispatches: HashMap<_, CommandScope> = HashMap::new();
         loop {
             if *shutdown.borrow() {
                 return Ok(());
             }
-            self.expire_task_claims().await?;
-            self.claim_ready_tasks(&shutdown).await?;
-            let mut in_flight = dispatches
+            let in_flight = dispatches
                 .values()
-                .map(|scope: &CommandScope| scope.attempt_id.clone())
+                .map(|scope| scope.task.clone())
                 .collect();
-            self.dispatch_task_intents(&mut workers, &mut dispatches, &mut in_flight)
-                .await?;
-            self.archive_stopped_task_workspaces().await?;
-            let deadline = self.inner.store.lock().await.next_task_scheduler_deadline(
-                now_ms(),
-                &in_flight,
-                workers.len() < DISPATCH_LIMIT,
-            )?;
+            let excluded = queue.keys.union(&deferred).cloned().collect();
+            let dispatch_capacity = workers.len() < DISPATCH_LIMIT;
+            let deadline = self
+                .inner
+                .store
+                .lock()
+                .await
+                .next_task_controller_deadline(
+                    now_ms(),
+                    &in_flight,
+                    &excluded,
+                    dispatch_capacity,
+                )?;
+            let wake_at = deadline.as_ref().map_or(recovery_at, |(_, at)| {
+                let delay = at.saturating_sub(now_ms()).max(0).unsigned_abs();
+                recovery_at.min(
+                    Instant::now()
+                        + Duration::from_millis(
+                            delay.min(WAKE_RECOVERY_INTERVAL.as_millis() as u64),
+                        ),
+                )
+            });
             tokio::select! {
-                wake = wait_for_task_scheduler(&mut events, &mut configuration, &mut shutdown, deadline) => wake?,
+                () = async { let _ = shutdown.wait_for(|stopping| *stopping).await; } => return Ok(()),
+                _ = sleep_until(wake_at) => {
+                    if Instant::now() >= recovery_at {
+                        // A missing final broadcast has no later event to signal the gap.
+                        // Probe Store at one controller-wide deadline, even when idle.
+                        if !deferred.is_empty() || self.rule_high_water().await? != cursor {
+                            cursor = self.rebuild_task_queue(&mut queue).await?;
+                            deferred.clear();
+                        }
+                        recovery_at = Instant::now() + WAKE_RECOVERY_INTERVAL;
+                    }
+                    if let Some((key, at)) = deadline && at <= now_ms() {
+                        queue.push(key);
+                    }
+                }
+                event = next_task_wake(&mut events, &mut cursor) => match event? {
+                    Some(event) => {
+                        if let Some(task) = task_event_key(&event) {
+                            deferred.remove(task);
+                            queue.push(task.to_owned());
+                        }
+                        if shared_task_wake(&event) {
+                            self.queue_ready_tasks(&mut queue).await?;
+                        }
+                    }
+                    None => {
+                        cursor = self.rebuild_task_queue(&mut queue).await?;
+                        deferred.clear();
+                        recovery_at = Instant::now() + WAKE_RECOVERY_INTERVAL;
+                    }
+                },
+                change = configuration.changed() => {
+                    change.map_err(|_| Error::new(ErrorCode::Unavailable, "Task configuration signal is closed"))?;
+                    self.queue_ready_tasks(&mut queue).await?;
+                }
+                () = std::future::ready(()), if !queue.order.is_empty() => {
+                    let key = queue.pop().expect("a nonempty Task queue");
+                    if deferred.contains(&key) {
+                        continue;
+                    }
+                    let can_dispatch = dispatch_capacity && !in_flight.contains(&key);
+                    match self.reconcile_task(&key, can_dispatch).await {
+                        Ok(Some(scope)) => {
+                            let router = self.clone();
+                            let dispatch_scope = scope.clone();
+                            let worker = workers.spawn(async move {
+                                let intent = router.inner.store.lock().await.task_runtime_intent(&dispatch_scope)?;
+                                if let Some(intent) = intent {
+                                    router.dispatch_task_intent(intent).await?;
+                                }
+                                Ok(())
+                            });
+                            dispatches.insert(worker.id(), scope);
+                        }
+                        Ok(None) => {}
+                        Err(error) => self.defer_task_reconcile(&key, &error, &mut deferred).await?,
+                    }
+                }
                 worker = workers.join_next_with_id(), if !workers.is_empty() => {
                     let (id, result) = match worker.expect("a nonempty dispatch set") {
                         Ok((id, result)) => (id, result),
@@ -65,15 +161,87 @@ impl Router {
                         ))),
                     };
                     let scope = dispatches.remove(&id).expect("a registered Task dispatch");
-                    if let Err(error) = result {
-                        self.defer_task_intent(&scope, TaskIntentWork::Readback, "task.dispatch_blocked", &error).await?;
+                    if let Err(error) = result
+                        && let Err(defer_error) = self.defer_task_intent(
+                            &scope, TaskIntentWork::Readback, "task.dispatch_blocked", &error,
+                        ).await
+                    {
+                        self.defer_task_reconcile(&scope.task, &defer_error, &mut deferred).await?;
                     }
                 }
             }
         }
     }
 
-    async fn recover_task_starts(&self) -> Result<()> {
+    async fn rebuild_task_queue(&self, queue: &mut TaskQueue) -> Result<i64> {
+        let store = self.inner.store.lock().await;
+        store.ensure_committed_reads()?;
+        let cursor = store.high_water()?;
+        for key in store.task_controller_keys(now_ms(), false)? {
+            queue.push(key);
+        }
+        Ok(cursor)
+    }
+
+    async fn queue_ready_tasks(&self, queue: &mut TaskQueue) -> Result<()> {
+        let keys = self
+            .inner
+            .store
+            .lock()
+            .await
+            .task_controller_keys(now_ms(), true)?;
+        for key in keys {
+            queue.push(key);
+        }
+        Ok(())
+    }
+
+    async fn reconcile_task(
+        &self,
+        task_id: &str,
+        can_dispatch: bool,
+    ) -> Result<Option<CommandScope>> {
+        self.expire_task_claim(task_id).await?;
+        self.claim_ready_task(task_id).await?;
+        self.archive_stopped_task_workspaces(task_id).await?;
+        if can_dispatch {
+            return self
+                .inner
+                .store
+                .lock()
+                .await
+                .next_task_runtime_intent(task_id, now_ms());
+        }
+        Ok(None)
+    }
+
+    async fn defer_task_reconcile(
+        &self,
+        task_id: &str,
+        error: &Error,
+        deferred: &mut HashSet<String>,
+    ) -> Result<()> {
+        let store = self.inner.store.lock().await;
+        if store.is_write_faulted() {
+            return Err(error.clone());
+        }
+        store.ensure_committed_reads()?;
+        drop(store);
+        // A failed read cannot provide an exact operation to defer durably.
+        // Leave its deadline in Store and skip it until the next rebuild.
+        deferred.insert(task_id.to_owned());
+        let mut diagnostic = error.clone();
+        diagnostic.message = format!("Task {task_id}: {}", error.message);
+        crate::logging::record(
+            &self.secret_policy_snapshot(),
+            "task.reconcile_failed",
+            &[],
+            Some(&diagnostic),
+        );
+        Ok(())
+    }
+
+    async fn recover_task_starts(&self, deferred: &mut HashSet<String>) -> Result<()> {
         let mut after = None;
         loop {
             let intents = self
@@ -86,14 +254,18 @@ impl Router {
                 break;
             }
             for scope in intents {
-                if let Err(error) = self.recover_task_start(&scope).await {
-                    self.defer_task_intent(
-                        &scope,
-                        TaskIntentWork::RecoverStart,
-                        "task.recovery_blocked",
-                        &error,
-                    )
-                    .await?;
+                if let Err(error) = self.recover_task_start(&scope).await
+                    && let Err(defer_error) = self
+                        .defer_task_intent(
+                            &scope,
+                            TaskIntentWork::RecoverStart,
+                            "task.recovery_blocked",
+                            &error,
+                        )
+                        .await
+                {
+                    self.defer_task_reconcile(&scope.task, &defer_error, deferred)
+                        .await?;
                 }
                 after = Some(scope.op_id);
             }
@@ -177,70 +349,22 @@ impl Router {
         Ok(())
     }
 
-    async fn expire_task_claims(&self) -> Result<()> {
-        let scopes = self
-            .inner
-            .store
-            .lock()
-            .await
-            .due_task_claim_expirations(now_ms(), BATCH)?;
-        for scope in scopes {
-            let change =
-                self.inner
-                    .store
-                    .lock()
-                    .await
-                    .expire_task_claim(&scope, &operation_id(), now_ms());
-            match change {
-                Ok(change) => self.publish_locked(&change.events),
-                Err(error) => {
-                    self.defer_task_intent(
-                        &scope,
-                        TaskIntentWork::ExpireClaim,
-                        "task.claim_expiry_blocked",
-                        &error,
-                    )
-                    .await?
-                }
-            }
-        }
-        Ok(())
-    }
-
-    async fn dispatch_task_intents(
-        &self,
-        workers: &mut JoinSet<Result<()>>,
-        dispatches: &mut HashMap<tokio::task::Id, CommandScope>,
-        in_flight: &mut HashSet<String>,
-    ) -> Result<()> {
-        if workers.len() == DISPATCH_LIMIT {
+    async fn expire_task_claim(&self, task_id: &str) -> Result<()> {
+        let mut store = self.inner.store.lock().await;
+        let Some(scope) = store.due_task_claim_expiration(task_id, now_ms())? else {
             return Ok(());
-        }
-        let scopes = self.inner.store.lock().await.pending_task_runtime_intents(
-            BATCH,
-            now_ms(),
-            in_flight,
-        )?;
-        for scope in scopes {
-            if in_flight.insert(scope.attempt_id.clone()) {
-                let router = self.clone();
-                let dispatch_scope = scope.clone();
-                let task = workers.spawn(async move {
-                    let intent = router
-                        .inner
-                        .store
-                        .lock()
-                        .await
-                        .task_runtime_intent(&dispatch_scope)?;
-                    if let Some(intent) = intent {
-                        router.dispatch_task_intent(intent).await?;
-                    }
-                    Ok(())
-                });
-                dispatches.insert(task.id(), scope);
-                if workers.len() == DISPATCH_LIMIT {
-                    break;
-                }
+        };
+        match store.expire_task_claim(&scope, &operation_id(), now_ms()) {
+            Ok(change) => self.publish_locked(&change.events),
+            Err(error) => {
+                drop(store);
+                self.defer_task_intent(
+                    &scope,
+                    TaskIntentWork::ExpireClaim,
+                    "task.claim_expiry_blocked",
+                    &error,
+                )
+                .await?;
             }
         }
         Ok(())
@@ -332,13 +456,13 @@ impl Router {
         }
     }
 
-    async fn archive_stopped_task_workspaces(&self) -> Result<()> {
+    async fn archive_stopped_task_workspaces(&self, task_id: &str) -> Result<()> {
         let archives = self
             .inner
             .store
             .lock()
             .await
-            .pending_task_workspace_archives(now_ms(), BATCH)?;
+            .pending_task_workspace_archives(task_id, now_ms(), BATCH)?;
         for scope in archives {
             if let Err(error) = self.archive_task_workspace(&scope).await {
                 self.defer_task_intent(
@@ -945,64 +1069,48 @@ impl Router {
         Ok(())
     }
 
-    async fn claim_ready_tasks(&self, shutdown: &watch::Receiver<bool>) -> Result<()> {
-        let mut after = None;
-        loop {
-            let batch = self
-                .inner
-                .store
-                .lock()
-                .await
-                .list_ready_direct_tasks(after.as_deref(), BATCH)?;
-            if batch.is_empty() {
-                return Ok(());
-            }
-            for task in batch {
-                if *shutdown.borrow() {
-                    return Ok(());
-                }
-                after = Some(task.task_id.clone());
-                let mut input = TaskClaimInput {
-                    task_id: task.task_id,
-                    expected_rev: task.rev,
-                    op_id: operation_id(),
-                    attempt_id: operation_id(),
-                    route_binding: None,
-                    qualification_binding: None,
-                    external_blockers: Vec::new(),
-                };
-                match self.select_task_route(&task.project_id).await {
-                    Ok(Some((revision, route))) => {
-                        match self.task_route_qualification(&route, true).await {
-                            Ok(qualification) => {
-                                input.route_binding = accepted_task_route(revision, &qualification);
-                                input.qualification_binding = Some(qualification);
-                            }
-                            Err(error) => input
-                                .external_blockers
-                                .push(self.task_claim_route_error(route.id, &error)),
-                        }
+    async fn claim_ready_task(&self, task_id: &str) -> Result<()> {
+        let Some(task) = self.inner.store.lock().await.ready_direct_task(task_id)? else {
+            return Ok(());
+        };
+        let mut input = TaskClaimInput {
+            task_id: task.task_id,
+            expected_rev: task.rev,
+            op_id: operation_id(),
+            attempt_id: operation_id(),
+            route_binding: None,
+            qualification_binding: None,
+            external_blockers: Vec::new(),
+        };
+        match self.select_task_route(&task.project_id).await {
+            Ok(Some((revision, route))) => {
+                match self.task_route_qualification(&route, true).await {
+                    Ok(qualification) => {
+                        input.route_binding = accepted_task_route(revision, &qualification);
+                        input.qualification_binding = Some(qualification);
                     }
-                    Ok(None) => input.external_blockers.push(ClaimBlocker {
-                        reason: ClaimBlockerReason::Definition,
-                        blocking_ids: vec![task.project_id],
-                        retry_at_ms: None,
-                        detail: Some(
-                            "The Project needs one highest-priority local executor route".into(),
-                        ),
-                    }),
                     Err(error) => input
                         .external_blockers
-                        .push(self.task_claim_route_error(task.project_id, &error)),
-                }
-                let mut store = self.inner.store.lock().await;
-                match store.claim_task(&input, now_ms()) {
-                    Ok(change) => self.publish_locked(&change.events),
-                    Err(error) if transient_admission_change(&error) => continue,
-                    Err(error) => return Err(error),
+                        .push(self.task_claim_route_error(route.id, &error)),
                 }
             }
+            Ok(None) => input.external_blockers.push(ClaimBlocker {
+                reason: ClaimBlockerReason::Definition,
+                blocking_ids: vec![task.project_id],
+                retry_at_ms: None,
+                detail: Some("The Project needs one highest-priority local executor route".into()),
+            }),
+            Err(error) => input
+                .external_blockers
+                .push(self.task_claim_route_error(task.project_id, &error)),
         }
+        let mut store = self.inner.store.lock().await;
+        match store.claim_task(&input, now_ms()) {
+            Ok(change) => self.publish_locked(&change.events),
+            Err(error) if transient_admission_change(&error) => return Ok(()),
+            Err(error) => return Err(error),
+        }
+        Ok(())
     }
 
     fn task_claim_route_error(&self, id: String, error: &Error) -> ClaimBlocker {
@@ -1140,54 +1248,61 @@ fn is_task_route_failure(error: &Error) -> bool {
     )
 }
 
-fn task_scheduler_event(event: &Event) -> bool {
-    matches!(
-        event.kind.as_str(),
-        "task.created"
-            | "task.edited"
-            | "task.cancelled"
-            | "task.done"
-            | "task.route_qualified"
-            | "task.launch_failed"
-            | "task.stop_confirmed"
-            | "claim.changed"
-            | "capacity.released"
-            | "provider.hold_cleared"
-            | "command.applied"
-            | "command.refused"
-            | "command.failed"
-    )
+fn task_event_key(event: &Event) -> Option<&str> {
+    if !(event.kind.starts_with("task.")
+        || event.kind.starts_with("attempt.")
+        || event.kind.starts_with("custody."))
+    {
+        return None;
+    }
+    event
+        .data
+        .get("task_id")
+        .or_else(|| event.data.pointer("/scope/task"))
+        .or_else(|| event.data.pointer("/start/task"))
+        .and_then(Value::as_str)
 }
 
-async fn wait_for_task_scheduler(
+fn shared_task_wake(event: &Event) -> bool {
+    event.kind.starts_with("provider.hold_")
+        || event.kind.starts_with("capacity.")
+        || matches!(
+            event.kind.as_str(),
+            "task.cancelled"
+                | "task.done"
+                | "task.route_qualified"
+                | "task.launch_failed"
+                | "task.stop_confirmed"
+                | "task.custody_reaped"
+                | "claim.changed"
+                | "command.applied"
+                | "command.refused"
+                | "command.failed"
+        )
+}
+
+async fn next_task_wake(
     events: &mut broadcast::Receiver<Event>,
-    configuration: &mut watch::Receiver<u64>,
-    shutdown: &mut watch::Receiver<bool>,
-    deadline: Option<i64>,
-) -> Result<()> {
-    let tick = async {
-        if let Some(deadline) = deadline {
-            let millis = deadline.saturating_sub(now_ms()).max(0).unsigned_abs();
-            sleep_until(Instant::now() + Duration::from_millis(millis)).await;
-        } else {
-            std::future::pending::<()>().await;
-        }
-    };
-    tokio::pin!(tick);
+    cursor: &mut i64,
+) -> Result<Option<Event>> {
     loop {
-        tokio::select! {
-            _ = shutdown.wait_for(|stopping| *stopping) => return Ok(()),
-            _ = &mut tick => return Ok(()),
-            change = configuration.changed() => {
-                return change.map_err(|_| Error::new(ErrorCode::Unavailable, "Task configuration signal is closed"));
-            }
-            event = events.recv() => match event {
-                Ok(event) if task_scheduler_event(&event) => return Ok(()),
-                Ok(_) => {},
-                Err(broadcast::error::RecvError::Lagged(_)) => return Ok(()),
-                Err(broadcast::error::RecvError::Closed) => {
-                    return Err(Error::new(ErrorCode::Unavailable, "Task scheduler event bus is closed"));
+        match events.recv().await {
+            Ok(event) => {
+                // Publish order can differ from COMMIT order. Only a contiguous
+                // prefix proves that no wake before it was missed.
+                if event.seq == cursor.saturating_add(1) {
+                    *cursor = event.seq;
                 }
+                if task_event_key(&event).is_some() || shared_task_wake(&event) {
+                    return Ok(Some(event));
+                }
+            }
+            Err(broadcast::error::RecvError::Lagged(_)) => return Ok(None),
+            Err(broadcast::error::RecvError::Closed) => {
+                return Err(Error::new(
+                    ErrorCode::Unavailable,
+                    "Task controller event bus is closed",
+                ));
             }
         }
     }
