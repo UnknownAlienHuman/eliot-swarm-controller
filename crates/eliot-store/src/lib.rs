@@ -5423,9 +5423,15 @@ fn insert_write_tx(
 }
 
 fn write_binding(connection: &Connection, id: &str) -> Result<Option<StoredWriteBinding>> {
+    // Older Task admissions and receipts whose shared binding aged out still
+    // reserve their ID. A retained shared binding takes precedence.
     connection
         .query_row(
-            "SELECT principal, method, payload_digest, result FROM writes WHERE id = ?1",
+            "SELECT principal, method, payload_digest, result FROM writes WHERE id = ?1
+             UNION ALL
+             SELECT principal, method, digest, 'null' FROM task_admissions
+             WHERE id = ?1 AND method IN ('task.create', 'task.edit')
+             LIMIT 1",
             [id],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         )
@@ -5460,7 +5466,9 @@ pub(crate) fn ensure_no_digest_id(
 fn write_exists(connection: &Connection, id: &str) -> Result<bool> {
     connection
         .query_row(
-            "SELECT EXISTS(SELECT 1 FROM writes WHERE id = ?1)",
+            "SELECT EXISTS(SELECT 1 FROM writes WHERE id = ?1
+                UNION ALL SELECT 1 FROM task_admissions
+                WHERE id = ?1 AND method IN ('task.create', 'task.edit'))",
             [id],
             |row| row.get(0),
         )
