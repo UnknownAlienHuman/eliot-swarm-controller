@@ -4708,6 +4708,7 @@ pub(super) fn decide_verdict_gate_tx(
             subject,
             verdict_id,
             analyst_attempt_id,
+            ..
         } => analysis::apply_analysis_gate_tx(
             tx,
             request,
@@ -5857,20 +5858,6 @@ impl Store {
                     "Task manager credential changed before submission",
                 ));
             }
-            if super::command_binding(tx, &request.id)?.is_some()
-                || super::write_exists(tx, &request.id)?
-            {
-                return Err(Error::new(
-                    ErrorCode::IdConflict,
-                    "Task plan id is already bound",
-                ));
-            }
-            super::ensure_no_digest_id(
-                tx,
-                &request.id,
-                "Task plan id is already bound to a digest",
-            )?;
-            validate_id_age(&request.id, now)?;
             let state = load_task_execution_state_on(tx, &scope.task)?;
             let transition = reduce_task_execution(
                 &state,
@@ -5880,37 +5867,11 @@ impl Store {
                 },
             )?;
             require_task_manager_authority(tx, &scope.task, &scope.attempt_id)?;
-            validate_task_plan_children(tx, request)?;
-            super::tasks::write_task_plan_pending_tx(tx, &scope.task, &request.id)?;
-            let receipt = TaskPlanResponse {
-                status: TaskPlanStatus::AcceptedPending,
-                plan_pending_id: request.id.clone(),
-                rev: None,
-                child_ids: Vec::new(),
-                reason: None,
-            };
-            super::tasks::insert_task_admission_tx(
-                tx,
-                &request.id,
-                &principal,
-                "task.plan",
-                &digest,
-                &scope.task,
-                &TaskPlanAdmission {
-                    request: request.clone(),
-                    receipt: receipt.clone(),
-                },
-                now,
-            )?;
+            let receipt = admit_task_plan_tx(tx, request, &principal, None, now)?;
             let mut events = persist_task_execution_transition_tx(tx, &transition, None, now)?;
             events.push(insert_daemon_event(
-                tx,
-                now,
-                "task.plan_pending",
-                "task",
-                None,
-                None,
-                json!({"task_id":scope.task,"scope":scope,"plan_pending_id":request.id}),
+                tx, now, "task.plan_pending", "task", None, None,
+                json!({"task_id":scope.task,"scope":scope,"plan_pending_id":receipt.plan_pending_id}),
             )?);
             Ok(Change {
                 value: receipt,
@@ -6911,6 +6872,67 @@ fn sync_manager_admission_wait(
 pub(super) struct TaskPlanAdmission {
     pub request: TaskPlanRequest,
     pub receipt: TaskPlanResponse,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    analysis: Option<AnalysisSplitPlan>,
+}
+
+#[derive(Deserialize, Serialize)]
+struct AnalysisSplitPlan {
+    verdict_id: String,
+    subject: core::AnalysisSubject,
+    source_attempt_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    approval: Option<AnalysisSplitApproval>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum AnalysisSplitApproval {
+    Auto,
+    Owner(String),
+}
+
+fn admit_task_plan_tx(
+    tx: &Transaction<'_>,
+    request: &TaskPlanRequest,
+    principal: &str,
+    analysis: Option<AnalysisSplitPlan>,
+    now: i64,
+) -> Result<TaskPlanResponse> {
+    if super::command_binding(tx, &request.id)?.is_some() || super::write_exists(tx, &request.id)? {
+        return Err(Error::new(
+            ErrorCode::IdConflict,
+            "Task plan id is already bound",
+        ));
+    }
+    super::ensure_no_digest_id(tx, &request.id, "Task plan id is already bound to a digest")?;
+    validate_id_age(&request.id, now)?;
+    validate_task_plan_children(tx, request)?;
+    super::tasks::write_task_plan_pending_tx(tx, request, analysis.is_some())?;
+    let receipt = TaskPlanResponse {
+        status: TaskPlanStatus::AcceptedPending,
+        plan_pending_id: request.id.clone(),
+        rev: None,
+        child_ids: Vec::new(),
+        reason: None,
+    };
+    let payload = serde_json::to_value(request)
+        .map_err(|_| Error::new(ErrorCode::Internal, "Task plan could not be encoded"))?;
+    super::tasks::insert_task_admission_tx(
+        tx,
+        &request.id,
+        principal,
+        "task.plan",
+        &canonical::digest(&payload)?,
+        &request.task_id,
+        &TaskPlanAdmission {
+            request: request.clone(),
+            receipt: receipt.clone(),
+            analysis,
+        },
+        now,
+    )?;
+    Ok(receipt)
 }
 
 fn task_plan_replay_scope_on(
@@ -6966,7 +6988,7 @@ pub(super) fn validate_task_plan_children(
             "Stored Task definition is invalid",
         )
     })?;
-    for child in &request.full_next_child_set {
+    for child in &request.full_next_child_set.0 {
         let (definition, criteria) = match child {
             TaskPlanChild::Retained {
                 task_id,
@@ -7376,11 +7398,21 @@ impl Store {
             } else {
                 if parent.status != TaskStatus::Held
                     || parent.held_reason.as_deref() != Some("children")
-                    || !task_plan_manager_drained_on(tx, request)?
                 {
                     return Ok(Vec::new());
                 }
-                match require_task_manager_authority(tx, task_id, &request.attempt_id) {
+                let authority = if let Some(split) = &admission.analysis {
+                    if !analysis::split_plan_drained_on(tx, request, split)? {
+                        return Ok(Vec::new());
+                    }
+                    Ok(())
+                } else {
+                    if !task_plan_author_drained_on(tx, request, &request.id, "manager")? {
+                        return Ok(Vec::new());
+                    }
+                    require_task_manager_authority(tx, task_id, &request.attempt_id)
+                };
+                match authority {
                     Err(error) if error.code == ErrorCode::NotAllowed => {
                         admission.receipt.status = TaskPlanStatus::Superseded;
                         admission.receipt.reason = Some(*error.message);
@@ -7392,6 +7424,7 @@ impl Store {
                             tx,
                             &parent,
                             request,
+                            admission.analysis.is_some(),
                             now,
                             validate_task_plan_children,
                             |tx, child| cancel_quiescent_plan_child_tx(tx, child, &request.id, now),
@@ -7432,6 +7465,9 @@ impl Store {
                 &admission.receipt,
                 now,
             )?);
+            if let Some(split) = &admission.analysis {
+                analysis::finish_split_plan_tx(tx, request, split, &admission.receipt, now)?;
+            }
             Ok(events)
         })
     }
@@ -7441,17 +7477,17 @@ fn pending_task_plan_on(
     conn: &Connection,
     task_id: &str,
 ) -> Result<Option<(core::api::TaskSummary, TaskPlanAdmission)>> {
-    let pending: Option<(String, Option<String>)> = db!(conn
+    let pending: Option<(String, Option<String>, Option<Vec<u8>>)> = db!(conn
         .query_row(
-            "SELECT t.plan_pending_id,a.receipt FROM tasks t
+            "SELECT t.plan_pending_id,a.receipt,a.digest FROM tasks t
              LEFT JOIN task_admissions a ON a.id=t.plan_pending_id AND a.task_id=t.id
                AND a.method='task.plan'
              WHERE t.id=?1 AND t.plan_pending_id IS NOT NULL",
             [task_id],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .optional());
-    let Some((id, raw)) = pending else {
+    let Some((id, raw, digest)) = pending else {
         return Ok(None);
     };
     let raw = raw.ok_or_else(|| {
@@ -7469,9 +7505,11 @@ fn pending_task_plan_on(
     let parent = super::tasks::task_summary(conn, task_id)?;
     if admission.request.id != id
         || admission.request.task_id != task_id
+        || digest.as_deref() != Some(canonical::digest_serializable(&admission.request)?.as_slice())
         || admission.receipt.plan_pending_id != id
         || admission.receipt.status != core::api::TaskPlanStatus::AcceptedPending
-        || parent.mode != TaskMode::Aggregate
+        || (admission.analysis.is_none() && parent.mode != TaskMode::Aggregate)
+        || (admission.analysis.is_some() && parent.mode != TaskMode::Direct)
     {
         return Err(Error::new(
             ErrorCode::SourceIntegrity,
@@ -7481,9 +7519,11 @@ fn pending_task_plan_on(
     Ok(Some((parent, admission)))
 }
 
-fn task_plan_manager_drained_on(
+fn task_plan_author_drained_on(
     conn: &Connection,
     request: &core::api::TaskPlanRequest,
+    stop_id: &str,
+    role: &str,
 ) -> Result<bool> {
     Ok(db!(conn.query_row(
         "SELECT EXISTS(
@@ -7494,7 +7534,7 @@ fn task_plan_manager_drained_on(
                AND c.attempt_id=a.attempt_id
             WHERE stop.op_id=?1 AND stop.task_id=?2 AND stop.rev=?3
               AND stop.gen=?4 AND stop.attempt_id=?5 AND stop.kind='stop'
-              AND stop.state='confirmed_absent' AND a.role='manager'
+              AND stop.state='confirmed_absent' AND a.role=?6
               AND a.authorized_rev=stop.rev AND a.status='stopped' AND a.budget_charge<>'reserved'
               AND a.native_work IN ('observed','confirmed_absent')
               AND (a.native_work='confirmed_absent' OR EXISTS (
@@ -7512,11 +7552,12 @@ fn task_plan_manager_drained_on(
               )
         )",
         params![
-            request.id,
+            stop_id,
             request.task_id,
             request.rev,
             request.r#gen,
-            request.attempt_id
+            request.attempt_id,
+            role,
         ],
         |row| row.get(0),
     )))

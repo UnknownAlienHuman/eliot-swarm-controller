@@ -19,6 +19,8 @@ struct RecordedVerdict {
     independence: RouteIndependence,
     gate: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    plan_pending_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     owner_approval: Option<ReviewGateApproval>,
 }
 
@@ -143,7 +145,6 @@ impl Store {
                     let subject = active_analyst_subject(tx,scope,&request.subject)?;
                     let workflow = task_verdict_workflow(tx,&scope.task)?;
                     let gate = match request.verdict {
-                        TaskVerdictDecision::Split => Some("analysis_verdict".to_owned()),
                         _ if workflow.gate.analysis_verdict == "owner" => Some("analysis_verdict".to_owned()),
                         TaskVerdictDecision::Replace | TaskVerdictDecision::RestartClean
                             if workflow.gate.replace_executor == "owner" => Some("replace_executor".to_owned()),
@@ -152,7 +153,11 @@ impl Store {
                     let transition = reduce_task_execution(&state,&TaskExecutionEvent::AnalysisVerdictAccepted {
                         scope:scope.clone(),stop_op_id:format!("verdict-stop-{}",request.id),gate:gate.clone(),
                     })?;
-                    (transition,RecordedVerdict {request:request.clone(),author_attempt_id:scope.attempt_id.clone(),independence,gate,owner_approval:None},Some(subject))
+                    let mut retained = request.clone();
+                    let plan_pending_id = retained.split_plan.take()
+                        .map(|body| admit_analysis_split_tx(tx, scope, &subject, &request.id, body, now))
+                        .transpose()?;
+                    (transition,RecordedVerdict {request:retained,author_attempt_id:scope.attempt_id.clone(),independence,gate,plan_pending_id,owner_approval:None},Some(subject))
                 }
                 TaskVerdictKind::Review => {
                     if now >= attempt.deadline_ms {
@@ -194,7 +199,7 @@ impl Store {
                         }
                     };
                     let transition = reduce_task_execution(&state, &event)?;
-                    (transition,RecordedVerdict {request:request.clone(),author_attempt_id:scope.attempt_id.clone(),independence,gate,owner_approval:None},None)
+                    (transition,RecordedVerdict {request:request.clone(),author_attempt_id:scope.attempt_id.clone(),independence,gate,plan_pending_id:None,owner_approval:None},None)
                 }
             };
             if let Some(subject) = subject {
@@ -522,6 +527,44 @@ impl Store {
             events,
         })
     }
+}
+
+fn admit_analysis_split_tx(
+    tx: &Transaction<'_>,
+    scope: &CommandScope,
+    subject: &AnalysisSubject,
+    verdict_id: &str,
+    body: core::api::TaskPlanBody,
+    now: i64,
+) -> Result<String> {
+    let source_attempt_id = db!(tx.query_row(
+        "SELECT executor_attempt_id FROM task_analysis_subjects
+         WHERE packet_digest=?1 AND analyst_attempt_id=?2 AND closed_at IS NULL",
+        params![subject.packet_digest, scope.attempt_id],
+        |row| row.get(0),
+    ));
+    let request = TaskPlanRequest {
+        id: Ulid::generate().to_string(),
+        task_id: scope.task.clone(),
+        rev: scope.rev,
+        r#gen: scope.r#gen,
+        attempt_id: scope.attempt_id.clone(),
+        full_next_child_set: body,
+    };
+    request.validate()?;
+    let receipt = admit_task_plan_tx(
+        tx,
+        &request,
+        &format!("analysis:{}", scope.attempt_id),
+        Some(AnalysisSplitPlan {
+            verdict_id: verdict_id.to_owned(),
+            subject: subject.clone(),
+            source_attempt_id,
+            approval: None,
+        }),
+        now,
+    )?;
+    Ok(receipt.plan_pending_id)
 }
 
 pub(super) fn record_analyst_exit_tx(
@@ -1353,10 +1396,7 @@ struct AnalysisProposal {
     verdict: RecordedVerdict,
 }
 
-fn analysis_proposal_on(
-    tx: &Transaction<'_>,
-    scope: &CommandScope,
-) -> Result<Option<AnalysisProposal>> {
+fn analysis_proposal_on(tx: &Connection, scope: &CommandScope) -> Result<Option<AnalysisProposal>> {
     let row: Option<(String, String, String, String)> = db!(tx.query_row(
         "SELECT packet_digest,executor_attempt_id,subject,verdict FROM task_analysis_subjects
          WHERE task_id=?1 AND rev=?2 AND gen=?3 AND analyst_attempt_id=?4 AND closed_at IS NULL AND verdict IS NOT NULL",
@@ -1398,6 +1438,7 @@ pub(crate) fn analysis_task_gate_on(conn: &Connection, task: &str) -> Result<Opt
         return Ok(None);
     };
     let verdict: RecordedVerdict = runtime::decode_runtime_json(&raw)?;
+    let plan = split_plan_for_verdict_on(conn, task, &verdict)?;
     Ok(Some(TaskGateView {
         id: verdict.request.id.clone(),
         task_id: task.to_owned(),
@@ -1409,6 +1450,8 @@ pub(crate) fn analysis_task_gate_on(conn: &Connection, task: &str) -> Result<Opt
             subject: verdict.request.subject,
             verdict_id: verdict.request.id,
             analyst_attempt_id: verdict.author_attempt_id,
+            plan_pending_id: verdict.plan_pending_id,
+            split_plan: plan.map(|(_, admission)| admission.request.full_next_child_set),
         },
         state: TaskGateState::Open,
     }))
@@ -1470,25 +1513,31 @@ pub(crate) fn apply_analysis_gate_tx(
     }
     state.held_reason = Some("analysis".to_owned());
     if request.reject.is_some() {
-        db!(tx.execute(
-            "UPDATE task_analysis_subjects SET analyst_attempt_id=NULL,verdict=NULL
-             WHERE packet_digest=?1 AND analyst_attempt_id=?2 AND closed_at IS NULL",
-            params![proposal.packet, analyst_attempt_id],
-        ));
-        super::super::tasks::apply_task_execution_state_tx(tx, &state, now)?;
-        super::super::tasks::restore_analysis_author_tx(
-            tx,
-            task,
-            analyst_attempt_id,
-            &proposal.executor_id,
-        )?;
-        return Ok(Vec::new());
+        let mut events = Vec::new();
+        if let Some((parent, mut plan)) = split_plan_for_verdict_on(tx, task, &proposal.verdict)? {
+            plan.receipt.status = TaskPlanStatus::Rejected;
+            plan.receipt.reason = request.reject.clone();
+            events.push(super::super::tasks::settle_task_plan_admission_tx(
+                tx,
+                &parent,
+                &plan.request.id,
+                &plan,
+                &plan.receipt,
+                now,
+            )?);
+        }
+        reopen_analysis_tx(tx, &state, &proposal, now)?;
+        return Ok(events);
     }
     if proposal.verdict.request.verdict == TaskVerdictDecision::Split {
-        return Err(Error::new(
-            ErrorCode::Conflict,
-            "This split proposal has no retained child plan",
-        ));
+        return approve_analysis_split_tx(
+            tx,
+            &state,
+            &scope,
+            &proposal.verdict,
+            AnalysisSplitApproval::Owner(request.id.clone()),
+            now,
+        );
     }
     if is_replacement(proposal.verdict.request.verdict)
         && task_verdict_workflow(tx, task)?.gate.replace_executor == "owner"
@@ -1503,6 +1552,219 @@ pub(crate) fn apply_analysis_gate_tx(
         return Ok(Vec::new());
     }
     apply_analysis_proposal_tx(tx, &state, &scope, proposal, now)
+}
+
+fn split_plan_for_verdict_on(
+    conn: &Connection,
+    task: &str,
+    verdict: &RecordedVerdict,
+) -> Result<Option<(core::api::TaskSummary, TaskPlanAdmission)>> {
+    let Some(plan_id) = verdict.plan_pending_id.as_deref() else {
+        return Ok(None);
+    };
+    let Some((parent, plan)) = pending_task_plan_on(conn, task)? else {
+        return Err(Error::new(
+            ErrorCode::StaleSubject,
+            "The split plan is no longer pending",
+        ));
+    };
+    if plan.request.id != plan_id
+        || plan.request.attempt_id != verdict.author_attempt_id
+        || !plan.analysis.as_ref().is_some_and(|analysis| {
+            analysis.verdict_id == verdict.request.id
+                && analysis_verdict_subject(&analysis.subject) == verdict.request.subject
+        })
+    {
+        return Err(Error::new(
+            ErrorCode::StaleSubject,
+            "The pending split plan does not match the analysis verdict",
+        ));
+    }
+    Ok(Some((parent, plan)))
+}
+
+fn approve_analysis_split_tx(
+    tx: &Transaction<'_>,
+    state: &TaskExecutionState,
+    scope: &CommandScope,
+    verdict: &RecordedVerdict,
+    approval: AnalysisSplitApproval,
+    now: i64,
+) -> Result<Vec<Event>> {
+    let Some((_, mut plan)) = split_plan_for_verdict_on(tx, &scope.task, verdict)? else {
+        return Err(Error::new(
+            ErrorCode::Conflict,
+            "This split proposal has no retained child plan",
+        ));
+    };
+    let analysis = plan.analysis.as_mut().ok_or_else(|| {
+        Error::new(
+            ErrorCode::SourceIntegrity,
+            "Split plan has no AnalysisSubject",
+        )
+    })?;
+    if analysis.approval.is_some() {
+        return Err(Error::new(
+            ErrorCode::StaleSubject,
+            "The split plan already has a decision",
+        ));
+    }
+    analysis.approval = Some(approval);
+    super::super::tasks::write_task_plan_receipt_tx(tx, &scope.task, &plan.request.id, &plan)?;
+    let transition = reduce_task_execution(
+        state,
+        &TaskExecutionEvent::AnalysisResolved {
+            scope: scope.clone(),
+            cancelled: false,
+            aggregate: true,
+            resume: None,
+        },
+    )?;
+    let mut events = persist_task_result_transition_tx(tx, &transition, now)?;
+    super::super::tasks::sync_task_wait_tx(tx, &scope.task, Some("analysis_split_draining"), now)?;
+    events.push(insert_daemon_event(
+        tx, now, "task.plan_approved", "task", None, None,
+        json!({"task_id":scope.task,"scope":scope,"verdict_id":verdict.request.id,"plan_pending_id":plan.request.id}),
+    )?);
+    Ok(events)
+}
+
+fn reopen_analysis_tx(
+    tx: &Transaction<'_>,
+    state: &TaskExecutionState,
+    proposal: &AnalysisProposal,
+    now: i64,
+) -> Result<()> {
+    db!(tx.execute(
+        "UPDATE task_analysis_subjects SET analyst_attempt_id=NULL,verdict=NULL
+         WHERE packet_digest=?1 AND analyst_attempt_id=?2 AND closed_at IS NULL",
+        params![proposal.packet, proposal.verdict.author_attempt_id],
+    ));
+    super::super::tasks::apply_task_execution_state_tx(tx, state, now)?;
+    super::super::tasks::restore_analysis_author_tx(
+        tx,
+        &state.task_id,
+        &proposal.verdict.author_attempt_id,
+        &proposal.executor_id,
+    )
+}
+
+pub(super) fn split_plan_drained_on(
+    conn: &Connection,
+    request: &TaskPlanRequest,
+    split: &AnalysisSplitPlan,
+) -> Result<bool> {
+    let stop = format!("verdict-stop-{}", split.verdict_id);
+    let approved = match &split.approval {
+        Some(AnalysisSplitApproval::Auto) => true,
+        Some(AnalysisSplitApproval::Owner(id)) => db!(conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM task_admissions
+               WHERE id=?1 AND task_id=?2 AND principal='owner' AND method='task.gate.decide')",
+            params![id, request.task_id],
+            |row| row.get(0),
+        )),
+        None => false,
+    };
+    if !approved || !task_plan_author_drained_on(conn, request, &stop, "analyst")? {
+        return Ok(false);
+    }
+    let scope = CommandScope {
+        op_id: stop,
+        task: request.task_id.clone(),
+        rev: request.rev,
+        r#gen: request.r#gen,
+        attempt_id: request.attempt_id.clone(),
+    };
+    let proposal = analysis_proposal_on(conn, &scope)?;
+    if proposal.is_none_or(|proposal| {
+        proposal.executor_id != split.source_attempt_id
+            || proposal.verdict.request.id != split.verdict_id
+            || proposal.verdict.request.verdict != TaskVerdictDecision::Split
+            || proposal.verdict.plan_pending_id.as_ref() != Some(&request.id)
+            || proposal.verdict.request.subject != analysis_verdict_subject(&split.subject)
+            || !match &split.approval {
+                Some(AnalysisSplitApproval::Auto) => proposal.verdict.gate.is_none(),
+                Some(AnalysisSplitApproval::Owner(id)) => {
+                    proposal.verdict.gate.as_deref() == Some("analysis_verdict")
+                        && validate_ulid(id).is_ok()
+                }
+                None => false,
+            }
+    }) {
+        return Err(Error::new(
+            ErrorCode::StaleSubject,
+            "The approved split no longer matches the AnalysisSubject",
+        ));
+    }
+    Ok(db!(conn.query_row(
+        "SELECT EXISTS(
+            SELECT 1 FROM task_attempts a JOIN task_attempt_custody c
+              ON c.task_id=a.task_id AND c.gen=a.gen AND c.attempt_id=a.attempt_id
+            WHERE a.task_id=?1 AND a.attempt_id=?2 AND a.role IN ('executor','reviewer')
+              AND a.status IN ('parked','stopped') AND a.budget_charge<>'reserved'
+              AND c.stop_proof_json IS NOT NULL
+              AND c.workspace_state IN ('not_reserved','ready','removed')
+              AND (a.native_work='confirmed_absent' OR (a.native_work='observed' AND EXISTS(
+                SELECT 1 FROM task_runtime_intents accounted WHERE accounted.task_id=a.task_id
+                 AND accounted.gen=a.gen AND accounted.attempt_id=a.attempt_id
+                 AND accounted.budget_terminal_seq IS NOT NULL
+              )))
+        ) AND NOT EXISTS(
+            SELECT 1 FROM task_attempts a WHERE a.task_id=?1 AND (
+                a.status IN ('starting','running','stopping')
+                OR (a.status='lost' AND a.native_work<>'confirmed_absent')
+                OR a.budget_charge='reserved')
+        ) AND NOT EXISTS(
+            SELECT 1 FROM task_runtime_intents i WHERE i.task_id=?1 AND (
+                i.state IN ('sending','unknown') OR i.budget_wall_ms IS NOT NULL
+                OR i.budget_unknown_usd<>0 OR (i.state='planned' AND i.kind IN ('start','resume','stop')))
+        )",
+        params![request.task_id, split.source_attempt_id], |row| row.get(0),
+    )))
+}
+
+pub(super) fn finish_split_plan_tx(
+    tx: &Transaction<'_>,
+    request: &TaskPlanRequest,
+    split: &AnalysisSplitPlan,
+    receipt: &TaskPlanResponse,
+    now: i64,
+) -> Result<()> {
+    match receipt.status {
+        TaskPlanStatus::AppliedRevision | TaskPlanStatus::Superseded => {
+            db!(tx.execute(
+                "UPDATE task_analysis_subjects SET closed_at=?1
+                 WHERE packet_digest=?2 AND analyst_attempt_id=?3
+                   AND json_extract(verdict,'$.plan_pending_id')=?4 AND closed_at IS NULL",
+                params![
+                    now,
+                    split.subject.packet_digest,
+                    request.attempt_id,
+                    request.id
+                ],
+            ));
+        }
+        TaskPlanStatus::Rejected => {
+            let scope = CommandScope {
+                op_id: format!("verdict-stop-{}", split.verdict_id),
+                task: request.task_id.clone(),
+                rev: request.rev,
+                r#gen: request.r#gen,
+                attempt_id: request.attempt_id.clone(),
+            };
+            let proposal = analysis_proposal_on(tx, &scope)?.ok_or_else(|| {
+                Error::new(
+                    ErrorCode::SourceIntegrity,
+                    "Rejected split lost its AnalysisSubject",
+                )
+            })?;
+            let mut state = load_task_execution_state_on(tx, &scope.task)?;
+            state.held_reason = Some("analysis".to_owned());
+            reopen_analysis_tx(tx, &state, &proposal, now)?;
+        }
+        TaskPlanStatus::AcceptedPending => {}
+    }
+    Ok(())
 }
 
 fn is_replacement(decision: TaskVerdictDecision) -> bool {
@@ -1545,6 +1807,16 @@ fn apply_analysis_proposal_tx(
             ErrorCode::StaleSubject,
             "The recorded verdict does not match the current analysis assignment",
         ));
+    }
+    if verdict.request.verdict == TaskVerdictDecision::Split {
+        return approve_analysis_split_tx(
+            tx,
+            state,
+            scope,
+            &verdict,
+            AnalysisSplitApproval::Auto,
+            now,
+        );
     }
     let aggregate: bool = db!(tx.query_row(
         "SELECT mode='aggregate' FROM tasks WHERE id=?1 AND rev=?2 AND gen=?3",

@@ -1167,17 +1167,7 @@ pub(super) fn settle_task_plan_admission_tx(
     now: i64,
 ) -> Result<Event> {
     let task_id = &parent.task_id;
-    let rows = db!(tx.execute(
-        "UPDATE task_admissions SET receipt=?3
-                 WHERE id=?1 AND task_id=?2 AND method='task.plan'",
-        params![plan_id, task_id, encode_json(record)?],
-    ));
-    if rows != 1 {
-        return Err(Error::new(
-            ErrorCode::SourceIntegrity,
-            "Plan admission disappeared",
-        ));
-    }
+    write_task_plan_receipt_tx(tx, task_id, plan_id, record)?;
     let cleared = db!(tx.execute(
         "UPDATE tasks SET plan_pending_id=NULL,updated_at=?3
                  WHERE id=?1 AND plan_pending_id=?2",
@@ -1208,10 +1198,31 @@ pub(super) fn settle_task_plan_admission_tx(
     )
 }
 
+pub(super) fn write_task_plan_receipt_tx(
+    tx: &Transaction<'_>,
+    task_id: &str,
+    plan_id: &str,
+    record: &impl serde::Serialize,
+) -> Result<()> {
+    let rows = db!(tx.execute(
+        "UPDATE task_admissions SET receipt=?3
+                 WHERE id=?1 AND task_id=?2 AND method='task.plan'",
+        params![plan_id, task_id, encode_json(record)?],
+    ));
+    if rows != 1 {
+        return Err(Error::new(
+            ErrorCode::SourceIntegrity,
+            "Plan admission disappeared",
+        ));
+    }
+    Ok(())
+}
+
 pub(super) fn commit_task_plan_tx(
     tx: &Transaction<'_>,
     parent: &TaskSummary,
     request: &TaskPlanRequest,
+    analyst_split: bool,
     now: i64,
     validate_children: impl FnOnce(&Connection, &TaskPlanRequest) -> Result<()>,
     cancel_child: impl Fn(&Transaction<'_>, &str) -> Result<Vec<Event>>,
@@ -1224,7 +1235,11 @@ pub(super) fn commit_task_plan_tx(
         params![parent.task_id, parent.rev],
         |row| Ok((row.get(0)?, row.get(1)?)),
     ));
-    let definition: TaskDefinition = decode(&definition)?;
+    let mut definition: TaskDefinition = decode(&definition)?;
+    if analyst_split {
+        definition.mode = TaskMode::Aggregate;
+        definition.kind = core::api::TaskKind::Report;
+    }
     let previous: Vec<TaskPlanMember> = decode(&previous)?;
     let revision = parent.rev.checked_add(1).ok_or_else(|| {
         Error::new(
@@ -1234,7 +1249,7 @@ pub(super) fn commit_task_plan_tx(
     })?;
     let mut events = Vec::new();
     for member in previous {
-        let retain = request.full_next_child_set.iter().any(|child| {
+        let retain = request.full_next_child_set.0.iter().any(|child| {
             matches!(child, TaskPlanChild::Retained { task_id, .. } if task_id == &member.task_id)
         });
         if !retain {
@@ -1250,9 +1265,9 @@ pub(super) fn commit_task_plan_tx(
     }
     validate_children(tx, request)?;
 
-    let mut members = Vec::with_capacity(request.full_next_child_set.len());
+    let mut members = Vec::with_capacity(request.full_next_child_set.0.len());
     let mut new_children = Vec::new();
-    for child in &request.full_next_child_set {
+    for child in &request.full_next_child_set.0 {
         match child {
             TaskPlanChild::Retained {
                 task_id,
@@ -1284,14 +1299,16 @@ pub(super) fn commit_task_plan_tx(
             }
         }
     }
-    events.extend(Store::allocate_task_plan_budget_tx(
-        tx,
-        &parent.task_id,
-        &new_children,
-        &request.id,
-        now,
-    )?);
-    for (child, member) in request.full_next_child_set.iter().zip(&members) {
+    if !analyst_split {
+        events.extend(Store::allocate_task_plan_budget_tx(
+            tx,
+            &parent.task_id,
+            &new_children,
+            &request.id,
+            now,
+        )?);
+    }
+    for (child, member) in request.full_next_child_set.0.iter().zip(&members) {
         let (allocation, is_new) = match child {
             TaskPlanChild::New { allocation, .. } => (Some(allocation), true),
             TaskPlanChild::Retained { allocation, .. } => (allocation.as_ref(), false),
@@ -1311,7 +1328,7 @@ pub(super) fn commit_task_plan_tx(
     let rows = db!(tx.execute(
         "UPDATE tasks SET rev=?2,children=?3,plan_ready=1,split_by_attempt_id=?4,
            counters=json_set(counters,'$.aux_restarts',0),
-           current_attempt_id=NULL,result=NULL,gate_wait=NULL,updated_at=?5
+           current_attempt_id=NULL,result=NULL,gate_wait=NULL,updated_at=?5,mode=?8,kind=?9
          WHERE id=?1 AND rev=?6 AND plan_pending_id=?7",
         params![
             parent.task_id,
@@ -1320,7 +1337,9 @@ pub(super) fn commit_task_plan_tx(
             request.attempt_id,
             now,
             parent.rev,
-            request.id
+            request.id,
+            enum_text(definition.mode)?,
+            enum_text(definition.kind)?,
         ],
     ));
     if rows != 1 {
@@ -1424,8 +1443,8 @@ fn allocate_task_plan_child_tx(
             .map_err(|_| Error::invalid_field("allocation.wall_ms", "bounded wall budget"))?,
         usd: allocation.usd.unwrap_or_default(),
     };
-    // Item 5 has already granted the new child's portion. Only transfer the
-    // difference to the requested total. A retained child's request is additive.
+    // A manager plan may have credited a default portion. An analyst split
+    // starts at zero. New children request totals and retained children request additions.
     if is_new {
         let attempts: i64 = db!(tx.query_row(
             "SELECT attempts_left FROM tasks WHERE id=?1",
@@ -2065,6 +2084,11 @@ fn task_owner_wait(reason: &str) -> eliot_core::api::OwnerWait {
             reason,
             "Swarm will use the committed dependency graph until the edit is approved.",
             Some("Read the exact edit and approve or reject it with swarm task gate-decide."),
+        ),
+        "analysis_split_draining" => (
+            reason,
+            "Swarm will apply the approved child plan after proving Runtime drain and final accounting.",
+            None,
         ),
         "gate:analysis_verdict" | "gate:replace_executor" | "gate:accept_review" => (
             reason,
@@ -4110,13 +4134,16 @@ pub(super) fn remember_review_hold_tx(tx: &Transaction<'_>, task: &str) -> Resul
 
 pub(super) fn write_task_plan_pending_tx(
     tx: &Transaction<'_>,
-    task: &str,
-    plan: &str,
+    request: &TaskPlanRequest,
+    analyst_split: bool,
 ) -> Result<()> {
     let changed = db!(tx.execute(
         "UPDATE tasks SET plan_pending_id=?2,plan_ready=0
-         WHERE id=?1 AND mode='aggregate' AND plan_pending_id IS NULL",
-        params![task, plan],
+         WHERE id=?1 AND rev=?3 AND gen=?4 AND current_attempt_id=?5 AND status='held'
+           AND plan_pending_id IS NULL
+           AND ((mode='aggregate' AND held_reason='children' AND NOT ?6)
+                OR (mode='direct' AND held_reason='analysis' AND json_array_length(children)=0 AND ?6))",
+        params![request.task_id, request.id, request.rev, request.r#gen, request.attempt_id, analyst_split],
     ));
     if changed != 1 {
         return Err(Error::new(
