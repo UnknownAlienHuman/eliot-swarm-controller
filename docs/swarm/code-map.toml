@@ -49,6 +49,15 @@ edits = [
 ]
 
 [[entry]]
+path = "crates/eliot-daemon/src/git_actions/task_publication/hardened.rs"
+fate = "keep"
+stage = 5
+target = "plugins/github.md"
+take = "Qualify the selected credential and repository protections in the forge process before authorizing the existing Git sender."
+why = "One scoped forge process owns GitHub credential readback, installation token scope and policy evidence."
+src = "checked"
+
+[[entry]]
 path = "crates/eliot-core/examples/reducer_table.rs"
 fate = "keep"
 stage = 2

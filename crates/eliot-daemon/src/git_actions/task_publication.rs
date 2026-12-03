@@ -1,5 +1,7 @@
 //! Git transport for journaled Task publication.
 
+pub(crate) mod hardened;
+
 use super::*;
 use crate::git_integration::IntegrationLease;
 use crate::scripts::process::{
@@ -24,14 +26,32 @@ pub(crate) async fn freeze(
     base: &str,
 ) -> Result<FrozenGitFetch> {
     let git = registration.git.as_ref().ok_or_else(missing_target)?;
-    let endpoint = git
-        .publication
-        .as_ref()
-        .and_then(|policy| policy.remotes.get("origin"))
+    let publication = git.publication.as_ref().ok_or_else(missing_target)?;
+    let endpoint = publication
+        .remotes
+        .get("origin")
         .ok_or_else(missing_target)?;
     validate_approved_endpoint(endpoint)
         .map_err(|error| error.with_where("publication.target.configuration"))?;
-    let credential_helper = match git.credential_helper {
+    let hardened = publication
+        .hardened
+        .as_ref()
+        .map(|policy| {
+            let cli = publication.github_cli.clone().ok_or_else(|| {
+                hardened::refuse(
+                    "credential",
+                    "An explicit GitHub CLI credential is required for policy readback",
+                )
+            })?;
+            let binding = eliot_core::api::HardenedGitHubBinding {
+                policy: policy.clone(),
+                cli,
+            };
+            hardened::require_capabilities(&binding)?;
+            Ok::<_, Error>(binding)
+        })
+        .transpose()?;
+    let credential_helper = match git.credential_helper.filter(|_| hardened.is_none()) {
         Some(GitCredentialHelper::Manager) => Some(
             resolve_publication_helper(&registration.checkout, &registration.repo_common_dir)
                 .await
@@ -52,8 +72,18 @@ pub(crate) async fn freeze(
         expected_old_oid: None,
         timeout_ms: PUBLICATION_TIMEOUT_MS,
         credential_helper,
+        hardened,
     };
-    transport.validate()?;
+    transport.validate().map_err(|error| {
+        if transport.hardened.is_some() {
+            hardened::refuse(
+                "target",
+                "The approved origin must match the hardened GitHub repository and main ref",
+            )
+        } else {
+            error
+        }
+    })?;
     Ok(transport)
 }
 
@@ -103,7 +133,7 @@ impl PublicationGit {
         }
         let view = private_view_path(root, &step.id)?;
         let object_directory = shared_object_directory(&repo.common_dir)?;
-        let process = git_process_context(
+        let mut process = git_process_context(
             &git,
             &repo,
             &transport_environment(&view),
@@ -117,6 +147,7 @@ impl PublicationGit {
             }),
         )
         .await?;
+        process.hardened = frozen.hardened.clone();
         Ok(Self {
             process,
             view,
@@ -235,6 +266,8 @@ impl PublicationGit {
             view,
             shutdown: self.shutdown.clone(),
             process: GitProcessContext {
+                hardened: None,
+                hardened_receipt: None,
                 toolchain: GitToolchain {
                     program: self.process.toolchain.program.clone(),
                     exec_path: self.process.toolchain.exec_path.clone(),
@@ -472,6 +505,19 @@ impl PublicationGit {
             )
             .with_where("publication.target.ref")
         })
+    }
+
+    pub(crate) async fn qualify_hardened(&mut self, policy: Arc<SecretPolicy>) -> Result<()> {
+        if let Some(binding) = &self.process.hardened {
+            let receipt =
+                hardened::qualify(binding, &self.view, policy, self.shutdown.clone()).await?;
+            self.process.hardened_receipt = Some(receipt);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn hardened_receipt(&self) -> Option<&str> {
+        self.process.hardened_receipt.as_deref()
     }
 
     pub(crate) async fn reachability(&self, new_oid: &str, tip: &str) -> Result<(String, bool)> {
