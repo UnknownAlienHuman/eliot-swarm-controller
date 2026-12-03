@@ -118,12 +118,16 @@ pub(crate) async fn run_context_notes(
     let mut events = router.inner.bus.subscribe();
     let mut cursor = router.inner.store.lock().await.context_notes_cursor()?;
     router.note_worker_task_running("context_notes");
-    loop {
+    'consume: loop {
         if *shutdown.borrow() {
             return Ok(());
         }
         let page = {
             let mut store = router.inner.store.lock().await;
+            // Restart seals the Store and publishes its mode under this lock.
+            if router.is_restart_requested() {
+                break;
+            }
             let bounds = store.event_bounds()?;
             if cursor < bounds.pruned_through {
                 crate::logging::record(
@@ -155,12 +159,11 @@ pub(crate) async fn run_context_notes(
                         Some(&error),
                     );
                 }
-                router
-                    .inner
-                    .store
-                    .lock()
-                    .await
-                    .advance_context_notes_cursor(event.seq)?;
+                let mut store = router.inner.store.lock().await;
+                if router.is_restart_requested() {
+                    break 'consume;
+                }
+                store.advance_context_notes_cursor(event.seq)?;
                 cursor = event.seq;
             }
             continue;
@@ -176,6 +179,10 @@ pub(crate) async fn run_context_notes(
             }
         }
     }
+    // Leave the unprocessed events for the replacement and let supervision
+    // finish the worker through its regular shutdown signal.
+    let _ = shutdown.wait_for(|stopping| *stopping).await;
+    Ok(())
 }
 
 impl Router {
