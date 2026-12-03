@@ -377,6 +377,7 @@ async fn run_agent_startup(
             .upgrade()
             .and_then(|state| state.agent_mcp_url.clone()),
         command_id: actor.start_command.id.clone(),
+        deadlines: actor.deadlines,
         owner_rules: actor.owner_rules.clone(),
         profile: Some(super::start_wire_profile(&actor.agent)),
         workspace: actor.agent.workspace.clone(),
