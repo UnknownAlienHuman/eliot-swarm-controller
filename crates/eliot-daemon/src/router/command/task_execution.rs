@@ -125,16 +125,17 @@ impl Router {
             readback_scope = Some(readback.scope.clone());
             match self.inner.plugin_host.recover_task_custody(&readback).await {
                 Ok(receipt)
-                    if matches!(
-                        receipt.state,
-                        TaskRuntimeState::Ready | TaskRuntimeState::Stopped
-                    ) =>
+                    if receipt.scope == readback.scope
+                        && matches!(
+                            receipt.state,
+                            TaskRuntimeState::Ready | TaskRuntimeState::Stopped
+                        ) =>
                 {
                     receipt
                         .process
                         .map(|identity| TaskStopProof::ProcessExited {
                             identity,
-                            exit_code: None,
+                            exit_code: receipt.exit_code,
                             observed_at_ms: now_ms(),
                         })
                 }
@@ -143,7 +144,8 @@ impl Router {
         } else {
             None
         };
-        let unproven = proof.is_none() && readback_scope.is_some();
+        let proven = proof.is_some();
+        let unproven = !proven && readback_scope.is_some();
         let mut store = self.inner.store.lock().await;
         if proof.is_none()
             && let Some(scope) = readback_scope
@@ -160,6 +162,12 @@ impl Router {
             now_ms(),
         )?;
         self.publish_locked(&change.events);
+        drop(store);
+        if proven && let Some(identity) = &intent.process_identity {
+            self.inner
+                .plugin_host
+                .retire_task_plugin(&intent.scope, identity);
+        }
         if unproven {
             return Err(Error::new(
                 ErrorCode::ProcessCustodyUnproven,
@@ -254,6 +262,19 @@ impl Router {
                 Ok(())
             }
             TaskIntentKind::Start => self.dispatch_task_start(intent).await,
+            TaskIntentKind::Stop if let Some(start) = intent.recovery_start => {
+                if intent.dispatch_state == eliot_store::TaskDispatchState::Planned
+                    && !self
+                        .inner
+                        .store
+                        .lock()
+                        .await
+                        .begin_task_stop(&intent.scope, now_ms())?
+                {
+                    return Ok(());
+                }
+                self.recover_task_start(&start).await
+            }
             TaskIntentKind::Stop => {
                 if let Some(workspace) = &intent.workspace
                     && let Err(error) = self
@@ -574,32 +595,34 @@ impl Router {
             return Ok(());
         }
         let params = if intent.dispatch_state == eliot_store::TaskDispatchState::Planned {
-            match self.inner.plugin_host.task_revision_ready(&scope).await {
-                Ok(true) => {}
-                Ok(false) => {
-                    let error = Error::new(
-                        ErrorCode::Busy,
-                        "Waiting for the prior native turn to drain",
-                    );
-                    return self
-                        .defer_task_intent(
-                            &scope,
-                            TaskIntentWork::Dispatch,
-                            "task.revision_readiness_deferred",
-                            &error,
-                        )
-                        .await;
-                }
-                Err(error) => {
-                    return self
-                        .defer_task_intent(
-                            &scope,
-                            TaskIntentWork::Dispatch,
-                            "task.revision_readiness_deferred",
-                            &error,
-                        )
-                        .await;
-                }
+            let budget = intent.revision_boundary_deadline_ms.map(|deadline| {
+                Duration::from_millis(deadline.saturating_sub(now_ms()).max(0).unsigned_abs())
+            });
+            let readiness = if budget == Some(Duration::ZERO) {
+                Ok(false)
+            } else {
+                self.inner
+                    .plugin_host
+                    .task_revision_ready(&scope, budget)
+                    .await
+            };
+            let error = match readiness {
+                Ok(true) => None,
+                Ok(false) => Some(Error::new(
+                    ErrorCode::Busy,
+                    "Waiting for the prior native turn to drain",
+                )),
+                Err(error) => Some(error),
+            };
+            if let Some(error) = error {
+                return self
+                    .defer_task_intent(
+                        &scope,
+                        TaskIntentWork::RevisionBoundary,
+                        "task.revision_readiness_deferred",
+                        &error,
+                    )
+                    .await;
             }
             let task_md = match self.task_card_for_intent(&intent).await {
                 Ok(task_md) => task_md,
