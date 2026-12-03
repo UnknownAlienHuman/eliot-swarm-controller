@@ -489,6 +489,29 @@ pub enum TaskExecutionEvent {
     /// been drained, so this event emits no stop/start intent and admits no
     /// Attempt of its own.
     AggregateChildrenDone,
+    /// Accept an aggregate report without an owner gate.
+    ///
+    /// The reviewer is stopped and drained through the ordinary custody path,
+    /// while the aggregate itself becomes terminal immediately.  The Store
+    /// emits the public `task.done` event alongside this transition.
+    AggregateReviewAccepted {
+        scope: CommandScope,
+        stop_op_id: String,
+    },
+    /// Reject an aggregate report and retain the reviewer stop for custody
+    /// settlement.  The Store chooses `analysis` only after the bounded
+    /// rejection counter crosses its threshold.
+    AggregateReviewRejected {
+        scope: CommandScope,
+        stop_op_id: String,
+        analysis: bool,
+    },
+    /// Finish aggregate analysis after the analyst has stopped.  Aggregate
+    /// analysis never resumes a parent executor; the controller returns to
+    /// child planning and lets the manager consume the bounded findings.
+    AggregateAnalysisResolved {
+        scope: CommandScope,
+    },
     AnalysisResolved {
         scope: CommandScope,
         cancelled: bool,
@@ -1417,6 +1440,68 @@ pub fn reduce_task_execution(
             state.status = TaskStatus::Review;
             state.held_reason = None;
             state.current_attempt = None;
+        }
+        TaskExecutionEvent::AggregateReviewAccepted { scope, stop_op_id } => {
+            if state.status != TaskStatus::Review {
+                return Err(invalid_transition(
+                    "Task is not awaiting an aggregate review verdict",
+                ));
+            }
+            let attempt = current_attempt_mut(&mut state, scope)?;
+            if attempt.role != AttemptRole::Reviewer || attempt.status != AttemptStatus::Running {
+                return Err(invalid_transition(
+                    "aggregate review verdict requires a running reviewer",
+                ));
+            }
+            ATTEMPT_STOP.apply(&mut attempt.status)?;
+            intents.push(TaskExecutionIntent::Stop {
+                scope: stop_scope(attempt, stop_op_id.clone())?,
+                reason: "review_verdict".to_owned(),
+            });
+            state.status = TaskStatus::Done;
+            state.held_reason = None;
+        }
+        TaskExecutionEvent::AggregateReviewRejected {
+            scope,
+            stop_op_id,
+            analysis,
+        } => {
+            if state.status != TaskStatus::Review {
+                return Err(invalid_transition(
+                    "Task is not awaiting an aggregate review verdict",
+                ));
+            }
+            let attempt = current_attempt_mut(&mut state, scope)?;
+            if attempt.role != AttemptRole::Reviewer || attempt.status != AttemptStatus::Running {
+                return Err(invalid_transition(
+                    "aggregate review verdict requires a running reviewer",
+                ));
+            }
+            ATTEMPT_STOP.apply(&mut attempt.status)?;
+            intents.push(TaskExecutionIntent::Stop {
+                scope: stop_scope(attempt, stop_op_id.clone())?,
+                reason: "review_rejected".to_owned(),
+            });
+            state.status = TaskStatus::Held;
+            state.held_reason = Some(if *analysis { "analysis" } else { "children" }.to_owned());
+        }
+        TaskExecutionEvent::AggregateAnalysisResolved { scope } => {
+            let (role, status) = {
+                let analyst = current_attempt_mut(&mut state, scope)?;
+                (analyst.role, analyst.status)
+            };
+            if state.status != TaskStatus::Held
+                || state.held_reason.as_deref() != Some("analysis")
+                || role != AttemptRole::Analyst
+                || status != AttemptStatus::Stopped
+            {
+                return Err(invalid_transition(
+                    "aggregate analysis requires drained analyst custody",
+                ));
+            }
+            state.current_attempt = None;
+            state.status = TaskStatus::Held;
+            state.held_reason = Some("children".to_owned());
         }
         TaskExecutionEvent::LaunchRefused {
             scope,

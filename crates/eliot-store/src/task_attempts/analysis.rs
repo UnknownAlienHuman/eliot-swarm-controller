@@ -108,11 +108,99 @@ impl Store {
                 }
                 TaskVerdictKind::Review => {
                     verify_review_subject(tx,scope,&request.subject)?;
-                    let gate = "accept_review".to_owned();
-                    let transition = reduce_task_execution(&state,&TaskExecutionEvent::ReviewVerdictAccepted {
-                        scope:scope.clone(),stop_op_id:format!("verdict-stop-{}",request.id),
-                    })?;
-                    (transition,AnalysisVerdict {request:request.clone(),author_attempt_id:scope.attempt_id.clone(),independence,gate:Some(gate)},None)
+                    let aggregate: bool = db!(tx.query_row(
+                        "SELECT mode='aggregate' FROM tasks WHERE id=?1 AND rev=?2 AND gen=?3
+                           AND status='review'",
+                        params![scope.task, scope.rev, scope.r#gen],
+                        |row| row.get(0),
+                    ));
+                    let workflow = aggregate
+                        .then(|| task_verdict_workflow(tx, &scope.task))
+                        .transpose()?;
+                    if aggregate {
+                        let split_by_attempt_id: Option<String> = db!(tx.query_row(
+                            "SELECT split_by_attempt_id FROM tasks WHERE id=?1 AND rev=?2 AND gen=?3",
+                            params![scope.task, scope.rev, scope.r#gen],
+                            |row| row.get(0),
+                        ));
+                        if split_by_attempt_id.as_deref() == Some(scope.attempt_id.as_str()) {
+                            return Err(Error::new(
+                                ErrorCode::NotAllowed,
+                                "The aggregate plan author cannot review its report",
+                            ));
+                        }
+                        if workflow.as_ref().is_some_and(|workflow| {
+                            workflow.review.independence == "require"
+                                && independence == RouteIndependence::SameModel
+                        }) {
+                            return Err(Error::new(
+                                ErrorCode::NotAllowed,
+                                "Aggregate review requires an independent route",
+                            ));
+                        }
+                    }
+                    let aggregate_rejects = if aggregate {
+                        Some(super::super::tasks::record_aggregate_review_outcome_tx(
+                            tx,
+                            scope,
+                            request.verdict == TaskVerdictDecision::Accept,
+                        )?)
+                    } else {
+                        None
+                    };
+                    let owner_gate = aggregate
+                        && request.verdict == TaskVerdictDecision::Accept
+                        && workflow
+                            .as_ref()
+                            .is_some_and(|workflow| workflow.gate.accept_review == "owner");
+                    if owner_gate {
+                        let payload_digest = match &request.subject {
+                            TaskVerdictSubject::Report { payload_digest, .. } => payload_digest,
+                            _ => unreachable!("report subject was verified above"),
+                        };
+                        let workflow_rev: i64 = db!(tx.query_row(
+                            "SELECT COALESCE(workflow_rev,creation_workflow_rev) FROM tasks WHERE id=?1",
+                            [&scope.task],
+                            |row| row.get(0),
+                        ));
+                        super::super::tasks::record_report_gate_tx(
+                            tx,
+                            scope,
+                            payload_digest,
+                            workflow_rev,
+                        )?;
+                    }
+                    let stop_op_id = format!("verdict-stop-{}", request.id);
+                    let transition = if aggregate && !owner_gate {
+                        match request.verdict {
+                            TaskVerdictDecision::Accept => reduce_task_execution(
+                                &state,
+                                &TaskExecutionEvent::AggregateReviewAccepted {
+                                    scope: scope.clone(),
+                                    stop_op_id,
+                                },
+                            )?,
+                            TaskVerdictDecision::Reject => reduce_task_execution(
+                                &state,
+                                &TaskExecutionEvent::AggregateReviewRejected {
+                                    scope: scope.clone(),
+                                    stop_op_id,
+                                    analysis: aggregate_rejects.is_some_and(|rejects| rejects >= 3),
+                                },
+                            )?,
+                            _ => unreachable!("review validation rejects non-review decisions"),
+                        }
+                    } else {
+                        reduce_task_execution(
+                            &state,
+                            &TaskExecutionEvent::ReviewVerdictAccepted {
+                                scope: scope.clone(),
+                                stop_op_id,
+                            },
+                        )?
+                    };
+                    let gate = (owner_gate || !aggregate).then(|| "accept_review".to_owned());
+                    (transition,AnalysisVerdict {request:request.clone(),author_attempt_id:scope.attempt_id.clone(),independence,gate},None)
                 }
             };
             if let Some(subject) = subject {
@@ -125,11 +213,35 @@ impl Store {
                 }
             }
             let mut events = persist_task_execution_transition_tx(tx,&transition,None,now)?;
-            events.push(insert_daemon_event(tx,now,"task.verdict_recorded","task",None,None,
-                json!({"scope":scope,"verdict":verdict}))?);
+            let verdict_event = insert_daemon_event(tx,now,"task.verdict_recorded","task",None,None,
+                json!({"scope":scope,"verdict":verdict}))?;
+            events.push(verdict_event.clone());
+            let aggregate: bool = db!(tx.query_row(
+                "SELECT mode='aggregate' FROM tasks WHERE id=?1 AND rev=?2 AND gen=?3",
+                params![scope.task, scope.rev, scope.r#gen],
+                |row| row.get(0),
+            ));
+            if aggregate {
+                super::super::coordination::sync_owner_wait_tx(
+                    tx,
+                    &format!("task-review-route:{}", scope.task),
+                    None,
+                    now,
+                )?;
+                if transition.state.held_reason.as_deref() == Some("analysis") {
+                    events.extend(enter_task_analysis_tx(tx, scope, &verdict_event, now)?);
+                }
+            }
             if let Some(gate) = verdict.gate.as_deref() {
                 events.push(insert_daemon_event(tx,now,"task.verdict_gate","task",None,None,
                     json!({"scope":scope,"gate":gate,"verdict_id":request.id,"subject":request.subject}))?);
+            }
+            if aggregate && transition.state.status == TaskStatus::Done {
+                events.push(insert_daemon_event(tx, now, "task.done", "task", None, None, json!({
+                    "scope": scope,
+                    "kind": "report",
+                    "verdict_id": request.id,
+                }))?);
             }
             let summary = task_summary(tx,&scope.task)?;
             let value = TaskMutationResponse {id:request.id.clone(),task_id:summary.task_id,rev:summary.rev,
@@ -188,7 +300,13 @@ impl Store {
         let Some(attempt) = state.current_attempt.as_ref() else {
             return Ok(None);
         };
-        if attempt.role != AttemptRole::Executor
+        let aggregate: bool = db!(self.connection.query_row(
+            "SELECT mode='aggregate' FROM tasks WHERE id=?1 AND rev=?2 AND gen=?3",
+            params![subject.task_id, subject.rev, subject.r#gen],
+            |row| row.get(0),
+        ));
+        if (aggregate && attempt.role != AttemptRole::Reviewer)
+            || (!aggregate && attempt.role != AttemptRole::Executor)
             || !matches!(
                 attempt.status,
                 AttemptStatus::Parked | AttemptStatus::Stopped
@@ -273,7 +391,13 @@ impl Store {
             let executor = state.current_attempt.as_ref().ok_or_else(|| {
                 Error::new(ErrorCode::Conflict, "analysis executor is missing")
             })?;
-            if executor.role != AttemptRole::Executor
+            let aggregate: bool = db!(tx.query_row(
+                "SELECT mode='aggregate' FROM tasks WHERE id=?1 AND rev=?2 AND gen=?3",
+                params![subject.task_id, subject.rev, subject.r#gen],
+                |row| row.get(0),
+            ));
+            if (aggregate && executor.role != AttemptRole::Reviewer)
+                || (!aggregate && executor.role != AttemptRole::Executor)
                 || !matches!(executor.status, AttemptStatus::Parked | AttemptStatus::Stopped)
             {
                 return Ok(Change { value: false, events: Vec::new() });
@@ -352,11 +476,20 @@ impl Store {
             let Some(choice) = selected else {
                 return Ok(Change { value: false, events: Vec::new() });
             };
+            let analyst_n = if aggregate {
+                db!(tx.query_row(
+                    "SELECT COALESCE(MAX(n),0)+1 FROM task_attempts WHERE task_id=?1 AND role='analyst'",
+                    [&subject.task_id],
+                    |row| row.get(0),
+                ))
+            } else {
+                subject.r#gen
+            };
             let attempt = TaskAttempt {
                 id: attempt_id.to_owned(),
                 task: subject.task_id.clone(),
                 role: AttemptRole::Analyst,
-                n: subject.r#gen,
+                n: analyst_n,
                 r#gen: subject.r#gen,
                 authorized_rev: subject.rev,
                 budget_charge: BudgetCharge::Reserved,
@@ -482,7 +615,8 @@ fn verify_review_subject(
                     ..
                 } if origin.rev == scope.rev
                     && origin.r#gen == scope.r#gen
-                    && origin.task == scope.task =>
+                    && origin.task == scope.task
+                    && mode != "aggregate" =>
                 {
                     Some(TaskVerdictSubject::CodeCandidate {
                         task_id: origin.task,
@@ -572,26 +706,53 @@ pub(super) fn resolve_analysis_stop_tx(
     if verdict.gate.is_some() {
         return Ok(Vec::new());
     }
+    let aggregate: bool = db!(tx.query_row(
+        "SELECT mode='aggregate' FROM tasks WHERE id=?1 AND rev=?2 AND gen=?3",
+        params![scope.task, scope.rev, scope.r#gen],
+        |row| row.get(0),
+    ));
     let resume = if matches!(
         verdict.request.verdict,
         TaskVerdictDecision::Continue | TaskVerdictDecision::MarkHard
     ) {
-        analysis_resume_on(tx, scope, &executor_id, &verdict)?
+        if aggregate {
+            None
+        } else {
+            analysis_resume_on(tx, scope, &executor_id, &verdict)?
+        }
     } else {
         None
     };
-    if verdict.request.verdict == TaskVerdictDecision::MarkHard {
+    if !aggregate && verdict.request.verdict == TaskVerdictDecision::MarkHard {
         super::super::tasks::mark_task_hard_tx(tx, scope)?;
     }
-    let cancelled = verdict.request.verdict == TaskVerdictDecision::Cancel;
-    let transition = reduce_task_execution(
-        &state,
-        &TaskExecutionEvent::AnalysisResolved {
-            scope: scope.clone(),
-            cancelled,
-            resume,
-        },
-    )?;
+    let transition = if aggregate && verdict.request.verdict == TaskVerdictDecision::Cancel {
+        reduce_task_execution(
+            &state,
+            &TaskExecutionEvent::AnalysisResolved {
+                scope: scope.clone(),
+                cancelled: true,
+                resume: None,
+            },
+        )?
+    } else if aggregate {
+        reduce_task_execution(
+            &state,
+            &TaskExecutionEvent::AggregateAnalysisResolved {
+                scope: scope.clone(),
+            },
+        )?
+    } else {
+        let cancelled = verdict.request.verdict == TaskVerdictDecision::Cancel;
+        reduce_task_execution(
+            &state,
+            &TaskExecutionEvent::AnalysisResolved {
+                scope: scope.clone(),
+                cancelled,
+                resume,
+            },
+        )?
+    };
     db!(tx.execute("UPDATE task_analysis_subjects SET closed_at=?2 WHERE packet_digest=?1 AND closed_at IS NULL",
         params![packet,now]));
     let mut events = persist_task_result_transition_tx(tx, &transition, now)?;

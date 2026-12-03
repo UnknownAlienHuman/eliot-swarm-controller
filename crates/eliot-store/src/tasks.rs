@@ -892,6 +892,7 @@ pub(super) fn commit_task_plan_tx(
     }
     let rows = db!(tx.execute(
         "UPDATE tasks SET rev=?2,children=?3,plan_ready=1,split_by_attempt_id=?4,
+           counters=json_set(counters,'$.aux_restarts',0),
            current_attempt_id=NULL,result=NULL,gate_wait=NULL,updated_at=?5
          WHERE id=?1 AND rev=?6 AND plan_pending_id=?7",
         params![
@@ -1974,6 +1975,16 @@ pub(super) fn task_result_on(conn: &Connection, task: &str) -> Result<Option<Tas
     raw.as_deref().map(decode).transpose()
 }
 
+struct AggregatePlanSnapshot {
+    rev: i64,
+    r#gen: i64,
+    children: String,
+    depends: String,
+    project_id: String,
+    author_attempt_id: String,
+    definition: String,
+}
+
 /// Recompute an aggregate review candidate from the committed parent plan.
 /// This intentionally reads every current child rather than trusting a wake
 /// key: a wake is only a hint and can race a child edit, cancellation or
@@ -1982,74 +1993,36 @@ pub(super) fn task_aggregate_review_on(
     conn: &Connection,
     task_id: &str,
 ) -> Result<Option<(TaskAggregateReview, TaskResult)>> {
-    let parent: Option<(
-        i64,
-        i64,
-        String,
-        Option<String>,
-        bool,
-        Option<String>,
-        String,
-        String,
-        String,
-        Option<String>,
-        Option<String>,
-        Option<String>,
-        String,
-    )> = db!(conn
+    let parent = db!(conn
         .query_row(
-            "SELECT t.rev,t.gen,t.status,t.held_reason,t.plan_ready,t.plan_pending_id,
-                    t.children,t.depends,t.project_id,t.split_by_attempt_id,
-                    t.current_attempt_id,t.result,e.definition
+            "SELECT t.rev,t.gen,t.children,t.depends,t.project_id,t.split_by_attempt_id,e.definition
              FROM tasks t JOIN export_pending e ON e.task_id=t.id AND e.rev=t.rev
-             WHERE t.id=?1",
+             WHERE t.id=?1 AND t.status='held' AND t.held_reason='children'
+               AND t.kind='report' AND t.mode='aggregate' AND t.plan_ready
+               AND t.plan_pending_id IS NULL AND t.split_by_attempt_id IS NOT NULL
+               AND t.current_attempt_id IS NULL AND t.result IS NULL",
             [task_id],
             |row| {
-                Ok((
-                    row.get(0)?,
-                    row.get(1)?,
-                    row.get(2)?,
-                    row.get(3)?,
-                    row.get(4)?,
-                    row.get(5)?,
-                    row.get(6)?,
-                    row.get(7)?,
-                    row.get(8)?,
-                    row.get(9)?,
-                    row.get(10)?,
-                    row.get(11)?,
-                    row.get(12)?,
-                ))
+                Ok(AggregatePlanSnapshot {
+                    rev: row.get(0)?, r#gen: row.get(1)?, children: row.get(2)?,
+                    depends: row.get(3)?, project_id: row.get(4)?, author_attempt_id: row.get(5)?,
+                    definition: row.get(6)?,
+                })
             },
         )
         .optional());
-    let Some((
+    let Some(AggregatePlanSnapshot {
         rev,
         r#gen,
-        status,
-        held_reason,
-        plan_ready,
-        plan_pending_id,
-        children_raw,
-        parent_depends_raw,
+        children: children_raw,
+        depends: parent_depends_raw,
         project_id,
-        split_by_attempt_id,
-        current_attempt_id,
-        existing_result,
-        definition_raw,
-    )) = parent
+        author_attempt_id: split_by_attempt_id,
+        definition: definition_raw,
+    }) = parent
     else {
         return Ok(None);
     };
-    if status != "held"
-        || held_reason.as_deref() != Some("children")
-        || !plan_ready
-        || plan_pending_id.is_some()
-        || current_attempt_id.is_some()
-        || existing_result.is_some()
-    {
-        return Ok(None);
-    }
     let definition: TaskDefinition = decode(&definition_raw)?;
     if definition.kind != eliot_core::api::TaskKind::Report
         || definition.mode != TaskMode::Aggregate
@@ -2062,9 +2035,6 @@ pub(super) fn task_aggregate_review_on(
     }
     let parent_dependencies = dependency_snapshot(conn, &parent_depends_raw, true)?;
     let Some(parent_dependencies) = parent_dependencies else {
-        return Ok(None);
-    };
-    let Some(split_by_attempt_id) = split_by_attempt_id else {
         return Ok(None);
     };
     let author: Option<(String, String, String, String)> = db!(conn
@@ -2412,11 +2382,32 @@ pub(super) fn record_report_gate_tx(
         "workflow_rev": workflow_rev,
     });
     db!(tx.execute(
-        "UPDATE tasks SET gate_wait=json_set(?4,'$.policy_rev',policy_rev),prev_status='running'
+        "UPDATE tasks SET gate_wait=json_set(?4,'$.policy_rev',policy_rev),
+           prev_status=CASE WHEN mode='aggregate' THEN 'review' ELSE 'running' END
          WHERE id=?1 AND rev=?2 AND gen=?3",
         params![scope.task, scope.rev, scope.r#gen, encode_json(&gate)?],
     ));
     Ok(())
+}
+
+pub(super) fn record_aggregate_review_outcome_tx(
+    tx: &Transaction<'_>,
+    scope: &core::CommandScope,
+    accepted: bool,
+) -> Result<i64> {
+    tx.query_row(
+        "UPDATE tasks SET counters=json_set(counters,'$.review_rejects',
+            CASE WHEN ?5 THEN 0 ELSE COALESCE(json_extract(counters,'$.review_rejects'),0)+1 END),
+            plan_ready=CASE WHEN ?5 THEN plan_ready ELSE 0 END
+         WHERE id=?1 AND rev=?2 AND gen=?3 AND current_attempt_id=?4
+           AND mode='aggregate' AND status='review' AND plan_ready
+         RETURNING CAST(json_extract(counters,'$.review_rejects') AS INTEGER)",
+        params![scope.task, scope.rev, scope.r#gen, scope.attempt_id, accepted],
+        |row| row.get(0),
+    )
+    .optional()
+    .map_err(sql_error)?
+    .ok_or_else(|| Error::new(ErrorCode::StaleSubject, "Aggregate review is no longer current"))
 }
 
 pub(super) fn write_task_plan_pending_tx(
