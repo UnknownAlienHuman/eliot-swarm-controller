@@ -573,7 +573,12 @@ impl Router {
                 store.plan_task_start_readback(&intent.scope, &operation_id(), now_ms())?
             };
             readback_scope = Some(readback.scope.clone());
-            match self.inner.plugin_host.recover_task_custody(&readback).await {
+            match self
+                .inner
+                .plugin_host
+                .recover_task_custody(&readback, &intent.scope)
+                .await
+            {
                 Ok(receipt)
                     if receipt.scope == readback.scope
                         && matches!(
@@ -1199,7 +1204,7 @@ impl Router {
         let turn_id = match self
             .inner
             .plugin_host
-            .send_task_revision_turn(scope, TASK_INITIAL_INPUT, budget_ms)
+            .send_task_revision_turn(scope, &turn_op_id, TASK_INITIAL_INPUT, budget_ms)
             .await
         {
             Ok(turn_id) => turn_id,

@@ -576,6 +576,7 @@ async fn initialize_runtime(
         );
         router.set_previous_crash(Some(previous));
     }
+    router.recover_agent_runtime_sources().await?;
     let recovered = {
         let mut store = store.lock().await;
         let events = store.recover_on_restart(now_ms())?;
