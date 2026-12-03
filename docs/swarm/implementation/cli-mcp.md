@@ -227,7 +227,7 @@ Review допускает accept/reject; требование доработки
 
 Replay `task.stop` or `task.resume` with its original ID and arguments to read the retained admission receipt. Read `task.get` for current Task and Attempt custody after publication or a scoped Stop settles.
 
-Owner cancel/stop/resume/unblock используют резерв admission из [store.md](store.md). Task pause and resume require the Owner control journal to be durable before dispatch. Доступ к локальному проекту не требует remote Grant, Cloudflare или GitHub App.
+Owner cancel/stop/resume/unblock используют резерв admission из [store.md](store.md). While the control journal is pending, a committed Owner cancel or pause can dispatch the scoped Stop of its exact known local Runtime. The RPC reports an unknown admission outcome until the journal records it, and resume and new work wait for durability. Доступ к локальному проекту не требует remote Grant, Cloudflare или GitHub App.
 
 ## Приёмка
 
