@@ -285,6 +285,7 @@ pub(super) fn bind_owned_session(
         current_turn: None,
         stop_command_id: None,
         skill_pointer: Some(skill_pointer),
+        configure_operation_id: None,
     })
 }
 impl MusePlugin {

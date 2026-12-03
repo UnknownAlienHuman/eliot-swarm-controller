@@ -318,6 +318,7 @@ fn dispatch_resume_tx(
                 "resume has no retained native subject",
             )
         })?;
+    super::config_overlay::require_settled_native_configure(tx, agent, agent_num)?;
     let next_generation = agent.generation.checked_add(1).ok_or_else(|| {
         Error::new(
             ErrorCode::BadState,
@@ -887,7 +888,10 @@ fn dispatch_configure_tx(
             "native configure requires no pending input; retry between turns",
         ));
     }
-    if earlier_configure || earlier_send {
+    let waiting_for_idle = uses_native_session
+        && eliot_core::api::HarnessCapabilities::of(&agent.harness).configure_requires_idle_turn
+        && (agent.state != AgentState::Idle || agent.active_turn.is_some());
+    if earlier_configure || earlier_send || waiting_for_idle {
         if command.state == CommandState::Accepted {
             update_command_state(tx, id, CommandState::Queued, None, None, now)?;
             events.push(insert_daemon_command_event(

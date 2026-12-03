@@ -11,7 +11,7 @@ use crate::platform;
 use eliot_core::{
     CommandScope, Error, ErrorCode, ProcessIdentity, Result, SecretPolicy,
     TaskAttemptInitialSendParams, TaskAttemptStartParams, TaskNativeSession, TaskRevisionAck,
-    TaskRevisionChangedParams,
+    TaskRevisionChangedParams, TaskSendConfig,
     api::{RouteExecutableIdentity, RouteQualificationBinding},
 };
 use eliot_plugin::sync::LockExt;
@@ -122,6 +122,25 @@ impl PluginHost {
                 "Task runtime plugin is not retained for this ExecutionScope",
             )
         })
+    }
+
+    pub(crate) async fn check_task_effort(&self, scope: &CommandScope, effort: &str) -> Result<()> {
+        let binding = serde_json::json!({"scope": scope, "effort": effort});
+        let proof = self
+            .retained_task_plugin(scope)?
+            .call(
+                "task.check_effort",
+                binding.clone(),
+                Instant::now() + Duration::from_secs(30),
+            )
+            .await?;
+        if proof != binding {
+            return Err(Error::new(
+                ErrorCode::NativeReadback,
+                "Task effort check did not confirm the original scope and effort",
+            ));
+        }
+        Ok(())
     }
 
     fn decode_task_revision_ack(
@@ -281,7 +300,7 @@ impl PluginHost {
         scope: &CommandScope,
         op_id: &str,
         text: &str,
-        budget_ms: u64,
+        (budget_ms, config): (u64, TaskSendConfig),
     ) -> Result<String> {
         let request = TaskAttemptInitialSendParams {
             scope: scope.clone(),
@@ -289,6 +308,7 @@ impl PluginHost {
             next_turn_op_id: None,
             previous_turn_id: None,
             budget_ms,
+            config,
         };
         request.validate()?;
         let client = self.retained_task_plugin(scope)?;
@@ -326,7 +346,7 @@ impl PluginHost {
         scope: &CommandScope,
         op_id: &str,
         previous_turn_id: &str,
-        budget_ms: u64,
+        (budget_ms, config): (u64, TaskSendConfig),
         text: &str,
     ) -> Result<String> {
         let request = TaskAttemptInitialSendParams {
@@ -335,6 +355,7 @@ impl PluginHost {
             next_turn_op_id: Some(op_id.to_owned()),
             previous_turn_id: Some(previous_turn_id.to_owned()),
             budget_ms,
+            config,
         };
         request.validate()?;
         let client = self.retained_task_plugin(scope)?;
@@ -869,12 +890,12 @@ impl PluginHost {
             _ => {}
         }
 
-        let budget_ms = self.state.store.lock().await.begin_task_initial_turn(
+        let turn_config = self.state.store.lock().await.begin_task_initial_turn(
             &request.scope,
             &request.initial_turn_op_id,
             now_ms(),
         )?;
-        let Some(budget_ms) = budget_ms else {
+        let Some((budget_ms, config)) = turn_config else {
             // A concurrent edit can supersede the old start after the native
             // session is opened but before its first turn fence is claimed.
             // Re-recording the exact native identity lets Store schedule the
@@ -896,6 +917,7 @@ impl PluginHost {
             next_turn_op_id: None,
             previous_turn_id: None,
             budget_ms,
+            config,
         };
         let turn = self
             .retained_task_plugin(&request.scope)?

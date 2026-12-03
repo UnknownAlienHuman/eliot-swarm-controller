@@ -205,6 +205,10 @@ struct AgentSession {
     stop_command_id: Option<String>,
     /// Kept until the native host accepts a turn with the bundled skill pointer.
     skill_pointer: Option<String>,
+    /// Last Eliot configure operation whose native setter ACK and fresh idle
+    /// model readback were both verified. A later snapshot may use only this
+    /// exact operation id to recover a daemon-side lost reply.
+    configure_operation_id: Option<String>,
 }
 
 struct InitializedNative {
@@ -1409,7 +1413,14 @@ impl MusePlugin {
                 format!("Muse session/read did not prove the model switch to {requested_model}"),
             ));
         }
+        if reread.session.status != "idle" || reread.session.active_turn_id.is_some() {
+            return Err(Error::new(
+                ErrorCode::Unknown,
+                "Muse session/read did not prove the owned session is idle after configure",
+            ));
+        }
         session.expected_model = Some(requested_model.clone());
+        session.configure_operation_id = Some(params.command_id.clone());
         session
             .events
             .remember_expected_model(requested_model.clone())
@@ -2274,6 +2285,7 @@ impl MusePlugin {
         if turn_id.is_none()
             && session.start_command_id != params.command_id
             && session.stop_command_id.as_deref() != Some(params.command_id.as_str())
+            && session.configure_operation_id.as_deref() != Some(params.command_id.as_str())
         {
             return unknown_snapshot(&params, "Muse command identity is not retained");
         }

@@ -1810,6 +1810,17 @@ fn admit_configure_tx(
             "configure requires the Owner principal",
         ));
     }
+    let task_configure_id: bool = db!(tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM task_admissions WHERE id=?1 AND method='task.configure')",
+        [&request.id],
+        |row| row.get(0),
+    ));
+    if task_configure_id {
+        return Err(Error::new(
+            ErrorCode::IdConflict,
+            "Operation ID is already bound to a Task configure",
+        ));
+    }
     if agent.generation < 1
         || agent.is_terminal()
         || !matches!(

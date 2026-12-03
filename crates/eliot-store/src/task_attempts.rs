@@ -30,6 +30,85 @@ use eliot_core::{
 };
 use serde::{Deserialize, Serialize};
 
+impl Store {
+    pub fn task_configure_effort(
+        &self,
+        scope: &CommandScope,
+        request: &core::api::CommandSubmitRequest,
+    ) -> Result<String> {
+        self.ensure_committed_reads()?;
+        let route = task_configure_route(&self.connection, scope)?;
+        let (requested, _, _) = super::config_overlay::task_configure_values(request, &route)?;
+        requested["effort"]
+            .as_str()
+            .map(str::to_owned)
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorCode::SourceIntegrity,
+                    "Validated Task configure has no requested effort",
+                )
+            })
+    }
+
+    pub fn apply_task_config(
+        &mut self,
+        scope: &CommandScope,
+        request: &core::api::CommandSubmitRequest,
+        qualified_effort: &str,
+        now: i64,
+    ) -> Result<Change<core::api::CommandSubmitResponse>> {
+        if request.task_configure_scope()?.as_ref() != Some(scope) {
+            return Err(Error::new(
+                ErrorCode::ScopeMismatch,
+                "Task configure scope changed before admission",
+            ));
+        }
+        let digest = canonical::digest(&request.args)?;
+        self.task_write(|tx| {
+            if let Some(value) = replay(
+                tx,
+                &request.id,
+                "owner",
+                super::config_overlay::TASK_CONFIGURE_METHOD,
+                &digest,
+            )? {
+                return Ok(Change {
+                    value,
+                    events: Vec::new(),
+                });
+            }
+            let route = task_configure_route(tx, scope)?;
+            super::config_overlay::apply_task_config_tx(
+                tx,
+                scope,
+                request,
+                &route,
+                qualified_effort,
+                now,
+            )
+        })
+    }
+}
+
+fn task_configure_route(conn: &Connection, scope: &CommandScope) -> Result<AcceptedRouteBinding> {
+    let state = load_task_execution_state_on(conn, &scope.task)?;
+    let attempt = state
+        .current_attempt
+        .filter(|attempt| {
+            scope.validate_for(attempt).is_ok()
+                && scope.rev == state.rev
+                && !state.pending_cancel
+                && attempt.status == AttemptStatus::Running
+        })
+        .ok_or_else(|| {
+            Error::new(
+                ErrorCode::ScopeMismatch,
+                "Task configure requires the current running Attempt",
+            )
+        })?;
+    Ok(attempt.route_binding)
+}
+
 fn reserve_task_detector_turn_tx(
     tx: &Transaction<'_>,
     scope: &CommandScope,
@@ -1675,7 +1754,7 @@ mod runtime {
             scope: &CommandScope,
             turn_op_id: &str,
             now: i64,
-        ) -> Result<Option<u64>> {
+        ) -> Result<Option<(u64, eliot_core::TaskSendConfig)>> {
             scope.validate()?;
             require_nonempty(turn_op_id, "Task turn operation ID")?;
             self.task_write(|tx| {
@@ -1738,6 +1817,7 @@ mod runtime {
                 let limit = wall
                     .unsigned_abs()
                     .min(workflow.limits.turn_max_min.saturating_mul(60_000));
+                let config = super::config_overlay::task_send_config(tx, scope)?;
                 let changed = tx.execute(
                     "UPDATE task_attempt_custody SET turn_start_op_id=?4,turn_start_state='sending',
                          turn_id=NULL,updated_at=?5
@@ -1752,10 +1832,10 @@ mod runtime {
                     return Ok(None);
                 }
                 db!(tx.execute(
-                    "UPDATE task_runtime_intents SET budget_wall_ms=?2 WHERE op_id=?1",
-                    params![scope.op_id, wall]
+                    "UPDATE task_runtime_intents SET budget_wall_ms=?2,turn_config_revision=?3 WHERE op_id=?1",
+                    params![scope.op_id, wall, config.config_revision]
                 ));
-                Ok(Some(limit))
+                Ok(Some((limit, config)))
             })
         }
 
