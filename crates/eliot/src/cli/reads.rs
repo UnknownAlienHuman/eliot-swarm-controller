@@ -841,6 +841,16 @@ pub(crate) fn print_doctor_table(response: &HarnessDoctorResponse) {
             check,
             entry.doc_section,
         );
+        if let Some(executable) = &entry.executable {
+            outln!("  executable: {}", executable.path);
+        }
+        if let Some(capabilities) = entry.launch_capabilities {
+            outln!(
+                "  adapter declares launch={}, resume={}",
+                yes_no(capabilities.launch),
+                yes_no(capabilities.resume),
+            );
+        }
         let checked_at = entry
             .checked_at
             .and_then(super::support::utc_datetime)

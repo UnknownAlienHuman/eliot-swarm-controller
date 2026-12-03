@@ -89,11 +89,16 @@ pub(super) fn is_route_selector_env_name(name: &str) -> bool {
 pub fn declaration() -> HarnessCapabilities {
     HarnessCapabilities {
         task_route_minimum: Some([0, 172, 0]),
+        launch_capabilities: Some(eliot_core::api::HarnessLaunchCapabilities {
+            launch: true,
+            resume: true,
+        }),
         task_route_capabilities: &[
             TaskRouteCapability::StartWithExplicitEnvironment,
             TaskRouteCapability::StructuredTurnCompletion,
             TaskRouteCapability::Stop,
             TaskRouteCapability::ReadSessionById,
+            TaskRouteCapability::ResumeSessionById,
         ],
         stream_failure_closes_input: true,
         legacy_pre_write_refusals: &[LegacyPreWriteRefusal::SendSourceGate {

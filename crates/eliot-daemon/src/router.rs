@@ -5681,6 +5681,10 @@ impl Router {
             harnesses.push(DoctorHarnessEntry {
                 harness: (*harness).to_owned(),
                 installed,
+                executable: serde_json::from_value(entry["executable"].clone()).ok(),
+                launch_capabilities: version
+                    .as_ref()
+                    .and(HarnessCapabilities::of(harness).launch_capabilities),
                 version,
                 check_outcome,
                 checked_version: checked.and_then(|row| row.checked_version.clone()),

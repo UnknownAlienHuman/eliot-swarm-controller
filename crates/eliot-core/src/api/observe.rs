@@ -386,6 +386,10 @@ pub struct DoctorHarnessEntry {
     pub installed: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub executable: Option<super::RouteExecutableIdentity>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launch_capabilities: Option<super::HarnessLaunchCapabilities>,
     pub check_outcome: HarnessCheckOutcome,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checked_version: Option<String>,

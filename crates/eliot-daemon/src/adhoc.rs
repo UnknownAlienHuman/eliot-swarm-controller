@@ -904,17 +904,25 @@ pub(crate) async fn profile_executable_version(
     let executable = executable.clone();
     let harness = harness.to_owned();
     blocking_discovery(deadline, move || {
-        let identity = || VersionKey::read(&executable.path, None).and_then(|key| key.identity());
-        if identity().as_ref() != Some(&executable) {
-            return Err(native_cmd_unavailable());
-        }
-        let version = resolved_reader_version(&executable.path, &harness, deadline)?;
-        if identity().as_ref() != Some(&executable) {
-            return Err(native_cmd_unavailable());
-        }
-        Ok(version)
+        executable_version(&executable, &harness, deadline)
     })
     .await?
+}
+
+fn executable_version(
+    executable: &core::api::RouteExecutableIdentity,
+    harness: &str,
+    deadline: Instant,
+) -> core::Result<Option<String>> {
+    let identity = || VersionKey::read(&executable.path, None).and_then(|key| key.identity());
+    if identity().as_ref() != Some(executable) {
+        return Err(native_cmd_unavailable());
+    }
+    let version = resolved_reader_version(&executable.path, harness, deadline)?;
+    if identity().as_ref() != Some(executable) {
+        return Err(native_cmd_unavailable());
+    }
+    Ok(version)
 }
 
 fn resolved_reader_version(
@@ -975,10 +983,15 @@ fn installation_error(harness: &str, error: core::Error) -> Value {
 /// Blocking inventory. A shared deadline limits each next native probe.
 pub(crate) fn harness_installation(harness: &str, deadline: Instant) -> Value {
     let read = || -> core::Result<Value> {
-        let discovered = discover_cmd_for_harness(harness, deadline)?;
-        let (cmd, version) =
-            verify_reader(discovered.as_deref().unwrap_or(harness), harness, deadline)?;
-        Ok(json!({"harness": harness, "installed": true, "cmd": cmd, "version": version}))
+        let cmd = resolved_profile_reader(harness, None, deadline)?;
+        let executable = VersionKey::read(&cmd, None)
+            .and_then(|key| key.identity())
+            .ok_or_else(native_cmd_unavailable)?;
+        let version = executable_version(&executable, harness, deadline)?;
+        Ok(
+            json!({"harness": harness, "installed": true, "cmd": cmd, "version": version,
+            "executable": executable}),
+        )
     };
     read().unwrap_or_else(|error| installation_error(harness, error))
 }
