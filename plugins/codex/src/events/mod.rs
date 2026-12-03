@@ -72,8 +72,11 @@ pub(crate) fn task_active_elapsed_ms(started_at: TaskClock, observed_at: TaskClo
 pub(crate) struct TaskFactState {
     started_at: TaskClock,
     turn_usage: Option<(NativeTokenUsageDelta, NativeTokenUsageDelta)>,
-    terminal: bool,
+    pub(crate) terminal: bool,
+    tools: BTreeMap<String, TaskClock>,
 }
+
+const MAX_ACTIVE_TASK_TOOLS: usize = 1_000;
 
 impl TaskFactState {
     pub(crate) fn new(started_at: TaskClock) -> Self {
@@ -81,7 +84,15 @@ impl TaskFactState {
             started_at,
             turn_usage: None,
             terminal: false,
+            tools: BTreeMap::new(),
         }
+    }
+
+    pub(crate) fn earliest_tool(&self) -> Option<(&str, TaskClock)> {
+        self.tools
+            .iter()
+            .min_by_key(|(_, started)| *started)
+            .map(|(id, started)| (id.as_str(), *started))
     }
 }
 
@@ -2729,6 +2740,18 @@ pub(crate) fn task_native_fact(
             let Some((item_id, item_type, _)) = tool_item(&notification.item) else {
                 return Ok(None);
             };
+            if !state.tools.contains_key(&item_id) {
+                if state.tools.len() >= MAX_ACTIVE_TASK_TOOLS {
+                    return Err(Error::new(
+                        ErrorCode::Busy,
+                        "Too many outstanding native Task tools",
+                    ));
+                }
+                let started = observed_at.ok_or_else(|| {
+                    Error::new(ErrorCode::Unknown, "Active Task tool clock is unavailable")
+                })?;
+                state.tools.insert(item_id.clone(), started);
+            }
             let mut data = json!({
                 "turn_id": expected_turn,
                 "item_id": item_id.clone(),
@@ -2754,6 +2777,7 @@ pub(crate) fn task_native_fact(
             let Some((item_id, item_type, native_status)) = tool_item(&raw_item) else {
                 return Ok(None);
             };
+            state.tools.remove(&item_id);
             let mut data = json!({
                 "turn_id": expected_turn,
                 "item_id": item_id.clone(),

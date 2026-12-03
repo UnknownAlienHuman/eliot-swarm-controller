@@ -11,7 +11,7 @@ use crate::platform;
 use eliot_core::{
     CommandScope, Error, ErrorCode, ProcessIdentity, Result, SecretPolicy,
     TaskAttemptInitialSendParams, TaskAttemptStartParams, TaskNativeSession, TaskRevisionAck,
-    TaskRevisionChangedParams, TaskSendConfig,
+    TaskRevisionChangedParams, TaskRuntimeDeadlines, TaskSendConfig,
     api::{RouteExecutableIdentity, RouteQualificationBinding},
 };
 use eliot_plugin::sync::LockExt;
@@ -25,6 +25,7 @@ use ulid::Ulid;
 pub(crate) struct TaskAttemptRuntime {
     /// Start/Resume operation id plus the frozen TaskAttempt fence.
     pub scope: CommandScope,
+    pub deadlines: TaskRuntimeDeadlines,
     pub qualification: RouteQualificationBinding,
     pub executable: RouteExecutableIdentity,
     /// The process profile accepted by route qualification.
@@ -761,6 +762,7 @@ impl PluginHost {
             .await?;
         let start_params = TaskAttemptStartParams {
             scope: request.scope.clone(),
+            deadlines: request.deadlines,
             profile: request.profile.clone(),
             workspace: request.workspace.to_string_lossy().into_owned(),
             target_environment: request.target_environment.clone(),

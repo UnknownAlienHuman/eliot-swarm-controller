@@ -414,19 +414,29 @@ impl CommitSink {
         Ok(ack)
     }
 
-    /// Commit a frozen Task batch through the same authenticated host sink.
-    pub async fn commit_task(
+    /// Persist a frozen Task batch independently of host availability.
+    pub async fn retain_task(
         &self,
         mut batch: eliot_core::TaskSourceBatch,
         journal: &journal::Journal,
-        deadline: Instant,
-    ) -> Result<BatchAck> {
+    ) -> Result<()> {
         self.check_batch_events(&mut batch.events)?;
-        let cursor = batch.cursor.clone();
         let digest = journal::digest(&batch_params(&batch)?)?;
-        let frame = journal
-            .source(journal::Batch::Task(batch.clone()), digest)
-            .await?;
+        journal.source(journal::Batch::Task(batch), digest).await?;
+        Ok(())
+    }
+
+    /// Publish a retained Task batch and advance the local receipt only after
+    /// an exact Store acknowledgement.
+    pub async fn publish_retained_task(
+        &self,
+        batch: eliot_core::TaskSourceBatch,
+        frame: u64,
+        digest: [u8; 32],
+        journal: &journal::Journal,
+        deadline: Instant,
+    ) -> Result<()> {
+        let cursor = batch.cursor.clone();
         let ack = self.put_batch(batch, deadline).await?;
         if ack.cursor != cursor
             || ack.first_seq < 0
@@ -435,11 +445,11 @@ impl CommitSink {
         {
             return Err(self.lost_ack());
         }
-        journal
-            .ack(frame, digest, &ack)
-            .await
-            .map_err(|_| self.lost_ack())?;
-        Ok(ack)
+        journal.ack(frame, digest, &ack).await
+    }
+
+    pub fn peer_retired(&self) -> bool {
+        *self.client.retired.borrow()
     }
 
     fn check_batch_events(&self, events: &mut [eliot_core::NativeEvent]) -> Result<()> {
