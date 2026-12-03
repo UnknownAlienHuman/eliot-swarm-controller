@@ -904,11 +904,11 @@ impl Router {
                         now_ms(),
                     )?;
                     self.publish_locked(&change.events);
-                    if scope.op_id.starts_with("edit-resume-")
-                        && store.task_runtime_intent(&scope)?.is_some_and(|start| {
-                            start.process_identity.is_some() && start.initial_turn_op_id.is_none()
-                        })
-                    {
+                    if store.task_runtime_intent(&scope)?.is_some_and(|start| {
+                        start.continuation.is_some()
+                            && start.process_identity.is_some()
+                            && start.initial_turn_op_id.is_none()
+                    }) {
                         TaskIntentWork::RecoverStart
                     } else {
                         TaskIntentWork::Readback
