@@ -315,6 +315,9 @@ pub(super) fn authorize_rpc_method(
         Role::MemoryInference => "Memory credentials grant inference methods only",
         _ if memory_only => "inference requires a Memory principal",
         Role::Swarm => "Swarm service principals cannot invoke RPC methods",
+        _ if operation.is_some_and(|op| op.principals == [Role::Attempt]) => {
+            "method requires an authenticated Task Attempt"
+        }
         Role::Agent
             if operation.is_some_and(|op| op.principals == [Role::Owner] && !op.mutates) =>
         {
