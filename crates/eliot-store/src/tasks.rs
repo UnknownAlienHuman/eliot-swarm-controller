@@ -18,6 +18,7 @@ pub struct TaskExport {
 }
 
 pub(super) const TASK_INFRA_FIXED_METHOD: &str = "task.infra_fixed";
+pub(super) const TASK_GATE_DECIDE: &str = "task.gate.decide";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -379,7 +380,7 @@ impl<'a> TaskAdmission<'a> {
         let kind = match method {
             "task.create" => "task.created",
             TASK_INFRA_FIXED_METHOD => TASK_INFRA_FIXED_METHOD,
-            super::task_integration::TASK_GATE_DECIDE => {
+            TASK_GATE_DECIDE => {
                 if payload.get("reject").is_some() {
                     "task.gate_rejected"
                 } else {
@@ -390,7 +391,7 @@ impl<'a> TaskAdmission<'a> {
             _ => "task.edited",
         };
         let mut event_data = json!(value);
-        if method == super::task_integration::TASK_GATE_DECIDE {
+        if method == TASK_GATE_DECIDE {
             event_data["gate_id"] = payload["gate_id"].clone();
             if let Some(reason) = payload.get("reject") {
                 event_data["reason"] = reason.clone();
@@ -1027,7 +1028,7 @@ impl Store {
                     secrets,
                     record.at,
                 ),
-                super::task_integration::TASK_GATE_DECIDE => self.decide_task_gate(
+                TASK_GATE_DECIDE => self.decide_task_gate(
                     "owner",
                     &decode_control_payload(&record)?,
                     secrets,

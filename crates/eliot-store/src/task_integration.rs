@@ -2,7 +2,6 @@
 
 mod merge_gate;
 
-pub(super) use merge_gate::TASK_GATE_DECIDE;
 pub(crate) use merge_gate::task_gate_on;
 use merge_gate::{
     MERGE_HOLD, OwnerGateAdmission, admit_owner_gate_tx, supersede_gate_tx, workflow_asks_owner,

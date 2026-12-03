@@ -2,14 +2,13 @@
 
 use super::*;
 use crate::task_attempts::{persist_task_execution_transition_tx, task_held_resume_on};
-use crate::tasks::set_task_merge_gate_tx;
+use crate::tasks::{TASK_GATE_DECIDE, set_task_merge_gate_tx};
 use eliot_core::api::{
     TaskGateDecisionRequest, TaskGateGetResponse, TaskGateState, TaskGateSubject, TaskGateView,
     TaskMutationResponse,
 };
 
 pub(super) const MERGE_HOLD: &str = "gate:merge";
-pub(crate) const TASK_GATE_DECIDE: &str = "task.gate.decide";
 
 #[derive(Serialize, Deserialize)]
 pub(super) struct MergeGate {
