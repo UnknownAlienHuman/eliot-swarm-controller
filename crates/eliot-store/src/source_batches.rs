@@ -384,7 +384,433 @@ pub(super) fn provider_response_route_event_tx(
     .map(Some)
 }
 
+const TASK_RUNTIME_SOURCE: &str = "runtime";
+
+struct TaskSourceIntent {
+    scope_json: String,
+    source_state: String,
+    source_cursor: Option<String>,
+    source_last_batch_id: Option<String>,
+    source_last_batch_digest: Option<Vec<u8>>,
+    source_last_batch_first_seq: Option<i64>,
+    source_last_batch_last_seq: Option<i64>,
+}
+
+fn task_start_intent(
+    connection: &Connection,
+    runtime: &core::CommandScope,
+) -> Result<TaskSourceIntent> {
+    let scope_json = encode_json(runtime)?;
+    connection
+        .query_row(
+            "SELECT scope_json,source_state,source_cursor,
+                    source_last_batch_id,source_last_batch_digest,
+                    source_last_batch_first_seq,source_last_batch_last_seq
+             FROM task_runtime_intents
+             WHERE op_id=?1 AND task_id=?2 AND rev=?3 AND gen=?4 AND attempt_id=?5
+               AND kind='start'",
+            params![
+                runtime.op_id,
+                runtime.task,
+                runtime.rev,
+                runtime.r#gen,
+                runtime.attempt_id
+            ],
+            |row| {
+                Ok(TaskSourceIntent {
+                    scope_json: row.get(0)?,
+                    source_state: row.get(1)?,
+                    source_cursor: row.get(2)?,
+                    source_last_batch_id: row.get(3)?,
+                    source_last_batch_digest: row.get(4)?,
+                    source_last_batch_first_seq: row.get(5)?,
+                    source_last_batch_last_seq: row.get(6)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(sql_error)?
+        .filter(|intent: &TaskSourceIntent| intent.scope_json == scope_json)
+        .ok_or_else(|| {
+            Error::new(
+                ErrorCode::NotFound,
+                "Task runtime start intent was not found for its frozen scope",
+            )
+        })
+}
+
+fn require_task_source_scope(
+    connection: &Connection,
+    runtime: &core::CommandScope,
+    batch: &core::CommandScope,
+) -> Result<()> {
+    if batch == runtime {
+        return Ok(());
+    }
+    let issue_matches: bool = connection
+        .query_row(
+            "SELECT EXISTS(
+                 SELECT 1 FROM task_runtime_intents
+                 WHERE op_id=?1 AND kind='revision_changed' AND state='applied'
+                   AND source_runtime_id=?2 AND scope_json=?3
+             )",
+            params![batch.op_id, runtime.op_id, encode_json(batch)?],
+            |row| row.get(0),
+        )
+        .map_err(sql_error)?;
+    if !issue_matches {
+        return Err(Error::new(
+            ErrorCode::SourceIntegrity,
+            "Task native facts are not bound to a recorded start or revision intent",
+        ));
+    }
+    Ok(())
+}
+
+struct RetainedTaskEvent {
+    seq: i64,
+    kind: String,
+    cursor: Option<String>,
+    digest: Option<Vec<u8>>,
+    rev: i64,
+}
+
+fn replay_task_batch(
+    connection: &Transaction<'_>,
+    runtime: &core::CommandScope,
+    scope: &core::CommandScope,
+    cursor: Option<&str>,
+    events: &[NativeEvent],
+    payload_digests: &[Vec<u8>],
+    refused: &[usize],
+) -> Result<Option<BatchAck>> {
+    let mut sequences = Vec::with_capacity(events.len());
+    for (index, event) in events.iter().enumerate() {
+        let retained: Option<RetainedTaskEvent> = connection
+            .query_row(
+                "SELECT seq,kind,cursor,payload_digest,task_rev FROM events
+                 WHERE task_id=?1 AND task_gen=?2 AND attempt_id=?3
+                   AND runtime_id=?4 AND native_id=?5",
+                params![
+                    runtime.task,
+                    runtime.r#gen,
+                    runtime.attempt_id,
+                    runtime.op_id,
+                    event.native_id,
+                ],
+                |row| {
+                    Ok(RetainedTaskEvent {
+                        seq: row.get(0)?,
+                        kind: row.get(1)?,
+                        cursor: row.get(2)?,
+                        digest: row.get(3)?,
+                        rev: row.get(4)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(sql_error)?;
+        let Some(retained) = retained else {
+            return Ok(None);
+        };
+        if retained.kind != event.kind
+            || retained.rev != scope.rev
+            || retained.digest.as_deref() != Some(payload_digests[index].as_slice())
+        {
+            return Err(Error::new(
+                ErrorCode::SourceIntegrity,
+                "Task native id was reused with different content or scope",
+            ));
+        }
+        if index + 1 == events.len() && retained.cursor.as_deref() != cursor {
+            return Err(Error::new(
+                ErrorCode::SourceIntegrity,
+                "Task native batch cursor does not match its retained event",
+            ));
+        }
+        sequences.push(retained.seq);
+    }
+    let Some(first_seq) = sequences.iter().copied().min() else {
+        return Ok(None);
+    };
+    let last_seq = sequences.iter().copied().max().unwrap_or(first_seq);
+    Ok(Some(BatchAck {
+        first_seq,
+        last_seq,
+        cursor: cursor.map(ToOwned::to_owned),
+        dropped_unclassified: 0,
+        refused_native_fields: refused.to_owned(),
+        permission_refusal: None,
+        native_wake_cancel: None,
+    }))
+}
+
+fn is_late_task_fact(kind: &str) -> bool {
+    matches!(kind, "turn.completed" | "tool.completed" | "session.usage")
+}
+
+fn task_batch_ack(
+    intent: &TaskSourceIntent,
+    cursor: Option<String>,
+    refused_native_fields: Vec<usize>,
+) -> Result<BatchAck> {
+    Ok(BatchAck {
+        first_seq: intent.source_last_batch_first_seq.ok_or_else(|| {
+            Error::new(
+                ErrorCode::Internal,
+                "Task source batch receipt is missing its first sequence",
+            )
+        })?,
+        last_seq: intent.source_last_batch_last_seq.ok_or_else(|| {
+            Error::new(
+                ErrorCode::Internal,
+                "Task source batch receipt is missing its last sequence",
+            )
+        })?,
+        cursor,
+        dropped_unclassified: 0,
+        refused_native_fields,
+        permission_refusal: None,
+        native_wake_cancel: None,
+    })
+}
+
 impl Store {
+    /// Commit native facts from an authenticated Task runtime. Only source
+    /// receipt state and immutable Event rows are changed here. Task reducer
+    /// transitions remain owned by task_attempts and its callers.
+    pub fn put_task_batch(
+        &mut self,
+        runtime: &core::CommandScope,
+        batch: core::TaskSourceBatch,
+        exact_secrets: &[String],
+        now: i64,
+    ) -> Result<Change<BatchAck>> {
+        runtime.validate()?;
+        batch.scope.validate()?;
+        if now < 0 {
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "invalid native fact timestamp",
+            ));
+        }
+        if batch.scope.task != runtime.task
+            || batch.scope.r#gen != runtime.r#gen
+            || batch.scope.attempt_id != runtime.attempt_id
+        {
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "Task source batch does not match its runtime scope",
+            ));
+        }
+        self.ensure_writer_healthy()?;
+        let result = self.put_task_batch_inner(runtime, batch, exact_secrets, now);
+        self.fault_on_persistence_error(&result);
+        result
+    }
+
+    fn put_task_batch_inner(
+        &mut self,
+        runtime: &core::CommandScope,
+        batch: core::TaskSourceBatch,
+        exact_secrets: &[String],
+        now: i64,
+    ) -> Result<Change<BatchAck>> {
+        require_nonempty(&batch.batch_id, "batch_id")?;
+        if batch.events.is_empty() {
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "Task native batch must contain an event",
+            ));
+        }
+        if batch.events.len() > MAX_PAGE_ENTRIES {
+            return Err(Error::new(
+                ErrorCode::FrameTooLarge,
+                "Task native batch exceeds 1,000 events",
+            ));
+        }
+
+        // Reuse the mature source-boundary redaction and refusal rules. The
+        // Task source has no Agent id, so the task id is used only as a
+        // bounded, non-persisted preparation binding.
+        let prepared = PreparedSourceBatch::new(
+            SourceBatch {
+                batch_id: batch.batch_id.clone(),
+                agent_id: runtime.task.clone(),
+                generation: runtime.r#gen,
+                source: TASK_RUNTIME_SOURCE.to_owned(),
+                events: batch.events,
+                cursor: batch.cursor,
+            },
+            exact_secrets,
+        )?;
+        let safe_batch = prepared.as_batch();
+        if encode_json(safe_batch)?.len() > core::limits::MAX_SOURCE_BATCH_BYTES {
+            return Err(Error::new(
+                ErrorCode::FrameTooLarge,
+                "Task native batch exceeds 900 KiB",
+            ));
+        }
+        let refused = prepared.refused.clone();
+        let events = &safe_batch.events;
+        let replay_payload = Value::Array(
+            events
+                .iter()
+                .map(NativeEvent::semantic_value)
+                .collect::<Vec<_>>(),
+        );
+        let batch_digest =
+            canonical::digest(&json!({"scope": batch.scope, "events": replay_payload}))?;
+        let event_payload_digests = events
+            .iter()
+            .map(|event| {
+                canonical::digest(&json!({"scope": batch.scope, "event": event.semantic_value()}))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let mut ids = HashSet::with_capacity(events.len());
+        for (index, event) in events.iter().enumerate() {
+            if refused.binary_search(&index).is_ok() {
+                continue;
+            }
+            require_nonempty(&event.kind, "event kind")?;
+            require_nonempty(&event.native_id, "native_id")?;
+            if !ids.insert(event.native_id.as_str()) {
+                return Err(Error::new(
+                    ErrorCode::SourceIntegrity,
+                    "Task native id occurs more than once in the batch",
+                ));
+            }
+            if encode_json(&event.data)?.len() > MAX_EVENT_BYTES {
+                return Err(Error::new(
+                    ErrorCode::FrameTooLarge,
+                    format!("event {} data exceeds 64 KiB", event.native_id),
+                ));
+            }
+        }
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(sql_error)?;
+        let intent = task_start_intent(&tx, runtime)?;
+        if intent.source_state != "open" {
+            return Err(Error::new(
+                ErrorCode::SourceIntegrity,
+                "Task source was not opened before native facts",
+            ));
+        }
+        require_task_source_scope(&tx, runtime, &batch.scope)?;
+        let current = match super::task_attempts::require_current_task_scope_on(&tx, &batch.scope) {
+            Ok(()) => {
+                super::task_attempts::task_source_runtime_on(&tx, &batch.scope)?.as_ref()
+                    == Some(runtime)
+            }
+            Err(error)
+                if matches!(
+                    error.code,
+                    ErrorCode::StaleRevision | ErrorCode::StaleGeneration
+                ) =>
+            {
+                false
+            }
+            Err(error) => return Err(error),
+        };
+        if intent.source_last_batch_id.as_deref() == Some(batch.batch_id.as_str()) {
+            if intent.source_cursor == safe_batch.cursor
+                && intent
+                    .source_last_batch_digest
+                    .as_deref()
+                    .is_some_and(|digest| digest == batch_digest.as_slice())
+            {
+                let ack = task_batch_ack(&intent, safe_batch.cursor.clone(), refused)?;
+                commit_transaction(tx, &self.write_faulted)?;
+                return Ok(Change {
+                    value: ack,
+                    events: Vec::new(),
+                });
+            }
+            return Err(Error::new(
+                ErrorCode::SourceIntegrity,
+                "Task batch id was reused with different content or cursor",
+            ));
+        }
+
+        if let Some(ack) = replay_task_batch(
+            &tx,
+            runtime,
+            &batch.scope,
+            safe_batch.cursor.as_deref(),
+            events,
+            &event_payload_digests,
+            &refused,
+        )? {
+            commit_transaction(tx, &self.write_faulted)?;
+            return Ok(Change {
+                value: ack,
+                events: Vec::new(),
+            });
+        }
+
+        let stale = !current;
+        let mut committed = Vec::new();
+        for (index, event) in events.iter().enumerate() {
+            if refused.binary_search(&index).is_err() && stale && !is_late_task_fact(&event.kind) {
+                continue;
+            }
+            let family = if refused.binary_search(&index).is_ok() {
+                "source"
+            } else {
+                family_for_kind(&event.kind)?
+            };
+            let cursor = (index + 1 == events.len())
+                .then_some(safe_batch.cursor.as_deref())
+                .flatten();
+            let stored = insert_task_native_event(
+                &tx,
+                EventInsert {
+                    ts: event.ts.unwrap_or(now),
+                    kind: &event.kind,
+                    family: Some(family),
+                    agent: None,
+                    generation: Some(runtime.r#gen),
+                    source: TASK_RUNTIME_SOURCE,
+                    native_id: Some(&event.native_id),
+                    cursor,
+                    payload_digest: Some(&event_payload_digests[index]),
+                    subject: None,
+                    cause: None,
+                    data: event.data.clone(),
+                },
+                &batch.scope,
+                &runtime.op_id,
+                !stale,
+            )?;
+            committed.push(stored);
+        }
+        let first_seq = committed.first().map_or(0, |event| event.seq);
+        let last_seq = committed.last().map_or(0, |event| event.seq);
+        let ack = BatchAck {
+            first_seq,
+            last_seq,
+            cursor: safe_batch.cursor.clone(),
+            dropped_unclassified: 0,
+            refused_native_fields: refused,
+            permission_refusal: None,
+            native_wake_cancel: None,
+        };
+        super::task_attempts::record_task_source_cursor_tx(
+            &tx,
+            runtime,
+            &ack,
+            &batch.batch_id,
+            &batch_digest,
+        )?;
+        commit_transaction(tx, &self.write_faulted)?;
+        Ok(Change {
+            value: ack,
+            events: committed,
+        })
+    }
+
     /// Project the current stream gate without changing native turn state.
     pub fn agent_input_state(&self, agent: &Agent) -> Result<AgentState> {
         self.input_state(

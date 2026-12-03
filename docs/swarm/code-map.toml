@@ -29,7 +29,7 @@ take = "Reduce Task claim, edit, launch, expiry and stop from Store facts while 
 why = "Task lifecycle decisions are deterministic and run inside Store admission without IO."
 src = "checked"
 edits = [
-  { stage = 3, what = "Keep immutable ExecutionScope and per-effect CommandScope fences. Extend the reducer and admission event surface for completion, counters, holds and auxiliary roles; a late receipt settles only its original effect.", refs = ["crates/eliot-core/src/task_execution.rs:13-101", "crates/eliot-core/src/task_execution.rs:107-159", "crates/eliot-core/src/task_execution.rs:202-263", "crates/eliot-core/src/task_execution.rs:465", "crates/eliot-core/src/task_execution.rs:1014-1064"], symbols = ["validate_current_attempt", "validate_current_attempt_owner"] },
+  { stage = 3, what = "Bind Task submission and native source batch inputs to CommandScope. Extend the reducer and admission event surface for completion, counters, holds and auxiliary roles; a late receipt settles only its original effect.", refs = ["crates/eliot-core/src/task_execution.rs:13-101", "crates/eliot-core/src/task_execution.rs:107-159", "crates/eliot-core/src/task_execution.rs:202-263", "crates/eliot-core/src/task_execution.rs:465", "crates/eliot-core/src/task_execution.rs:1014-1064"], symbols = ["TaskFactRequest", "TaskSourceBatch", "validate_current_attempt", "validate_current_attempt_owner"] },
   { stage = 3, what = "Reuse single-owner claim and stale edit/start/stop behavior while adding Task result, role and durable budget transitions.", refs = ["crates/eliot-core/src/task_execution.rs:478-550", "crates/eliot-core/src/task_execution.rs:625-736", "crates/eliot-core/src/task_execution.rs:795-897"] },
   { stage = 4, what = "Extend the Stage 3 reducer and its scoped event admission to freeze Candidates, fence review Verdicts, and decide queue, integration and deferred-owner transitions. The Store Task owner applies the results with receipts and intents.", refs = ["crates/eliot-core/src/task_execution.rs:216", "crates/eliot-core/src/task_execution.rs:465", "crates/eliot-core/src/task_execution.rs:1040", "crates/eliot-core/src/task_execution.rs:1053", "crates/eliot-store/src/tasks.rs:866"], symbols = ["TaskExecutionEvent", "validate_current_attempt"] },
 ]
@@ -42,6 +42,7 @@ target = "runtime.md"
 take = "Share typed Task startup parameters and revision acknowledgments alongside the Agent startup contract."
 why = "A scoped startup can record native session custody before sending the first Task business input."
 src = "checked"
+edits = [{ stage = 3, what = "Deliver the revision-bound Task credential and data directory binding in the private startup frame.", symbols = ["TaskAttemptStartParams"] }]
 
 [[entry]]
 path = "crates/eliot-daemon/src/plugin_host/host/task_runtime.rs"
@@ -52,7 +53,7 @@ take = "Use the plugin host for Task Attempt startup, scoped receipts and exact 
 why = "Durable Attempt identity lets the existing host dispatch Task effects while the Store owns Task state."
 src = "checked"
 edits = [
-  { stage = 3, what = "Bind Task business RPC and native event source to the immutable Attempt before the first turn. Route authenticated facts to the Store with their frozen revision, using the existing start/revision/readback and stop boundaries.", refs = ["crates/eliot-daemon/src/plugin_host/host/task_runtime.rs:72", "crates/eliot-daemon/src/plugin_host/host/task_runtime.rs:129", "crates/eliot-daemon/src/plugin_host/host/task_runtime.rs:239", "crates/eliot-daemon/src/plugin_host/host/task_runtime.rs:373", "crates/eliot-daemon/src/plugin_host/host/task_runtime.rs:453-507", "crates/eliot-daemon/src/plugin_host/host/task_runtime.rs:633-690", "crates/eliot-daemon/src/plugin_host/host/task_runtime.rs:710"], symbols = ["start_task_process", "read_live_task_start"] },
+  { stage = 3, what = "Issue and rotate the Task credential, open the committed native source before the first turn, and replay its pending fact by the original Runtime identity.", refs = ["crates/eliot-daemon/src/plugin_host/host/task_runtime.rs:72", "crates/eliot-daemon/src/plugin_host/host/task_runtime.rs:129", "crates/eliot-daemon/src/plugin_host/host/task_runtime.rs:239", "crates/eliot-daemon/src/plugin_host/host/task_runtime.rs:373", "crates/eliot-daemon/src/plugin_host/host/task_runtime.rs:453-507", "crates/eliot-daemon/src/plugin_host/host/task_runtime.rs:633-690", "crates/eliot-daemon/src/plugin_host/host/task_runtime.rs:710"], symbols = ["start_task_process", "issue_task_credential", "recover_task_pending_source"] },
 ]
 
 [[entry]]
