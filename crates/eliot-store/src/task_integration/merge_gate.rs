@@ -157,6 +157,17 @@ impl Store {
                 })
             },
         )
+        .map_err(|mut error| {
+            // A stale subject here has rolled back the decision transaction.
+            // Keep publication readback errors outside this classification.
+            if error.code == ErrorCode::StaleSubject {
+                error.code = ErrorCode::Conflict;
+                if error.failure_where.is_none() {
+                    return error.with_where("task.gate.basis");
+                }
+            }
+            error
+        })
     }
 }
 
