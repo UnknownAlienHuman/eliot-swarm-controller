@@ -1293,7 +1293,7 @@ pub(crate) async fn open_pinned_reader(
 /// Spawn and initialize a metadata reader before any caller can issue a
 /// configuration, thread, or session request. A startup failure is definite
 /// only after the reader is reaped and its complete output is drained.
-async fn start_initialized_reader(
+pub(crate) async fn start_initialized_reader(
     launch: NativeLaunch,
     metadata_secrets: &[String],
     diagnostic_secrets: &[String],
