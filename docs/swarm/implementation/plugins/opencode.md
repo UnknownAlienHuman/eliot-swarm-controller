@@ -40,6 +40,6 @@
 
 **Зависит от.** [README.md](README.md), [runtime.md](../runtime.md), [automata.md](../automata.md), [hooks.md](../hooks.md), [routing.md](../routing.md).
 
-**Этапы.** [Этап 6: Runtime агента и служба ОС](../../backlog.md#этап-6-runtime-агента-и-служба-ос); [этап 8: хуки](../../backlog.md#этап-8-хуки).
+**Этапы.** [Stage 6](../../backlog.md#этап-6-runtime-агента-и-служба-ос) uses OpenCode as the second adapter and reuses its bounded prompt, interrupt and retained-session readback. Qualification covers each ExecutionScope on the installed version. [Stage 8](../../backlog.md#этап-8-хуки) covers hooks.
 
-**Донор:** текущие локальные API mapping и SSE живут в plugins/opencode/src/{host.rs,native/client.rs,native/requests.rs,native/server.rs,native/sse.rs,native/eliot-context.ts}. Переносить проверенные transport/receipt механизмы после сверки установленной схемы. Внутренние TypeScript-модули upstream OpenCode не являются файлами этого репозитория или стабильным публичным контрактом; server restart recovery требует отдельной квалификации.
+**Донор:** текущие локальные API mapping и SSE живут в plugins/opencode/src/{host.rs,native/client.rs,native/requests.rs,native/server.rs,native/sse.rs,native/eliot-context.ts}. Переносить проверенные transport/receipt механизмы после сверки установленной схемы. Внутренние TypeScript-модули upstream OpenCode не являются файлами этого репозитория или стабильным публичным контрактом; server restart recovery требует отдельной квалификации. Stage 6 source anchors at the opening base are `plugins/opencode/src/host.rs:1744`, `plugins/opencode/src/host.rs:1918`, `plugins/opencode/src/native/client.rs:590`, `plugins/opencode/src/native/client.rs:647`.

@@ -6,7 +6,7 @@
 
 **Вход.** NDJSON по stdio от runtime-host: describe, start, send, cancel, status; события от продукта; конфигурация закреплённого продукта и версии.
 
-**Выход.** Описание возможностей; ответы и события с тем же task/rev/gen/attempt_id fencing context и op_id принятой команды; пачка событий, подтверждаемая только после COMMIT в Store; delivery.applied или delivery.unknown; error {scope, class, retry_after, structured, effect}.
+**Выход.** Capabilities plus results and events bound to the original ExecutionScope and command op_id. Task receipts carry the frozen revision fence. Ordinary Agent receipts carry the original generation. Store ACK covers the committed source cursor and digest. Delivery reports applied or unknown and errors carry the independent effect outcome.
 
 **Статус проверки.** Целевой общий протокол; подтверждения и кадры берутся из runtime/core контрактов. Приёмка конкретных capability — только на закреплённом плагине и версии; настоящие адаптеры квалифицируются по этапам.
 
@@ -58,4 +58,4 @@
 
 **Этапы.** Развёртывание конкретного адаптера описывается в [backlog.md](../../backlog.md); этот файл задаёт только общий контракт.
 
-**Донор:** текущая общая реализация и её вызывающие сверяются по crates/eliot-plugin/src/{peer.rs,native_transport.rs,event_buffer.rs,retry.rs}, crates/eliot-daemon/src/plugin_host/host.rs, plugins/{codex,claude,opencode,antigravity,muse}/src/; только для извлечения общего Peer, буфера ранних событий, lifecycle и адаптерных различий.
+**Донор:** текущая общая реализация и её вызывающие сверяются по crates/eliot-plugin/src/{peer.rs,native_transport.rs,event_buffer.rs,retry.rs}, crates/eliot-daemon/src/plugin_host/host.rs, plugins/{codex,claude,opencode,antigravity,muse}/src/; только для извлечения общего Peer, буфера ранних событий, lifecycle и адаптерных различий. Stage 6 source anchors at the opening base are `crates/eliot-core/src/agent_start.rs:12`, `crates/eliot-core/src/agent_start.rs:156`, `crates/eliot-store/src/source_batches.rs:582`, `crates/eliot-store/src/source_batches.rs:1475`.
