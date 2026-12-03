@@ -1512,7 +1512,7 @@ fn verify_publication_target(
         || transport.source_ref != "refs/heads/main"
         || hardened != transport.hardened.as_ref().map(|binding| &binding.policy)
         || (hardened.is_some()
-            && publication.and_then(|publication| publication.github_cli.as_ref())
+            && publication.github_cli.as_ref()
                 != transport.hardened.as_ref().map(|binding| &binding.cli))
         || git
             .and_then(|git| git.credential_helper)
