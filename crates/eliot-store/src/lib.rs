@@ -391,7 +391,7 @@ pub use task_attempts::{
     TaskIntentWork, TaskRuntimeIntent, TaskStopProof, TaskTurnCapture, TaskWorkspaceCustody,
     TaskWorkspaceCustodyRow,
 };
-pub use tasks::{TaskExport, TaskExportNotice};
+pub use tasks::{TaskAggregateReview, TaskExport, TaskExportNotice};
 mod work_truth;
 pub use work_truth::{
     CheckpointRestoreAdmission, CheckpointRestoreIntent, CheckpointRestoreWriterObservation,

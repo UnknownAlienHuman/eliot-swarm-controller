@@ -7,7 +7,7 @@ use eliot_core::{RouteQuotaStatus, RouteSkip, RouteSkipReason, RoutingDecision};
 
 /// A qualified route candidate for an auxiliary Task role.  Capacity, Holds,
 /// and the final admission transaction deliberately remain Store concerns.
-pub(crate) struct TaskAnalysisRouteCandidate {
+pub(crate) struct IndependentTaskRouteCandidate {
     pub(crate) definition: RouteDefinition,
     pub(crate) binding: eliot_core::AcceptedRouteBinding,
     pub(crate) qualification: RouteQualificationBinding,
@@ -177,15 +177,15 @@ impl RoutePreflight {
 }
 
 impl Router {
-    /// Enumerate qualified analyst routes in the contract's deterministic
+    /// Enumerate qualified reviewer and analyst routes in deterministic
     /// independence order.  This is discovery only: the Store must recheck
     /// the frozen binding, Holds, and capacity when admitting the Attempt.
-    pub(crate) async fn qualified_task_analysis_routes(
+    pub(crate) async fn qualified_independent_task_routes(
         &self,
         project_id: &str,
         executor: &eliot_core::AcceptedRouteBinding,
         executor_family: Option<&str>,
-    ) -> Result<Vec<TaskAnalysisRouteCandidate>> {
+    ) -> Result<Vec<IndependentTaskRouteCandidate>> {
         if project_id.is_empty() {
             return Ok(Vec::new());
         }
@@ -226,7 +226,7 @@ impl Router {
                 continue;
             }
             let target = &qualification.target;
-            candidates.push(TaskAnalysisRouteCandidate {
+            candidates.push(IndependentTaskRouteCandidate {
                 definition: route,
                 binding: eliot_core::AcceptedRouteBinding {
                     route_id: target.route_id.clone(),

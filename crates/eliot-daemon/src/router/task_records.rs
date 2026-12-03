@@ -349,9 +349,14 @@ impl Router {
         let workspace = self
             .inner
             .workspaces
-            .inspect_task_workspace_result(scope, &input, false)
+            .inspect_task_workspace_result(
+                scope,
+                eliot_core::AttemptRole::Executor,
+                &input,
+                submission.request.no_change,
+            )
             .await?;
-        if workspace.paths.is_empty() {
+        if !submission.request.no_change && workspace.paths.is_empty() {
             return Ok(TaskDoneObservation::MissingChange);
         }
         let project = crate::config::load_project_registration_config(&self.inner.data_root)?
@@ -369,6 +374,14 @@ impl Router {
             project.policy.as_ref(),
         )
         .map(|finding| self.secret_policy_snapshot().redact_text(&finding));
+        if submission.request.no_change
+            && workspace.commit != input.base_oid
+            && verification_rejection.is_none()
+        {
+            return Ok(TaskDoneObservation::Unavailable(
+                "No-change review requires the Workspace at its frozen base commit.".to_owned(),
+            ));
+        }
         Ok(TaskDoneObservation::Change {
             base: input.base_oid,
             detector_fingerprint: crate::git_monitor::clean_task_turn_fingerprint(&workspace.tree),
@@ -393,31 +406,36 @@ impl Router {
             self.publish_locked(&events);
             return Ok(());
         }
-        let TaskResult::Change {
-            scope,
-            base,
-            tree,
-            commit,
-            ..
-        } = &work.result
-        else {
-            return Err(Error::new(
-                ErrorCode::SourceIntegrity,
-                "Task check has no frozen change",
-            ));
-        };
-        let input = self.inner.store.lock().await.task_result_workspace(scope)?;
-        if input.base_oid != *base {
-            return Err(Error::new(
-                ErrorCode::IdentityChanged,
-                "Task scan Workspace base changed",
-            ));
-        }
-        let Some(scan) = self
-            .ensure_task_secret_scan(scope, &input, tree, commit, shutdown.clone())
-            .await?
-        else {
-            return Ok(());
+        let (base, scan) = match &work.result {
+            TaskResult::Change {
+                scope,
+                base,
+                tree,
+                commit,
+                ..
+            } => {
+                let input = self.inner.store.lock().await.task_result_workspace(scope)?;
+                if input.base_oid != *base {
+                    return Err(Error::new(
+                        ErrorCode::IdentityChanged,
+                        "Task scan Workspace base changed",
+                    ));
+                }
+                let Some(scan) = self
+                    .ensure_task_secret_scan(scope, &input, tree, commit, shutdown.clone())
+                    .await?
+                else {
+                    return Ok(());
+                };
+                (base, Some(scan))
+            }
+            TaskResult::NoChange { base_oid, .. } => (base_oid, None),
+            TaskResult::Report { .. } => {
+                return Err(Error::new(
+                    ErrorCode::SourceIntegrity,
+                    "A report has no CheckRun",
+                ));
+            }
         };
         let completed = match &mut work.step {
             TaskCheckStep::Empty | TaskCheckStep::Rejected(_) | TaskCheckStep::Missing(_) => None,
@@ -451,7 +469,7 @@ impl Router {
             }
         };
         let mut store = self.inner.store.lock().await;
-        let events = store.settle_task_check(task_id, completed, Some(&scan), now_ms())?;
+        let events = store.settle_task_check(task_id, completed, scan.as_ref(), now_ms())?;
         self.publish_locked(&events);
         Ok(())
     }
@@ -529,25 +547,38 @@ impl Router {
                 "The Task check command contains a known credential",
             ));
         }
-        let TaskResult::Change {
-            scope,
-            base,
-            tree,
-            commit,
-            ..
-        } = result
-        else {
-            return Err(Error::new(
-                ErrorCode::SourceIntegrity,
-                "A project check requires a frozen change",
-            ));
+        let (scope, base, tree, commit) = match result {
+            TaskResult::Change {
+                scope,
+                base,
+                tree,
+                commit,
+                ..
+            } => (scope, base, tree, commit),
+            TaskResult::NoChange {
+                scope,
+                base_oid,
+                tree,
+                ..
+            } => (scope, base_oid, tree, base_oid),
+            TaskResult::Report { .. } => {
+                return Err(Error::new(
+                    ErrorCode::SourceIntegrity,
+                    "A report has no CheckRun",
+                ));
+            }
         };
         let input = self.inner.store.lock().await.task_result_workspace(scope)?;
         let verify = || async {
             let actual = self
                 .inner
                 .workspaces
-                .inspect_task_workspace_result(scope, &input, true)
+                .inspect_task_workspace_result(
+                    scope,
+                    eliot_core::AttemptRole::Executor,
+                    &input,
+                    true,
+                )
                 .await?;
             if &actual.commit != commit || &actual.tree != tree || &input.base_oid != base {
                 return Err(Error::new(

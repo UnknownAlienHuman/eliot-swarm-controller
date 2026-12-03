@@ -12,12 +12,13 @@ impl WorkspaceManager {
     pub(crate) async fn inspect_task_workspace_result(
         &self,
         scope: &CommandScope,
+        role: eliot_core::AttemptRole,
         input: &WorkspacePreparationInput,
         require_clean: bool,
     ) -> Result<TaskWorkspaceResult> {
         use crate::git_monitor::GitProbe;
 
-        let branch = format!("swarm/{}-g{}", scope.task, scope.r#gen);
+        let branch = scope.workspace_branch(role);
         let expected = self.inner.data_root.join("worktrees").join(&branch);
         if input.requested_branch != branch
             || expected.to_str().is_none_or(|path| {
