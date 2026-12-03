@@ -1,6 +1,6 @@
 use super::{
     args::{TaskArgs, TaskCommand, TaskDoneArgs, TaskFactArgs},
-    support::{load_text, mutate_and_print, mutation_id, print_value, read_and_print, Failure},
+    support::{Failure, load_text, mutate_and_print, mutation_id, print_value, read_and_print},
 };
 use eliot_core::api::{
     TaskBudgetApproveRequest, TaskBudgetGetRequest, TaskBudgetView, TaskCancelRequest,

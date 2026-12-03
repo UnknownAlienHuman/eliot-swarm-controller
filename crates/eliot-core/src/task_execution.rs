@@ -445,6 +445,9 @@ pub enum TaskExecutionEvent {
         resume: Option<(CommandScope, TaskCheckContinuation)>,
     },
     IntegrationStarted,
+    MergeGateRejected {
+        resume: Option<(TaskAttempt, TaskCheckContinuation)>,
+    },
     IntegrationSettled {
         outcome: IntegrationTaskOutcome,
     },
@@ -943,6 +946,20 @@ pub fn reduce_task_execution(
     match event {
         TaskExecutionEvent::IntegrationStarted => {
             INTEGRATION_START.apply_task(&mut state)?;
+        }
+        TaskExecutionEvent::MergeGateRejected { resume } => {
+            if state.status != TaskStatus::Held
+                || state.held_reason.as_deref() != Some("gate:merge")
+            {
+                return Err(invalid_transition("Task has no pending merge Gate"));
+            }
+            state.held_reason = None;
+            if let Some((executor, continuation)) = resume {
+                resume_rejected_executor(&mut state, &mut intents, executor, continuation)?;
+            } else {
+                state.status = TaskStatus::Ready;
+                state.current_attempt = None;
+            }
         }
         TaskExecutionEvent::IntegrationSettled { outcome } => {
             let reconciling = state.status == TaskStatus::Held
@@ -1762,24 +1779,7 @@ pub fn reduce_task_execution(
                 state.status = TaskStatus::Held;
                 state.held_reason = Some("children".to_owned());
             } else if let Some((executor, continuation)) = resume {
-                if executor.role != AttemptRole::Executor
-                    || executor.task != state.task_id
-                    || executor.r#gen != state.r#gen
-                    || executor.authorized_rev != state.rev
-                    || executor.status != AttemptStatus::Parked
-                {
-                    return Err(invalid_transition(
-                        "review continuation requires the parked executor",
-                    ));
-                }
-                let executor_scope = stop_scope(executor, continuation.op_id.clone())?;
-                state.current_attempt = Some(executor.clone());
-                state.status = TaskStatus::Running;
-                intents.push(check_continuation(
-                    &mut state,
-                    &executor_scope,
-                    continuation,
-                )?);
+                resume_rejected_executor(&mut state, &mut intents, executor, continuation)?;
             } else {
                 state.status = TaskStatus::Ready;
             }
@@ -2397,6 +2397,29 @@ fn stop_scope(attempt: &TaskAttempt, op_id: String) -> Result<CommandScope> {
     };
     scope.validate()?;
     Ok(scope)
+}
+
+fn resume_rejected_executor(
+    state: &mut TaskExecutionState,
+    intents: &mut Vec<TaskExecutionIntent>,
+    executor: &TaskAttempt,
+    continuation: &TaskCheckContinuation,
+) -> Result<()> {
+    if executor.role != AttemptRole::Executor
+        || executor.task != state.task_id
+        || executor.r#gen != state.r#gen
+        || executor.authorized_rev != state.rev
+        || executor.status != AttemptStatus::Parked
+    {
+        return Err(invalid_transition(
+            "Rejection continuation requires the parked executor",
+        ));
+    }
+    let scope = stop_scope(executor, continuation.op_id.clone())?;
+    state.current_attempt = Some(executor.clone());
+    state.status = TaskStatus::Running;
+    intents.push(check_continuation(state, &scope, continuation)?);
+    Ok(())
 }
 
 fn check_continuation(

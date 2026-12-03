@@ -6409,3 +6409,12 @@ take = "Use exact Gate decisions and individual outcomes in the existing bulk co
 edits = [
   { stage = 7, what = "Use exact Gate decisions and individual outcomes in the existing bulk confirmation.", refs = ["apps/swarm-desktop/src/ui/dialog_ui.rs:177", "apps/swarm-desktop/src/ui/dialog_ui.rs:181"] },
 ]
+
+[[entry]]
+path = "crates/eliot-store/src/task_integration/merge_gate.rs"
+fate = "keep"
+stage = 7
+target = "integrator.md"
+take = "Bind retained owner decisions to the exact prepared main Step and recheck the basis before effect."
+why = "The existing Task admission writer journals decisions. The integration journal records the decision applied to the outgoing Step."
+src = "checked"

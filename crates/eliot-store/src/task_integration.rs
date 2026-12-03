@@ -1,5 +1,13 @@
 //! Durable preparation and publication of an exact Task candidate.
 
+mod merge_gate;
+
+pub(super) use merge_gate::TASK_GATE_DECIDE;
+pub(crate) use merge_gate::task_gate_on;
+use merge_gate::{
+    MERGE_HOLD, OwnerGateAdmission, admit_owner_gate_tx, supersede_gate_tx, workflow_asks_owner,
+};
+
 use super::check_runs::{
     ExternalCiObservation, ExternalCiProgress, ExternalCiScope, ExternalCiState, TaskCheckOutcome,
     TaskCheckReceipt, TaskCheckRun, TaskCheckStep, begin_frozen_check_tx, ci_stale,
@@ -202,6 +210,24 @@ enum PrAction {
     Update,
 }
 
+pub enum TaskPushAdmission {
+    Sending(Vec<Event>),
+    Waiting(Vec<Event>),
+    Settled(Vec<Event>),
+}
+
+pub struct TaskPushTarget<'a> {
+    pub transport: &'a FrozenGitFetch,
+    pub old_oid: &'a str,
+    pub origin_tree: Option<&'a str>,
+    pub hardened_receipt: Option<&'a str>,
+}
+
+enum CiReadback {
+    Fresh(Option<i64>),
+    Retained,
+}
+
 impl Store {
     pub fn integration_candidates(&self) -> Result<Vec<(String, String, String)>> {
         self.ensure_committed_reads()?;
@@ -292,12 +318,7 @@ impl Store {
                 return Ok(events);
             }
             let task = &step.candidate.author.task;
-            if reason == "integration_owner_gate" && step.phase == IntegrationPhase::PushPlanned
-                && publication_policy(tx, &step)?.task_publication != TaskPublicationMode::Main
-            {
-                sync_task_wait_tx(tx, task, Some(reason), now)?;
-                return Ok(Vec::new());
-            }
+            let mut events: Vec<_> = supersede_gate_tx(tx, task, now)?.into_iter().collect();
             let state = load_task_execution_state_on(tx, task)?;
             if state.rev != step.candidate.author.rev || state.r#gen != step.candidate.author.r#gen {
                 return Err(stale("Task changed while requalifying its publish target"));
@@ -320,7 +341,8 @@ impl Store {
                 set_publication_result_tx(tx, task, event.seq, None)?;
             }
             sync_task_wait_tx(tx, task, Some(reason), now)?;
-            Ok(vec![event])
+            events.push(event);
+            Ok(events)
         })
     }
 
@@ -353,6 +375,7 @@ impl Store {
             if let Some(events) = cancel_preparation_tx(tx, &step, now)? {
                 return Ok(events);
             }
+            let mut events: Vec<_> = supersede_gate_tx(tx, task, now)?.into_iter().collect();
             // Keep the endpoint and local phase as proof that the Step never
             // authorized a push. The open row still fences the repository.
             db!(tx.execute(
@@ -367,7 +390,8 @@ impl Store {
             if reason != "integration_origin_unreadable" {
                 sync_task_wait_tx(tx, task, Some(reason), now)?;
             }
-            Ok(vec![integration_event(tx, task, id, "task.step_unknown", now)?])
+            events.push(integration_event(tx, task, id, "task.step_unknown", now)?);
+            Ok(events)
         })
     }
 
@@ -427,7 +451,7 @@ impl Store {
             {
                 return Err(stale("Candidate changed before planning"));
             }
-            verify_admission(tx, candidate, transport, false)?;
+            verify_admission(tx, candidate, transport)?;
             let transition =
                 reduce_task_execution(&state, &TaskExecutionEvent::IntegrationStarted)?;
             insert_step(tx, id, "merge_test", candidate, transport, None, now)?;
@@ -440,7 +464,7 @@ impl Store {
         self.ensure_task_control_durable()?;
         self.task_write(|tx| {
             let step = read_step(tx, id)?;
-            verify_admission(tx, &step.candidate, &step.transport, false)?;
+            verify_admission(tx, &step.candidate, &step.transport)?;
             use IntegrationPhase::*;
             if matches!(step.phase, MergeTestPlanned | SquashPlanned) {
                 db!(tx.execute(
@@ -517,7 +541,7 @@ impl Store {
             if let Some(events) = cancel_preparation_tx(tx, &step, now)? {
                 return Ok(events);
             }
-            verify_admission(tx, &step.candidate, &step.transport, false)?;
+            verify_admission(tx, &step.candidate, &step.transport)?;
             let scope = rebuild_scope(&step);
             let workflow_rev = step.candidate.workflow_rev;
             let subject = json!({
@@ -562,7 +586,7 @@ impl Store {
             if integration_control_pending(tx, &step.candidate.author.task)? {
                 return Ok(None);
             }
-            verify_admission(tx, &step.candidate, &step.transport, false)?;
+            verify_admission(tx, &step.candidate, &step.transport)?;
             let current = integration_check_work_on(tx, &rebuild_scope(&step), &step.rebuild_checks, step.candidate.workflow_rev)?;
             if !matches!(current, TaskCheckStep::Run(current) if current.id == run.id && current.subject_key == run.subject_key && !current.running) {
                 return Ok(None);
@@ -613,7 +637,7 @@ impl Store {
                 ));
                 return finish_cancelled_preparation(tx, &step, now);
             }
-            verify_admission(tx, &step.candidate, &step.transport, false)?;
+            verify_admission(tx, &step.candidate, &step.transport)?;
             let carried_review = if !checked.is_empty() && rebuild.original_patch.is_some()
                 && rebuild.original_patch == rebuild.rebuilt_patch
             {
@@ -696,20 +720,20 @@ impl Store {
     pub fn begin_integration_push(
         &mut self,
         id: &str,
-        qualified: (&FrozenGitFetch, &str, Option<&str>),
+        qualified: TaskPushTarget<'_>,
         scan: &SecretScanKey,
         sender_boot: &str,
         ci_observed_at: Option<i64>,
         now: i64,
-    ) -> Result<()> {
+    ) -> Result<TaskPushAdmission> {
         self.ensure_task_control_durable()?;
         self.task_write(|tx| {
             let step = read_step(tx, id)?;
             if step.phase != IntegrationPhase::PushPlanned
-                || &step.transport != qualified.0
-                || step.candidate.base != qualified.1
-                || step.transport.hardened.is_some() != qualified.2.is_some()
-                || qualified.2.is_some_and(|receipt| {
+                || &step.transport != qualified.transport
+                || step.candidate.base != qualified.old_oid
+                || step.transport.hardened.is_some() != qualified.hardened_receipt.is_some()
+                || qualified.hardened_receipt.is_some_and(|receipt| {
                     receipt.len() != 64 || !receipt.bytes().all(|byte| byte.is_ascii_hexdigit())
                 })
                 || step.new_oid.as_deref() != Some(scan.tip.as_str())
@@ -720,45 +744,48 @@ impl Store {
                     "Target qualification or secret scan does not match the prepared publication",
                 ));
             }
-            let mut admissions = verify_admission(tx, &step.candidate, &step.transport, true)?;
-            verify_forge_predecessor(tx, &step)?;
-            if let Some(ci) = external_ci_policy_on(tx, &step)? {
-                let timestamp = ci_observed_at
-                    .filter(|observed| {
-                        now >= *observed
-                            && now.saturating_sub(*observed) < ci.recovery_ms.min(60_000)
-                    })
-                    .ok_or_else(|| ci_stale("External CI requires a current exact readback"))?;
-                admissions["ci_check_runs"] = json!(passing_external_ci_on(
-                    tx,
-                    &step.candidate.author,
-                    &ci.scope,
-                    &ci.requirements,
-                    timestamp,
-                )?);
+            let task = &step.candidate.author.task;
+            let (_, owner_mode) = workflow_asks_owner(tx)?;
+            let mut admissions = push_evidence(tx, &step, scan, CiReadback::Fresh(ci_observed_at), owner_mode, now)?;
+            let mut events = Vec::new();
+            if owner_mode {
+                // The workflow can become owner-mode after the worker's mode read.
+                // The next pass obtains an exact origin tree through the frozen transport.
+                let Some(origin_tree) = qualified.origin_tree.filter(|oid| core::api::is_git_oid(oid)) else {
+                    return Ok(TaskPushAdmission::Waiting(events));
+                };
+                match admit_owner_gate_tx(tx, &step, &admissions, scan, origin_tree, qualified.hardened_receipt, now)? {
+                    OwnerGateAdmission::Approved(decision) => admissions["merge_gate"] = decision,
+                    OwnerGateAdmission::Waiting(events) => return Ok(TaskPushAdmission::Waiting(events)),
+                }
+                if origin_tree == step.candidate.tree {
+                    admissions["target_read"] = json!({
+                        "binding":core::task_revision_digest(encode_json(&step.transport)?.as_bytes()),
+                        "old_oid":qualified.old_oid,
+                        "tree":origin_tree,
+                    });
+                    if let Some(receipt) = qualified.hardened_receipt {
+                        admissions["hardened_github"] = json!(receipt);
+                    }
+                    return settle_empty_squash_tx(tx, &step, &admissions, now).map(TaskPushAdmission::Settled);
+                }
+            } else {
+                events.extend(supersede_gate_tx(tx, task, now)?);
             }
             admissions["target_read"] = json!({
                 "binding":core::task_revision_digest(encode_json(&step.transport)?.as_bytes()),
-                "old_oid":qualified.1,
+                "old_oid":qualified.old_oid,
             });
-            if let Some(receipt) = qualified.2 {
+            if let Some(receipt) = qualified.hardened_receipt {
                 admissions["hardened_github"] = json!(receipt);
             }
-            admissions["secret_scan"] = json!({
-                "key":scan, "receipt":clean_secret_scan_receipt_on(tx, scan)?
-                    .ok_or_else(|| stale("Outgoing range has no clean secret scan receipt"))?,
-            });
             db!(tx.execute(
                 "UPDATE integration_steps
                  SET state='sending',admissions=?2,sender_boot=?3,updated_at=?4 WHERE id=?1",
                 params![id, encode_json(&admissions)?, sender_boot, now],
             ));
-            sync_task_wait_tx(
-                tx,
-                &step.candidate.author.task,
-                Some("integration_readback"),
-                now,
-            )
+            sync_task_wait_tx(tx, task, Some("integration_readback"), now)?;
+            Ok(TaskPushAdmission::Sending(events))
         })
     }
 
@@ -787,7 +814,7 @@ impl Store {
                 }
                 Err(error) => return Err(error),
             };
-            verify_admission(tx, &step.candidate, &step.transport, false)?;
+            verify_admission(tx, &step.candidate, &step.transport)?;
             let progress = prepare_external_ci_tx(
                 tx,
                 &step.candidate.author,
@@ -844,10 +871,17 @@ impl Store {
                 now,
             )?;
             if progress.state == ExternalCiState::Passed {
+                let task = &step.candidate.author.task;
+                let owner_wait = task_gate_on(tx, task)?
+                    .is_some_and(|gate| gate.state == core::api::TaskGateState::Open);
                 sync_task_wait_tx(
                     tx,
-                    &step.candidate.author.task,
-                    Some("integration_preparing"),
+                    task,
+                    Some(if owner_wait {
+                        MERGE_HOLD
+                    } else {
+                        "integration_preparing"
+                    }),
                     now,
                 )?;
                 return Ok(Some(now));
@@ -906,7 +940,7 @@ impl Store {
                     }
                 }
             }
-            let mut evidence = verify_admission(tx, &step.candidate, &step.transport, false)?;
+            let mut evidence = verify_admission(tx, &step.candidate, &step.transport)?;
             let policy = evidence.as_object_mut().ok_or_else(|| stale("Invalid publication policy evidence"))?;
             policy.remove("merge_gate");
             if let TaskForgeIntent::PullRequest { intent, .. } = intent {
@@ -1001,6 +1035,10 @@ impl Store {
                 _ => return Err(stale("Publication outcome does not match its journal state")),
             }
             let task = &step.candidate.author.task;
+            let mut gate_events = Vec::new();
+            if !step.phase.effect_pending() {
+                gate_events.extend(supersede_gate_tx(tx, task, now)?);
+            }
             let state = load_task_execution_state_on(tx, task)?;
             if state.rev != step.candidate.author.rev || state.r#gen != step.candidate.author.r#gen {
                 return Err(stale("Publication no longer matches Task revision and generation"));
@@ -1064,7 +1102,8 @@ impl Store {
                 params![id, phase, name, observed_oid, now],
             ));
             if !matches!(outcome, Published | Unknown | OriginUnreadable | AccessUnknown) && integration_control_pending(tx, task)? {
-                return finish_cancelled_preparation(tx, &step, now);
+                gate_events.extend(finish_cancelled_preparation(tx, &step, now)?);
+                return Ok(gate_events);
             }
             let transition = reduce_task_execution(&state, &TaskExecutionEvent::IntegrationSettled { outcome: result })?;
             apply_task_execution_state_tx(tx, &transition.state, now)?;
@@ -1083,13 +1122,93 @@ impl Store {
             if outcome == Rejected {
                 set_integration_task_result_tx(tx, task, None)?;
             }
-            let mut events = vec![event];
+            gate_events.push(event);
             if outcome == Published {
-                events.extend(settle_deferred_integration_controls_tx(tx, task, true, now)?);
+                gate_events.extend(settle_deferred_integration_controls_tx(tx, task, true, now)?);
             }
-            Ok(events)
+            Ok(gate_events)
         })
     }
+}
+
+fn push_evidence(
+    conn: &Connection,
+    step: &TaskIntegrationStep,
+    scan: &SecretScanKey,
+    readback: CiReadback,
+    owner_mode: bool,
+    now: i64,
+) -> Result<Value> {
+    let mut admissions = verify_admission(conn, &step.candidate, &step.transport)?;
+    let predecessor = verify_forge_predecessor(conn, step)?;
+    if owner_mode {
+        admissions["merge_forge_step"] = json!(predecessor);
+    }
+    if let Some(ci) = external_ci_policy_on(conn, step)? {
+        let timestamp = match readback {
+            CiReadback::Retained => None,
+            CiReadback::Fresh(observed_at) => Some(
+                observed_at
+                    .filter(|observed| {
+                        now >= *observed
+                            && now.saturating_sub(*observed) < ci.recovery_ms.min(60_000)
+                    })
+                    .ok_or_else(|| ci_stale("External CI requires a current exact readback"))?,
+            ),
+        };
+        let checks = passing_external_ci_on(
+            conn,
+            &step.candidate.author,
+            &ci.scope,
+            &ci.requirements,
+            timestamp,
+        )?;
+        admissions["ci_check_runs"] =
+            json!(checks.iter().map(|check| &check.id).collect::<Vec<_>>());
+        if owner_mode {
+            admissions["merge_ci_receipts"] = json!(checks);
+        }
+    }
+    admissions["secret_scan"] = json!({
+        "key":scan, "receipt":clean_secret_scan_receipt_on(conn, scan)?
+            .ok_or_else(|| stale("Outgoing range has no clean secret scan receipt"))?,
+    });
+    Ok(admissions)
+}
+
+fn settle_empty_squash_tx(
+    tx: &Transaction<'_>,
+    step: &TaskIntegrationStep,
+    admissions: &Value,
+    now: i64,
+) -> Result<Vec<Event>> {
+    let task = &step.candidate.author.task;
+    let observed = &step.candidate.base;
+    db!(tx.execute(
+        "UPDATE integration_steps SET state='done',outcome='empty_squash',new_oid=?2,
+         observed_oid=?2,admissions=?3,updated_at=?4 WHERE id=?1",
+        params![step.id, observed, encode_json(admissions)?, now],
+    ));
+    let state = load_task_execution_state_on(tx, task)?;
+    let transition = reduce_task_execution(
+        &state,
+        &TaskExecutionEvent::IntegrationSettled {
+            outcome: IntegrationTaskOutcome::Published,
+        },
+    )?;
+    apply_task_execution_state_tx(tx, &transition.state, now)?;
+    set_publication_result_tx(tx, task, 0, Some(observed))?;
+    let mut events = vec![integration_event(
+        tx,
+        task,
+        &step.id,
+        "task.step_empty_squash",
+        now,
+    )?];
+    events.extend(settle_deferred_integration_controls_tx(
+        tx, task, true, now,
+    )?);
+    Ok(events)
 }
 
 fn publication_policy(
@@ -1212,26 +1331,34 @@ fn pr_plan(
     })
 }
 
-fn verify_forge_predecessor(conn: &Connection, step: &TaskIntegrationStep) -> Result<()> {
+fn verify_forge_predecessor(
+    conn: &Connection,
+    step: &TaskIntegrationStep,
+) -> Result<Option<String>> {
     let policy = publication_policy(conn, step)?;
     let kind = match policy.task_publication {
-        TaskPublicationMode::Main => return Ok(()),
+        TaskPublicationMode::Main => return Ok(None),
         TaskPublicationMode::Branch => "push_branch",
         TaskPublicationMode::PullRequest => "pr",
     };
-    let found: bool = db!(conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM integration_steps WHERE task_id=?1 AND kind=?2 AND state='done'
-            AND outcome='published' AND input=?3 AND transport=?4 AND new_oid=?5)",
-        params![step.candidate.author.task, kind, encode_json(&step.candidate)?,
-            encode_json(&step.transport)?, outgoing_on(step)?], |row| row.get(0),
-    ));
-    if found {
-        Ok(())
-    } else {
-        Err(stale(
-            "Main publication has no matching configured forge receipt",
-        ))
-    }
+    let predecessor: Option<String> = db!(conn
+        .query_row(
+            "SELECT id FROM integration_steps WHERE task_id=?1 AND kind=?2 AND state='done'
+            AND outcome='published' AND input=?3 AND transport=?4 AND new_oid=?5
+            ORDER BY id DESC LIMIT 1",
+            params![
+                step.candidate.author.task,
+                kind,
+                encode_json(&step.candidate)?,
+                encode_json(&step.transport)?,
+                outgoing_on(step)?
+            ],
+            |row| row.get(0),
+        )
+        .optional());
+    predecessor
+        .map(Some)
+        .ok_or_else(|| stale("Main publication has no matching configured forge receipt"))
 }
 
 fn external_ci_policy_on(
@@ -1600,13 +1727,14 @@ fn finish_cancelled_preparation(
 ) -> Result<Vec<Event>> {
     let task = &step.candidate.author.task;
     supersede_integration_checks_tx(tx, &step.rebuild_checks, now)?;
-    let mut events = vec![integration_event(
+    let mut events: Vec<_> = supersede_gate_tx(tx, task, now)?.into_iter().collect();
+    events.push(integration_event(
         tx,
         task,
         &step.id,
         "task.step_cancelled",
         now,
-    )?];
+    )?);
     events.extend(settle_deferred_integration_controls_tx(
         tx, task, false, now,
     )?);
@@ -1657,7 +1785,6 @@ fn verify_admission(
     conn: &Connection,
     candidate: &TaskPublicationCandidate,
     transport: &FrozenGitFetch,
-    main: bool,
 ) -> Result<Value> {
     let task = &candidate.author.task;
     let summary = task_summary(conn, task)?;
@@ -1689,14 +1816,6 @@ fn verify_admission(
         .with_where("publication.hardened.forge_steps"));
     }
     let (workflow_rev, workflow) = budget_workflow(conn)?;
-    if (main || publication.task_publication == TaskPublicationMode::Main)
-        && workflow.gate.merge != "auto"
-    {
-        return Err(
-            stale("The current workflow requires owner approval for merge")
-                .with_where("publication.admission.owner_gate"),
-        );
-    }
     if workflow_rev != candidate.workflow_rev {
         let pinned = super::definitions::workflow_at_revision(conn, candidate.workflow_rev)?;
         let compatible = pinned.is_some_and(|pinned| {
@@ -1825,7 +1944,9 @@ fn publication_review_on(
 
 fn current_candidate(conn: &Connection, task: &str) -> Result<TaskPublicationCandidate> {
     let state = load_task_execution_state_on(conn, task)?;
-    if !matches!(state.status, TaskStatus::Queued | TaskStatus::Integrating)
+    let publishing = matches!(state.status, TaskStatus::Queued | TaskStatus::Integrating)
+        || (state.status == TaskStatus::Held && state.held_reason.as_deref() == Some(MERGE_HOLD));
+    if !publishing
         || !state.current_attempt.as_ref().is_some_and(|attempt| {
             matches!(
                 attempt.status,

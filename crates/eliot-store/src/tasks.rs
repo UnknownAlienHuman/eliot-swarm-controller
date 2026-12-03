@@ -249,10 +249,24 @@ impl<'a> TaskAdmission<'a> {
         let kind = match method {
             "task.create" => "task.created",
             TASK_INFRA_FIXED_METHOD => TASK_INFRA_FIXED_METHOD,
+            super::task_integration::TASK_GATE_DECIDE => {
+                if payload.get("reject").is_some() {
+                    "task.gate_rejected"
+                } else {
+                    "task.gate_approved"
+                }
+            }
             _ if deferred_edit => "task.edit_pending",
             _ => "task.edited",
         };
-        let event = insert_daemon_event(tx, now, kind, "task", None, None, json!(value))?;
+        let mut event_data = json!(value);
+        if method == super::task_integration::TASK_GATE_DECIDE {
+            event_data["gate_id"] = payload["gate_id"].clone();
+            if let Some(reason) = payload.get("reject") {
+                event_data["reason"] = reason.clone();
+            }
+        }
+        let event = insert_daemon_event(tx, now, kind, "task", None, None, event_data)?;
         record_task_control_tx(
             tx,
             control,
@@ -878,6 +892,12 @@ impl Store {
                     record.at,
                 ),
                 "task.budget.approve" => self.approve_task_budget(
+                    "owner",
+                    &decode_control_payload(&record)?,
+                    secrets,
+                    record.at,
+                ),
+                super::task_integration::TASK_GATE_DECIDE => self.decide_task_gate(
                     "owner",
                     &decode_control_payload(&record)?,
                     secrets,
@@ -1579,11 +1599,11 @@ fn task_owner_wait(reason: &str) -> eliot_core::api::OwnerWait {
                 "Restore read access and check whether the approved credential may write the ref.",
             ),
         ),
-        "integration_owner_gate" => (
-            reason,
-            "Swarm will recheck the merge Gate against the current workflow before sending.",
+        "integration_owner_gate" | "gate:merge" => (
+            "integration_owner_gate",
+            "Swarm will recheck the approved Candidate, current policy and target before sending.",
             Some(
-                "Use auto merge for this workflow while owner merge approval is unavailable, or cancel the Task.",
+                "Read the current Gate with swarm task gate. Use swarm task gate-decide to approve or reject it.",
             ),
         ),
         "integration_workflow_changed" => (
@@ -1773,11 +1793,6 @@ fn task_owner_wait(reason: &str) -> eliot_core::api::OwnerWait {
             reason,
             "Wait for the claim decision before assigning the executor.",
             Some("Review the proposed Task claim."),
-        ),
-        "gate:merge" => (
-            reason,
-            "Wait for the merge decision on the checked Candidate.",
-            Some("Review the Candidate and approve the merge gate when ready."),
         ),
         "review_custody" => (
             "review_custody",
