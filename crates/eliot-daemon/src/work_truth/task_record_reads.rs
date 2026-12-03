@@ -28,7 +28,7 @@ pub(crate) fn read_task_definition_section(
     }
     let section = request.section.as_str();
     let text = match section {
-        "task.md" => redact_record(
+        "task.md" | "detail" => redact_record(
             &render_task_definition(&task.task_id, task.rev, definition)?,
             policy,
         ),
@@ -69,6 +69,7 @@ pub(crate) fn read_task_definition_section(
         task,
         attempt,
         claim_blocker,
+        detail: None,
         section: request.section.clone(),
         content_digest,
         offset,

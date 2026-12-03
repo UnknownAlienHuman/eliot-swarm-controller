@@ -223,7 +223,9 @@ pub(crate) fn project_item(
         return Ok(items.pop());
     }
     if kind == OwnerInboxKind::Stuck
-        && (subject.starts_with("runtime-journal:") || subject.starts_with("runtime-adoption:"))
+        && (subject.starts_with("runtime-journal:")
+            || subject.starts_with("runtime-adoption:")
+            || subject.starts_with("update-stop:"))
     {
         let mut items = Vec::new();
         project_runtime_journal_waits(db, now, &mut items, Some(subject))?;
@@ -398,6 +400,26 @@ pub(crate) fn project_item(
         .find(|item| item.kind == kind && item.subject == subject))
 }
 
+impl crate::Store {
+    pub fn task_current_wait(
+        &self,
+        task_id: &str,
+        now: i64,
+    ) -> eliot_core::Result<Option<OwnerWait>> {
+        self.ensure_committed_reads()?;
+        let item = project_item(
+            &self.connection,
+            OwnerInboxKind::TaskWait,
+            &format!("task:{task_id}"),
+            now,
+        )?;
+        Ok(item.and_then(|item| {
+            item.wait
+                .or_else(|| item.envelope.map(|envelope| envelope.wait))
+        }))
+    }
+}
+
 fn project_task_scoped_waits(
     db: &Connection,
     now: i64,
@@ -469,7 +491,8 @@ fn project_runtime_journal_waits(
         .prepare_cached(
             "SELECT thread,delivery_id,admitted_at,text FROM messages
          WHERE recipient=0 AND owner_wait_closed_at IS NULL
-           AND (thread GLOB 'runtime-journal:*' OR thread GLOB 'runtime-adoption:*')
+           AND (thread GLOB 'runtime-journal:*' OR thread GLOB 'runtime-adoption:*'
+                OR thread GLOB 'update-stop:*')
            AND (?1 IS NULL OR thread=?1)",
         )
         .map_err(sql_error)?;
@@ -480,10 +503,7 @@ fn project_runtime_journal_waits(
         let admitted = row.get(2).map_err(sql_error)?;
         let raw: String = row.get(3).map_err(sql_error)?;
         let wait: OwnerWait = serde_json::from_str(&raw).map_err(|_| {
-            crate::Error::new(
-                ErrorCode::Corrupt,
-                "Runtime journal wait Envelope is invalid",
-            )
+            crate::Error::new(ErrorCode::Corrupt, "Runtime wait Envelope is invalid")
         })?;
         let (retention, actions) = match subject.split(':').collect::<Vec<_>>().as_slice() {
             [_, "agent", agent_id, _] => (
@@ -495,10 +515,14 @@ fn project_runtime_journal_waits(
                 vec![action("inspect", "task.get", json!({"task_id": task_id}))],
             ),
             [_, "retention", name] if !name.is_empty() => (true, Vec::new()),
+            ["update-stop", id] if !id.is_empty() => (
+                false,
+                vec![action("inspect", "command.get", json!({"id": id}))],
+            ),
             _ => {
                 return Err(crate::Error::new(
                     ErrorCode::Corrupt,
-                    "Runtime journal wait scope is invalid",
+                    "Runtime wait scope is invalid",
                 ));
             }
         };

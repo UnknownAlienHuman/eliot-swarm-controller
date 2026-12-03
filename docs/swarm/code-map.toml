@@ -2510,7 +2510,7 @@ edits = [
   { stage = 4, what = "Keep legacy assignment cleanup callbacks for retained Agent generations. The stop and runtime failure paths still call Router::retire_assignment_cleanup for legacy Agents.", refs = ["crates/eliot-daemon/src/router/command_verbs.rs:1194", "crates/eliot-daemon/src/router/command_verbs.rs:1237", "crates/eliot-daemon/src/router/command_verbs.rs:1257"], symbols = ["retire_assignment_cleanup"] },
   { stage = 4, what = "Separate the Task journal dispatch and recovery from execute_git_integrate_command and the legacy publication worker. Carry forward the boot and per-repository custody reconciliation used by the daemon and router.", refs = ["crates/eliot-daemon/src/router/command_verbs.rs:45", "crates/eliot-daemon/src/router/command_verbs.rs:76", "crates/eliot-daemon/src/router/command_verbs.rs:95", "crates/eliot-daemon/src/router/command_verbs.rs:107", "crates/eliot-daemon/src/router/command_verbs.rs:282", "crates/eliot-daemon/src/daemon.rs:588", "crates/eliot-daemon/src/router.rs:2672"], symbols = ["execute_git_integrate_command", "reconcile_git_integrations"] },
   { stage = 4, what = "Keep legacy assignment cleanup callbacks for retained Agent generations. The stop and runtime failure paths still call Router::retire_assignment_cleanup for legacy Agents.", refs = ["crates/eliot-daemon/src/router/command_verbs.rs:1194", "crates/eliot-daemon/src/router/command_verbs.rs:1237", "crates/eliot-daemon/src/router/command_verbs.rs:1257"], symbols = ["retire_assignment_cleanup"] },
-  { stage = 7, what = "Drain retained legacy publication commands before removing their effect entry; preserve exact outcomes and isolated-view custody.", refs = ["crates/eliot-daemon/src/router/command_verbs.rs:230"], symbols = ["execute_git_publish_command"] },
+  { stage = 7, what = "Drain retained legacy publication commands before removing their effect entry; preserve exact outcomes and isolated-view custody.", refs = ["crates/eliot-daemon/src/router/command_verbs.rs:230"], symbols = ["execute_git_publish_command", "crate::publication::execute", "crate::publication::GitPublishExecutionContext"] },
 ]
 
 [[entry]]
@@ -6449,6 +6449,15 @@ take = "Use exact Gate decisions and individual outcomes in the existing bulk co
 edits = [
   { stage = 7, what = "Use exact Gate decisions and individual outcomes in the existing bulk confirmation.", refs = ["apps/swarm-desktop/src/ui/dialog_ui.rs:177", "apps/swarm-desktop/src/ui/dialog_ui.rs:181"] },
 ]
+
+[[entry]]
+path = "apps/swarm-desktop/src/ui/task_ui.rs"
+fate = "keep"
+stage = 7
+src = "checked"
+target = "cli-mcp.md"
+take = "Open and refresh the exact Task through the committed detail read."
+why = "Read the committed Task in one Fluent detail route shared by the Project and Owner Inbox."
 
 [[entry]]
 path = "crates/eliot-store/src/task_integration/merge_gate.rs"

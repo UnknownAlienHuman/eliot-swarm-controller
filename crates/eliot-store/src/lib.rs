@@ -1495,6 +1495,9 @@ impl Store {
                 Some("cancel_restart") => {
                     if let Some(restart_id) = semantic_payload["restart_id"].as_str() {
                         restart_queue::unpark(&tx, restart_id)?;
+                        restart_events.push(restart_queue::record_update_cancelled(
+                            &tx, restart_id, now,
+                        )?);
                     }
                 }
                 _ => {}

@@ -198,10 +198,12 @@ impl Router {
         let request = params.decode()?;
         let policy = self.secret_policy_snapshot();
         let mut store = self.inner.store.lock().await;
-        self.flush_task_controls(&mut store)?;
+        // Like cancellation, an explicit pause must reach the Store behind
+        // any earlier pending record and wake the scoped Stop dispatcher.
         let change = store.stop_task(&principal_name(principal), &request, &policy, now_ms())?;
-        self.flush_task_controls(&mut store)?;
+        let durability = self.flush_task_controls(&mut store);
         self.publish_locked(&change.events);
+        durability?;
         task_reply(change.value)
     }
 
@@ -389,7 +391,13 @@ impl Router {
         params: RpcParams<'_, TaskListRequest>,
     ) -> Result<RpcReply<TaskListResponse>> {
         let request = params.decode()?;
-        let page = self.inner.store.lock().await.list_tasks(&request)?;
+        let policy = self.secret_policy_snapshot();
+        let page = self
+            .inner
+            .store
+            .lock()
+            .await
+            .list_tasks(&request, &policy)?;
         task_reply(page)
     }
 
@@ -412,7 +420,8 @@ impl Router {
     ) -> Result<RpcReply<TaskGetResponse>> {
         let request = params.decode()?;
         request.validate()?;
-        let (task, definition, attempt, claim_blocker, result) = {
+        let policy = self.secret_policy_snapshot();
+        let (mut task, definition, attempt, claim_blocker, result, detail) = {
             let store = self.inner.store.lock().await;
             let (task, definition) = store.task_definition(&request.task_id)?;
             let (attempt, claim_blocker) = store.task_execution_projection(&request.task_id)?;
@@ -421,17 +430,35 @@ impl Router {
             } else {
                 None
             };
-            (task, definition, attempt, claim_blocker, result)
+            let detail = if request.section == "detail" {
+                let mut stop = store.task_current_stop(&request.task_id)?;
+                if let Some(reason) = stop.as_mut().and_then(|stop| stop.reason.as_mut()) {
+                    *reason = policy.redact_bounded(reason, 4096);
+                }
+                Some(eliot_core::api::TaskDetailState {
+                    stop,
+                    budget: store.task_budget(&request.task_id)?,
+                    gate: store.task_gate(&request.task_id)?.gate,
+                    wait: store.task_current_wait(&request.task_id, now_ms())?,
+                })
+            } else {
+                None
+            };
+            (task, definition, attempt, claim_blocker, result, detail)
         };
-        let response = crate::work_truth::task_record_reads::read_task_definition_section(
+        if detail.is_some() {
+            task.set_title(&definition.goal, &policy);
+        }
+        let mut response = crate::work_truth::task_record_reads::read_task_definition_section(
             task,
             &definition,
             attempt,
             claim_blocker,
             result.as_ref(),
             &request,
-            &self.secret_policy_snapshot(),
+            &policy,
         )?;
+        response.detail = detail;
         task_reply(response)
     }
 

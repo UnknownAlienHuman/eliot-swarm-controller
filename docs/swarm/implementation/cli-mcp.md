@@ -205,6 +205,8 @@ Stop отличается от cancel: held(blocked:owner_stop) сохраняе
 | task.plan | текущий manager Attempt; `{id, task_id, rev, gen, attempt_id, full_next_child_set}`. Полный набор содержит retained child id/rev и новые definitions, allocations и criteria mapping | `accepted_pending` с `plan_pending_id`; manager останавливается и drain-ится, после чего controller атомарно применяет один edit `rev+1` и создаёт дочерние Task только после финального учёта usage. Повтор того же id сохраняет те же child ids |
 | task.edit | owner либо назначенный manager в пределах scope/бюджета; expected_rev, полная проверенная definition. Изменение parent доступно owner, требует expected_rev обоих родителей, quiescent subtree и того же budget_root_id | Применённая rev+1 либо accepted_pending с pending_edit_id; aggregate остаётся aggregate. Reparent и проверка scope/ролей существующих детей атомарны; при уже ожидающей иной правке — edit_pending, без перезаписи тела |
 | task.gate.get | Owner, Task id | Read the current Gate identity, subject, revisions and decision state. |
+| task.list | Owner, optional `project_id`, cursor and limit | Page committed Tasks. Project pages include the bounded title from each current Task definition. |
+| task.get | Owner, Task id and optional revision-bound section | With `section=detail`, read the current revision, Attempt, scoped Stop receipt, budget, Gate, and Inbox wait guidance in one Store snapshot. The brief retains its section cursor and digest. |
 | task.gate.decide | Owner, operation id, Task id, expected rev, Gate id, optional rejection reason | Admit the merge decision and retain its outcome by operation id. Approval authorizes the worker to recheck the exact Step. Rejection returns the Task to the scoped continuation or fresh claim. |
 | task.cancel | owner; expected_rev, reason | Принятый cancel либо pending cancel во время уже отправленного эффекта; done-публикация не откатывается |
 | task.stop | Owner, `id`, `task_id`, `expected_rev`, `reason`. CLI `swarm task stop --task-id <TASK_ID> --expected-rev <REV> --reason <REASON> --id <ULID>`. | Record the Owner pause and preserve the earlier Hold. An integration-owned Task records `pending: true` in the admission receipt. |
@@ -230,7 +232,7 @@ Review допускает accept/reject; требование доработки
 
 Replay `task.stop` or `task.resume` with its original ID and arguments to read the retained admission receipt. Read `task.get` for current Task and Attempt custody after publication or a scoped Stop settles.
 
-Owner cancel/stop/resume/unblock используют резерв admission из [store.md](store.md). Task pause and resume require the Owner control journal to be durable before dispatch. Доступ к локальному проекту не требует remote Grant, Cloudflare или GitHub App.
+Owner cancel/stop/resume/unblock используют резерв admission из [store.md](store.md). While the control journal is pending, a committed Owner cancel or pause can dispatch the scoped Stop of its exact known local Runtime. The RPC reports an unknown admission outcome until the journal records it, and resume and new work wait for durability. Доступ к локальному проекту не требует remote Grant, Cloudflare или GitHub App.
 
 ## Приёмка
 
