@@ -2546,6 +2546,43 @@ pub(super) fn replay<T: serde::de::DeserializeOwned>(
     })?))
 }
 
+/// The caller has already resolved the exact Owner decision and its daemon-minted action ID.
+pub(super) fn owner_task_receipt(
+    conn: &Connection,
+    id: &str,
+    action: &core::api::OwnerAction,
+) -> Result<Option<Value>> {
+    let Some(task) = action.args["task_id"].as_str() else {
+        return Ok(None);
+    };
+    let raw: Option<String> = db!(conn
+        .query_row(
+            "SELECT receipt FROM task_admissions
+         WHERE id=?1 AND principal='owner' AND method=?2 AND task_id=?3 AND control_record IS NULL",
+            params![id, action.method, task],
+            |row| row.get(0),
+        )
+        .optional());
+    raw.map(|raw| {
+        let mut receipt: Value = decode(&raw)?;
+        if let Some(response) = receipt
+            .as_object_mut()
+            .and_then(|receipt| receipt.remove("response"))
+        {
+            receipt = response;
+        }
+        if matches!(action.method.as_str(), "task.stop" | "task.cancel") {
+            let pending: bool = db!(conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM json_each(pending) WHERE json_extract(value,'$.id')=?2)
+                 FROM tasks WHERE id=?1", params![task, id], |row| row.get(0),
+            ));
+            receipt["pending"] = json!(pending);
+        }
+        Ok(receipt)
+    })
+    .transpose()
+}
+
 pub(super) fn require_registered_task_project(conn: &Connection, project_id: &str) -> Result<()> {
     require_nonempty(project_id, "Task Project ID")?;
     let registered: bool = db!(conn.query_row(
@@ -2903,7 +2940,7 @@ pub(super) fn edit_task_definition_tx(
     Ok((response, execution))
 }
 
-pub(super) fn task_has_open_integration_tx(tx: &Transaction<'_>, task: &str) -> Result<bool> {
+pub(super) fn task_has_open_integration_tx(tx: &Connection, task: &str) -> Result<bool> {
     Ok(db!(tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM integration_steps
              WHERE task_id=?1 AND kind<>'cleanup' AND state IN ('planned','sending','unknown'))",
@@ -2912,7 +2949,7 @@ pub(super) fn task_has_open_integration_tx(tx: &Transaction<'_>, task: &str) -> 
     )))
 }
 
-pub(super) fn task_pending_kind_tx(tx: &Transaction<'_>, task: &str, kind: &str) -> Result<bool> {
+pub(super) fn task_pending_kind_tx(tx: &Connection, task: &str, kind: &str) -> Result<bool> {
     Ok(db!(tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM json_each(pending)
              WHERE json_extract(value,'$.kind')=?2) FROM tasks WHERE id=?1",
@@ -2940,7 +2977,7 @@ pub(super) fn update_task_pending_tx(
     Ok(())
 }
 
-pub(super) fn task_pending_edit_id_tx(tx: &Transaction<'_>, task: &str) -> Result<Option<String>> {
+pub(super) fn task_pending_edit_id_tx(tx: &Connection, task: &str) -> Result<Option<String>> {
     Ok(db!(tx.query_row(
         "SELECT pending_edit_id FROM tasks WHERE id=?1",
         [task],

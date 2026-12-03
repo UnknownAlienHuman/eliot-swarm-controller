@@ -262,6 +262,19 @@ impl Router {
                             .task_gate_decide(RpcParams::new(&action.args), principal)
                             .await
                             .map(RpcReply::into_value),
+                        "task.edit" => self.edit_task_goal(&action, principal).await,
+                        "task.cancel" => self
+                            .task_cancel(RpcParams::new(&action.args), principal)
+                            .await
+                            .map(RpcReply::into_value),
+                        "task.stop" => self
+                            .task_stop(RpcParams::new(&action.args), principal)
+                            .await
+                            .map(RpcReply::into_value),
+                        "task.resume" => self
+                            .task_resume(RpcParams::new(&action.args), principal)
+                            .await
+                            .map(RpcReply::into_value),
                         "provider.clear_hold" => self
                             .provider_clear_hold(RpcParams::new(&action.args), principal)
                             .await

@@ -531,6 +531,7 @@ impl DesktopApp {
                         self.set_status("Swarm is running again.");
                         self.load_queue(context);
                         self.resnapshot_task_surfaces(context);
+                        self.read_pending_decisions(context);
                         if self.chat.convo.is_some() {
                             self.start_snapshot(context);
                         }
@@ -2582,6 +2583,8 @@ impl DesktopApp {
             Some(dialog)
         } else if self.assignment.dialog.is_some() {
             self.assignment_dialog(context)
+        } else if let Some(dialog) = self.task_decision_dialog(context) {
+            Some(dialog)
         } else {
             Some(self.task_dialog(context))
         };

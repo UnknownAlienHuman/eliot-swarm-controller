@@ -186,7 +186,7 @@ pub(super) fn project_into(
     project_goals(connection, now, items, &mut liveness, &[])?;
     project_launch_intents(connection, now, items, &mut liveness, &[])?;
     project_task_owner_waits(connection, now, items, None)?;
-    project_task_scoped_waits(connection, now, items, None)?;
+    project_task_scoped_waits(connection, now, items, None, None)?;
     project_runtime_journal_waits(connection, now, items, None)?;
     project_assignment_waits(connection, now, items, &mut liveness, &[])?;
     project_folder_timer_waits(connection, now, items, None)?;
@@ -239,11 +239,14 @@ pub(crate) fn project_item(
         return Ok(items.pop());
     }
     if kind == OwnerInboxKind::TaskWait {
+        if let Some(task) = subject.strip_prefix("task-control:") {
+            return project_task_controls(db, now, task);
+        }
         let mut items = Vec::new();
         if let Some(task) = subject.strip_prefix("task:") {
             project_task_owner_waits(db, now, &mut items, Some(task))?;
         } else {
-            project_task_scoped_waits(db, now, &mut items, Some(subject))?;
+            project_task_scoped_waits(db, now, &mut items, Some(subject), None)?;
         }
         return Ok(items.pop().filter(|item| item.subject == subject));
     }
@@ -401,6 +404,41 @@ pub(crate) fn project_item(
 }
 
 impl crate::Store {
+    pub fn task_decisions(
+        &self,
+        task_id: &str,
+        now: i64,
+    ) -> eliot_core::Result<Vec<eliot_core::api::TaskDecisionGroup>> {
+        self.ensure_committed_reads()?;
+        let mut items = Vec::new();
+        items.extend(project_task_controls(&self.connection, now, task_id)?);
+        project_task_owner_waits(&self.connection, now, &mut items, Some(task_id))?;
+        project_task_scoped_waits(&self.connection, now, &mut items, None, Some(task_id))?;
+        Ok(items
+            .into_iter()
+            .filter_map(|item| {
+                let key = eliot_core::api::OwnerInboxItemRef {
+                    kind: item.kind,
+                    subject: item.subject,
+                    revision: item.revision,
+                };
+                let choices: Vec<_> = item
+                    .choices
+                    .into_iter()
+                    .filter(|action| {
+                        action.method.starts_with("task.")
+                            && !eliot_core::api::discovery::is_read_only(&action.method)
+                    })
+                    .collect();
+                (!choices.is_empty()).then_some(eliot_core::api::TaskDecisionGroup {
+                    item: key,
+                    choices,
+                    detail: item.detail,
+                })
+            })
+            .collect())
+    }
+
     pub fn task_current_wait(
         &self,
         task_id: &str,
@@ -420,11 +458,75 @@ impl crate::Store {
     }
 }
 
+fn project_task_controls(
+    db: &Connection,
+    now: i64,
+    task_id: &str,
+) -> eliot_core::Result<Option<OwnerInboxItem>> {
+    use super::tasks::{
+        task_has_open_integration_tx, task_pending_edit_id_tx, task_pending_kind_tx,
+    };
+    use eliot_core::api::TaskStatus;
+    let task = match super::tasks::task_summary(db, task_id) {
+        Ok(task) => task,
+        Err(error) if error.code == ErrorCode::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    if matches!(task.status, TaskStatus::Done | TaskStatus::Cancelled) {
+        return Ok(None);
+    }
+    let args = json!({"task_id": task_id, "expected_rev": task.rev});
+    let mut choices = Vec::new();
+    let paused = task.held_reason.as_deref() == Some("blocked:owner_stop");
+    let pause_pending = task_pending_kind_tx(db, task_id, "owner_stop")?;
+    if paused || pause_pending {
+        if !paused || !super::tasks::task_infra_custody_open_on(db, task_id)? {
+            choices.push(action("resume_task", "task.resume", args.clone()));
+        }
+    } else {
+        let mut pause = args.clone();
+        pause["reason"] = json!("Owner paused the Task in Fluent.");
+        choices.push(action("pause_task", "task.stop", pause));
+    }
+    if !task_pending_kind_tx(db, task_id, "cancel")? {
+        let mut cancel = args.clone();
+        cancel["reason"] = Value::Null;
+        choices.push(action("cancel_task", "task.cancel", cancel));
+    }
+    let integration_held: bool = db.query_row(
+        "SELECT COALESCE(held_reason GLOB 'integration_*',0)
+             OR (COALESCE(held_reason,'')='blocked:owner_stop' AND COALESCE(held_reason_before GLOB 'integration_*',0))
+         FROM tasks WHERE id=?1", [task_id], |row| row.get(0),
+    ).map_err(sql_error)?;
+    let edit_now = matches!(
+        task.status,
+        TaskStatus::Ready | TaskStatus::Claimed | TaskStatus::Running | TaskStatus::Held
+    ) && !integration_held;
+    if (edit_now || task_has_open_integration_tx(db, task_id)?)
+        && task_pending_edit_id_tx(db, task_id)?.is_none()
+    {
+        let mut edit = args;
+        edit["goal"] = Value::Null;
+        choices.push(action("edit_task_goal", "task.edit", edit));
+    }
+    Ok(Some(item(
+        OwnerInboxKind::TaskWait,
+        format!("task-control:{task_id}"),
+        format!("{}:{:?}", task.rev, task.status),
+        now,
+        now,
+        "task_controls",
+        None,
+        choices,
+    )))
+}
+
 fn project_task_scoped_waits(
     db: &Connection,
     now: i64,
     items: &mut dyn OwnerInboxItemSink,
     exact: Option<&str>,
+    task_id: Option<&str>,
 ) -> eliot_core::Result<()> {
     let mut statement = db
         .prepare_cached(
@@ -453,10 +555,12 @@ fn project_task_scoped_waits(
          )
          WHERE m.recipient=0 AND m.owner_wait_closed_at IS NULL
            AND (?1 IS NULL OR m.thread=?1)
-           AND COALESCE(c.task_id,r.task_id,s.task_id,a.task_id,t.id) IS NOT NULL",
+           AND COALESCE(c.task_id,r.task_id,s.task_id,a.task_id,t.id) IS NOT NULL
+           AND (?2 IS NULL OR COALESCE(c.task_id,r.task_id,s.task_id,a.task_id,t.id)=?2)
+         LIMIT CASE WHEN ?2 IS NULL THEN -1 ELSE 32 END",
         )
         .map_err(sql_error)?;
-    let mut rows = statement.query([exact]).map_err(sql_error)?;
+    let mut rows = statement.query([exact, task_id]).map_err(sql_error)?;
     while let Some(row) = rows.next().map_err(sql_error)? {
         let subject: String = row.get(0).map_err(sql_error)?;
         let delivery: String = row.get(1).map_err(sql_error)?;
@@ -2952,6 +3056,14 @@ fn project_task_owner_wait(
             choices.push(approve_task_gate(&gate));
         }
     }
+    if let Some(gate) = super::task_integration::task_gate_on(db, &row.task_id)?
+        && gate.state == eliot_core::api::TaskGateState::Open
+        && !choices
+            .iter()
+            .any(|choice| choice.args["gate_id"].as_str() == Some(&gate.id))
+    {
+        append_task_gate_choices(&mut choices, &gate);
+    }
     choices.push(action(
         "inspect",
         "task.get",
@@ -3006,6 +3118,18 @@ fn project_task_owner_wait(
     projected.outcome_unknown = outcome_unknown;
     apply_owner_wait(db, &mut projected, delivery, wait)?;
     Ok(projected)
+}
+
+pub(super) fn append_task_gate_choices(
+    choices: &mut Vec<OwnerAction>,
+    gate: &eliot_core::api::TaskGateView,
+) {
+    let mut args = json!({
+        "task_id": gate.task_id, "expected_rev": gate.rev, "gate_id": gate.id,
+    });
+    choices.push(action("approve_gate", "task.gate.decide", args.clone()));
+    args["reject"] = Value::Null;
+    choices.push(action("reject_gate", "task.gate.decide", args));
 }
 
 fn approve_task_gate(gate: &eliot_core::api::TaskGateView) -> OwnerAction {
@@ -3294,6 +3418,15 @@ fn action(choice: &str, method: &str, args: Value) -> OwnerAction {
         choice: choice.to_owned(),
         method: method.to_owned(),
         args,
+        confirmation: match (choice, method) {
+            ("approve_removal", "task.gate.decide") => {
+                Some("Allow Swarm to remove this archived Task Workspace.".to_owned())
+            }
+            ("cancel_task", "task.cancel") => {
+                Some("Cancel this Task and stop its current work.".to_owned())
+            }
+            _ => None,
+        },
     }
 }
 #[allow(

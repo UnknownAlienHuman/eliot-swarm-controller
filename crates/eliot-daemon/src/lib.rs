@@ -27,7 +27,6 @@ mod monitor;
 pub mod operator;
 mod platform;
 mod proxy;
-pub(crate) mod publication;
 mod redaction;
 mod restart_capacity;
 mod router;

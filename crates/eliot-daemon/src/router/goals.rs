@@ -147,7 +147,6 @@ impl ClaimedGoalRound {
             observation,
             fingerprint_before: None,
             fingerprint_after: None,
-            project_check: None,
             continuation: None,
         });
         let result = self
@@ -983,7 +982,6 @@ impl Router {
                 observation: None,
                 fingerprint_before,
                 fingerprint_after,
-                project_check: None,
                 continuation: Some(GoalContinuation {
                     id: continuation_id,
                     text,
@@ -1067,16 +1065,6 @@ impl Router {
                 decision = Some(GoalRoundDecision::RetryCompletion(reason));
             }
         }
-        let project_check = if probe.project_default
-            && decision.is_none()
-            && let Some(fingerprint) = fingerprint_before.as_ref()
-            && let Some(project) = self.publication_check_project(&probe, &definition).await
-            && work_fingerprint(probe.workspace.as_deref()).await.as_ref() == Some(fingerprint)
-        {
-            Some((project, fingerprint.clone()))
-        } else {
-            None
-        };
         let check_history = (!probe.project_id.is_empty()
             && !matches!(decision, Some(GoalRoundDecision::RetryCompletion(_))))
         .then(|| GoalCheckHistoryEntry {
@@ -1102,7 +1090,6 @@ impl Router {
             observation: None,
             fingerprint_before,
             fingerprint_after: None,
-            project_check,
             continuation: None,
         };
         let result = self.commit_goal_round(&principal, &request, &commit).await;
@@ -1116,48 +1103,6 @@ impl Router {
             project_worker::publish_goal_worktree_pass(self, seq, fingerprint, &definition).await;
         }
         claimed.complete(result)
-    }
-
-    async fn publication_check_project(
-        &self,
-        probe: &eliot_store::GoalRoundProbe,
-        definition: &GoalDefinition,
-    ) -> Option<String> {
-        let workspace = probe.workspace.as_deref()?;
-        if definition
-            .check_cwd
-            .as_deref()
-            .is_some_and(|cwd| cwd != workspace)
-        {
-            return None;
-        }
-        let agent = self
-            .inner
-            .store
-            .lock()
-            .await
-            .get_agent(&probe.view.agent)
-            .ok()??;
-        if agent.generation != probe.view.generation
-            || agent.workspace.as_deref() != Some(workspace)
-            || agent.branch.is_none()
-            || agent.parent.is_some()
-        {
-            return None;
-        }
-        crate::config::load_project_registration_config(&self.inner.data_root)
-            .ok()?
-            .into_iter()
-            .find(|project| {
-                project.id == agent.project
-                    && project
-                        .policy
-                        .as_ref()
-                        .and_then(|policy| policy.check.as_ref())
-                        .is_some_and(|check| check.argv == definition.check)
-                    && project.actions.iter().any(|action| action == "git.publish")
-            })
-            .map(|project| project.id)
     }
 
     /// Retain the error; only proven custody closure may release the marker.
