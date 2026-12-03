@@ -1,7 +1,7 @@
 use super::*;
 use eliot_core::ErrorCode;
 
-pub(super) const CURRENT_SCHEMA_VERSION: i64 = TASK_RUNTIME_INTENT_KIND_VERSION;
+pub(super) const CURRENT_SCHEMA_VERSION: i64 = TASK_CONTROL_LOG_VERSION;
 const HARNESS_CHECK_SCHEMA_VERSION: i64 = 112;
 const WORK_TRUTH_VERSION: i64 = 113;
 const WORK_TRUTH_INTENT_VERSION: i64 = 114;
@@ -57,6 +57,7 @@ const TASK_DEFINITIONS_VERSION: i64 = 163;
 const ROUTE_QUALIFICATION_VERSION: i64 = 164;
 const TASK_EXECUTION_VERSION: i64 = 165;
 const TASK_RUNTIME_INTENT_KIND_VERSION: i64 = 166;
+const TASK_CONTROL_LOG_VERSION: i64 = 167;
 
 fn has_restart_continuation_brief_column(connection: &Connection) -> Result<bool> {
     connection
@@ -3127,6 +3128,18 @@ impl Store {
                  CREATE INDEX task_runtime_intents_pending ON task_runtime_intents(state, task_id, gen)
                    WHERE state IN ('planned','sending','unknown');",
                 Some(TASK_RUNTIME_INTENT_KIND_VERSION),
+            )?;
+        }
+        if current < TASK_CONTROL_LOG_VERSION {
+            self.migrate_sql(
+                "ALTER TABLE task_admissions ADD COLUMN control_seq INTEGER;
+                 ALTER TABLE task_admissions ADD COLUMN control_hash TEXT;
+                 ALTER TABLE task_admissions ADD COLUMN control_record TEXT;
+                 CREATE UNIQUE INDEX task_admissions_control_seq ON task_admissions(control_seq)
+                     WHERE control_seq IS NOT NULL;
+                 CREATE INDEX task_admissions_control_pending ON task_admissions(control_seq)
+                     WHERE control_record IS NOT NULL;",
+                Some(TASK_CONTROL_LOG_VERSION),
             )?;
         }
         Ok(())

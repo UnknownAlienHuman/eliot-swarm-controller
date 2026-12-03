@@ -15,6 +15,7 @@ impl Router {
         let request = params.decode()?;
         let policy = self.secret_policy_snapshot();
         let mut store = self.inner.store.lock().await;
+        self.flush_task_controls(&mut store)?;
         // Keep the Store guard through admission so a workflow edit cannot
         // move the head between the policy read and the Task commit.
         let workflow = store.current_workflow_policy();
@@ -25,6 +26,7 @@ impl Router {
             &policy,
             now_ms(),
         )?;
+        self.flush_task_controls(&mut store)?;
         self.publish_locked(&change.events);
         task_reply(change.value)
     }
@@ -37,7 +39,9 @@ impl Router {
         let request = params.decode()?;
         let policy = self.secret_policy_snapshot();
         let mut store = self.inner.store.lock().await;
+        self.flush_task_controls(&mut store)?;
         let change = store.edit_task(&principal_name(principal), &request, &policy, now_ms())?;
+        self.flush_task_controls(&mut store)?;
         self.publish_locked(&change.events);
         task_reply(change.value)
     }
@@ -51,7 +55,9 @@ impl Router {
         request.validate()?;
         let policy = self.secret_policy_snapshot();
         let mut store = self.inner.store.lock().await;
+        self.flush_task_controls(&mut store)?;
         let change = store.cancel_task(&principal_name(principal), &request, &policy, now_ms())?;
+        self.flush_task_controls(&mut store)?;
         self.publish_locked(&change.events);
         task_reply(change.value)
     }
@@ -63,6 +69,19 @@ impl Router {
         let request = params.decode()?;
         let page = self.inner.store.lock().await.list_tasks(&request)?;
         task_reply(page)
+    }
+
+    pub(super) fn flush_task_controls(&self, store: &mut eliot_store::Store) -> Result<()> {
+        crate::update_backup::drain_task_controls(&self.inner.data_root, store).map_err(|error| {
+            let message = format!(
+                "{}. Task dispatch is paused. The daemon will retry the pending record. If the journal remains unavailable, restore journal access or supply the matching files and restart.",
+                error.message,
+            );
+            if let Err(notice) = store.record_task_control_notice(&message, now_ms()) {
+                crate::logging::record(&self.secret_policy_snapshot(), "task.control_notice_failed", &[], Some(&notice));
+            }
+            Error::new(ErrorCode::AdmissionUnknown, message)
+        })
     }
 
     pub(super) async fn task_get(
