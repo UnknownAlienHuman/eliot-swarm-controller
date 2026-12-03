@@ -25,7 +25,7 @@
 
 **Статус.** Проверка таблиц описана в [tools/README.md](../tools/README.md); она не доказывает работу runtime. Пороги детектора, сроки и размер порций — гипотеза; польза ролей измеряется по принятому результату.
 
-Донор: `crates/eliot-daemon/src/router/goals.rs`, `goal_scope.rs`, `git_monitor.rs`, `crates/eliot-store/src/goals.rs`, `project_assignment.rs`, `crates/eliot-core/src/api/instructions.rs`; детали разбора — [code-map.toml](../code-map.toml).
+Донор: `crates/eliot-daemon/src/router/goals.rs`, `goal_scope.rs`, `git_monitor.rs`, `crates/eliot-store/src/goals.rs`, `project_assignment.rs`, `crates/eliot-core/src/api/instructions.rs`; детали разбора — [code-map.toml](../code-map.toml). Stage 7 anchors at the opening base: workflow edit and export via `crates/eliot-daemon/src/router/config_ops.rs:74` and `crates/eliot-store/src/definitions.rs:251`, budget decision at `crates/eliot-store/src/task_attempts.rs:332`, exact report and review subjects at `crates/eliot-store/src/tasks.rs:3650` and `crates/eliot-store/src/tasks.rs:3696`, and terminal Workspace removal at `crates/eliot-store/src/task_integration.rs:2092`.
 
 ---
 
@@ -189,16 +189,17 @@ ADA AUT-P64: продолжение с остаточного состояния
 
 ## 11. Ручной и автоматический режим
 
-Каждый переход с последствиями имеет в workflow.toml gate = auto или owner. auto — переход делает система. owner — переход ждёт владельца: задача уходит в held(gate) с открытым Gate, запись появляется в swarm inbox и в desktop, владелец отвечает swarm approve \<id> или swarm approve \<id> --reject "причина". Решение пишется в Store как обычный переход, с тем же id и идемпотентностью.
+Workflow policy selects auto or owner for each supported Gate. An owner Gate that blocks Task progress creates a held Task and an Inbox entry. A cleanup Gate controls removal of an archived Workspace while the Task stays terminal. The owner approves or rejects a specific Gate using a stable decision id. Store records the decision and any resulting transition together.
 
-- Гейты — закрытый список видов из [automata.md](automata.md): claim, accept\_review, merge (постановка в merge и push main — один вид), replace\_executor, budget\_extend, dependency, analysis\_verdict, cleanup, deploy. Необратимые из них — merge, cleanup и deploy.
-- Одобрение относится к кандидату той же ревизии. Новая ревизия задачи снимает его; запрет владельца проверяется прямо перед эффектом, а не только в момент постановки в очередь.
+- Use the closed list and per-kind guards in [automata.md](automata.md#условия-gate). Deploy is reserved.
+- Approval binds the exact Gate subject, Task revision and generation, workflow and policy revisions, and the applicable route binding. Revalidate the applicable conditions at the effect boundary. Supersede changed decision bases and keep temporarily blocked decisions visible with the next action.
+
 - swarm cancel \<id> — отмена задачи владельцем: остановка поколения, ветка в archive-ref, задача cancelled.
 - swarm stop \<id> — обратимая owner-пауза; swarm resume снимает только её. При integrating сначала устанавливается фактический исход: выполненный push остаётся выполненным, unknown не превращается в отмену. Правка задачи снимает допуски старой ревизии, но сама не снимает auth, бюджет, infra или pause владельца. Типизированный unblock исправляет конкретную причину и повторно проверяет условия. Полный протокол — [automata.md](automata.md), wire-методы — [cli-mcp.md](cli-mcp.md).
-- Полностью ручной режим — owner на всех гейтах. Полностью автоматический — auto на всех. По умолчанию auto везде, кроме deploy.
+- Supported Gates can be configured individually. The default workflow selects auto for supported Gates.
 - Ожидание владельца не останавливает остальное: агенты на других задачах работают, ждёт только эта задача. Ожидание само не истекает; раз в held\_ttl владелец получает напоминание.
 - Детектор и разбор работают и в ручном режиме, но их вердикты приходят в inbox как предложения.
-- Режим меняется командой swarm workflow edit (метод появляется на этапе 7) без рестарта: демон пишет новую ревизию workflow, новое значение действует со следующего перехода любой задачи; открытая Task берёт новый workflow\_rev на своём следующем переходе. Правка, не прошедшая проверку схемы, отклоняется целиком, действует прежняя ревизия. Ручная правка файла мимо демона видна сверке и отклоняется.
+- The existing owner workflow editor validates and commits a full revision before export. Apply current policy at the next transition and at effect admission. Invalid edits leave the prior revision active. The exported file is a readback of the accepted revision.
 - Ручные действия владельца в Git (свой коммит в main, закрытая вручную ветка) видит сверка (раздел 3 [↗](daemon.md), инварианты 2–4) и отражает в Store, а не воюет с ними.
 
 ### Дочерние задачи и пробуждение
