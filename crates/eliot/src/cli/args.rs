@@ -1101,6 +1101,9 @@ pub(crate) enum TaskCommand {
     Gate {
         #[arg(long)]
         task_id: String,
+        /// Select the cleanup Gate for this Task Workspace (Attempt id).
+        #[arg(long)]
+        workspace_id: Option<String>,
     },
     /// Decide the current Owner gate at the expected Task revision.
     GateDecide {

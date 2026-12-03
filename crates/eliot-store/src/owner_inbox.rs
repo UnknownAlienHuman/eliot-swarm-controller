@@ -4,7 +4,7 @@ use crate::{context::UNDISPATCHED_SWARM_NOTE_SQL, sql_error};
 use eliot_core::ErrorCode;
 use eliot_core::api::{
     GoalMode, GoalStatus, LaunchIntentState, LaunchIntentView, OwnerAction, OwnerInboxItem,
-    OwnerInboxKind, OwnerWait, SwarmLiveness,
+    OwnerInboxKind, OwnerWait, SwarmLiveness, TaskGateState, TaskGateSubject,
 };
 use eliot_core::liveness::{self, AgentWaitEvidence, LivenessObject, Mover};
 use rusqlite::{CachedStatement, Connection, OptionalExtension, ToSql};
@@ -569,22 +569,50 @@ fn project_task_scoped_waits(
         let custody_unknown: bool = row.get(4).map_err(sql_error)?;
         let envelope = super::coordination::owner_wait_envelope_on(db, delivery.clone())?;
         let check_custody = envelope.wait.reason == "check_custody_unproven";
-        let mut actions = vec![action("inspect", "task.get", json!({"task_id":task}))];
+        let mut choices = vec![action("inspect", "task.get", json!({"task_id":task}))];
+        let mut binding = delivery;
+        let mut detail = None;
+        if envelope.wait.reason == "task_cleanup_gate"
+            && let Some(workspace) = subject.strip_prefix("task-cleanup:")
+            && let Some(gate) =
+                super::task_integration::task_cleanup_gate_on(db, &task, Some(workspace))?
+            && gate.state == TaskGateState::Open
+            && let TaskGateSubject::Cleanup {
+                archive_ref,
+                archive_oid,
+                ..
+            } = &gate.subject
+        {
+            binding = json!([binding, gate.id]).to_string();
+            detail = Some(format!(
+                "Workspace {workspace}\nArchive {archive_ref} at {archive_oid}"
+            ));
+            choices[0] = action(
+                "inspect",
+                "task.gate.get",
+                json!({"task_id":task,"workspace_id":workspace}),
+            );
+            let mut args = json!({"task_id":task,"expected_rev":gate.rev,"gate_id":gate.id});
+            choices.push(action("approve_removal", "task.gate.decide", args.clone()));
+            args["reject"] = json!("Keep the archived Workspace.");
+            choices.push(action("keep_workspace", "task.gate.decide", args));
+        }
         if envelope.wait.reason == "gate:dependency"
             && let Some(gate) = super::tasks::dependency_task_gate_on(db, &task)?
         {
-            actions.push(approve_task_gate(&gate));
+            choices.push(approve_task_gate(&gate));
         }
         let mut entry = item(
             OwnerInboxKind::TaskWait,
             subject,
-            delivery.clone(),
+            binding,
             now,
             changed_at,
             &envelope.wait.reason,
             None,
-            actions,
+            choices,
         );
+        entry.detail = detail;
         entry.envelope = Some(envelope);
         entry.blocks_work = custody_unknown || check_custody;
         entry.outcome_unknown = entry.blocks_work || row.get(5).map_err(sql_error)?;
@@ -3070,6 +3098,40 @@ fn project_task_owner_wait(
         json!({"task_id": row.task_id}),
     ));
     let mut detail = row.detail;
+    let mut executor_gate_id = None;
+    if row.status == TaskStatus::Held
+        && matches!(wait.reason.as_str(), "gate:claim" | "gate:replace_executor")
+        && let Some(gate) = crate::Store::claim_task_gate_on(db, &row.task_id)?
+        && gate.state == TaskGateState::Open
+    {
+        let (route, evidence) = match &gate.subject {
+            TaskGateSubject::Claim { route_binding } => {
+                (&route_binding.route_id, "Executor claim".to_owned())
+            }
+            TaskGateSubject::ReplaceExecutor {
+                prior_attempt_id,
+                reason,
+                route_binding,
+            } => (
+                &route_binding.route_id,
+                format!("Executor replacement for {prior_attempt_id} ({reason})"),
+            ),
+            _ => {
+                return Err(crate::Error::new(
+                    ErrorCode::SourceIntegrity,
+                    "Invalid executor Gate subject",
+                ));
+            }
+        };
+        detail = Some(format!("{evidence} on route {route}."));
+        choices.push(action(
+            "approve_executor",
+            "task.gate.decide",
+            json!({"task_id":row.task_id,"expected_rev":gate.rev,"gate_id":gate.id}),
+        ));
+        choices.push(action("reject_executor", "task.gate.decide", json!({"task_id":row.task_id,"expected_rev":gate.rev,"gate_id":gate.id,"reject":"Declined executor admission."})));
+        executor_gate_id = Some(gate.id);
+    }
     if let Some(id) = &delivery
         && row.status == TaskStatus::Held
     {
@@ -3090,7 +3152,7 @@ fn project_task_owner_wait(
             |detail| format!("{detail}\n{evidence}"),
         ));
     }
-    let binding = json!([
+    let mut binding = json!([
         row.project_id,
         row.rev,
         row.status,
@@ -3104,6 +3166,11 @@ fn project_task_owner_wait(
         wait,
         detail,
     ]);
+    if let Some(gate_id) = executor_gate_id
+        && let Some(values) = binding.as_array_mut()
+    {
+        values.push(json!(gate_id));
+    }
     let mut projected = item(
         OwnerInboxKind::TaskWait,
         format!("task:{}", row.task_id),

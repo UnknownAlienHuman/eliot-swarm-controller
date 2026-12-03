@@ -1365,6 +1365,97 @@ fn task_verdict_workflow(conn: &Connection, task: &str) -> Result<WorkflowDefini
     })
 }
 
+pub(super) fn replacement_proposal_on(
+    conn: &Connection,
+    task: &str,
+) -> Result<Option<(String, String)>> {
+    Ok(db!(conn.query_row(
+        "SELECT json_extract(s.verdict,'$.request.id'),s.executor_attempt_id FROM task_analysis_subjects s
+         JOIN tasks t ON t.id=s.task_id AND t.rev=s.rev AND t.gen=s.gen AND t.current_attempt_id=s.analyst_attempt_id
+         JOIN task_attempts a ON a.attempt_id=s.analyst_attempt_id AND a.status='stopped'
+         WHERE s.task_id=?1 AND s.closed_at IS NULL AND t.held_reason IN ('gate:replace_executor','analysis')
+           AND json_extract(s.verdict,'$.gate')='replace_executor'",
+        [task], |row| Ok((row.get(0)?,row.get(1)?)),
+    ).optional()))
+}
+
+pub(super) fn apply_replacement_proposal_tx(
+    tx: &Transaction<'_>,
+    task: &str,
+    verdict_id: &str,
+    now: i64,
+) -> Result<Vec<Event>> {
+    let mut state = load_task_execution_state_on(tx, task)?;
+    let pending: Option<(String, String)> = db!(tx
+        .query_row(
+            "SELECT packet_digest,verdict FROM task_analysis_subjects
+         WHERE task_id=?1 AND rev=?2 AND gen=?3 AND closed_at IS NULL
+           AND json_extract(verdict,'$.request.id')=?4",
+            params![state.task_id, state.rev, state.r#gen, verdict_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional());
+    let Some((packet, raw)) = pending else {
+        return Err(Error::new(
+            ErrorCode::StaleSubject,
+            "Replacement verdict is no longer pending",
+        ));
+    };
+    let mut verdict: RecordedVerdict = serde_json::from_str(&raw).map_err(|_| {
+        Error::new(
+            ErrorCode::SourceIntegrity,
+            "Stored replacement verdict is invalid",
+        )
+    })?;
+    let analyst = state
+        .current_attempt
+        .as_ref()
+        .filter(|attempt| {
+            attempt.role == AttemptRole::Analyst
+                && attempt.status == AttemptStatus::Stopped
+                && attempt.id == verdict.author_attempt_id
+        })
+        .ok_or_else(|| {
+            Error::new(
+                ErrorCode::StaleSubject,
+                "Replacement requires the drained verdict author",
+            )
+        })?;
+    if verdict.gate.as_deref() != Some("replace_executor")
+        || !matches!(
+            verdict.request.verdict,
+            TaskVerdictDecision::Replace | TaskVerdictDecision::RestartClean
+        )
+    {
+        return Err(Error::new(
+            ErrorCode::StaleSubject,
+            "Replacement verdict changed",
+        ));
+    }
+    let scope = CommandScope {
+        op_id: format!("verdict-stop-{verdict_id}"),
+        task: state.task_id.clone(),
+        rev: state.rev,
+        r#gen: state.r#gen,
+        attempt_id: analyst.id.clone(),
+    };
+    verdict.gate = None;
+    db!(tx.execute(
+        "UPDATE task_analysis_subjects SET verdict=?2 WHERE packet_digest=?1 AND closed_at IS NULL",
+        params![packet, encode_json(&verdict)?],
+    ));
+    state.held_reason = Some("analysis".to_owned());
+    super::super::tasks::apply_task_execution_state_tx(tx, &state, now)?;
+    let events = resolve_analysis_stop_tx(tx, &scope, now)?;
+    if load_task_execution_state_on(tx, &scope.task)?.status != TaskStatus::Ready {
+        return Err(Error::new(
+            ErrorCode::StaleSubject,
+            "The approved replacement did not reach claim admission",
+        ));
+    }
+    Ok(events)
+}
+
 pub(super) fn resolve_analysis_stop_tx(
     tx: &Transaction<'_>,
     scope: &CommandScope,
