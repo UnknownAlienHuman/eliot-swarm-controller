@@ -131,8 +131,9 @@ pub use routing::{
 pub use secrets::SecretPolicy;
 pub use source_handoff::{SourceHandoff, SourceHandoffAck, SourceHandoffGap};
 pub use task_execution::{
-    AttemptRole, AttemptStatus, BudgetCharge, ClaimBlocker, ClaimBlockerReason, ClaimFacts,
-    CommandScope, ExecutionScope, NativeWorkEvidence, RecoveryEvidence, TaskAttempt,
+    AnalysisSubject, AttemptRole, AttemptStatus, BudgetCharge, ClaimBlocker, ClaimBlockerReason,
+    ClaimFacts, CommandScope, ExecutionScope, NativeWorkEvidence, RecoveryEvidence, RouteIndependence, TaskAttempt,
+    TaskDetectorAction, TaskDetectorCounters, TaskTurnSnapshot,
     TaskEditRuntime, TaskExecutionEvent, TaskExecutionFact, TaskExecutionIntent,
     TaskExecutionState, TaskExecutionTransition, TaskFactKind, TaskFactReceipt, TaskFactRequest,
     TaskSourceBatch, reduce_task_execution, task_execution_transition_table,

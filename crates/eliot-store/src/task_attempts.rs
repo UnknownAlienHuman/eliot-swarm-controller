@@ -2,8 +2,14 @@
 
 use super::tasks::enum_text;
 use super::*;
+
+mod analysis;
+mod detector;
+pub use analysis::{TaskAnalysisAdmission, TaskAnalysisRoute};
+pub use detector::TaskTurnCapture;
+pub(super) use detector::record_task_turn_observation_tx;
 use eliot_core::{
-    AcceptedRouteBinding, AttemptStatus, ClaimBlocker, ClaimBlockerReason, ClaimFacts,
+    AcceptedRouteBinding, AttemptRole, AttemptStatus, ClaimBlocker, ClaimBlockerReason, ClaimFacts,
     CommandScope, NativeWorkEvidence, ProcessIdentity, TaskAttempt, TaskEditRuntime,
     TaskExecutionEvent, TaskExecutionFact, TaskExecutionIntent, TaskExecutionState, TaskFactKind,
     TaskFactReceipt, TaskFactRequest, WorkspacePreparationInput,
@@ -15,6 +21,15 @@ use eliot_core::{
     reduce_task_execution,
 };
 use serde::{Deserialize, Serialize};
+
+fn task_role_authorized(status: TaskStatus, held_reason: Option<&str>, role: AttemptRole) -> bool {
+    match role {
+        AttemptRole::Executor => matches!(status, TaskStatus::Claimed | TaskStatus::Running),
+        AttemptRole::Analyst => status == TaskStatus::Held && held_reason == Some("analysis"),
+        AttemptRole::Reviewer => status == TaskStatus::Review,
+        AttemptRole::Manager => false,
+    }
+}
 
 const TASK_WORKSPACE_ARCHIVES: &str = "
     SELECT i.scope_json, i.task_id, i.gen,
@@ -204,7 +219,8 @@ mod runtime {
                                  ELSE i.reason END = 'revision_boundary_timeout'
                       ORDER BY si.created_at DESC,si.rev DESC,si.op_id DESC LIMIT 1),
                     CASE WHEN i.kind='revision_changed' AND i.state='planned'
-                         AND t.status='running' AND a.status='running' THEN i.created_at END
+                         AND t.status='running' AND a.status='running' THEN i.created_at END,
+                    a.independence
              FROM task_runtime_intents i
              JOIN tasks t ON t.id=i.task_id
              JOIN task_attempts a ON a.task_id=i.task_id AND a.gen=i.gen AND a.attempt_id=i.attempt_id
@@ -246,6 +262,7 @@ mod runtime {
                     row.get::<_, Option<String>>(29)?,
                     row.get::<_, Option<String>>(30)?,
                     row.get::<_, Option<i64>>(31)?,
+                    row.get::<_, Option<String>>(32)?,
                 ))
             },
         )
@@ -284,6 +301,7 @@ mod runtime {
             original_start_scope_json,
             recovery_start_scope_json,
             running_revision_created_at,
+            independence,
         )) = row
         else {
             return Ok(None);
@@ -308,6 +326,7 @@ mod runtime {
             deadline_ms,
             status: read_runtime_enum(&status)?,
             native_work: read_runtime_enum(&native_work)?,
+            independence: independence.as_deref().map(read_runtime_enum).transpose()?,
         };
         if !scope_matches_attempt(scope, &attempt) {
             return Err(Error::new(
@@ -892,19 +911,19 @@ mod runtime {
             {
                 return Ok(false);
             }
-            let (status, current_attempt): (TaskStatus, Option<String>) = self
+            let (status, current_attempt, held_reason): (TaskStatus, Option<String>, Option<String>) = self
                 .connection
                 .query_row(
-                    "SELECT status,current_attempt_id FROM tasks WHERE id=?1 AND rev=?2 AND gen=?3",
+                    "SELECT status,current_attempt_id,held_reason FROM tasks WHERE id=?1 AND rev=?2 AND gen=?3",
                     params![scope.task, scope.rev, scope.r#gen],
-                    |row| Ok((read_runtime_enum_from_row(row, 0)?, row.get(1)?)),
+                    |row| Ok((read_runtime_enum_from_row(row, 0)?, row.get(1)?, row.get(2)?)),
                 )
                 .optional()
                 .map_err(sql_error)?
-                .unwrap_or((TaskStatus::Cancelled, None));
-            if !matches!(status, TaskStatus::Claimed | TaskStatus::Running)
+                .unwrap_or((TaskStatus::Cancelled, None, None));
+            if !super::task_role_authorized(status, held_reason.as_deref(), intent.attempt.role)
                 || current_attempt.as_deref() != Some(scope.attempt_id.as_str())
-                || (status == TaskStatus::Claimed && intent.attempt.deadline_ms <= now)
+                || (status != TaskStatus::Running && intent.attempt.deadline_ms <= now)
             {
                 return Ok(false);
             }
@@ -2284,22 +2303,20 @@ mod runtime {
         {
             return Ok(false);
         }
-        let current: Option<(String, Option<String>)> = tx
+        let current: Option<(String, Option<String>, Option<String>)> = tx
             .query_row(
-                "SELECT status,current_attempt_id FROM tasks WHERE id=?1 AND rev=?2 AND gen=?3",
+                "SELECT status,current_attempt_id,held_reason FROM tasks WHERE id=?1 AND rev=?2 AND gen=?3",
                 params![scope.task, scope.rev, scope.r#gen],
-                |row| Ok((row.get(0)?, row.get(1)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
             .optional()
             .map_err(sql_error)?;
-        let Some((status, attempt_id)) = current else {
+        let Some((status, attempt_id, held_reason)) = current else {
             return Ok(false);
         };
-        if !matches!(
-            read_runtime_enum::<TaskStatus>(&status)?,
-            TaskStatus::Claimed | TaskStatus::Running
-        ) || attempt_id.as_deref() != Some(scope.attempt_id.as_str())
-            || (status == "claimed" && intent.attempt.deadline_ms <= now)
+        if !super::task_role_authorized(read_runtime_enum(&status)?, held_reason.as_deref(), intent.attempt.role)
+            || attempt_id.as_deref() != Some(scope.attempt_id.as_str())
+            || (status != "running" && intent.attempt.deadline_ms <= now)
         {
             return Ok(false);
         }
@@ -2335,7 +2352,7 @@ mod workspaces {
             self.task_write(|tx| {
             let intent = planned_workspace_intent(tx, scope, now)?;
             if input.project != intent.project_id
-                || input.requested_branch != format!("swarm/{}-g{}", scope.task, scope.r#gen)
+                || input.requested_branch != scope.workspace_branch(intent.attempt.role)
                 || !core::api::is_git_oid(&input.base_oid)
                 || !Path::new(&input.repo_path).is_absolute()
                 || !Path::new(&input.repo_common_dir).is_absolute()
@@ -3055,17 +3072,18 @@ pub(crate) fn load_task_execution_state_on(
         })?;
     let current_attempt = attempt_id.map(|attempt_id| {
         conn.query_row(
-            "SELECT gen,authorized_rev,role,n,status,budget_charge,native_work,deadline_ms,route_binding_json
+            "SELECT gen,authorized_rev,role,n,status,budget_charge,native_work,deadline_ms,route_binding_json,independence
              FROM task_attempts WHERE task_id=?1 AND attempt_id=?2",
             params![task_id,attempt_id],
             |row| Ok((row.get::<_,i64>(0)?,row.get::<_,i64>(1)?,row.get::<_,String>(2)?,row.get::<_,i64>(3)?,
-                row.get::<_,String>(4)?,row.get::<_,String>(5)?,row.get::<_,String>(6)?,row.get::<_,i64>(7)?,row.get::<_,String>(8)?)),
-        ).optional().map_err(sql_error)?.map(|(attempt_gen,authorized_rev,role,n,status,charge,native_work,deadline_ms,route)| {
+                row.get::<_,String>(4)?,row.get::<_,String>(5)?,row.get::<_,String>(6)?,row.get::<_,i64>(7)?,row.get::<_,String>(8)?,row.get::<_,Option<String>>(9)?)),
+        ).optional().map_err(sql_error)?.map(|(attempt_gen,authorized_rev,role,n,status,charge,native_work,deadline_ms,route,independence)| {
             Ok(TaskAttempt { id:attempt_id, task:task_id.to_owned(), r#gen:attempt_gen, authorized_rev,
                 role:read_task_enum_value(&role).map_err(sql_error)?, n,
                 status:read_task_enum_value(&status).map_err(sql_error)?,
                 budget_charge:read_task_enum_value(&charge).map_err(sql_error)?,
                 native_work:read_task_enum_value(&native_work).map_err(sql_error)?, deadline_ms,
+                independence:independence.as_deref().map(read_task_enum_value).transpose().map_err(sql_error)?,
                 route_binding:serde_json::from_str(&route).map_err(|_| Error::new(ErrorCode::SourceIntegrity,
                     "stored Task route binding is invalid"))? })
         }).transpose()
@@ -3094,13 +3112,13 @@ pub(crate) fn persist_task_execution_transition_tx(
         let route_binding = encode_json(&attempt.route_binding)?;
         db!(tx.execute(
             "INSERT INTO task_attempts(task_id,gen,attempt_id,authorized_rev,role,n,status,budget_charge,
-                 native_work,deadline_ms,route_binding_json,created_at,updated_at)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?12)
+                 native_work,deadline_ms,route_binding_json,created_at,updated_at,independence)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?12,?13)
              ON CONFLICT(task_id,gen,attempt_id) DO UPDATE SET status=excluded.status,
                  budget_charge=excluded.budget_charge,native_work=excluded.native_work,updated_at=excluded.updated_at",
             params![attempt.task,attempt.r#gen,attempt.id,attempt.authorized_rev,enum_text(attempt.role)?,attempt.n,
                 enum_text(attempt.status)?,enum_text(attempt.budget_charge)?,enum_text(attempt.native_work)?,
-                attempt.deadline_ms,route_binding,now],
+                attempt.deadline_ms,route_binding,now,attempt.independence.map(enum_text).transpose()?],
         ));
         let custody_namespace: String = db!(tx.query_row(
             "SELECT namespace FROM custody_binding WHERE singleton=1",
@@ -3334,9 +3352,9 @@ fn supersede_unsent_task_commands(
 /// generation/revision input cannot reach a reducer or become a replay.
 pub(super) fn require_current_task_scope_on(conn: &Connection, scope: &CommandScope) -> Result<()> {
     scope.validate()?;
-    let current: Option<(i64, i64, String, i64, String, String)> = conn
+    let current: Option<(i64, i64, String, i64, TaskStatus, String, Option<String>, AttemptRole)> = conn
         .query_row(
-            "SELECT t.rev,t.gen,t.current_attempt_id,a.authorized_rev,t.status,a.status
+            "SELECT t.rev,t.gen,t.current_attempt_id,a.authorized_rev,t.status,a.status,t.held_reason,a.role
              FROM tasks t
              JOIN task_attempts a ON a.task_id=t.id AND a.gen=t.gen
                 AND a.attempt_id=t.current_attempt_id
@@ -3348,14 +3366,16 @@ pub(super) fn require_current_task_scope_on(conn: &Connection, scope: &CommandSc
                     row.get(1)?,
                     row.get(2)?,
                     row.get(3)?,
-                    row.get(4)?,
+                    read_task_enum(row, 4)?,
                     row.get(5)?,
+                    row.get(6)?,
+                    read_task_enum(row, 7)?,
                 ))
             },
         )
         .optional()
         .map_err(sql_error)?;
-    let Some((task_rev, task_gen, attempt_id, authorized_rev, task_status, attempt_status)) =
+    let Some((task_rev, task_gen, attempt_id, authorized_rev, task_status, attempt_status, held_reason, role)) =
         current
     else {
         return Err(Error::new(
@@ -3375,7 +3395,7 @@ pub(super) fn require_current_task_scope_on(conn: &Connection, scope: &CommandSc
             "Task command scope no longer names the current revision",
         ));
     }
-    if !matches!(task_status.as_str(), "claimed" | "running")
+    if !task_role_authorized(task_status, held_reason.as_deref(), role)
         || !matches!(attempt_status.as_str(), "starting" | "running")
     {
         return Err(Error::new(
@@ -4434,7 +4454,7 @@ impl Store {
                 .connection
                 .query_row(
                     "SELECT gen,authorized_rev,role,n,status,budget_charge,native_work,
-                        deadline_ms,route_binding_json
+                        deadline_ms,route_binding_json,independence
                  FROM task_attempts WHERE task_id=?1 AND attempt_id=?2",
                     params![task_id, attempt_id],
                     |row| {
@@ -4448,6 +4468,7 @@ impl Store {
                             row.get::<_, String>(6)?,
                             row.get::<_, i64>(7)?,
                             row.get::<_, String>(8)?,
+                            row.get::<_, Option<String>>(9)?,
                         ))
                     },
                 )
@@ -4464,6 +4485,7 @@ impl Store {
                     native_work,
                     deadline_ms,
                     route,
+                    independence,
                 )| {
                     Ok(TaskAttempt {
                         id: attempt_id,
@@ -4482,6 +4504,7 @@ impl Store {
                         deadline_ms,
                         status: read_task_enum_value(&status).map_err(sql_error)?,
                         native_work: read_task_enum_value(&native_work).map_err(sql_error)?,
+                        independence: independence.as_deref().map(read_task_enum_value).transpose().map_err(sql_error)?,
                     })
                 },
             )

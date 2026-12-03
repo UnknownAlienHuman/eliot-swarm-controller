@@ -101,6 +101,7 @@ struct TaskSession {
     client: NativeClient,
     resumed: bool,
     last_turn: Option<TaskInitialTurn>,
+    last_detector_steer: Option<TaskDetectorSteer>,
     revision_ack: Option<TaskRevisionAck>,
     launch: TaskAttemptStartParams,
     event_turn: watch::Sender<TaskEventTurn>,
@@ -123,6 +124,22 @@ struct TaskInitialTurn {
     /// None means the native effect was dispatched or is otherwise
     /// unresolved. It must never be sent again for this scope.
     turn_id: Option<String>,
+}
+
+struct TaskDetectorSteer {
+    scope: CommandScope,
+    op_id: String,
+    previous_turn_id: String,
+    input_digest: String,
+    turn_id: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TaskDetectorReadbackParams {
+    scope: CommandScope,
+    op_id: String,
+    previous_turn_id: String,
 }
 
 struct Initialized {
@@ -998,6 +1015,7 @@ impl CodexPlugin {
             "task.revision_changed" => self.task_revision_changed(&request.params, client).await,
             "task.revision_readback" => self.task_revision_readback(&request.params),
             "task.initial_send" => self.task_initial_send(&request.params).await,
+            "task.initial_readback" => self.task_detector_readback(&request.params),
             "agent.start.continue" => Box::pin(self.continue_start(&request.params)).await,
             "agent.command" => self.command(&request.params).await,
             "agent.snapshot" => self.snapshot(&request.params).await,
@@ -1762,6 +1780,7 @@ impl CodexPlugin {
             client,
             resumed: params.native_session.is_some(),
             last_turn: None,
+            last_detector_steer: None,
             revision_ack: None,
             launch: params,
             event_turn,
@@ -2028,10 +2047,48 @@ impl CodexPlugin {
         })
     }
 
+    fn task_detector_readback(&self, raw: &Value) -> Result<Value> {
+        let params: TaskDetectorReadbackParams = decode(
+            raw,
+            "Codex Task detector readback params are invalid",
+        )?;
+        params.scope.validate()?;
+        if params.op_id.trim().is_empty() || params.previous_turn_id.trim().is_empty() {
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "Task detector readback key is invalid",
+            ));
+        };
+        let Some(session) = self.task_session.as_ref() else {
+            return Ok(Value::Null);
+        };
+        validate_task_owner_scope(&session.start_scope, &params.scope)?;
+        let Some(receipt) = session.last_detector_steer.as_ref() else {
+            return Ok(Value::Null);
+        };
+        if receipt.scope != params.scope
+            || receipt.op_id != params.op_id
+            || receipt.previous_turn_id != params.previous_turn_id
+        {
+            return Ok(Value::Null);
+        }
+        if let Some(turn_id) = &receipt.turn_id {
+            Ok(json!({"turn_id": turn_id}))
+        } else {
+            Err(Error::new(
+                ErrorCode::Unknown,
+                "Task detector steer was dispatched without a native turn receipt",
+            ))
+        }
+    }
+
     async fn task_initial_send(&mut self, raw: &Value) -> Result<Value> {
         let params: TaskAttemptInitialSendParams =
             decode(raw, "Codex TaskAttempt initial-send params are invalid")?;
         params.validate()?;
+        if params.next_turn_op_id.is_some() {
+            return self.task_detector_steer(params).await;
+        }
         let session = self.task_session.as_mut().ok_or_else(|| {
             Error::new(
                 ErrorCode::BadState,
@@ -2129,6 +2186,133 @@ impl CodexPlugin {
                     "Task fact source closed after turn dispatch",
                 )
             })?;
+        Ok(json!({"turn_id": turn_id}))
+    }
+
+    async fn task_detector_steer(&mut self, params: TaskAttemptInitialSendParams) -> Result<Value> {
+        let session = self.task_session.as_mut().ok_or_else(|| {
+            Error::new(
+                ErrorCode::BadState,
+                "Codex TaskAttempt session has not started",
+            )
+        })?;
+        let op_id = params.next_turn_op_id.clone().ok_or_else(|| {
+            Error::new(ErrorCode::Invalid, "Task detector steer omitted operation ID")
+        })?;
+        let previous_turn_id = params.previous_turn_id.clone().ok_or_else(|| {
+            Error::new(ErrorCode::Invalid, "Task detector steer omitted prior turn ID")
+        })?;
+        validate_task_owner_scope(&session.start_scope, &params.scope)?;
+        if session.authorized_scope != params.scope {
+            return Err(Error::new(
+                ErrorCode::ScopeMismatch,
+                "Task detector steer scope does not match its authorized revision",
+            ));
+        }
+        let input_digest = eliot_core::api::inference::sha256_hex(params.text.as_bytes());
+        if let Some(existing) = session.last_detector_steer.as_ref() {
+            if existing.scope != params.scope
+                || existing.op_id != op_id
+                || existing.previous_turn_id != previous_turn_id
+            {
+                return Err(Error::new(
+                    ErrorCode::Conflict,
+                    "another Task detector steer already owns the native receipt",
+                ));
+            }
+            if existing.input_digest != input_digest {
+                return Err(Error::new(
+                    ErrorCode::IdConflict,
+                    "Task detector steer replay has different input",
+                ));
+            }
+            return existing
+                .turn_id
+                .as_ref()
+                .map(|turn_id| json!({"turn_id": turn_id}))
+                .ok_or_else(|| {
+                    Error::new(
+                        ErrorCode::Unknown,
+                        "Task detector steer was already dispatched or is unresolved",
+                    )
+                });
+        }
+        let prior = find_owned_turn(
+            &session.client,
+            &session.native_ref,
+            &previous_turn_id,
+            Instant::now() + RPC_TIMEOUT,
+        )
+        .await?
+        .ok_or_else(|| {
+            Error::new(
+                ErrorCode::NativeReadback,
+                "Task detector prior turn was not found in native readback",
+            )
+        })?;
+        let status = prior
+            .get("status")
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorCode::NativeReadback,
+                    "Task detector prior turn omitted native status",
+                )
+            })?;
+        if !matches!(status, "completed" | "interrupted" | "failed") {
+            return Err(Error::new(
+                ErrorCode::BadState,
+                "Task detector prior turn is not terminal",
+            ));
+        }
+        session
+            .event_turn
+            .send(TaskEventTurn::Pending)
+            .map_err(|_| Error::new(ErrorCode::NativeNotDispatched, "Task fact source closed before detector steer"))?;
+        session.last_detector_steer = Some(TaskDetectorSteer {
+            scope: params.scope.clone(),
+            op_id,
+            previous_turn_id,
+            input_digest,
+            turn_id: None,
+        });
+        let turn = session
+            .client
+            .call(
+                "turn/start",
+                serde_json::to_value(NativeTurnStartParams {
+                    thread_id: session.native_ref.clone(),
+                    input: vec![NativeUserInput::Text(NativeTextUserInput::text(params.text))],
+                    cwd: None,
+                    model: Some(session.selected_model.clone()),
+                    effort: session.selected_effort.clone(),
+                    collaboration_mode: None,
+                    sandbox_policy: None,
+                    client_user_message_id: None,
+                })
+                .map_err(|_| Error::new(ErrorCode::Internal, "Task detector steer params could not be encoded"))?,
+                Instant::now() + RPC_TIMEOUT,
+            )
+            .await?;
+        let turn: NativeTurnStartResponse = serde_json::from_value(turn).map_err(|_| {
+            Error::new(ErrorCode::NativeReadback, "Task detector steer omitted its exact turn identity")
+        })?;
+        if turn.turn.id.trim().is_empty() {
+            return Err(Error::new(ErrorCode::NativeReadback, "Task detector steer returned an empty identity"));
+        }
+        let turn_id = turn.turn.id;
+        session
+            .last_detector_steer
+            .as_mut()
+            .expect("detector receipt inserted above")
+            .turn_id = Some(turn_id.clone());
+        session
+            .event_turn
+            .send(TaskEventTurn::Bound {
+                scope: params.scope,
+                turn_id: turn_id.clone(),
+            })
+            .map_err(|_| Error::new(ErrorCode::Unknown, "Task fact source closed after detector dispatch"))?;
         Ok(json!({"turn_id": turn_id}))
     }
 

@@ -79,6 +79,10 @@ impl TaskNativeSession {
 pub struct TaskAttemptInitialSendParams {
     pub scope: CommandScope,
     pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_turn_op_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_turn_id: Option<String>,
 }
 
 impl TaskAttemptInitialSendParams {
@@ -88,6 +92,21 @@ impl TaskAttemptInitialSendParams {
             return Err(crate::Error::new(
                 crate::ErrorCode::Invalid,
                 "Task initial business input is invalid",
+            ));
+        }
+        if self.next_turn_op_id.is_some() != self.previous_turn_id.is_some()
+            || self
+                .next_turn_op_id
+                .as_deref()
+                .is_some_and(|value| value.trim().is_empty() || value.contains('\0'))
+            || self
+                .previous_turn_id
+                .as_deref()
+                .is_some_and(|value| value.trim().is_empty() || value.contains('\0'))
+        {
+            return Err(crate::Error::new(
+                crate::ErrorCode::Invalid,
+                "Task next-turn binding is invalid",
             ));
         }
         Ok(())

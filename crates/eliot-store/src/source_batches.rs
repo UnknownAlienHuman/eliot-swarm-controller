@@ -586,6 +586,21 @@ impl Store {
         exact_secrets: &[String],
         now: i64,
     ) -> Result<Change<BatchAck>> {
+        self.put_task_batch_with_turn_capture(runtime, batch, exact_secrets, now, None)
+    }
+
+    /// Commit an authenticated Task source batch, optionally carrying the
+    /// bounded F-component captured at the live turn boundary.  Journal replay
+    /// deliberately uses the wrapper above with no capture and never probes
+    /// the worktree after the fact.
+    pub fn put_task_batch_with_turn_capture(
+        &mut self,
+        runtime: &core::CommandScope,
+        batch: core::TaskSourceBatch,
+        exact_secrets: &[String],
+        now: i64,
+        turn_capture: Option<task_attempts::TaskTurnCapture>,
+    ) -> Result<Change<BatchAck>> {
         runtime.validate()?;
         batch.scope.validate()?;
         if now < 0 {
@@ -604,7 +619,8 @@ impl Store {
             ));
         }
         self.ensure_writer_healthy()?;
-        let result = self.put_task_batch_inner(runtime, batch, exact_secrets, now);
+        let result =
+            self.put_task_batch_inner(runtime, batch, exact_secrets, now, turn_capture.as_ref());
         self.fault_on_persistence_error(&result);
         result
     }
@@ -615,6 +631,7 @@ impl Store {
         batch: core::TaskSourceBatch,
         exact_secrets: &[String],
         now: i64,
+        turn_capture: Option<&task_attempts::TaskTurnCapture>,
     ) -> Result<Change<BatchAck>> {
         require_nonempty(&batch.batch_id, "batch_id")?;
         if batch.events.is_empty() {
@@ -752,6 +769,7 @@ impl Store {
 
         let stale = !current;
         let mut committed = Vec::new();
+        let mut observation_events = Vec::new();
         for (index, event) in events.iter().enumerate() {
             if refused.binary_search(&index).is_err() && stale && !is_late_task_fact(&event.kind) {
                 continue;
@@ -784,6 +802,16 @@ impl Store {
                 &runtime.op_id,
                 !stale,
             )?;
+            if event.kind == "turn.completed" {
+                observation_events.extend(super::task_attempts::record_task_turn_observation_tx(
+                    &tx,
+                    runtime,
+                    &batch.scope,
+                    &stored,
+                    turn_capture,
+                    now,
+                )?);
+            }
             committed.push(stored);
         }
         let first_seq = committed.first().map_or(0, |event| event.seq);
@@ -805,6 +833,8 @@ impl Store {
             &batch_digest,
         )?;
         commit_transaction(tx, &self.write_faulted)?;
+        committed.extend(observation_events);
+        committed.sort_by_key(|event| event.seq);
         Ok(Change {
             value: ack,
             events: committed,

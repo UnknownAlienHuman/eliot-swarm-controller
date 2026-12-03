@@ -263,6 +263,8 @@ impl PluginHost {
         let request = TaskAttemptInitialSendParams {
             scope: scope.clone(),
             text: text.to_owned(),
+            next_turn_op_id: None,
+            previous_turn_id: None,
         };
         request.validate()?;
         let client = self.retained_task_plugin(scope)?;
@@ -287,6 +289,95 @@ impl PluginHost {
                 Error::new(
                     ErrorCode::NativeReadback,
                     "Task revision turn omitted its exact turn ID",
+                )
+            })
+    }
+
+    /// Send one detector steer after the exact prior native turn has drained.
+    /// The plugin owns the native idempotency receipt; an unknown call is
+    /// never retried by this transport.
+    pub(crate) async fn send_task_detector_steer(
+        &self,
+        scope: &CommandScope,
+        op_id: &str,
+        previous_turn_id: &str,
+        text: &str,
+    ) -> Result<String> {
+        let request = TaskAttemptInitialSendParams {
+            scope: scope.clone(),
+            text: text.to_owned(),
+            next_turn_op_id: Some(op_id.to_owned()),
+            previous_turn_id: Some(previous_turn_id.to_owned()),
+        };
+        request.validate()?;
+        let client = self.retained_task_plugin(scope)?;
+        let value = client
+            .call(
+                "task.initial_send",
+                serde_json::to_value(request).map_err(|_| {
+                    Error::new(
+                        ErrorCode::Internal,
+                        "Task detector steer params could not be encoded",
+                    )
+                })?,
+                Instant::now() + Duration::from_secs(90),
+            )
+            .await?;
+        value
+            .get("turn_id")
+            .and_then(Value::as_str)
+            .filter(|turn_id| !turn_id.trim().is_empty())
+            .map(str::to_owned)
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorCode::NativeReadback,
+                    "Task detector steer omitted its exact turn ID",
+                )
+            })
+    }
+
+    /// Read back a detector steer without reissuing its native effect.
+    pub(crate) async fn read_task_detector_steer(
+        &self,
+        scope: &CommandScope,
+        op_id: &str,
+        previous_turn_id: &str,
+    ) -> Result<Option<String>> {
+        scope.validate()?;
+        if op_id.trim().is_empty()
+            || previous_turn_id.trim().is_empty()
+            || op_id.contains('\0')
+            || previous_turn_id.contains('\0')
+        {
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "Task detector steer readback key is invalid",
+            ));
+        }
+        let client = self.retained_task_plugin(scope)?;
+        let value = client
+            .call(
+                "task.initial_readback",
+                serde_json::json!({
+                    "scope": scope,
+                    "op_id": op_id,
+                    "previous_turn_id": previous_turn_id,
+                }),
+                Instant::now() + Duration::from_secs(90),
+            )
+            .await?;
+        if value.is_null() {
+            return Ok(None);
+        }
+        value
+            .get("turn_id")
+            .and_then(Value::as_str)
+            .filter(|turn_id| !turn_id.trim().is_empty())
+            .map(|turn_id| Some(turn_id.to_owned()))
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorCode::NativeReadback,
+                    "Task detector steer readback omitted its exact turn ID",
                 )
             })
     }
@@ -763,6 +854,8 @@ impl PluginHost {
         let send = TaskAttemptInitialSendParams {
             scope: request.scope.clone(),
             text: request.initial_input.clone(),
+            next_turn_op_id: None,
+            previous_turn_id: None,
         };
         let turn = client
             .call(

@@ -42,6 +42,7 @@ impl WorkspaceManager {
     pub(crate) async fn prepare_task_workspace(
         &self,
         scope: &CommandScope,
+        role: eliot_core::AttemptRole,
         registration: &ProjectRegistrationView,
         saved: Option<TaskWorkspaceCustody>,
         task_md: &str,
@@ -61,7 +62,7 @@ impl WorkspaceManager {
             }
             (input, saved.scope, saved.ready, saved.workspace_process)
         } else {
-            let branch = format!("swarm/{}-g{}", scope.task, scope.r#gen);
+            let branch = scope.workspace_branch(role);
             let path = self.inner.data_root.join("worktrees").join(&branch);
             let path = path.to_str().ok_or_else(|| {
                 problem(
@@ -203,7 +204,7 @@ impl WorkspaceManager {
                 "Cancelled Task Workspace preparation is missing",
             )
         })?;
-        let expected_branch = format!("swarm/{}-g{}", scope.task, scope.r#gen);
+        let expected_branch = scope.workspace_branch(saved.attempt.role);
         let expected_path = self
             .inner
             .data_root
@@ -235,7 +236,7 @@ impl WorkspaceManager {
                 "Cancelled Task Workspace could not be verified for archival",
             ));
         };
-        let archive = format!("refs/swarm/archive/{}-g{}", scope.task, scope.r#gen);
+        let archive = expected_branch.replacen("swarm/", "refs/swarm/archive/", 1);
         let probe = GitProbe::new()?;
         let repo = Path::new(&preparation.repo_path);
         let common = Path::new(&preparation.repo_common_dir);

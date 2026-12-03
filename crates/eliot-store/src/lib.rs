@@ -386,9 +386,9 @@ mod swarm_usage;
 pub(crate) mod task_attempts;
 mod tasks;
 pub use task_attempts::{
-    TaskClaimBlockerTransition, TaskClaimCandidate, TaskClaimInput, TaskClaimOutcome,
+    TaskAnalysisAdmission, TaskAnalysisRoute, TaskClaimBlockerTransition, TaskClaimCandidate, TaskClaimInput, TaskClaimOutcome,
     TaskDispatchState, TaskIntentKind, TaskIntentWork, TaskRuntimeIntent, TaskStopProof,
-    TaskWorkspaceCustody, TaskWorkspaceCustodyRow,
+    TaskTurnCapture, TaskWorkspaceCustody, TaskWorkspaceCustodyRow,
 };
 pub use tasks::{TaskExport, TaskExportNotice};
 mod work_truth;

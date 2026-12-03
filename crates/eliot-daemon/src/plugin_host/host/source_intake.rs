@@ -31,7 +31,9 @@ use eliot_plugin::protocol::{
 };
 use eliot_plugin::sync::LockExt;
 use eliot_plugin::turn_preview::{PUT as PUT_PREVIEW, TurnPreviewChunk};
-use eliot_store::{BatchCommit, PreparedSourceBatch, ReadyToolBatch, family_for_kind};
+use eliot_store::{
+    BatchCommit, PreparedSourceBatch, ReadyToolBatch, TaskTurnCapture, family_for_kind,
+};
 use serde_json::{Value, json};
 
 use std::collections::HashMap;
@@ -797,8 +799,53 @@ async fn put_task_events(
             "Task events.put scope does not match the retained runtime",
         ));
     }
+
+    // Freeze F at the authenticated live boundary.  The Store lookup is
+    // intentionally completed before Git I/O so the writer lock is never held
+    // across the bounded probe.  Any unavailable or unrecoverable capture is
+    // incomplete evidence; the native batch still commits through the normal
+    // journal path.
+    let turn_capture = if let Some(turn_id) = batch
+        .events
+        .iter()
+        .find(|event| event.kind == "turn.completed")
+        .and_then(|event| event.data.get("turn_id").and_then(Value::as_str))
+    {
+        let boundary = match timeout_at(until, store.lock()).await {
+            Ok(mut store) => store
+                .task_turn_capture_boundary(runtime, &batch.scope, turn_id)
+                .ok()
+                .flatten(),
+            Err(_) => None,
+        };
+        if let Some((turn_op_id, path)) = boundary {
+            match GitProbe::new() {
+                Ok(probe) => timeout_at(until - RPC_GRACE, probe.task_turn_fingerprint(&path))
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+                    .flatten()
+                    .map(|fingerprint| TaskTurnCapture {
+                        turn_id: turn_id.to_owned(),
+                        turn_op_id,
+                        fingerprint,
+                    }),
+                Err(_) => None,
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     let change = match timeout_at(until, store.lock()).await {
-        Ok(mut store) => store.put_task_batch(runtime, batch, exact_secrets, now_ms()),
+        Ok(mut store) => store.put_task_batch_with_turn_capture(
+            runtime,
+            batch,
+            exact_secrets,
+            now_ms(),
+            turn_capture,
+        ),
         Err(_) => Err(Error::new(
             ErrorCode::Busy,
             "Store lock deadline elapsed for Task events.put",

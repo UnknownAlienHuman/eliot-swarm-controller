@@ -62,6 +62,40 @@ impl Router {
         task_reply(change.value)
     }
 
+    pub(super) async fn task_verdict(
+        &self,
+        params: RpcParams<'_, eliot_core::api::TaskVerdictRequest>,
+        principal: &Principal,
+    ) -> Result<RpcReply<TaskMutationResponse>> {
+        let Principal::Attempt(scope, credential_digest) = principal else {
+            return Err(Error::new(
+                ErrorCode::NotAllowed,
+                "Task verdict requires an Attempt",
+            ));
+        };
+        let request = params.decode()?;
+        request.validate()?;
+        let policy = self.secret_policy_snapshot();
+        if policy.contains_text(&request.id)
+            || request.note.as_deref().is_some_and(|text| policy.contains_native_secret(text))
+            || request
+                .evidence
+                .as_deref()
+                .is_some_and(|text| policy.contains_native_secret(text))
+        {
+            return Err(Error::new(
+                ErrorCode::SecretInPayload,
+                "Task verdict contains a credential",
+            ));
+        }
+        let mut store = self.inner.store.lock().await;
+        self.flush_task_controls(&mut store)?;
+        let change = store.submit_task_verdict(scope, credential_digest, &request, now_ms())?;
+        self.flush_task_controls(&mut store)?;
+        self.publish_locked(&change.events);
+        task_reply(change.value)
+    }
+
     pub(super) async fn task_list(
         &self,
         params: RpcParams<'_, TaskListRequest>,
