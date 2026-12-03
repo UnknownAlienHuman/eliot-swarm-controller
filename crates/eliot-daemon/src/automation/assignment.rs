@@ -120,6 +120,7 @@ pub(crate) async fn prepare_task_source(
         return Ok(eliot_store::FolderTaskInput {
             assignment_key: target.key.clone(),
             brief: name.to_owned(),
+            max_busy: target.max_busy,
             task: None,
             project_id: target.project_id.clone(),
             project_revision: target.project_revision,
@@ -148,6 +149,7 @@ pub(crate) async fn prepare_task_source(
     Ok(eliot_store::FolderTaskInput {
         assignment_key: target.key,
         brief,
+        max_busy: target.max_busy,
         task: Some(task),
         project_id,
         project_revision: target.project_revision,

@@ -10,6 +10,7 @@ use eliot_core::api::TaskCreateRequest;
 pub struct FolderTaskInput {
     pub assignment_key: String,
     pub brief: String,
+    pub max_busy: u64,
     pub task: Option<TaskCreateRequest>,
     pub project_id: String,
     pub project_revision: i64,
@@ -19,6 +20,15 @@ pub struct FolderTaskInput {
 struct FolderTimerTask<'a> {
     input: FolderTaskInput,
     secrets: &'a core::SecretPolicy,
+}
+
+enum FolderTimerAdmission {
+    Admitted(Box<Command>, Vec<Event>),
+    AtCapacity {
+        max_busy: u64,
+        blocking_tasks: Vec<String>,
+        count: u64,
+    },
 }
 
 enum ManualTimerAction<'a> {
@@ -237,9 +247,7 @@ impl Store {
         wait: Option<&core::api::OwnerWait>,
         now: i64,
     ) -> Result<()> {
-        self.task_write(|tx| {
-            crate::coordination::sync_owner_wait_tx(tx, &format!("folder-timer:{rule}"), wait, now)
-        })
+        self.task_write(|tx| sync_folder_timer_wait_tx(tx, rule, wait, now))
     }
 
     /// Return a bounded page of persisted due timers. The caller computes the
@@ -595,12 +603,34 @@ impl Store {
             tx.execute_batch("SAVEPOINT folder_timer_admission")
                 .map_err(sql_error)?;
             match admit_folder_timer_action_tx(&tx, &mut key, task, None, now) {
-                Ok((receipt, facts)) => {
+                Ok(FolderTimerAdmission::Admitted(receipt, facts)) => {
                     tx.execute_batch("RELEASE folder_timer_admission")
                         .map_err(sql_error)?;
-                    parent = Some(receipt);
+                    parent = Some(*receipt);
                     events.extend(facts);
                     outcome = Some("task_admitted".to_owned());
+                }
+                Ok(FolderTimerAdmission::AtCapacity { max_busy, .. }) => {
+                    tx.execute_batch("RELEASE folder_timer_admission")
+                        .map_err(sql_error)?;
+                    let wait = core::api::OwnerWait {
+                        reason: format!("Folder assignment max_busy {max_busy} reached"),
+                        next_step:
+                            "Swarm will retry this timer slot when a Task slot is available."
+                                .to_owned(),
+                        next_at_ms: None,
+                        owner_action: None,
+                    };
+                    sync_folder_timer_wait_tx(&tx, &state.id, Some(&wait), now)?;
+                    commit_transaction(tx, &self.write_faulted)?;
+                    return Ok(TimerSlotAdmission {
+                        state: stored.view,
+                        parent: None,
+                        child: None,
+                        events: Vec::new(),
+                        is_new: false,
+                        blocked: true,
+                    });
                 }
                 Err(error)
                     if error.code != ErrorCode::BadState
@@ -620,6 +650,7 @@ impl Store {
                 }
                 Err(error) => return Err(error),
             }
+            sync_folder_timer_wait_tx(&tx, &state.id, None, now)?;
         } else if let Some(mut action) = slot.action {
             let action_rejection = if action.verb == "run" {
                 let expected_context = expected_timer_script_context(
@@ -1029,17 +1060,40 @@ impl Store {
         )?;
         let action = match action {
             ManualTimerAction::FolderTask(folder) => {
-                let (parent, events) = admit_folder_timer_action_tx(
+                let admission = admit_folder_timer_action_tx(
                     &tx,
                     &mut key,
                     folder,
                     request.include.as_deref(),
                     now,
                 )?;
+                let (parent, events) = match admission {
+                    FolderTimerAdmission::Admitted(parent, events) => (parent, events),
+                    FolderTimerAdmission::AtCapacity {
+                        max_busy,
+                        blocking_tasks,
+                        count,
+                    } => {
+                        let mut message = format!(
+                            "Folder assignment max_busy {max_busy} reached. Blocking Tasks: {}",
+                            blocking_tasks.join(", ")
+                        );
+                        if count > blocking_tasks.len() as u64 {
+                            message.push_str(&format!(
+                                " and {} more",
+                                count - blocking_tasks.len() as u64
+                            ));
+                        }
+                        return Err(Error::new(ErrorCode::Busy, message));
+                    }
+                };
+                if timer.view.next_due_at.is_none_or(|due| due > now) {
+                    sync_folder_timer_wait_tx(&tx, &request.rule, None, now)?;
+                }
                 commit_transaction(tx, &self.write_faulted)?;
                 return Ok(TimerSlotAdmission {
                     state: timer.view,
-                    parent: Some(parent),
+                    parent: Some(*parent),
                     child: None,
                     events,
                     is_new: true,
@@ -1086,13 +1140,22 @@ impl Store {
     }
 }
 
+fn sync_folder_timer_wait_tx(
+    tx: &Transaction<'_>,
+    rule: &str,
+    wait: Option<&core::api::OwnerWait>,
+    now: i64,
+) -> Result<()> {
+    crate::coordination::sync_owner_wait_tx(tx, &format!("folder-timer:{rule}"), wait, now)
+}
+
 fn admit_folder_timer_action_tx(
     tx: &Transaction<'_>,
     key: &mut RuleFiringKey<'_>,
     folder: FolderTimerTask<'_>,
     include: Option<&str>,
     now: i64,
-) -> Result<(Command, Vec<Event>)> {
+) -> Result<FolderTimerAdmission> {
     use crate::{assignment, projects, tasks};
     let FolderTimerTask { input, secrets } = folder;
     if key.principal != "owner"
@@ -1147,6 +1210,15 @@ fn admit_folder_timer_action_tx(
                         "Folder Task project or timer identity changed before admission",
                     ));
                 }
+                if let Some((blocking_tasks, count)) =
+                    assignment::folder_task_blockers_on(tx, &input.assignment_key, input.max_busy)?
+                {
+                    return Ok(FolderTimerAdmission::AtCapacity {
+                        max_busy: input.max_busy,
+                        blocking_tasks,
+                        count,
+                    });
+                }
                 let created = tasks::create_folder_task_tx(
                     tx,
                     &request,
@@ -1173,7 +1245,7 @@ fn admit_folder_timer_action_tx(
         [&key.state.id],
     )
     .map_err(sql_error)?;
-    Ok((parent, events))
+    Ok(FolderTimerAdmission::Admitted(Box::new(parent), events))
 }
 
 pub(super) fn ensure_timer_state_tx(
