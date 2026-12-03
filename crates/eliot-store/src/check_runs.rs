@@ -1019,17 +1019,21 @@ fn required_result_checks(
     rev: i64,
 ) -> Result<Vec<(String, ProjectPolicyCheck)>> {
     let current = required_task_checks(conn, rev)?;
-    let folder_check: Option<(i64, Option<String>)> = conn
+    let intake_check: Option<(i64, Option<String>)> = conn
         .query_row(
             "SELECT t.creation_workflow_rev,json_extract(p.definition,'$.checks[0]')
-         FROM assignment_admissions source JOIN tasks t ON t.id=source.task_id
-         LEFT JOIN export_pending p ON p.task_id=t.id AND p.rev=1 WHERE t.id=?1",
-            [task],
+         FROM tasks t LEFT JOIN export_pending p ON p.task_id=t.id AND p.rev=1
+         WHERE t.id=?1 AND (
+             EXISTS (SELECT 1 FROM assignment_admissions source WHERE source.task_id=t.id)
+             OR EXISTS (SELECT 1 FROM task_admissions source
+                 WHERE source.id=t.id AND source.method=?2)
+         )",
+            params![task, super::tasks::LAUNCH_TASK_CREATE_METHOD],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()
         .map_err(sql_error)?;
-    if let Some((original_revision, check)) = folder_check {
+    if let Some((original_revision, check)) = intake_check {
         let required = required_task_checks(conn, original_revision)?;
         if !required
             .iter()
@@ -1037,7 +1041,7 @@ fn required_result_checks(
         {
             return Err(Error::new(
                 ErrorCode::Unsupported,
-                "Restore the folder's original required check command and deadline before accepting this Task result.",
+                "Restore the original required Goal check command and deadline before accepting this Task result.",
             ));
         }
     }

@@ -19,6 +19,20 @@ pub struct TaskExport {
 
 pub(super) const TASK_INFRA_FIXED_METHOD: &str = "task.infra_fixed";
 pub(super) const TASK_GATE_DECIDE: &str = "task.gate.decide";
+pub(super) const LAUNCH_TASK_CREATE_METHOD: &str = "task.create_from_launch";
+
+#[derive(serde::Deserialize, serde::Serialize)]
+struct LaunchTaskControl {
+    id: String,
+    launch_digest: Vec<u8>,
+    definition: TaskDefinition,
+}
+
+#[derive(serde::Deserialize, serde::Serialize)]
+struct LaunchTaskReceipt {
+    response: TaskMutationResponse,
+    launch_digest: Vec<u8>,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -431,6 +445,9 @@ impl<'a> TaskAdmission<'a> {
         ));
         insert_task_admission_tx(tx, id, principal, method, &digest, &task_id, &receipt, now)?;
         let mut event_data = json!(value);
+        if matches!(method, "task.steer" | "task.interrupt") {
+            event_data = event_data["receipt"].clone();
+        }
         if method == TASK_GATE_DECIDE {
             event_data["gate_id"] = payload["gate_id"].clone();
             if let Some(reason) = payload.get("reject") {
@@ -578,6 +595,24 @@ impl Store {
                 })
                 .collect()
         })
+    }
+
+    /// A committed event wakes only the parent that still owns this child.
+    pub fn task_aggregate_parent_for_child(&self, child_id: &str) -> Result<Option<String>> {
+        self.ensure_committed_reads()?;
+        let sql = format!(
+            "SELECT parent.id FROM tasks child JOIN tasks parent ON parent.id=child.parent
+             WHERE child.id=?1 AND child.status IN ('done','cancelled') AND {WAITING_CHILDREN}
+             AND EXISTS (SELECT 1 FROM json_each(parent.children) member
+                 WHERE json_extract(member.value,'$.task_id')=child.id
+                 AND (child.status='cancelled' OR json_extract(member.value,'$.rev')=child.rev))"
+        );
+        self.connection
+            .prepare_cached(&sql)
+            .map_err(sql_error)?
+            .query_row([child_id], |row| row.get(0))
+            .optional()
+            .map_err(sql_error)
     }
 
     pub fn task_aggregate_work_keys(&self) -> Result<Vec<String>> {
@@ -786,6 +821,94 @@ impl Store {
             });
         }
         self.task_write(|tx| admission.commit(tx, apply))
+    }
+
+    pub fn launch_task_receipt(
+        &self,
+        launch: &SubmitCommand,
+    ) -> Result<Option<TaskMutationResponse>> {
+        self.ensure_committed_reads()?;
+        let binding: Option<(String, String, String)> = db!(self
+            .connection
+            .query_row(
+                "SELECT principal,method,receipt FROM task_admissions WHERE id=?1",
+                [&launch.id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional());
+        let Some((principal, method, raw)) = binding else {
+            return Ok(None);
+        };
+        if principal == "owner" && method == LAUNCH_TASK_CREATE_METHOD {
+            let receipt: LaunchTaskReceipt = decode(&raw)?;
+            if receipt.launch_digest == canonical::digest_serializable(launch)? {
+                return Ok(Some(receipt.response));
+            }
+        }
+        Err(Error::new(
+            ErrorCode::IdConflict,
+            "Launch id is already bound to another Task request",
+        ))
+    }
+
+    pub fn create_task_from_launch(
+        &mut self,
+        launch: &SubmitCommand,
+        definition: TaskDefinition,
+        policy: AcceptedWorkflowPolicy,
+        secrets: &core::SecretPolicy,
+        now: i64,
+    ) -> Result<Change<TaskMutationResponse>> {
+        if secrets.contains_native_value(&launch.args) {
+            return Err(Error::new(
+                ErrorCode::SecretInPayload,
+                "Task launch contains a credential",
+            ));
+        }
+        let control = LaunchTaskControl {
+            id: launch.id.clone(),
+            launch_digest: canonical::digest_serializable(launch)?,
+            definition,
+        };
+        self.admit_launch_task(control, Ok(policy), secrets, now)
+    }
+
+    fn admit_launch_task(
+        &mut self,
+        control: LaunchTaskControl,
+        policy: Result<AcceptedWorkflowPolicy>,
+        secrets: &core::SecretPolicy,
+        now: i64,
+    ) -> Result<Change<TaskMutationResponse>> {
+        let admission = TaskAdmission::prepare(
+            "owner",
+            &control.id,
+            LAUNCH_TASK_CREATE_METHOD,
+            &control,
+            secrets,
+            now,
+        )?;
+        let request = TaskCreateRequest {
+            id: control.id.clone(),
+            definition: control.definition,
+        };
+        self.task_write(|tx| {
+            admission.commit_with(tx, |tx, _| {
+                let response = create_task_definition_tx(tx, &request, policy, Ok(()), now)?;
+                let receipt = LaunchTaskReceipt {
+                    response: response.clone(),
+                    launch_digest: control.launch_digest,
+                };
+                Ok(TaskAdmissionOutcome {
+                    task_id: response.task_id.clone(),
+                    response,
+                    receipt: admission_response(&receipt)?,
+                    event_kind: "task.created",
+                    events: Vec::new(),
+                    requeue: false,
+                })
+            })
+        })
     }
 
     pub fn list_tasks(
@@ -1066,6 +1189,9 @@ impl Store {
                         record.at,
                     )
                     .map(|_| ()),
+                LAUNCH_TASK_CREATE_METHOD => self
+                    .admit_launch_task(decode_control_payload(&record)?, policy, secrets, record.at)
+                    .map(|_| ()),
                 "task.edit" => self
                     .edit_task_with_dependency_gate(
                         "owner",
@@ -1093,6 +1219,22 @@ impl Store {
                     .map(|_| ()),
                 "task.resume" => self
                     .resume_task(
+                        "owner",
+                        &decode_control_payload(&record)?,
+                        secrets,
+                        record.at,
+                    )
+                    .map(|_| ()),
+                "task.steer" => self
+                    .admit_task_steer(
+                        "owner",
+                        &decode_control_payload(&record)?,
+                        secrets,
+                        record.at,
+                    )
+                    .map(|_| ()),
+                "task.interrupt" => self
+                    .admit_task_interrupt(
                         "owner",
                         &decode_control_payload(&record)?,
                         secrets,
@@ -1610,7 +1752,8 @@ fn decode_control(raw: &str) -> Result<ControlRecord> {
         || canonical::digest(&record.payload)? != record.digest
         || record.submission.as_ref().is_some_and(|submission| {
             record.before == 0
-                || submission.data.get("method").and_then(Value::as_str) != Some(&record.method)
+                || submission.data.get("method").and_then(Value::as_str)
+                    != Some(control_submission_method(&record.method))
                 || submission.data.get("mutation_id").and_then(Value::as_str) != Some(&record.id)
         })
     {
@@ -1650,7 +1793,7 @@ pub(super) fn task_control_context(
     if principal != "owner" {
         return Ok(None);
     }
-    let context: Option<String> = if method == "task.create" {
+    let context: Option<String> = if matches!(method, "task.create" | LAUNCH_TASK_CREATE_METHOD) {
         db!(tx
             .query_row(
                 "SELECT json_array(revision,definition) FROM accepted_definitions
@@ -1685,6 +1828,14 @@ pub(super) fn task_control_context(
     )))
 }
 
+fn control_submission_method(method: &str) -> &str {
+    if method == LAUNCH_TASK_CREATE_METHOD {
+        "command.submit"
+    } else {
+        method
+    }
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "The journal frame binds the original command to its transaction and outcome"
@@ -1709,12 +1860,14 @@ pub(super) fn record_task_control_tx(
         .ok_or_else(|| control_error("owner control is missing its admission id"))?
         .to_owned();
     let (previous_seq, previous) = control_position(tx, false)?;
-    let submission: Option<(i64, String)> =
-        db!(tx.query_row(
-        "SELECT ts,data FROM events WHERE seq=?1 AND kind='owner.submitted' AND family='owner'
+    let submission: Option<(i64, String)> = db!(tx
+        .query_row(
+            "SELECT ts,data FROM events WHERE seq=?1 AND kind='owner.submitted' AND family='owner'
          AND json_extract(data,'$.method')=?2 AND json_extract(data,'$.mutation_id')=?3",
-        params![before, method, id], |row| Ok((row.get(0)?, row.get(1)?)),
-    ).optional());
+            params![before, control_submission_method(method), id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional());
     let submission = submission
         .map(|(at, data)| -> Result<_> {
             Ok(ControlSubmission {
@@ -2360,7 +2513,10 @@ pub(super) fn replay<T: serde::de::DeserializeOwned>(
         ));
     }
     let value: Value = decode(&receipt)?;
-    let value = if matches!(method, "task.edit" | "task.stop") {
+    let value = if matches!(
+        method,
+        "task.edit" | "task.stop" | LAUNCH_TASK_CREATE_METHOD
+    ) {
         value.get("response").cloned().unwrap_or(value)
     } else {
         value

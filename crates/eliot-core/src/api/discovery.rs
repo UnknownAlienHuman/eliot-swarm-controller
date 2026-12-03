@@ -431,6 +431,15 @@ macro_rules! swarm_methods {
             TaskResume: "task.resume", $crate::api::TaskResumeRequest => $crate::api::TaskControlResponse,
                 true, [Owner], false, 30, direct task_resume(request, principal),
                 "Remove the owner pause from a Task at its expected revision. Retain the mutation ID for exact replay.", {"id":$crate::api::discovery::EXAMPLE_ID,"task_id":$crate::api::discovery::EXAMPLE_ID,"expected_rev":1};
+            TaskSteer: "task.steer", $crate::api::TaskSteerRequest => $crate::api::TaskTurnControlReceipt,
+                true, [Owner], false, 40, direct task_steer(request, principal),
+                "Steer the exact live turn of the expected Task Attempt. Read the original operation with task.turn_control.get.", {"id":$crate::api::discovery::EXAMPLE_ID,"task_id":$crate::api::discovery::EXAMPLE_ID,"expected_rev":1,"gen":1,"attempt_id":$crate::api::discovery::EXAMPLE_ID,"text":"Focus on the failing check."};
+            TaskInterrupt: "task.interrupt", $crate::api::TaskInterruptRequest => $crate::api::TaskTurnControlReceipt,
+                true, [Owner], false, 40, direct task_interrupt(request, principal),
+                "Interrupt the exact live turn of the expected Task Attempt. The Task remains eligible to continue.", {"id":$crate::api::discovery::EXAMPLE_ID,"task_id":$crate::api::discovery::EXAMPLE_ID,"expected_rev":1,"gen":1,"attempt_id":$crate::api::discovery::EXAMPLE_ID};
+            TaskTurnControlGet: "task.turn_control.get", $crate::api::TaskTurnControlGetRequest => $crate::api::TaskTurnControlReceipt,
+                false, [Owner], false, 10, direct task_turn_control_get(request),
+                "Read a Task steer or interrupt by its original operation ID and captured native turn.", {"task_id":$crate::api::discovery::EXAMPLE_ID,"op_id":$crate::api::discovery::EXAMPLE_ID};
             TaskInfraFixed: "task.infra_fixed", $crate::api::TaskInfraFixedRequest => $crate::api::TaskMutationResponse,
                 true, [Owner], false, 30, direct task_infra_fixed(request, principal),
                 "Confirm that the recorded infrastructure hold was repaired at the expected Task revision.", {"id":$crate::api::discovery::EXAMPLE_ID,"task_id":$crate::api::discovery::EXAMPLE_ID,"expected_rev":1};
@@ -1023,6 +1032,9 @@ checked_requests! {
     super::TaskCancelRequest => super::TaskMutationResponse, TaskCancel;
     super::TaskStopRequest => super::TaskControlResponse, TaskStop;
     super::TaskResumeRequest => super::TaskControlResponse, TaskResume;
+    super::TaskSteerRequest => super::TaskTurnControlReceipt, TaskSteer;
+    super::TaskInterruptRequest => super::TaskTurnControlReceipt, TaskInterrupt;
+    super::TaskTurnControlGetRequest => super::TaskTurnControlReceipt, TaskTurnControlGet;
     super::TaskInfraFixedRequest => super::TaskMutationResponse, TaskInfraFixed;
     super::TaskBudgetApproveRequest => super::TaskMutationResponse, TaskBudgetApprove;
     super::TaskGateGetRequest => super::TaskGateGetResponse, TaskGateGet;

@@ -564,7 +564,11 @@ fn is_late_task_fact(event: &NativeEvent) -> bool {
     matches!(
         event.kind.as_str(),
         "turn.completed" | "tool.completed" | "session.usage"
-    ) || (event.kind == "turn.notice" && event.data["code"] == "runtime_deadline")
+    ) || (event.kind == "turn.notice"
+        && matches!(
+            event.data["code"].as_str(),
+            Some("runtime_deadline" | "task_turn_control_receipt")
+        ))
 }
 
 fn task_batch_ack(
@@ -942,6 +946,9 @@ impl Store {
         for (index, event) in events.iter().enumerate() {
             if refused.binary_search(&index).is_err() && stale && !is_late_task_fact(event) {
                 continue;
+            }
+            if event.kind == "turn.notice" && event.data["code"] == "task_turn_control_receipt" {
+                task_attempts::validate_turn_control_fact(&tx, runtime, &scope, event)?;
             }
             let family = if refused.binary_search(&index).is_ok() {
                 "source"

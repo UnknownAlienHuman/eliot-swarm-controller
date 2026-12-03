@@ -210,6 +210,202 @@ pub struct TaskResumeRequest {
     pub expected_rev: i64,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, JsonSchema, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct TaskSteerRequest {
+    pub id: String,
+    pub task_id: String,
+    pub expected_rev: i64,
+    pub r#gen: i64,
+    pub attempt_id: String,
+    pub text: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, JsonSchema, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct TaskInterruptRequest {
+    pub id: String,
+    pub task_id: String,
+    pub expected_rev: i64,
+    pub r#gen: i64,
+    pub attempt_id: String,
+}
+
+impl TaskSteerRequest {
+    pub fn validate(&self) -> Result<()> {
+        validate_task_turn_scope(&self.scope())?;
+        validate_task_steer_text(&self.text)
+    }
+
+    pub fn validate_response(&self, reply: &TaskTurnControlReceipt) -> Result<()> {
+        if reply.scope != self.scope() {
+            return Err(invalid_reply());
+        }
+        reply.validate()
+    }
+
+    pub fn scope(&self) -> crate::CommandScope {
+        task_turn_scope(
+            &self.id,
+            &self.task_id,
+            self.expected_rev,
+            self.r#gen,
+            &self.attempt_id,
+        )
+    }
+}
+
+impl TaskInterruptRequest {
+    pub fn validate(&self) -> Result<()> {
+        validate_task_turn_scope(&self.scope())
+    }
+
+    pub fn validate_response(&self, reply: &TaskTurnControlReceipt) -> Result<()> {
+        if reply.scope != self.scope() {
+            return Err(invalid_reply());
+        }
+        reply.validate()
+    }
+
+    pub fn scope(&self) -> crate::CommandScope {
+        task_turn_scope(
+            &self.id,
+            &self.task_id,
+            self.expected_rev,
+            self.r#gen,
+            &self.attempt_id,
+        )
+    }
+}
+
+fn validate_task_turn_scope(scope: &crate::CommandScope) -> Result<()> {
+    validate_task_control_request(&scope.op_id, &scope.task, scope.rev)?;
+    validate_ulid(&scope.attempt_id)?;
+    scope.validate()
+}
+
+fn validate_task_steer_text(text: &str) -> Result<()> {
+    if !valid_text(text) || text.len() > crate::limits::MAX_TEXT_BYTES {
+        return Err(Error::invalid_field("text", "nonblank bounded steer text"));
+    }
+    Ok(())
+}
+
+fn task_turn_scope(
+    id: &str,
+    task_id: &str,
+    rev: i64,
+    generation: i64,
+    attempt_id: &str,
+) -> crate::CommandScope {
+    crate::CommandScope {
+        op_id: id.to_owned(),
+        task: task_id.to_owned(),
+        rev,
+        r#gen: generation,
+        attempt_id: attempt_id.to_owned(),
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, JsonSchema, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct TaskTurnControlGetRequest {
+    pub task_id: String,
+    pub op_id: String,
+}
+
+impl TaskTurnControlGetRequest {
+    pub fn validate(&self) -> Result<()> {
+        validate_ulid(&self.task_id)?;
+        validate_ulid(&self.op_id)
+    }
+
+    pub fn validate_response(&self, reply: &TaskTurnControlReceipt) -> Result<()> {
+        if reply.scope.task != self.task_id || reply.scope.op_id != self.op_id {
+            return Err(invalid_reply());
+        }
+        reply.validate()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, JsonSchema, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskTurnControlState {
+    Applied,
+    Refused,
+    Unsupported,
+    Unknown,
+}
+
+/// The original operation and captured turn stay addressable after the Task moves on.
+#[derive(Clone, Debug, PartialEq, Eq, JsonSchema, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct TaskTurnControlReceipt {
+    pub scope: crate::CommandScope,
+    pub turn_id: String,
+    pub state: TaskTurnControlState,
+    pub terminal_outcome: Option<crate::TurnOutcome>,
+}
+
+impl TaskTurnControlReceipt {
+    fn validate(&self) -> Result<()> {
+        validate_task_turn_scope(&self.scope)?;
+        validate_native_turn_id(&self.turn_id)
+    }
+
+    pub fn native_id(&self) -> String {
+        format!("task-turn-control:{}", self.scope.op_id)
+    }
+
+    pub fn source_data(&self) -> Result<serde_json::Value> {
+        let receipt = serde_json::to_value(self)
+            .map_err(|_| Error::new(ErrorCode::Internal, "Task turn receipt encoding failed"))?;
+        Ok(serde_json::json!({"code": "task_turn_control_receipt", "receipt": receipt}))
+    }
+}
+
+/// Runtime-only command. The daemon captures the native turn in Store before dispatch.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct TaskTurnCommand {
+    pub scope: crate::CommandScope,
+    pub runtime_id: String,
+    pub turn_id: String,
+    pub action: TaskTurnAction,
+}
+
+impl TaskTurnCommand {
+    pub fn validate(&self) -> Result<()> {
+        validate_task_turn_scope(&self.scope)?;
+        validate_ulid(&self.runtime_id)?;
+        validate_native_turn_id(&self.turn_id)?;
+        if let TaskTurnAction::Steer { text } = &self.action {
+            validate_task_steer_text(text)?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum TaskTurnAction {
+    Steer { text: String },
+    Interrupt,
+}
+
+fn validate_native_turn_id(turn_id: &str) -> Result<()> {
+    if !valid_text(turn_id)
+        || turn_id.len() > crate::limits::MAX_COMMAND_ID_BYTES
+        || turn_id.chars().any(char::is_control)
+    {
+        return Err(Error::invalid_field(
+            "turn_id",
+            "bounded native turn identity",
+        ));
+    }
+    Ok(())
+}
+
 /// Readback for a Task owner control, including admission queued behind integration.
 #[derive(Clone, Debug, PartialEq, Eq, JsonSchema, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
