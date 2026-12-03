@@ -809,7 +809,7 @@ impl Router {
         let event_seq = event.seq;
         if matches!(
             prepared.request.verb.as_str(),
-            "resume" | "git.fetch" | "git.integrate" | "git.publish"
+            "resume" | "git.fetch" | "git.integrate"
         ) && let Some(admission) = self
             .replay_rule_event_action(principal, state, revision, event_seq)
             .await?
@@ -868,7 +868,6 @@ impl Router {
             && request.verb != "resume"
             && request.verb != "git.fetch"
             && request.verb != "git.integrate"
-            && request.verb != "git.publish"
             && !matches!(
                 request.verb.as_str(),
                 "stop"
@@ -892,41 +891,12 @@ impl Router {
                 "rule firing requires a supported prepared action",
             ));
         }
-        if request.verb == "git.publish" {
-            let frozen: eliot_core::api::FrozenGitPublish =
-                serde_json::from_value(request.args.clone()).map_err(|_| {
-                    Error::new(ErrorCode::Invalid, "git.publish args are not frozen")
-                })?;
-            frozen.validate()?;
-            match project {
-                Some(registration)
-                    if registration.id == frozen.repository
-                        && registration.revision == frozen.registration_revision
-                        && principal == format!("project:{}", registration.id)
-                        && registration
-                            .actions
-                            .iter()
-                            .any(|action| action == "git.publish") => {}
-                _ => {
-                    return Err(Error::new(
-                        ErrorCode::NotAllowed,
-                        "git.publish needs its current approved project rule",
-                    ));
-                }
-            }
-            if frozen.source_event_seq != event_seq {
-                return Err(Error::new(
-                    ErrorCode::NotAllowed,
-                    "git.publish must bind its exact project.check.passed event",
-                ));
-            }
-        }
         let secret_policy = self.secret_policy_snapshot();
         let admission = {
             let mut store = self.inner.store.lock().await;
             let retained_resume = if matches!(
                 request.verb.as_str(),
-                "resume" | "git.fetch" | "git.integrate" | "git.publish"
+                "resume" | "git.fetch" | "git.integrate"
             ) {
                 store.replay_rule_event_action(principal, state, revision, event_seq)?
             } else {
@@ -940,13 +910,7 @@ impl Router {
                 }
                 let replay_first_action = matches!(
                     request.verb.as_str(),
-                    "launch"
-                        | "approve"
-                        | "deny"
-                        | "answer"
-                        | "git.fetch"
-                        | "git.integrate"
-                        | "git.publish"
+                    "launch" | "approve" | "deny" | "answer" | "git.fetch" | "git.integrate"
                 );
                 // Store resolves retained launch/reply parents before current gates.
                 if !replay_first_action && let Some(expected) = project {

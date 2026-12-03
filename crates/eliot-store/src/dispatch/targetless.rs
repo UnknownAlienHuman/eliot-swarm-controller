@@ -82,7 +82,7 @@ pub(super) fn dispatch_tx(
         return dispatch_targetless_tx(tx, id, command, now, events, "targetless action");
     }
     let verb = command.command.verb.as_str();
-    if matches!(verb, "git.fetch" | "git.publish" | "git.integrate") {
+    if matches!(verb, "git.fetch" | "git.integrate") {
         if command.command.selector.is_some() {
             return Err(Error::new(
                 ErrorCode::SourceIntegrity,
@@ -106,11 +106,6 @@ pub(super) fn dispatch_tx(
             "git.fetch" => {
                 let frozen = projects::decode_frozen_git_fetch(&command.command.args)?;
                 projects::validate_git_fetch_intent_tx(tx, &command.command.principal, &frozen)?;
-                frozen.common_dir
-            }
-            "git.publish" => {
-                let frozen = projects::decode_frozen_git_publish(&command.command.args)?;
-                projects::validate_git_publish_intent_tx(tx, &command.command.principal, &frozen)?;
                 frozen.common_dir
             }
             _ => {

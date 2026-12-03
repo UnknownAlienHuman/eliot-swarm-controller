@@ -1237,8 +1237,7 @@ hidden wait/acceptance state to the router.
 | `emit` | targetless ordinary command; Store atomically commits one persisted `x.user.<topic>` event with its Applied outcome (local log only) |
 | `git.fetch` | targetless ordinary `SubmitCommand` through Router/Store with frozen intent and readback |
 | `git.integrate` | targetless local merge and project check on pinned branch tips, available to configured event and timer rules |
-| `git.publish` | targetless project-rule command bound to one retained `project.check.passed` event; commit, optional approved push, and optional approved PR use one durable dispatch |
-| `git.push`, `git.worktree` | unsupported as general actions; `git.publish` owns only its check-bound branch push |
+| `git.push`, `git.worktree` | unsupported as general rule actions; checked Task publication owns branch and main pushes |
 
 Scripts/commands that finish unsuccessfully can have partial effects. `failed` does not
 mean rollback; uncertain outcomes stay `unknown`, and neither is automatically rerun.
@@ -1315,8 +1314,7 @@ and acknowledgement path when the recipient is eligible.
 
 ## Git actions
 
-The Router and Store admit `git.fetch`, `git.integrate`, and check-bound
-`git.publish` through the ordinary command path. `git.fetch` is available to Owner and
+The Router and Store admit `git.fetch` and `git.integrate` through the ordinary command path. `git.fetch` is available to Owner and
 registered-project event or timer rules.
 
 ### Branch dependence notices
@@ -1375,52 +1373,14 @@ from the integrated OID to the previous OID and reports the compensation with an
 `unknown` command outcome.
 Integration performs no remote operations.
 
-### Check-bound publication
+### Checked Task publication
 
-`git.publish` is project-rule-only and requires the
-exact `project.check.passed` event. The dedicated event is committed
-atomically with the final project-check success and carries Core `ProjectCheckPassed`,
-including the deadline of the successful check attempt. Its envelope binds the Agent generation
-and workspace. `subject` is the first line of that same retained final answer; the Router
-does not render or accept a rule-supplied commit message.
+Configure review and publication in the accepted workflow. A checked Task
+enters the integrator with its admitted Candidate, CheckRuns and applicable
+merge Gate. Legacy `git.publish` rules cannot supply that Candidate.
+See the [cutover and publication contract](../swarm/implementation/integrator.md).
 
-Project registration authority comes from the saved principal and canonical registration,
-not action arguments. For `git.publish`, the action's `repository` must equal its
-`project:ID` principal, and the Owner registration must approve `git.publish`. The exact
-source event sequence, event data, current registration revision, Agent generation, and
-Store-managed workspace are frozen before admission and rechecked before dispatch/effects.
-The passed Git fingerprint is the existing SHA-256 work fingerprint over HEAD and the
-worktree dirty digest. Publication refuses a stale fingerprint, incomplete Git observation,
-detached branch, unmerged worktree, non-ready/shared checkout, or changed managed-worktree
-identity. A clean tree never creates an empty commit. If HEAD equals the managed base, it
-performs no push or PR; if the checked branch already contains commits ahead of its base,
-a configured remote may publish that exact HEAD without creating another commit.
-
-`git.publish` commits the nonignored changes from the passed snapshot using the
-answer subject. It initializes one private, command-owned `GIT_INDEX_FILE` from
-the checked HEAD and stages with `git add --all`, leaving the Agent's index
-untouched. It verifies the staged contents, writes the commit from that
-immutable tree, and updates the managed branch only if it still points to the
-checked parent. It uses bounded Git argv and existing process custody with hooks
-disabled. A named `remote` selects only an Owner-approved
-`[projects.ID.git.publication].remotes` endpoint; the endpoint is frozen, direct, and never
-derived from `origin` or `pushurl`. The push targets only
-`refs/heads/<managed-branch>` without force. `create_pr = true` additionally requires the
-Owner-configured `github_cli` integration and matching HTTPS remote. PR title is the same
-answer subject, the configured base ref is literal, and the existing owner-selected
-`GH_CONFIG_DIR` is read in place. Eliot does not copy or persist Git or GitHub credentials.
-SSH and implicit remote/credential fallbacks are unsupported.
-
-The command is committed before any Git or GitHub effect. Each effect is attempted at most
-once. Commit readback must prove the new HEAD's exact parent, subject, branch, matching
-tracked worktree, and absence of untracked paths relative to the private index. The preserved
-Agent index is not a cleanliness check after the branch update. Push readback must prove the
-configured remote ref equals that commit. PR creation uses the explicit repository/branch/base
-and readback; any uncertain push or PR stays
-`unknown` and is never replayed. A known failed effect is not rolled back; Store command
-state remains authoritative, and private transport cleanup follows durable settlement.
-These actions do not intercept Git run by a coding harness or Run script. There is no
-generic built-in pull, merge, rebase, or push action.
+### Fetch validation
 
 Validate an owner-registered repository, approved remote and exact OIDs. `source_ref` is a
 full valid ref. `tracking_ref` must be a full valid ref under `refs/remotes/` with a
@@ -1502,43 +1462,6 @@ object downloads do not imply rollback and do not make a known failed transfer `
 A missing exit status is not a definite nonzero exit: it still requires the
 private-ref/OID validation, and an unreadable private ref stays `unknown`. Private-view
 cleanup follows durable settlement through the existing Router/Store path.
-
-### Final project-check publication
-
-Only a project rule can opt in. Its action must use the exact event trigger:
-
-```toml
-[[rule]]
-id = "publish-final-check"
-on = { event = "project.check.passed" }
-do = [{ action = "git.publish", repository = "app", remote = "qa" }]
-```
-
-Omit `remote` for local commit only. `create_pr` defaults to `false`; enabling it requires
-both a named approved publication remote and the Owner's `github_cli` settings. `timeout`
-uses the timer interval grammar, requires positive whole milliseconds, and defaults to 10 minutes. The action's
-literal arguments and the event's retained snapshot become Core `GitPublishTrigger` and
-`FrozenGitPublish` values in the ordinary command args. No separate publication queue or
-effect table is added. Rule-event replay resolves the retained child first; an unknown
-commit, push, or PR is read-only on recovery and cannot start a second effect.
-
-The Owner approval and project rule are configured separately:
-
-```toml
-# Owner config.toml
-[projects.app]
-actions = ["git.publish"]
-
-[projects.app.git.publication]
-remotes = { qa = "C:/qa-833/app.git", private = "https://github.com/example/app-qa.git" }
-
-[projects.app.git.publication.github_cli]
-program = "C:/Program Files/GitHub CLI/gh.exe"
-config_dir = "C:/qa-833/gh-config"
-host = "github.com"
-repository = "example/app-qa"
-base_ref = "main"
-```
 
 After proving the process stopped, read back the tracking ref through the same frozen
 configuration and canonical common directory. Unknown settlement is read-only: it never

@@ -1442,7 +1442,7 @@ pub(super) const EVENTS: [(&str, &str); 7] = [
     ("request.opened", "An agent asks for approval"),
     ("command.applied", "A command is applied"),
     ("command.failed", "A command fails"),
-    ("project.check.passed", "The project check passes"),
+    ("task.step_merged", "A Task publishes to main"),
     ("hook.before_tool", "A tool is about to run"),
     ("x.user.agent.attention", "A task needs attention"),
 ];

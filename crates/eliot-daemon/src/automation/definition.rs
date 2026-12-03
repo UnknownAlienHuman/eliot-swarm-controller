@@ -5,9 +5,9 @@ use eliot_core::{
     api::{
         AssignmentGoal, CatchUp, CommandSubmitRequest, EmitDefinitionArgs,
         FolderDefinitionCompatibility, GitFetchDefinitionArgs, GitIntegrateDefinitionArgs,
-        GitPublishDefinitionArgs, GitPublishTrigger, MAX_MAIL_TEXT_BYTES, MAX_RULE_FILE_BYTES,
-        MailDefinitionArgs, NotifyDefinitionArgs, ProjectCheckPassed, ProjectPolicyCheck,
-        RuleLimit, RuleLimitScope, RunDefinitionArgs, TimerSchedule, VarDefinitionArgs,
+        MAX_MAIL_TEXT_BYTES, MAX_RULE_FILE_BYTES, MailDefinitionArgs, NotifyDefinitionArgs,
+        ProjectPolicyCheck, RuleLimit, RuleLimitScope, RunDefinitionArgs, TimerSchedule,
+        VarDefinitionArgs,
     },
     canonical_json_sha256,
     limits::{MAX_EVENT_BYTES, MAX_TEXT_BYTES},
@@ -715,9 +715,6 @@ enum ActionDefinition {
     GitIntegrate {
         definition: GitIntegrateDefinitionArgs,
     },
-    GitPublish {
-        definition: GitPublishDefinitionArgs,
-    },
     Notify {
         definition: NotifyDefinitionArgs,
     },
@@ -778,11 +775,7 @@ impl ActionDefinition {
             return Ok(Self::GitIntegrate { definition });
         }
         if action == "git.publish" {
-            let mut fields = object.clone();
-            fields.remove("action");
-            let definition =
-                eliot_core::api::discovery::decode_params_at(Value::Object(fields), root)?;
-            return Ok(Self::GitPublish { definition });
+            return Err(retired_publication_action());
         }
         if action == "notify" {
             let mut fields = object.clone();
@@ -901,9 +894,6 @@ impl Serialize for ActionDefinition {
             }
             Self::GitIntegrate { definition } => {
                 serialize_action(serializer, "git.integrate", definition, false)
-            }
-            Self::GitPublish { definition } => {
-                serialize_action(serializer, "git.publish", definition, false)
             }
             Self::Run { definition } => serialize_action(serializer, "run", definition, false),
             Self::Notify { definition } => {
@@ -1467,10 +1457,6 @@ pub(super) fn evaluate(
         ActionDefinition::GitIntegrate { definition } => {
             return submit_git_integrate_command(definition).map(|action| keys.command(action));
         }
-        ActionDefinition::GitPublish { definition } => {
-            return submit_git_publish_command(definition, event)
-                .map(|action| keys.command(action));
-        }
         ActionDefinition::Notify { definition } => {
             return submit_notify_command(definition).map(|action| keys.command(action));
         }
@@ -1732,19 +1718,6 @@ fn validate_git_integrate_definition(definition: &GitIntegrateDefinitionArgs) ->
     }
     Ok(())
 }
-fn validate_git_publish_definition(definition: &GitPublishDefinitionArgs) -> Result<(), Error> {
-    definition.validate()?;
-    if let Some(timeout) = &definition.timeout {
-        super::schedule::parse_positive_duration_ms(timeout).map_err(|_| {
-            Error::new(
-                ErrorCode::Invalid,
-                "git.publish timeout must be a positive whole-millisecond duration",
-            )
-        })?;
-    }
-    Ok(())
-}
-
 fn submit_notify_command(definition: &NotifyDefinitionArgs) -> Result<SubmitCommand, Error> {
     definition.validate()?;
     targetless_command("notify", definition, "notify definition cannot be encoded")
@@ -1930,52 +1903,6 @@ fn submit_git_integrate_command(
         "git.integrate arguments cannot be encoded",
     )
 }
-fn submit_git_publish_command(
-    definition: &GitPublishDefinitionArgs,
-    event: &Event,
-) -> Result<SubmitCommand, Error> {
-    validate_git_publish_definition(definition)?;
-    if event.kind != "project.check.passed" {
-        return Err(Error::new(
-            ErrorCode::NotAllowed,
-            "git.publish requires a successful final project check",
-        ));
-    }
-    let check = serde_json::from_value::<ProjectCheckPassed>(event.data.clone())
-        .map_err(|_| Error::new(ErrorCode::Invalid, "project.check.passed data is invalid"))?;
-    check.validate()?;
-    let (Some(agent), Some(generation), Some(workspace)) = (
-        event.agent.as_deref(),
-        event.generation,
-        event
-            .subject
-            .as_ref()
-            .and_then(|subject| subject.workspace.as_deref()),
-    ) else {
-        return Err(Error::new(
-            ErrorCode::NotAllowed,
-            "project.check.passed is missing its Agent workspace binding",
-        ));
-    };
-    let trigger = GitPublishTrigger {
-        repository: definition.repository.clone(),
-        remote: definition.remote.clone(),
-        create_pr: definition.create_pr,
-        timeout_ms: super::git_publish_timeout_ms(definition.timeout.as_deref())?,
-        source_event_seq: event.seq,
-        check,
-        agent: agent.to_owned(),
-        generation,
-        workspace: workspace.to_owned(),
-    };
-    trigger.validate()?;
-    let mut command = CommandSubmitRequest::new(String::new(), "git.publish");
-    command.args = serde_json::to_value(trigger)
-        .map_err(|_| Error::new(ErrorCode::Invalid, "git.publish trigger cannot be encoded"))?;
-    command.validate()?;
-    Ok(command)
-}
-
 fn submit_launch_command(
     profile: Option<&str>,
     workspace: &str,
@@ -2022,10 +1949,29 @@ fn submit_launch_command(
 
 /// Inspect only known later-slice knobs before typed deserialization so they get an
 /// explicit `unsupported` result. Required fields and their types are decoded once.
+fn retired_publication_action() -> Error {
+    Error::new(
+        ErrorCode::Unsupported,
+        "An Agent Goal check cannot authorize Task Candidate publication. Replace this git.publish rule with the Task workflow merge Gate.",
+    )
+    .with_where(super::LEGACY_PUBLICATION_RULE)
+}
+
 fn reject_unimplemented_options(raw: &toml::Value) -> Result<(), Error> {
     let Some(rule) = raw.as_table() else {
         return Ok(());
     };
+    if rule
+        .get("do")
+        .and_then(toml::Value::as_array)
+        .is_some_and(|actions| {
+            actions.iter().any(|action| {
+                action.get("action").and_then(toml::Value::as_str) == Some("git.publish")
+            })
+        })
+    {
+        return Err(retired_publication_action());
+    }
     if rule
         .get("limit")
         .and_then(toml::Value::as_table)
@@ -2096,7 +2042,6 @@ fn reject_unimplemented_options(raw: &toml::Value) -> Result<(), Error> {
                                     | "run"
                                     | "git.fetch"
                                     | "git.integrate"
-                                    | "git.publish"
                                     | "notify"
                                     | "emit"
                                     | "mail.send"
@@ -2213,6 +2158,13 @@ fn validate_rule(rule: &mut RuleDefinition) -> Result<(), Error> {
                 "event trigger must be a nonempty literal event kind",
             ));
         }
+        if event == "project.check.passed" {
+            return Err(Error::new(
+                ErrorCode::Unsupported,
+                "The legacy publication check event has retired. Use the Task workflow merge Gate for publication or task.step_merged for a follow-up rule.",
+            )
+            .with_where(super::LEGACY_PUBLICATION_RULE));
+        }
         if rule.guards_launch_worktree()
             && !matches!(
                 event.as_str(),
@@ -2222,13 +2174,6 @@ fn validate_rule(rule: &mut RuleDefinition) -> Result<(), Error> {
             return Err(Error::invalid_field(
                 "on.event",
                 "worktree-bound terminal event",
-            ));
-        }
-        if matches!(action, ActionDefinition::GitPublish { .. }) && event != "project.check.passed"
-        {
-            return Err(Error::new(
-                ErrorCode::Invalid,
-                "git.publish requires the project.check.passed event trigger",
             ));
         }
         if !is_default_catch_up(&rule.catch_up) {
@@ -2493,9 +2438,6 @@ fn validate_event_action(action: &ActionDefinition) -> Result<(), Error> {
         ActionDefinition::GitIntegrate { definition } => {
             return validate_git_integrate_definition(definition);
         }
-        ActionDefinition::GitPublish { definition } => {
-            return validate_git_publish_definition(definition);
-        }
         ActionDefinition::Notify { definition } => return definition.validate(),
         ActionDefinition::Emit { definition } => return definition.validate(),
         ActionDefinition::Mail { definition, note } => {
@@ -2754,12 +2696,6 @@ fn timer_action(rule: &RuleDefinition) -> Result<SubmitCommand, Error> {
         ActionDefinition::GitFetch { definition } => return submit_git_fetch_command(definition),
         ActionDefinition::GitIntegrate { definition } => {
             return submit_git_integrate_command(definition);
-        }
-        ActionDefinition::GitPublish { .. } => {
-            return Err(Error::new(
-                ErrorCode::Unsupported,
-                "git.publish requires a project.check.passed event",
-            ));
         }
         ActionDefinition::Notify { definition } => return submit_notify_command(definition),
         ActionDefinition::Emit { definition } => return submit_emit_command(definition),
