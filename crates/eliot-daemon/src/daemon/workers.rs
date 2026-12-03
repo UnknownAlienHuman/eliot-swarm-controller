@@ -23,6 +23,7 @@ pub(crate) const WORKER_NAMES: &[&str] = &[
     "work_truth",
     "task_exports",
     Router::TASK_CONTROLLER,
+    Router::TASK_PUBLICATION,
     "provider_switch",
 ];
 

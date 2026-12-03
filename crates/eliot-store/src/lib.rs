@@ -384,12 +384,16 @@ pub use check_runs::{
     TaskCheckWork, TaskDoneObservation, TaskDoneSubmission,
 };
 pub(crate) mod task_attempts;
+mod task_integration;
 mod tasks;
 pub use task_attempts::{
     TaskAnalysisAdmission, TaskAnalysisRoute, TaskClaimBlockerTransition, TaskClaimCandidate,
     TaskClaimInput, TaskClaimOutcome, TaskDetectorSteer, TaskDispatchState, TaskIntentKind,
     TaskIntentWork, TaskRuntimeIntent, TaskStopProof, TaskTurnCapture, TaskWorkspaceCustody,
     TaskWorkspaceCustodyRow,
+};
+pub use task_integration::{
+    IntegrationOutcome, IntegrationPhase, TaskIntegrationStep, TaskPublicationCandidate,
 };
 pub use tasks::{TaskAggregateReview, TaskExport, TaskExportNotice};
 mod work_truth;

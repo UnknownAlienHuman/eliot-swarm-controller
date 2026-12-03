@@ -4,6 +4,8 @@
 //! prepares an isolated transport view, runs only the frozen fetch, CAS-updates
 //! the tracking ref, and returns exact readback or an explicit uncertain result.
 
+pub(crate) mod task_publication;
+
 #[cfg(any(windows, target_os = "linux"))]
 use crate::daemon_process::wait_family_empty;
 use crate::{
@@ -121,6 +123,11 @@ struct GitProcessContext {
     helper: Option<FrozenSetupFile>,
     protocol: String,
     binding: Option<GitProcessBinding>,
+    integration_sender: Option<(
+        crate::git_integration::IntegrationLease,
+        std::sync::Arc<eliot_core::SecretPolicy>,
+    )>,
+    commit_date: Option<String>,
 }
 
 struct GitProcessBinding {
@@ -2122,6 +2129,8 @@ async fn git_process_context(
         helper: helper.cloned(),
         protocol: protocol.to_owned(),
         binding,
+        integration_sender: None,
+        commit_date: None,
     })
 }
 
@@ -2348,6 +2357,12 @@ async fn run_owned_git(
     }
     command.args(["--no-pager", "--no-optional-locks"]);
     command.args(args);
+    command.env("LC_ALL", "C");
+    if let Some(date) = &context.commit_date {
+        command
+            .env("GIT_AUTHOR_DATE", date)
+            .env("GIT_COMMITTER_DATE", date);
+    }
 
     if Instant::now() >= deadline
         || cancellation
@@ -2362,6 +2377,18 @@ async fn run_owned_git(
             quiescence_class: None,
             interrupted: true,
         });
+    }
+    if let Some((lease, policy)) = &context.integration_sender {
+        let cancellation = cancellation
+            .ok_or_else(|| unavailable("Publication sender requires a shutdown signal"))?;
+        return task_publication::run_sender(
+            command,
+            deadline.saturating_duration_since(Instant::now()),
+            policy.clone(),
+            cancellation,
+            lease.clone(),
+        )
+        .await;
     }
     let mut child = OwnedChild::spawn(command)?;
     let Some(stdout) = child.take_stdout() else {
