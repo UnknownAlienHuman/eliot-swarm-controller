@@ -1560,7 +1560,7 @@ impl Store {
                 events: change.events,
             });
         }
-        let result = self.dispatch_inner(id, now, None, None);
+        let result = self.dispatch_inner(id, now, None, None, None);
         self.fault_on_persistence_error(&result);
         result
     }
@@ -1579,7 +1579,7 @@ impl Store {
             ));
         }
         let mut input = SendInput::default();
-        let result = self.dispatch_inner(id, now, None, Some(&mut input));
+        let result = self.dispatch_inner(id, now, None, None, Some(&mut input));
         self.fault_on_persistence_error(&result);
         let change = result?;
         Ok(Change {
@@ -1601,9 +1601,87 @@ impl Store {
         binding: &core::ProfileStoreResult,
     ) -> Result<Change<Command>> {
         self.ensure_writer_healthy()?;
-        let result = self.dispatch_inner(id, now, Some((expected_agent, binding)), None);
+        let result = self.dispatch_inner(id, now, Some((expected_agent, binding)), None, None);
         self.fault_on_persistence_error(&result);
         result
+    }
+
+    /// Refresh the executable pinned by an ordinary Agent's retained route
+    /// while atomically dispatching its exact admitted Resume.
+    pub fn dispatch_with_resume_executable(
+        &mut self,
+        id: &str,
+        now: i64,
+        expected_agent: &Agent,
+        qualification: &core::api::RouteQualificationBinding,
+    ) -> Result<Change<Command>> {
+        self.ensure_writer_healthy()?;
+        let result =
+            self.dispatch_inner(id, now, None, Some((expected_agent, qualification)), None);
+        self.fault_on_persistence_error(&result);
+        result
+    }
+
+    /// Use the existing command outbox for a qualified idle handoff. Its
+    /// authority is internal and never comes from caller-supplied Stop args.
+    pub fn submit_harness_upgrade_stop(
+        &mut self,
+        agent: &Agent,
+        qualification: &core::api::RouteQualificationBinding,
+        now: i64,
+    ) -> Result<Option<Admission>> {
+        let Some(current) = self.get_agent(&agent.id)? else {
+            return Ok(None);
+        };
+        if current.generation != agent.generation
+            || current.profile_snapshot != agent.profile_snapshot
+            || !dispatch::harness_upgrade_idle_on(&self.connection, &current, None)?
+        {
+            return Ok(None);
+        }
+        definitions::refreshed_resume_profile_snapshot(&self.connection, &current, qualification)?;
+        let mut request = SubmitCommand::new(Ulid::generate().to_string(), "stop");
+        request.target = Some(current.id);
+        request.expected_generation = Some(current.generation);
+        request.args = json!({
+            "force": false,
+            "qualification": qualification,
+            "resume_id": Ulid::generate().to_string(),
+        });
+        self.submit(dispatch::HARNESS_UPGRADE_PRINCIPAL, request, now)
+            .map(Some)
+    }
+
+    /// An intervening Owner Stop supersedes the automatic handoff. Read the
+    /// latest Stop before testing its principal, generation and custody proof.
+    pub fn pending_harness_upgrade_resume(&self, agent: &Agent) -> Result<Option<String>> {
+        self.ensure_committed_reads()?;
+        if agent.observe_only || agent.archived || agent.state != AgentState::Stopped {
+            return Ok(None);
+        }
+        let id: Option<String> = db!(self
+            .connection
+            .query_row(
+                "SELECT id FROM commands WHERE target=?1 AND generation=?2 AND verb='stop'
+             ORDER BY rowid DESC LIMIT 1",
+                params![parse_agent_id(&agent.id)?, agent.generation],
+                |row| row.get(0),
+            )
+            .optional());
+        let Some(id) = id else { return Ok(None) };
+        let Some(stop) = self.get_command(&id)? else {
+            return Ok(None);
+        };
+        if stop.principal != dispatch::HARNESS_UPGRADE_PRINCIPAL
+            || stop.state != CommandState::Applied
+            || !stop.outcome.as_ref().is_some_and(|proof| {
+                proof["process_custody_exit_proven"] == true
+                    && proof["native_source_drain_proven"] == true
+            })
+        {
+            return Ok(None);
+        }
+        Ok(stop.args["resume_id"].as_str().map(str::to_owned))
     }
 
     /// Settle a known command result. `unknown` is durable and does not authorize
