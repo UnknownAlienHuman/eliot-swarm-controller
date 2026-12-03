@@ -252,7 +252,13 @@ impl PublicationGit {
                     let mut parts = line.split('\t');
                     parts.next() == Some("!")
                         && parts.next() == Some(refspec.as_str())
-                        && parts.next() == Some("[rejected] (stale info)")
+                        && matches!(
+                            parts.next(),
+                            Some(
+                                "[rejected] (stale info)"
+                                    | "[remote rejected] (incorrect old value provided)"
+                            )
+                        )
                 })
             });
         Ok(if lease_lost {
