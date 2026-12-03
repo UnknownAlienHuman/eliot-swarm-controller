@@ -1614,6 +1614,15 @@ async fn shutdown_supervision(
     }
     if router.is_force_requested() {
         router.force_owned_processes().await;
+        #[cfg(windows)]
+        if let Err(error) = router.force_detached_tasks().await {
+            logging::record(
+                &policy,
+                "daemon.detached_task_inventory_failed",
+                &[],
+                Some(&error),
+            );
+        }
     } else if router.is_restart_requested() {
         router.stop_for_restart().await;
     }

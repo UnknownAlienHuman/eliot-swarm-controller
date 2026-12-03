@@ -1137,6 +1137,14 @@ fn windows_recorded_process_live(generation: &eliot_store::RetainedGeneration) -
         .iter()
         .filter(|process| !process.exited)
     {
+        if process.role == "plugin"
+            && super::windows::runtime::is_retained_runtime(&process.identity)
+        {
+            if super::windows::runtime::retained_root_alive(&process.identity)? {
+                return Ok(true);
+            }
+            continue;
+        }
         if eliot_client::platform::windows::recorded_process_alive(
             process.identity.pid,
             process.identity.start_time,

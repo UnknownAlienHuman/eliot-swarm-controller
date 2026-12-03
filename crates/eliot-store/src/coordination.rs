@@ -363,6 +363,30 @@ const DELIVERY_COLUMNS: &str = "m.delivery_id,
     m.admitted_at, m.presented_at, m.presentation_command, m.read_at";
 
 impl Store {
+    pub fn sync_runtime_custody_wait(
+        &mut self,
+        scope: &eliot_core::ExecutionScope,
+        wait: Option<&eliot_core::api::OwnerWait>,
+        now: i64,
+    ) -> Result<()> {
+        scope.validate()?;
+        let subject = match scope {
+            eliot_core::ExecutionScope::AgentGeneration {
+                agent_id,
+                generation,
+            } => format!("runtime-adoption:agent:{agent_id}:{generation}"),
+            eliot_core::ExecutionScope::TaskAttempt { attempt_id, .. } => {
+                format!("task-custody:{attempt_id}")
+            }
+        };
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(sql_error)?;
+        sync_owner_wait_tx(&tx, &subject, wait, now)?;
+        commit_transaction(tx, &self.write_faulted)
+    }
+
     pub fn sync_runtime_retention_wait(
         &mut self,
         journal: &str,

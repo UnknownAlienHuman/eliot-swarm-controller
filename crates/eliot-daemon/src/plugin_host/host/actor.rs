@@ -1177,7 +1177,8 @@ async fn drive_agent_dispatch(dispatch: AgentDispatch<'_>) {
                             break;
                         }
                         let guarantee = child.guarantee();
-                        let terminated = child.terminate().is_ok();
+                        // Detached roots are signalled only from the Store sweep.
+                        let terminated = child.is_detached_runtime() || child.terminate().is_ok();
                         let exited = wait_child(&mut *child, STOP_GRACE, monitoring, agent).await;
                         if restart && terminated && exited {
                             // Preserve the generation projection and its custody reservation.

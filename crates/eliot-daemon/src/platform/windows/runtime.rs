@@ -6,7 +6,7 @@ use std::sync::OnceLock;
 use std::time::Duration;
 
 use eliot_client::platform::windows::ProcessHandle;
-use eliot_core::{Error, ErrorCode, ProcessIdentity, Result};
+use eliot_core::{Error, ErrorCode, ProcessIdentity, ProcessState, Result};
 use tokio::process::{Child, Command};
 use windows_sys::Wdk::System::SystemInformation::{
     SYSTEM_INFORMATION_CLASS, SystemTimeOfDayInformation,
@@ -371,6 +371,78 @@ where
 }
 
 const BOOT_ID_PREFIX: &str = "windows-kernel-boot-filetime:";
+
+pub(crate) fn is_retained_runtime(identity: &ProcessIdentity) -> bool {
+    identity.host_boot_id.starts_with(BOOT_ID_PREFIX)
+        || identity.host_boot_id.starts_with("windows-wmi-last-boot:")
+}
+
+/// A live PID with different birth evidence is an ambiguity, not exit proof.
+/// A missing PID or a signalled handle to the same birth proves root exit
+/// without relying on the boot timestamp, which can change on a clock step.
+pub(crate) fn retained_root_alive(identity: &ProcessIdentity) -> Result<bool> {
+    use eliot_client::platform::windows::{
+        filetime_ticks, observed_process_state, open_observed_process,
+    };
+
+    let (handle, birth, _, _) = match open_observed_process(identity.pid) {
+        Ok(observed) => observed,
+        Err(error) if error.code == ErrorCode::ProcessGone => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    if filetime_ticks(birth) != identity.start_time {
+        return Err(custody_error(
+            ErrorCode::ProcessIdentity,
+            "Retained Runtime PID now has a different process birth",
+        ));
+    }
+    if observed_process_state(&handle)? == ProcessState::Exited {
+        return Ok(false);
+    }
+    matches_boot(&identity.host_boot_id)
+}
+
+/// Stop an exact recorded Runtime without relying on its control pipe. The
+/// Runtime owns the Job handle. Holding a Job handle while terminating the
+/// root would delay the kill-on-close that stops the harness.
+pub(crate) async fn terminate_retained(
+    identity: &ProcessIdentity,
+    job_name: &str,
+    until: Instant,
+) -> Result<()> {
+    if retained_root_alive(identity)? {
+        match DetachedProcess::open(identity.clone()) {
+            Ok(mut root) => {
+                if let Err(error) = root.terminate()
+                    && root.try_wait()?.is_none()
+                {
+                    return Err(error);
+                }
+                timeout_at(until, root.wait())
+                    .await
+                    .map_err(|_| retained_exit_unproven())??;
+            }
+            Err(error) if retained_root_alive(identity)? => return Err(error),
+            Err(_) => {}
+        }
+    }
+    loop {
+        if super::named_job_closed(job_name)? {
+            return Ok(());
+        }
+        if Instant::now() >= until {
+            return Err(retained_exit_unproven());
+        }
+        tokio::time::sleep_until((Instant::now() + POLL).min(until)).await;
+    }
+}
+
+fn retained_exit_unproven() -> Error {
+    custody_error(
+        ErrorCode::ProcessCustodyUnproven,
+        "Retained Runtime root exit or harness Job closure could not be confirmed",
+    )
+}
 
 pub(crate) fn matches_boot(identity: &str) -> Result<bool> {
     if identity.starts_with(BOOT_ID_PREFIX) {

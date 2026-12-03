@@ -628,6 +628,18 @@ impl PluginHost {
             ));
         }
         let attempt_credential = self.issue_task_credential(&request.scope).await?;
+        let startup = self.state.startup_gate.lock().await;
+        if self
+            .state
+            .startup_closed
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            super::remove_empty_instance_dir(&instance_dir);
+            return Err(Error::new(
+                ErrorCode::NativeNotDispatched,
+                "Task Runtime startup is closed",
+            ));
+        }
         let starting = self
             .start_plugin_process(
                 command,
@@ -654,6 +666,7 @@ impl PluginHost {
             &identity,
             now_ms(),
         )?;
+        drop(startup);
         self.state
             .store
             .lock()
@@ -1246,18 +1259,30 @@ impl PluginHost {
             scope: intent.scope.clone(),
             process: intent.process_identity.clone(),
             exit_code: None,
-            native_session: task_native_session(&intent.native_scope, &intent.native_ref)?,
+            native_session: None,
             first_turn_id: intent.turn_id.clone(),
             state: TaskRuntimeState::Unknown,
         };
         let Some(identity) = &intent.process_identity else {
             return Ok(receipt);
         };
-        receipt.exit_code = self
-            .prove_task_plugin_exit(&intent.scope, &intent.custody_namespace, identity)
-            .await?;
-        self.recover_task_pending_source(&intent.scope, Some(original_start))
-            .await?;
+        let recovered = async {
+            receipt.exit_code = self
+                .prove_task_plugin_exit(&intent.scope, &intent.custody_namespace, identity)
+                .await?;
+            receipt.native_session = task_native_session(&intent.native_scope, &intent.native_ref)?;
+            self.recover_task_pending_source(&intent.scope, Some(original_start))
+                .await
+        }
+        .await;
+        #[cfg(windows)]
+        if let Err(error) = &recovered
+            && crate::platform::windows::runtime::is_retained_runtime(identity)
+        {
+            self.report_runtime_custody(&intent.scope.execution_scope(), identity, error)
+                .await?;
+        }
+        recovered?;
         receipt.state = TaskRuntimeState::Stopped;
         Ok(receipt)
     }
@@ -1354,13 +1379,28 @@ impl PluginHost {
         namespace: &str,
         identity: &ProcessIdentity,
     ) -> Result<Option<i32>> {
+        let owner = scope.execution_scope();
+        #[cfg(windows)]
+        let detached = crate::platform::windows::runtime::is_retained_runtime(identity);
+        #[cfg(not(windows))]
+        let detached = false;
+        #[cfg(windows)]
+        if detached {
+            self.terminate_detached_runtime(
+                &owner,
+                namespace,
+                &task_scope_key(scope),
+                scope.r#gen,
+                identity,
+            )
+            .await?;
+        }
         if namespace.trim().is_empty() {
             return Err(Error::new(
                 ErrorCode::ProcessCustodyUnproven,
                 "Task stop has no recorded custody namespace",
             ));
         }
-        let owner = scope.execution_scope();
         let owned = self.state.running.lock_recover().task(&owner).map(|entry| {
             (
                 Arc::clone(&entry.process),
@@ -1377,7 +1417,11 @@ impl PluginHost {
             }
             let mut process = process.lock().await;
             if !process.family_closed {
-                let termination = process.child.terminate();
+                let termination = if detached {
+                    Ok(())
+                } else {
+                    process.child.terminate()
+                };
                 process.observe_exit(&owner, &endpoint).await;
                 if !process.family_closed {
                     termination?;
@@ -1410,6 +1454,11 @@ impl PluginHost {
             return Ok(exit_code);
         }
 
+        // The Store-backed check above already proved the detached root and
+        // the Runtime-owned Job closed. The legacy Task Job contains its root.
+        if detached {
+            return Ok(None);
+        }
         let scope_key = task_scope_key(scope);
         let generation = scope.r#gen;
         let namespace = namespace.to_owned();
@@ -1422,6 +1471,28 @@ impl PluginHost {
         .await
         .map_err(|_| Error::new(ErrorCode::Unknown, "Task custody recovery task failed"))??;
         Ok(None)
+    }
+
+    #[cfg(windows)]
+    pub(crate) async fn force_task_runtime_root(
+        &self,
+        intent: &eliot_store::TaskRuntimeIntent,
+    ) -> Result<bool> {
+        let Some(identity) = &intent.process_identity else {
+            return Ok(false);
+        };
+        if !crate::platform::windows::runtime::is_retained_runtime(identity) {
+            return Ok(false);
+        }
+        self.terminate_detached_runtime(
+            &intent.scope.execution_scope(),
+            &intent.custody_namespace,
+            &task_scope_key(&intent.scope),
+            intent.scope.r#gen,
+            identity,
+        )
+        .await?;
+        Ok(true)
     }
 
     pub(crate) fn retire_task_plugin(&self, scope: &CommandScope, identity: &ProcessIdentity) {

@@ -3320,6 +3320,23 @@ impl Store {
         result
     }
 
+    pub fn matches_agent_runtime_start(
+        &self,
+        agent: &str,
+        generation: i64,
+        start_op_id: &str,
+        process: &ProcessIdentity,
+        native_session: (&str, &str),
+    ) -> Result<bool> {
+        matches_agent_runtime_start(
+            &self.connection,
+            (parse_agent_id(agent)?, generation),
+            start_op_id,
+            process,
+            native_session,
+        )
+    }
+
     fn recover_on_restart_inner(
         &mut self,
         runtime_readbacks: &[AgentRuntimeReadback],
@@ -3500,7 +3517,9 @@ impl Store {
                 )?);
                 continue;
             }
-            if let Some(reason) = refusals.get(&key) {
+            if let Some(reason) = refusals.get(&key)
+                && coordination::owner_wait_delivery_on(&tx, &wait_key)?.is_none()
+            {
                 let wait = core::api::OwnerWait {
                     reason: format!("Runtime adoption refused. {reason}."),
                     next_step: "Swarm will verify the old process family exited before resuming or releasing its custody.".to_owned(),
@@ -3681,7 +3700,7 @@ pub enum RuntimeReadback {
 }
 
 fn matches_agent_runtime_start(
-    tx: &Transaction<'_>,
+    tx: &Connection,
     (agent, generation): (i64, i64),
     start_op_id: &str,
     process: &ProcessIdentity,

@@ -1412,6 +1412,9 @@ mod runtime {
                     return Ok(events);
                 }
                 if work == TaskIntentWork::RecoverStart || (work == TaskIntentWork::Readback && kind == "stop") {
+                    if super::super::coordination::owner_wait_delivery_on(tx, &task_custody_wait_thread(scope))?.is_some() {
+                        return Ok(events);
+                    }
                     super::super::coordination::sync_owner_wait_tx(
                         tx,
                         &task_custody_wait_thread(scope),
@@ -1492,6 +1495,37 @@ mod runtime {
             after,
             limit,
         )
+        }
+
+        /// Force shutdown also visits retained starts with a separate Stop
+        /// intent. Their recorded custody still owns the process family.
+        pub fn task_runtime_shutdown_intents(
+            &self,
+            after: Option<&str>,
+            limit: usize,
+        ) -> Result<Vec<CommandScope>> {
+            self.ensure_committed_reads()?;
+            if limit == 0 || limit > MAX_PAGE_ENTRIES {
+                return Err(Error::invalid_field(
+                    "limit",
+                    "Task runtime shutdown page size",
+                ));
+            }
+            read_intent_scopes(
+                &self.connection,
+                "SELECT i.scope_json FROM task_runtime_intents i
+                 JOIN task_attempt_custody c ON c.task_id=i.task_id AND c.gen=i.gen AND c.attempt_id=i.attempt_id
+                 WHERE i.kind='start' AND i.state IN ('sending','unknown','applied')
+                   AND c.process_identity_json IS NOT NULL AND c.stop_proof_json IS NULL
+                   AND i.op_id=(SELECT newest.op_id FROM task_runtime_intents newest
+                     WHERE newest.task_id=i.task_id AND newest.gen=i.gen AND newest.attempt_id=i.attempt_id
+                       AND newest.kind='start' AND newest.state IN ('sending','unknown','applied')
+                     ORDER BY newest.created_at DESC,newest.op_id DESC LIMIT 1)
+                   AND (?1 IS NULL OR i.op_id>?1)
+                 ORDER BY i.op_id LIMIT ?2",
+                after,
+                limit,
+            )
         }
 
         /// Atomically validate the frozen qualification and make the one initial
