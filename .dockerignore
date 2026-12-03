@@ -13,3 +13,6 @@
 !apps/swarm-desktop/src/**
 !skills/
 !skills/**
+!build/
+!build/git_identity.rs
+!build/windows_resources.rs
