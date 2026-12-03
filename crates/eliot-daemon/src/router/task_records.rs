@@ -457,7 +457,7 @@ impl Router {
         reused: bool,
         shutdown: tokio::sync::watch::Receiver<bool>,
     ) -> Result<TaskCheckOutcome> {
-        use super::project_checks::{CheckEnvironment, CheckOutcome, run_argv_with_index};
+        use super::project_checks::{CheckEnvironment, CheckOutcome, run_argv_with_index_evidence};
         let policy = self.secret_policy_snapshot();
         if policy.contains_value(&json!(command.argv)) {
             return Err(Error::new(
@@ -507,7 +507,7 @@ impl Router {
                 output_digest: None,
             });
         }
-        let outcome = run_argv_with_index(
+        let (outcome, output_digest) = run_argv_with_index_evidence(
             &command.argv,
             &input.worktree_path,
             command.fixed_deadline_ms(),
@@ -524,11 +524,12 @@ impl Router {
         Ok(match outcome {
             CheckOutcome::Passed => {
                 verify().await?;
-                TaskCheckOutcome::Passed
+                TaskCheckOutcome::Passed { output_digest }
             }
             CheckOutcome::Failed { exit_code, output } => TaskCheckOutcome::Failed {
                 exit_code,
                 findings: output,
+                output_digest,
             },
             CheckOutcome::Unknown(reason) => TaskCheckOutcome::Error(reason),
         })

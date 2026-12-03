@@ -74,8 +74,14 @@ pub struct TaskCheckWork {
 }
 
 pub enum TaskCheckOutcome {
-    Passed,
-    Failed { exit_code: i32, findings: String },
+    Passed {
+        output_digest: Option<String>,
+    },
+    Failed {
+        exit_code: i32,
+        findings: String,
+        output_digest: Option<String>,
+    },
     Error(String),
 }
 
@@ -354,28 +360,27 @@ impl Store {
                 (TaskCheckStep::Run(current), Some((run, outcome))) if same_check(&current, run) => {
                     (Some(current), outcome)
                 }
-                (TaskCheckStep::Empty, None) => (None, TaskCheckOutcome::Passed),
+                (TaskCheckStep::Empty, None) => (None, TaskCheckOutcome::Passed { output_digest: None }),
                 (TaskCheckStep::Missing(reason), None) => (None, TaskCheckOutcome::Error(reason)),
                 _ => return Ok(Vec::new()),
             };
             let state = load_task_execution_state_on(tx, task)?;
             let task_summary = task_summary(tx, task)?;
-            let (status, exit_code, findings, reason, disposition, event_kind) = match outcome {
-                TaskCheckOutcome::Passed => (
-                    "passed", Some(0), None, None,
+            let (status, exit_code, findings, reason, output_digest, disposition, event_kind) = match outcome {
+                TaskCheckOutcome::Passed { output_digest } => (
+                    "passed", Some(0), None, None, output_digest,
                     if run.is_some() && !task_summary.review && !force_review { TaskCheckTransition::GreenQueue } else { TaskCheckTransition::GreenReview },
                     "task.checks_green",
                 ),
-                TaskCheckOutcome::Failed { exit_code, findings } => (
-                    "failed", Some(exit_code), Some(findings), None,
+                TaskCheckOutcome::Failed { exit_code, findings, output_digest } => (
+                    "failed", Some(exit_code), Some(findings), None, output_digest,
                     TaskCheckTransition::Red, "task.checks_red",
                 ),
                 TaskCheckOutcome::Error(reason) => (
-                    "error", None, None, Some(reason), TaskCheckTransition::Error, "task.check_infra",
+                    "error", None, None, Some(reason), None, TaskCheckTransition::Error, "task.check_infra",
                 ),
             };
             if let Some(run) = &run {
-                let output_digest = findings.as_ref().map(|text| core::task_revision_digest(text.as_bytes()));
                 let changed = db!(tx.execute(
                     "UPDATE check_runs SET status=?3,exit_code=?4,output_digest=?5,findings=?6,reason=?7,finished_at=?8
                      WHERE id=?1 AND subject_key=?2 AND status='running'",
