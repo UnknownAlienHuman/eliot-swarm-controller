@@ -76,7 +76,7 @@ pub(crate) async fn fetch_workspace_base(
     // The Workspace base comes from the private fetch readback.
     let transport = freeze(registration, local_oid).await?;
     let deadline = operation_deadline(transport.timeout_ms)?;
-    let id = Ulid::new().to_string();
+    let id = Ulid::generate().to_string();
     let git = match PublicationGit::open_transport(root, &id, &transport, deadline, shutdown).await
     {
         Ok(git) => git,
