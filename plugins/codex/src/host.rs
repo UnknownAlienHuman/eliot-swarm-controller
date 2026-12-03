@@ -134,9 +134,9 @@ impl TaskSession {
         Ok(())
     }
 
-    async fn settle_turn_for_shutdown(&mut self) -> Result<()> {
+    async fn settle_turn_for_shutdown(&mut self, stop: &CommandScope) -> Result<()> {
         let turn = self.event_turn.borrow().clone();
-        let turn_id = match turn {
+        let (scope, turn_id) = match turn {
             TaskEventTurn::Idle => return Ok(()),
             TaskEventTurn::Pending { .. } => {
                 return Err(Error::new(
@@ -144,25 +144,55 @@ impl TaskSession {
                     "Codex Task shutdown could not identify the dispatched turn",
                 ));
             }
-            TaskEventTurn::Bound { turn_id, .. } => turn_id,
+            TaskEventTurn::Bound { scope, turn_id, .. } => (scope, turn_id),
         };
         if self.completed_turn.borrow().as_ref() == Some(&turn_id) {
             return Ok(());
         }
+        let params = task_interrupt_params(&self.native_ref, &turn_id)?;
         let until = Instant::now() + RPC_TIMEOUT;
-        let params = serde_json::to_value(NativeTurnInterruptParams {
-            thread_id: self.native_ref.clone(),
-            turn_id: turn_id.clone(),
-        })
-        .map_err(|_| Error::new(ErrorCode::Internal, "Task interrupt could not be encoded"))?;
-        // An interrupt response can race a natural completion or be lost.
-        // Only the exact terminal fact committed by source intake closes the turn.
-        let _ = self.client.call("turn/interrupt", params, until).await;
-        tokio::time::timeout_at(
-            until,
+        let interrupt = async {
+            self.fact_sink
+                .retain(
+                    &scope,
+                    eliot_core::NativeEvent {
+                        kind: "turn.notice".to_owned(),
+                        native_id: stop.op_id.clone(),
+                        data: json!({"code":"task_shutdown_interrupt", "turn_id":turn_id, "stop":stop}),
+                        ts: None,
+                    },
+                )
+                .await?;
+            if self
+                .fact_sink
+                .begin_interrupt(&stop.op_id, stop.rev, &params)
+                .await?
+            {
+                let _ = self.client.call("turn/interrupt", params, until).await;
+            }
+            Ok::<_, Error>(())
+        };
+        // A native reply can be lost. Only source acknowledgement closes the turn.
+        let settled = async {
             self.completed_turn
-                .wait_for(|completed| completed.as_ref() == Some(&turn_id)),
-        )
+                .wait_for(|completed| completed.as_ref() == Some(&turn_id))
+                .await
+                .map_err(|_| {
+                    Error::new(
+                        ErrorCode::Unknown,
+                        "Codex Task source closed before terminal turn acknowledgement",
+                    )
+                })?;
+            Ok(())
+        };
+        tokio::pin!(settled);
+        tokio::time::timeout_at(until, async {
+            tokio::select! {
+                biased;
+                result = &mut settled => result,
+                result = interrupt => { result?; settled.await }
+            }
+        })
         .await
         .map_err(|_| {
             Error::new(
@@ -170,14 +200,15 @@ impl TaskSession {
                 "Codex Task shutdown timed out waiting for terminal turn acknowledgement",
             )
         })?
-        .map_err(|_| {
-            Error::new(
-                ErrorCode::Unknown,
-                "Codex Task source closed before terminal turn acknowledgement",
-            )
-        })?;
-        Ok(())
     }
+}
+
+fn task_interrupt_params(thread_id: &str, turn_id: &str) -> Result<Value> {
+    serde_json::to_value(NativeTurnInterruptParams {
+        thread_id: thread_id.to_owned(),
+        turn_id: turn_id.to_owned(),
+    })
+    .map_err(|_| Error::new(ErrorCode::Internal, "Task interrupt could not be encoded"))
 }
 
 #[derive(Clone)]
@@ -958,43 +989,18 @@ async fn observe_task_facts(
                         ErrorCode::Timeout,
                         "Task deadline elapsed before the native turn was bound. Read back the original command.",
                     ))?;
-                    let encoded = serde_json::to_value(NativeTurnInterruptParams {
-                        thread_id: thread_id.clone(),
-                        turn_id: turn_id.to_owned(),
-                    })
-                    .map_err(|_| {
-                        Error::new(
-                            ErrorCode::Internal,
-                            "Task deadline interrupt could not be encoded",
-                        )
-                    })?;
-                    let recorded = tokio::time::timeout(
-                        RPC_TIMEOUT,
-                        source.runtime.journal.begin(
-                            op,
-                            Some(scope.rev),
-                            "turn/interrupt",
-                            &encoded,
-                        ),
-                    )
-                    .await
-                    .map_err(|_| {
-                        Error::new(
-                            ErrorCode::PlatformIo,
-                            "Task Runtime could not establish a durable deadline interrupt intent",
-                        )
-                    })?;
-                    if let Err(error) = recorded {
-                        return Err(source.report_journal_error(error).await);
-                    }
+                    let encoded = task_interrupt_params(&thread_id, turn_id)?;
+                    let send = source.begin_interrupt(&op, scope.rev, &encoded).await?;
                     interrupted_at = Some(events::task_clock_now()?);
-                    let client = native.clone();
-                    tokio::spawn(async move {
-                        // Only a native terminal fact closes the interrupt boundary.
-                        let _ = client
-                            .call("turn/interrupt", encoded, Instant::now() + RPC_TIMEOUT)
-                            .await;
-                    });
+                    if send {
+                        let client = native.clone();
+                        tokio::spawn(async move {
+                            // Only a native terminal fact closes the interrupt boundary.
+                            let _ = client
+                                .call("turn/interrupt", encoded, Instant::now() + RPC_TIMEOUT)
+                                .await;
+                        });
+                    }
                     continue;
                 }
                 Some(remaining)
@@ -1364,6 +1370,26 @@ async fn retain_task_notification(
 }
 
 impl TaskFactSink {
+    async fn begin_interrupt(&self, operation: &str, rev: i64, params: &Value) -> Result<bool> {
+        let recorded = tokio::time::timeout(
+            RPC_TIMEOUT,
+            self.runtime
+                .journal
+                .begin_task_interrupt(operation.to_owned(), rev, params),
+        )
+        .await
+        .map_err(|_| {
+            Error::new(
+                ErrorCode::PlatformIo,
+                "Task Runtime could not establish a durable interrupt intent",
+            )
+        })?;
+        match recorded {
+            Ok(send) => Ok(send),
+            Err(error) => Err(self.report_journal_error(error).await),
+        }
+    }
+
     async fn retain_deadline(
         &self,
         scope: &CommandScope,
@@ -1921,7 +1947,7 @@ impl CodexPlugin {
             "agent.command" => self.command(&request.params).await,
             "agent.snapshot" => self.snapshot(&request.params).await,
             "agent.stop" => self.stop(&request.params).await,
-            "shutdown" => self.shutdown().await,
+            "shutdown" => self.shutdown(&request.params).await,
             _ => Err(Error::new(
                 ErrorCode::Unsupported,
                 "Codex plugin method is not implemented",
@@ -3110,27 +3136,33 @@ impl CodexPlugin {
                                 text.clone(),
                             ))],
                             thread_id: session.native_ref.clone(),
-                        }),
+                        })
+                        .map_err(|_| {
+                            Error::new(ErrorCode::Internal, "Codex Task steer could not be encoded")
+                        })?,
                     ),
                     TaskTurnAction::Interrupt => (
                         "turn/interrupt",
-                        serde_json::to_value(NativeTurnInterruptParams {
-                            thread_id: session.native_ref.clone(),
-                            turn_id: command.turn_id.clone(),
-                        }),
+                        task_interrupt_params(&session.native_ref, &command.turn_id)?,
                     ),
                 };
-                let params = params.map_err(|_| {
-                    Error::new(
-                        ErrorCode::Internal,
-                        "Codex Task turn control could not be encoded",
-                    )
-                })?;
-                match session
-                    .client
-                    .call(method, params, Instant::now() + RPC_TIMEOUT)
-                    .await
+                let reply = if command.action == TaskTurnAction::Interrupt
+                    && !session
+                        .fact_sink
+                        .begin_interrupt(&command.scope.op_id, command.scope.rev, &params)
+                        .await?
                 {
+                    Err(Error::new(
+                        ErrorCode::Unknown,
+                        "Task turn already has a journaled interrupt",
+                    ))
+                } else {
+                    session
+                        .client
+                        .call(method, params, Instant::now() + RPC_TIMEOUT)
+                        .await
+                };
+                match reply {
                     Ok(value) => {
                         let confirmed = match command.action {
                             TaskTurnAction::Steer { .. } => {
@@ -5811,15 +5843,28 @@ impl CodexPlugin {
         Ok(json!({"state": "applied"}))
     }
 
-    async fn shutdown(&mut self) -> Result<Value> {
-        self.shutdown_all(false).await
+    async fn shutdown(&mut self, raw: &Value) -> Result<Value> {
+        let stop = if let Some(session) = &self.task_session {
+            let scope: CommandScope =
+                decode(raw, "Codex Task shutdown requires the original Stop scope")?;
+            scope.validate()?;
+            validate_task_owner_scope(&session.start_scope, &scope)?;
+            Some(scope)
+        } else {
+            None
+        };
+        self.shutdown_all(stop.as_ref(), false).await
     }
 
     async fn shutdown_owned(&mut self) {
-        let _ = self.shutdown_all(true).await;
+        let _ = self.shutdown_all(None, true).await;
     }
 
-    async fn shutdown_all(&mut self, best_effort: bool) -> Result<Value> {
+    async fn shutdown_all(
+        &mut self,
+        stop: Option<&CommandScope>,
+        best_effort: bool,
+    ) -> Result<Value> {
         if let Some(observer) = self.observer.as_mut() {
             let result = observer
                 .shutdown(Instant::now() + crate::discovery::READ_TIMEOUT)
@@ -5830,8 +5875,8 @@ impl CodexPlugin {
         }
         self.observer = None;
         if let Some(mut session) = self.task_session.take() {
-            if !best_effort {
-                session.settle_turn_for_shutdown().await?;
+            if let Some(stop) = stop {
+                session.settle_turn_for_shutdown(stop).await?;
             }
             let until = Instant::now() + RPC_TIMEOUT;
             let result = session.native.terminate(best_effort, until).await;

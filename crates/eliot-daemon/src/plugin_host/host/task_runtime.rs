@@ -1156,7 +1156,9 @@ impl PluginHost {
         let shutdown = endpoint
             .call(
                 "shutdown",
-                serde_json::json!({}),
+                serde_json::to_value(scope).map_err(|_| {
+                    Error::new(ErrorCode::Internal, "Task Stop scope could not be encoded")
+                })?,
                 Instant::now() + super::RPC_DEADLINE * 2 + super::STOP_GRACE,
             )
             .await
