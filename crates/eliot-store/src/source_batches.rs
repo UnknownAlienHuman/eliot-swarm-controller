@@ -478,6 +478,39 @@ struct RetainedTaskEvent {
     cursor: Option<String>,
     digest: Option<Vec<u8>>,
     rev: i64,
+    data: String,
+}
+
+fn retained_task_event(
+    connection: &Connection,
+    runtime: &core::CommandScope,
+    native_id: &str,
+) -> Result<Option<RetainedTaskEvent>> {
+    connection
+        .query_row(
+            "SELECT seq,kind,cursor,payload_digest,task_rev,data FROM events
+             WHERE task_id=?1 AND task_gen=?2 AND attempt_id=?3
+               AND runtime_id=?4 AND native_id=?5",
+            params![
+                runtime.task,
+                runtime.r#gen,
+                runtime.attempt_id,
+                runtime.op_id,
+                native_id,
+            ],
+            |row| {
+                Ok(RetainedTaskEvent {
+                    seq: row.get(0)?,
+                    kind: row.get(1)?,
+                    cursor: row.get(2)?,
+                    digest: row.get(3)?,
+                    rev: row.get(4)?,
+                    data: row.get(5)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(sql_error)
 }
 
 fn replay_task_batch(
@@ -491,30 +524,7 @@ fn replay_task_batch(
 ) -> Result<Option<BatchAck>> {
     let mut sequences = Vec::with_capacity(events.len());
     for (index, event) in events.iter().enumerate() {
-        let retained: Option<RetainedTaskEvent> = connection
-            .query_row(
-                "SELECT seq,kind,cursor,payload_digest,task_rev FROM events
-                 WHERE task_id=?1 AND task_gen=?2 AND attempt_id=?3
-                   AND runtime_id=?4 AND native_id=?5",
-                params![
-                    runtime.task,
-                    runtime.r#gen,
-                    runtime.attempt_id,
-                    runtime.op_id,
-                    event.native_id,
-                ],
-                |row| {
-                    Ok(RetainedTaskEvent {
-                        seq: row.get(0)?,
-                        kind: row.get(1)?,
-                        cursor: row.get(2)?,
-                        digest: row.get(3)?,
-                        rev: row.get(4)?,
-                    })
-                },
-            )
-            .optional()
-            .map_err(sql_error)?;
+        let retained = retained_task_event(connection, runtime, &event.native_id)?;
         let Some(retained) = retained else {
             return Ok(None);
         };
@@ -725,6 +735,26 @@ impl Store {
             &event_payload_digests,
             &prepared.refused,
         )
+    }
+
+    /// Read one retained Task source fact by its native id under the exact
+    /// proven start scope, without admitting new facts. Restore proves a
+    /// Runtime-owned `turn/interrupt` against the `turn.notice` fact the
+    /// deadline path retained just before journaling the interrupt: its kind,
+    /// retained task revision and payload.
+    pub fn restore_task_source_fact(
+        &self,
+        runtime: &core::CommandScope,
+        native_id: &str,
+    ) -> Result<Option<(String, i64, Value)>> {
+        let Some(retained) = retained_task_event(&self.connection, runtime, native_id)? else {
+            return Ok(None);
+        };
+        Ok(Some((
+            retained.kind,
+            retained.rev,
+            decode_json(&retained.data)?,
+        )))
     }
 
     /// Commit native facts from an authenticated Task runtime. Only source
