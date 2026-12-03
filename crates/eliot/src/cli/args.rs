@@ -211,7 +211,7 @@ pub(crate) enum CliCommand {
     Unarchive(ShowArgs),
     /// Delete stopped or failed Agent tree records after custody drains, preserving files.
     Delete(ShowArgs),
-    /// Switch a live Agent's model and/or effort for its next turn.
+    /// Set a live Agent's model or effort, or a Task Attempt's effort, for its next turn.
     Configure(ConfigureArgs),
     /// Manage an Agent's retained worktree.
     Worktree(WorktreeArgs),
@@ -1269,7 +1269,7 @@ pub(crate) struct StopArgs {
 
 #[derive(Args)]
 pub(crate) struct ConfigureArgs {
-    #[arg(value_name = "AGENT")]
+    #[arg(value_name = "AGENT_OR_TASK")]
     pub(crate) agent: String,
     /// Model id for the next turn (exact vendor id; catalog failures
     /// never select another model).
@@ -1278,6 +1278,12 @@ pub(crate) struct ConfigureArgs {
     /// Reasoning effort for the next turn.
     #[arg(long, value_name = "EFFORT")]
     pub(crate) effort: Option<String>,
+    /// Configure the exact Task Attempt identified by this ID.
+    #[arg(long, requires_all = ["rev", "generation"], conflicts_with = "model")]
+    pub(crate) attempt: Option<String>,
+    /// Authorized Task revision for --attempt.
+    #[arg(long, requires = "attempt")]
+    pub(crate) rev: Option<i64>,
     #[command(flatten)]
     pub(crate) generation: GenerationArgs,
 }

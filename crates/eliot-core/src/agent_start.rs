@@ -84,11 +84,33 @@ pub struct TaskAttemptInitialSendParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub previous_turn_id: Option<String>,
     pub budget_ms: u64,
+    #[serde(default)]
+    pub config: TaskSendConfig,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct TaskSendConfig {
+    pub config_revision: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort_override: Option<String>,
 }
 
 impl TaskAttemptInitialSendParams {
     pub fn validate(&self) -> crate::Result<()> {
         self.scope.validate()?;
+        if self.config.config_revision < 0
+            || (self.config.config_revision > 0) != self.config.effort_override.is_some()
+            || self
+                .config
+                .effort_override
+                .as_deref()
+                .is_some_and(|value| value.trim().is_empty() || value.chars().any(char::is_control))
+        {
+            return Err(crate::Error::invalid_field(
+                "config",
+                "a frozen Task send configuration",
+            ));
+        }
         if self.text.trim().is_empty() || self.text.contains('\0') || self.budget_ms == 0 {
             return Err(crate::Error::new(
                 crate::ErrorCode::Invalid,

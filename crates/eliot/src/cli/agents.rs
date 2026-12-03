@@ -865,6 +865,8 @@ pub(crate) async fn run_configure(
         agent,
         model,
         effort,
+        attempt,
+        rev,
         generation: GenerationArgs { generation },
     }: ConfigureArgs,
     data_dir: PathBuf,
@@ -876,6 +878,20 @@ pub(crate) async fn run_configure(
             2,
             "configure requires --model and/or --effort",
         ));
+    }
+    if let (Some(attempt_id), Some(rev), Some(generation)) = (attempt, rev, generation) {
+        let mut params = submit_request(id, None, "configure", json!({}))?;
+        params.args = json!({
+            "scope": eliot_core::CommandScope {
+                op_id: params.id.clone(),
+                task: agent,
+                rev,
+                r#gen: generation,
+                attempt_id,
+            },
+            "effort": effort,
+        });
+        return submit_and_print(&data_dir, &params, json_output).await;
     }
     let args = ConfigureCommandArgs { model, effort };
     let mut params = submit_request(id, Some(agent), "configure", json!(args))?;

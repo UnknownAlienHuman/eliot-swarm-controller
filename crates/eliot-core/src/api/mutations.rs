@@ -10,6 +10,23 @@ use serde_json::{Map, Value};
 pub use crate::SubmitCommand as CommandSubmitRequest;
 
 impl CommandSubmitRequest {
+    /// The configure verb also accepts an exact Task Attempt fence in its args.
+    pub fn task_configure_scope(&self) -> Result<Option<crate::CommandScope>> {
+        let Some(raw) = self.args.get("scope").filter(|_| self.verb == "configure") else {
+            return Ok(None);
+        };
+        let scope: crate::CommandScope = serde_json::from_value(raw.clone())
+            .map_err(|_| Error::invalid_field("scope", "a Task command scope"))?;
+        scope.validate()?;
+        if scope.op_id != self.id || self.has_agent_bindings() || self.selector.is_some() {
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "Task configure requires its original operation ID and exact Attempt scope",
+            ));
+        }
+        Ok(Some(scope))
+    }
+
     pub fn new(id: impl Into<String>, verb: impl Into<String>) -> Self {
         Self {
             id: id.into(),

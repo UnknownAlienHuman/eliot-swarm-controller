@@ -1571,6 +1571,28 @@ impl PluginHost {
         agent: &Agent,
         turn: Option<(&str, &str)>,
     ) -> Result<Value> {
+        self.probe_snapshot_with_command(agent, None, turn).await
+    }
+
+    /// Low-priority status probe bound to an already-retained operation id.
+    /// Unlike the ordinary probe, this never substitutes the generation's
+    /// start command id, so a configure readback cannot be detached from the
+    /// operation whose native acknowledgement is being recovered.
+    pub(crate) async fn probe_snapshot_for_command(
+        &self,
+        agent: &Agent,
+        command_id: &str,
+    ) -> Result<Value> {
+        self.probe_snapshot_with_command(agent, Some(command_id), None)
+            .await
+    }
+
+    async fn probe_snapshot_with_command(
+        &self,
+        agent: &Agent,
+        command_id_override: Option<&str>,
+        turn: Option<(&str, &str)>,
+    ) -> Result<Value> {
         let key = AgentKey {
             id: agent.id.clone(),
             generation: agent.generation,
@@ -1588,7 +1610,9 @@ impl PluginHost {
             })?;
             (
                 entry.sender.clone(),
-                turn.map(|(command_id, _)| command_id.to_owned())
+                command_id_override
+                    .map(str::to_owned)
+                    .or_else(|| turn.map(|(command_id, _)| command_id.to_owned()))
                     .unwrap_or_else(|| entry.start_command_id.clone()),
                 entry.endpoint.stderr.clone(),
                 Arc::clone(&entry.endpoint.source_credentials),
