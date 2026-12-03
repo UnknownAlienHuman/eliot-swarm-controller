@@ -54,7 +54,7 @@
 - Unix data directory создаётся с правами 0700; ссылки в каталоге и пути к нему запрещены.
 - Windows data directory использует DACL для пользователя-владельца; reparse points запрещены. Допустимый владелец — текущий пользователь или BUILTIN\\Administrators, если token текущего пользователя содержит группу как enabled либо UAC deny-only; это сохраняет доступ того же администратора из обычного и повышенного CLI. Чужой владелец приводит к отказу с адресной инструкцией восстановления.
 - Windows и Unix проверяют права каталога базы, журналов и временных рабочих каталогов. Родительская DACL/права каталога остаются защитой от других ОС-учёток, но не от процессов того же пользователя.
-- Gitleaks не распознаёт все возможные форматы. Push protection и GitHub ruleset действуют только если настроены на remote и проверены readback; они не ограничивают локальную работу процесса.
+- SecretScan uses Betterleaks v2 for local Git detection and disables provider validation and analysis. Detection covers the selected rules and Git range. Remote push protection and GitHub rulesets require separate configuration and verified readback. [Betterleaks v2.0.0-rc.16 scanning guide](https://github.com/betterleaks/betterleaks/blob/v2.0.0-rc.16/docs/scanning.md)
 - Для сети check runner: локальный режим допускает обычный исходящий доступ владельца; hardened режим может включить ОС-сетевое правило и отказывает, если правило недоступно. Не заявлять полную Windows/macOS сетевую изоляцию до теста.
 - Нативная Windows маска Claude Code и TLS proxy для других харнессов не подтверждены. macOS остаётся unsupported до отдельной квалификации.
 

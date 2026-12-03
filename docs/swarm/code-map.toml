@@ -1598,7 +1598,7 @@ take = "скретч-воркдерево, merge, CAS fast-forward (703-840), и
 why = "кандидат и журнал интегратора (этап 4)"
 src = "migration"
 edits = [
-  { stage = 4, what = "Prepare a Gitleaks scan from an immutable Git range and the base's scanner configuration. Reuse the owned process runner for the effect.", symbols = ["prepare_secret_scan", "PreparedSecretScan"] },
+  { stage = 4, what = "Prepare a Betterleaks scan from an immutable Git range and the base's scanner configuration. Reuse the owned process runner for the effect.", symbols = ["prepare_secret_scan", "PreparedSecretScan"] },
   { stage = 9, what = "Submit integration state changes through the writer and read committed custody between Git effects.", refs = ["crates/eliot-daemon/src/git_integration.rs:847", "crates/eliot-daemon/src/git_integration.rs:1001-1002", "crates/eliot-daemon/src/git_integration.rs:1039"], symbols = ["execute"] },
   { stage = 5, what = "CheckOutcome, run_argv_with_index и CheckEnvironment из project_checks.rs (git_integration.rs:534-551, 637-641) переходят в CheckRun этапа 5", refs = ["crates/eliot-daemon/src/git_integration.rs:538", "crates/eliot-daemon/src/git_integration.rs:545", "crates/eliot-daemon/src/git_integration.rs:549", "crates/eliot-daemon/src/git_integration.rs:555", "crates/eliot-daemon/src/git_integration.rs:641", "crates/eliot-daemon/src/git_integration.rs:642", "crates/eliot-daemon/src/git_integration.rs:645", "crates/eliot-daemon/src/git_integration.rs:1065", "crates/eliot-daemon/src/git_integration.rs:1169", "crates/eliot-daemon/src/git_integration.rs:1170", "crates/eliot-daemon/src/git_integration.rs:1212"], symbols = ["CheckOutcome", "run_argv_with_index", "CheckEnvironment"] },
   { stage = 4, what = "Reuse freeze, private merge/check and ancestry/compare-and-swap mechanics for an exact Candidate in an integration Workspace. Replace migrated Task use of direct local branch execution with journaled preparation and remote publication. The Router currently calls freeze and command_verbs calls execute; legacy branch batches retain their own scoped command readback during migration.", refs = ["crates/eliot-daemon/src/git_integration.rs:37", "crates/eliot-daemon/src/git_integration.rs:323", "crates/eliot-daemon/src/git_integration.rs:462", "crates/eliot-daemon/src/git_integration.rs:531", "crates/eliot-daemon/src/git_integration.rs:681", "crates/eliot-daemon/src/git_integration.rs:707", "crates/eliot-daemon/src/git_integration.rs:845", "crates/eliot-daemon/src/git_integration.rs:1004", "crates/eliot-daemon/src/router.rs:2675", "crates/eliot-daemon/src/router/command_verbs.rs:76"], symbols = ["git_integration::freeze", "merge_branch", "run_policy_check", "branch_is_ancestor", "update_fast_forward", "git_integration::execute"] },
@@ -1640,7 +1640,7 @@ path = "crates/eliot-daemon/src/git_monitor/work_commit.rs"
 fate = "keep"
 stage = 6
 target = "daemon.md"
-take = "WIP-коммит незакоммиченной работы только после подтверждённой остановки (после gitleaks)"
+take = "WIP-коммит незакоммиченной работы только после подтверждённой остановки (после Betterleaks)"
 why = "смена поколения не пишет WIP поверх живого процесса (этап 6)"
 src = "checked"
 edits = [

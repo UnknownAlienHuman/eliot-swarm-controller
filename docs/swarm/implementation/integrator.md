@@ -4,7 +4,7 @@
 
 **Зачем.** Один детерминированный владелец очереди публикации на репозиторий. Допуск проверяется по кандидату, а main меняется только на проверенный OID.
 
-**Владеет.** Очередь merge как выборка Task/IntegrationStep; проверка предусловий; журнал шагов до эффекта; check runner с явно собранным окружением; запросы отдельному forge/Git-процессу; gitleaks на коммитах агентов. В local этот процесс работает под текущим владельцем; отдельная служба/ОС-identity относится к выбранному hardened режиму. Workspace интегратор не владеет: запрашивает операции порта workspace (worktree, ветки, archive-ref, карантин).
+**Владеет.** Очередь merge как выборка Task/IntegrationStep; проверка предусловий; журнал шагов до эффекта; check runner с явно собранным окружением; запросы отдельному forge/Git-процессу; Betterleaks на коммитах агентов. В local этот процесс работает под текущим владельцем; отдельная служба/ОС-identity относится к выбранному hardened режиму. Workspace интегратор не владеет: запрашивает операции порта workspace (worktree, ветки, archive-ref, карантин).
 
 **Вход.** Candidate {rev, gen, base, tree, commit, source} в состоянии queued; команда swarm merge (только ставит в очередь); события Store.
 
@@ -41,7 +41,7 @@ Publish target — выбранный в Project Git remote и main ref; `origin
 
 Принятый Verdict переносится на пересобранный Candidate, когда проверялся тот же патч: пересборка прошла без конфликта, стабильный patch-id диффа без контекста (`git diff -U0 <base> <commit> | git patch-id --stable`) нового Candidate от нового base равен patch-id проверенного (с контекстом соседняя правка main меняет patch-id и при том же патче), rev/gen и политика ревью прежние, непустой набор обязательных проверок зелёный на новом base/tree (условие `verdict_carries` в [automata.md](automata.md)). Перенос записывается Event с обоими patch-id; Verdict остаётся привязан к исходному subject. Сдвиг main сам второго ревью не требует: совместимость с новой базой доказывают механические проверки. Изменённый патч (разрешение конфликта, правка исполнителя) либо пустой набор проверок возвращает задачу в review с новым Candidate, сохраняя место очереди на ограниченное время. При выключенном review достаточно непустого набора обязательных механических проверок и актуальных gates; если required set пуст, review всё равно обязателен. Незавершённого push во время такого review нет.
 
-swarm merge только ставит кандидата в очередь. Перед `queue_turn` проверяются допуски существующего Candidate, текущие rev/gen, scope и запреты. Проверки ещё не построенного дерева на свежем main не являются предусловием входа: интегратор строит его в integrating. Конфликт или красный результат дают step_rejected с конкретным наблюдением и освобождают очередь. До sending push проверяются gitleaks, обязательные checks, требуемый Verdict/Gate на фактически публикуемом основании и текущая политика.
+swarm merge только ставит кандидата в очередь. Перед `queue_turn` проверяются допуски существующего Candidate, текущие rev/gen, scope и запреты. Проверки ещё не построенного дерева на свежем main не являются предусловием входа: интегратор строит его в integrating. Конфликт или красный результат дают step_rejected с конкретным наблюдением и освобождают очередь. До sending push проверяются Betterleaks, обязательные checks, требуемый Verdict/Gate на фактически публикуемом основании и текущая политика.
 
 Выбор события после rebase и переход Task выполняются одной Store-транзакцией: если push ещё не начинался и текущие pending содержат cancel/edit/owner_stop, применяется step_cancelled; только иначе — step_rebased. Проверка pending до транзакции недостаточна. Завершённый локальный merge_test остаётся done, даже если Task получает step_cancelled. После sending публикации сначала устанавливается её исход, и уже он определяет продолжение. При успешном push сохраняются done и фактический `merged_oid`; pending cancel подавляет создание follow-up из pending edit. Содержимое и admission pending edit задаёт [контракт отложенной правки](automata.md#отложенная-правка-определения); здесь оно не дублируется. То же правило cancel действует для `step_empty_squash`.
 
@@ -51,12 +51,13 @@ Rev, gen, Candidate, текущая политика и действующий �
 
 Ключ переиспользования результата проверки — дерево, база, версия команды проверки и окружения; смена любого — новый прогон (ADA SYS-D67). Это ключ результата проверки, а не допуск: допуск кандидата (проверки, ревью, одобрение) связан с его (ревизия, gen, база, дерево) и снимается правкой задачи, даже если результат проверки переиспользуется.
 
-Secret scans add the exact range tip and effective rules digest to that key. The runner reads
-`.gitleaks.toml` from the frozen base, or selects the installed Gitleaks binary's built-in rules when
-the file is absent. The base file must be self-contained, UTF-8, and at most 16 KiB. A missing or
+Secret scans bind the exact range tip, Betterleaks name and version, and effective configuration hash.
+The runner selects `.betterleaks.toml` from the frozen base, then `.gitleaks.toml` if absent, then
+the installed Betterleaks v2 binary's built-in rules if both are absent. The base file must be
+self-contained, UTF-8, and at most 16 KiB, and its contents must pass Betterleaks v2 parsing. A missing or
 unusable scanner holds the Task and creates one owner Envelope with recovery instructions. Findings
 hold the Task without retaining scanner output. A cancelled or interrupted run is reconciled from its
-own CheckRun before the Task can continue.
+own CheckRun before the Task can continue. [Betterleaks v2.0.0-rc.16 configuration](https://github.com/betterleaks/betterleaks/blob/v2.0.0-rc.16/docs/config.md)
 
 Analysis admission freezes the parked executor's committed range under the original Workspace
 base. The analyst uses a separate Workspace and receives the retained stop packet. The admission
@@ -118,7 +119,7 @@ Squash: принятый кандидат пересобирается на св
 
 ### Чистка
 
-Cleanup — операция над принадлежащим Task Workspace после того, как Task стал terminal (done или cancelled). Gate cleanup разрешает переход Workspace `archived → removed`; отказ Gate оставляет Workspace archived, а неизвестный исход — в archived/quarantine, не переоткрывая Task. Перед удалением workspace-модуль проверяет свою Workspace.id, отсутствие живого/неподтверждённого writer, принадлежность пути и сохранность нужного archive-ref; затем удаляет только свою ветку/worktree и выполняет prune. Не смёрженную работу сначала сохраняют в `refs/swarm/archive/<task>-g<n>`. Потерянный ответ сверяется по состоянию именно этой Workspace и её refs; если readback не решает исход, Workspace остаётся сохранённой и удаление не повторяется вслепую. Reconcile cleanup продолжает IntegrationStep/Workspace независимо от Task, который остаётся done/cancelled. Quarantine sweeper не трогает до сверки. Периодический backup ветки проходит gitleaks и тот же forge-push. Перенос прежних archive-ref выполняется при открытии этапа без удаления единственной копии работы.
+Cleanup — операция над принадлежащим Task Workspace после того, как Task стал terminal (done или cancelled). Gate cleanup разрешает переход Workspace `archived → removed`; отказ Gate оставляет Workspace archived, а неизвестный исход — в archived/quarantine, не переоткрывая Task. Перед удалением workspace-модуль проверяет свою Workspace.id, отсутствие живого/неподтверждённого writer, принадлежность пути и сохранность нужного archive-ref; затем удаляет только свою ветку/worktree и выполняет prune. Не смёрженную работу сначала сохраняют в `refs/swarm/archive/<task>-g<n>`. Потерянный ответ сверяется по состоянию именно этой Workspace и её refs; если readback не решает исход, Workspace остаётся сохранённой и удаление не повторяется вслепую. Reconcile cleanup продолжает IntegrationStep/Workspace независимо от Task, который остаётся done/cancelled. Quarantine sweeper не трогает до сверки. Периодический backup ветки проходит Betterleaks и тот же forge-push. Перенос прежних archive-ref выполняется при открытии этапа без удаления единственной копии работы.
 
 ## Контракт: журнал интегратора (раздел 14)
 
