@@ -1064,6 +1064,7 @@ pub(crate) async fn preview_conflicting_paths(
     create_private_environment_root(&view)?;
     let result = async {
         populate_private_object_view(&view, common, head.len() == 64)?;
+        write_private_file_new(&view.join(".eliot-empty-global"), b"")?;
         let output = git.preview_merge(&view, upstream, head, deadline).await?;
         if output.code == 0 {
             return Ok(Vec::new());
@@ -1113,7 +1114,6 @@ fn populate_private_object_view(view: &Path, common: &Path, sha256: bool) -> Res
         create_private_directory_new(&view.join(directory))?;
     }
     write_private_file_new(&view.join("HEAD"), b"ref: refs/heads/preview\n")?;
-    write_private_file_new(&view.join(".eliot-empty-global"), b"")?;
     let config = if sha256 {
         "[core]\n\trepositoryformatversion = 1\n\tbare = true\n[extensions]\n\tobjectformat = sha256\n"
     } else {
