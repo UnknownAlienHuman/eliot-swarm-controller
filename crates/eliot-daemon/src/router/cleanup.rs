@@ -166,6 +166,7 @@ pub(super) struct AutomaticCleanupState {
     active_sweep: Option<AutomaticCleanupProgress>,
     last_sweep: Option<eliot_core::api::AutomaticCleanupSweep>,
     owned_scans: HashMap<String, discovery::OwnedRootResume>,
+    runtime_retention_after: Option<String>,
 }
 
 impl AutomaticCleanupState {
@@ -2458,6 +2459,49 @@ impl Router {
             }
             self.automatic_cleanup_failed(&error);
         }
+        if let Err(error) = self.sweep_runtime_retention().await {
+            crate::logging::record(
+                &self.secret_policy_snapshot(),
+                "daemon.runtime_retention_failed",
+                &[],
+                Some(&error),
+            );
+        }
+    }
+
+    async fn sweep_runtime_retention(&self) -> Result<()> {
+        let config = crate::config::load_automation_config(&self.inner.data_root)?;
+        if config.auto_cleanup != Some(true) {
+            return Ok(());
+        }
+        let retention_ms =
+            crate::automation::parse_positive_duration_ms(&config.auto_cleanup_after)?;
+        let mut after = self
+            .inner
+            .automatic_cleanup
+            .lock_recover()
+            .runtime_retention_after
+            .take();
+        let root = self.inner.data_root.clone();
+        let store = self.inner.store.clone();
+        let policy = self.secret_policy_snapshot();
+        let (after, result) = tokio::task::spawn_blocking(move || {
+            let result = crate::update_backup::sweep_runtime_retention(
+                &root,
+                &store,
+                &mut after,
+                retention_ms,
+                &policy,
+            );
+            (after, result)
+        })
+        .await
+        .map_err(|_| Error::new(ErrorCode::Internal, "Runtime retention sweep stopped"))?;
+        self.inner
+            .automatic_cleanup
+            .lock_recover()
+            .runtime_retention_after = after;
+        result
     }
 
     /// Release a terminal generation's caches via the ordinary automatic lane.

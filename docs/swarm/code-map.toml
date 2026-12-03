@@ -3271,6 +3271,15 @@ edits = [
 ]
 
 [[entry]]
+path = "crates/eliot-daemon/src/update_backup/retention.rs"
+fate = "keep"
+stage = 6
+target = "runtime.md"
+take = "Retire covered Runtime segments through the existing cleanup sweep."
+why = "The backup owner verifies every eligible restore point and persists the exact retirement receipt before removal."
+src = "checked"
+
+[[entry]]
 path = "crates/eliot-daemon/src/work_truth.rs"
 fate = "rewrite"
 stage = 2
