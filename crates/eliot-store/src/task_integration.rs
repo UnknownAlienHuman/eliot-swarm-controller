@@ -139,7 +139,7 @@ impl Store {
                 sync_timed_task_wait_tx(tx, task, Some("integration_origin_unreadable"), Some(deadline), now)?;
                 return Ok(Vec::new());
             }
-            if let Some(events) = cancel_preparation_if_pending(tx, &step, now)? {
+            if let Some(events) = cancel_preparation_tx(tx, &step, now)? {
                 return Ok(events);
             }
             // Keep the endpoint and local phase as proof that the Step never
@@ -169,7 +169,7 @@ impl Store {
             if !step.origin_wait_expired || !core::api::is_git_oid(observed) {
                 return Err(stale("Origin readback does not match the unsent IntegrationStep"));
             }
-            if let Some(events) = cancel_preparation_if_pending(tx, &step, now)? {
+            if let Some(events) = cancel_preparation_tx(tx, &step, now)? {
                 return Ok(events);
             }
             let task = &step.candidate.author.task;
