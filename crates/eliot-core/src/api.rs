@@ -228,7 +228,7 @@ pub use native_pages::{
 pub use native_requests::{AgentDiscoverRequest, AgentHistoryRequest};
 pub use notify::{
     ATTENTION_EVENT_KIND, ATTENTION_TOPIC, AttentionEventBinding, EmitDefinitionArgs,
-    NotifyDefinitionArgs, UserEventCommand,
+    NotifyDefinitionArgs, OwnerWait, UserEventCommand,
 };
 pub use observe::{
     DEFAULT_OBSERVE_WINDOW_SECS, DoctorHarnessEntry, HarnessCheckOutcome, HarnessCheckStatus,

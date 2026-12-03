@@ -1,7 +1,7 @@
 use super::*;
 use eliot_core::ErrorCode;
 
-pub(super) const CURRENT_SCHEMA_VERSION: i64 = TASK_RUNTIME_SOURCE_FACTS_VERSION;
+pub(super) const CURRENT_SCHEMA_VERSION: i64 = TASK_PROVIDER_RECOVERY_VERSION;
 const HARNESS_CHECK_SCHEMA_VERSION: i64 = 112;
 const WORK_TRUTH_VERSION: i64 = 113;
 const WORK_TRUTH_INTENT_VERSION: i64 = 114;
@@ -59,6 +59,7 @@ const TASK_EXECUTION_VERSION: i64 = 165;
 const TASK_RUNTIME_INTENT_KIND_VERSION: i64 = 166;
 const TASK_CONTROL_LOG_VERSION: i64 = 167;
 const TASK_RUNTIME_SOURCE_FACTS_VERSION: i64 = 168;
+const TASK_PROVIDER_RECOVERY_VERSION: i64 = 169;
 
 fn has_restart_continuation_brief_column(connection: &Connection) -> Result<bool> {
     connection
@@ -3172,6 +3173,73 @@ impl Store {
                      ON events(task_id, task_gen, attempt_id, runtime_id, native_id)
                      WHERE task_id IS NOT NULL AND native_id IS NOT NULL;",
                 Some(TASK_RUNTIME_SOURCE_FACTS_VERSION),
+            )?;
+        }
+        if current < TASK_PROVIDER_RECOVERY_VERSION {
+            self.migrate_sql(
+                "ALTER TABLE messages ADD COLUMN owner_wait_closed_at INTEGER;
+                 CREATE UNIQUE INDEX messages_open_owner_wait ON messages(thread)
+                     WHERE recipient=0 AND owner_wait_closed_at IS NULL;
+                 CREATE TABLE provider_holds_new (
+                     scope TEXT PRIMARY KEY CHECK(length(scope)>0),
+                     kind TEXT NOT NULL CHECK(kind IN
+                         ('rate_limit','quota','auth','model_removed','model_mismatch','breaker')),
+                     retry_after INTEGER CHECK(retry_after IS NULL OR retry_after>=0),
+                     probe_command TEXT REFERENCES commands(id),
+                     state TEXT NOT NULL CHECK(state IN ('held','probing')),
+                     updated_at INTEGER NOT NULL,
+                     next_probe_at INTEGER CHECK(next_probe_at IS NULL OR next_probe_at>=0),
+                     probe_attempts INTEGER NOT NULL DEFAULT 0 CHECK(probe_attempts>=0),
+                     probe_profile TEXT CHECK(probe_profile IS NULL OR length(probe_profile)>0),
+                     held_since INTEGER NOT NULL DEFAULT 0 CHECK(held_since>=0),
+                     automatic_probes INTEGER NOT NULL DEFAULT 0 CHECK(automatic_probes BETWEEN 0 AND 6),
+                     probe_outcome_unknown INTEGER NOT NULL DEFAULT 0 CHECK(probe_outcome_unknown IN (0,1)),
+                     attention_notified INTEGER NOT NULL DEFAULT 0 CHECK(attention_notified IN (0,1)),
+                     source TEXT,
+                     mapped_scope TEXT,
+                     task_only INTEGER NOT NULL DEFAULT 0 CHECK(task_only IN (0,1)),
+                     task_probe_op TEXT REFERENCES task_runtime_intents(op_id),
+                     CHECK((state='held' AND probe_command IS NULL)
+                        OR (state='probing' AND probe_command IS NOT NULL)),
+                     CHECK(task_probe_op IS NULL OR
+                        (task_only=1 AND state='held' AND next_probe_at IS NULL))
+                 );
+                 INSERT INTO provider_holds_new (
+                     scope,kind,retry_after,probe_command,state,updated_at,next_probe_at,
+                     probe_attempts,probe_profile,held_since,automatic_probes,
+                     probe_outcome_unknown,attention_notified,source,mapped_scope
+                 )
+                 SELECT scope,kind,retry_after,probe_command,state,updated_at,next_probe_at,
+                        probe_attempts,probe_profile,held_since,automatic_probes,
+                        probe_outcome_unknown,attention_notified,source,mapped_scope
+                 FROM provider_holds;
+                 DROP TABLE provider_holds;
+                 ALTER TABLE provider_holds_new RENAME TO provider_holds;
+                 CREATE INDEX provider_holds_probe_due ON provider_holds(next_probe_at,scope)
+                     WHERE next_probe_at IS NOT NULL;
+                 CREATE INDEX provider_holds_reset_due ON provider_holds(retry_after,scope)
+                     WHERE retry_after IS NOT NULL AND state='held' AND kind IN ('rate_limit','quota');
+                 CREATE INDEX provider_holds_mapped_scope ON provider_holds(mapped_scope)
+                     WHERE mapped_scope IS NOT NULL;
+                 CREATE INDEX autonomy_fleet_provider_hold_age ON provider_holds(held_since,scope)
+                     WHERE state IN ('held','probing');
+                 CREATE INDEX provider_holds_task_probe ON provider_holds(task_probe_op)
+                     WHERE task_probe_op IS NOT NULL;
+                 ALTER TABLE tasks ADD COLUMN provider_wait_scope TEXT;
+                 CREATE INDEX tasks_provider_wait ON tasks(provider_wait_scope,id)
+                     WHERE status='held' AND provider_wait_scope IS NOT NULL;
+                 CREATE INDEX events_task_provider_turn ON events(seq)
+                     WHERE kind='turn.completed' AND source='runtime'
+                       AND task_id IS NOT NULL AND native_id IS NOT NULL;
+                 CREATE TABLE task_provider_cursor (
+                     id INTEGER PRIMARY KEY CHECK(id=1),
+                     seq INTEGER NOT NULL CHECK(seq>=0)
+                 );
+                 CREATE TABLE provider_route_streaks (
+                     scope TEXT PRIMARY KEY,
+                     failed_turns INTEGER NOT NULL CHECK(failed_turns>0)
+                 ) WITHOUT ROWID;",
+                Some(TASK_PROVIDER_RECOVERY_VERSION),
             )?;
         }
         Ok(())

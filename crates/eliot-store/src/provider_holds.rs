@@ -26,6 +26,561 @@ const AUTOMATIC_PROBE_BACKOFF_MS: [i64; 3] = [60_000, 300_000, 1_800_000];
 const BACKGROUND_PROBE_DEFER_MS: i64 = 300_000;
 const PROVIDER_HOLD_RELEASE_BATCH: usize = 64;
 
+pub(super) fn hold_owner_wait(hold: &ProviderHold) -> core::api::OwnerWait {
+    let harness = hold.source.as_ref().map(|source| source.harness.as_str());
+    let auth = hold.kind == ProviderRestrictionKind::Auth;
+    let next_step = if hold.probe_outcome_unknown {
+        "Read back the existing probe outcome before starting another probe."
+    } else if hold.state == ProviderHoldState::Probing {
+        "Read the result of the in-flight probe."
+    } else if hold.retry_after.is_some() {
+        "Lift the Hold when the provider reset is due."
+    } else if auth && hold.next_probe_at.is_none() {
+        "Probe the same route after login."
+    } else {
+        "Probe the same route."
+    };
+    core::api::OwnerWait {
+        reason: hold.kind.as_str().to_owned(),
+        next_step: next_step.to_owned(),
+        next_at_ms: hold.next_probe_at.or(hold.retry_after),
+        owner_action: (auth
+            && hold.next_probe_at.is_none()
+            && hold.state == ProviderHoldState::Held
+            && !hold.probe_outcome_unknown)
+            .then(|| match harness {
+                Some(harness) => {
+                    format!("Sign in to {harness} with `swarm auth login --harness {harness}`.")
+                }
+                None => "Sign in to the harness for this Hold.".to_owned(),
+            }),
+    }
+}
+
+fn sync_hold_wait_tx(tx: &Transaction<'_>, hold: &ProviderHold, now: i64) -> Result<()> {
+    super::coordination::sync_owner_wait_tx(
+        tx,
+        &format!("hold:{}", hold.scope),
+        Some(&hold_owner_wait(hold)),
+        now,
+    )
+}
+
+pub(super) fn close_hold_wait_tx(tx: &Transaction<'_>, scope: &str, now: i64) -> Result<()> {
+    super::coordination::sync_owner_wait_tx(tx, &format!("hold:{scope}"), None, now)
+}
+
+pub(super) fn arm_task_auth_probes_tx(
+    tx: &Transaction<'_>,
+    harness: &str,
+    now: i64,
+) -> Result<Vec<core::Event>> {
+    let scopes = {
+        let mut statement = tx
+            .prepare(
+                "UPDATE provider_holds SET next_probe_at=?2,updated_at=?2,probe_attempts=0
+             WHERE kind='auth' AND task_only=1
+               AND state='held' AND task_probe_op IS NULL AND probe_outcome_unknown=0
+               AND (scope,updated_at) IN
+                 (SELECT scope,updated_at FROM harness_auth_holds WHERE harness=?1)
+             RETURNING scope",
+            )
+            .map_err(sql_error)?;
+        statement
+            .query_map(params![harness, now], |row| row.get::<_, String>(0))
+            .map_err(sql_error)?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(sql_error)?
+    };
+    scopes
+        .into_iter()
+        .map(|scope| {
+            super::insert_daemon_event(
+                tx,
+                now,
+                "provider.hold_probe_scheduled",
+                "provider",
+                None,
+                None,
+                json!({"scope":scope,"kind":"auth","next_probe_at":now,"reason":"login_verified"}),
+            )
+        })
+        .collect()
+}
+
+pub(super) fn reserve_task_probe_tx(
+    tx: &Transaction<'_>,
+    hold: &str,
+    scope: &core::CommandScope,
+    now: i64,
+) -> Result<()> {
+    let changed = tx
+        .execute(
+            "UPDATE provider_holds SET task_probe_op=?2,next_probe_at=NULL,updated_at=?3
+         WHERE scope=?1 AND task_probe_op IS NULL AND probe_command IS NULL
+           AND next_probe_at<=?3 AND retry_after IS NULL AND probe_outcome_unknown=0",
+            params![hold, scope.op_id, now],
+        )
+        .map_err(sql_error)?;
+    if changed != 1 {
+        return Err(Error::new(
+            ErrorCode::Conflict,
+            "Task provider probe fence changed",
+        ));
+    }
+    Ok(())
+}
+
+pub(super) fn task_route_hold_on(
+    conn: &Connection,
+    binding: &core::AcceptedRouteBinding,
+    command: Option<&core::CommandScope>,
+) -> Result<Option<(String, Option<i64>)>> {
+    let route = binding.scope()?;
+    let account = core::AcceptedRouteBinding::account_scope(&binding.account_id);
+    conn.query_row(
+        "SELECT scope,retry_after FROM provider_holds
+         WHERE (scope IN (?1,?2) OR mapped_scope IN (?1,?2))
+           AND NOT EXISTS (
+             SELECT 1 FROM task_runtime_intents probe
+             JOIN tasks t ON t.id=probe.task_id AND t.rev=probe.rev AND t.gen=probe.gen
+                 AND t.current_attempt_id=probe.attempt_id AND t.status='running'
+             WHERE probe.op_id=provider_holds.task_probe_op AND probe.scope_json=?3
+               AND probe.state IN ('planned','sending','applied')
+           )
+         ORDER BY CASE WHEN scope=?1 OR mapped_scope=?1 THEN 0 ELSE 1 END,
+                  scope LIMIT 1",
+        params![route, account, command.map(encode_json).transpose()?],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )
+    .optional()
+    .map_err(sql_error)
+}
+
+pub(super) fn is_task_probe_on(connection: &Connection, op: &str) -> Result<bool> {
+    connection
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM provider_holds WHERE task_probe_op=?1)",
+            [op],
+            |row| row.get(0),
+        )
+        .map_err(sql_error)
+}
+
+pub(super) fn refresh_unknown_task_probes_tx(tx: &Transaction<'_>) -> Result<()> {
+    tx.execute(
+        "UPDATE provider_holds SET probe_outcome_unknown=1
+         WHERE task_probe_op IS NOT NULL AND probe_outcome_unknown=0 AND EXISTS (
+           SELECT 1 FROM task_runtime_intents i
+           JOIN task_attempt_custody c ON c.attempt_id=i.attempt_id
+           WHERE i.op_id=task_probe_op AND
+             (i.state='unknown' OR c.turn_start_state='unknown'
+              OR (i.state='applied' AND c.stop_proof_json IS NOT NULL))
+         )",
+        [],
+    )
+    .map_err(sql_error)?;
+    Ok(())
+}
+
+pub(super) fn task_probe_policy(connection: &Connection) -> Result<core::api::ProbeDefinition> {
+    if let Some(policy) = super::definitions::routes(connection)?
+        .definition
+        .and_then(|routes| routes.probe)
+    {
+        return Ok(policy);
+    }
+    serde_json::from_value(json!({})).map_err(|_| {
+        Error::new(
+            ErrorCode::Internal,
+            "Default provider probe policy is invalid",
+        )
+    })
+}
+
+fn task_probe_at(now: i64, failures: u32, policy: &core::api::ProbeDefinition) -> i64 {
+    let multiplier = 1_u64.checked_shl(failures).unwrap_or(u64::MAX);
+    let minutes = policy
+        .probe_min
+        .saturating_mul(multiplier)
+        .min(policy.probe_max_min);
+    now.saturating_add(i64::try_from(minutes.saturating_mul(60_000)).unwrap_or(i64::MAX))
+}
+
+#[derive(serde::Deserialize)]
+pub(super) struct TaskTurnOutcome {
+    pub(super) scope: core::CommandScope,
+    runtime_id: String,
+    current: bool,
+    turn_id: String,
+    outcome: core::TurnOutcome,
+    origin: Option<String>,
+    provider_restriction: Option<ProviderRestriction>,
+}
+
+pub(super) enum TaskProviderTransition {
+    Held(String),
+    ProbeSucceeded,
+}
+
+// Item 2 admits these immutable facts from an authenticated Runtime. A start
+// receipt only identifies the turn to read back. It supplies no outcome.
+pub(super) fn read_task_turn_outcomes(
+    connection: &Connection,
+) -> Result<Vec<(i64, TaskTurnOutcome)>> {
+    let after = connection
+        .query_row(
+            "SELECT seq FROM task_provider_cursor WHERE id=1",
+            [],
+            |row| row.get::<_, i64>(0),
+        )
+        .optional()
+        .map_err(sql_error)?
+        .unwrap_or_default();
+    let mut statement = connection
+        .prepare_cached(
+            "SELECT seq,data FROM events WHERE seq>?1 AND kind='turn.completed'
+          AND source='runtime' AND task_id IS NOT NULL AND native_id IS NOT NULL
+         ORDER BY seq LIMIT 128",
+        )
+        .map_err(sql_error)?;
+    let rows = statement
+        .query_map([after], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+        })
+        .map_err(sql_error)?;
+    rows.map(|row| {
+        let (seq, raw) = row.map_err(sql_error)?;
+        let outcome = serde_json::from_str(&raw).map_err(|_| {
+            Error::new(
+                ErrorCode::SourceIntegrity,
+                "Committed Task turn outcome is invalid",
+            )
+        })?;
+        Ok((seq, outcome))
+    })
+    .collect()
+}
+
+pub(super) fn task_turn_start_receipt_pending(
+    tx: &Transaction<'_>,
+    turn: &TaskTurnOutcome,
+) -> Result<bool> {
+    tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM task_runtime_intents i
+         JOIN task_attempt_custody c ON c.attempt_id=i.attempt_id
+         JOIN tasks t ON t.id=i.task_id
+         WHERE i.op_id=?1 AND c.turn_start_state='sending' AND c.turn_id IS NULL
+           AND t.current_attempt_id=i.attempt_id AND t.rev=?2
+           AND c.process_identity_json IS NOT NULL AND c.stop_proof_json IS NULL)",
+        params![turn.runtime_id, turn.scope.rev],
+        |row| row.get(0),
+    )
+    .map_err(sql_error)
+}
+
+fn record_task_hold_tx(
+    tx: &Transaction<'_>,
+    scope: &str,
+    route: &core::AcceptedRouteBinding,
+    kind: ProviderRestrictionKind,
+    auth: Option<&ProviderRestriction>,
+    policy: &core::api::ProbeDefinition,
+    now: i64,
+) -> Result<Option<core::Event>> {
+    let source = ProviderHoldSource {
+        harness: route.harness.clone(),
+        code: auth.and_then(|restriction| restriction.code.clone()),
+        http_status: auth.and_then(|restriction| restriction.http_status),
+        model_mismatch: None,
+    };
+    let until = auth
+        .and_then(|restriction| restriction.retry_after)
+        .filter(|at| {
+            matches!(
+                kind,
+                ProviderRestrictionKind::RateLimit | ProviderRestrictionKind::Quota
+            ) && *at > now
+                && *at <= now.saturating_add(core::MAX_PROVIDER_RESET_HORIZON_MS)
+        });
+    let next = (until.is_none() && kind != ProviderRestrictionKind::Auth)
+        .then(|| task_probe_at(now, 0, policy));
+    let changed = tx
+        .execute(
+            "INSERT INTO provider_holds(scope,kind,retry_after,state,updated_at,held_since,
+             next_probe_at,source,task_only)
+         VALUES (?1,?2,?3,'held',?4,?4,?5,?6,1)
+         ON CONFLICT(scope) DO NOTHING",
+            params![
+                scope,
+                kind.as_str(),
+                until,
+                now,
+                next,
+                encode_json(&source)?,
+            ],
+        )
+        .map_err(sql_error)?;
+    if changed == 0 {
+        return Ok(None);
+    }
+    let hold = get(tx, scope)?
+        .ok_or_else(|| Error::new(ErrorCode::SourceIntegrity, "Task Hold disappeared"))?;
+    sync_hold_wait_tx(tx, &hold, now)?;
+    super::insert_daemon_event(tx, now, "provider.hold_updated", "provider", None, None, json!({
+        "scope":scope,"kind":kind.as_str(),"source":source,"retry_after":until,"next_probe_at":next,
+        "held_since":now,"task_route":true,
+    })).map(Some)
+}
+
+fn settle_task_provider_probe_tx(
+    tx: &Transaction<'_>,
+    hold: &str,
+    outcome: &TaskTurnOutcome,
+    policy: &core::api::ProbeDefinition,
+    now: i64,
+) -> Result<Change<Option<TaskProviderTransition>>> {
+    let binding = &outcome.runtime_id;
+    let mut events = Vec::new();
+    if outcome.outcome == core::TurnOutcome::Unknown {
+        tx.execute(
+            "UPDATE provider_holds SET probe_outcome_unknown=1
+             WHERE scope=?1 AND task_probe_op=?2",
+            params![hold, binding],
+        )
+        .map_err(sql_error)?;
+        return Ok(Change {
+            value: None,
+            events,
+        });
+    }
+    let lifted = outcome.outcome == core::TurnOutcome::Success
+        && tx
+            .execute(
+                "DELETE FROM provider_holds
+         WHERE scope=?1 AND task_probe_op=?2
+           AND updated_at=(SELECT created_at FROM task_runtime_intents WHERE op_id=?2)",
+                params![hold, binding],
+            )
+            .map_err(sql_error)?
+            == 1;
+    if lifted {
+        close_hold_wait_tx(tx, hold, now)?;
+        tx.execute("DELETE FROM provider_route_streaks WHERE scope=?1", [hold])
+            .map_err(sql_error)?;
+        events.push(super::insert_daemon_event(
+            tx,
+            now,
+            "provider.hold_cleared",
+            "provider",
+            None,
+            None,
+            json!({"scope":hold,"reason":"task_probe_succeeded","probe":outcome.scope}),
+        )?);
+    } else {
+        let auth = outcome
+            .provider_restriction
+            .as_ref()
+            .is_some_and(|restriction| {
+                outcome.origin.as_deref() == Some("provider")
+                    && restriction.kind == ProviderRestrictionKind::Auth
+            });
+        events.push(reschedule_task_probe_tx(
+            tx,
+            hold,
+            &outcome.scope,
+            auth,
+            policy,
+            now,
+        )?);
+    }
+    let transition = if lifted {
+        TaskProviderTransition::ProbeSucceeded
+    } else {
+        TaskProviderTransition::Held(hold.to_owned())
+    };
+    Ok(Change {
+        value: Some(transition),
+        events,
+    })
+}
+
+pub(super) fn settle_absent_task_probe_tx(
+    tx: &Transaction<'_>,
+    scope: &core::CommandScope,
+    now: i64,
+) -> Result<core::Event> {
+    let hold: String = tx
+        .query_row(
+            "SELECT scope FROM provider_holds WHERE task_probe_op=?1",
+            [&scope.op_id],
+            |row| row.get(0),
+        )
+        .map_err(sql_error)?;
+    reschedule_task_probe_tx(tx, &hold, scope, false, &task_probe_policy(tx)?, now)
+}
+
+fn reschedule_task_probe_tx(
+    tx: &Transaction<'_>,
+    hold: &str,
+    scope: &core::CommandScope,
+    auth: bool,
+    policy: &core::api::ProbeDefinition,
+    now: i64,
+) -> Result<core::Event> {
+    let attempts: u32 = tx
+        .query_row(
+            "SELECT probe_attempts FROM provider_holds WHERE scope=?1 AND task_probe_op=?2",
+            params![hold, &scope.op_id],
+            |row| row.get(0),
+        )
+        .map_err(sql_error)?;
+    let attempts = attempts.saturating_add(1);
+    let next = (!auth).then(|| task_probe_at(now, attempts, policy));
+    tx.execute(
+        "UPDATE provider_holds SET task_probe_op=NULL,probe_outcome_unknown=0,
+                kind=CASE WHEN ?5 THEN 'auth' ELSE kind END,
+                next_probe_at=CASE WHEN retry_after IS NULL THEN ?3 END,
+                probe_attempts=?6,updated_at=?4
+             WHERE scope=?1 AND task_probe_op=?2",
+        params![hold, &scope.op_id, next, now, auth, attempts],
+    )
+    .map_err(sql_error)?;
+    if let Some(provider_hold) = get(tx, hold)? {
+        sync_hold_wait_tx(tx, &provider_hold, now)?;
+    }
+    super::insert_daemon_event(
+        tx,
+        now,
+        "provider.hold_probe_finished",
+        "provider",
+        None,
+        None,
+        json!({"scope":hold,"reason":"task_probe_failed","next_probe_at":next,"probe":scope}),
+    )
+}
+
+pub(super) fn apply_task_turn_outcome_tx(
+    tx: &Transaction<'_>,
+    outcome: &TaskTurnOutcome,
+    policy: &core::api::ProbeDefinition,
+    now: i64,
+) -> Result<Change<Option<TaskProviderTransition>>> {
+    let scope = &outcome.scope;
+    let route: Option<(String, bool)> = tx.query_row(
+        "SELECT a.route_binding_json,
+           t.status='running' AND t.rev=?6 AND t.gen=i.gen
+             AND t.current_attempt_id IS i.attempt_id AND a.authorized_rev=t.rev
+         FROM task_runtime_intents i
+         JOIN task_attempts a ON a.task_id=i.task_id AND a.gen=i.gen AND a.attempt_id=i.attempt_id
+         JOIN task_attempt_custody c ON c.task_id=a.task_id AND c.gen=a.gen AND c.attempt_id=a.attempt_id
+         JOIN tasks t ON t.id=i.task_id
+         WHERE i.op_id=?1 AND i.task_id=?2 AND i.gen=?3 AND i.attempt_id=?4 AND i.kind='start'
+           AND ((c.turn_id=?5 AND c.turn_start_state='applied')
+             OR (c.turn_id IS NULL AND c.turn_start_state='unknown' AND ?7=i.op_id
+               AND EXISTS(SELECT 1 FROM provider_holds WHERE task_probe_op=i.op_id)))",
+        params![outcome.runtime_id, scope.task, scope.r#gen, scope.attempt_id,
+            outcome.turn_id, scope.rev, scope.op_id],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    ).optional().map_err(sql_error)?;
+    let Some((route, current)) = route else {
+        return Ok(Change {
+            value: None,
+            events: Vec::new(),
+        });
+    };
+    let route: core::AcceptedRouteBinding = serde_json::from_str(&route).map_err(|_| {
+        Error::new(
+            ErrorCode::SourceIntegrity,
+            "Task Attempt route binding is invalid",
+        )
+    })?;
+    let route_scope = route.scope()?;
+    let trial: Option<String> = tx
+        .query_row(
+            "SELECT scope FROM provider_holds WHERE task_probe_op=?1 AND task_probe_op=?2",
+            params![outcome.runtime_id, outcome.scope.op_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(sql_error)?;
+    if let Some(held) = trial {
+        return settle_task_provider_probe_tx(tx, &held, outcome, policy, now);
+    }
+    if !outcome.current || !current {
+        return Ok(Change {
+            value: None,
+            events: Vec::new(),
+        });
+    }
+    let restriction = outcome.provider_restriction.as_ref().filter(|restriction| {
+        outcome.origin.as_deref() == Some("provider")
+            && matches!(
+                restriction.kind,
+                ProviderRestrictionKind::Auth
+                    | ProviderRestrictionKind::Quota
+                    | ProviderRestrictionKind::RateLimit
+            )
+            && restriction.validate().is_ok()
+    });
+    let kind = if outcome.outcome == core::TurnOutcome::Failure
+        && outcome.origin.as_deref() != Some("provider")
+        && outcome.provider_restriction.is_none()
+    {
+        let count: i64 = tx
+            .query_row(
+                "INSERT INTO provider_route_streaks(scope,failed_turns) VALUES (?1,1)
+             ON CONFLICT(scope) DO UPDATE SET failed_turns=MIN(failed_turns+1,?2)
+             RETURNING failed_turns",
+                params![
+                    route_scope,
+                    i64::try_from(policy.breaker_turns).unwrap_or(i64::MAX)
+                ],
+                |row| row.get(0),
+            )
+            .map_err(sql_error)?;
+        (u64::try_from(count).unwrap_or_default() >= policy.breaker_turns)
+            .then_some(ProviderRestrictionKind::Breaker)
+    } else {
+        tx.execute(
+            "DELETE FROM provider_route_streaks WHERE scope=?1",
+            [&route_scope],
+        )
+        .map_err(sql_error)?;
+        restriction.map(|restriction| restriction.kind)
+    };
+    let Some(kind) = kind else {
+        return Ok(Change {
+            value: None,
+            events: Vec::new(),
+        });
+    };
+    let mut events = Vec::new();
+    events.extend(record_task_hold_tx(
+        tx,
+        &route_scope,
+        &route,
+        kind,
+        restriction,
+        policy,
+        now,
+    )?);
+    Ok(Change {
+        value: Some(TaskProviderTransition::Held(route_scope)),
+        events,
+    })
+}
+
+pub(super) fn record_task_provider_cursor_tx(tx: &Transaction<'_>, seq: i64) -> Result<()> {
+    tx.execute(
+        "INSERT INTO task_provider_cursor(id,seq) VALUES (1,?1)
+         ON CONFLICT(id) DO UPDATE SET seq=excluded.seq",
+        [seq],
+    )
+    .map_err(sql_error)?;
+    Ok(())
+}
+
 /// Project only the route evidenced by the refusal that established the
 /// uninterrupted legacy Hold. The old scope still fences any admitted probe.
 pub(super) fn migrate_route_holds_tx(
@@ -254,6 +809,11 @@ impl Store {
                 let mut query = tx.prepare(
                     "SELECT scope, kind, probe_outcome_unknown FROM provider_holds
                      WHERE attention_notified = 0 AND state = 'held'
+                       AND NOT EXISTS (
+                         SELECT 1 FROM messages m WHERE m.recipient=0
+                           AND m.thread='hold:' || provider_holds.scope
+                           AND m.owner_wait_closed_at IS NULL
+                       )
                        AND (probe_outcome_unknown = 1 OR (retry_after IS NULL AND automatic_probes >= ?1))
                      ORDER BY held_since, scope LIMIT 4",
                 ).map_err(sql_error)?;
@@ -411,6 +971,7 @@ impl Store {
             {
                 return Ok(Vec::new());
             }
+            close_hold_wait_tx(&tx, &expected.scope, now)?;
             let event = super::insert_daemon_event(
                 &tx,
                 now,
@@ -495,6 +1056,7 @@ impl Store {
                     )
                     .map_err(sql_error)?;
                 if changed == 1 {
+                    close_hold_wait_tx(&tx, &scope, now)?;
                     events.push(super::insert_daemon_event(
                         &tx,
                         now,
@@ -720,6 +1282,7 @@ impl Store {
                     .prepare(
                         "SELECT scope, kind, retry_after FROM provider_holds
                          WHERE state = 'held' AND kind IN ('rate_limit','quota')
+                           AND task_probe_op IS NULL
                            AND (mapped_scope IS NOT NULL OR NOT (
                               scope LIKE 'account:%' AND instr(substr(scope, 9), '.') = 0
                            ))
@@ -751,12 +1314,14 @@ impl Store {
                 let changed = tx
                     .execute(
                         "DELETE FROM provider_holds WHERE scope = ?1 AND state = 'held'
+                           AND task_probe_op IS NULL
                            AND kind IN ('rate_limit','quota') AND retry_after = ?2
                            AND retry_after <= ?3",
                         params![scope, retry_after, now],
                     )
                     .map_err(sql_error)?;
                 if changed == 1 {
+                    close_hold_wait_tx(&tx, &scope, now)?;
                     events.push(super::insert_daemon_event(
                         &tx,
                         now,
@@ -881,6 +1446,7 @@ impl Store {
             {
                 return Ok(Vec::new());
             }
+            close_hold_wait_tx(&tx, &expected.scope, now)?;
             let event = super::insert_daemon_event(
                 &tx,
                 now,
@@ -1086,6 +1652,7 @@ impl Store {
         };
         request.validate_response(&value)?;
         let events = if cleared {
+            close_hold_wait_tx(&tx, &request.scope, now)?;
             vec![super::insert_daemon_event(
                 &tx,
                 now,
@@ -1612,6 +2179,7 @@ pub(super) fn terminal_tx(
                     "provider probe hold changed before successful terminal commit",
                 ));
             }
+            close_hold_wait_tx(tx, &scope, now)?;
             events.push(super::insert_daemon_event(
                 tx,
                 now,
@@ -1860,12 +2428,17 @@ fn record_restriction_tx(
     } else {
         attempts
     };
+    let active_task_probe: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM provider_holds WHERE scope=?1 AND task_probe_op IS NOT NULL)",
+        [&scope], |row| row.get(0),
+    ).map_err(sql_error)?;
     let next_probe_at = if matches!(
         restriction.kind,
         ProviderRestrictionKind::RateLimit | ProviderRestrictionKind::Quota
     ) && retry_after.is_none()
         && state == ProviderHoldState::Held
         && !probe_outcome_unknown
+        && !active_task_probe
         && automatic_probes < core::MAX_AUTOMATIC_PROVIDER_PROBES
     {
         Some(next_automatic_probe_at(now, attempts))
@@ -1916,6 +2489,7 @@ fn record_restriction_tx(
         ],
     )
     .map_err(sql_error)?;
+    sync_hold_wait_tx(tx, &hold, now)?;
     Ok(Some(super::insert_daemon_event(
         tx,
         now,
