@@ -13,14 +13,19 @@ use std::ffi::OsString;
 use std::fs;
 use std::os::linux::net::SocketAddrExt;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::os::unix::fs::MetadataExt;
 use std::os::unix::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 use tokio::net::{UnixListener, UnixStream};
 use tokio::process::Child;
+#[expect(
+    clippy::disallowed_types,
+    reason = "The supervisor owns the daemon and detached Runtime subprocesses."
+)]
+use tokio::process::Command;
 
-const MAX_LAUNCHES: usize = 256;
 const MAX_ENVIRONMENT: usize = 256;
 const MAX_RESTART_DELAY: Duration = Duration::from_secs(30);
 const LAUNCH_TIMEOUT: Duration = Duration::from_secs(20);
@@ -43,6 +48,7 @@ pub struct ContainerUpdate {
     pub cwd: PathBuf,
     pub sha256: String,
     pub protocol: u8,
+    pub store_schema: i64,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -124,6 +130,7 @@ pub async fn run(root: PathBuf, mcp_url: String) -> Result<()> {
     let mut restart_delay = Duration::from_millis(250);
     let mut stopping = false;
     let mut owner_stop_pending = false;
+    let prior_owner_stop = owner_stop_marker(&root);
     let mut signal_stop_at = None;
     let mut poll = tokio::time::interval(Duration::from_millis(250));
     poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -201,7 +208,8 @@ pub async fn run(root: PathBuf, mcp_url: String) -> Result<()> {
                 if daemon.is_none() { stopping = true; }
             }
             _ = poll.tick() => {
-                owner_stop_pending |= root.join(OWNER_STOP_FILE).is_file();
+                owner_stop_pending |= owner_stop_marker(&root)
+                    .is_some_and(|marker| Some(marker) != prior_owner_stop);
                 reap(&mut runtimes)?;
                 if daemon.is_none() && owner_stop_pending {
                     stopping = true;
@@ -248,7 +256,7 @@ pub async fn run(root: PathBuf, mcp_url: String) -> Result<()> {
                 let from_daemon = daemon_pid.is_some() && daemon_pid == peer_pid;
                 let Ok(Ok(request)) = tokio::time::timeout(Duration::from_secs(2), read_record(&mut stream)).await else { continue; };
                 match request {
-                    Request::Launch(request) if from_daemon && runtimes.len() < MAX_LAUNCHES => {
+                    Request::Launch(request) if from_daemon => {
                         let active_binary = handoff.as_ref().filter(|plan| matches!(plan.phase, UpdatePhase::Candidate(_)))
                             .map_or(executable.as_path(), |plan| plan.update.binary.as_path());
                         if let Ok(Ok(Some(runtime))) = tokio::time::timeout(
@@ -467,6 +475,10 @@ pub async fn supervised_update_pid(root: &Path, attempt: &str) -> Result<u32> {
             if let Some(pid) = send_owner_request(root, action).await? {
                 return Ok(pid);
             }
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "The updater observes the original handoff until the readiness deadline."
+            )]
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
     })
@@ -561,6 +573,12 @@ fn verify_candidate(update: &ContainerUpdate) -> Result<()> {
             "candidate does not support the running container Runtime protocol",
         ));
     }
+    if update.store_schema != eliot_store::Store::SCHEMA_VERSION {
+        return Err(Error::new(
+            ErrorCode::NotAllowed,
+            "replace the container image to update its Store schema",
+        ));
+    }
     if !update.binary.is_absolute()
         || !update.cwd.is_absolute()
         || !update.cwd.is_dir()
@@ -603,7 +621,7 @@ async fn launch_runtime(
         clippy::disallowed_methods,
         reason = "The container supervisor owns the Runtime child."
     )]
-    let mut command = tokio::process::Command::new(executable);
+    let mut command = Command::new(executable);
     command
         .arg("--data-dir")
         .arg(root)
@@ -779,7 +797,7 @@ fn spawn_daemon(
         clippy::disallowed_methods,
         reason = "The container supervisor owns the daemon child."
     )]
-    let mut command = tokio::process::Command::new(executable);
+    let mut command = Command::new(executable);
     command
         .arg("--data-dir")
         .arg(root)
@@ -809,6 +827,11 @@ fn signal_daemon(daemon: &mut Option<Child>, signal: i32) {
             libc::kill(pid as libc::pid_t, signal);
         }
     }
+}
+
+fn owner_stop_marker(root: &Path) -> Option<(u64, i64, i64)> {
+    let marker = fs::metadata(root.join(OWNER_STOP_FILE)).ok()?;
+    Some((marker.ino(), marker.mtime(), marker.mtime_nsec()))
 }
 
 fn io_error(action: &str, error: std::io::Error) -> Error {

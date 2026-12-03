@@ -314,6 +314,7 @@ async fn run_update(
             cwd: working_directory.clone(),
             sha256: sha256.clone(),
             protocol: candidate.container_runtime_protocol,
+            store_schema: candidate.store_schema,
         },
     )
     .await
