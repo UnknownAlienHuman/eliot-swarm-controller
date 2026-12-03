@@ -10,8 +10,8 @@ use crate::{
     common::now_ms,
     git_monitor::GitProbe,
     scripts::process::{
-        ARTIFACT_ROOT_ENV, LocalProcessEnvironment, ProcessCapture, ProcessFailure, ProcessOutcome,
-        TASK_BASE_ENV, local_process_command, run_owned_process,
+        ARTIFACT_ROOT_ENV, ProcessCapture, ProcessFailure, ProcessOutcome, TASK_BASE_ENV,
+        local_process_command, run_owned_process,
     },
     workspace_git::WorkspaceGit,
 };
@@ -22,7 +22,6 @@ use eliot_core::{
 };
 use eliot_plugin::sync::LockExt;
 use serde_json::{Map, Value, json};
-use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, HashSet},
     path::Path,
@@ -1642,7 +1641,6 @@ pub(crate) enum CheckOutcome {
 pub(crate) struct CheckEnvironment<'a> {
     pub(crate) task_base: Option<&'a str>,
     pub(crate) artifact_root: Option<&'a str>,
-    pub(crate) process: Option<&'a LocalProcessEnvironment>,
 }
 
 async fn run_argv(
@@ -1663,7 +1661,6 @@ async fn run_argv(
         CheckEnvironment {
             task_base,
             artifact_root,
-            process: None,
         },
         None,
     )
@@ -1679,38 +1676,10 @@ pub(crate) async fn run_argv_with_index(
     environment: CheckEnvironment<'_>,
     private: Option<(&Path, crate::git_integration::IntegrationLease)>,
 ) -> Result<CheckOutcome> {
-    Ok(run_argv_with_index_evidence(
-        argv,
-        workspace,
-        deadline_ms,
-        policy,
-        cancellation,
-        environment,
-        private,
-    )
-    .await?
-    .0)
-}
-
-/// Run a project command and retain a digest only when the process port proved
-/// complete stdout and stderr.  The normal runner above intentionally discards
-/// this optional evidence and keeps its established API.
-pub(crate) async fn run_argv_with_index_evidence(
-    argv: &[String],
-    workspace: &str,
-    deadline_ms: i64,
-    policy: Arc<SecretPolicy>,
-    cancellation: watch::Receiver<bool>,
-    environment: CheckEnvironment<'_>,
-    private: Option<(&Path, crate::git_integration::IntegrationLease)>,
-) -> Result<(CheckOutcome, Option<String>)> {
     let (program, args) = argv
         .split_first()
         .ok_or_else(|| Error::new(ErrorCode::SourceIntegrity, "project command argv is empty"))?;
-    let mut command = match environment.process {
-        Some(process) => process.command(program),
-        None => local_process_command(program)?,
-    };
+    let mut command = local_process_command(program)?;
     command.args(args).current_dir(workspace);
     if let Some(base) = environment.task_base {
         command.env(TASK_BASE_ENV, base);
@@ -1735,50 +1704,7 @@ pub(crate) async fn run_argv_with_index_evidence(
     } else {
         run_owned_process(command, Vec::new(), timeout, policy.clone(), cancellation).await
     };
-    classify_outcome_with_evidence(outcome, &policy)
-}
-
-fn classify_outcome_with_evidence(
-    outcome: ProcessOutcome,
-    policy: &SecretPolicy,
-) -> Result<(CheckOutcome, Option<String>)> {
-    let evidence = match &outcome {
-        ProcessOutcome::Completed(capture)
-        | ProcessOutcome::Failed {
-            reason: ProcessFailure::Exit,
-            capture: Some(capture),
-        } => complete_output_digest(capture),
-        _ => None,
-    };
-    Ok((classify_outcome(outcome, policy)?, evidence))
-}
-
-fn complete_output_digest(capture: &ProcessCapture) -> Option<String> {
-    if !capture.stdout_complete
-        || capture.stderr.truncated
-        || !capture.stderr.eof
-        || capture.stderr.read_error
-    {
-        return None;
-    }
-
-    // Length-prefix each labelled stream so concatenation and stream order are
-    // unambiguous even when either stream contains arbitrary bytes.
-    let mut hasher = Sha256::new();
-    hasher.update(b"eliot-project-check-output-v1\0stdout\0");
-    hasher.update((capture.stdout.len() as u64).to_le_bytes());
-    hasher.update(&capture.stdout);
-    hasher.update(b"\0stderr\0");
-    let stderr = capture.stderr.text.as_bytes();
-    hasher.update((stderr.len() as u64).to_le_bytes());
-    hasher.update(stderr);
-    Some(
-        hasher
-            .finalize()
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect(),
-    )
+    classify_outcome(outcome, &policy)
 }
 fn classify_outcome(outcome: ProcessOutcome, policy: &SecretPolicy) -> Result<CheckOutcome> {
     Ok(match outcome {

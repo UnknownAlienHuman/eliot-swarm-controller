@@ -30,6 +30,7 @@ artifact = "subject.commit"
 - CheckRun действителен только для ключа {base, tree, workflow_revision, command_revision, environment}. Новый candidate/revision/gen делает старый результат superseded.
 - The runner hashes the same allowlisted environment snapshot it gives the local process. The Store
   records that binding before execution. Secret scans and project checks use separate CheckRun kinds.
+- Both Task phases use a disposable checkout of the frozen commit and separate temporary and Cargo target directories. The local CheckRun receipt binds the deadline, supervisor custody and completion to the existing run. Recovery reads the receipt, waits for any original process family to settle, and keeps the Gate closed when a result cannot be recovered.
 - A CI CheckRun binds the repository, exact prepared outgoing OID, required check or status identity, accepted workflow revision and configured producer. The check writer records the evidence for the current subject. Local checks remain independently required.
 
 ## Инварианты и пределы
@@ -62,4 +63,4 @@ artifact = "subject.commit"
 
 **Этап.** [Этап 5: публикация и проверки](../../backlog.md#этап-5-публикация-и-проверки).
 
-**Донор:** The [required workflow set](../../../../crates/eliot-store/src/check_runs.rs#L719), [local publication receipts](../../../../crates/eliot-store/src/check_runs.rs#L756) and [rebuild enqueue](../../../../crates/eliot-store/src/check_runs.rs#L805) already share one Store module. [Task verification](../../../../crates/eliot-daemon/src/router/task_records.rs#L535) and [integration rebuild](../../../../crates/eliot-daemon/src/router/task_publication.rs#L438) call the same [process entry point](../../../../crates/eliot-daemon/src/router/project_checks.rs#L1698). The [legacy worker and recovery](../../../../crates/eliot-daemon/src/router/project_checks.rs#L414) keep their [retained obligations](../../../../crates/eliot-store/src/launch_result.rs#L61). The [local integration callers](../../../../crates/eliot-daemon/src/git_integration.rs#L877) also use that process runner.
+**Донор:** [Task verification](../../../../crates/eliot-daemon/src/router/task_records.rs) and [integration rebuild](../../../../crates/eliot-daemon/src/router/task_publication.rs) use the [same local runner](../../../../crates/eliot-daemon/src/router/task_checks.rs) and [CheckRun writer](../../../../crates/eliot-store/src/check_runs.rs). The [legacy worker](../../../../crates/eliot-daemon/src/router/project_checks.rs) keeps its [retained obligations](../../../../crates/eliot-store/src/launch_result.rs), and the [legacy local integration path](../../../../crates/eliot-daemon/src/git_integration.rs) uses the same process supervision port.

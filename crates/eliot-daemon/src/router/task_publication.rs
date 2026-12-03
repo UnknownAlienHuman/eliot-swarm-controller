@@ -1,13 +1,13 @@
 //! Drives the repository publication journal from committed Task state.
 
+use super::task_checks::{CheckPhase, FrozenCheckInput};
 use super::{Router, now_ms};
 use crate::git_actions::task_publication::{self, PublicationGit, PushReply};
 use crate::git_integration::{IntegrationLease, boot_id, prepare_secret_scan, sender_closed};
-use crate::scripts::process::TASK_BASE_ENV;
 use eliot_core::{Error, ErrorCode, Result};
 use eliot_store::{
     IntegrationOutcome, IntegrationPhase, IntegrationRebuildInput, SecretScanOutcome,
-    SecretScanWork, TaskCheckOutcome, TaskCheckRun, TaskCheckStep, TaskIntegrationStep,
+    SecretScanWork, TaskCheckStep, TaskIntegrationStep,
 };
 use std::{collections::HashSet, time::Duration};
 use tokio::{sync::watch, task::JoinSet, time::Instant};
@@ -265,6 +265,9 @@ impl Router {
         step: &TaskIntegrationStep,
         shutdown: watch::Receiver<bool>,
     ) -> Result<()> {
+        if let Some(rebuild) = &step.rebuild {
+            return self.drive_rebuild_checks(step, rebuild, shutdown).await;
+        }
         self.inner
             .store
             .lock()
@@ -279,11 +282,6 @@ impl Router {
             }
             Err(error) => return Err(error),
         };
-        if let Some(rebuild) = &step.rebuild {
-            return self
-                .drive_rebuild_checks(step, &git, rebuild, shutdown)
-                .await;
-        }
         let before = match git.tip().await {
             Ok(Some(tip)) => tip,
             _ => return self.wait_for_integration_origin(step, &shutdown).await,
@@ -355,10 +353,28 @@ impl Router {
     async fn drive_rebuild_checks(
         &self,
         step: &TaskIntegrationStep,
-        git: &PublicationGit,
         rebuild: &IntegrationRebuildInput,
         shutdown: watch::Receiver<bool>,
     ) -> Result<()> {
+        let work = self
+            .inner
+            .store
+            .lock()
+            .await
+            .integration_check_work(&step.id)?;
+        if let TaskCheckStep::Run(run) = &work
+            && run.running
+        {
+            if let Some(outcome) = self.recover_frozen_check(run).await? {
+                self.inner.store.lock().await.settle_integration_check(
+                    &step.id,
+                    run,
+                    outcome,
+                    now_ms(),
+                )?;
+            }
+            return Ok(());
+        }
         let Some(scan) = self
             .scan_integration_range(
                 step,
@@ -376,26 +392,24 @@ impl Router {
                     .await
             };
         };
-        let work = self
-            .inner
-            .store
-            .lock()
-            .await
-            .integration_check_work(&step.id)?;
         match work {
             TaskCheckStep::Run(mut run) => {
-                let outcome = if run.running {
-                    TaskCheckOutcome::Error(
-                        "Rebuild CheckRun was interrupted before settlement".to_owned(),
+                let Some(outcome) = self
+                    .execute_frozen_check(
+                        CheckPhase::Rebuild(&step.id),
+                        &mut run,
+                        FrozenCheckInput {
+                            checkout: &step.transport.canonical_checkout,
+                            common_dir: &step.transport.common_dir,
+                            base: &rebuild.base,
+                            tree: &rebuild.tree,
+                            commit: &rebuild.commit,
+                        },
+                        shutdown,
                     )
-                } else {
-                    let Some(outcome) = self
-                        .run_rebuild_check(step, git, rebuild, &mut run, shutdown)
-                        .await?
-                    else {
-                        return Ok(());
-                    };
-                    outcome
+                    .await?
+                else {
+                    return Ok(());
                 };
                 self.inner.store.lock().await.settle_integration_check(
                     &step.id,
@@ -433,66 +447,6 @@ impl Router {
             }
         }
         Ok(())
-    }
-
-    async fn run_rebuild_check(
-        &self,
-        step: &TaskIntegrationStep,
-        git: &PublicationGit,
-        rebuild: &IntegrationRebuildInput,
-        run: &mut TaskCheckRun,
-        shutdown: watch::Receiver<bool>,
-    ) -> Result<Option<TaskCheckOutcome>> {
-        use super::project_checks::{CheckEnvironment, CheckOutcome, run_argv_with_index_evidence};
-        let policy = self.secret_policy_snapshot();
-        if policy.contains_value(&serde_json::json!(run.command.argv)) {
-            return Err(Error::new(
-                ErrorCode::SecretInConfig,
-                "A rebuild check contains a known credential",
-            ));
-        }
-        let checkout = git.prepare_check_checkout(rebuild).await?;
-        let mut environment = checkout.check_process_environment()?;
-        environment.set(TASK_BASE_ENV, &rebuild.base);
-        let Some(key) = self.inner.store.lock().await.begin_integration_check(
-            &step.id,
-            run,
-            &environment.digest(),
-            now_ms(),
-        )?
-        else {
-            return Ok(None);
-        };
-        run.subject_key = key;
-        let worktree = checkout.check_worktree()?;
-        let (result, output_digest) = run_argv_with_index_evidence(
-            &run.command.argv,
-            &worktree,
-            run.command.fixed_deadline_ms(),
-            policy,
-            shutdown,
-            CheckEnvironment {
-                task_base: Some(&rebuild.base),
-                artifact_root: None,
-                process: Some(&environment),
-            },
-            None,
-        )
-        .await?;
-        Ok(Some(match result {
-            CheckOutcome::Passed => match checkout.verify_check_checkout(rebuild).await {
-                Ok(()) => TaskCheckOutcome::Passed { output_digest },
-                Err(_) => {
-                    TaskCheckOutcome::Error("Rebuild check changed its frozen checkout".to_owned())
-                }
-            },
-            CheckOutcome::Failed { exit_code, output } => TaskCheckOutcome::Failed {
-                exit_code,
-                findings: output,
-                output_digest,
-            },
-            CheckOutcome::Unknown(reason) => TaskCheckOutcome::Error(reason),
-        }))
     }
 
     async fn send_publication(

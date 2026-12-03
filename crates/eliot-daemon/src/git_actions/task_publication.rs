@@ -211,32 +211,34 @@ impl PublicationGit {
     }
 
     pub(crate) async fn prepare_check_checkout(
-        &self,
-        input: &IntegrationRebuildInput,
+        root: &Path,
+        job_id: &str,
+        repository: (&str, &str),
+        base: &str,
+        tree: &str,
+        commit: &str,
+        shutdown: watch::Receiver<bool>,
     ) -> Result<PublicationGit> {
-        if ![&input.base, &input.tree, &input.commit]
+        if ![base, tree, commit]
             .into_iter()
-            .all(|oid| is_git_oid(oid))
+            .all(|oid| is_git_oid(oid) && oid.len() == commit.len())
         {
-            return Err(not_allowed("Rebuild checkout requires full Git object IDs"));
+            return Err(not_allowed("Check checkout requires full Git object IDs"));
         }
-        let view = self.view.join(format!("check-{}", Ulid::new()));
+        let repo = repository_binding(repository.0, repository.1).await?;
+        let job = private_view_path(root, job_id)?;
+        create_private_environment_root(&job)?;
+        let environment = create_transport_environment(&job)?;
+        let process =
+            git_process_context(&GitProbe::new()?, &repo, &environment, None, "file", None).await?;
+        let view = job.join("checkout");
         create_private_directory_new(&view)?;
+        create_private_directory_new(&job.join("temporary"))?;
+        create_private_directory_new(&job.join("target"))?;
         let mut checkout = Self {
             view,
-            shutdown: self.shutdown.clone(),
-            process: GitProcessContext {
-                toolchain: GitToolchain {
-                    program: self.process.toolchain.program.clone(),
-                    exec_path: self.process.toolchain.exec_path.clone(),
-                },
-                environment: self.process.environment.clone(),
-                helper: None,
-                protocol: "file".to_owned(),
-                binding: None,
-                integration_sender: None,
-                commit_date: None,
-            },
+            shutdown,
+            process,
         };
         let dir = checkout.view.join(".git");
         // Git's ordinary mkdir inherits access. The alternates writer
@@ -248,7 +250,7 @@ impl PublicationGit {
             "--template={}",
             git_path_argument(&checkout.process.environment.template)?
         );
-        let object_format = if input.commit.len() == 64 {
+        let object_format = if commit.len() == 64 {
             "--object-format=sha256"
         } else {
             "--object-format=sha1"
@@ -256,13 +258,7 @@ impl PublicationGit {
         checkout
             .require_success(&["init", "--quiet", &template, object_format])
             .await?;
-        let objects = self
-            .process
-            .binding
-            .as_ref()
-            .and_then(|binding| binding.object_directory.as_deref())
-            .ok_or_else(|| unavailable("Task publication object store is unavailable"))?;
-        let alternate = git_path_argument(objects)?;
+        let alternate = git_path_argument(&shared_object_directory(&repo.common_dir)?)?;
         if alternate.contains(['\r', '\n']) {
             return Err(not_allowed(
                 "Git object store path contains an invalid delimiter",
@@ -278,27 +274,40 @@ impl PublicationGit {
             work_tree: Some(checkout.view.clone()),
             object_directory: None,
         });
+        // Checks that compare with main must read the frozen base from this view.
+        checkout
+            .require_success(&["update-ref", "refs/remotes/origin/main", base])
+            .await?;
         checkout
             .require_success(&[
                 "checkout",
                 "--quiet",
                 "--detach",
                 "--no-recurse-submodules",
-                &input.commit,
+                commit,
             ])
             .await?;
-        checkout.verify_check_checkout(input).await?;
+        checkout.verify_check_checkout(base, tree, commit).await?;
         Ok(checkout)
     }
 
-    pub(crate) fn check_process_environment(&self) -> Result<LocalProcessEnvironment> {
+    pub(crate) fn check_process_environment(
+        root: &Path,
+        job_id: &str,
+    ) -> Result<LocalProcessEnvironment> {
+        let job = private_view_path(root, job_id)?;
         let mut environment = LocalProcessEnvironment::capture()?;
         environment.set(
             "GIT_CONFIG_GLOBAL",
-            git_path_argument(&self.process.environment.global_config)?,
+            git_path_argument(&transport_environment(&job).global_config)?,
         );
         environment.set("GIT_CONFIG_NOSYSTEM", "1");
         environment.set("GIT_ATTR_NOSYSTEM", "1");
+        let temporary = git_path_argument(&job.join("temporary"))?;
+        for name in ["TEMP", "TMP", "TMPDIR"] {
+            environment.set(name, &temporary);
+        }
+        environment.set("CARGO_TARGET_DIR", git_path_argument(&job.join("target"))?);
         Ok(environment)
     }
 
@@ -308,23 +317,28 @@ impl PublicationGit {
 
     pub(crate) async fn verify_check_checkout(
         &self,
-        input: &IntegrationRebuildInput,
+        base: &str,
+        tree: &str,
+        commit: &str,
     ) -> Result<()> {
         ensure_no_reparse_path(&self.view)?;
         ensure_no_reparse_path(&self.view.join(".git"))?;
         let verified = self
-            .require_success(&["rev-parse", "HEAD", "HEAD^{tree}"])
+            .require_success(&[
+                "rev-parse",
+                "HEAD",
+                "HEAD^{tree}",
+                "refs/remotes/origin/main",
+            ])
             .await?;
-        let expected = format!("{}\n{}", input.commit, input.tree);
+        let expected = format!("{commit}\n{tree}\n{base}");
         if std::str::from_utf8(&verified).ok().map(str::trim_end) != Some(expected.as_str())
             || !self
                 .require_success(&["status", "--porcelain", "-z", "--untracked-files=no"])
                 .await?
                 .is_empty()
         {
-            return Err(not_allowed(
-                "Rebuild check workspace differs from its frozen input",
-            ));
+            return Err(not_allowed("Check workspace differs from its frozen input"));
         }
         Ok(())
     }
@@ -550,6 +564,21 @@ impl PublicationGit {
         )
         .await
     }
+}
+
+pub(crate) fn write_check_output(
+    root: &Path,
+    job_id: &str,
+    stdout: &[u8],
+    stderr: &[u8],
+) -> Result<()> {
+    let id =
+        Ulid::from_string(job_id).map_err(|_| not_allowed("Task check identity is invalid"))?;
+    let output = root.join("task-check-output");
+    ensure_private_root(&output)?;
+    write_private_file_new(&output.join(format!("{id}.stdout")), stdout)?;
+    write_private_file_new(&output.join(format!("{id}.stderr")), stderr)?;
+    crate::platform::data_dir::sync_directory(&output)
 }
 
 fn successful(result: ProcessResult) -> Result<Vec<u8>> {

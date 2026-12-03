@@ -904,7 +904,6 @@ async fn run_policy_check(
             // unset selects build/check.py's worktree-local target/project-check.
             // The integration lease owns and removes the containing scratch root.
             artifact_root: None,
-            process: None,
         },
         Some((index, run.lease.clone())),
     )

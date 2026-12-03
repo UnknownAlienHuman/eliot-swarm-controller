@@ -2990,6 +2990,15 @@ src = "checked"
 edits = [{ stage = 2, what = "Render Task-scoped cards from the authorized Task definition. Keep the Agent fallback for unmigrated inputs and fit all labels and checks in the render budget.", refs = ["crates/eliot-daemon/src/router/task_card.rs:16", "crates/eliot-daemon/src/router/task_card.rs:72", "crates/eliot-daemon/src/router/task_card.rs:109", "crates/eliot-daemon/src/router/task_card.rs:175"], symbols = ["read_task_card", "goal_projection", "render_task_card", "bounded_field"] }]
 
 [[entry]]
+path = "crates/eliot-daemon/src/router/task_checks.rs"
+fate = "keep"
+stage = 5
+target = "plugins/checks.md"
+take = "Use the same frozen checkout, process supervision and CheckRun readback for both Task check phases."
+why = "Task verification and integration rebuild share local execution and recover from the same CheckRun owner."
+src = "checked"
+
+[[entry]]
 path = "crates/eliot-daemon/src/router/task_records.rs"
 fate = "rewrite"
 stage = 2
