@@ -2282,7 +2282,7 @@ mod cleanup {
                                 params![id,encode_json(&step.admission)?],
                             ));
                         }
-                        events.extend(wait_cleanup_tx(tx, &step, "cleanup_gate", now, false)?);
+                        events.extend(wait_cleanup_tx(tx, &step, "gate", now, false)?);
                         return Ok(Change { value: false, events });
                     }
                     if !matches!(workflow.gate.cleanup.as_str(), "auto" | "owner") {
@@ -2653,7 +2653,7 @@ mod cleanup {
             ));
         }
         let (next_step, owner_action) = match reason {
-            "cleanup_gate" => (
+            "gate" => (
                 "Swarm will preserve the archive and recheck the cleanup policy and Workspace custody.",
                 Some("Approve Workspace removal or reject it to keep the archived Workspace."),
             ),

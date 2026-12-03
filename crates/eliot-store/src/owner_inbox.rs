@@ -442,7 +442,7 @@ fn project_task_scoped_waits(
         let mut choices = vec![action("inspect", "task.get", json!({"task_id":task}))];
         let mut binding = delivery;
         let mut detail = None;
-        if envelope.wait.reason == "task_cleanup_cleanup_gate"
+        if envelope.wait.reason == "task_cleanup_gate"
             && let Some(workspace) = subject.strip_prefix("task-cleanup:")
             && let Some(gate) =
                 super::task_integration::task_cleanup_gate_on(db, &task, Some(workspace))?
