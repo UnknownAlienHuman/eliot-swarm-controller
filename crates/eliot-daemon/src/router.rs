@@ -1334,6 +1334,20 @@ impl Router {
     }
 
     pub(crate) async fn stop_for_restart(&self) {
+        #[cfg(target_os = "linux")]
+        if std::env::var_os("ELIOT_CONTAINER_SUPERVISOR").is_some()
+            && let Some(attempt) = self.inner.plugin_host.planned_restart_attempt()
+            && let Err(error) =
+                crate::platform::unix::supervisor::commit_update(&self.inner.data_root, &attempt)
+                    .await
+        {
+            crate::logging::record(
+                &self.secret_policy_snapshot(),
+                "daemon.container_update_handoff_failed",
+                &[],
+                Some(&error),
+            );
+        }
         self.inner.workspaces.stop_all(true).await;
         self.inner.plugin_host.force_all(true).await;
     }

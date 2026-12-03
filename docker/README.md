@@ -23,8 +23,12 @@ Use `--init` to reap exited descendants. No privileged mode, Docker socket mount
 host PID namespace or cgroup delegation is needed.
 
 For unattended startup, add `--restart unless-stopped` to `docker run`.
-The Docker engine starts the container again after a failure or engine restart.
-Use `docker stop eliot` to keep the container stopped.
+The main command is an unprivileged supervisor. Killing the Swarm daemon inside
+the container leaves the supervisor, its Codex Runtimes and the loopback Agent
+MCP bridge running. The supervisor starts a replacement daemon. A committed
+`swarm daemon update` can replace just the daemon while the container runs if its
+Runtime protocol and Store schema match the image. Restarting the container boots
+the image binary. Use `docker stop eliot` to keep the container stopped.
 
 ## Frozen dependencies
 
@@ -136,9 +140,9 @@ docker volume rm eliot-data
 docker image rm eliot:linux
 ```
 
-Drain is explicit; an engine stop/kill is not a substitute for protocol drain.
-The image's stop signal is SIGINT, matching the daemon's existing force-shutdown
-handler. Use `swarm daemon stop --drain` first for orderly drain.
+Use `swarm daemon stop --drain` for an orderly drain before stopping the container.
+The image's stop signal is SIGINT. The supervisor forwards it to the daemon.
+An owner drain or force stop also ends the container and its Runtimes.
 
 ## Custody and client boundaries
 
@@ -146,9 +150,10 @@ handler. Use `swarm daemon stop --drain` first for orderly drain.
 Linux uses boot/start-time checked process identities, `/proc` observation and
 process groups; a descendant can `setsid` and a daemon SIGKILL does not run Rust
 cleanup. Docker's container cgroup v2 is not a delegated per-Agent cgroup and
-does not upgrade Eliot custody to exact. Killing/removing the whole isolated
-container tears down its PID namespace, but is not per-Agent custody proof.
-Adopted-service isolation remains deferred with the local adopted backends.
+does not upgrade Eliot custody to exact. The daemon holds a Workspace while
+family exit or journal drain is unproven. On restart of the same container,
+the daemon uses the PID namespace identity and its init process birth time to
+prove the previous container's processes exited before it reuses custody.
 
 The Windows desktop uses a Windows named pipe and cannot attach to this Unix
 socket daemon. Use `docker exec … swarm` (or an in-container stdio MCP bridge).

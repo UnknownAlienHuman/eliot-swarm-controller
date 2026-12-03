@@ -603,8 +603,8 @@ pub struct HarnessCapabilities {
     /// The controlled Windows plugin and native agent communicate over pipes
     /// and do not require an inherited console.
     pub windows_detached_stdio: bool,
-    /// This adapter can run in a separately owned Windows Runtime.
-    pub windows_detached_runtime: bool,
+    /// This adapter can run in a separately owned Runtime on qualified platforms.
+    pub detached_runtime: bool,
     /// Product prefixes stripped when normalizing `--version` strings.
     pub version_prefixes: &'static [&'static str],
     /// Retained turn status can be a native print result subtype.
