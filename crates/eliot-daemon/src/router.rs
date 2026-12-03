@@ -33,6 +33,7 @@ mod instructions;
 pub(crate) mod launch_queue;
 mod launch_refusal;
 mod launch_result;
+mod task_checks;
 mod task_publication;
 mod task_records;
 pub(crate) use launch_result::RULE_WORKTREE_GUARD_ARG;
@@ -66,7 +67,7 @@ mod work_truth;
 #[path = "plugin_host/mod.rs"]
 pub(in crate::router) mod plugin_host;
 
-pub(crate) use cleanup::remove_dir_all;
+pub(crate) use cleanup::{prune_check_cargo_target, remove_dir_all};
 pub(crate) use plugin_host::{SecretSet, build_process_environment, minimal_plugin_environment};
 
 use crate::harness_capabilities::HarnessCapabilities;

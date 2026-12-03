@@ -49,6 +49,15 @@ edits = [
 ]
 
 [[entry]]
+path = "crates/eliot-daemon/src/git_actions/task_publication/hardened.rs"
+fate = "keep"
+stage = 5
+target = "plugins/github.md"
+take = "Qualify the selected credential and repository protections in the forge process before authorizing the existing Git sender."
+why = "One scoped forge process owns GitHub credential readback, installation token scope and policy evidence."
+src = "checked"
+
+[[entry]]
 path = "crates/eliot-core/examples/reducer_table.rs"
 fate = "keep"
 stage = 2
@@ -2988,6 +2997,16 @@ take = "Keep bounded and redacted Task cards as display projections."
 why = "Agent task cards currently read a Goal, selected work binding or first launch text; daemon history and handoff use the shared renderer."
 src = "checked"
 edits = [{ stage = 2, what = "Render Task-scoped cards from the authorized Task definition. Keep the Agent fallback for unmigrated inputs and fit all labels and checks in the render budget.", refs = ["crates/eliot-daemon/src/router/task_card.rs:16", "crates/eliot-daemon/src/router/task_card.rs:72", "crates/eliot-daemon/src/router/task_card.rs:109", "crates/eliot-daemon/src/router/task_card.rs:175"], symbols = ["read_task_card", "goal_projection", "render_task_card", "bounded_field"] }]
+
+[[entry]]
+path = "crates/eliot-daemon/src/router/task_checks.rs"
+fate = "keep"
+stage = 5
+target = "plugins/checks.md"
+take = "Use the same frozen checkout, process supervision and CheckRun readback for both Task check phases."
+why = "Task verification and integration rebuild share local execution and recover from the same CheckRun owner."
+src = "checked"
+edits = [{ stage = 5, what = "Keep the Cargo target on the same daemon lock map when the retained project-check worker and its Workspace lock move in item 3.", refs = ["crates/eliot-daemon/src/router/task_checks.rs:234"], symbols = ["workspace_check_lock"] }]
 
 [[entry]]
 path = "crates/eliot-daemon/src/router/task_records.rs"

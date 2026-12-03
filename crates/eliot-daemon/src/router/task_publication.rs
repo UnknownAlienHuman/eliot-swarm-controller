@@ -1,14 +1,13 @@
 //! Drives the repository publication journal from committed Task state.
 
+use super::task_checks::{CheckPhase, FrozenCheckInput};
 use super::{Router, now_ms};
 use crate::git_actions::task_publication::{self, PublicationGit, PushReply};
 use crate::git_integration::{IntegrationLease, boot_id, prepare_secret_scan, sender_closed};
-use crate::scripts::process::TASK_BASE_ENV;
 use eliot_core::{Error, ErrorCode, Result};
 use eliot_store::{
     IntegrationOutcome, IntegrationPhase, IntegrationRebuildInput, SecretScanOutcome,
-    SecretScanWork, TaskCheckOutcome, TaskCheckRun, TaskCheckStep, TaskIntegrationStep,
-    TaskPublicationCandidate,
+    SecretScanWork, TaskCheckStep, TaskIntegrationStep, TaskPublicationCandidate,
 };
 use std::{collections::HashSet, time::Duration};
 use tokio::{sync::watch, task::JoinSet, time::Instant};
@@ -199,8 +198,9 @@ impl Router {
                 return self.defer_unsent_publication(&step, error, &shutdown).await;
             }
             let probe = async {
-                let git =
+                let mut git =
                     PublicationGit::open(&self.inner.data_root, &step, shutdown.clone()).await?;
+                git.qualify_hardened(self.secret_policy_snapshot()).await?;
                 git.qualify_target().await
             }
             .await;
@@ -281,17 +281,15 @@ impl Router {
         step: &TaskIntegrationStep,
         shutdown: watch::Receiver<bool>,
     ) -> Result<()> {
+        if let Some(rebuild) = &step.rebuild {
+            return self.drive_rebuild_checks(step, rebuild, shutdown).await;
+        }
         self.inner
             .store
             .lock()
             .await
             .begin_integration_preparation(&step.id, now_ms())?;
         let mut git = PublicationGit::open(&self.inner.data_root, step, shutdown.clone()).await?;
-        if let Some(rebuild) = &step.rebuild {
-            return self
-                .drive_rebuild_checks(step, &git, rebuild, shutdown)
-                .await;
-        }
         let before = git.qualify_target().await?;
         let base = if step.candidate.base == before {
             before
@@ -354,10 +352,35 @@ impl Router {
     async fn drive_rebuild_checks(
         &self,
         step: &TaskIntegrationStep,
-        git: &PublicationGit,
         rebuild: &IntegrationRebuildInput,
         shutdown: watch::Receiver<bool>,
     ) -> Result<()> {
+        let work = self
+            .inner
+            .store
+            .lock()
+            .await
+            .integration_check_work(&step.id)?;
+        if let TaskCheckStep::Run(run) = &work
+            && run.running
+        {
+            if let Some(outcome) = self.recover_frozen_check(run).await? {
+                self.inner.store.lock().await.settle_integration_check(
+                    &step.id,
+                    run,
+                    outcome,
+                    now_ms(),
+                )?;
+            }
+            return Ok(());
+        }
+        // A retained CheckRun is reconciled first. Starting further work still
+        // requires the selected target and publication admissions to be current.
+        self.inner
+            .store
+            .lock()
+            .await
+            .begin_integration_preparation(&step.id, now_ms())?;
         let Some(scan) = self
             .scan_integration_range(
                 step,
@@ -375,26 +398,24 @@ impl Router {
                     .await
             };
         };
-        let work = self
-            .inner
-            .store
-            .lock()
-            .await
-            .integration_check_work(&step.id)?;
         match work {
             TaskCheckStep::Run(mut run) => {
-                let outcome = if run.running {
-                    TaskCheckOutcome::Error(
-                        "Rebuild CheckRun was interrupted before settlement".to_owned(),
+                let Some(outcome) = self
+                    .execute_frozen_check(
+                        CheckPhase::Rebuild(&step.id),
+                        &mut run,
+                        FrozenCheckInput {
+                            checkout: &step.transport.canonical_checkout,
+                            common_dir: &step.transport.common_dir,
+                            base: &rebuild.base,
+                            tree: &rebuild.tree,
+                            commit: &rebuild.commit,
+                        },
+                        shutdown,
                     )
-                } else {
-                    let Some(outcome) = self
-                        .run_rebuild_check(step, git, rebuild, &mut run, shutdown)
-                        .await?
-                    else {
-                        return Ok(());
-                    };
-                    outcome
+                    .await?
+                else {
+                    return Ok(());
                 };
                 self.inner.store.lock().await.settle_integration_check(
                     &step.id,
@@ -432,66 +453,6 @@ impl Router {
             }
         }
         Ok(())
-    }
-
-    async fn run_rebuild_check(
-        &self,
-        step: &TaskIntegrationStep,
-        git: &PublicationGit,
-        rebuild: &IntegrationRebuildInput,
-        run: &mut TaskCheckRun,
-        shutdown: watch::Receiver<bool>,
-    ) -> Result<Option<TaskCheckOutcome>> {
-        use super::project_checks::{CheckEnvironment, CheckOutcome, run_argv_with_index_evidence};
-        let policy = self.secret_policy_snapshot();
-        if policy.contains_value(&serde_json::json!(run.command.argv)) {
-            return Err(Error::new(
-                ErrorCode::SecretInConfig,
-                "A rebuild check contains a known credential",
-            ));
-        }
-        let checkout = git.prepare_check_checkout(rebuild).await?;
-        let mut environment = checkout.check_process_environment()?;
-        environment.set(TASK_BASE_ENV, &rebuild.base);
-        let Some(key) = self.inner.store.lock().await.begin_integration_check(
-            &step.id,
-            run,
-            &environment.digest(),
-            now_ms(),
-        )?
-        else {
-            return Ok(None);
-        };
-        run.subject_key = key;
-        let worktree = checkout.check_worktree()?;
-        let (result, output_digest) = run_argv_with_index_evidence(
-            &run.command.argv,
-            &worktree,
-            run.command.fixed_deadline_ms(),
-            policy,
-            shutdown,
-            CheckEnvironment {
-                task_base: Some(&rebuild.base),
-                artifact_root: None,
-                process: Some(&environment),
-            },
-            None,
-        )
-        .await?;
-        Ok(Some(match result {
-            CheckOutcome::Passed => match checkout.verify_check_checkout(rebuild).await {
-                Ok(()) => TaskCheckOutcome::Passed { output_digest },
-                Err(_) => {
-                    TaskCheckOutcome::Error("Rebuild check changed its frozen checkout".to_owned())
-                }
-            },
-            CheckOutcome::Failed { exit_code, output } => TaskCheckOutcome::Failed {
-                exit_code,
-                findings: output,
-                output_digest,
-            },
-            CheckOutcome::Unknown(reason) => TaskCheckOutcome::Error(reason),
-        }))
     }
 
     async fn send_publication(
@@ -542,7 +503,7 @@ impl Router {
         let sender_boot = boot_id()?;
         let committed = self.inner.store.lock().await.begin_integration_push(
             &step.id,
-            (&step.transport, &before),
+            (&step.transport, &before, git.hardened_receipt()),
             &scan,
             &sender_boot,
             now_ms(),
@@ -601,7 +562,7 @@ impl Router {
                 )
                 .with_where("publication.target.registration")
             })?;
-        let git = PublicationGit::open(&self.inner.data_root, step, shutdown.clone()).await?;
+        let mut git = PublicationGit::open(&self.inner.data_root, step, shutdown.clone()).await?;
         let paths = git.changed_paths(&step.candidate.base, new_oid).await?;
         if super::goal_scope::task_result_finding(
             &paths,
@@ -616,6 +577,7 @@ impl Router {
             )
             .with_where("publication.admission.scope"));
         }
+        git.qualify_hardened(self.secret_policy_snapshot()).await?;
         let observed = git.qualify_target().await?;
         Ok((git, observed))
     }
@@ -727,6 +689,7 @@ impl Router {
             reason,
             "integration_target_access" | "integration_origin_unreadable"
         ) || location == Some("publication.target.ref")
+            || reason.starts_with("integration_hardened_")
         {
             self.inner
                 .store
@@ -854,6 +817,15 @@ fn publication_wait_reason(error: &Error) -> &'static str {
     match error.failure_where.as_deref() {
         Some("publication.admission.owner_gate") => "integration_owner_gate",
         Some("publication.admission.workflow") => "integration_workflow_changed",
+        Some("publication.hardened.target") => "integration_hardened_target",
+        Some("publication.hardened.credential") => "integration_hardened_credential",
+        Some("publication.hardened.scope") => "integration_hardened_scope",
+        Some("publication.hardened.os") => "integration_hardened_os",
+        Some("publication.hardened.network") => "integration_hardened_network",
+        Some("publication.hardened.merge") => "integration_hardened_merge",
+        Some("publication.hardened.visibility") => "integration_hardened_visibility",
+        Some("publication.hardened.bypass") => "integration_hardened_bypass",
+        Some("publication.hardened.policy") => "integration_hardened_policy",
         Some(location) if location.starts_with("publication.target.") => {
             "integration_target_configuration"
         }

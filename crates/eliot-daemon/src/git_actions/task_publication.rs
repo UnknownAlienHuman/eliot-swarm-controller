@@ -1,5 +1,7 @@
 //! Git transport for journaled Task publication.
 
+pub(crate) mod hardened;
+
 use super::*;
 use crate::git_integration::IntegrationLease;
 use crate::scripts::process::{
@@ -13,6 +15,66 @@ const MAIN: &str = "refs/heads/main";
 const READBACK_REF: &str = "refs/eliot/readback/main";
 const PUBLICATION_TIMEOUT_MS: i64 = 60_000;
 pub(crate) const WORKSPACE_BASE_FAILURE: &str = "task.workspace.remote_base";
+const CHECK_CARGO_TARGET_CAP: u64 = 24 * 1024 * 1024 * 1024;
+
+pub(crate) fn check_cargo_target(root: &Path, key: &str) -> Result<PathBuf> {
+    if key.len() != 64
+        || !key
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+    {
+        return Err(not_allowed("Cargo check target key is invalid"));
+    }
+    let root = canonical_root(
+        root.to_str()
+            .ok_or_else(|| not_allowed("Check data directory is not UTF-8"))?,
+    )?;
+    Ok(root.join("task-check-target").join(key))
+}
+
+pub(crate) fn maintain_check_cargo_target(path: &Path, create: bool) -> Result<()> {
+    use crate::platform::script_file::Directory;
+    let parent = path
+        .parent()
+        .expect("the check Cargo target is a child of its cache root");
+    match fs::symlink_metadata(path) {
+        Ok(_) => {
+            validate_private_root(parent)?;
+            validate_private_root(path)?;
+            crate::router::prune_check_cargo_target(
+                Directory::open(parent)?,
+                path,
+                CHECK_CARGO_TARGET_CAP,
+            )?;
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return Err(unavailable("Cargo check target identity is unavailable")),
+    }
+    if create {
+        ensure_private_root(parent)?;
+        ensure_private_root(path)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn cleanup_check_checkout(root: &Path, job_id: &str) -> Result<()> {
+    use crate::platform::script_file::Directory;
+    let path = private_view_path(root, job_id)?;
+    match fs::symlink_metadata(&path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(_) => {
+            return Err(unavailable(
+                "Check scratch directory identity is unavailable",
+            ));
+        }
+        Ok(_) => {}
+    }
+    let parent = path.parent().expect("the check job has an owned parent");
+    validate_private_root(parent)?;
+    validate_private_root(&path)?;
+    crate::router::remove_dir_all(&Directory::open(parent)?, &path)
+        .map_err(|_| unavailable("Check checkout and temporary directory could not be removed"))
+}
 
 pub(crate) fn cleanup(root: &Path, id: &str) {
     if let Ok(view) = private_view_path(root, id) {
@@ -25,10 +87,29 @@ pub(crate) async fn freeze(
     base: &str,
 ) -> Result<FrozenGitFetch> {
     let git = registration.git.as_ref().ok_or_else(missing_target)?;
+    let publication = git.publication.as_ref().ok_or_else(missing_target)?;
     let endpoint = origin_endpoint(registration).ok_or_else(missing_target)?;
     validate_approved_endpoint(endpoint)
         .map_err(|error| error.with_where("publication.target.configuration"))?;
-    let credential_helper = match git.credential_helper {
+    let hardened = publication
+        .hardened
+        .as_ref()
+        .map(|policy| {
+            let cli = publication.github_cli.clone().ok_or_else(|| {
+                hardened::refuse(
+                    "credential",
+                    "An explicit GitHub CLI credential is required for policy readback",
+                )
+            })?;
+            let binding = eliot_core::api::HardenedGitHubBinding {
+                policy: policy.clone(),
+                cli,
+            };
+            hardened::require_capabilities(&binding)?;
+            Ok::<_, Error>(binding)
+        })
+        .transpose()?;
+    let credential_helper = match git.credential_helper.filter(|_| hardened.is_none()) {
         Some(GitCredentialHelper::Manager) => Some(
             resolve_publication_helper(&registration.checkout, &registration.repo_common_dir)
                 .await
@@ -49,8 +130,18 @@ pub(crate) async fn freeze(
         expected_old_oid: None,
         timeout_ms: PUBLICATION_TIMEOUT_MS,
         credential_helper,
+        hardened,
     };
-    transport.validate()?;
+    transport.validate().map_err(|error| {
+        if transport.hardened.is_some() {
+            hardened::refuse(
+                "target",
+                "The approved origin must match the hardened GitHub repository and main ref",
+            )
+        } else {
+            error
+        }
+    })?;
     Ok(transport)
 }
 
@@ -145,7 +236,7 @@ impl PublicationGit {
         }
         let view = private_view_path(root, id)?;
         let object_directory = shared_object_directory(&repo.common_dir)?;
-        let process = git_process_context(
+        let mut process = git_process_context(
             &git,
             &repo,
             &transport_environment(&view),
@@ -159,6 +250,7 @@ impl PublicationGit {
             }),
         )
         .await?;
+        process.hardened = frozen.hardened.clone();
         Ok(Self {
             process,
             view,
@@ -262,32 +354,33 @@ impl PublicationGit {
     }
 
     pub(crate) async fn prepare_check_checkout(
-        &self,
-        input: &IntegrationRebuildInput,
+        root: &Path,
+        job_id: &str,
+        repository: (&str, &str),
+        base: &str,
+        tree: &str,
+        commit: &str,
+        shutdown: watch::Receiver<bool>,
     ) -> Result<PublicationGit> {
-        if ![&input.base, &input.tree, &input.commit]
+        if ![base, tree, commit]
             .into_iter()
-            .all(|oid| is_git_oid(oid))
+            .all(|oid| is_git_oid(oid) && oid.len() == commit.len())
         {
-            return Err(not_allowed("Rebuild checkout requires full Git object IDs"));
+            return Err(not_allowed("Check checkout requires full Git object IDs"));
         }
-        let view = self.view.join(format!("check-{}", Ulid::generate()));
+        let repo = repository_binding(repository.0, repository.1).await?;
+        let job = private_view_path(root, job_id)?;
+        create_private_environment_root(&job)?;
+        let environment = create_transport_environment(&job)?;
+        let process =
+            git_process_context(&GitProbe::new()?, &repo, &environment, None, "file", None).await?;
+        let view = job.join("checkout");
         create_private_directory_new(&view)?;
+        create_private_directory_new(&job.join("temporary"))?;
         let mut checkout = Self {
             view,
-            shutdown: self.shutdown.clone(),
-            process: GitProcessContext {
-                toolchain: GitToolchain {
-                    program: self.process.toolchain.program.clone(),
-                    exec_path: self.process.toolchain.exec_path.clone(),
-                },
-                environment: self.process.environment.clone(),
-                helper: None,
-                protocol: "file".to_owned(),
-                binding: None,
-                integration_sender: None,
-                commit_date: None,
-            },
+            shutdown,
+            process,
         };
         let dir = checkout.view.join(".git");
         // Git's ordinary mkdir inherits access. The alternates writer
@@ -299,7 +392,7 @@ impl PublicationGit {
             "--template={}",
             git_path_argument(&checkout.process.environment.template)?
         );
-        let object_format = if input.commit.len() == 64 {
+        let object_format = if commit.len() == 64 {
             "--object-format=sha256"
         } else {
             "--object-format=sha1"
@@ -307,13 +400,7 @@ impl PublicationGit {
         checkout
             .require_success(&["init", "--quiet", &template, object_format])
             .await?;
-        let objects = self
-            .process
-            .binding
-            .as_ref()
-            .and_then(|binding| binding.object_directory.as_deref())
-            .ok_or_else(|| unavailable("Task publication object store is unavailable"))?;
-        let alternate = git_path_argument(objects)?;
+        let alternate = git_path_argument(&shared_object_directory(&repo.common_dir)?)?;
         if alternate.contains(['\r', '\n']) {
             return Err(not_allowed(
                 "Git object store path contains an invalid delimiter",
@@ -329,27 +416,44 @@ impl PublicationGit {
             work_tree: Some(checkout.view.clone()),
             object_directory: None,
         });
+        // Checks that compare with main must read the frozen base from this view.
+        checkout
+            .require_success(&["update-ref", "refs/remotes/origin/main", base])
+            .await?;
         checkout
             .require_success(&[
                 "checkout",
                 "--quiet",
                 "--detach",
                 "--no-recurse-submodules",
-                &input.commit,
+                commit,
             ])
             .await?;
-        checkout.verify_check_checkout(input).await?;
+        checkout.verify_check_checkout(base, tree, commit).await?;
         Ok(checkout)
     }
 
-    pub(crate) fn check_process_environment(&self) -> Result<LocalProcessEnvironment> {
+    pub(crate) fn check_process_environment(
+        root: &Path,
+        job_id: &str,
+        cargo_target: Option<&Path>,
+    ) -> Result<LocalProcessEnvironment> {
+        let job = private_view_path(root, job_id)?;
         let mut environment = LocalProcessEnvironment::capture()?;
         environment.set(
             "GIT_CONFIG_GLOBAL",
-            git_path_argument(&self.process.environment.global_config)?,
+            git_path_argument(&transport_environment(&job).global_config)?,
         );
         environment.set("GIT_CONFIG_NOSYSTEM", "1");
         environment.set("GIT_ATTR_NOSYSTEM", "1");
+        let temporary = git_path_argument(&job.join("temporary"))?;
+        for name in ["TEMP", "TMP", "TMPDIR"] {
+            environment.set(name, &temporary);
+        }
+        let isolated_target = job.join("target");
+        let target = git_path_argument(cargo_target.unwrap_or(&isolated_target))?;
+        environment.set("CARGO_TARGET_DIR", &target);
+        environment.set("CARGO_BUILD_BUILD_DIR", &target);
         Ok(environment)
     }
 
@@ -359,23 +463,28 @@ impl PublicationGit {
 
     pub(crate) async fn verify_check_checkout(
         &self,
-        input: &IntegrationRebuildInput,
+        base: &str,
+        tree: &str,
+        commit: &str,
     ) -> Result<()> {
         ensure_no_reparse_path(&self.view)?;
         ensure_no_reparse_path(&self.view.join(".git"))?;
         let verified = self
-            .require_success(&["rev-parse", "HEAD", "HEAD^{tree}"])
+            .require_success(&[
+                "rev-parse",
+                "HEAD",
+                "HEAD^{tree}",
+                "refs/remotes/origin/main",
+            ])
             .await?;
-        let expected = format!("{}\n{}", input.commit, input.tree);
+        let expected = format!("{commit}\n{tree}\n{base}");
         if std::str::from_utf8(&verified).ok().map(str::trim_end) != Some(expected.as_str())
             || !self
                 .require_success(&["status", "--porcelain", "-z", "--untracked-files=no"])
                 .await?
                 .is_empty()
         {
-            return Err(not_allowed(
-                "Rebuild check workspace differs from its frozen input",
-            ));
+            return Err(not_allowed("Check workspace differs from its frozen input"));
         }
         Ok(())
     }
@@ -516,6 +625,19 @@ impl PublicationGit {
         })
     }
 
+    pub(crate) async fn qualify_hardened(&mut self, policy: Arc<SecretPolicy>) -> Result<()> {
+        if let Some(binding) = &self.process.hardened {
+            let receipt =
+                hardened::qualify(binding, &self.view, policy, self.shutdown.clone()).await?;
+            self.process.hardened_receipt = Some(receipt);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn hardened_receipt(&self) -> Option<&str> {
+        self.process.hardened_receipt.as_deref()
+    }
+
     pub(crate) async fn reachability(&self, new_oid: &str, tip: &str) -> Result<(String, bool)> {
         if new_oid == tip {
             return Ok((tip.to_owned(), true));
@@ -632,6 +754,21 @@ impl PublicationGit {
         )
         .await
     }
+}
+
+pub(crate) fn write_check_output(
+    root: &Path,
+    job_id: &str,
+    stdout: &[u8],
+    stderr: &[u8],
+) -> Result<()> {
+    let id =
+        Ulid::from_string(job_id).map_err(|_| not_allowed("Task check identity is invalid"))?;
+    let output = root.join("task-check-output");
+    ensure_private_root(&output)?;
+    write_private_file_new(&output.join(format!("{id}.stdout")), stdout)?;
+    write_private_file_new(&output.join(format!("{id}.stderr")), stderr)?;
+    crate::platform::data_dir::sync_directory(&output)
 }
 
 fn successful(result: ProcessResult) -> Result<Vec<u8>> {

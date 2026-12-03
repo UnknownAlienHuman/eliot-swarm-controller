@@ -1,7 +1,7 @@
 use super::*;
 use eliot_core::ErrorCode;
 
-pub(super) const CURRENT_SCHEMA_VERSION: i64 = TASK_FOLDER_ADMISSION_VERSION;
+pub(super) const CURRENT_SCHEMA_VERSION: i64 = TASK_CHECK_RUN_RECEIPT_VERSION;
 const HARNESS_CHECK_SCHEMA_VERSION: i64 = 112;
 const WORK_TRUTH_VERSION: i64 = 113;
 const WORK_TRUTH_INTENT_VERSION: i64 = 114;
@@ -67,6 +67,7 @@ const TASK_AUXILIARY_GENERATION_VERSION: i64 = 173;
 const TASK_INTEGRATION_STEPS_VERSION: i64 = 174;
 const TASK_INTEGRATION_REBUILD_VERSION: i64 = 175;
 const TASK_FOLDER_ADMISSION_VERSION: i64 = 176;
+const TASK_CHECK_RUN_RECEIPT_VERSION: i64 = 178;
 
 fn has_restart_continuation_brief_column(connection: &Connection) -> Result<bool> {
     connection
@@ -3596,6 +3597,13 @@ impl Store {
                    WHERE task_id IS NOT NULL;
                  ALTER TABLE assignment_legacy_floors ADD COLUMN task_cutover_at INTEGER;",
                 Some(TASK_FOLDER_ADMISSION_VERSION),
+            )?;
+        }
+        if current < TASK_CHECK_RUN_RECEIPT_VERSION {
+            self.migrate_sql(
+                "ALTER TABLE check_runs ADD COLUMN local_receipt TEXT
+                     CHECK(local_receipt IS NULL OR json_valid(local_receipt));",
+                Some(TASK_CHECK_RUN_RECEIPT_VERSION),
             )?;
         }
         Ok(())

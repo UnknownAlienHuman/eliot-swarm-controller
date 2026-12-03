@@ -109,6 +109,55 @@ pub(crate) fn remove_dir_all(parent: &Directory, path: &Path) -> std::io::Result
     std::fs::remove_dir_all(path)
 }
 
+/// Called under exclusive cache custody, with no unsettled CheckRun writer.
+pub(crate) fn prune_check_cargo_target(parent: Directory, path: &Path, cap: u64) -> Result<()> {
+    let path = parent.direct_child_path(path).map_err(|_| {
+        Error::new(
+            ErrorCode::NotAllowed,
+            "Cargo check target is outside its owned root",
+        )
+    })?;
+    let identity = directory_identity(&path)?;
+    let deadline = std::time::Instant::now() + CLEANUP_PLAN_MAX_PREFLIGHT;
+    let bytes =
+        super::disk_usage::disk_directory_bytes(&path, &identity, deadline).map_err(|reason| {
+            Error::new(
+                ErrorCode::Unavailable,
+                format!("Cargo check target size is unavailable: {reason}"),
+            )
+        })?;
+    if bytes <= cap {
+        return Ok(());
+    }
+    #[cfg(windows)]
+    {
+        let tree = CleanupTree::open(Arc::new(parent), &path, deadline, true)?;
+        if tree.identity != identity || tree.contains_daemon_lock {
+            return Err(Error::new(
+                ErrorCode::IdentityChanged,
+                "Cargo check target custody changed before cleanup",
+            ));
+        }
+        tree.remove(|| false)?;
+    }
+    #[cfg(not(windows))]
+    {
+        if directory_identity(&path)? != identity {
+            return Err(Error::new(
+                ErrorCode::IdentityChanged,
+                "Cargo check target custody changed before cleanup",
+            ));
+        }
+        remove_dir_all(&parent, &path).map_err(|_| {
+            Error::new(
+                ErrorCode::Unavailable,
+                "Over-cap Cargo check target could not be removed",
+            )
+        })?;
+    }
+    Ok(())
+}
+
 #[derive(Default)]
 pub(super) struct AutomaticCleanupState {
     reported_observations: HashMap<String, ([u8; 32], Instant)>,
