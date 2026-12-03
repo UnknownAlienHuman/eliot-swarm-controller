@@ -533,7 +533,7 @@ pub struct TaskGateGetRequest {
     pub task_id: String,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, JsonSchema, Deserialize, Serialize)]
+#[derive(Clone, Debug, PartialEq, JsonSchema, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct TaskGateGetResponse {
     pub gate: Option<TaskGateView>,
@@ -546,7 +546,7 @@ pub enum TaskGateState {
     Approved,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, JsonSchema, Deserialize, Serialize)]
+#[derive(Clone, Debug, PartialEq, JsonSchema, Deserialize, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum TaskGateSubject {
     Merge {
@@ -557,9 +557,28 @@ pub enum TaskGateSubject {
         outgoing: String,
         registration_rev: i64,
     },
+    AcceptReview {
+        result: TaskVerdictSubject,
+        verdict_id: Option<String>,
+    },
+    AnalysisVerdict {
+        subject: TaskVerdictSubject,
+        verdict_id: String,
+        verdict: TaskVerdictDecision,
+        analyst_attempt_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        plan_pending_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        split_plan: Option<TaskPlanBody>,
+    },
+    Dependency {
+        edit_id: String,
+        definition_digest: String,
+        depends: Vec<String>,
+    },
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, JsonSchema, Deserialize, Serialize)]
+#[derive(Clone, Debug, PartialEq, JsonSchema, Deserialize, Serialize)]
 pub struct TaskGateView {
     pub id: String,
     pub task_id: String,
@@ -577,31 +596,79 @@ impl TaskGateGetRequest {
     }
 
     pub fn validate_response(&self, reply: &TaskGateGetResponse) -> Result<()> {
-        if let Some(gate) = &reply.gate {
-            let TaskGateSubject::Merge {
+        if let Some(gate) = &reply.gate
+            && (gate.task_id != self.task_id
+                || validate_ulid(&gate.id).is_err()
+                || gate.rev < 1
+                || gate.r#gen < 0
+                || gate.workflow_rev < 0
+                || gate.policy_rev < 0
+                || !gate.valid_subject())
+        {
+            return Err(invalid_reply());
+        }
+        Ok(())
+    }
+}
+
+impl TaskGateView {
+    fn valid_subject(&self) -> bool {
+        let coordinates = (self.task_id.as_str(), self.rev, self.r#gen);
+        match &self.subject {
+            TaskGateSubject::Merge {
                 step_id,
                 base,
                 tree,
                 candidate,
                 outgoing,
                 registration_rev,
-            } = &gate.subject;
-            if gate.task_id != self.task_id
-                || validate_ulid(&gate.id).is_err()
-                || validate_ulid(step_id).is_err()
-                || gate.rev < 1
-                || gate.r#gen < 1
-                || gate.workflow_rev < 0
-                || gate.policy_rev < 0
-                || *registration_rev < 0
-                || [base, tree, candidate, outgoing]
-                    .into_iter()
-                    .any(|oid| !super::is_git_oid(oid))
-            {
-                return Err(invalid_reply());
+            } => {
+                self.r#gen > 0
+                    && validate_ulid(step_id).is_ok()
+                    && *registration_rev >= 0
+                    && [base, tree, candidate, outgoing]
+                        .into_iter()
+                        .all(|oid| super::is_git_oid(oid))
+            }
+            TaskGateSubject::AcceptReview { result, verdict_id } => {
+                result.coordinates() == coordinates
+                    && !matches!(result, TaskVerdictSubject::Analysis { .. })
+                    && verdict_id
+                        .as_ref()
+                        .is_none_or(|id| validate_ulid(id).is_ok())
+            }
+            TaskGateSubject::AnalysisVerdict {
+                subject,
+                verdict_id,
+                verdict,
+                analyst_attempt_id,
+                plan_pending_id,
+                split_plan,
+            } => {
+                self.r#gen > 0
+                    && subject.coordinates() == coordinates
+                    && matches!(subject, TaskVerdictSubject::Analysis { packet_digest, .. } if valid_digest(packet_digest))
+                    && validate_ulid(verdict_id).is_ok()
+                    && validate_ulid(analyst_attempt_id).is_ok()
+                    && plan_pending_id.is_some() == split_plan.is_some()
+                    && (split_plan.is_none() || *verdict == TaskVerdictDecision::Split)
+                    && plan_pending_id
+                        .as_ref()
+                        .is_none_or(|id| validate_ulid(id).is_ok())
+                    && split_plan
+                        .as_ref()
+                        .is_none_or(|plan| plan.validate(&self.task_id).is_ok())
+            }
+            TaskGateSubject::Dependency {
+                edit_id,
+                definition_digest,
+                depends,
+            } => {
+                edit_id == &self.id
+                    && valid_digest(definition_digest)
+                    && depends.iter().all(|id| validate_ulid(id).is_ok())
             }
         }
-        Ok(())
     }
 }
 
@@ -646,7 +713,8 @@ impl TaskGateDecisionRequest {
     pub fn validate_response(&self, reply: &TaskMutationResponse) -> Result<()> {
         if reply.id != self.id
             || reply.task_id != self.task_id
-            || reply.rev != self.expected_rev
+            || (reply.rev != self.expected_rev
+                && (self.reject.is_some() || self.expected_rev.checked_add(1) != Some(reply.rev)))
             || validate_ulid(&reply.budget_root_id).is_err()
         {
             return Err(invalid_reply());
@@ -769,7 +837,7 @@ impl TaskVerdictSubject {
 
 /// Authenticated reviewer/analyst submission.  `author_attempt_id` is never
 /// accepted from the wire: the daemon obtains it from the Attempt principal.
-#[derive(Clone, Debug, PartialEq, Eq, JsonSchema, Deserialize, Serialize)]
+#[derive(Clone, Debug, PartialEq, JsonSchema, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct TaskVerdictRequest {
     pub id: String,
@@ -780,6 +848,19 @@ pub struct TaskVerdictRequest {
     pub note: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub evidence: Option<String>,
+    /// Required for an analyst split. Uses the same child array as task.plan.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_split_plan"
+    )]
+    pub split_plan: Option<TaskPlanBody>,
+}
+
+fn deserialize_split_plan<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<TaskPlanBody>, D::Error> {
+    TaskPlanBody::deserialize(deserializer).map(Some)
 }
 
 impl TaskVerdictRequest {
@@ -882,6 +963,16 @@ impl TaskVerdictRequest {
                 "decision is valid for kind",
             ));
         }
+        match (&self.split_plan, self.verdict) {
+            (Some(plan), TaskVerdictDecision::Split) => plan.validate(task_id)?,
+            (None, TaskVerdictDecision::Split) | (Some(_), _) => {
+                return Err(Error::invalid_field(
+                    "split_plan",
+                    "required only for analysis/split",
+                ));
+            }
+            (None, _) => {}
+        }
         for (field, value) in [
             ("note", self.note.as_deref()),
             ("evidence", self.evidence.as_deref()),
@@ -974,6 +1065,11 @@ pub enum TaskPlanChild {
     },
 }
 
+/// Complete next child set shared by a manager plan and an analyst split.
+#[derive(Clone, Debug, PartialEq, JsonSchema, Deserialize, Serialize)]
+#[serde(transparent)]
+pub struct TaskPlanBody(pub Vec<TaskPlanChild>);
+
 #[derive(Clone, Debug, PartialEq, JsonSchema, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct TaskPlanRequest {
@@ -982,7 +1078,7 @@ pub struct TaskPlanRequest {
     pub rev: i64,
     pub r#gen: i64,
     pub attempt_id: String,
-    pub full_next_child_set: Vec<TaskPlanChild>,
+    pub full_next_child_set: TaskPlanBody,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, JsonSchema, Deserialize, Serialize)]
@@ -1007,25 +1103,16 @@ pub struct TaskPlanResponse {
     pub reason: Option<String>,
 }
 
-impl TaskPlanRequest {
-    pub fn validate(&self) -> Result<()> {
-        for id in [&self.id, &self.task_id, &self.attempt_id] {
-            validate_ulid(id)?;
-        }
-        if self.rev < 1 || self.r#gen < 0 {
-            return Err(Error::invalid_field(
-                "scope",
-                "Task revision and generation",
-            ));
-        }
-        if !(1..=MAX_TASK_PLAN_CHILDREN).contains(&self.full_next_child_set.len()) {
+impl TaskPlanBody {
+    fn validate(&self, parent_id: &str) -> Result<()> {
+        if !(1..=MAX_TASK_PLAN_CHILDREN).contains(&self.0.len()) {
             return Err(Error::invalid_field(
                 "full_next_child_set",
                 "one to ten children",
             ));
         }
         let mut retained = BTreeSet::new();
-        for child in &self.full_next_child_set {
+        for child in &self.0 {
             let (criteria, allocation) = match child {
                 TaskPlanChild::Retained {
                     task_id,
@@ -1034,7 +1121,7 @@ impl TaskPlanRequest {
                     allocation,
                 } => {
                     validate_ulid(task_id)?;
-                    if task_id == &self.task_id || *expected_rev < 1 || !retained.insert(task_id) {
+                    if task_id == parent_id || *expected_rev < 1 || !retained.insert(task_id) {
                         return Err(Error::invalid_field(
                             "full_next_child_set",
                             "unique retained children at positive revisions",
@@ -1071,16 +1158,36 @@ impl TaskPlanRequest {
                 ));
             }
         }
-        let size = serde_json::to_vec(self)
-            .map_err(|_| Error::new(ErrorCode::Internal, "Task plan encoding failed"))?
-            .len();
-        if size > MAX_TASK_DEFINITION_BYTES {
-            return Err(Error::new(
-                ErrorCode::FrameTooLarge,
-                "Task plan exceeds the byte limit",
+        validate_task_plan_size(self)
+    }
+}
+
+fn validate_task_plan_size(plan: &impl Serialize) -> Result<()> {
+    let size = serde_json::to_vec(plan)
+        .map_err(|_| Error::new(ErrorCode::Internal, "Task plan encoding failed"))?
+        .len();
+    if size > MAX_TASK_DEFINITION_BYTES {
+        return Err(Error::new(
+            ErrorCode::FrameTooLarge,
+            "Task plan exceeds the byte limit",
+        ));
+    }
+    Ok(())
+}
+
+impl TaskPlanRequest {
+    pub fn validate(&self) -> Result<()> {
+        for id in [&self.id, &self.task_id, &self.attempt_id] {
+            validate_ulid(id)?;
+        }
+        if self.rev < 1 || self.r#gen < 0 {
+            return Err(Error::invalid_field(
+                "scope",
+                "Task revision and generation",
             ));
         }
-        Ok(())
+        self.full_next_child_set.validate(&self.task_id)?;
+        validate_task_plan_size(self)
     }
 
     pub fn validate_response(&self, reply: &TaskPlanResponse) -> Result<()> {
@@ -1091,7 +1198,7 @@ impl TaskPlanRequest {
             TaskPlanStatus::AppliedRevision => {
                 reply.rev.is_some()
                     && reply.rev == self.rev.checked_add(1)
-                    && reply.child_ids.len() == self.full_next_child_set.len()
+                    && reply.child_ids.len() == self.full_next_child_set.0.len()
                     && reply.child_ids.iter().collect::<BTreeSet<_>>().len()
                         == reply.child_ids.len()
                     && reply.child_ids.iter().all(|id| validate_ulid(id).is_ok())
@@ -1118,6 +1225,7 @@ impl TaskPlanRequest {
 pub enum TaskEditDisposition {
     AppliedRevision,
     AcceptedPending,
+    Rejected,
     FollowUpTaskId(String),
     SuppressedByCancel,
 }
@@ -1204,13 +1312,24 @@ impl TaskEditRequest {
             }
             Some(TaskEditDisposition::AcceptedPending) => {
                 if reply.rev != self.expected_rev
-                    || !matches!(reply.status, TaskStatus::Integrating | TaskStatus::Held)
-                    || reply.plan_ready
+                    || !matches!(
+                        reply.status,
+                        TaskStatus::Ready
+                            | TaskStatus::Claimed
+                            | TaskStatus::Running
+                            | TaskStatus::Integrating
+                            | TaskStatus::Held
+                    )
                     || reply
                         .held_reason
                         .as_deref()
                         .is_some_and(|reason| !valid_text(reason))
                 {
+                    return Err(invalid_reply());
+                }
+            }
+            Some(TaskEditDisposition::Rejected) => {
+                if reply.rev != self.expected_rev {
                     return Err(invalid_reply());
                 }
             }

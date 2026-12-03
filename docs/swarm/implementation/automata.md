@@ -530,6 +530,8 @@ Gate rollout. Starting in Stage 3, workflow/config edits pass through Store and 
 | merge | Текущий Candidate, base/tree, checks/review и policy, публикационные ресурсы и запреты; LLM-попытки для push не требуются; sending отдельно повторяет эти условия |
 | dependency | Точная предлагаемая правка зависимостей, отсутствие циклов и допустимый scope; разрешение правки не означает, что все зависимости уже done |
 | analysis_verdict | Текущий AnalysisSubject, назначенный автор и разрешённый verdict; его продолжение отдельно проходит свой допуск нового Attempt/resume/children |
+
+An owner-mode dependency edit retains the full proposal at its original mutation id and leaves the committed graph in force until approval. Approval repeats edit admission against the current graph. When publication owns the transition, the approved edit uses the existing deferred edit path and repeats the graph check at settlement. A Task plan or terminal outcome can settle the unapproved proposal without applying it.
 | cleanup | Точный Workspace/archive-ref, подтверждённое отсутствие писателя, retention/cleanup policy и владение путём; Task остаётся done/cancelled, её LLM-бюджет не проверяется |
 | deploy | Зарезервирован до отдельного плагина и квалифицированного контракта; в первой волне переходов нет |
 

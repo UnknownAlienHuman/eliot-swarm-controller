@@ -517,6 +517,10 @@ impl Router {
                 .evidence
                 .as_deref()
                 .is_some_and(|text| policy.contains_native_secret(text))
+            || request
+                .split_plan
+                .as_ref()
+                .is_some_and(|plan| policy.contains_native_value(&serde_json::json!(plan)))
         {
             return Err(Error::new(
                 ErrorCode::SecretInPayload,
