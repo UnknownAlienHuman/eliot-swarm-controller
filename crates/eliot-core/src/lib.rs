@@ -102,13 +102,10 @@ pub use native_store::{NativeStoreBinding, ProfileStoreResult};
 pub use observe::{
     ACTIVITY_HEAVY_KIND, ATTENTION_STEP_KIND, AttentionStep, BUILD_WORKER_PROGRAMS,
     CATEGORY_SOURCE_CMDLINE, CATEGORY_SOURCE_IMAGE, CONSOLE_HOST_PROGRAMS, DEFAULT_HEAVY_CPU_SECS,
-    DEFAULT_HEAVY_RSS_BYTES, DEFAULT_HEAVY_WALL_SECS, DEFAULT_SESSION_FILE_BYTES,
-    DEFAULT_SESSION_GROWTH_RATIO, HeavyEpisode, HeavyThresholds, OBSERVE_LEVEL_DEBUG,
-    OBSERVE_LEVEL_STANDARD, OBSERVED_ROLLOUT_FAMILIES, SESSION_GROWTH_KIND, SHELL_WRAPPER_PROGRAMS,
-    SessionGrowth, SessionGrowthBasis, SessionGrowthThresholds, classify_heavy_command,
-    compact_hint_for_harness, evaluate_session_growth, harness_doc_section, merge_heavy_episodes,
-    normalize_harness_version, resolve_heavy_category, same_harness_version, split_unix_cmdline,
-    split_windows_command_line, unwrap_shell_command,
+    DEFAULT_HEAVY_RSS_BYTES, DEFAULT_HEAVY_WALL_SECS, HeavyEpisode, HeavyThresholds,
+    OBSERVE_LEVEL_DEBUG, OBSERVED_ROLLOUT_FAMILIES, SHELL_WRAPPER_PROGRAMS, classify_heavy_command,
+    harness_doc_section, merge_heavy_episodes, normalize_harness_version, resolve_heavy_category,
+    same_harness_version, split_unix_cmdline, split_windows_command_line, unwrap_shell_command,
 };
 pub use presentation::{
     count_words, elapsed_milliseconds_words, fence_untrusted_prefix, fence_untrusted_text,
@@ -1257,11 +1254,7 @@ pub fn usage_counter(value: Option<&Value>) -> Option<i64> {
 /// total), never converted and never assumed to be money. `source` names the
 /// adapter and native signal (for example `codex:thread/tokenUsage/updated`);
 /// `observed_at` is native epoch milliseconds.
-/// `session_file_bytes` carries the native session file size where the
-/// harness exposes a documented size source (a transcript/rollout scan the
-/// adapter performs itself); it stays null where nothing is observable, never
-/// zero and never a guess. Unknown fields are ignored so
-/// harnesses decode forward.
+/// Unknown fields are ignored so harnesses decode forward.
 #[derive(schemars::JsonSchema, Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct SessionUsage {
     #[serde(default)]
@@ -1272,8 +1265,6 @@ pub struct SessionUsage {
     pub cumulative_tokens: Option<SessionTokenTotals>,
     #[serde(default)]
     pub cumulative_cost: Option<SessionCost>,
-    #[serde(default)]
-    pub session_file_bytes: Option<u64>,
     #[serde(default)]
     pub source: Option<String>,
     #[serde(default)]
@@ -1375,7 +1366,7 @@ impl ContextWindowTracker {
 }
 
 impl SessionUsage {
-    /// A measured occupancy can support an absolute ceiling without a window.
+    /// A measured occupancy remains valid when the window is absent.
     pub fn valid_context_used_tokens(&self) -> Option<i64> {
         self.context_used_tokens.filter(|used| {
             *used >= 0

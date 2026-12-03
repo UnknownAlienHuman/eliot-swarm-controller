@@ -638,7 +638,6 @@ fn attention_transition_event(kind: &str) -> bool {
                 | "tool.started"
                 | "tool.completed"
                 | "session.ended"
-                | "session.growth"
                 | "capacity.released"
         )
 }
@@ -666,17 +665,6 @@ async fn inspect_agent(
     };
     if captured.agent.observe_only {
         return Ok(());
-    }
-    if captured.agent.state == AgentState::Idle
-        && config.session_growth.enabled
-        && let Err(error) = router.react_to_session_growth(&captured.agent).await
-    {
-        crate::logging::record(
-            &router.secret_policy_snapshot(),
-            "daemon.attention_session_growth_failed",
-            &[("agent", agent_id)],
-            Some(&error),
-        );
     }
     if matches!(
         trigger,

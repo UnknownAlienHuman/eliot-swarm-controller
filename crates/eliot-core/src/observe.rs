@@ -1,5 +1,5 @@
-//! Bounded observation signals: heavy child-process episodes, native session
-//! growth and harness version/contract drift.
+//! Bounded observation signals: heavy child-process episodes and
+//! harness version/contract drift.
 //!
 //! Pure data and classification only: the daemon owns sampling and commit, the
 //! Store owns persistence. Nothing here performs I/O. Classifiers retain at
@@ -12,13 +12,11 @@
 //! versions follow `docs/harnesses/*`.
 
 use crate::ErrorCode;
-use crate::{Error, Result, SessionUsage};
+use crate::{Error, Result};
 use serde_json::{Value, json};
 
 /// Journal kind for one heavy child-process episode.
 pub const ACTIVITY_HEAVY_KIND: &str = "activity.heavy";
-/// Journal kind for a native-session size warning.
-pub const SESSION_GROWTH_KIND: &str = "session.growth";
 pub const ATTENTION_STEP_KIND: &str = "x.user.agent.attention_step";
 /// Families transferred to the bound live rollout. Its session grant carries
 /// unclassified diagnostics only.
@@ -50,9 +48,6 @@ impl AttentionStep {
 }
 /// Detail level for the heavy-episode record.
 pub const OBSERVE_LEVEL_DEBUG: &str = "debug";
-/// Warning level for owner-actionable growth and drift flags.
-pub const OBSERVE_LEVEL_STANDARD: &str = "standard";
-
 // TODO(k70/k68): route these levels through `[daemon] log_level` when the
 // daemon gains one. Log-level ownership sits with k68 diagnostics work: no
 // `[daemon] log_level` exists on this base, so every observe event commits
@@ -62,9 +57,6 @@ pub const OBSERVE_LEVEL_STANDARD: &str = "standard";
 pub const DEFAULT_HEAVY_WALL_SECS: u64 = 30;
 pub const DEFAULT_HEAVY_CPU_SECS: u64 = 60;
 pub const DEFAULT_HEAVY_RSS_BYTES: u64 = 1024 * 1024 * 1024;
-/// Default session-growth thresholds.
-pub const DEFAULT_SESSION_GROWTH_RATIO: f64 = 0.8;
-pub const DEFAULT_SESSION_FILE_BYTES: u64 = 64 * 1024 * 1024;
 /// Longest retained program or token text; longer input fails closed.
 pub const MAX_HEAVY_PROGRAM_BYTES: usize = 64;
 pub const MAX_HEAVY_TOKEN_BYTES: usize = 32;
@@ -101,41 +93,6 @@ impl HeavyThresholds {
     }
 }
 
-/// Thresholds for one native-session growth warning.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct SessionGrowthThresholds {
-    /// Context occupancy that warns, in (0, 1].
-    pub context_ratio: f64,
-    /// Native session file size that warns, in bytes.
-    pub file_bytes: u64,
-}
-
-impl Default for SessionGrowthThresholds {
-    fn default() -> Self {
-        Self {
-            context_ratio: DEFAULT_SESSION_GROWTH_RATIO,
-            file_bytes: DEFAULT_SESSION_FILE_BYTES,
-        }
-    }
-}
-
-impl SessionGrowthThresholds {
-    pub fn validate(&self) -> Result<()> {
-        if !(self.context_ratio > 0.0 && self.context_ratio <= 1.0) {
-            return Err(Error::new(
-                ErrorCode::Invalid,
-                "session growth context ratio must be within (0, 1]",
-            ));
-        }
-        if self.file_bytes == 0 {
-            return Err(Error::new(
-                ErrorCode::Invalid,
-                "session growth file size must be positive",
-            ));
-        }
-        Ok(())
-    }
-}
 /// Programs whose argv[0] names a launcher rather than the work itself: the
 /// category then comes from the launched script stem with the token after it,
 /// so `node .../npm-cli.js install` reads as `npm install`.
@@ -548,115 +505,6 @@ impl HeavyEpisode {
         })
     }
 }
-/// What crossed a session-growth threshold.
-#[derive(Clone, Debug, PartialEq)]
-pub enum SessionGrowthBasis {
-    ContextRatio { used: i64, window: i64, ratio: f64 },
-    SessionFileBytes { bytes: u64 },
-}
-
-/// One session-growth warning: exactly one `session.growth` event per basis
-/// per Agent generation until the signal clears.
-#[derive(Clone, Debug, PartialEq)]
-pub struct SessionGrowth {
-    pub basis: SessionGrowthBasis,
-    pub message: String,
-    pub compact_hint: Option<String>,
-}
-
-impl SessionGrowth {
-    pub fn basis_name(&self) -> &'static str {
-        match self.basis {
-            SessionGrowthBasis::ContextRatio { .. } => "context_ratio",
-            SessionGrowthBasis::SessionFileBytes { .. } => "session_file_bytes",
-        }
-    }
-
-    /// Bounded journal payload for `session.growth`.
-    pub fn payload(&self) -> Value {
-        let mut data = json!({
-            "basis": self.basis_name(),
-            "message": self.message,
-            "level": OBSERVE_LEVEL_STANDARD,
-        });
-        match &self.basis {
-            SessionGrowthBasis::ContextRatio {
-                used,
-                window,
-                ratio,
-            } => {
-                data["context_used_tokens"] = json!(used);
-                data["context_window_tokens"] = json!(window);
-                data["ratio"] = json!(ratio);
-            }
-            SessionGrowthBasis::SessionFileBytes { bytes } => {
-                data["session_bytes"] = json!(bytes);
-            }
-        }
-        if let Some(hint) = &self.compact_hint {
-            data["compact_hint"] = json!(hint);
-        }
-        data
-    }
-}
-
-/// Native compact or summarize operation Eliot may name in a growth warning.
-pub fn compact_hint_for_harness(harness: &str) -> Option<String> {
-    crate::api::HarnessCapabilities::of(harness)
-        .compact
-        .then(|| "compact the session at an idle boundary".to_owned())
-}
-
-fn growth_message(basis: &str, detail: &str, compact_hint: Option<&str>) -> String {
-    let action = compact_hint.unwrap_or("narrow the task or continue in a fresh session");
-    format!("session growth ({basis}): {detail}; {action}")
-}
-
-/// Evaluate the retained session snapshot plus an optional read-only native
-/// session size against thresholds. File bytes stay `None` where the harness
-/// exposes no documented size source; absent context numbers never warn.
-pub fn evaluate_session_growth(
-    harness: &str,
-    usage: Option<&SessionUsage>,
-    session_bytes: Option<u64>,
-    thresholds: &SessionGrowthThresholds,
-) -> Option<SessionGrowth> {
-    if let Some(bytes) = session_bytes
-        && bytes >= thresholds.file_bytes
-    {
-        let hint = compact_hint_for_harness(harness);
-        return Some(SessionGrowth {
-            message: growth_message(
-                "session_file_bytes",
-                &format!("native session file is {bytes} bytes"),
-                hint.as_deref(),
-            ),
-            compact_hint: hint,
-            basis: SessionGrowthBasis::SessionFileBytes { bytes },
-        });
-    }
-    if let Some((used, window)) = usage.and_then(SessionUsage::context_tokens) {
-        let ratio = used as f64 / window as f64;
-        if ratio >= thresholds.context_ratio {
-            let hint = compact_hint_for_harness(harness);
-            return Some(SessionGrowth {
-                message: growth_message(
-                    "context_ratio",
-                    &format!("context at {used}/{window} tokens"),
-                    hint.as_deref(),
-                ),
-                compact_hint: hint,
-                basis: SessionGrowthBasis::ContextRatio {
-                    used,
-                    window,
-                    ratio,
-                },
-            });
-        }
-    }
-    None
-}
-
 /// The harness doc section with the native sources each adapter translates.
 /// `swarm doctor` points here when the Owner needs the harness background.
 pub fn harness_doc_section(harness: &str) -> &'static str {

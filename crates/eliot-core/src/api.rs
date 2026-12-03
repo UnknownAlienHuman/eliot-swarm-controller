@@ -238,7 +238,7 @@ pub use observe::{
     MAX_DOCTOR_HARNESSES, MAX_HEAVY_EPISODES, MAX_OBSERVE_WINDOW_SECS,
     MAX_UNCONFIGURED_PROJECT_CHECKS, ObserveHeavyRequest, ObserveHeavyResponse,
     OwnerRulesGlobalFile, OwnerRulesGlobalFileStatus, ProfileCommandIssue,
-    ProjectCheckConfiguration, SessionGrowthView, WorkSummaryView, is_read_only_or_audit_profile,
+    ProjectCheckConfiguration, WorkSummaryView, is_read_only_or_audit_profile,
 };
 pub use organization::{
     ChatAttachRequest, ChatDetachRequest, ChatGroupRequest, ChatOrganizationMutationResponse,

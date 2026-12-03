@@ -293,28 +293,6 @@ permissions = "workspace-write"
 pass_env = ["CODEX_HOME"]
 ```
 
-A profile may set an absolute context ceiling in tokens. The field is omitted by
-default, so it adds no automatic session action until configured:
-
-```toml
-[profiles.manager-codex]
-harness = "codex"
-context_ceiling_tokens = 150000
-```
-
-`context_ceiling_tokens` must be a positive integer. The daemon compares it with the
-latest valid `session.usage.context_used_tokens` sample for that Agent generation;
-it does not use cumulative input tokens or a fraction of the model window. Profile
-resolution freezes the ceiling in the generation's `profile_snapshot`, so a config
-edit affects a later generation. At the next idle boundary, the daemon compacts when
-the harness advertises native compaction. Otherwise it uses the same-profile safe
-session switch and A6 handoff brief when the source has a retained successful task.
-The replacement must retain the source generation's authority after normal launch
-profile preparation. The brief alone does not trigger another transfer.
-The `session_growth.switch` opt-in applies to legacy ratio/file-size warnings; it does
-not gate a configured context ceiling. The existing
-`daemon.attention.session_growth.enabled` setting still gates automatic reactions.
-
 ## Launch instruction delivery
 
 Every new launch records a bounded inventory of instruction files from the actual
@@ -573,7 +551,7 @@ authority grant: the child carries that profile's freshly frozen harness, model,
 permissions, MCP policy and credential references/selector bindings. Parent policy
 names are never reinterpreted on the child's harness, and parent credential or
 native-store bindings are never copied across harnesses. An approved same-harness
-profile can set its model, effort, and daemon context ceiling. Same-harness children
+profile can set its model and effort. Same-harness children
 inherit captured credential bindings and the frozen executable. Control remains equal or narrower on
 every harness; workspace and project
 remain inherited. A cross-harness child retains its own capacity scopes and every
@@ -857,7 +835,7 @@ ignored content within these frozen directories, never tracked dirt.
 ## Daemon and automation settings
 
 Built-in attention, recovery and completion workers use the defaults below.
-The project launch policy, profile context ceiling and quota reserve, shared
+The project launch policy, profile quota reserve, shared
 Owner rules, and rule recipes each require their own Owner input.
 Use `swarm autonomy` to check retained actions and their coverage. A worker
 can be enabled throughout a window with zero eligible actions.
@@ -970,8 +948,7 @@ Automatic attention uses per-kind settings. Each listed attention kind is
 enabled by default. Set its `enabled` value to `false` to disable it.
 The daemon loads these settings at startup. No-progress attention queues a
 question and notifies the live manager, or the Owner when no manager can act.
-Automatic interruption and a
-session-growth switch are additional opt-in steps.
+Automatic interruption is opt-in.
 
 ```toml
 [daemon.attention.no_progress]
@@ -987,15 +964,9 @@ threshold_secs = 900
 enabled = true
 threshold_secs = 900
 
-[daemon.attention.session_growth]
-enabled = true
-switch = false
 ```
 
-`no_progress.interrupt` and `session_growth.switch` default to `false`. Set
-either to `true` to opt into that additional operation. `session_growth.switch`
-controls the fallback for legacy ratio/file-size warnings; a configured profile
-context ceiling uses its safe A6 transfer when native compaction is unavailable.
+`no_progress.interrupt` defaults to `false`. Set it to `true` to opt in.
 Reading settings emits these defaults while retaining any configured per-kind
 threshold; when a per-kind threshold is omitted, the legacy
 `attention_suspicion_secs` value continues to supply it.
@@ -1009,12 +980,19 @@ for when Swarm derives a larger window from the Store. Source-health failures
 are observed promptly. The configured `no_progress` window also bounds
 recovery for an unhealthy source ([plugin protocol](plugin-protocol.md)).
 
-`agent_lost`, `source_unhealthy`, `provider_refusal`, `session_growth`, and
+`agent_lost`, `source_unhealthy`, `provider_refusal`, and
 `repeated_command_failure` each have an `enabled` setting under
 `[daemon.attention.<kind>]`. Repeated-command detection uses three matching
 failures in one turn. Provider eligibility and budgets still follow
 [routing](#routing) and provider holds. `on_restart` governs daemon restart
 continuation independently of the `agent_lost` attention setting.
+
+Existing configs may still carry `daemon.session_growth_ratio_permille`,
+`daemon.session_file_bytes`, `daemon.attention.session_growth` or a profile's
+`context_ceiling_tokens`. The daemon ignores these settings and logs
+`config.retired_session_growth_settings_ignored` once per run when they are
+present. They can be removed from the file. Native context usage remains
+available for diagnostics and explicit chat actions.
 
 ### Observation thresholds
 
@@ -1025,8 +1003,6 @@ The observation thresholds are optional.
 heavy_wall_secs = 30
 heavy_cpu_secs = 60
 heavy_rss_bytes = 1073741824
-session_growth_ratio_permille = 800
-session_file_bytes = 67108864
 background_wake_max_wait_secs = 1800
 checkpoint_max_file_bytes = 16777216
 checkpoint_max_total_bytes = 67108864
@@ -1034,13 +1010,7 @@ checkpoint_max_total_bytes = 67108864
 
 A child-process tree whose wall time, consumed CPU or peak RSS crosses any one
 heavy threshold closes as one `activity.heavy` event (defaults: 30 s wall, 60 s CPU,
-1 GiB RSS). Session growth warns at 0.8 context occupancy or a 64 MiB native session
-file where the harness exposes a documented size source. A profile's optional
-`context_ceiling_tokens` is an independent absolute per-call context limit. The
-[session growth reaction](monitoring.md#automatic-reactions) uses a quiescent
-session boundary. After a successful commandless native continuation, a growth
-switch keeps the prior task command as its handoff anchor and includes the
-latest turn's report. `background_wake_max_wait_secs` (1 to 86,400) bounds an
+1 GiB RSS). `background_wake_max_wait_secs` (1 to 86,400) bounds an
 [automatic background-process wake](automation.md#automatic-background-process-wake).
 `checkpoint_max_file_bytes` and `checkpoint_max_total_bytes` (at most 1 GiB) bound
 [worktree checkpoints](monitoring.md#work-recorded-in-git) and apply to the next one.
@@ -1860,8 +1830,6 @@ when supplied, otherwise one hour after it was recorded. The first later
 native successful turn on the same route in that lineage ends the effect of
 the evidence. Direct Codex uses the configured account when `CODEX_HOME` is
 absent. With neither selector, the event uses the exact refusing preset.
-Growth switches check the candidate's frozen route. They can follow an account
-change on the same preset while preserving the other frozen authority fields.
 The Store applies the route check in the switch transaction. It also
 skips the presets this task already left and profiles on hold. Candidates blocked this
 way report `provider_withheld`. When selection or transactional admission refuses the
@@ -1898,8 +1866,8 @@ completed turn and names the selected preset in the handoff timeline after the
 transfer. The provider fact applies to the response on the source session.
 
 Each continuation lineage admits at most three switch reservations initiated outside an
-explicit Owner switch. This includes automatic held/lost/provider, rule and session-growth
-switches, as well as manager-routed switches. The count survives successor Agents and
+explicit Owner switch. This includes automatic held/lost/provider and rule switches,
+as well as manager-routed switches. The count survives successor Agents and
 resumed generations and does not depend on retained events. An explicit Owner switch and
 resume carry the lineage without spending this budget. A reservation charges once in the
 same Store transaction as the switch command; retry/readback and later routing or settlement

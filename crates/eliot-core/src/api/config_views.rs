@@ -464,6 +464,13 @@ pub fn section_value(parsed: &toml::Table, name: &str) -> Result<Value> {
     if name == "daemon" {
         add_attention_settings_defaults(&mut value, default_attention_suspicion_secs());
     }
+    if name == "profiles"
+        && let Some(profiles) = value.as_object_mut()
+    {
+        for profile in profiles.values_mut().filter_map(Value::as_object_mut) {
+            profile.remove("context_ceiling_tokens");
+        }
+    }
     if name == "desktop" {
         let object = value.as_object_mut().ok_or_else(|| {
             Error::new(
@@ -500,6 +507,8 @@ fn add_attention_settings_defaults(value: &mut Value, legacy_secs: i64) {
     let Some(object) = value.as_object_mut() else {
         return;
     };
+    object.remove("session_growth_ratio_permille");
+    object.remove("session_file_bytes");
     let legacy_secs = object
         .get("attention_suspicion_secs")
         .and_then(Value::as_i64)
@@ -510,6 +519,7 @@ fn add_attention_settings_defaults(value: &mut Value, legacy_secs: i64) {
     let Some(attention) = attention.as_object_mut() else {
         return;
     };
+    attention.remove("session_growth");
     for (name, timed) in [
         ("no_progress", true),
         ("no_code_progress", true),
@@ -517,7 +527,6 @@ fn add_attention_settings_defaults(value: &mut Value, legacy_secs: i64) {
         ("source_unhealthy", false),
         ("agent_lost", false),
         ("provider_refusal", false),
-        ("session_growth", false),
     ] {
         let config = attention
             .entry(name)
@@ -537,12 +546,6 @@ fn add_attention_settings_defaults(value: &mut Value, legacy_secs: i64) {
         .and_then(Value::as_object_mut)
     {
         no_progress.entry("interrupt").or_insert(Value::Bool(false));
-    }
-    if let Some(session_growth) = attention
-        .get_mut("session_growth")
-        .and_then(Value::as_object_mut)
-    {
-        session_growth.entry("switch").or_insert(Value::Bool(false));
     }
 }
 /// The desktop section a file without one reads as.

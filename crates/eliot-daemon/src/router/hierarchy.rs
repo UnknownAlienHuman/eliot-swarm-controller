@@ -119,7 +119,7 @@ fn ignored_child_snapshot_key(key: &str) -> bool {
 }
 
 /// Compare native authority across frozen same-harness profiles. Model,
-/// effort and the daemon's context ceiling can vary by approved profile.
+/// effort can vary by approved profile.
 /// After removing the ignorable keys, each
 /// side's own `profile:<name>` scope and the daemon-stamped scopes, every
 /// other key must be equal, including absent-vs-present: that covers
@@ -271,7 +271,7 @@ fn cross_harness_capacity_scopes(child: &Value, parent: &Agent) -> Result<Value>
 /// cannot widen parental authority). Owner launches are unrestricted. An
 /// Agent's child on the parent profile reuses the parent's frozen snapshot;
 /// a child on an allow-listed same-harness profile carries that profile's
-/// freshly frozen model, effort and context ceiling, and inherits the
+/// freshly frozen model and effort, and inherits the
 /// parent's credential bindings. The daemon-owned capacity scopes
 /// are stamped after the check from the inherited project. An allow-listed
 /// cross-harness profile is an explicit Owner grant of its own native policy

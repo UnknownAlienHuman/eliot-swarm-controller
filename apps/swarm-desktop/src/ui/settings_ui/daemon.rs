@@ -109,7 +109,7 @@ struct Kind {
 }
 
 /// The kinds of `docs/spec/configuration.md` (automatic attention).
-const ATTENTION: [Kind; 7] = [
+const ATTENTION: [Kind; 6] = [
     Kind {
         title: "No progress",
         sentence: "Ask a task that stops reporting progress what blocks it, and tell its manager.",
@@ -155,17 +155,6 @@ const ATTENTION: [Kind; 7] = [
         enabled: "/attention/provider_refusal/enabled",
         threshold: None,
         step: None,
-    },
-    Kind {
-        title: "Session growth",
-        sentence: "Report a session that grows near its context window.",
-        enabled: "/attention/session_growth/enabled",
-        threshold: None,
-        step: Some((
-            "/attention/session_growth/switch",
-            "Switch the model",
-            "Also hand the work to a new session when it grows too large.",
-        )),
     },
 ];
 
