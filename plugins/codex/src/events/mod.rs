@@ -1,7 +1,8 @@
 mod children;
 mod warnings;
 use self::children::{
-    ChildState, ChildThreads, spawned_item_id, spawned_parent_thread, top_level_parent_thread,
+    ChildState, ChildThreads, UnavailableChild, spawned_item_id, spawned_parent_thread,
+    top_level_parent_thread,
 };
 use crate::native_child::{
     ChildBinding, binding_from_ack, build_registration, is_admission_rejection, register_child,
@@ -292,7 +293,7 @@ struct EventProcessor {
     child_states: HashMap<String, ChildState>,
     child_buffers: HashMap<String, VecDeque<BufferedNativeFrame>>,
     child_buffer_bytes: usize,
-    child_unknown: HashSet<String>,
+    unavailable_children: HashMap<String, UnavailableChild>,
     child_early_lost: HashSet<String>,
     child_pending: HashMap<String, ChildRegistration>,
     children: ChildThreads,
@@ -514,7 +515,7 @@ impl EventProcessor {
             child_states: HashMap::new(),
             child_buffers: HashMap::new(),
             child_buffer_bytes: 0,
-            child_unknown: HashSet::new(),
+            unavailable_children: HashMap::new(),
             child_early_lost: HashSet::new(),
             child_pending: HashMap::new(),
             children: ChildThreads::default(),
