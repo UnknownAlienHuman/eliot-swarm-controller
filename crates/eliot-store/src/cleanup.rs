@@ -20,6 +20,19 @@ const ACTIVE_ARTIFACT_LIMIT: i64 = 4_096;
 /// deliberately per generation: user artifact capacity must not stop launches.
 const DAEMON_CUSTODY_LIMIT_PER_GENERATION: i64 = 512;
 const ARTIFACT_TOMBSTONE_BATCH: i64 = 128;
+const CLEANUP_SWEEP_DECISIONS: &str = "cleanup.sweep.decisions";
+
+pub(super) fn latest_cleanup_sweep_decisions(db: &Connection) -> Result<Option<(i64, i64, Value)>> {
+    let latest = db
+        .prepare_cached("SELECT seq, ts, data FROM events INDEXED BY events_kind WHERE kind=?1 ORDER BY seq DESC LIMIT 1")
+        .map_err(sql_error)?
+        .query_row([CLEANUP_SWEEP_DECISIONS], |row| Ok((row.get(0)?, row.get(1)?, row.get::<_, String>(2)?)))
+        .optional()
+        .map_err(sql_error)?;
+    latest
+        .map(|(seq, ts, data)| Ok((seq, ts, decode_json(&data)?)))
+        .transpose()
+}
 
 pub(super) const REMOVED_ARTIFACT: &str = "json_extract(a.body, '$.state') = 'removed'";
 pub(super) const CLEANUP_PLAN_AGE: &str = "json_extract(p.body, '$.created_at') <= :plan_cutoff";
@@ -173,6 +186,36 @@ impl Store {
             insert_daemon_event(&tx, now, "cleanup.automatic", "cleanup", None, None, data)?;
         commit_transaction(tx, &self.write_faulted)?;
         Ok(event)
+    }
+
+    pub fn record_cleanup_sweep_decisions(
+        &mut self,
+        total: usize,
+        entries: &[(String, i64, String)],
+        now: i64,
+    ) -> Result<Option<Event>> {
+        if total == 0
+            && latest_cleanup_sweep_decisions(&self.connection)?
+                .is_none_or(|(_, _, data)| data["total"].as_u64() == Some(0))
+        {
+            return Ok(None);
+        }
+        self.ensure_writer_healthy()?;
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(sql_error)?;
+        let event = insert_daemon_event(
+            &tx,
+            now,
+            CLEANUP_SWEEP_DECISIONS,
+            "cleanup",
+            None,
+            None,
+            json!({"total": total, "worktrees": entries}),
+        )?;
+        commit_transaction(tx, &self.write_faulted)?;
+        Ok(Some(event))
     }
 
     pub fn known_artifact_path(&self, path: &str) -> Result<Option<ArtifactView>> {

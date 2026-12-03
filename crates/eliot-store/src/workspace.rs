@@ -2629,7 +2629,14 @@ impl Store {
                     "worktree removal no longer targets its terminal workspace generation",
                 ));
             }
-            if command.command.args["cleanup_mode"].as_str() == Some("automatic") {
+            let cleanup_mode = command.command.args["cleanup_mode"].as_str();
+            if cleanup_mode == Some("automatic_early") && agent.state != AgentState::Stopped {
+                return Err(Error::new(
+                    ErrorCode::AgentNotTerminal,
+                    "early reclaim requires a stopped Agent generation",
+                ));
+            }
+            if matches!(cleanup_mode, Some("automatic" | "automatic_early")) {
                 super::child_cleanup::require_automatic_removal_tx(
                     &tx, &agent, &workspace, command_id, now,
                 )?;
