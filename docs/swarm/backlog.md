@@ -303,21 +303,27 @@ Open alongside earlier stages.
 
 Контекст: [store.md](implementation/store.md).
 
-**Цель.** Улучшать writer по измеренному ожиданию и задержке, сохраняя атомарность и ACK.
+**Цель.** Keep Task admission and progress responsive under load while preserving atomic outcomes, durable acknowledgements and recovery by the original ID.
 
-**Что появляется.** Единая операция транзакции; при доказанном выигрыше — групповая фиксация накопленных записей с результатом каждого элемента.
+Base — `63c08251b289277a878940b2080a4ed88cc8434c`, 2026-12-03.
+Open alongside earlier stages.
 
-- [ ] На одном SHA и одной машине измерить 600 секунд при 1/4/16 отправителях и с 10 настоящими агентами: ожидание writer и RPC→COMMIT p50/p99.
-- [ ] Сравнить существующую реализацию с общей транзакцией; группировать без искусственного окна, не более объявленного предела, SAVEPOINT на элемент.
-- [ ] Отдельный файл очереди/cache.db вводить лишь при измеренной причине. При p99 подтверждения ≤50 мс и ожидания writer ≤10 мс усложнение не делать, закрыть пункт объяснённым no_change.
+**Что появляется.** A measured baseline for the current writer, followed by a targeted change if a latency limit is missed.
 
-**Что удаляется.** Только измеренные дубли транзакций/глобальных блокировок после подключения безопасной замены; число мест lock не является доказательством узкого места. Перечень по текущему коду: `python3 -I docs/swarm/tools/codemap.py --stage 9`.
+- [ ] **Measure the shipped writer.** Run 600 seconds after warm-up for each of 1, 4 and 16 senders over real daemon IPC, with command admission, source batches and owner controls. Run a separate 600-second workload with 10 real managed Agents carrying Tasks through the Stage 8 flow. Measure p50/p99 from writer request to acquisition and from daemon RPC ingress to successful COMMIT by operation class. Record owner durable ACK separately and report offered load, committed throughput, refusals and unknown outcomes. Collect checkpoint and backup timing when these operations coincide with the tail. Extend the existing IPC probe only as needed to cover these boundaries.
+  Needs: the Stage 8 end-to-end Task path and its retained workload measurements.
+- [ ] **Fix the measured writer bottleneck.** Close as `no_change` if the baseline meets the latency limits and preserves the required outcomes. Otherwise change the single boundary that accounts for the miss. Move a blocking read to an existing committed snapshot if that wait drives the tail. If commit cost drives it, group only already-ready operations using the existing transaction path, the Store's batch cap and a savepoint per operation. Retain each known refusal before the outer COMMIT. After an unknown COMMIT, fence dispatch and resolve each original ID and digest before retry.
+  Needs: item 1 and a measured cause. `no_change` needs the baseline evidence only.
+- [ ] **Separate storage only for measured file contention.** Use `no_change` if the existing database meets the thresholds or the remaining miss has another cause. If contention from a named queue or cache workload still drives the miss, isolate only that workload and show that it improves the same comparison. Prefer rebuildable data. A durable queue needs same-ID readback and backup/restore coverage before it can acknowledge admission, and must preserve the atomic Store transition. Verify process interruption and restoration separately from any power-loss claim.
+  Needs: item 2's result. A storage change also needs evidence of residual contention from the proposed workload.
 
-**Критерии приёмки.** На целевой машине p99 подтверждения ≤50 мс; неизвестный COMMIT и отказ элемента сохраняют исход каждого id. Сценарии 12, 16, 22; сравнение до/после на одном baseline без подмены прототипом. Подробности сценариев — [scenarios.md](implementation/scenarios.md); проверки документации не заменяют эти наблюдения.
+**Что удаляется.** Retire only the transaction path or lock acquisition that the measured change replaces. The [Stage 9 code map](code-map.toml) identifies the relevant boundaries and callers.
 
-**Зависимости.** Этап 8, рабочий end-to-end поток и сохранённые замеры.
+**Критерии приёмки.** At the required load, RPC-to-COMMIT p99 is at most 50 ms and writer-wait p99 is at most 10 ms. Preserve revision and dependency fences, owner-control capacity and order, and post-COMMIT effect dispatch. Verify scenarios 12, 16 and 22, including lost ACK and an unresolved COMMIT. [scenarios.md](implementation/scenarios.md)
 
-**На реальной машине.** Windows владельца и Linux, фактический диск/SQLite; сбой питания отдельно от kill процесса.
+**Зависимости.** Item 1 needs the runnable Stage 8 flow. Later items use the retained baseline to decide whether a change is warranted.
+
+**На реальной машине.** Start with a private stand on the target Windows host. Test the shipped Linux image on its target storage to claim a Linux result. Record the actual Stage 8-capable build SHA, OS, disk, SQLite version and settings, seed Store and offered load. Compare the unchanged baseline and candidate SHAs on the same machine, configuration and workload for each platform.
 
 ## Этап 10. Секреты второго уровня
 
