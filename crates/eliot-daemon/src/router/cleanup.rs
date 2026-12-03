@@ -8,6 +8,7 @@ use crate::workspace_git::containment::{BranchClassification, classify_branch};
 use eliot_core::ErrorCode;
 use eliot_core::FailureOrigin;
 use eliot_core::api::*;
+use futures_util::{StreamExt as _, TryStreamExt as _};
 use std::path::{Component, Path, PathBuf};
 use tokio::time::timeout;
 
@@ -747,14 +748,42 @@ impl Router {
     }
 
     pub(super) async fn record_agent_artifacts(&self, agent: &Agent) -> Result<()> {
-        match self.backfill_agent_artifacts(agent).await? {
+        match self.backfill_agent_artifacts(agent, false).await? {
             Some((_, error)) if error.code != ErrorCode::AlreadyAbsent => Err(error),
             _ => Ok(()),
         }
     }
 
-    async fn backfill_agent_artifacts(&self, agent: &Agent) -> Result<Option<(String, Error)>> {
-        let workspace = self.inner.store.lock().await.get_workspace(&agent.id)?;
+    async fn backfill_agent_artifacts(
+        &self,
+        agent: &Agent,
+        planning: bool,
+    ) -> Result<Option<(String, Error)>> {
+        let store = self.inner.store.lock().await;
+        let workspace = store.get_workspace(&agent.id)?;
+        let worktree_recorded = if planning && let Some(workspace) = &workspace {
+            let worktree = store.known_artifact_path(&workspace.worktree_path)?;
+            if let Some(worktree) = worktree.filter(|row| {
+                row.agent == agent.id
+                    && row.generation == agent.generation
+                    && row.kind == ArtifactKind::Worktree
+                    && row.state == "registered"
+            }) && let Ok(git) = check_worktree_binding(&worktree, workspace)
+            {
+                let branch = format!("{}::refs/heads/{}", git.common, git.branch);
+                store.known_artifact_path(&branch)?.is_some_and(|row| {
+                    row.agent == agent.id
+                        && row.generation == agent.generation
+                        && row.state == "registered"
+                        && row.kind == ArtifactKind::Branch
+                })
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        drop(store);
         let mut known = Vec::new();
         let mut issue = None;
         if let Some(workspace) = workspace
@@ -764,9 +793,10 @@ impl Router {
                     && std::fs::symlink_metadata(&workspace.worktree_path).is_ok())
         {
             let path = workspace.worktree_path.clone();
-            if let Err(error) = self
-                .collect_worktree_artifacts(agent, workspace, &mut known)
-                .await
+            if !worktree_recorded
+                && let Err(error) = self
+                    .collect_worktree_artifacts(agent, workspace, &mut known)
+                    .await
             {
                 issue = Some((path, error));
             }
@@ -871,6 +901,16 @@ impl Router {
             .registered_branches(&agent.id, agent.generation)?;
         for row in retained {
             let Some(git) = row.git.clone() else { continue };
+            if planning
+                && !self
+                    .inner
+                    .store
+                    .lock()
+                    .await
+                    .cleanup_agent_quiescent(&row)?
+            {
+                continue;
+            }
             if self.require_cleanup_ownership(&row).await.is_err() {
                 continue;
             }
@@ -1731,173 +1771,186 @@ impl Router {
         )?;
         plan.inventory_issues.extend(inventory_issues);
         let artifacts_total = artifacts.len();
+        let manual_listing = !auto_cleanup && !bulk;
         let mut middle = Vec::new();
-        for artifact in artifacts {
-            let mut candidate = CleanupCandidate {
-                artifact,
-                bytes: None,
-                verdict: "keep".to_owned(),
-                reason: "agent_not_quiescent".to_owned(),
-            };
-            let ownership_root = auto_cleanup
-                && candidate.artifact.kind == ArtifactKind::Other
-                && candidate.artifact.state == "ownership_root"
-                && candidate.artifact.purpose == SWARM_ARTIFACT_ROOT_PURPOSE;
-            if candidate.artifact.state != "registered" && !ownership_root {
-                candidate.reason = candidate.artifact.state.clone();
-                middle.push(candidate);
-                continue;
-            }
-            if auto_cleanup
-                && call_deadline.saturating_duration_since(Instant::now())
-                    < CLEANUP_PLAN_MAX_PREFLIGHT
-            {
-                break;
-            }
-            if let Err(error) = self.require_cleanup_ownership(&candidate.artifact).await {
-                cleanup_plan_refusal(&mut candidate, bulk, error);
-                middle.push(candidate);
-                continue;
-            }
-            let mut retention_reason = None;
-            if let Some(retention_ms) = auto_cleanup_after_ms {
-                match self
-                    .automatic_cleanup_keep_reason(
-                        &candidate.artifact,
-                        retention_ms,
-                        now_ms(),
-                        false,
-                    )
-                    .await
+        if manual_listing {
+            let waves = artifacts_total.div_ceil(CLEANUP_BACKFILL_BATCH).max(1) as u32;
+            let per_item = (call_deadline.saturating_duration_since(Instant::now()) / waves)
+                .min(CLEANUP_PLAN_MAX_PREFLIGHT);
+            middle = futures_util::stream::iter(artifacts)
+                .map(|artifact| self.classify_manual_cleanup(artifact, principal, per_item))
+                .buffered(CLEANUP_BACKFILL_BATCH)
+                .try_collect()
+                .await?;
+        } else {
+            for artifact in artifacts {
+                let mut candidate = CleanupCandidate {
+                    artifact,
+                    bytes: None,
+                    verdict: "keep".to_owned(),
+                    reason: "agent_not_quiescent".to_owned(),
+                };
+                let ownership_root = auto_cleanup
+                    && candidate.artifact.kind == ArtifactKind::Other
+                    && candidate.artifact.state == "ownership_root"
+                    && candidate.artifact.purpose == SWARM_ARTIFACT_ROOT_PURPOSE;
+                if candidate.artifact.state != "registered" && !ownership_root {
+                    candidate.reason = candidate.artifact.state.clone();
+                    middle.push(candidate);
+                    continue;
+                }
+                if auto_cleanup
+                    && call_deadline.saturating_duration_since(Instant::now())
+                        < CLEANUP_PLAN_MAX_PREFLIGHT
                 {
-                    Ok(Some(reason)) => {
-                        if auto_cleanup
-                            && candidate.artifact.kind == ArtifactKind::Worktree
-                            && reason == ErrorCode::RetentionAge
-                        {
-                            // Classify age-ineligible worktrees too, so dirty
-                            // and unmerged work remains visible with its size.
-                            retention_reason = Some(reason);
-                        } else {
-                            candidate.reason = reason.as_str().to_owned();
+                    break;
+                }
+                if let Err(error) = self.require_cleanup_ownership(&candidate.artifact).await {
+                    cleanup_plan_refusal(&mut candidate, bulk, error);
+                    middle.push(candidate);
+                    continue;
+                }
+                let mut retention_reason = None;
+                if let Some(retention_ms) = auto_cleanup_after_ms {
+                    match self
+                        .automatic_cleanup_keep_reason(
+                            &candidate.artifact,
+                            retention_ms,
+                            now_ms(),
+                            false,
+                        )
+                        .await
+                    {
+                        Ok(Some(reason)) => {
+                            if auto_cleanup
+                                && candidate.artifact.kind == ArtifactKind::Worktree
+                                && reason == ErrorCode::RetentionAge
+                            {
+                                // Classify age-ineligible worktrees too, so dirty
+                                // and unmerged work remains visible with its size.
+                                retention_reason = Some(reason);
+                            } else {
+                                candidate.reason = reason.as_str().to_owned();
+                                middle.push(candidate);
+                                continue;
+                            }
+                        }
+                        Err(error) => {
+                            candidate.reason = error.code.as_str().to_owned();
                             middle.push(candidate);
                             continue;
                         }
+                        Ok(None) => {}
                     }
-                    Err(error) => {
-                        candidate.reason = error.code.as_str().to_owned();
+                }
+                if auto_cleanup
+                    && matches!(
+                        candidate.artifact.kind,
+                        ArtifactKind::Branch | ArtifactKind::NativeSession
+                    )
+                {
+                    candidate.reason = "manual_only".to_owned();
+                    middle.push(candidate);
+                    continue;
+                }
+                if candidate.artifact.kind == ArtifactKind::Worktree {
+                    if call_deadline.saturating_duration_since(tokio::time::Instant::now())
+                        < CLEANUP_PLAN_MAX_PREFLIGHT
+                    {
+                        break;
+                    }
+                    self.classify_worktree(
+                        &mut candidate,
+                        auto_cleanup,
+                        !matches!(principal, Principal::Owner),
+                        !auto_cleanup,
+                        true,
+                    )
+                    .await;
+                    if bulk && cleanup_operation_failed(&candidate.reason) {
+                        candidate.verdict = "failed".to_owned();
+                    }
+                    if candidate.verdict == "safe"
+                        && let Some(reason) = retention_reason
+                    {
+                        candidate.verdict = "keep".to_owned();
+                        candidate.reason = reason.as_str().to_owned();
+                        candidate.bytes = self.cleanup_worktree_bytes(&candidate.artifact).await;
+                    }
+                } else if candidate.artifact.kind == ArtifactKind::Branch {
+                    let Some(git) = candidate.artifact.git.clone() else {
+                        candidate.reason = "source_integrity".to_owned();
+                        if bulk {
+                            candidate.verdict = "failed".to_owned();
+                        }
+                        middle.push(candidate);
+                        continue;
+                    };
+                    if call_deadline.saturating_duration_since(tokio::time::Instant::now())
+                        < CLEANUP_PLAN_MAX_PREFLIGHT
+                    {
+                        break;
+                    }
+                    if !self.cleanup_plan_agent_gate(&mut candidate, bulk).await? {
                         middle.push(candidate);
                         continue;
                     }
-                    Ok(None) => {}
-                }
-            }
-            if auto_cleanup
-                && matches!(
-                    candidate.artifact.kind,
-                    ArtifactKind::Branch | ArtifactKind::NativeSession
-                )
-            {
-                candidate.reason = "manual_only".to_owned();
-                middle.push(candidate);
-                continue;
-            }
-            if candidate.artifact.kind == ArtifactKind::Worktree {
-                if call_deadline.saturating_duration_since(tokio::time::Instant::now())
-                    < CLEANUP_PLAN_MAX_PREFLIGHT
-                {
-                    break;
-                }
-                self.classify_worktree(
-                    &mut candidate,
-                    auto_cleanup,
-                    !matches!(principal, Principal::Owner),
-                    !auto_cleanup,
-                )
-                .await;
-                if bulk && cleanup_operation_failed(&candidate.reason) {
-                    candidate.verdict = "failed".to_owned();
-                }
-                if candidate.verdict == "safe"
-                    && let Some(reason) = retention_reason
-                {
-                    candidate.verdict = "keep".to_owned();
-                    candidate.reason = reason.as_str().to_owned();
-                    candidate.bytes = self.cleanup_worktree_bytes(&candidate.artifact).await;
-                }
-            } else if candidate.artifact.kind == ArtifactKind::Branch {
-                let Some(git) = candidate.artifact.git.clone() else {
-                    candidate.reason = "source_integrity".to_owned();
-                    if bulk {
-                        candidate.verdict = "failed".to_owned();
-                    }
-                    middle.push(candidate);
-                    continue;
-                };
-                if call_deadline.saturating_duration_since(tokio::time::Instant::now())
-                    < CLEANUP_PLAN_MAX_PREFLIGHT
-                {
-                    break;
-                }
-                if !self.cleanup_plan_agent_gate(&mut candidate, bulk).await? {
-                    middle.push(candidate);
-                    continue;
-                }
-                match self
-                    .cleanup_branch_tip(
-                        &candidate.artifact,
-                        &git,
-                        Instant::now() + CLEANUP_PLAN_MAX_PREFLIGHT,
-                    )
-                    .await
-                {
-                    Ok(tip) => {
-                        candidate.artifact.identity = tip;
-                        candidate.verdict = "safe".to_owned();
-                        candidate.reason = "local_branch_retirement".to_owned();
-                        candidate.bytes = Some(0);
-                    }
-                    Err(error) => cleanup_plan_refusal(&mut candidate, bulk, error),
-                }
-            } else if candidate.artifact.kind == ArtifactKind::NativeSession {
-                if self.cleanup_plan_agent_gate(&mut candidate, bulk).await? {
-                    candidate.verdict = "safe".to_owned();
-                    candidate.reason = "native_archive_pending".to_owned();
-                    candidate.bytes = None;
-                }
-            } else if self.cleanup_plan_agent_gate(&mut candidate, bulk).await? {
-                if call_deadline.saturating_duration_since(tokio::time::Instant::now())
-                    < CLEANUP_PLAN_MAX_PREFLIGHT
-                {
-                    break;
-                }
-                let scan_budget = if bulk {
-                    Duration::from_secs(120)
-                } else {
-                    call_deadline.saturating_duration_since(Instant::now())
-                };
-                match self
-                    .cleanup_preflight(&candidate.artifact, scan_budget)
-                    .await
-                {
-                    Ok((bytes, absent)) => {
-                        candidate.verdict = "safe".to_owned();
-                        candidate.reason = if absent {
-                            "already_absent"
-                        } else if ownership_root {
-                            "terminal_owned_artifact_root"
-                        } else if is_stand_artifact(&candidate.artifact) {
-                            "expired_stand"
-                        } else {
-                            "terminal_owned_artifact"
+                    match self
+                        .cleanup_branch_tip(
+                            &candidate.artifact,
+                            &git,
+                            Instant::now() + CLEANUP_PLAN_MAX_PREFLIGHT,
+                        )
+                        .await
+                    {
+                        Ok(tip) => {
+                            candidate.artifact.identity = tip;
+                            candidate.verdict = "safe".to_owned();
+                            candidate.reason = "local_branch_retirement".to_owned();
+                            candidate.bytes = Some(0);
                         }
-                        .to_owned();
-                        candidate.bytes = Some(bytes);
+                        Err(error) => cleanup_plan_refusal(&mut candidate, bulk, error),
                     }
-                    Err(error) => cleanup_plan_refusal(&mut candidate, bulk, error),
+                } else if candidate.artifact.kind == ArtifactKind::NativeSession {
+                    if self.cleanup_plan_agent_gate(&mut candidate, bulk).await? {
+                        candidate.verdict = "safe".to_owned();
+                        candidate.reason = "native_archive_pending".to_owned();
+                        candidate.bytes = None;
+                    }
+                } else if self.cleanup_plan_agent_gate(&mut candidate, bulk).await? {
+                    if call_deadline.saturating_duration_since(tokio::time::Instant::now())
+                        < CLEANUP_PLAN_MAX_PREFLIGHT
+                    {
+                        break;
+                    }
+                    let scan_budget = if bulk {
+                        Duration::from_secs(120)
+                    } else {
+                        call_deadline.saturating_duration_since(Instant::now())
+                    };
+                    match self
+                        .cleanup_preflight(&candidate.artifact, scan_budget)
+                        .await
+                    {
+                        Ok((bytes, absent)) => {
+                            candidate.verdict = "safe".to_owned();
+                            candidate.reason = if absent {
+                                "already_absent"
+                            } else if ownership_root {
+                                "terminal_owned_artifact_root"
+                            } else if is_stand_artifact(&candidate.artifact) {
+                                "expired_stand"
+                            } else {
+                                "terminal_owned_artifact"
+                            }
+                            .to_owned();
+                            candidate.bytes = Some(bytes);
+                        }
+                        Err(error) => cleanup_plan_refusal(&mut candidate, bulk, error),
+                    }
                 }
+                middle.push(candidate);
             }
-            middle.push(candidate);
         }
         let middle_len = middle.len();
         let (items, safe_shown, kept_shown) =
@@ -1910,6 +1963,12 @@ impl Router {
             || middle_len < artifacts_total
             || page.safe_skipped + safe_shown < safe_total
             || page.kept_skipped + kept_shown < kept_total;
+        let listing = manual_listing.then(|| {
+            format!(
+                "{binding}:{snapshot_seq}:{}",
+                regs_revision.as_deref().unwrap_or_default()
+            )
+        });
         if plan.truncated {
             // The next page resumes after the last shown artifact inside the
             // same ledger snapshot, skipping the project rows already
@@ -1952,13 +2011,87 @@ impl Router {
             !plan.items.is_empty() || !plan.truncated
         };
         if retain_plan {
-            self.inner
-                .store
-                .lock()
-                .await
-                .retain_cleanup_plan(&name, &plan, now_ms())?;
+            self.inner.store.lock().await.retain_cleanup_plan_page(
+                &name,
+                &plan,
+                listing.as_deref(),
+                now_ms(),
+            )?;
         }
         Ok(plan)
+    }
+
+    async fn classify_manual_cleanup(
+        &self,
+        artifact: ArtifactView,
+        principal: &Principal,
+        budget: Duration,
+    ) -> Result<CleanupCandidate> {
+        let mut candidate = CleanupCandidate {
+            artifact,
+            bytes: None,
+            verdict: "keep".to_owned(),
+            reason: "agent_not_quiescent".to_owned(),
+        };
+        if candidate.artifact.state != "registered" {
+            candidate.reason.clone_from(&candidate.artifact.state);
+            return Ok(candidate);
+        }
+        if !self.cleanup_plan_agent_gate(&mut candidate, false).await? {
+            return Ok(candidate);
+        }
+        let classify = async {
+            self.require_cleanup_ownership(&candidate.artifact).await?;
+            match candidate.artifact.kind {
+                ArtifactKind::Worktree => {
+                    self.classify_worktree(
+                        &mut candidate,
+                        false,
+                        !matches!(principal, Principal::Owner),
+                        true,
+                        false,
+                    )
+                    .await;
+                }
+                ArtifactKind::Branch => {
+                    let git = candidate.artifact.git.as_ref().ok_or_else(|| {
+                        Error::new(ErrorCode::SourceIntegrity, "branch Git binding absent")
+                    })?;
+                    candidate.artifact.identity = self
+                        .cleanup_branch_tip(&candidate.artifact, git, Instant::now() + budget)
+                        .await?;
+                    candidate.verdict = "safe".to_owned();
+                    candidate.reason = "local_branch_retirement".to_owned();
+                    candidate.bytes = Some(0);
+                }
+                ArtifactKind::NativeSession => {
+                    candidate.verdict = "safe".to_owned();
+                    candidate.reason = "native_archive_pending".to_owned();
+                }
+                _ => {
+                    let (bytes, absent) = self
+                        .cleanup_preflight_inner(&candidate.artifact, None)
+                        .await?;
+                    candidate.verdict = "safe".to_owned();
+                    candidate.reason = if absent {
+                        "already_absent"
+                    } else if is_stand_artifact(&candidate.artifact) {
+                        "expired_stand"
+                    } else {
+                        "terminal_owned_artifact"
+                    }
+                    .to_owned();
+                    candidate.bytes = absent.then_some(bytes);
+                }
+            }
+            Ok(())
+        };
+        match timeout(budget, classify).await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => cleanup_plan_refusal(&mut candidate, false, error),
+            Err(_) => candidate.reason = ErrorCode::InventoryTimeout.as_str().to_owned(),
+        }
+        Ok(candidate)
     }
 
     async fn cleanup_plan_agent_gate(
@@ -2025,7 +2158,7 @@ impl Router {
                 futures_util::future::join_all(eligible.into_iter().map(|agent| async move {
                     (
                         agent,
-                        timeout_at(deadline, self.backfill_agent_artifacts(agent)).await,
+                        timeout_at(deadline, self.backfill_agent_artifacts(agent, true)).await,
                     )
                 }))
                 .await;
@@ -2069,6 +2202,7 @@ impl Router {
         automatic: bool,
         manager: bool,
         observe_missing: bool,
+        measure: bool,
     ) {
         let require_merged = automatic || manager;
         if candidate.artifact.state != "registered" {
@@ -2091,7 +2225,9 @@ impl Router {
                         .await
                 {
                     candidate.reason = error.code.as_str().to_owned();
-                    candidate.bytes = self.cleanup_worktree_bytes(&candidate.artifact).await;
+                    if measure {
+                        candidate.bytes = self.cleanup_worktree_bytes(&candidate.artifact).await;
+                    }
                     return;
                 }
                 if let Some(git) = candidate.artifact.git.as_mut() {
@@ -2110,7 +2246,9 @@ impl Router {
                 } else {
                     error.code.as_str().to_owned()
                 };
-                candidate.bytes = self.cleanup_worktree_bytes(&candidate.artifact).await;
+                if measure {
+                    candidate.bytes = self.cleanup_worktree_bytes(&candidate.artifact).await;
+                }
             }
         }
     }
@@ -2600,6 +2738,15 @@ impl Router {
         artifact: &ArtifactView,
         scan_budget: Duration,
     ) -> Result<(u64, bool)> {
+        self.cleanup_preflight_inner(artifact, Some(scan_budget))
+            .await
+    }
+
+    async fn cleanup_preflight_inner(
+        &self,
+        artifact: &ArtifactView,
+        scan_budget: Option<Duration>,
+    ) -> Result<(u64, bool)> {
         let owned_path = self.require_cleanup_ownership(artifact).await?;
         if artifact.kind == ArtifactKind::NativeSession {
             // The archive itself runs at apply through the harness native
@@ -2657,12 +2804,36 @@ impl Router {
                 &self.inner.data_root,
                 owned_path.path(),
                 &artifact.identity,
+                scan_budget.is_some(),
             )
             .await
             .map(|bytes| (bytes, false));
         }
         #[cfg(windows)]
         {
+            let Some(scan_budget) = scan_budget else {
+                if directory_identity(owned_path.path())? != artifact.identity {
+                    return Err(Error::new(
+                        ErrorCode::IdentityChanged,
+                        "artifact directory was substituted",
+                    ));
+                }
+                if artifact.is_owned_cleanup_child()
+                    && self
+                        .inner
+                        .store
+                        .lock()
+                        .await
+                        .cleanup_root_has_descendants(artifact)?
+                {
+                    return Err(Error::new(
+                        ErrorCode::ArtifactRootHasDescendants,
+                        "owned artifact root still has retained descendants",
+                    ));
+                }
+                // Apply still opens and verifies the full tree before removing it.
+                return Ok((0, false));
+            };
             let tree =
                 open_cleanup_tree(owned_path, scan_budget, is_cargo_target_artifact(artifact))
                     .await?;
@@ -4181,7 +4352,7 @@ impl Router {
             return candidate;
         }
         if candidate.artifact.kind == ArtifactKind::Worktree {
-            self.classify_worktree(&mut candidate, false, false, true)
+            self.classify_worktree(&mut candidate, false, false, true, true)
                 .await;
             return candidate;
         }

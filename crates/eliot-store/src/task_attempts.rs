@@ -550,12 +550,11 @@ mod runtime {
           WHERE (?3 IS NULL OR i.task_id=?3)
           AND i.task_id NOT IN (SELECT value FROM json_each(?2)) AND (
             i.state='planned' AND (i.kind='stop' OR
-              (i.kind='start' AND a.status='starting' AND t.current_attempt_id=i.attempt_id AND (
-                (a.role='executor' AND t.status IN ('claimed','running'))
-                OR (a.role='analyst' AND t.status='held' AND t.held_reason='analysis')
-                OR (a.role='manager' AND t.status='held' AND t.held_reason='children')
-                OR (a.role='reviewer' AND t.status='review')
-              )))
+              (i.kind='start' AND a.status='starting' AND t.current_attempt_id=a.attempt_id AND (
+                 (a.role='executor' AND t.status IN ('claimed','running'))
+                 OR (a.role='analyst' AND t.status='held' AND t.held_reason='analysis')
+                 OR (a.role='manager' AND t.status='held' AND t.held_reason='children')
+                 OR (a.role='reviewer' AND t.status='review'))))
             OR (i.kind='stop' AND i.state IN ('sending','unknown') AND
                 (i.op_id GLOB 'result-park-*' OR i.op_id GLOB 'detector-park-*' OR i.op_id GLOB 'verdict-stop-*' OR
                  (a.role='manager' AND i.op_id=t.plan_pending_id) OR

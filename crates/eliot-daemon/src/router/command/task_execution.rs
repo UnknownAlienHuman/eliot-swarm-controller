@@ -5,7 +5,7 @@ use crate::router::Router;
 use crate::router::plugin_host::{TaskAttemptRuntime, TaskRuntimeState};
 use eliot_core::api::{
     HarnessCapabilities, RouteDefinition, RouteQualificationBinding, RouteQualificationStatus,
-    RouteQualifyRequest, TaskManagerStartRequest, TaskManagerStartResponse,
+    RouteQualifyRequest, TaskManagerStartRequest, TaskManagerStartResponse, TaskStatus,
 };
 use eliot_core::{
     AcceptedRouteBinding, AttemptRole, ClaimBlocker, ClaimBlockerReason, CommandScope, Error,
@@ -171,20 +171,10 @@ impl Router {
                             let check_shutdown = shutdown.clone();
                             let worker = workers.spawn(async move {
                                 match work {
-                                    TaskDispatch::Runtime(scope) => {
-                                        let intent = {
-                                            let store = router.inner.store.lock().await;
-                                            store.ensure_task_control_durable()?;
-                                            store.task_runtime_intent(&scope)?
-                                        };
-                                        if let Some(intent) = intent {
-                                            router.dispatch_task_intent(intent).await?;
-                                        }
-                                    }
-                                    TaskDispatch::Result(task) => router.drive_task_result(&task, check_shutdown).await?,
-                                    TaskDispatch::Steer(steer) => router.dispatch_task_detector_steer(&steer).await?,
+                                    TaskDispatch::Runtime(scope) => router.dispatch_task_intent(&scope).await,
+                                    TaskDispatch::Result(task) => router.drive_task_result(&task, check_shutdown).await,
+                                    TaskDispatch::Steer(steer) => router.dispatch_task_detector_steer(&steer).await,
                                 }
-                                Ok(())
                             });
                             dispatches.insert(worker.id(), dispatch);
                         }
@@ -264,6 +254,14 @@ impl Router {
     ) -> Result<Option<TaskDispatch>> {
         {
             let mut store = self.inner.store.lock().await;
+            if let Err(error) = store.ensure_task_control_durable() {
+                if let Some(scope) = store.next_task_runtime_intent(task_id, now_ms())?
+                    && emergency_task_stop(&store, &scope)?.is_some()
+                {
+                    return Ok(can_dispatch.then_some(TaskDispatch::Runtime(scope)));
+                }
+                return Err(error);
+            }
             let events = store.advance_task_budget(task_id, now_ms())?;
             self.publish_locked(&events);
             let events = store.apply_drained_task_plan(task_id, now_ms())?;
@@ -569,7 +567,22 @@ impl Router {
         Ok(())
     }
 
-    async fn dispatch_task_intent(&self, intent: TaskRuntimeIntent) -> Result<()> {
+    async fn dispatch_task_intent(&self, scope: &CommandScope) -> Result<()> {
+        let (intent, journal_pending) = {
+            let store = self.inner.store.lock().await;
+            match store.ensure_task_control_durable() {
+                Ok(()) => {
+                    let Some(intent) = store.task_runtime_intent(scope)? else {
+                        return Ok(());
+                    };
+                    (intent, false)
+                }
+                Err(error) => {
+                    let intent = emergency_task_stop(&store, scope)?.ok_or(error)?;
+                    (intent, true)
+                }
+            }
+        };
         match intent.intent_kind {
             TaskIntentKind::Start if intent.recovery_deferred => {
                 if let Err(error) = self.reconcile_task_start(&intent).await {
@@ -599,7 +612,8 @@ impl Router {
                 self.recover_task_start(&start).await
             }
             TaskIntentKind::Stop => {
-                if let Some(workspace) = &intent.workspace
+                if !journal_pending
+                    && let Some(workspace) = &intent.workspace
                     && let Err(error) = self
                         .inner
                         .workspaces
@@ -1557,6 +1571,34 @@ impl Router {
         }
         Ok(binding)
     }
+}
+
+fn emergency_task_stop(
+    store: &eliot_store::Store,
+    scope: &CommandScope,
+) -> Result<Option<TaskRuntimeIntent>> {
+    if store.is_write_faulted() {
+        return Ok(None);
+    }
+    let Some(intent) = store.task_runtime_intent(scope)? else {
+        return Ok(None);
+    };
+    if intent.intent_kind != TaskIntentKind::Stop
+        || intent.recovery_start.is_some()
+        || intent.process_identity.is_none()
+    {
+        return Ok(None);
+    }
+    // Only an explicit Owner cancellation can move a Task to Cancelled.
+    // The exemption follows the cancelled Task's current Attempt.
+    let (task, _) = store.task_definition(&scope.task)?;
+    if task.status != TaskStatus::Cancelled {
+        return Ok(None);
+    }
+    let (current, _) = store.task_execution_projection(&scope.task)?;
+    Ok(current
+        .is_some_and(|attempt| scope.validate_owner(&attempt).is_ok())
+        .then_some(intent))
 }
 
 fn accepted_task_route(

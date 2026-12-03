@@ -715,6 +715,29 @@ pub struct HarnessDoctorResponse {
     pub owner_rules_check_unavailable: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_checks: Option<ProjectCheckConfiguration>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder_compatibility: Option<FolderCompatibility>,
+}
+
+/// Definition-level preflight for the folder Task switch.
+#[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum FolderCompatibility {
+    Available {
+        definitions: Vec<FolderDefinitionCompatibility>,
+    },
+    Unavailable {
+        reason: String,
+    },
+}
+
+#[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FolderDefinitionCompatibility {
+    pub key: String,
+    pub timer: String,
+    pub enabled: bool,
+    pub mappings: Vec<String>,
+    pub blockers: Vec<String>,
 }
 
 /// Coverage of configured project checks, independently of launch or run history.

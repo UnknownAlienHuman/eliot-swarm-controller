@@ -950,6 +950,10 @@ pub enum TaskResult {
         tree: String,
         commit: String,
         workflow_rev: i64,
+        /// The full required set. An empty list is distinct from legacy evidence.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        check_run_ids: Option<Vec<String>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         check_run_id: Option<String>,
     },
     Report {
