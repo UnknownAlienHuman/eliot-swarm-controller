@@ -400,7 +400,7 @@ pub use task_attempts::{
     TaskAnalysisAdmission, TaskAnalysisRoute, TaskClaimBlockerTransition, TaskClaimCandidate,
     TaskClaimInput, TaskClaimOutcome, TaskDetectorSteer, TaskDispatchState, TaskIntentKind,
     TaskIntentWork, TaskRuntimeIntent, TaskStopProof, TaskTurnCapture, TaskWorkspaceCustody,
-    TaskWorkspaceCustodyRow,
+    TaskWorkspaceCustodyRow, TaskWorkspaceHandoff,
 };
 pub use task_integration::{
     IntegrationOutcome, IntegrationPhase, IntegrationRebuildInput, TaskIntegrationStep,

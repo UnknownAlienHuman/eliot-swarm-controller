@@ -925,7 +925,14 @@ pub(crate) fn task_scope_workspace_on(
         )
         .optional())
     .flatten();
-    decode(&raw.ok_or_else(|| Error::new(ErrorCode::Unavailable, "Task Workspace is unavailable"))?)
+    let stored: super::task_attempts::StoredTaskWorkspace = decode(
+        &raw.ok_or_else(|| Error::new(ErrorCode::Unavailable, "Task Workspace is unavailable"))?,
+    )?;
+    let mut preparation = stored.preparation;
+    if let Some(handoff) = stored.handoff {
+        preparation.base_oid = handoff.comparison_base;
+    }
+    Ok(preparation)
 }
 
 fn read_submission(conn: &Connection, task: &str) -> Result<Option<TaskDoneSubmission>> {
