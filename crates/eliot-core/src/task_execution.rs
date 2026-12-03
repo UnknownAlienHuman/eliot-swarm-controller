@@ -542,6 +542,7 @@ pub enum TaskResultTransition {
     NoChange,
     MissingChange,
     Report { review: bool },
+    ReportOwnerGate,
     Unavailable,
 }
 
@@ -559,6 +560,8 @@ pub enum TaskCheckTransition {
 pub struct TaskCheckContinuation {
     pub op_id: String,
     pub text: String,
+    #[serde(default)]
+    pub wait_for_budget: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, JsonSchema, Serialize, Deserialize)]
@@ -727,6 +730,7 @@ lifecycle_rules! {
         RESULT_MISSING_BUDGET: [Running] "result_change" ["false_done_budget"] => Some(TaskStatus::Held), "budget";
         RESULT_REPORT_REVIEW: [Running] "result_report" ["review_required"] => Some(TaskStatus::Review);
         RESULT_REPORT_DONE: [Running] "result_report" ["review_disabled"] => Some(TaskStatus::Done);
+        RESULT_REPORT_GATE: [Running] "report_acceptance_wait" ["owner_gate"] => Some(TaskStatus::Held), "gate";
         RESULT_UNAVAILABLE: [Running] "result_unavailable" ["unreadable_subject"] => Some(TaskStatus::Held), "infra";
         CHECK_GREEN_QUEUE: [Checking] "checks_green" ["review_disabled"] => Some(TaskStatus::Queued);
         CHECK_GREEN_REVIEW: [Checking] "checks_green" ["review_required"] => Some(TaskStatus::Review);
@@ -835,6 +839,7 @@ pub fn reduce_task_execution(
                 TaskResultTransition::Change | TaskResultTransition::NoChange => RESULT_CHANGE,
                 TaskResultTransition::Report { review: true } => RESULT_REPORT_REVIEW,
                 TaskResultTransition::Report { review: false } => RESULT_REPORT_DONE,
+                TaskResultTransition::ReportOwnerGate => RESULT_REPORT_GATE,
                 TaskResultTransition::Unavailable => RESULT_UNAVAILABLE,
                 TaskResultTransition::MissingChange => {
                     state.false_done = state.false_done.saturating_add(1);
@@ -980,6 +985,7 @@ pub fn reduce_task_execution(
                 };
                 CLAIM.apply_task(&mut state)?;
                 state.r#gen = claim.next_gen;
+                state.false_done = 0;
                 state.attempts_left -= 1;
                 state.current_attempt = Some(attempt);
                 facts.push(TaskExecutionFact::Claimed {
@@ -1995,7 +2001,14 @@ fn check_continuation(
             "result continuation requires a spent Attempt",
         ));
     }
-    ATTEMPT_RESULT_RESUME.apply(&mut attempt.status)?;
+    if !ATTEMPT_RESULT_RESUME.applies(attempt.status) {
+        return Err(invalid_transition(
+            "result continuation requires a parked Attempt",
+        ));
+    }
+    if !continuation.wait_for_budget {
+        ATTEMPT_RESULT_RESUME.apply(&mut attempt.status)?;
+    }
     Ok(TaskExecutionIntent::Continue {
         scope: stop_scope(attempt, continuation.op_id.clone())?,
         text: continuation.text.clone(),

@@ -44,7 +44,6 @@ take = "Share typed Task startup parameters and revision acknowledgments alongsi
 why = "A scoped startup can record native session custody before sending the first Task business input."
 src = "checked"
 edits = [
-  { stage = 3, what = "Bind the native turn request to its Store-admitted wall deadline.", symbols = ["TaskAttemptInitialSendParams"] },
   { stage = 3, what = "Deliver the revision-bound Task credential and data directory binding in the private startup frame.", symbols = ["TaskAttemptStartParams"] },
   { stage = 6, what = "Freeze profile and scoped identity in the typed launch/resume payload, preserving Task startup and revision-ACK compatibility.", refs = ["crates/eliot-core/src/agent_start.rs:12", "crates/eliot-core/src/agent_start.rs:54", "crates/eliot-core/src/agent_start.rs:79", "crates/eliot-core/src/agent_start.rs:100", "crates/eliot-core/src/agent_start.rs:121", "crates/eliot-daemon/src/plugin_host/host/task_runtime.rs:431"] },
 ]
