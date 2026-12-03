@@ -20,6 +20,8 @@ pub struct TaskAttemptStartParams {
     pub task_data_scope: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub native_session: Option<TaskNativeSession>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_hook_surface: Option<crate::api::definitions::TaskHookSurface>,
 }
 
 impl TaskAttemptStartParams {

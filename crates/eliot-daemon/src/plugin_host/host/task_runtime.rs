@@ -808,6 +808,7 @@ impl PluginHost {
             task_data_root: self.state.data_root.to_string_lossy().into_owned(),
             task_data_scope: eliot_client::identity_data_scope(&self.state.data_root),
             native_session: request.resume_session.clone(),
+            task_hook_surface: request.qualification.task_hook_surface(),
         };
         let native = self
             .retained_task_plugin(&request.scope)?
