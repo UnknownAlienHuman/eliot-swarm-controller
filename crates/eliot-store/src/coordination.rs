@@ -405,6 +405,23 @@ const DELIVERY_COLUMNS: &str = "m.delivery_id,
     m.admitted_at, m.presented_at, m.presentation_command, m.read_at";
 
 impl Store {
+    pub fn record_daemon_restart_failure(
+        &mut self,
+        incident: ulid::Ulid,
+        wait: &eliot_core::api::OwnerWait,
+        occurred_at: i64,
+    ) -> Result<()> {
+        let subject = format!("daemon-restart:{incident}");
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(sql_error)?;
+        if owner_wait_delivery_on(&tx, &subject)?.is_none() {
+            sync_owner_wait_tx(&tx, &subject, Some(wait), occurred_at)?;
+        }
+        commit_transaction(tx, &self.write_faulted)
+    }
+
     pub fn sync_runtime_custody_wait(
         &mut self,
         scope: &eliot_core::ExecutionScope,

@@ -21,7 +21,7 @@
 
 - Уведомление только сообщает; авторизация и изменение состояния требуют отдельной команды владельца.
 - Каждый текст проходит SecretScan/redaction до отправки. Ошибка redaction не даёт отправить тело.
-- For a channel attached to an Envelope, commit the Envelope before sending its signal. Service failure evidence is owned by the OS manager while the daemon is down. A bounded redacted offline signal may report confirmed restart exhaustion. After recovery, import the stable crash identity into one owner Envelope. Today's marker writer and startup status readback are the sources to extend.
+- For a channel attached to an Envelope, commit the Envelope before sending its signal. The service manager or container supervisor records restart exhaustion while the daemon is down. `swarm status` reads the bounded record with the reason and recovery action. Startup imports the stable crash identity into one owner Envelope, then retires the pending record.
 - Никакой канал не обязан иметь доступ к живому демону, чтобы ОС сохранить crash record; создание Envelope и inbox Delivery происходит после восстановления Store.
 - Системный сигнал и внешние каналы необязательны. Их секреты хранятся только при включённом канале; локальный режим может работать без отдельного почтового или мессенджерного аккаунта.
 - Если внешний канал включён, его credential используется только каналом и не копируется агенту. В локальном режиме под одной ОС-учёткой это не защита от произвольного кода того же владельца.
@@ -43,4 +43,4 @@
 
 **Этапы.** Сбой демона квалифицируется на [этапе 6: Runtime агента и служба ОС](../../backlog.md#этап-6-runtime-агента-и-служба-ос); облачный orphan связан с [этапом 11](../../backlog.md#этап-11-облако-и-удалённый-mcp).
 
-**Донор:** сверить crash record, возврат panic evidence и текущие системные service hooks: crates/eliot-daemon/src/crash.rs; платформенные конфигурации Linux/Windows. macOS/launchd не является текущей заявленной возможностью. Stage 6 source anchors at the opening base are `crates/eliot-daemon/src/crash.rs:191`, `crates/eliot-daemon/src/daemon.rs:557`, `crates/eliot/src/cli/autostart/linux.rs:290`, `crates/eliot/src/cli/autostart/windows.rs:112`.
+**Донор:** сверить crash record, возврат panic evidence и текущие системные service hooks: crates/eliot-daemon/src/crash.rs; платформенные конфигурации Linux/Windows. macOS/launchd не является текущей заявленной возможностью. Stage 6 source anchors at the opening base are `crates/eliot-daemon/src/crash.rs:191`, `crates/eliot-daemon/src/daemon.rs:557`, `crates/eliot/src/cli/autostart/linux.rs:290`, `crates/eliot/src/cli/autostart/windows.rs:112`. Offline status, startup import and Store admission are at `crates/eliot/src/cli/daemon.rs:440`, `crates/eliot-daemon/src/crash.rs:286` and `crates/eliot-store/src/coordination.rs:408`.

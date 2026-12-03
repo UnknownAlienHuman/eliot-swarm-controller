@@ -1,0 +1,239 @@
+//! Observations from the bounded, continue-only Task hooks on Codex 0.172.0.
+//!
+//! App-server owns the command deadline and the native reply. Its authenticated
+//! child transport carries completed-hook metadata to the Task Runtime.
+
+use std::time::Duration;
+
+use eliot_core::api::TaskHookSurface;
+use serde_json::{Map, Value, json};
+use tokio::time::Instant;
+
+use crate::native::NativeClient;
+
+const SOURCE: &str = r"C:\<session-flags>\config.toml";
+const COMMAND: &str = "exit 0";
+const TIMEOUT_SECS: u64 = 2;
+const MAX_OBSERVATIONS: usize = 16;
+
+struct Hook {
+    config_name: &'static str,
+    event_name: &'static str,
+    key_event: &'static str,
+    hash: &'static str,
+}
+
+// hashes and keys come from native hooks/list on the tagged Windows build.
+// Trust only these fixed declarations. See the tag's hook_hash and hook_key.
+const HOOKS: [Hook; 2] = [
+    Hook {
+        config_name: "Stop",
+        event_name: "stop",
+        key_event: "stop",
+        hash: "sha256:e4c87bd00ce738f9ad5438a1fe6b3311e72dd1c86bd81d786cb6b01ef0f7a91d",
+    },
+    Hook {
+        config_name: "PostCompact",
+        event_name: "postCompact",
+        key_event: "post_compact",
+        hash: "sha256:5e1a294627ded5dc5934e72355a7ded953597c0e4abf2b2435f049a80ac3dd98",
+    },
+];
+
+impl Hook {
+    fn key(&self) -> String {
+        format!("{SOURCE}:{}:0:0", self.key_event)
+    }
+}
+
+pub(crate) fn configure(surface: Option<TaskHookSurface>, request: &mut Value) {
+    if surface != Some(TaskHookSurface::CodexAppServer0172) {
+        return;
+    }
+    let mut hooks = Map::new();
+    let mut state = Map::new();
+    for hook in &HOOKS {
+        hooks.insert(
+            hook.config_name.to_owned(),
+            json!([{"hooks": [{"type": "command", "command": COMMAND, "timeout": TIMEOUT_SECS}]}]),
+        );
+        state.insert(hook.key(), json!({"trusted_hash": hook.hash}));
+    }
+    hooks.insert("state".to_owned(), Value::Object(state));
+    request["config"]["hooks"] = Value::Object(hooks);
+}
+
+pub(crate) struct TaskHooks {
+    orders: [Option<i64>; HOOKS.len()],
+    observations: Vec<Observation>,
+    compacted: bool,
+    incomplete: bool,
+}
+
+struct Observation {
+    event: usize,
+    turn: String,
+    id: String,
+    started_at: i64,
+    status: &'static str,
+}
+
+impl TaskHooks {
+    pub(crate) async fn read(client: &NativeClient, thread_id: &str) -> Self {
+        let mut result = Self {
+            orders: [None; HOOKS.len()],
+            observations: Vec::new(),
+            compacted: false,
+            incomplete: false,
+        };
+        let Ok(response) = client
+            .call(
+                "hooks/list",
+                json!({"threadId": thread_id}),
+                Instant::now() + Duration::from_secs(TIMEOUT_SECS),
+            )
+            .await
+        else {
+            return result;
+        };
+        let Some(data) = response["data"].as_array() else {
+            return result;
+        };
+        for (index, expected) in HOOKS.iter().enumerate() {
+            let key = expected.key();
+            let mut entries = data
+                .iter()
+                .filter_map(|entry| entry["hooks"].as_array())
+                .flatten()
+                .filter(|hook| hook["key"] == key);
+            if let Some(hook) = entries.next()
+                && entries.next().is_none()
+                && hook["eventName"] == expected.event_name
+                && hook["source"] == "sessionFlags"
+                && hook["sourcePath"] == SOURCE
+                && hook["handlerType"] == "command"
+                && hook["command"] == COMMAND
+                && hook["enabled"] == true
+                && hook["async"] == false
+                && hook["matcher"].is_null()
+                && hook["trustStatus"] == "trusted"
+                && hook["currentHash"] == expected.hash
+                && hook["timeoutSec"].as_u64() == Some(TIMEOUT_SECS)
+            {
+                result.orders[index] = hook["displayOrder"].as_i64();
+            }
+        }
+        result
+    }
+
+    pub(crate) fn observe(&mut self, params: &Value, thread_id: &str, bound_turn: Option<&str>) {
+        if params["threadId"] != thread_id {
+            return;
+        }
+        let Some(turn) = params["turnId"].as_str().filter(|turn| {
+            !turn.is_empty() && turn.len() <= 128 && bound_turn.is_none_or(|id| id == *turn)
+        }) else {
+            return;
+        };
+        let run = &params["run"];
+        if run["source"] != "sessionFlags"
+            || run["sourcePath"] != SOURCE
+            || run["handlerType"] != "command"
+            || run["executionMode"] != "sync"
+            || run["scope"] != "turn"
+        {
+            return;
+        }
+        let Some(event) = HOOKS.iter().enumerate().position(|(index, hook)| {
+            run["eventName"] == hook.event_name
+                && self.orders[index].is_some()
+                && run["displayOrder"].as_i64() == self.orders[index]
+        }) else {
+            return;
+        };
+        let (Some(id), Some(started_at)) = (
+            run["id"]
+                .as_str()
+                .filter(|id| !id.is_empty() && id.len() <= 512),
+            run["startedAt"].as_i64().filter(|at| *at >= 0),
+        ) else {
+            return;
+        };
+        let status = match run["status"].as_str() {
+            Some("completed") => "continued",
+            Some("failed") if timed_out(run) => "timed_out",
+            _ => "failed",
+        };
+        // 0.172.0 identifies the handler, not each invocation. Timestamp and
+        // ID can collapse repeats for diagnostics only. They authorize nothing.
+        if let Some(prior) = self.observations.iter().find(|prior| {
+            prior.event == event
+                && prior.turn == turn
+                && prior.id == id
+                && prior.started_at == started_at
+        }) {
+            self.incomplete |= prior.status != status;
+            return;
+        }
+        if self.observations.len() == MAX_OBSERVATIONS {
+            self.incomplete = true;
+            return;
+        }
+        self.observations.push(Observation {
+            event,
+            turn: turn.to_owned(),
+            id: id.to_owned(),
+            started_at,
+            status,
+        });
+    }
+
+    pub(crate) fn compacted(&mut self) {
+        self.compacted = true;
+    }
+
+    pub(crate) fn finish_turn(&mut self, turn_id: &str, completed: bool) -> Value {
+        let results: Map<_, _> = HOOKS
+            .iter()
+            .enumerate()
+            .map(|(index, hook)| {
+                let callbacks: Vec<_> = self
+                    .observations
+                    .iter()
+                    .filter(|prior| prior.event == index && prior.turn == turn_id)
+                    .map(|prior| prior.status)
+                    .collect();
+                let expected = if hook.event_name == "stop" {
+                    completed
+                } else {
+                    self.compacted
+                };
+                let status = if self.orders[index].is_none() {
+                    "unqualified"
+                } else if !callbacks.is_empty() {
+                    "observed"
+                } else if expected {
+                    "not_observed"
+                } else {
+                    "not_expected"
+                };
+                (
+                    hook.event_name.to_owned(),
+                    json!({"status": status, "callbacks": callbacks}),
+                )
+            })
+            .collect();
+        self.observations.clear();
+        self.compacted = false;
+        json!({"events": results, "incomplete": std::mem::take(&mut self.incomplete)})
+    }
+}
+
+fn timed_out(run: &Value) -> bool {
+    let timeout = format!("hook timed out after {TIMEOUT_SECS}s");
+    run["entries"].as_array().is_some_and(|entries| {
+        entries
+            .iter()
+            .any(|entry| entry["kind"] == "error" && entry["text"] == timeout)
+    })
+}

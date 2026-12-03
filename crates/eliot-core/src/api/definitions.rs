@@ -181,6 +181,22 @@ pub struct RouteQualificationBinding {
     pub version: Option<String>,
 }
 
+impl RouteQualificationBinding {
+    pub fn task_hook_surface(&self) -> Option<TaskHookSurface> {
+        let (version, surface) =
+            super::HarnessCapabilities::of(&self.target.harness).task_hook_surface?;
+        (self.version.as_deref() == Some(version)).then_some(surface)
+    }
+}
+
+/// A tagged adapter surface eligible for a live configuration readback.
+/// The version probe alone does not qualify any callback.
+#[derive(schemars::JsonSchema, Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskHookSurface {
+    CodexAppServer0172,
+}
+
 #[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RouteQualification {
@@ -191,6 +207,8 @@ pub struct RouteQualification {
     pub process_profile: Option<HarnessProcessProfile>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub launch_capabilities: Option<HarnessLaunchCapabilities>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_hook_surface: Option<TaskHookSurface>,
 }
 
 impl RouteQualification {

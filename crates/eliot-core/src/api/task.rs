@@ -332,6 +332,7 @@ impl TaskTurnControlGetRequest {
 #[serde(rename_all = "snake_case")]
 pub enum TaskTurnControlState {
     Applied,
+    Queued,
     Refused,
     Unsupported,
     Unknown,
@@ -531,6 +532,8 @@ pub struct TaskBudgetApproveRequest {
 #[serde(deny_unknown_fields)]
 pub struct TaskGateGetRequest {
     pub task_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_id: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, JsonSchema, Deserialize, Serialize)]
@@ -544,11 +547,21 @@ pub struct TaskGateGetResponse {
 pub enum TaskGateState {
     Open,
     Approved,
+    Rejected,
+    Superseded,
 }
 
 #[derive(Clone, Debug, PartialEq, JsonSchema, Deserialize, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum TaskGateSubject {
+    Claim {
+        route_binding: crate::AcceptedRouteBinding,
+    },
+    ReplaceExecutor {
+        prior_attempt_id: String,
+        reason: String,
+        route_binding: crate::AcceptedRouteBinding,
+    },
     Merge {
         step_id: String,
         base: String,
@@ -556,6 +569,12 @@ pub enum TaskGateSubject {
         candidate: String,
         outgoing: String,
         registration_rev: i64,
+    },
+    Cleanup {
+        step_id: String,
+        workspace_id: String,
+        archive_ref: String,
+        archive_oid: String,
     },
     AcceptReview {
         result: TaskVerdictSubject,
@@ -592,7 +611,11 @@ pub struct TaskGateView {
 
 impl TaskGateGetRequest {
     pub fn validate(&self) -> Result<()> {
-        validate_ulid(&self.task_id)
+        validate_ulid(&self.task_id)?;
+        if let Some(workspace) = &self.workspace_id {
+            crate::validate_command_id(workspace)?;
+        }
+        Ok(())
     }
 
     pub fn validate_response(&self, reply: &TaskGateGetResponse) -> Result<()> {
@@ -603,7 +626,14 @@ impl TaskGateGetRequest {
                 || gate.r#gen < 0
                 || gate.workflow_rev < 0
                 || gate.policy_rev < 0
-                || !gate.valid_subject())
+                || !gate.valid_subject()
+                || match &gate.subject {
+                    TaskGateSubject::Cleanup { workspace_id, .. } => self
+                        .workspace_id
+                        .as_ref()
+                        .is_some_and(|requested| requested != workspace_id),
+                    _ => self.workspace_id.is_some(),
+                })
         {
             return Err(invalid_reply());
         }
@@ -615,6 +645,16 @@ impl TaskGateView {
     fn valid_subject(&self) -> bool {
         let coordinates = (self.task_id.as_str(), self.rev, self.r#gen);
         match &self.subject {
+            TaskGateSubject::Claim { route_binding } => valid_gate_route(route_binding),
+            TaskGateSubject::ReplaceExecutor {
+                prior_attempt_id,
+                reason,
+                route_binding,
+            } => {
+                crate::validate_command_id(prior_attempt_id).is_ok()
+                    && valid_text(reason)
+                    && valid_gate_route(route_binding)
+            }
             TaskGateSubject::Merge {
                 step_id,
                 base,
@@ -629,6 +669,17 @@ impl TaskGateView {
                     && [base, tree, candidate, outgoing]
                         .into_iter()
                         .all(|oid| super::is_git_oid(oid))
+            }
+            TaskGateSubject::Cleanup {
+                step_id,
+                workspace_id,
+                archive_ref,
+                archive_oid,
+            } => {
+                validate_ulid(step_id).is_ok()
+                    && crate::validate_command_id(workspace_id).is_ok()
+                    && archive_ref.starts_with(&format!("refs/swarm/archive/{}-g", self.task_id))
+                    && super::is_git_oid(archive_oid)
             }
             TaskGateSubject::AcceptReview { result, verdict_id } => {
                 result.coordinates() == coordinates
@@ -670,6 +721,21 @@ impl TaskGateView {
             }
         }
     }
+}
+
+fn valid_gate_route(route: &crate::AcceptedRouteBinding) -> bool {
+    route.routes_rev >= 0
+        && [
+            &route.route_id,
+            &route.harness,
+            &route.verified_version,
+            &route.model,
+            &route.account_id,
+            &route.process_profile_id,
+            &route.process_profile_rev,
+        ]
+        .into_iter()
+        .all(|value| valid_text(value))
 }
 
 /// Approve a current Gate, or reject it with a nonblank reason.
@@ -1770,6 +1836,7 @@ impl TaskGetRequest {
             .validate_response(&detail.budget)?;
             TaskGateGetRequest {
                 task_id: self.task_id.clone(),
+                workspace_id: None,
             }
             .validate_response(&TaskGateGetResponse {
                 gate: detail.gate.clone(),
@@ -1777,7 +1844,9 @@ impl TaskGetRequest {
             if detail.budget.rev != reply.task.rev
                 || detail.budget.status != reply.task.status
                 || detail.gate.as_ref().is_some_and(|gate| {
-                    gate.rev != reply.task.rev || gate.r#gen != reply.task.r#gen
+                    gate.rev != reply.task.rev
+                        || gate.r#gen != reply.task.r#gen
+                        || matches!(gate.subject, TaskGateSubject::Cleanup { .. })
                 })
                 || detail.stop.as_ref().is_some_and(|stop| {
                     stop.scope.validate().is_err()

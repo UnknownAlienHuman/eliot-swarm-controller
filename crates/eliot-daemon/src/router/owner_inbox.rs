@@ -170,6 +170,7 @@ impl Router {
                 | "launch.queue"
                 | "timer.get"
                 | "task.get"
+                | "task.gate.get"
                 | "provider.holds"
                 | "settings.read"
                 | "diagnose"
@@ -370,6 +371,10 @@ impl Router {
                 .map(RpcReply::into_value),
             "task.get" => self
                 .task_get(RpcParams::new(params))
+                .await
+                .map(RpcReply::into_value),
+            "task.gate.get" => self
+                .task_gate_get(RpcParams::new(params))
                 .await
                 .map(RpcReply::into_value),
             "provider.holds" => self

@@ -2,7 +2,7 @@
 
 use super::*;
 use eliot_core::{
-    AttemptRole, AttemptStatus, NativeWorkEvidence,
+    AcceptedRouteBinding, AttemptRole, AttemptStatus, NativeWorkEvidence,
     api::{
         OwnerAction, OwnerDecideRequest, OwnerInboxItemRef, TaskGateState, TaskGateSubject,
         TaskGateView, TaskGetResponse, TaskStatus, TaskStopStatus,
@@ -586,7 +586,28 @@ fn decision_input(action: &OwnerAction) -> Option<String> {
 fn gate_panel(gate: &TaskGateView) -> View {
     use eliot_core::api::{TaskVerdictDecision, TaskVerdictSubject};
 
-    let (title, subject) = match &gate.subject {
+    let status = match gate.state {
+        TaskGateState::Open => "Awaiting decision",
+        TaskGateState::Approved => "Approved",
+        TaskGateState::Rejected => "Rejected",
+        TaskGateState::Superseded => "Superseded",
+    };
+    let (title, evidence) = match &gate.subject {
+        TaskGateSubject::Claim { route_binding } => {
+            ("Executor claim Gate", gate_route_rows(route_binding))
+        }
+        TaskGateSubject::ReplaceExecutor {
+            prior_attempt_id,
+            reason,
+            route_binding,
+        } => {
+            let mut rows = vec![
+                kv("prior", "Prior Attempt", prior_attempt_id),
+                kv("reason", "Reason", reason),
+            ];
+            rows.extend(gate_route_rows(route_binding));
+            ("Executor replacement Gate", rows)
+        }
         TaskGateSubject::Merge {
             step_id,
             base,
@@ -609,8 +630,22 @@ fn gate_panel(gate: &TaskGateView) -> View {
                 ),
             ],
         ),
+        TaskGateSubject::Cleanup {
+            step_id,
+            workspace_id,
+            archive_ref,
+            archive_oid,
+        } => (
+            "Workspace cleanup Gate",
+            vec![
+                kv("step", "Step", step_id),
+                kv("workspace", "Workspace", workspace_id),
+                kv("archive", "Archive ref", archive_ref),
+                kv("archive_oid", "Archived commit", archive_oid),
+            ],
+        ),
         TaskGateSubject::AcceptReview { result, verdict_id } => {
-            let evidence = match result {
+            let result = match result {
                 TaskVerdictSubject::CodeCandidate { commit, .. } => {
                     kv("result", "Candidate", commit)
                 }
@@ -624,14 +659,14 @@ fn gate_panel(gate: &TaskGateView) -> View {
                     kv("result", "Packet digest", packet_digest)
                 }
             };
-            let mut subject = vec![evidence];
+            let mut rows = vec![result];
             if let Some(id) = verdict_id {
-                subject.push(kv("verdict_id", "Verdict ID", id));
+                rows.push(kv("verdict_id", "Verdict ID", id));
             }
-            ("Review acceptance Gate", subject)
+            ("Review acceptance Gate", rows)
         }
         TaskGateSubject::AnalysisVerdict {
-            subject: analysis,
+            subject,
             verdict_id,
             verdict,
             plan_pending_id,
@@ -649,29 +684,33 @@ fn gate_panel(gate: &TaskGateView) -> View {
                 TaskVerdictDecision::Split => "Split into child Tasks",
                 TaskVerdictDecision::Cancel => "Cancel Task",
             };
-            let mut subject = vec![
+            let mut rows = vec![
                 kv("verdict", "Proposed decision", decision),
                 kv("verdict_id", "Verdict ID", verdict_id),
             ];
-            if let TaskVerdictSubject::Analysis { packet_digest, .. } = analysis {
-                subject.push(kv("packet", "Analysis packet digest", packet_digest));
+            if let TaskVerdictSubject::Analysis { packet_digest, .. } = subject {
+                rows.push(kv("packet", "Analysis packet digest", packet_digest));
             }
             if let (Some(id), Some(plan)) = (plan_pending_id, split_plan) {
-                subject.push(kv("plan", "Pending plan ID", id));
-                subject.push(kv(
+                rows.push(kv("plan", "Pending plan ID", id));
+                rows.push(kv(
                     "children",
                     "Proposed children",
                     &plan.0.len().to_string(),
                 ));
             }
-            ("Analysis verdict Gate", subject)
+            ("Analysis verdict Gate", rows)
         }
         TaskGateSubject::Dependency {
             edit_id,
             definition_digest,
             depends,
         } => {
-            let task_ids = depends.join(", ");
+            let dependencies = if depends.is_empty() {
+                "None".to_owned()
+            } else {
+                depends.join(", ")
+            };
             (
                 "Dependency edit Gate",
                 vec![
@@ -681,29 +720,17 @@ fn gate_panel(gate: &TaskGateView) -> View {
                         "Proposed definition digest",
                         definition_digest,
                     ),
-                    kv(
-                        "dependencies",
-                        "Proposed dependencies",
-                        if task_ids.is_empty() {
-                            "None"
-                        } else {
-                            &task_ids
-                        },
-                    ),
+                    kv("dependencies", "Proposed dependencies", &dependencies),
                 ],
             )
         }
-    };
-    let status = match gate.state {
-        TaskGateState::Open => "Awaiting decision",
-        TaskGateState::Approved => "Approved",
     };
     let mut rows = vec![
         KeyedView::new("head", page_ui::heading(title)),
         kv("status", "State", status),
         kv("id", "Gate ID", &gate.id),
     ];
-    rows.extend(subject);
+    rows.extend(evidence);
     rows.extend([
         kv(
             "workflow",
@@ -715,6 +742,14 @@ fn gate_panel(gate: &TaskGateView) -> View {
     page_ui::panel(tokens::spacing::SM, rows)
 }
 
+fn gate_route_rows(route: &AcceptedRouteBinding) -> Vec<KeyedView> {
+    vec![
+        kv("route", "Route", &route.route_id),
+        kv("harness", "Harness", &route.harness),
+        kv("model", "Model", &route.model),
+        kv("account", "Account", &route.account_id),
+    ]
+}
 fn kv(key: &str, label: &str, value: &str) -> KeyedView {
     KeyedView::new(key, page_ui::kv_text(label, value))
 }
