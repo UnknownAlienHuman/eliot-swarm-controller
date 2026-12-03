@@ -548,7 +548,7 @@ Scoped tree показывает manager, children и наблюдаемые nat
 | Раздел | Содержание и границы |
 |---|---|
 | Summary | Project, workspace, branch, profile/model, state, started/last activity; Copy paths/IDs отдельно. |
-| Task | Доступный prompt/brief preview и связанные данные: newest task record прогона через `task.list`, затем его `manifest` и первая страница `task.md` на той же Git revision; coverage из manifest. Browser всех records и `source:N` не построен; не подменять Task record реконструкцией из transcript. [C31], [C32], [C41] |
+| Task | Доступный prompt/brief preview и связанные данные: newest task record прогона через `binding.list`, затем его `manifest` и первая страница `task.md` на той же Git revision; coverage из manifest. Browser всех records и `source:N` не построен; не подменять Task record реконструкцией из transcript. [C31], [C32], [C41] |
 | Goal | Текущие Goal get/set/status UI; шапка и диалог Goal показывают default objective (A11, `default_goal_objective`), шапка, Resolve card и Inbox — audit cycles (A10, `audit_history`); task card after compaction (A12) остаётся требованием roadmap. [C36], [C37] |
 | Work | Git base/head, worktree ownership, claims и интеграция. Последний checkpoint прогона и их число — `checkpoint.list`, затем `checkpoint.get` по его exact ref/OID; claims — `claim.list`. [C33], [C34] |
 | Mail | Read-only просмотр адресованной агенту координации и доставки; явная Send note/Broadcast action. Просмотр владельцем не подтверждает чтение от имени агента. |
@@ -939,7 +939,7 @@ Display names, favorites/recent и имеющиеся preferences использ
 | Fleet/resources/diagnostics | Backend и monitor UI | Сохранить freshness/coverage, bounded reads и понятные колонки. |
 | Native subagents | Observe-only evidence для поддерживаемых harness | Отдельный тип строки, без недоступных Agent controls. |
 | Goals | Backend, Goal dialog/status, Goal новой задачи, default objective и audit history (A10, A11); task card after compaction (A12) — roadmap work | Не считать A12 реализованным по наличию Goal UI; сохранять актуальные actions/status без выдуманной истории. [C36], [C37] |
-| Task record browser | Backend `task.list`/`task.get`; Details › Task читает newest record прогона (manifest и первая страница `task.md` на одной revision); browser всех records не построен | Подключать только pinned, bounded reader с manifest/source coverage; не восстанавливать записи из ленты. [C31], [C32], [C41] |
+| Task record browser | Backend `binding.list`/`binding.get`; Details › Task читает newest record прогона (manifest и первая страница `task.md` на одной revision); browser всех records не построен | Подключать только pinned, bounded reader с manifest/source coverage; не восстанавливать записи из ленты. [C31], [C32], [C41] |
 | Checkpoints | Backend/CLI `checkpoint.list/get/restore` реализованы; Details › Work читает list и get последнего checkpoint по exact ref/OID; desktop restore не подключён | Подключить guarded restore в desktop; до этого не обещать restore в UI. [C33], [C34], [C41] |
 | Mail | Backend queue/read/delivery/ack и client helpers | Details/team communication; owner просмотр не agent ack. Отдельный mail client не требуется. |
 | Claims | `claim.set/list/release` есть; Details › Work показывает claims Agent через `claim.list` | Read-only coordination view по API при необходимости; Git attribution и claims подписывать отдельно. |
