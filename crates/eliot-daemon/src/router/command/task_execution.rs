@@ -1871,16 +1871,22 @@ fn emergency_task_stop(
     {
         return Ok(None);
     }
-    // Only an explicit Owner cancellation can move a Task to Cancelled.
-    // The exemption follows the cancelled Task's current Attempt.
+    // Cancellation and a retained Owner pause can stop the exact current
+    // Runtime while their control records await durability.
     let (task, _) = store.task_definition(&scope.task)?;
-    if task.status != TaskStatus::Cancelled {
-        return Ok(None);
-    }
     let (current, _) = store.task_execution_projection(&scope.task)?;
-    Ok(current
-        .is_some_and(|attempt| scope.validate_owner(&attempt).is_ok())
-        .then_some(intent))
+    let Some(attempt) = current else {
+        return Ok(None);
+    };
+    let allowed = match task.status {
+        TaskStatus::Cancelled => scope.validate_owner(&attempt).is_ok(),
+        TaskStatus::Held if task.held_reason.as_deref() == Some("blocked:owner_stop") => {
+            scope.validate_for(&attempt).is_ok()
+                && store.retained_owner_pause_for_stop(scope, task.rev)?
+        }
+        _ => false,
+    };
+    Ok(allowed.then_some(intent))
 }
 
 fn accepted_task_route(

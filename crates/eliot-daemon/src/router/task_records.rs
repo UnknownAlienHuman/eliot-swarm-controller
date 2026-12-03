@@ -342,10 +342,12 @@ impl Router {
         let request = params.decode()?;
         let policy = self.secret_policy_snapshot();
         let mut store = self.inner.store.lock().await;
-        self.flush_task_controls(&mut store)?;
+        // Like cancellation, an explicit pause must reach the Store behind
+        // any earlier pending record and wake the scoped Stop dispatcher.
         let change = store.stop_task(&principal_name(principal), &request, &policy, now_ms())?;
-        self.flush_task_controls(&mut store)?;
+        let durability = self.flush_task_controls(&mut store);
         self.publish_locked(&change.events);
+        durability?;
         task_reply(change.value)
     }
 
