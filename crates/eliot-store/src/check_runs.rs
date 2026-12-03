@@ -701,7 +701,10 @@ fn insert_check_run(
         "INSERT INTO check_runs(id,task_id,rev,gen,attempt_id,subject_key,check_id,attempt_n,status,command,detector_fingerprint)
          SELECT ?1,?2,?3,?4,?5,?6,?7,COALESCE(MAX(attempt_n),0)+1,'queued',?8,?9
          FROM check_runs WHERE task_id=?2 AND rev=?3 AND gen=?4 AND subject_key=?6 AND check_id=?7",
-        params![id,scope.task,scope.rev,scope.r#gen,scope.attempt_id,subject_key,encode_json(command)?,detector_fingerprint],
+        params![
+            id, scope.task, scope.rev, scope.r#gen, scope.attempt_id, subject_key,
+            check_id, encode_json(command)?, detector_fingerprint,
+        ],
     ));
     Ok(id)
 }
