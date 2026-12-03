@@ -456,7 +456,7 @@ impl Directory {
     fn stage_file(&self) -> Result<StagedFile> {
         #[cfg(unix)]
         {
-            let name = format!(".{}.stage", ulid::Ulid::new());
+            let name = format!(".{}.stage", ulid::Ulid::generate());
             let directory = native::open(self.handle(), name.as_ref(), true, true).map_err(io)?;
             // Another writer can substitute a directory between mkdir and open.
             // Verify that it is private and owned before staging any bytes.
@@ -479,7 +479,7 @@ impl Directory {
         }
         #[cfg(not(unix))]
         {
-            let name = format!(".{}.tmp", ulid::Ulid::new());
+            let name = format!(".{}.tmp", ulid::Ulid::generate());
             let file = native::open(self.handle(), name.as_ref(), false, true).map_err(io)?;
             Ok(StagedFile { name, file })
         }
@@ -1517,7 +1517,7 @@ mod native {
         Ok(())
     }
     pub(super) fn remove(_: &File, temp: &File, _: &str) {
-        let info = FILE_DISPOSITION_INFO { DeleteFile: true };
+        let info = FILE_DISPOSITION_INFO { DeleteFile: 1 };
         unsafe {
             SetFileInformationByHandle(
                 temp.as_raw_handle(),
@@ -1528,7 +1528,7 @@ mod native {
         }
     }
     pub(super) fn delete_handle(file: &File) -> io::Result<()> {
-        let info = FILE_DISPOSITION_INFO { DeleteFile: true };
+        let info = FILE_DISPOSITION_INFO { DeleteFile: 1 };
         if unsafe {
             SetFileInformationByHandle(
                 file.as_raw_handle(),

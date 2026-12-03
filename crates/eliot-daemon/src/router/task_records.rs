@@ -1,5 +1,5 @@
+use super::task_checks::{CheckPhase, FrozenCheckInput};
 use super::*;
-use crate::scripts::process::{LocalProcessEnvironment, TASK_BASE_ENV};
 use eliot_core::ErrorCode;
 use eliot_core::api::{
     BindingGetRequest, BindingGetResponse, BindingListRequest, BindingListResponse, SecretScanKey,
@@ -9,8 +9,8 @@ use eliot_core::api::{
     TaskPlanRequest, TaskPlanResponse, TaskResult,
 };
 use eliot_store::{
-    SecretScanOutcome, SecretScanWork, TaskCheckOutcome, TaskCheckStep, TaskCheckWork,
-    TaskDoneObservation, TaskDoneSubmission,
+    SecretScanOutcome, SecretScanWork, TaskCheckStep, TaskCheckWork, TaskDoneObservation,
+    TaskDoneSubmission,
 };
 
 impl Router {
@@ -286,16 +286,24 @@ impl Router {
         task_id: &str,
         shutdown: tokio::sync::watch::Receiver<bool>,
     ) -> Result<()> {
-        let (submission, work) = {
+        let (superseded, submission, work) = {
             let mut store = self.inner.store.lock().await;
             store.ensure_task_control_durable()?;
             store.supersede_stale_task_checks(task_id, now_ms())?;
             (
+                store.superseded_check_writer(task_id)?,
                 store.next_task_done_submission(task_id)?,
                 store.task_check_work(task_id)?,
             )
         };
-        if let Some(submission) = submission {
+        if let Some(run) = superseded {
+            if self.recover_frozen_check(&run).await?.is_none() {
+                return Err(Error::new(
+                    ErrorCode::CustodyUnproven,
+                    "Superseded CheckRun custody is unresolved",
+                ));
+            }
+        } else if let Some(submission) = submission {
             let observation = match self.observe_task_done(&submission).await {
                 Ok(observation) => observation,
                 Err(error) => TaskDoneObservation::Unavailable(self.safe_task_check_error(&error)),
@@ -406,7 +414,7 @@ impl Router {
             self.publish_locked(&events);
             return Ok(());
         }
-        let (base, scan) = match &work.result {
+        let (input, base, tree, commit, scan) = match &work.result {
             TaskResult::Change {
                 scope,
                 base,
@@ -427,9 +435,23 @@ impl Router {
                 else {
                     return Ok(());
                 };
-                (base, Some(scan))
+                (input, base, tree, commit, Some(scan))
             }
-            TaskResult::NoChange { base_oid, .. } => (base_oid, None),
+            TaskResult::NoChange {
+                scope,
+                base_oid,
+                tree,
+                ..
+            } => {
+                let input = self.inner.store.lock().await.task_result_workspace(scope)?;
+                if input.base_oid != *base_oid {
+                    return Err(Error::new(
+                        ErrorCode::IdentityChanged,
+                        "No-change check Workspace base changed",
+                    ));
+                }
+                (input, base_oid, tree, base_oid, None)
+            }
             TaskResult::Report { .. } => {
                 return Err(Error::new(
                     ErrorCode::SourceIntegrity,
@@ -439,31 +461,30 @@ impl Router {
         };
         let completed = match &mut work.step {
             TaskCheckStep::Empty | TaskCheckStep::Rejected(_) | TaskCheckStep::Missing(_) => None,
-            TaskCheckStep::Run(run) if run.running => Some((
-                &*run,
-                TaskCheckOutcome::Error(
-                    "The daemon lost the outcome of this check. The command was not run again."
-                        .to_owned(),
-                ),
-            )),
             TaskCheckStep::Run(run) => {
-                let mut environment = LocalProcessEnvironment::capture()?;
-                environment.set(TASK_BASE_ENV, base);
-                let began = self.inner.store.lock().await.begin_task_check(
-                    task_id,
-                    run,
-                    &environment.digest(),
-                    now_ms(),
-                )?;
-                if !began {
-                    return Ok(());
-                }
-                let outcome = match self
-                    .run_task_check(&work.result, &run.command, &environment, shutdown)
-                    .await
-                {
-                    Ok(outcome) => outcome,
-                    Err(error) => TaskCheckOutcome::Error(self.safe_task_check_error(&error)),
+                let Some(outcome) = self
+                    .execute_frozen_check(
+                        CheckPhase::Initial(task_id),
+                        run,
+                        FrozenCheckInput {
+                            checkout: &input.worktree_path,
+                            common_dir: &input.repo_common_dir,
+                            base,
+                            tree,
+                            commit,
+                        },
+                        shutdown,
+                    )
+                    .await?
+                else {
+                    return if run.running {
+                        Err(Error::new(
+                            ErrorCode::CustodyUnproven,
+                            "Task CheckRun custody is unresolved",
+                        ))
+                    } else {
+                        Ok(())
+                    };
                 };
                 Some((&*run, outcome))
             }
@@ -506,7 +527,7 @@ impl Router {
         let work = self.inner.store.lock().await.begin_secret_scan(
             scope,
             &prepared.key,
-            &ulid::Ulid::new().to_string(),
+            &ulid::Ulid::generate().to_string(),
             now_ms(),
         )?;
         let (outcome, receipt) = match work {
@@ -530,91 +551,6 @@ impl Router {
         let events = store.hold_task_secret_scan(scope, outcome, now_ms())?;
         self.publish_locked(&events);
         Ok(None)
-    }
-
-    async fn run_task_check(
-        &self,
-        result: &TaskResult,
-        command: &eliot_core::api::ProjectPolicyCheck,
-        environment: &LocalProcessEnvironment,
-        shutdown: tokio::sync::watch::Receiver<bool>,
-    ) -> Result<TaskCheckOutcome> {
-        use super::project_checks::{CheckEnvironment, CheckOutcome, run_argv_with_index_evidence};
-        let policy = self.secret_policy_snapshot();
-        if policy.contains_value(&json!(command.argv)) {
-            return Err(Error::new(
-                ErrorCode::SecretInConfig,
-                "The Task check command contains a known credential",
-            ));
-        }
-        let (scope, base, tree, commit) = match result {
-            TaskResult::Change {
-                scope,
-                base,
-                tree,
-                commit,
-                ..
-            } => (scope, base, tree, commit),
-            TaskResult::NoChange {
-                scope,
-                base_oid,
-                tree,
-                ..
-            } => (scope, base_oid, tree, base_oid),
-            TaskResult::Report { .. } => {
-                return Err(Error::new(
-                    ErrorCode::SourceIntegrity,
-                    "A report has no CheckRun",
-                ));
-            }
-        };
-        let input = self.inner.store.lock().await.task_result_workspace(scope)?;
-        let verify = || async {
-            let actual = self
-                .inner
-                .workspaces
-                .inspect_task_workspace_result(
-                    scope,
-                    eliot_core::AttemptRole::Executor,
-                    &input,
-                    true,
-                )
-                .await?;
-            if &actual.commit != commit || &actual.tree != tree || &input.base_oid != base {
-                return Err(Error::new(
-                    ErrorCode::IdentityChanged,
-                    "The Task check Workspace differs from the frozen subject",
-                ));
-            }
-            Ok(())
-        };
-        verify().await?;
-        let (outcome, output_digest) = run_argv_with_index_evidence(
-            &command.argv,
-            &input.worktree_path,
-            command.fixed_deadline_ms(),
-            policy,
-            shutdown,
-            CheckEnvironment {
-                task_base: Some(base),
-                artifact_root: None,
-                process: Some(environment),
-            },
-            None,
-        )
-        .await?;
-        Ok(match outcome {
-            CheckOutcome::Passed => {
-                verify().await?;
-                TaskCheckOutcome::Passed { output_digest }
-            }
-            CheckOutcome::Failed { exit_code, output } => TaskCheckOutcome::Failed {
-                exit_code,
-                findings: output,
-                output_digest,
-            },
-            CheckOutcome::Unknown(reason) => TaskCheckOutcome::Error(reason),
-        })
     }
 
     fn safe_task_check_error(&self, error: &Error) -> String {

@@ -283,11 +283,11 @@ fn verify_run_in_scope(
     Ok(command)
 }
 
-/// Parse the shared humantime grammar and prove a checked monotonic deadline.
+/// Parse the shared elapsed-duration grammar and prove a checked monotonic deadline.
 pub(crate) fn project_run_timeout(frozen: &FrozenScriptRun) -> Result<Duration> {
     let raw = frozen.definition.timeout.as_deref().unwrap_or("10m");
-    let duration = humantime::parse_duration(raw)
-        .map_err(|_| invalid("run timeout must be a positive humantime duration"))?;
+    let duration = eliot_core::parse_elapsed_duration(raw)
+        .ok_or_else(|| invalid("run timeout must be a positive humantime duration"))?;
     let nanos = duration.as_nanos();
     const NANOS_PER_MILLISECOND: u128 = 1_000_000;
     if nanos == 0 || nanos % NANOS_PER_MILLISECOND != 0 {

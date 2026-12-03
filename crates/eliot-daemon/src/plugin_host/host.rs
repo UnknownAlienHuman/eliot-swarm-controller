@@ -977,13 +977,11 @@ impl PluginHost {
             remove_empty_instance_dir(&instance_dir);
             return Err(error);
         }
-        #[cfg(windows)]
-        super::launcher_update::schedule(&agent.harness, &agent.id, &command.id);
         let spawn_started = Instant::now();
         // Per-spawn crash nonce, written as the plugin's first stdin line
         // (never argv or environment): only reports carrying it and the owned
         // PID count as plugin crashes.
-        let crash_nonce = format!("{}{}", Ulid::new(), Ulid::new());
+        let crash_nonce = format!("{}{}", Ulid::generate(), Ulid::generate());
         let spawned = self.spawn_plugin(&agent, &instance_dir).await;
         let mut child = match spawned {
             Ok(child) => {
@@ -1973,7 +1971,7 @@ impl PluginHost {
         }
         let artifact = ArtifactView {
             reconciliation: None,
-            id: Ulid::new().to_string(),
+            id: Ulid::generate().to_string(),
             agent: agent.id.clone(),
             generation: agent.generation,
             project: agent.project.clone(),
@@ -2143,7 +2141,12 @@ impl PluginHost {
             }
             self.plugin_instance_root()?;
         }
-        let instance_dir = parent.join(format!("{}-g{}-{}", key.id, key.generation, Ulid::new()));
+        let instance_dir = parent.join(format!(
+            "{}-g{}-{}",
+            key.id,
+            key.generation,
+            Ulid::generate()
+        ));
         #[cfg(unix)]
         {
             use std::os::unix::fs::DirBuilderExt;
@@ -2183,7 +2186,7 @@ impl PluginHost {
                 format!("restrict plugin instance directory: {error}"),
             ));
         }
-        let credential = format!("{}{}", Ulid::new(), Ulid::new());
+        let credential = format!("{}{}", Ulid::generate(), Ulid::generate());
         Ok((instance_dir, credential))
     }
 
@@ -3928,6 +3931,11 @@ fn prepare_process_environment(
     profile: &Value,
     mut lookup: impl FnMut(&str) -> Option<OsString>,
 ) -> Result<(Map<String, Value>, Option<String>)> {
+    if let Some(reason) =
+        crate::config::unverified_process_restriction(crate::config::process_restrictions(profile)?)
+    {
+        return Err(Error::new(ErrorCode::Unsupported, reason.description()));
+    }
     let captured = profile
         .get("pass_env_values")
         .map(|value| {
@@ -4022,6 +4030,17 @@ fn prepare_process_environment(
                 insert_environment(&mut environment, name, value);
             }
         }
+    }
+    if crate::config::harness_secret_refs(profile).any(|name| {
+        !environment.iter().any(|(key, value)| {
+            crate::config::env_name_matches(key, name)
+                && value.as_str().is_some_and(|value| !value.is_empty())
+        })
+    }) {
+        return Err(Error::new(
+            ErrorCode::AuthRequired,
+            "A selected harness credential environment reference is unavailable",
+        ));
     }
 
     // These captured default paths select the native home. Reapply them before

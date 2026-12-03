@@ -16,12 +16,12 @@ use eliot_core::api::harness::{
 use eliot_core::api::{
     CredentialRouteSelector, HARNESS_READ_TTL_MS, HarnessCandidate, HarnessCapabilities,
     HarnessEntry, HarnessListResponse, HarnessModelsRequest, HarnessModelsResponse,
-    HarnessQuotaRequest, HarnessQuotaResponse, ModelsCatalogEntry, ModelsCatalogFailure,
-    ModelsCatalogRequest, ModelsCatalogResponse, RouteDefinition, RouteQualification,
-    RouteQualificationBinding, RouteQualificationRefusal, RouteQualificationStatus,
-    RouteQualificationTarget, RouteQualificationView, RouteQualifyRequest,
-    RoutesQualificationRequest, RoutesQualificationResponse, SUPPORTED_HARNESSES,
-    TaskRouteCapability,
+    HarnessProcessProfile, HarnessQuotaRequest, HarnessQuotaResponse, ModelsCatalogEntry,
+    ModelsCatalogFailure, ModelsCatalogRequest, ModelsCatalogResponse, RouteDefinition,
+    RouteQualification, RouteQualificationBinding, RouteQualificationRefusal,
+    RouteQualificationStatus, RouteQualificationTarget, RouteQualificationView,
+    RouteQualifyRequest, RoutesQualificationRequest, RoutesQualificationResponse,
+    SUPPORTED_HARNESSES, TaskRouteCapability,
 };
 use eliot_core::{Error, Result};
 use eliot_plugin::protocol::ModelCatalogue;
@@ -154,11 +154,12 @@ impl Router {
         };
         let deadline = Instant::now() + crate::adhoc::DISCOVERY_BUDGET;
         let router = self.clone();
-        let (route, target) = crate::adhoc::blocking_discovery(deadline, move || {
-            let target = router.route_qualification_target(&route, deadline)?;
-            Ok((route, target))
-        })
-        .await??;
+        let (route, target, process_profile) =
+            crate::adhoc::blocking_discovery(deadline, move || {
+                let (target, process_profile) = router.inspect_route_profile(&route, deadline)?;
+                Ok((route, target, process_profile))
+            })
+            .await??;
         {
             let mut store = self.inner.store.lock().await;
             if let Some(record) =
@@ -183,10 +184,15 @@ impl Router {
                 "route qualification inputs changed during inspection; qualify the current route with a new id",
             ));
         }
+        let launch_capabilities = version
+            .as_ref()
+            .and(HarnessCapabilities::of(&target.harness).launch_capabilities);
         let record = RouteQualification {
             binding: RouteQualificationBinding { target, version },
             checked_at_ms: now_ms(),
             refusal,
+            process_profile,
+            launch_capabilities,
         };
         let mut store = self.inner.store.lock().await;
         let (record, event) = store.finish_route_qualification(request, task_id, record)?;
@@ -201,6 +207,15 @@ impl Router {
         route: &RouteDefinition,
         deadline: Instant,
     ) -> Result<RouteQualificationTarget> {
+        self.inspect_route_profile(route, deadline)
+            .map(|(target, _)| target)
+    }
+
+    fn inspect_route_profile(
+        &self,
+        route: &RouteDefinition,
+        deadline: Instant,
+    ) -> Result<(RouteQualificationTarget, Option<HarnessProcessProfile>)> {
         let profile = route.qualification_profile();
         let mut target = RouteQualificationTarget {
             route_id: route.id.clone(),
@@ -211,6 +226,7 @@ impl Router {
             process_profile_rev: None,
             credential_selector: None,
             executable: None,
+            restrictions: Default::default(),
         };
         let snapshot = if profile == crate::adhoc::adhoc_profile_name(&route.harness) {
             crate::adhoc::adhoc_snapshot(
@@ -224,27 +240,43 @@ impl Router {
         } else {
             self.resolve_profile_cached(profile)
         };
-        if let Ok(snapshot) = snapshot
+        let process_profile = if let Ok(snapshot) = snapshot
             && snapshot["harness"].as_str() == Some(&route.harness)
         {
             target.process_profile_rev = Some(qualification_metadata_digest(&snapshot)?);
-            if HarnessCapabilities::of(&route.harness)
-                .task_route_minimum
-                .is_some()
-            {
+            target.restrictions = crate::config::process_restrictions(&snapshot)?;
+            let capabilities = HarnessCapabilities::of(&route.harness);
+            if capabilities.task_route_minimum.is_some() {
                 target.credential_selector = Some(qualification_credential_selector(
                     &route.harness,
                     &snapshot,
                     self.inner.stand_store_root.as_deref(),
                 )?);
+            }
+            if capabilities.launch_capabilities.is_some()
+                || capabilities.task_route_minimum.is_some()
+            {
                 target.executable = crate::adhoc::profile_executable_identity(
                     &route.harness,
                     snapshot["cmd"].as_str(),
                     deadline,
                 );
             }
-        }
-        Ok(target)
+            Some(HarnessProcessProfile {
+                pass_env: snapshot["pass_env"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|name| name.as_str().map(str::to_owned))
+                    .collect(),
+                secret_refs: crate::config::harness_secret_refs(&snapshot)
+                    .map(str::to_owned)
+                    .collect(),
+            })
+        } else {
+            None
+        };
+        Ok((target, process_profile))
     }
 
     pub(super) async fn models_catalog_watch(
@@ -1938,7 +1970,7 @@ impl Router {
         let expires = expires.min(completed.saturating_add(ttl as i64));
         Ok(catalog::CachedAggregate {
             key,
-            revision: ulid::Ulid::new().to_string(),
+            revision: ulid::Ulid::generate().to_string(),
             harnesses,
             models,
             quotas,
@@ -2237,9 +2269,12 @@ async fn check_selected_route(
 ) -> std::result::Result<(), RouteQualificationRefusal> {
     use RouteQualificationRefusal as Refusal;
     let capabilities = HarnessCapabilities::of(&target.harness);
-    let [major, minor, patch] = capabilities
-        .task_route_minimum
-        .ok_or(Refusal::NoStageTwoMinimum)?;
+    if let Some(reason) = crate::config::unverified_process_restriction(target.restrictions) {
+        return Err(reason);
+    }
+    if capabilities.task_route_minimum.is_none() && capabilities.launch_capabilities.is_none() {
+        return Err(Refusal::NoStageTwoMinimum);
+    }
     target
         .process_profile_rev
         .as_ref()
@@ -2257,6 +2292,9 @@ async fn check_selected_route(
         crate::harness_capabilities::qualification_version(&target.harness, &raw)
             .ok_or(Refusal::VersionUnavailable)?;
     *observed_version = Some(version);
+    let [major, minor, patch] = capabilities
+        .task_route_minimum
+        .ok_or(Refusal::NoStageTwoMinimum)?;
     let minimum = (major, minor, patch);
     if number < minimum || (number == minimum && prerelease) {
         return Err(Refusal::VersionBelowMinimum {
@@ -2325,7 +2363,9 @@ fn qualification_credential_selector(
                         && !capabilities
                             .native_route
                             .reserves_proxy_provider(&binding.name)
-                });
+                })
+                && crate::config::harness_secret_refs(profile)
+                    .all(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()));
         (
             json!(["external", profile["route_binding"], environment]),
             applicable,
@@ -2801,7 +2841,7 @@ impl PersistedCatalogue {
         }
         Some(CachedAggregate {
             key: key.clone(),
-            revision: ulid::Ulid::new().to_string(),
+            revision: ulid::Ulid::generate().to_string(),
             harnesses: self.harnesses,
             models: self.models,
             quotas: HashMap::new(),

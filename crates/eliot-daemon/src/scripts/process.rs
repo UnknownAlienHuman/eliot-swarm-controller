@@ -5,6 +5,7 @@ use crate::{
     daemon_process::{BoundedCapture, capture_bounded},
     git_integration::IntegrationLease,
 };
+#[cfg(windows)]
 use eliot_core::ErrorCode;
 use eliot_core::{Error, SecretPolicy, StderrSnapshot, limits::MAX_FRAME_BYTES};
 use eliot_plugin::{StderrCapture, spawn_stderr, spawn_stderr_prefix};
@@ -13,7 +14,10 @@ use std::{
     io,
     process::ExitStatus,
     process::Stdio,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Duration,
 };
 #[expect(
@@ -22,7 +26,7 @@ use std::{
 )]
 use tokio::process::Command;
 use tokio::{
-    io::AsyncWriteExt,
+    io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
     process::ChildStdin,
     sync::watch,
     task::JoinHandle,
@@ -187,6 +191,7 @@ pub(crate) struct ProcessCapture {
     pub(crate) stderr: StderrSnapshot,
     pub(crate) status: ExitStatus,
     pub(crate) custody: CustodyGuarantee,
+    pub(crate) check_stderr: Option<Vec<u8>>,
 }
 
 impl ProcessCapture {
@@ -255,9 +260,72 @@ pub(crate) enum ProcessOutcome {
 struct ProcessIo {
     stdin_task: JoinHandle<io::Result<()>>,
     stdin_result: Option<Result<io::Result<()>, tokio::task::JoinError>>,
-    stdout_task: JoinHandle<io::Result<BoundedCapture>>,
-    stdout_result: Option<Result<io::Result<BoundedCapture>, tokio::task::JoinError>>,
-    stderr_task: StderrCapture,
+    stdout_task: JoinHandle<io::Result<CapturedOutput>>,
+    stdout_result: Option<Result<io::Result<CapturedOutput>, tokio::task::JoinError>>,
+    stderr_task: Option<StderrCapture>,
+}
+
+struct CapturedOutput {
+    stdout: BoundedCapture,
+    check_stderr: Option<Vec<u8>>,
+}
+
+#[derive(Clone)]
+enum ProcessLease {
+    Integration(IntegrationLease),
+    Check(CheckProcessLease),
+}
+
+#[derive(Clone)]
+pub(crate) struct CheckProcessLease {
+    pub(crate) store: crate::rpc_latency::StoreHandle,
+    pub(crate) run: Arc<eliot_store::TaskCheckRun>,
+}
+
+impl ProcessLease {
+    #[expect(
+        clippy::disallowed_types,
+        reason = "Each durable lease transfers a configured child to native custody."
+    )]
+    async fn spawn(&self, command: Command) -> Result<OwnedChild, AgentSpawnError> {
+        match self {
+            Self::Integration(lease) => lease.spawn(command).await,
+            Self::Check(lease) => {
+                let mut store = lease.store.lock().await;
+                store
+                    .arm_task_check(&lease.run)
+                    .map_err(AgentSpawnError::NotSpawned)?;
+                #[cfg(windows)]
+                return OwnedChild::spawn_integration(
+                    command,
+                    &lease
+                        .run
+                        .local_receipt
+                        .as_ref()
+                        .expect("the runner has committed its CheckRun receipt")
+                        .job_id,
+                    |identity| store.record_task_check_process(&lease.run, identity),
+                );
+                #[cfg(not(windows))]
+                OwnedChild::spawn_report(command)
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn record_process(
+        &self,
+        process: &eliot_core::ProcessIdentity,
+    ) -> eliot_core::Result<()> {
+        match self {
+            Self::Integration(lease) => lease.record_process(process).await,
+            Self::Check(lease) => lease
+                .store
+                .lock()
+                .await
+                .record_task_check_process(&lease.run, process),
+        }
+    }
 }
 
 struct InterruptedProcess<'a> {
@@ -347,7 +415,30 @@ pub(crate) async fn run_integration_process_with_input(
         policy,
         cancellation,
         StderrExcerpt::Tail,
-        Some(lease),
+        Some(ProcessLease::Integration(lease)),
+    )
+    .await
+}
+
+#[expect(
+    clippy::disallowed_types,
+    reason = "Task checks run in the same owned process supervisor."
+)]
+pub(crate) async fn run_check_process(
+    command: Command,
+    timeout: Duration,
+    policy: Arc<SecretPolicy>,
+    cancellation: watch::Receiver<bool>,
+    lease: CheckProcessLease,
+) -> ProcessOutcome {
+    run_supervised_process(
+        command,
+        Vec::new(),
+        timeout,
+        policy,
+        cancellation,
+        StderrExcerpt::Tail,
+        Some(ProcessLease::Check(lease)),
     )
     .await
 }
@@ -363,7 +454,7 @@ async fn run_supervised_process(
     policy: Arc<SecretPolicy>,
     cancellation: watch::Receiver<bool>,
     stderr: StderrExcerpt,
-    lease: Option<IntegrationLease>,
+    lease: Option<ProcessLease>,
 ) -> ProcessOutcome {
     if stdin.len() > MAX_FRAME_BYTES {
         return ProcessOutcome::Failed {
@@ -403,7 +494,7 @@ async fn run_supervised_process(
             quiescent: false,
         },
     };
-    if let Some(lease) = lease
+    if let Some(ProcessLease::Integration(lease)) = lease
         && matches!(
             &outcome,
             ProcessOutcome::NotSpawned(_)
@@ -458,7 +549,7 @@ async fn run_owned_process_inner(
     policy: Arc<SecretPolicy>,
     mut cancellation: watch::Receiver<bool>,
     stderr: StderrExcerpt,
-    lease: Option<IntegrationLease>,
+    lease: Option<ProcessLease>,
 ) -> ProcessOutcome {
     let Some(deadline) = Instant::now().checked_add(timeout) else {
         return ProcessOutcome::Failed {
@@ -518,15 +609,35 @@ async fn run_owned_process_inner(
         };
     };
 
+    let (stdout_task, stderr_task) = match &lease {
+        Some(ProcessLease::Check(check)) => (
+            tokio::spawn(capture_check_output(
+                stdout_pipe,
+                stderr_pipe,
+                check.run.output_limit,
+            )),
+            None,
+        ),
+        _ => (
+            tokio::spawn(async move {
+                let stdout = capture_bounded(stdout_pipe, MAX_FRAME_BYTES, 8192).await?;
+                Ok(CapturedOutput {
+                    stdout,
+                    check_stderr: None,
+                })
+            }),
+            Some(match stderr {
+                StderrExcerpt::Tail => spawn_stderr(stderr_pipe, policy),
+                StderrExcerpt::Prefix => spawn_stderr_prefix(stderr_pipe, policy),
+            }),
+        ),
+    };
     let mut io = ProcessIo {
         stdin_task: tokio::spawn(write_stdin(stdin_pipe, stdin)),
         stdin_result: None,
-        stdout_task: tokio::spawn(capture_bounded(stdout_pipe, MAX_FRAME_BYTES, 8192)),
+        stdout_task,
         stdout_result: None,
-        stderr_task: match stderr {
-            StderrExcerpt::Tail => spawn_stderr(stderr_pipe, policy),
-            StderrExcerpt::Prefix => spawn_stderr_prefix(stderr_pipe, policy),
-        },
+        stderr_task,
     };
     #[cfg(target_os = "linux")]
     let status = None;
@@ -570,7 +681,7 @@ async fn run_owned_process_inner(
                 }
             }
             result = &mut io.stdout_task, if io.stdout_result.is_none() => {
-                let output_limit = matches!(&result, Ok(Ok(capture)) if capture.exceeded);
+                let output_limit = matches!(&result, Ok(Ok(capture)) if capture.stdout.exceeded);
                 let complete = matches!(&result, Ok(Ok(_)));
                 io.stdout_result = Some(result);
                 if output_limit {
@@ -615,7 +726,7 @@ async fn run_owned_process_inner(
         Some(Ok(Ok(stdout))) => stdout,
         _ => unreachable!("stdout errors exit through the cleanup path"),
     };
-    if !matches!(io.stdin_result.as_ref(), Some(Ok(Ok(())))) || stdout.exceeded {
+    if !matches!(io.stdin_result.as_ref(), Some(Ok(Ok(())))) || stdout.stdout.exceeded {
         io.stdout_result = Some(Ok(Ok(stdout)));
         return settle_interrupted(
             interrupted,
@@ -716,7 +827,7 @@ async fn run_owned_process_inner(
         };
     };
 
-    let stderr = io.stderr_task.finish(Instant::now() + CLEANUP_GRACE).await;
+    let stderr = finish_stderr(io.stderr_task, Instant::now() + CLEANUP_GRACE).await;
     #[cfg(target_os = "linux")]
     if let Some(stop) = pending_interruption(deadline, &cancellation) {
         return classify_settled_process(SettledProcess {
@@ -731,12 +842,70 @@ async fn run_owned_process_inner(
         });
     }
     classify_quiescent_capture(ProcessCapture {
-        stdout: stdout.bytes,
+        stdout: stdout.stdout.bytes,
         stdout_complete: true,
         stderr,
         status,
         custody,
+        check_stderr: stdout.check_stderr,
     })
+}
+
+async fn finish_stderr(capture: Option<StderrCapture>, deadline: Instant) -> StderrSnapshot {
+    match capture {
+        Some(capture) => capture.finish(deadline).await,
+        None => StderrSnapshot::default(),
+    }
+}
+
+async fn capture_check_output(
+    stdout: impl AsyncRead + Unpin,
+    stderr: impl AsyncRead + Unpin,
+    limit: u64,
+) -> io::Result<CapturedOutput> {
+    let remaining = AtomicU64::new(limit);
+    let output = tokio::try_join!(
+        capture_check_pipe(stdout, &remaining),
+        capture_check_pipe(stderr, &remaining)
+    );
+    match output {
+        Ok((bytes, stderr)) => Ok(CapturedOutput {
+            stdout: BoundedCapture {
+                bytes,
+                exceeded: false,
+            },
+            check_stderr: Some(stderr),
+        }),
+        Err(error) if error.kind() == io::ErrorKind::FileTooLarge => Ok(CapturedOutput {
+            stdout: BoundedCapture {
+                bytes: Vec::new(),
+                exceeded: true,
+            },
+            check_stderr: None,
+        }),
+        Err(error) => Err(error),
+    }
+}
+
+async fn capture_check_pipe(
+    mut input: impl AsyncRead + Unpin,
+    remaining: &AtomicU64,
+) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    let mut chunk = [0; 8192];
+    loop {
+        let len = input.read(&mut chunk).await?;
+        if len == 0 {
+            return Ok(bytes);
+        }
+        remaining
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
+                left.checked_sub(len as u64)
+            })
+            .map_err(|_| io::Error::from(io::ErrorKind::FileTooLarge))?;
+        bytes.try_reserve(len).map_err(io::Error::other)?;
+        bytes.extend_from_slice(&chunk[..len]);
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -765,7 +934,7 @@ struct SettledProcess {
     stop: StopReason,
     quiescent: bool,
     stdin_finished: bool,
-    stdout: Option<BoundedCapture>,
+    stdout: Option<CapturedOutput>,
     stderr: StderrSnapshot,
     custody: CustodyGuarantee,
 }
@@ -864,7 +1033,7 @@ async fn settle_interrupted(
     if stdout_result.is_none() {
         stdout_result = join_bounded(&mut stdout_task, capture_deadline).await;
     }
-    let stderr = stderr_task.finish(capture_deadline).await;
+    let stderr = finish_stderr(stderr_task, capture_deadline).await;
 
     let clean_stdout = match stdout_result {
         Some(Ok(Ok(capture))) => Some(capture),
@@ -907,11 +1076,12 @@ fn classify_settled_process(settled: SettledProcess) -> ProcessOutcome {
     }
     if exit_was_known_before_cleanup && !status.success() {
         let capture = stdout.map(|stdout| ProcessCapture {
-            stdout: stdout.bytes,
-            stdout_complete: !stdout.exceeded,
+            stdout: stdout.stdout.bytes,
+            stdout_complete: !stdout.stdout.exceeded,
             stderr,
             status,
             custody,
+            check_stderr: stdout.check_stderr,
         });
         return ProcessOutcome::Failed {
             reason: ProcessFailure::Exit,
@@ -941,13 +1111,13 @@ fn classify_settled_process(settled: SettledProcess) -> ProcessOutcome {
             quiescent: true,
         };
     };
-    if output_limit && !stdout.exceeded {
+    if output_limit && !stdout.stdout.exceeded {
         return ProcessOutcome::Unknown {
             reason: ProcessUncertainty::Stdout,
             quiescent: true,
         };
     }
-    if !output_limit && stdout.exceeded {
+    if !output_limit && stdout.stdout.exceeded {
         return ProcessOutcome::Unknown {
             reason: ProcessUncertainty::Stdout,
             quiescent: true,
@@ -957,11 +1127,12 @@ fn classify_settled_process(settled: SettledProcess) -> ProcessOutcome {
         return ProcessOutcome::Failed {
             reason,
             capture: Some(ProcessCapture {
-                stdout: stdout.bytes,
+                stdout: stdout.stdout.bytes,
                 stdout_complete: true,
                 stderr,
                 status,
                 custody,
+                check_stderr: stdout.check_stderr,
             }),
         };
     }
@@ -975,11 +1146,12 @@ fn classify_settled_process(settled: SettledProcess) -> ProcessOutcome {
     ProcessOutcome::Failed {
         reason,
         capture: Some(ProcessCapture {
-            stdout: stdout.bytes,
-            stdout_complete: !stdout.exceeded,
+            stdout: stdout.stdout.bytes,
+            stdout_complete: !stdout.stdout.exceeded,
             stderr,
             status,
             custody,
+            check_stderr: stdout.check_stderr,
         }),
     }
 }

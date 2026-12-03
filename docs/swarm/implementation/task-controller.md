@@ -41,6 +41,23 @@
 
 Проверяются замороженные критерии, scope и входы проверок. Правка повышает ревизию, снимает допуски и требует нового результата. Изменения, внесённые check runner, не считаются прогрессом агента. Таймер периодического Goal не переносится в Task: controller реагирует на события и ближайшие дедлайны.
 
+### Folder intake
+
+A scheduled slot and a manual `timer.run` both admit a compatible folder brief
+through the same source identity. The first Task for an assignment commits its
+source binding and the cutover fence with its timer receipt. A scheduled
+admission commits the cursor in that transaction. Manual replay returns the
+original receipt and preserves the scheduled cursor. Legacy source records
+remain admitted, and explicit Owner inclusion can select an unadmitted brief
+below the legacy floor. New admissions wait for retained legacy timer outcomes.
+
+Compatibility maps the folder Goal check to an exact required workflow check.
+The Task result must still include that check with the original command and
+deadline. Terminal change evidence comes from publication readback. Workspace
+retirement uses verified Attempt exit. Legacy Agents drain through their existing
+completion rules and custody. A compatibility blocker is visible to the Owner.
+The durable fence prevents a switched folder from reverting to Agent intake.
+
 ### Запуск Task
 
 1. Прочитать профиль и Git без нативных эффектов; эти данные — предварительные, условия перепроверяются транзакционно.

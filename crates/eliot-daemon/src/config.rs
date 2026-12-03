@@ -95,7 +95,7 @@ pub(crate) const ROUTE_HOME_SELECTORS: &[&str] = if cfg!(windows) {
     &["HOME"]
 };
 
-fn env_name_matches(name: &str, selector: &str) -> bool {
+pub(crate) fn env_name_matches(name: &str, selector: &str) -> bool {
     if cfg!(windows) {
         name.eq_ignore_ascii_case(selector)
     } else {
@@ -1789,6 +1789,8 @@ struct ProfileEntry {
     #[serde(default)]
     pass_env: Option<Vec<String>>,
     #[serde(default)]
+    process_requirements: core::api::ProcessRestrictions,
+    #[serde(default)]
     pass_agent_identity_to_shell: Option<bool>,
     #[serde(default)]
     setup: Vec<crate::setup::SetupEntry>,
@@ -1823,6 +1825,71 @@ fn configured_route_credential_env_names(
         .filter(|name| !name.is_empty())
         .map(str::to_owned)
         .collect()
+}
+
+pub(crate) fn harness_secret_refs(profile: &Value) -> impl Iterator<Item = &str> {
+    [
+        profile["route_binding"]["client_key_env_name"].as_str(),
+        profile["local_provider"]["api_key_env"].as_str(),
+        profile["api_key_env"].as_str(),
+    ]
+    .into_iter()
+    .flatten()
+}
+
+pub(crate) fn process_restrictions(
+    profile: &Value,
+) -> core::Result<core::api::ProcessRestrictions> {
+    profile
+        .get("process_requirements")
+        .map(|requirements| {
+            serde_json::from_value(requirements.clone()).map_err(|_| {
+                core::Error::new(
+                    ErrorCode::ProfileError,
+                    "invalid frozen process requirements",
+                )
+            })
+        })
+        .transpose()
+        .map(Option::unwrap_or_default)
+}
+
+pub(crate) fn unverified_process_restriction(
+    requirements: core::api::ProcessRestrictions,
+) -> Option<core::api::RouteQualificationRefusal> {
+    use core::api::RouteQualificationRefusal;
+
+    if requirements.require_os_isolation {
+        Some(RouteQualificationRefusal::OsIsolationUnverified)
+    } else if requirements.require_network_isolation {
+        Some(RouteQualificationRefusal::NetworkIsolationUnverified)
+    } else if requirements.require_detached_custody {
+        Some(RouteQualificationRefusal::DetachedCustodyUnverified)
+    } else {
+        None
+    }
+}
+
+fn scope_managed_secret_refs(config: &FileConfig, snapshot: &mut Value) {
+    let managed = configured_route_credential_env_names(&config.proxies);
+    let native_refs = config
+        .profiles
+        .values()
+        .filter_map(|entry| entry.get_ref().local_provider.as_ref()?["api_key_env"].as_str());
+    let managed: Vec<_> = managed
+        .iter()
+        .map(String::as_str)
+        .chain(native_refs)
+        .collect();
+    let selected: Vec<_> = harness_secret_refs(snapshot).map(str::to_owned).collect();
+    if let Some(names) = snapshot["pass_env"].as_array_mut() {
+        names.retain(|value| {
+            value.as_str().is_none_or(|name| {
+                selected.iter().any(|key| env_name_matches(name, key))
+                    || !managed.iter().any(|key| env_name_matches(name, key))
+            })
+        });
+    }
 }
 
 fn valid_environment_name(name: &str) -> bool {
@@ -1998,14 +2065,16 @@ fn resolve_profile_in(config: &FileConfig, source: &str, name: &str) -> core::Re
     )?;
     let snapshot =
         freeze_native_subagents(name, entry.get_ref(), entry.span().start, source, snapshot)?;
-    bind_route_and_capacity(
+    let mut snapshot = bind_route_and_capacity(
         name,
         entry.get_ref(),
         config,
         entry.span().start,
         source,
         snapshot,
-    )
+    )?;
+    scope_managed_secret_refs(config, &mut snapshot);
+    Ok(snapshot)
 }
 
 /// Freeze the owner-configured Agent child allow-list for this profile.
@@ -2741,6 +2810,12 @@ fn snapshot_from_entry(
     };
     let mut snapshot = profile_snapshot(harness, model, effort);
     (mapping.fields)(&native, &mut snapshot).map_err(native_refusal)?;
+    if !entry.process_requirements.is_empty() {
+        snapshot.insert(
+            "process_requirements".to_owned(),
+            json!(entry.process_requirements),
+        );
+    }
     let tail = validate_profile_tail(name, entry, table_offset, source)?;
     if let Some(freeze_native_route) = mapping.route {
         freeze_native_route(&native, &tail.pass_env, &mut snapshot).map_err(native_refusal)?;

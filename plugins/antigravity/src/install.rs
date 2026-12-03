@@ -23,8 +23,6 @@ pub fn discovery() -> InstallDiscovery {
     InstallDiscovery {
         name: "antigravity",
         model_hold_revision: None,
-        #[cfg(windows)]
-        launcher_update: None,
         exe_stems: &["agy"],
         strategy: InstallStrategy::FirstExisting,
         cli_identity: Some(CLI_STEM),
@@ -71,7 +69,7 @@ fn verify_cli_image(program: &Path, deadline: Instant) -> Option<()> {
                 | object::pe::IMAGE_SCN_MEM_READ
                 | object::pe::IMAGE_SCN_MEM_WRITE;
             matches!(section.flags(), SectionFlags::Coff { characteristics }
-                if characteristics & !object::pe::IMAGE_SCN_ALIGN_32BYTES == expected)
+                if characteristics.without(object::pe::IMAGE_SCN_ALIGN_32BYTES) == expected)
                 && section.address() != 0
                 && section.size() != 0
         }),

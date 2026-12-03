@@ -165,7 +165,7 @@ impl RecoveryPublisher {
         self.ensure_ready()?;
         self.prepare_events(&mut events, &cursor)?;
         let batch = SourceBatch {
-            batch_id: format!("codex-live-batch:{}", Ulid::new()),
+            batch_id: format!("codex-live-batch:{}", Ulid::generate()),
             agent_id: self.agent_id.clone(),
             generation: self.generation,
             source: TRANSCRIPT_SOURCE.to_owned(),
@@ -302,7 +302,7 @@ impl RecoveryPublisher {
     }
 
     fn new_gap_id(&self) -> String {
-        format!("codex-live-gap:{}", Ulid::new())
+        format!("codex-live-gap:{}", Ulid::generate())
     }
 
     fn prepare_events(&self, events: &mut [NativeEvent], cursor: &str) -> Result<()> {

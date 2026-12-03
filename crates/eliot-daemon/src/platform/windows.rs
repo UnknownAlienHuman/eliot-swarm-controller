@@ -106,12 +106,6 @@ pub(crate) fn acquire_start_removal_event(data_dir: &Path) -> Result<OwnedHandle
     ))
 }
 
-/// Only one daemon can check this vendor's machine installation at once.
-/// The vendor launcher records the cadence and owns locking of its update.
-pub(crate) fn try_acquire_launcher_check(harness: &str) -> Result<Option<OwnedHandle>> {
-    try_acquire_global_event(&format!(r"Global\EliotSwarmLauncherUpdate.{harness}"))
-}
-
 /// Prefer breakaway from any enclosing Job. A private daemon can inherit
 /// its caller's restrictive Job, which is outside its own Agents' Jobs.
 pub(crate) fn create_private_directory(path: &Path) -> Result<bool> {

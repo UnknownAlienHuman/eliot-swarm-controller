@@ -79,9 +79,9 @@ pub use resolution::{
 };
 pub use retention::{RetentionReport, RetentionSpaceStatus, StoreCompactionReport};
 pub use rules::{
-    RuleCatchUpAction, RuleCatchUpActionOutcome, RuleCatchUpAdmission, RuleCursorOutcome,
-    RuleDefinitionInput, RuleEventAdmission, RuleEventInput, RuleProcessingState,
-    TimerDefinitionInput, TimerSlotAdmission, TimerSlotCommit,
+    FolderTaskInput, RuleCatchUpAction, RuleCatchUpActionOutcome, RuleCatchUpAdmission,
+    RuleCursorOutcome, RuleDefinitionInput, RuleEventAdmission, RuleEventInput,
+    RuleProcessingState, TimerDefinitionInput, TimerSlotAdmission, TimerSlotCommit,
 };
 pub use scripts::ScriptRunAdmission;
 pub use turn_recovery::{ActiveTurnRecovery, HistoricalTurn, HistoricalTurnCursor, RecoveredTurn};
@@ -390,8 +390,8 @@ pub use switch::{
 mod check_runs;
 mod swarm_usage;
 pub use check_runs::{
-    SecretScanOutcome, SecretScanWork, TaskCheckOutcome, TaskCheckRun, TaskCheckStep,
-    TaskCheckWork, TaskDoneObservation, TaskDoneSubmission,
+    SecretScanOutcome, SecretScanWork, TaskCheckOutcome, TaskCheckReceipt, TaskCheckRun,
+    TaskCheckStep, TaskCheckWork, TaskDoneObservation, TaskDoneSubmission,
 };
 pub(crate) mod task_attempts;
 mod task_integration;
@@ -400,11 +400,12 @@ pub use task_attempts::{
     TaskAnalysisAdmission, TaskAnalysisRoute, TaskClaimBlockerTransition, TaskClaimCandidate,
     TaskClaimInput, TaskClaimOutcome, TaskDetectorSteer, TaskDispatchState, TaskIntentKind,
     TaskIntentWork, TaskRuntimeIntent, TaskStopProof, TaskTurnCapture, TaskWorkspaceCustody,
-    TaskWorkspaceCustodyRow,
+    TaskWorkspaceCustodyRow, TaskWorkspaceHandoff,
 };
 pub use task_integration::{
     IntegrationOutcome, IntegrationPhase, IntegrationRebuildInput, TaskCleanupEffect,
-    TaskCleanupStep, TaskIntegrationStep, TaskPublicationCandidate,
+    TaskCleanupStep, TaskForgeIntent, TaskForgeOutcome, TaskIntegrationStep, TaskPrIntent,
+    TaskPrReceipt, TaskPublicationCandidate,
 };
 pub use tasks::{TaskAggregateReview, TaskExport, TaskExportNotice};
 mod work_truth;
@@ -774,7 +775,7 @@ impl Store {
             retention_processes_cursor: None,
             retention_attention_advisory_cursor: None,
             git_observed_at: BTreeMap::new(),
-            goal_holder: Ulid::new().to_string(),
+            goal_holder: Ulid::generate().to_string(),
             hierarchy_limits: core::api::HierarchyLimits::default(),
             capacity_policy: None,
             remote_manager_policy: None,

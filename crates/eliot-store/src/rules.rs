@@ -14,7 +14,7 @@ mod rule_timers;
 
 pub(super) use rule_history::gate_rule_action_dispatch_tx;
 pub use rule_history::{RuleCatchUpAction, RuleCatchUpActionOutcome, RuleCatchUpAdmission};
-pub use rule_timers::{TimerDefinitionInput, TimerSlotAdmission, TimerSlotCommit};
+pub use rule_timers::{FolderTaskInput, TimerDefinitionInput, TimerSlotAdmission, TimerSlotCommit};
 
 const RULE_ACTION_WINDOW_MS: i64 = 60_000;
 const RULE_ACTION_LIMIT: i64 = 10;
@@ -355,6 +355,7 @@ fn next_rule_cause_depth(trigger_cause: Option<&core::EventCause>) -> u8 {
 
 enum RuleParentOutcome<'a> {
     Admitted,
+    FolderTask,
     Rejected { error: &'a Error },
 }
 
@@ -3418,6 +3419,7 @@ fn insert_rule_parent_with_event_mode(
     }
     let (child_ids, state, rejection) = match &outcome_kind {
         RuleParentOutcome::Admitted => (vec![key.child_id.clone()], CommandState::Applied, None),
+        RuleParentOutcome::FolderTask => (Vec::new(), CommandState::Applied, None),
         RuleParentOutcome::Rejected { error } => (Vec::new(), CommandState::Rejected, Some(*error)),
     };
     let args = &key.args;

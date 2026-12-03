@@ -14,9 +14,9 @@
 
 **Зависит от.** [store.md](store.md), [runtime.md](runtime.md), [task-controller.md](task-controller.md), [integrator.md](integrator.md).
 
-**Статус.** Схема супервизии и пределы — целевая политика. Локальный Windows профиль использует учётную запись владельца. Контракт отсоединённого runtime, Windows Job, pipe и остановка поколения требуют реальных запусков этапа 6; результаты прототипов — [STATUS.md](../STATUS.md).
+**Статус.** Runtime adoption and platform stop evidence are Stage 6 targets. Current boot recovery reads committed Task intents before dispatch and uses the retained custody proof and same-session resume path. The Windows daemon runs as a per-user scheduled task. [Measured status](../STATUS.md).
 
-Донор: `crates/eliot-daemon/src/router/goals.rs`, `automation.rs` (событийное пробуждение), `platform/`, `startup.rs`, `workspaces.rs` (платформенные операции); границы переноса — [code-map.toml](../code-map.toml).
+Донор: `crates/eliot-daemon/src/router/goals.rs`, `automation.rs` (событийное пробуждение), `platform/`, `startup.rs`, `workspaces.rs` (платформенные операции); границы переноса — [code-map.toml](../code-map.toml). Stage 6 source anchors at the opening base are `crates/eliot-daemon/src/router/command/task_execution.rs:80`, `crates/eliot-daemon/src/router/command/task_execution.rs:514`, `crates/eliot/src/cli/autostart/windows.rs:96`.
 
 ## Дерево супервизии
 

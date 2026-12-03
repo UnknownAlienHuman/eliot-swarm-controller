@@ -1141,8 +1141,13 @@ pub(super) fn resolve_analysis_stop_tx(
             },
         )?
     };
-    db!(tx.execute("UPDATE task_analysis_subjects SET closed_at=?2 WHERE packet_digest=?1 AND closed_at IS NULL",
-        params![packet,now]));
+    let restart_clean = !aggregate && verdict.request.verdict == TaskVerdictDecision::RestartClean;
+    db!(tx.execute(
+        "UPDATE task_analysis_subjects SET closed_at=?2,
+             verdict=CASE WHEN ?3 THEN json_set(verdict,'$.restart_clean_applied',json('true')) ELSE verdict END
+         WHERE packet_digest=?1 AND closed_at IS NULL",
+        params![packet, now, restart_clean],
+    ));
     let mut events = persist_task_result_transition_tx(tx, &transition, now)?;
     events.push(insert_daemon_event(
         tx,
@@ -1154,6 +1159,29 @@ pub(super) fn resolve_analysis_stop_tx(
         json!({"scope":scope,"verdict_id":verdict.request.id,"status":transition.state.status}),
     )?);
     Ok(events)
+}
+
+pub(super) fn restart_clean_applied_on(
+    conn: &Connection,
+    replacement: &CommandScope,
+    source_generation: i64,
+) -> Result<bool> {
+    // A submitted verdict can also be closed by edit or cancellation. Only
+    // the analysis transition that committed Ready can supersede the handoff.
+    Ok(db!(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM task_analysis_subjects s
+         WHERE s.task_id=?1 AND s.gen>=?2 AND s.gen<?3 AND s.closed_at IS NOT NULL
+           AND json_extract(s.verdict,'$.request.verdict')='restart_clean'
+           AND (json_extract(s.verdict,'$.restart_clean_applied')=1 OR EXISTS(
+             SELECT 1 FROM events e WHERE e.kind='task.analysis_resolved' AND e.ts=s.closed_at
+               AND json_extract(e.data,'$.scope.task')=s.task_id
+               AND json_extract(e.data,'$.scope.gen')=s.gen
+               AND json_extract(e.data,'$.scope.attempt_id')=s.analyst_attempt_id
+               AND json_extract(e.data,'$.verdict_id')=json_extract(s.verdict,'$.request.id')
+               AND json_extract(e.data,'$.status')='ready')))",
+        params![replacement.task, source_generation, replacement.r#gen],
+        |row| row.get(0),
+    )))
 }
 
 pub(super) fn resolve_review_stop_tx(

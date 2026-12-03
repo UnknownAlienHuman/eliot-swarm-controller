@@ -218,7 +218,7 @@ impl PluginHost {
     }
 
     async fn issue_task_credential(&self, scope: &CommandScope) -> Result<String> {
-        let credential = format!("{}{}", Ulid::new(), Ulid::new());
+        let credential = format!("{}{}", Ulid::generate(), Ulid::generate());
         let digest = eliot_core::api::inference::sha256_hex(credential.as_bytes());
         self.state
             .store
@@ -622,7 +622,7 @@ impl PluginHost {
                 "Codex Task plugin has no stderr pipe",
             )
         })?;
-        let crash_nonce = format!("{}{}", Ulid::new(), Ulid::new());
+        let crash_nonce = format!("{}{}", Ulid::generate(), Ulid::generate());
         write_plugin_crash_nonce(&mut stdin, &crash_nonce).await;
         let source_credentials = source_secret_snapshot(
             &request.profile,

@@ -33,6 +33,7 @@ mod instructions;
 pub(crate) mod launch_queue;
 mod launch_refusal;
 mod launch_result;
+mod task_checks;
 mod task_publication;
 mod task_records;
 pub(crate) use launch_result::RULE_WORKTREE_GUARD_ARG;
@@ -66,7 +67,7 @@ mod work_truth;
 #[path = "plugin_host/mod.rs"]
 pub(in crate::router) mod plugin_host;
 
-pub(crate) use cleanup::remove_dir_all;
+pub(crate) use cleanup::{prune_check_cargo_target, remove_dir_all};
 pub(crate) use plugin_host::{SecretSet, build_process_environment, minimal_plugin_environment};
 
 use crate::harness_capabilities::HarnessCapabilities;
@@ -1652,7 +1653,7 @@ impl Router {
             .await;
             return None;
         }
-        let id = ulid::Ulid::new().to_string();
+        let id = ulid::Ulid::generate().to_string();
         let args = if candidate.interrupted {
             match self
                 .continuation_brief(
@@ -1977,7 +1978,7 @@ impl Router {
         } else {
             None
         };
-        let mut deny = SubmitCommand::new(ulid::Ulid::new().to_string(), "deny");
+        let mut deny = SubmitCommand::new(ulid::Ulid::generate().to_string(), "deny");
         deny.target = Some(agent.clone());
         deny.expected_generation = Some(generation);
         deny.expected_turn_id = Some(turn_id.clone());
@@ -1990,7 +1991,7 @@ impl Router {
         self.submit(&json!(deny), &Principal::Owner, "command.submit")
             .await?;
 
-        let mut inject = SubmitCommand::new(ulid::Ulid::new().to_string(), "inject");
+        let mut inject = SubmitCommand::new(ulid::Ulid::generate().to_string(), "inject");
         inject.target = Some(agent.clone());
         inject.expected_generation = Some(generation);
         inject.expected_turn_id = Some(turn_id);
@@ -5298,6 +5299,29 @@ impl Router {
         Ok(Some(admission))
     }
 
+    pub(crate) async fn commit_folder_timer_slot(
+        &self,
+        state: &TimerStateView,
+        slot: TimerSlotCommit,
+        rule_revision: i64,
+        input: eliot_store::FolderTaskInput,
+        now: i64,
+    ) -> Result<Option<TimerSlotAdmission>> {
+        let secrets = self.secret_policy_snapshot();
+        let mut store = self.inner.store.lock().await;
+        if !self.rule_firings_open() {
+            return Ok(None);
+        }
+        self.flush_task_controls(&mut store)?;
+        let admission =
+            store.commit_folder_timer_slot(state, slot, rule_revision, input, &secrets, now)?;
+        self.publish_locked(&admission.events);
+        if admission.is_new {
+            self.signal_progress();
+        }
+        Ok(Some(admission))
+    }
+
     pub(crate) fn subscribe_rule_events(&self) -> broadcast::Receiver<Event> {
         self.inner.bus.subscribe()
     }
@@ -5657,6 +5681,10 @@ impl Router {
             harnesses.push(DoctorHarnessEntry {
                 harness: (*harness).to_owned(),
                 installed,
+                executable: serde_json::from_value(entry["executable"].clone()).ok(),
+                launch_capabilities: version
+                    .as_ref()
+                    .and(HarnessCapabilities::of(harness).launch_capabilities),
                 version,
                 check_outcome,
                 checked_version: checked.and_then(|row| row.checked_version.clone()),

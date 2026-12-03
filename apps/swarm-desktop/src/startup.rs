@@ -216,7 +216,7 @@ fn record(entry: &str) -> Option<PathBuf> {
     while !entry.is_char_boundary(end) {
         end -= 1;
     }
-    let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let now = format!("{:.3}", jiff::Timestamp::now());
     writeln!(file, "{now} {}", &entry[..end]).ok()?;
     Some(path)
 }

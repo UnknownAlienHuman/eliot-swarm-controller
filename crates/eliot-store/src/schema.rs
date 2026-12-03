@@ -66,7 +66,10 @@ const TASK_COUNTER_OBSERVATIONS_AND_ANALYSIS_VERSION: i64 = 172;
 const TASK_AUXILIARY_GENERATION_VERSION: i64 = 173;
 const TASK_INTEGRATION_STEPS_VERSION: i64 = 174;
 const TASK_INTEGRATION_REBUILD_VERSION: i64 = 175;
-const TASK_WORKSPACE_CLEANUP_VERSION: i64 = 177;
+const TASK_FOLDER_ADMISSION_VERSION: i64 = 176;
+const TASK_CHECK_RUN_RECEIPT_VERSION: i64 = 178;
+const TASK_FORGE_PUBLICATION_VERSION: i64 = 179;
+const TASK_WORKSPACE_CLEANUP_VERSION: i64 = 180;
 
 fn has_restart_continuation_brief_column(connection: &Connection) -> Result<bool> {
     connection
@@ -3588,7 +3591,24 @@ impl Store {
                 Some(TASK_INTEGRATION_REBUILD_VERSION),
             )?;
         }
-        if current < TASK_WORKSPACE_CLEANUP_VERSION {
+        if current < TASK_FOLDER_ADMISSION_VERSION {
+            self.migrate_sql(
+                "ALTER TABLE assignment_admissions ADD COLUMN task_id TEXT REFERENCES tasks(id);
+                 CREATE UNIQUE INDEX assignment_admissions_task
+                   ON assignment_admissions(task_id)
+                   WHERE task_id IS NOT NULL;
+                 ALTER TABLE assignment_legacy_floors ADD COLUMN task_cutover_at INTEGER;",
+                Some(TASK_FOLDER_ADMISSION_VERSION),
+            )?;
+        }
+        if current < TASK_CHECK_RUN_RECEIPT_VERSION {
+            self.migrate_sql(
+                "ALTER TABLE check_runs ADD COLUMN local_receipt TEXT
+                     CHECK(local_receipt IS NULL OR json_valid(local_receipt));",
+                Some(TASK_CHECK_RUN_RECEIPT_VERSION),
+            )?;
+        }
+        if current < TASK_FORGE_PUBLICATION_VERSION {
             self.migrate_sql(
                 "CREATE TABLE integration_steps_new (
                      id TEXT PRIMARY KEY,
@@ -3596,7 +3616,8 @@ impl Store {
                      rev INTEGER NOT NULL,
                      gen INTEGER NOT NULL,
                      common_dir TEXT NOT NULL,
-                     kind TEXT NOT NULL CHECK(kind IN ('merge_test','squash','push_main','cleanup')),
+                     kind TEXT NOT NULL CHECK(kind IN
+                         ('merge_test','squash','push_main','cleanup','push_branch','pr')),
                      state TEXT NOT NULL CHECK(state IN ('planned','sending','unknown','done','failed','cancelled')),
                      input TEXT NOT NULL CHECK(json_valid(input)
                          AND (kind<>'cleanup' OR json_type(input,'$.scope.attempt_id') IS 'text')),
@@ -3620,8 +3641,13 @@ impl Store {
                      ON integration_steps(json_extract(input,'$.scope.attempt_id'))
                      WHERE kind='cleanup' AND state IN ('planned','sending','unknown');
                  CREATE INDEX integration_steps_task ON integration_steps(task_id,rev,gen,updated_at);",
-                Some(TASK_WORKSPACE_CLEANUP_VERSION),
+                Some(TASK_FORGE_PUBLICATION_VERSION),
             )?;
+        }
+        if current < TASK_WORKSPACE_CLEANUP_VERSION {
+            // Forge migration 179 already creates the cleanup kind and both
+            // partial indexes. Record the cleanup cutover without rebuilding the journal.
+            self.migrate_sql("", Some(TASK_WORKSPACE_CLEANUP_VERSION))?;
         }
         Ok(())
     }

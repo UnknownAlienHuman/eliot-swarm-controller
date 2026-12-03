@@ -1108,12 +1108,12 @@ pub(super) fn handoff_tx(
                 moved.value.moved,
             )
         };
-    let brief_command = Ulid::new().to_string();
+    let brief_command = Ulid::generate().to_string();
     let transfers: Vec<SendTransfer> = originals
         .iter()
         .map(|c| SendTransfer {
             original: c.id.clone(),
-            successor: Ulid::new().to_string(),
+            successor: Ulid::generate().to_string(),
         })
         .collect();
     let children = std::iter::once(brief_command.clone())

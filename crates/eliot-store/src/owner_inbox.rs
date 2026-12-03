@@ -27,6 +27,7 @@ pub(crate) const REPEATED_FAILURE_REASON: &str = "repeated_failure";
 /// reports it without a second liveness sample.
 pub(crate) const PROBE_RECOVERY_NEEDS_OWNER: &str = "provider_probe_artifact_unknown";
 const ARTIFACT_LEDGER_SUBJECT: &str = "artifact-ledger";
+const CLEANUP_WORKTREES_SUBJECT: &str = "automatic-sweep";
 const TASK_OWNER_WAIT_PAGE_SIZE: usize = 100;
 
 fn queued_sends_blocked_by(
@@ -98,6 +99,58 @@ fn artifact_capacity_item(connection: &Connection) -> eliot_core::Result<Option<
     }))
 }
 
+fn cleanup_worktrees_item(
+    connection: &Connection,
+    now: i64,
+) -> eliot_core::Result<Option<OwnerInboxItem>> {
+    use std::fmt::Write;
+    let Some((seq, finished_at, mut data)) =
+        super::cleanup::latest_cleanup_sweep_decisions(connection)?
+    else {
+        return Ok(None);
+    };
+    let total = data["total"].as_u64().unwrap_or_default();
+    if total == 0 {
+        return Ok(None);
+    }
+    let worktrees: Vec<(String, i64, String)> = serde_json::from_value(data["worktrees"].take())
+        .map_err(|_| {
+            eliot_core::Error::new(
+                ErrorCode::SourceIntegrity,
+                "invalid cleanup sweep decisions",
+            )
+        })?;
+    let mut instructions = String::from(
+        "Commit or stash tracked edits, preserve untracked files, or merge unmerged work. The next sweep checks again. To remove a clean worktree now while retaining its branch:\n",
+    );
+    for (agent, generation, reason) in &worktrees {
+        let _ = writeln!(
+            instructions,
+            "{agent} generation {generation} ({reason})\n  swarm worktree remove {agent} --generation {generation}"
+        );
+    }
+    if total > worktrees.len() as u64 {
+        let _ = writeln!(
+            instructions,
+            "{} more worktrees. Browse cleanup inventory with swarm cleanup plan --scope all.",
+            total - worktrees.len() as u64
+        );
+    }
+    let mut pending = item(
+        OwnerInboxKind::CleanupWorktrees,
+        CLEANUP_WORKTREES_SUBJECT.to_owned(),
+        seq.to_string(),
+        now,
+        finished_at,
+        "worktrees_awaiting_owner_decision",
+        None,
+        Vec::new(),
+    );
+    pending.detail = Some(format!("{total} worktrees await an Owner decision."));
+    pending.instructions = Some(instructions);
+    Ok(Some(pending))
+}
+
 pub(crate) fn project(
     connection: &Connection,
     now: i64,
@@ -135,6 +188,7 @@ pub(super) fn project_into(
     project_held_tasks(connection, now, items, None)?;
     project_task_cleanup_waits(connection, now, items, None)?;
     project_assignment_waits(connection, now, items, &mut liveness, &[])?;
+    project_folder_timer_waits(connection, now, items, None)?;
     project_timers(connection, now, items, &mut liveness, &[])?;
     project_handoffs(connection, now, items, &mut liveness, &[])?;
     project_switch_fences(connection, now, items, &mut liveness, &[])?;
@@ -142,6 +196,9 @@ pub(super) fn project_into(
     project_probe_recovery_artifacts(connection, now, items, &mut liveness, &[])?;
     project_repeated_failures(connection, now, items, None)?;
     if let Some(item) = artifact_capacity_item(connection)? {
+        items.push(item);
+    }
+    if let Some(item) = cleanup_worktrees_item(connection, now)? {
         items.push(item);
     }
     project_unknown_project_checks(connection, now, items, &mut liveness, &[])?;
@@ -177,6 +234,13 @@ pub(crate) fn project_item(
         return Ok(items.pop());
     }
     if kind == OwnerInboxKind::LaunchQueue
+        && let Some(rule) = subject.strip_prefix("folder_timer:")
+    {
+        let mut items = Vec::new();
+        project_folder_timer_waits(db, now, &mut items, Some(rule))?;
+        return Ok(items.pop());
+    }
+    if kind == OwnerInboxKind::LaunchQueue
         && let Some(task_subject) = subject.strip_prefix("task:")
     {
         let Some((project_id, task_id)) = task_subject.split_once(':') else {
@@ -197,6 +261,13 @@ pub(crate) fn project_item(
         OwnerInboxKind::ArtifactCapacity => {
             return if subject == ARTIFACT_LEDGER_SUBJECT {
                 artifact_capacity_item(db)
+            } else {
+                Ok(None)
+            };
+        }
+        OwnerInboxKind::CleanupWorktrees => {
+            return if subject == CLEANUP_WORKTREES_SUBJECT {
+                cleanup_worktrees_item(db, now)
             } else {
                 Ok(None)
             };
@@ -2786,6 +2857,19 @@ fn project_task_owner_waits(
                 detail.push('.');
             }
             projected.detail = Some(detail);
+            if intent_kind.as_deref() == Some("start")
+                && dispatch_state.as_deref() == Some("planned")
+                && let Some(id) = super::coordination::owner_wait_delivery_on(
+                    db,
+                    &format!("task-workspace:{}", row.task_id),
+                )?
+            {
+                let wait = super::task_attempts::task_workspace_owner_wait(row.retry_at_ms);
+                projected.reason.clone_from(&wait.reason);
+                apply_owner_wait(&mut projected, Some(id), wait);
+                items.push(projected);
+                continue;
+            }
             if intent_kind.is_none()
                 && let Some(id) = super::coordination::owner_wait_delivery_on(
                     db,
@@ -2938,6 +3022,48 @@ fn project_assignment_waits(
                 vec![inspect],
             ));
         }
+    }
+    Ok(())
+}
+
+fn project_folder_timer_waits(
+    db: &Connection,
+    now: i64,
+    items: &mut dyn OwnerInboxItemSink,
+    rule: Option<&str>,
+) -> eliot_core::Result<()> {
+    let mut statement = db
+        .prepare_cached(
+            "SELECT t.rule,m.delivery_id,m.admitted_at,m.text FROM timers t
+         JOIN rule_state r ON r.principal=t.principal AND r.rule=t.rule
+         JOIN messages m ON m.recipient=0 AND m.thread='folder-timer:' || t.rule
+             AND m.owner_wait_closed_at IS NULL
+         LEFT JOIN paused_assignment_timers p ON p.rule=t.rule
+         WHERE t.principal='owner' AND r.enabled AND p.rule IS NULL
+           AND (?1 IS NULL OR t.rule=?1)",
+        )
+        .map_err(sql_error)?;
+    let mut rows = statement.query([rule]).map_err(sql_error)?;
+    while let Some(row) = rows.next().map_err(sql_error)? {
+        let rule: String = row.get(0).map_err(sql_error)?;
+        let delivery: String = row.get(1).map_err(sql_error)?;
+        let admitted: i64 = row.get(2).map_err(sql_error)?;
+        let raw: String = row.get(3).map_err(sql_error)?;
+        let wait: OwnerWait = serde_json::from_str(&raw).map_err(|_| {
+            crate::Error::new(ErrorCode::Corrupt, "Folder timer wait Envelope is invalid")
+        })?;
+        let mut entry = item(
+            OwnerInboxKind::LaunchQueue,
+            format!("folder_timer:{rule}"),
+            delivery.clone(),
+            now,
+            admitted,
+            &wait.reason,
+            None,
+            vec![action("inspect", "timer.get", json!({"id":rule}))],
+        );
+        apply_owner_wait(&mut entry, Some(delivery), wait);
+        items.push(entry);
     }
     Ok(())
 }

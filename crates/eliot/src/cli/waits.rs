@@ -278,5 +278,5 @@ pub(super) async fn pause(deadline: Instant) {
 }
 
 pub(super) fn retry_jitter() -> Duration {
-    Duration::from_millis(ulid::Ulid::new().random() as u64 % 50)
+    Duration::from_millis(ulid::Ulid::generate().random() as u64 % 50)
 }

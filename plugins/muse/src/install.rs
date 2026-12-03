@@ -34,8 +34,6 @@ pub fn discovery() -> InstallDiscovery {
     InstallDiscovery {
         name: "muse",
         model_hold_revision: Some(model_hold_revision),
-        #[cfg(windows)]
-        launcher_update: Some(update::due_launcher_update),
         exe_stems: &["muse"],
         strategy: InstallStrategy::MetadataVersion(payload_version),
         cli_identity: None,

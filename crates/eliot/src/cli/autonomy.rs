@@ -2,7 +2,7 @@ use super::{args::AutonomyArgs, support::Failure};
 use eliot_core::api::{AutonomyRequest, AutonomyResponse, AutonomyRow};
 use std::{
     path::Path,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 pub(super) async fn run(args: AutonomyArgs, data_dir: &Path, json: bool) -> Result<u8, Failure> {
@@ -24,16 +24,15 @@ pub(super) async fn run(args: AutonomyArgs, data_dir: &Path, json: bool) -> Resu
 }
 
 fn parse_since(value: &str) -> Result<i64, Failure> {
-    let time = if let Ok(millis) = value.parse::<i64>() {
+    if let Ok(millis) = value.parse::<i64>() {
         return Ok(millis);
-    } else if let Ok(time) = humantime::parse_rfc3339(value) {
-        Some(time)
-    } else if let Ok(duration) = humantime::parse_duration(value) {
-        SystemTime::now().checked_sub(duration)
-    } else {
-        None
-    };
-    time.and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+    }
+    if let Some(millis) = parse_since_utc(value) {
+        return Ok(millis);
+    }
+    eliot_core::parse_elapsed_duration(value)
+        .and_then(|duration| SystemTime::now().checked_sub(duration))
+        .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
         .and_then(|duration| i64::try_from(duration.as_millis()).ok())
         .ok_or_else(|| {
             Failure::new(
@@ -43,14 +42,31 @@ fn parse_since(value: &str) -> Result<i64, Failure> {
         })
 }
 
+fn parse_since_utc(value: &str) -> Option<i64> {
+    let (date_time, suffix) = value.split_at_checked(19)?;
+    if date_time.as_bytes()[10] != b'T' || !(suffix.ends_with('Z') || suffix.ends_with("+00:00")) {
+        return None;
+    }
+    // Preserve the older UTC parser's treatment of an empty fraction and a
+    // short suffix beginning and ending with Z.
+    let normalized;
+    let value = if matches!(suffix, ".Z" | ".+00:00") {
+        normalized = format!("{date_time}{}", &suffix[1..]);
+        normalized.as_str()
+    } else if suffix.starts_with('Z') && (2..=6).contains(&suffix.len()) {
+        normalized = format!("{date_time}Z");
+        normalized.as_str()
+    } else {
+        value
+    };
+    let (nanos, _) = eliot_core::parse_rfc3339_epoch_nanos(value)?;
+    let millis = i64::try_from(nanos.div_euclid(1_000_000)).ok()?;
+    (millis >= 0).then_some(millis)
+}
+
 fn timestamp(millis: i64) -> String {
-    u64::try_from(millis)
-        .ok()
-        .and_then(|millis| UNIX_EPOCH.checked_add(Duration::from_millis(millis)))
-        .map_or_else(
-            || millis.to_string(),
-            |time| humantime::format_rfc3339_millis(time).to_string(),
-        )
+    super::support::utc_datetime(millis)
+        .map_or_else(|| millis.to_string(), |time| format!("{time:.3}Z"))
 }
 
 fn row<T>(title: &str, row: &AutonomyRow<T>, print_counts: impl FnOnce(&T)) {

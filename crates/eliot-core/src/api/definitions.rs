@@ -105,6 +105,8 @@ pub struct RouteQualificationTarget {
     pub process_profile_rev: Option<String>,
     pub credential_selector: Option<CredentialRouteSelector>,
     pub executable: Option<RouteExecutableIdentity>,
+    #[serde(default, skip_serializing_if = "ProcessRestrictions::is_empty")]
+    pub restrictions: ProcessRestrictions,
 }
 
 impl RouteQualificationTarget {
@@ -123,6 +125,44 @@ pub struct RouteExecutableIdentity {
     pub path: String,
     pub size: u64,
     pub modified: (u64, u32),
+}
+
+/// Platform capabilities explicitly required by the Owner's launch profile.
+#[derive(
+    schemars::JsonSchema, Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize,
+)]
+#[serde(default, deny_unknown_fields)]
+pub struct ProcessRestrictions {
+    #[serde(skip_serializing_if = "crate::is_false")]
+    pub require_os_isolation: bool,
+    #[serde(skip_serializing_if = "crate::is_false")]
+    pub require_network_isolation: bool,
+    #[serde(skip_serializing_if = "crate::is_false")]
+    pub require_detached_custody: bool,
+}
+
+impl ProcessRestrictions {
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// Nonsecret inputs to the existing qualified harness process profile.
+#[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HarnessProcessProfile {
+    /// Owner-approved environment additions to the platform's base allowlist.
+    pub pass_env: Vec<String>,
+    /// Selected environment lookups, never their resolved values.
+    pub secret_refs: Vec<String>,
+}
+
+/// Operations declared by the adapter. A version probe does not exercise them.
+#[derive(schemars::JsonSchema, Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HarnessLaunchCapabilities {
+    pub launch: bool,
+    pub resume: bool,
 }
 
 #[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -147,6 +187,10 @@ pub struct RouteQualification {
     pub binding: RouteQualificationBinding,
     pub checked_at_ms: i64,
     pub refusal: Option<RouteQualificationRefusal>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process_profile: Option<HarnessProcessProfile>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launch_capabilities: Option<HarnessLaunchCapabilities>,
 }
 
 impl RouteQualification {
@@ -170,6 +214,9 @@ pub enum RouteQualificationRefusal {
     VersionUnavailable,
     VersionBelowMinimum { minimum: String },
     CapabilityMissing { capability: TaskRouteCapability },
+    OsIsolationUnverified,
+    NetworkIsolationUnverified,
+    DetachedCustodyUnverified,
     CredentialRouteNotApplicable,
 }
 
@@ -186,6 +233,13 @@ impl RouteQualificationRefusal {
             Self::CapabilityMissing { capability } => {
                 format!("the adapter lacks {}", capability.description())
             }
+            Self::OsIsolationUnverified => "the requested OS isolation is unverified".into(),
+            Self::NetworkIsolationUnverified => {
+                "the requested network isolation is unverified".into()
+            }
+            Self::DetachedCustodyUnverified => {
+                "the requested detached process custody is unverified".into()
+            }
             Self::CredentialRouteNotApplicable => {
                 "the selected credential route is not applicable".into()
             }
@@ -200,14 +254,16 @@ pub enum TaskRouteCapability {
     StructuredTurnCompletion,
     Stop,
     ReadSessionById,
+    ResumeSessionById,
 }
 
 impl TaskRouteCapability {
-    pub const REQUIRED: [Self; 4] = [
+    pub const REQUIRED: [Self; 5] = [
         Self::StartWithExplicitEnvironment,
         Self::StructuredTurnCompletion,
         Self::Stop,
         Self::ReadSessionById,
+        Self::ResumeSessionById,
     ];
 
     fn description(self) -> &'static str {
@@ -216,6 +272,7 @@ impl TaskRouteCapability {
             Self::StructuredTurnCompletion => "structured turn completion",
             Self::Stop => "stop",
             Self::ReadSessionById => "session readback by id",
+            Self::ResumeSessionById => "same-session resume by id",
         }
     }
 }

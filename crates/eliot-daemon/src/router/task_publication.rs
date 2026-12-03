@@ -1,13 +1,14 @@
 //! Drives the repository publication journal from committed Task state.
 
+use super::task_checks::{CheckPhase, FrozenCheckInput};
 use super::{Router, now_ms};
 use crate::git_actions::task_publication::{self, PublicationGit, PushReply};
 use crate::git_integration::{IntegrationLease, boot_id, prepare_secret_scan, sender_closed};
-use crate::scripts::process::TASK_BASE_ENV;
 use eliot_core::{Error, ErrorCode, Result};
 use eliot_store::{
     IntegrationOutcome, IntegrationPhase, IntegrationRebuildInput, SecretScanOutcome,
-    SecretScanWork, TaskCheckOutcome, TaskCheckRun, TaskCheckStep, TaskIntegrationStep,
+    SecretScanWork, TaskCheckStep, TaskForgeIntent, TaskForgeOutcome, TaskIntegrationStep,
+    TaskPublicationCandidate,
 };
 use std::{collections::HashSet, time::Duration};
 use tokio::{sync::watch, task::JoinSet, time::Instant};
@@ -110,45 +111,60 @@ impl Router {
         repository: &str,
         shutdown: watch::Receiver<bool>,
     ) -> Result<()> {
-        match self.prepare_publication(task, project, repository).await {
+        let candidate = match self.inner.store.lock().await.integration_candidate(task) {
+            Ok(candidate) => candidate,
+            Err(error) if publication_preflight_wait(&error) => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        match self
+            .prepare_publication(&candidate, project, repository)
+            .await
+        {
             Ok(step) => self.advance_publication(step, shutdown).await,
             Err(error) if publication_preflight_wait(&error) => self
                 .inner
                 .store
                 .lock()
                 .await
-                .wait_for_publication_preflight(task, now_ms()),
+                .wait_for_publication_preflight(
+                    &candidate,
+                    publication_wait_reason(&error),
+                    now_ms(),
+                ),
             Err(error) => Err(error),
         }
     }
 
     async fn prepare_publication(
         &self,
-        task: &str,
+        candidate: &TaskPublicationCandidate,
         project: &str,
         repository: &str,
     ) -> Result<TaskIntegrationStep> {
-        let (candidate, registration) = {
+        let registration = {
             let store = self.inner.store.lock().await;
             let registration = store
                 .get_project_registration("owner", project)?
                 .ok_or_else(|| {
                     Error::new(ErrorCode::NotFound, "Publication Project is unavailable")
+                        .with_where("publication.target.registration")
                 })?;
             if registration.repo_common_dir != repository {
                 return Err(Error::new(
                     ErrorCode::IdentityChanged,
                     "Publication Project changed repository before preflight",
-                ));
+                )
+                .with_where("publication.target.registration"));
             }
-            (store.integration_candidate(task)?, registration)
+            registration
         };
         crate::automation::verify_project_registration(&self.inner.data_root, &registration)
-            .await?;
+            .await
+            .map_err(|error| error.with_where("publication.target.registration"))?;
         let transport = task_publication::freeze(&registration, &candidate.base).await?;
-        let id = Ulid::new().to_string();
+        let id = Ulid::generate().to_string();
         let mut store = self.inner.store.lock().await;
-        let event = store.plan_task_integration(&id, &candidate, &transport, now_ms())?;
+        let event = store.plan_task_integration(&id, candidate, &transport, now_ms())?;
         self.publish_locked(&[event]);
         store.integration_step(&id)
     }
@@ -159,7 +175,7 @@ impl Router {
         shutdown: watch::Receiver<bool>,
     ) -> Result<()> {
         use IntegrationPhase::*;
-        if !matches!(step.phase, PushSending | PushUnknown) {
+        if !step.phase.effect_pending() {
             let events = self
                 .inner
                 .store
@@ -173,16 +189,36 @@ impl Router {
             }
         }
         if step.origin_wait_expired {
-            if let Ok(git) = PublicationGit::open(&self.inner.data_root, &step, shutdown).await
-                && let Ok(Some(tip)) = git.tip().await
-            {
-                let events = self.inner.store.lock().await.finish_unsent_origin_wait(
-                    &step.id,
-                    &tip,
-                    now_ms(),
-                )?;
-                self.publish_locked(&events);
-                self.cleanup_publication_view(&step.id);
+            let target = self
+                .inner
+                .store
+                .lock()
+                .await
+                .verify_integration_target(&step);
+            if let Err(error) = target {
+                return self.defer_unsent_publication(&step, error, &shutdown).await;
+            }
+            let probe = async {
+                let mut git =
+                    PublicationGit::open(&self.inner.data_root, &step, shutdown.clone()).await?;
+                git.qualify_hardened(self.secret_policy_snapshot()).await?;
+                git.qualify_target().await
+            }
+            .await;
+            match probe {
+                Ok(tip) => {
+                    let events = self.inner.store.lock().await.finish_unsent_origin_wait(
+                        &step.id,
+                        &tip,
+                        now_ms(),
+                    )?;
+                    self.publish_locked(&events);
+                    self.cleanup_publication_view(&step.id);
+                }
+                Err(error) => {
+                    self.defer_unsent_publication(&step, error, &shutdown)
+                        .await?;
+                }
             }
             return Ok(());
         }
@@ -196,12 +232,7 @@ impl Router {
                     .await
                     .begin_integration_preparation(&step.id, now_ms());
                 if let Err(error) = started {
-                    return if publication_preflight_wait(&error) {
-                        self.finish_publication(&step, IntegrationOutcome::Unexpected, None, true)
-                            .await
-                    } else {
-                        Err(error)
-                    };
+                    return self.defer_unsent_publication(&step, error, &shutdown).await;
                 }
                 let result = async {
                     let mut git =
@@ -212,7 +243,7 @@ impl Router {
                 .await;
                 match result {
                     Ok(new_oid) => {
-                        let next = Ulid::new().to_string();
+                        let next = Ulid::generate().to_string();
                         let events = self.inner.store.lock().await.record_integration_squash(
                             &step.id,
                             &next,
@@ -222,15 +253,18 @@ impl Router {
                         self.publish_locked(&events);
                         self.cleanup_publication_view(&step.id);
                     }
-                    Err(_) if *shutdown.borrow() => {}
-                    Err(_) => {
-                        self.finish_publication(&step, IntegrationOutcome::Unexpected, None, true)
-                            .await?
+                    Err(error) => {
+                        self.defer_unsent_publication(&step, error, &shutdown)
+                            .await?;
                     }
                 }
             }
             PushPlanned => self.send_publication(&step, shutdown).await?,
             PushSending | PushUnknown => self.reconcile_publication(&step, shutdown).await?,
+            BranchPlanned | BranchSending | BranchUnknown => {
+                self.drive_branch_publication(&step, shutdown).await?
+            }
+            PrPlanned | PrSending | PrUnknown => self.drive_pr_publication(&step, shutdown).await?,
         }
         Ok(())
     }
@@ -243,20 +277,7 @@ impl Router {
         let result = self.prepare_or_check_rebuild(step, shutdown.clone()).await;
         match result {
             Ok(()) => Ok(()),
-            Err(_) if *shutdown.borrow() => Ok(()),
-            Err(error)
-                if publication_preflight_wait(&error)
-                    || matches!(
-                        error.code,
-                        ErrorCode::SecretInConfig
-                            | ErrorCode::UnsafeDataDir
-                            | ErrorCode::UnsafePrivateFile
-                    ) =>
-            {
-                self.finish_publication(step, IntegrationOutcome::Unexpected, None, true)
-                    .await
-            }
-            Err(error) => Err(error),
+            Err(error) => self.defer_unsent_publication(step, error, &shutdown).await,
         }
     }
 
@@ -265,42 +286,23 @@ impl Router {
         step: &TaskIntegrationStep,
         shutdown: watch::Receiver<bool>,
     ) -> Result<()> {
+        if let Some(rebuild) = &step.rebuild {
+            return self.drive_rebuild_checks(step, rebuild, shutdown).await;
+        }
         self.inner
             .store
             .lock()
             .await
             .begin_integration_preparation(&step.id, now_ms())?;
-        let mut git = match PublicationGit::open(&self.inner.data_root, step, shutdown.clone())
-            .await
-        {
-            Ok(git) => git,
-            Err(error) if matches!(error.code, ErrorCode::Unavailable | ErrorCode::NotFound) => {
-                return self.wait_for_integration_origin(step, &shutdown).await;
-            }
-            Err(error) => return Err(error),
-        };
-        if let Some(rebuild) = &step.rebuild {
-            return self
-                .drive_rebuild_checks(step, &git, rebuild, shutdown)
-                .await;
-        }
-        let before = match git.tip().await {
-            Ok(Some(tip)) => tip,
-            _ => return self.wait_for_integration_origin(step, &shutdown).await,
-        };
+        let mut git = PublicationGit::open(&self.inner.data_root, step, shutdown.clone()).await?;
+        let before = git.qualify_target().await?;
         let base = if step.candidate.base == before {
             before
         } else {
-            match git.fetch_tip().await {
-                Ok(tip) => tip,
-                Err(error) if error.code == ErrorCode::Unavailable => {
-                    return self.wait_for_integration_origin(step, &shutdown).await;
-                }
-                Err(error) => return Err(error),
-            }
+            git.fetch_tip().await?
         };
         if step.candidate.base == base {
-            let next = Ulid::new().to_string();
+            let next = Ulid::generate().to_string();
             let events = self
                 .inner
                 .store
@@ -355,10 +357,35 @@ impl Router {
     async fn drive_rebuild_checks(
         &self,
         step: &TaskIntegrationStep,
-        git: &PublicationGit,
         rebuild: &IntegrationRebuildInput,
         shutdown: watch::Receiver<bool>,
     ) -> Result<()> {
+        let work = self
+            .inner
+            .store
+            .lock()
+            .await
+            .integration_check_work(&step.id)?;
+        if let TaskCheckStep::Run(run) = &work
+            && run.running
+        {
+            if let Some(outcome) = self.recover_frozen_check(run).await? {
+                self.inner.store.lock().await.settle_integration_check(
+                    &step.id,
+                    run,
+                    outcome,
+                    now_ms(),
+                )?;
+            }
+            return Ok(());
+        }
+        // A retained CheckRun is reconciled first. Starting further work still
+        // requires the selected target and publication admissions to be current.
+        self.inner
+            .store
+            .lock()
+            .await
+            .begin_integration_preparation(&step.id, now_ms())?;
         let Some(scan) = self
             .scan_integration_range(
                 step,
@@ -376,26 +403,24 @@ impl Router {
                     .await
             };
         };
-        let work = self
-            .inner
-            .store
-            .lock()
-            .await
-            .integration_check_work(&step.id)?;
         match work {
             TaskCheckStep::Run(mut run) => {
-                let outcome = if run.running {
-                    TaskCheckOutcome::Error(
-                        "Rebuild CheckRun was interrupted before settlement".to_owned(),
+                let Some(outcome) = self
+                    .execute_frozen_check(
+                        CheckPhase::Rebuild(&step.id),
+                        &mut run,
+                        FrozenCheckInput {
+                            checkout: &step.transport.canonical_checkout,
+                            common_dir: &step.transport.common_dir,
+                            base: &rebuild.base,
+                            tree: &rebuild.tree,
+                            commit: &rebuild.commit,
+                        },
+                        shutdown,
                     )
-                } else {
-                    let Some(outcome) = self
-                        .run_rebuild_check(step, git, rebuild, &mut run, shutdown)
-                        .await?
-                    else {
-                        return Ok(());
-                    };
-                    outcome
+                    .await?
+                else {
+                    return Ok(());
                 };
                 self.inner.store.lock().await.settle_integration_check(
                     &step.id,
@@ -435,66 +460,6 @@ impl Router {
         Ok(())
     }
 
-    async fn run_rebuild_check(
-        &self,
-        step: &TaskIntegrationStep,
-        git: &PublicationGit,
-        rebuild: &IntegrationRebuildInput,
-        run: &mut TaskCheckRun,
-        shutdown: watch::Receiver<bool>,
-    ) -> Result<Option<TaskCheckOutcome>> {
-        use super::project_checks::{CheckEnvironment, CheckOutcome, run_argv_with_index_evidence};
-        let policy = self.secret_policy_snapshot();
-        if policy.contains_value(&serde_json::json!(run.command.argv)) {
-            return Err(Error::new(
-                ErrorCode::SecretInConfig,
-                "A rebuild check contains a known credential",
-            ));
-        }
-        let checkout = git.prepare_check_checkout(rebuild).await?;
-        let mut environment = checkout.check_process_environment()?;
-        environment.set(TASK_BASE_ENV, &rebuild.base);
-        let Some(key) = self.inner.store.lock().await.begin_integration_check(
-            &step.id,
-            run,
-            &environment.digest(),
-            now_ms(),
-        )?
-        else {
-            return Ok(None);
-        };
-        run.subject_key = key;
-        let worktree = checkout.check_worktree()?;
-        let (result, output_digest) = run_argv_with_index_evidence(
-            &run.command.argv,
-            &worktree,
-            run.command.fixed_deadline_ms(),
-            policy,
-            shutdown,
-            CheckEnvironment {
-                task_base: Some(&rebuild.base),
-                artifact_root: None,
-                process: Some(&environment),
-            },
-            None,
-        )
-        .await?;
-        Ok(Some(match result {
-            CheckOutcome::Passed => match checkout.verify_check_checkout(rebuild).await {
-                Ok(()) => TaskCheckOutcome::Passed { output_digest },
-                Err(_) => {
-                    TaskCheckOutcome::Error("Rebuild check changed its frozen checkout".to_owned())
-                }
-            },
-            CheckOutcome::Failed { exit_code, output } => TaskCheckOutcome::Failed {
-                exit_code,
-                findings: output,
-                output_digest,
-            },
-            CheckOutcome::Unknown(reason) => TaskCheckOutcome::Error(reason),
-        }))
-    }
-
     async fn send_publication(
         &self,
         step: &TaskIntegrationStep,
@@ -502,20 +467,6 @@ impl Router {
     ) -> Result<()> {
         let new_oid = outgoing_oid(step)?;
         let old_oid = &step.candidate.base;
-        let mut git = match PublicationGit::open(&self.inner.data_root, step, shutdown.clone())
-            .await
-        {
-            Ok(git) => git,
-            Err(_) if *shutdown.borrow() => return Ok(()),
-            Err(error) if matches!(error.code, ErrorCode::Unavailable | ErrorCode::NotFound) => {
-                return self.wait_for_integration_origin(step, &shutdown).await;
-            }
-            Err(_) => {
-                return self
-                    .finish_publication(step, IntegrationOutcome::Unexpected, None, true)
-                    .await;
-            }
-        };
         let scan = self
             .scan_integration_range(
                 step,
@@ -533,36 +484,37 @@ impl Router {
                     .await
             };
         };
-        if !git.ancestor(old_oid, new_oid).await.unwrap_or(false) {
-            return if *shutdown.borrow() {
-                Ok(())
-            } else {
-                self.finish_publication(step, IntegrationOutcome::Unexpected, None, true)
-                    .await
-            };
-        }
-        let Ok(before) = git.tip().await else {
-            return self.wait_for_integration_origin(step, &shutdown).await;
+        let admission = self
+            .qualify_publication_send(step, new_oid, &shutdown)
+            .await;
+        let (mut git, before) = match admission {
+            Ok(qualified) => qualified,
+            Err(error) => return self.defer_unsent_publication(step, error, &shutdown).await,
         };
-        if before.as_deref() != Some(old_oid) {
+        match git.ancestor(old_oid, new_oid).await {
+            Ok(true) => {}
+            Ok(false) => {
+                return self
+                    .finish_publication(step, IntegrationOutcome::Unexpected, None, true)
+                    .await;
+            }
+            Err(error) => return self.defer_unsent_publication(step, error, &shutdown).await,
+        }
+        if &before != old_oid {
             return self
-                .finish_publication(step, IntegrationOutcome::LeaseLost, before.as_deref(), true)
+                .finish_publication(step, IntegrationOutcome::LeaseLost, Some(&before), true)
                 .await;
         }
         let sender_boot = boot_id()?;
         let committed = self.inner.store.lock().await.begin_integration_push(
             &step.id,
+            (&step.transport, &before, git.hardened_receipt()),
             &scan,
             &sender_boot,
             now_ms(),
         );
         if let Err(error) = committed {
-            return if publication_preflight_wait(&error) {
-                self.finish_publication(step, IntegrationOutcome::Unexpected, None, true)
-                    .await
-            } else {
-                Err(error)
-            };
+            return self.defer_unsent_publication(step, error, &shutdown).await;
         }
         let lease = IntegrationLease::for_task_step(&self.inner.store, &step.id);
         let reply = git
@@ -580,7 +532,477 @@ impl Router {
                 .await;
         }
         let current = self.inner.store.lock().await.integration_step(&step.id)?;
-        self.read_publication(&current, &git).await
+        self.read_publication(&current, &git, matches!(reply, Ok(PushReply::AccessDenied)))
+            .await
+    }
+
+    async fn drive_branch_publication(
+        &self,
+        step: &TaskIntegrationStep,
+        shutdown: watch::Receiver<bool>,
+    ) -> Result<()> {
+        if !matches!(step.phase, IntegrationPhase::BranchPlanned) {
+            let TaskForgeIntent::Branch { head_ref, .. } =
+                step.forge.as_ref().ok_or_else(|| {
+                    Error::new(
+                        ErrorCode::SourceIntegrity,
+                        "Branch publication intent is missing",
+                    )
+                })?
+            else {
+                return Err(Error::new(
+                    ErrorCode::SourceIntegrity,
+                    "Branch publication has the wrong forge intent",
+                ));
+            };
+            let git = match PublicationGit::open(&self.inner.data_root, step, shutdown).await {
+                Ok(git) => git,
+                Err(_) => return self.settle_forge(step, TaskForgeOutcome::Unreadable).await,
+            };
+            let new_oid = outgoing_oid(step)?;
+            return self
+                .reconcile_branch_forge(step, &git, head_ref, new_oid, false)
+                .await;
+        }
+        let new_oid = outgoing_oid(step)?.to_owned();
+        let (mut git, observed_main) = match self
+            .qualify_publication_send(step, &new_oid, &shutdown)
+            .await
+        {
+            Ok(value) => value,
+            Err(error) => return self.defer_unsent_publication(step, error, &shutdown).await,
+        };
+        if observed_main != step.candidate.base {
+            return self.requalify_moved_publication(step).await;
+        }
+        let scan = match self
+            .scan_integration_range(
+                step,
+                &step.candidate.base,
+                &step.candidate.tree,
+                &new_oid,
+                shutdown.clone(),
+            )
+            .await
+        {
+            Ok(value) => value,
+            Err(error) => return self.defer_unsent_publication(step, error, &shutdown).await,
+        };
+        let Some(scan) = scan else {
+            return self.finish_unsent_forge_scan(step, &shutdown).await;
+        };
+        if !match git.ancestor(&step.candidate.base, &new_oid).await {
+            Ok(value) => value,
+            Err(error) => return self.defer_unsent_publication(step, error, &shutdown).await,
+        } {
+            return self
+                .finish_publication(step, IntegrationOutcome::Unexpected, None, true)
+                .await;
+        }
+        let plan = self
+            .inner
+            .store
+            .lock()
+            .await
+            .integration_branch_plan(&step.id);
+        let (head_ref, expected_old) = match plan {
+            Ok(plan) => plan,
+            Err(error) => return self.defer_unsent_publication(step, error, &shutdown).await,
+        };
+        let observed_branch = match git.branch_tip(&head_ref).await {
+            Ok(tip) => tip,
+            Err(_) => return self.settle_forge(step, TaskForgeOutcome::Unreadable).await,
+        };
+        if observed_branch != expected_old {
+            return self.settle_forge(step, TaskForgeOutcome::LeaseLost).await;
+        }
+        let intent = TaskForgeIntent::Branch {
+            head_ref: head_ref.clone(),
+            old_oid: expected_old.clone(),
+        };
+        let sender_boot = boot_id()?;
+        let committed = self.inner.store.lock().await.begin_integration_forge(
+            &step.id,
+            &intent,
+            &observed_main,
+            &scan,
+            &sender_boot,
+            now_ms(),
+        );
+        if let Err(error) = committed {
+            return self.defer_unsent_publication(step, error, &shutdown).await;
+        }
+        let lease = IntegrationLease::for_task_step(&self.inner.store, &step.id);
+        let result = git
+            .push_branch(
+                &step.candidate.author.task,
+                &head_ref,
+                expected_old.as_deref(),
+                &new_oid,
+                lease,
+                self.secret_policy_snapshot(),
+            )
+            .await;
+        self.reconcile_branch_forge(
+            step,
+            &git,
+            &head_ref,
+            &new_oid,
+            matches!(result, Ok(PushReply::LeaseLost)),
+        )
+        .await
+    }
+
+    async fn reconcile_branch_forge(
+        &self,
+        step: &TaskIntegrationStep,
+        git: &PublicationGit,
+        head_ref: &str,
+        new_oid: &str,
+        lease_rejected: bool,
+    ) -> Result<()> {
+        let current = self.inner.store.lock().await.integration_step(&step.id)?;
+        let sender_gone = sender_closed(
+            &current.id,
+            current.sender_boot.as_deref().unwrap_or_default(),
+            current.sender_armed,
+            current.sender_process.as_ref(),
+        )
+        .unwrap_or(false);
+        let expected_old = match current.forge.as_ref() {
+            Some(TaskForgeIntent::Branch { old_oid, .. }) => old_oid.as_deref(),
+            _ => None,
+        };
+        match git.branch_tip(head_ref).await {
+            Ok(Some(tip)) => match git.branch_reachability(head_ref, new_oid, &tip).await {
+                Ok((observed, true)) => {
+                    self.settle_forge(&current, TaskForgeOutcome::BranchPublished(observed))
+                        .await
+                }
+                Ok((_, false)) if lease_rejected => {
+                    self.settle_forge(&current, TaskForgeOutcome::LeaseLost)
+                        .await
+                }
+                Ok((observed, false))
+                    if observed == expected_old.unwrap_or_default()
+                        && sender_gone
+                        && (!current.sender_started || git.local_endpoint()) =>
+                {
+                    self.settle_forge(&current, TaskForgeOutcome::NotSent).await
+                }
+                Ok(_) => self.settle_forge(&current, TaskForgeOutcome::Unknown).await,
+                Err(_) => {
+                    self.settle_forge(&current, TaskForgeOutcome::Unreadable)
+                        .await
+                }
+            },
+            Ok(None) if lease_rejected => {
+                self.settle_forge(&current, TaskForgeOutcome::LeaseLost)
+                    .await
+            }
+            Ok(None)
+                if expected_old.is_none()
+                    && sender_gone
+                    && (!current.sender_started || git.local_endpoint()) =>
+            {
+                self.settle_forge(&current, TaskForgeOutcome::NotSent).await
+            }
+            Ok(None) => self.settle_forge(&current, TaskForgeOutcome::Unknown).await,
+            Err(_) => {
+                self.settle_forge(&current, TaskForgeOutcome::Unreadable)
+                    .await
+            }
+        }
+    }
+
+    async fn drive_pr_publication(
+        &self,
+        step: &TaskIntegrationStep,
+        shutdown: watch::Receiver<bool>,
+    ) -> Result<()> {
+        if !matches!(step.phase, IntegrationPhase::PrPlanned) {
+            let TaskForgeIntent::PullRequest { github, intent } =
+                step.forge.as_ref().ok_or_else(|| {
+                    Error::new(
+                        ErrorCode::SourceIntegrity,
+                        "PR publication intent is missing",
+                    )
+                })?
+            else {
+                return Err(Error::new(
+                    ErrorCode::SourceIntegrity,
+                    "PR publication has the wrong forge intent",
+                ));
+            };
+            return self
+                .reconcile_pr_forge(step, github, intent, shutdown)
+                .await;
+        }
+        let new_oid = outgoing_oid(step)?.to_owned();
+        let (git, observed_main) = match self
+            .qualify_publication_send(step, &new_oid, &shutdown)
+            .await
+        {
+            Ok(value) => value,
+            Err(error) => return self.defer_unsent_publication(step, error, &shutdown).await,
+        };
+        if observed_main != step.candidate.base {
+            return self.requalify_moved_publication(step).await;
+        }
+        let scan = match self
+            .scan_integration_range(
+                step,
+                &step.candidate.base,
+                &step.candidate.tree,
+                &new_oid,
+                shutdown.clone(),
+            )
+            .await
+        {
+            Ok(value) => value,
+            Err(error) => return self.defer_unsent_publication(step, error, &shutdown).await,
+        };
+        let Some(scan) = scan else {
+            return self.finish_unsent_forge_scan(step, &shutdown).await;
+        };
+        if !match git.ancestor(&step.candidate.base, &new_oid).await {
+            Ok(value) => value,
+            Err(error) => return self.defer_unsent_publication(step, error, &shutdown).await,
+        } {
+            return self
+                .finish_publication(step, IntegrationOutcome::Unexpected, None, true)
+                .await;
+        }
+        let config = self
+            .inner
+            .store
+            .lock()
+            .await
+            .integration_pr_config(&step.id);
+        let gh = match config {
+            Ok(config) => config,
+            Err(error) => return self.defer_unsent_publication(step, error, &shutdown).await,
+        };
+        let policy = self.secret_policy_snapshot();
+        let repository_id = match crate::publication::task_pr_repository(
+            &gh,
+            &step.transport.endpoint,
+            &step.transport.canonical_checkout,
+            &policy,
+            shutdown.clone(),
+        )
+        .await
+        {
+            Ok(id) => id,
+            Err(_) => return self.settle_forge(step, TaskForgeOutcome::Unreadable).await,
+        };
+        let plan = self
+            .inner
+            .store
+            .lock()
+            .await
+            .integration_pr_plan(&step.id, repository_id);
+        let intent = match plan {
+            Ok(plan) => plan,
+            Err(error) => return self.defer_unsent_publication(step, error, &shutdown).await,
+        };
+        let full_ref = format!("refs/heads/{}", intent.head_ref);
+        match git.branch_tip(&full_ref).await {
+            Ok(tip) if tip.as_deref() == Some(new_oid.as_str()) => {}
+            Ok(_) => return self.settle_forge(step, TaskForgeOutcome::Conflict).await,
+            Err(_) => return self.settle_forge(step, TaskForgeOutcome::Unreadable).await,
+        }
+        let preflight = crate::publication::read_task_pr(
+            &gh,
+            &intent,
+            &step.transport.canonical_checkout,
+            &policy,
+            shutdown.clone(),
+        )
+        .await;
+        let preflight = match preflight {
+            Ok(value) => value,
+            Err(_) => return self.settle_forge(step, TaskForgeOutcome::Unreadable).await,
+        };
+        if matches!(preflight, crate::publication::TaskPrRead::Match(_))
+            || matches!(preflight, crate::publication::TaskPrRead::Conflict)
+            || matches!(
+                (&preflight, &intent.previous),
+                (crate::publication::TaskPrRead::Prior, None)
+                    | (crate::publication::TaskPrRead::Absent, Some(_))
+            )
+        {
+            return self.settle_forge(step, TaskForgeOutcome::Conflict).await;
+        }
+        let forge_intent = TaskForgeIntent::PullRequest {
+            github: gh.clone(),
+            intent: Box::new(intent.clone()),
+        };
+        let sender_boot = boot_id()?;
+        let committed = self.inner.store.lock().await.begin_integration_forge(
+            &step.id,
+            &forge_intent,
+            &observed_main,
+            &scan,
+            &sender_boot,
+            now_ms(),
+        );
+        if let Err(error) = committed {
+            return self.defer_unsent_publication(step, error, &shutdown).await;
+        }
+        self.inner
+            .store
+            .lock()
+            .await
+            .arm_task_integration_sender(&step.id)?;
+        let _ = crate::publication::send_task_pr(
+            &gh,
+            &intent,
+            &step.transport.canonical_checkout,
+            &policy,
+            shutdown.clone(),
+        )
+        .await;
+        let _ = self
+            .inner
+            .store
+            .lock()
+            .await
+            .close_task_integration_sender(&step.id);
+        self.reconcile_pr_forge(step, &gh, &intent, shutdown).await
+    }
+
+    async fn reconcile_pr_forge(
+        &self,
+        step: &TaskIntegrationStep,
+        gh: &eliot_core::api::ProjectGitHubCliView,
+        intent: &eliot_store::TaskPrIntent,
+        shutdown: watch::Receiver<bool>,
+    ) -> Result<()> {
+        let current = self.inner.store.lock().await.integration_step(&step.id)?;
+        let policy = self.secret_policy_snapshot();
+        let read = crate::publication::read_task_pr(
+            gh,
+            intent,
+            &step.transport.canonical_checkout,
+            &policy,
+            shutdown,
+        )
+        .await;
+        let outcome = match read {
+            Ok(crate::publication::TaskPrRead::Match(receipt)) => {
+                TaskForgeOutcome::PrPublished(receipt)
+            }
+            Ok(crate::publication::TaskPrRead::Conflict) => TaskForgeOutcome::Conflict,
+            Ok(crate::publication::TaskPrRead::Prior)
+            | Ok(crate::publication::TaskPrRead::Absent)
+                if !current.sender_started =>
+            {
+                TaskForgeOutcome::NotSent
+            }
+            Ok(crate::publication::TaskPrRead::Prior)
+            | Ok(crate::publication::TaskPrRead::Absent) => TaskForgeOutcome::Unknown,
+            Err(_) => TaskForgeOutcome::Unreadable,
+        };
+        self.settle_forge(&current, outcome).await
+    }
+
+    async fn requalify_moved_publication(&self, step: &TaskIntegrationStep) -> Result<()> {
+        let events = self
+            .inner
+            .store
+            .lock()
+            .await
+            .requalify_unpublished_integration(&step.id, "integration_origin_changed", now_ms())?;
+        self.publish_locked(&events);
+        self.cleanup_publication_view(&step.id);
+        Ok(())
+    }
+
+    async fn finish_unsent_forge_scan(
+        &self,
+        step: &TaskIntegrationStep,
+        shutdown: &watch::Receiver<bool>,
+    ) -> Result<()> {
+        if *shutdown.borrow() {
+            return Ok(());
+        }
+        self.finish_publication(step, IntegrationOutcome::Unexpected, None, true)
+            .await
+    }
+
+    async fn settle_forge(
+        &self,
+        step: &TaskIntegrationStep,
+        outcome: TaskForgeOutcome,
+    ) -> Result<()> {
+        let retain_view = matches!(
+            &outcome,
+            TaskForgeOutcome::Unknown | TaskForgeOutcome::Unreadable | TaskForgeOutcome::Conflict
+        );
+        let events =
+            self.inner
+                .store
+                .lock()
+                .await
+                .settle_integration_forge(&step.id, outcome, now_ms())?;
+        let settled = !events.is_empty();
+        self.publish_locked(&events);
+        if settled && !retain_view {
+            self.cleanup_publication_view(&step.id);
+        }
+        Ok(())
+    }
+
+    async fn qualify_publication_send(
+        &self,
+        step: &TaskIntegrationStep,
+        new_oid: &str,
+        shutdown: &watch::Receiver<bool>,
+    ) -> Result<(PublicationGit, String)> {
+        let (registration, definition) = {
+            let store = self.inner.store.lock().await;
+            store.verify_integration_target(step)?;
+            let (_, definition) = store.task_definition(&step.candidate.author.task)?;
+            let registration = store
+                .get_project_registration("owner", &definition.project_id)?
+                .ok_or_else(|| {
+                    Error::new(ErrorCode::NotFound, "Publication Project is unavailable")
+                        .with_where("publication.target.registration")
+                })?;
+            (registration, definition)
+        };
+        crate::automation::verify_project_registration(&self.inner.data_root, &registration)
+            .await
+            .map_err(|error| error.with_where("publication.target.registration"))?;
+        let project = crate::config::load_project_registration_config(&self.inner.data_root)?
+            .into_iter()
+            .find(|project| project.id == definition.project_id)
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorCode::NotFound,
+                    "Publication Project is no longer configured",
+                )
+                .with_where("publication.target.registration")
+            })?;
+        let mut git = PublicationGit::open(&self.inner.data_root, step, shutdown.clone()).await?;
+        let paths = git.changed_paths(&step.candidate.base, new_oid).await?;
+        if super::goal_scope::task_result_finding(
+            &paths,
+            &definition.scope,
+            project.policy.as_ref(),
+        )
+        .is_some()
+        {
+            return Err(Error::new(
+                ErrorCode::NotAllowed,
+                "Publication exceeds the current write scope",
+            )
+            .with_where("publication.admission.scope"));
+        }
+        git.qualify_hardened(self.secret_policy_snapshot()).await?;
+        let observed = git.qualify_target().await?;
+        Ok((git, observed))
     }
 
     async fn scan_integration_range(
@@ -604,7 +1026,7 @@ impl Router {
             .lock()
             .await
             .integration_scan_scope(&step.id)?;
-        let attempt_id = Ulid::new().to_string();
+        let attempt_id = Ulid::generate().to_string();
         let work = self.inner.store.lock().await.begin_secret_scan(
             &scope,
             &scan.key,
@@ -645,8 +1067,12 @@ impl Router {
         shutdown: watch::Receiver<bool>,
     ) -> Result<()> {
         match PublicationGit::open(&self.inner.data_root, step, shutdown.clone()).await {
-            Ok(git) => self.read_publication(step, &git).await,
+            Ok(git) => self.read_publication(step, &git, step.access_unknown).await,
             Err(_) if *shutdown.borrow() => Ok(()),
+            Err(error) if error.failure_where.as_deref() == Some("publication.target.helper") => {
+                self.finish_publication(step, IntegrationOutcome::AccessUnknown, None, false)
+                    .await
+            }
             Err(_) => {
                 self.finish_publication(step, IntegrationOutcome::OriginUnreadable, None, false)
                     .await
@@ -654,21 +1080,56 @@ impl Router {
         }
     }
 
-    async fn wait_for_integration_origin(
+    async fn defer_unsent_publication(
         &self,
         step: &TaskIntegrationStep,
+        error: Error,
         shutdown: &watch::Receiver<bool>,
     ) -> Result<()> {
         if *shutdown.borrow() {
             return Ok(());
         }
-        let events = self
-            .inner
-            .store
-            .lock()
-            .await
-            .wait_for_integration_origin(&step.id, now_ms())?;
+        let reason = publication_wait_reason(&error);
+        let location = error.failure_where.as_deref();
+        if location == Some("publication.admission.scope") && !step.origin_wait_expired {
+            return self
+                .finish_publication(step, IntegrationOutcome::Rejected, None, true)
+                .await;
+        }
+        let refresh = matches!(
+            reason,
+            "integration_target_configuration"
+                | "integration_owner_gate"
+                | "integration_workflow_changed"
+        ) && location != Some("publication.target.ref");
+        let events = if refresh {
+            self.inner
+                .store
+                .lock()
+                .await
+                .requalify_unpublished_integration(&step.id, reason, now_ms())?
+        } else if matches!(
+            reason,
+            "integration_target_access" | "integration_origin_unreadable"
+        ) || location == Some("publication.target.ref")
+            || reason.starts_with("integration_hardened_")
+        {
+            self.inner
+                .store
+                .lock()
+                .await
+                .wait_for_integration_origin(&step.id, reason, now_ms())?
+        } else if publication_preflight_wait(&error) {
+            return self
+                .finish_publication(step, IntegrationOutcome::Unexpected, None, true)
+                .await;
+        } else {
+            return Err(error);
+        };
         self.publish_locked(&events);
+        if refresh {
+            self.cleanup_publication_view(&step.id);
+        }
         Ok(())
     }
 
@@ -676,6 +1137,7 @@ impl Router {
         &self,
         step: &TaskIntegrationStep,
         git: &PublicationGit,
+        access_reported: bool,
     ) -> Result<()> {
         use IntegrationOutcome::*;
         let new_oid = outgoing_oid(step)?;
@@ -699,10 +1161,19 @@ impl Router {
                     (NotSent, Some(observed))
                 }
                 Ok((observed, false)) => (Unknown, Some(observed)),
+                Err(error) if error.code == ErrorCode::AuthenticationFailed => {
+                    (AccessUnknown, None)
+                }
                 Err(_) => (OriginUnreadable, None),
             },
             Ok(None) => (Unknown, None),
+            Err(error) if error.code == ErrorCode::AuthenticationFailed => (AccessUnknown, None),
             Err(_) => (OriginUnreadable, None),
+        };
+        let outcome = if access_reported && matches!(outcome, Unknown | OriginUnreadable) {
+            AccessUnknown
+        } else {
+            outcome
         };
         self.finish_publication(step, outcome, observed.as_deref(), gone)
             .await
@@ -724,7 +1195,9 @@ impl Router {
         self.publish_locked(&events);
         if !matches!(
             outcome,
-            IntegrationOutcome::Unknown | IntegrationOutcome::OriginUnreadable
+            IntegrationOutcome::Unknown
+                | IntegrationOutcome::OriginUnreadable
+                | IntegrationOutcome::AccessUnknown
         ) && sender_gone
         {
             self.cleanup_publication_view(&step.id);
@@ -747,14 +1220,41 @@ fn outgoing_oid(step: &TaskIntegrationStep) -> Result<&str> {
 }
 
 fn publication_preflight_wait(error: &Error) -> bool {
-    matches!(
-        error.code,
-        ErrorCode::StaleSubject
-            | ErrorCode::StaleRevision
-            | ErrorCode::Unavailable
-            | ErrorCode::NotFound
-            | ErrorCode::NotAllowed
-            | ErrorCode::Busy
-            | ErrorCode::IdentityChanged
-    )
+    publication_wait_reason(error) != "integration_preflight"
+        || matches!(
+            error.code,
+            ErrorCode::StaleSubject
+                | ErrorCode::StaleRevision
+                | ErrorCode::Unavailable
+                | ErrorCode::NotFound
+                | ErrorCode::NotAllowed
+                | ErrorCode::Busy
+                | ErrorCode::IdentityChanged
+                | ErrorCode::SecretInConfig
+                | ErrorCode::UnsafeDataDir
+                | ErrorCode::UnsafePrivateFile
+        )
+}
+
+fn publication_wait_reason(error: &Error) -> &'static str {
+    match error.failure_where.as_deref() {
+        Some("publication.admission.owner_gate") => "integration_owner_gate",
+        Some("publication.admission.workflow") => "integration_workflow_changed",
+        Some("publication.hardened.target") => "integration_hardened_target",
+        Some("publication.hardened.forge_steps") => "integration_hardened_forge_steps",
+        Some("publication.hardened.credential") => "integration_hardened_credential",
+        Some("publication.hardened.scope") => "integration_hardened_scope",
+        Some("publication.hardened.os") => "integration_hardened_os",
+        Some("publication.hardened.network") => "integration_hardened_network",
+        Some("publication.hardened.merge") => "integration_hardened_merge",
+        Some("publication.hardened.visibility") => "integration_hardened_visibility",
+        Some("publication.hardened.bypass") => "integration_hardened_bypass",
+        Some("publication.hardened.policy") => "integration_hardened_policy",
+        Some(location) if location.starts_with("publication.target.") => {
+            "integration_target_configuration"
+        }
+        _ if error.code == ErrorCode::AuthenticationFailed => "integration_target_access",
+        _ if error.code == ErrorCode::Unavailable => "integration_origin_unreadable",
+        _ => "integration_preflight",
+    }
 }

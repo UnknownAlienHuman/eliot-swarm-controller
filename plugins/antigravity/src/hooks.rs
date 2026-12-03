@@ -208,7 +208,7 @@ impl HookServer {
             )
         })?;
         let endpoint = local_addr.to_string();
-        let token = Arc::new(Ulid::new().to_string());
+        let token = Arc::new(Ulid::generate().to_string());
 
         Ok(Self {
             endpoint,

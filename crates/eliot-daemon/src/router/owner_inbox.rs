@@ -136,7 +136,7 @@ impl Router {
         request.validate()?;
         let admission = self.inner.store.lock().await.admit_owner_decision(
             &request,
-            ulid::Ulid::new().to_string(),
+            ulid::Ulid::generate().to_string(),
             super::now_ms(),
             &self.confirmed_stuck(),
         )?;
@@ -438,7 +438,7 @@ impl Router {
             ));
             let request = MailSendRequest {
                 wake: true,
-                id: ulid::Ulid::new().to_string(),
+                id: ulid::Ulid::generate().to_string(),
                 to: vec![issuer.to_owned()],
                 mode: MailMode::Queue,
                 text: eliot_core::swarm_note(&body, SWARM_MAIL_SENDER),

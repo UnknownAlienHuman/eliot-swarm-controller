@@ -1506,7 +1506,7 @@ fn rejection_gap(mut gap: SourceGap, cause: &str, credentials: &[String]) -> Opt
     {
         gap.to = None;
     }
-    gap.gap_id = Ulid::new().to_string();
+    gap.gap_id = Ulid::generate().to_string();
     gap.reason = format!("events.put rejected: {cause}");
     redact_source_gap(&mut gap, credentials).ok()?;
     Some(gap)

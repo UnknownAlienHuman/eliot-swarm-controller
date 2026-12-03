@@ -289,7 +289,7 @@ pub fn unsafe_data_dir_error(path: &Path, mut error: Error) -> Error {
         .and_then(|name| name.to_str())
         .filter(|name| !name.is_empty())
         .unwrap_or("Eliot");
-    let remedy = match fresh_data_dir(path, &format!("{name}-{}", ulid::Ulid::new())) {
+    let remedy = match fresh_data_dir(path, &format!("{name}-{}", ulid::Ulid::generate())) {
         Ok(fresh_path) => {
             // PowerShell single-quoted literals double embedded apostrophes.
             let command_path = fresh_path.to_string_lossy().replace('\'', "''");

@@ -153,7 +153,7 @@ impl Store {
                         AuthLoginStatus::Cooldown
                     }
                     previous => {
-                        let new_revision = ulid::Ulid::new().to_string();
+                        let new_revision = ulid::Ulid::generate().to_string();
                         let reset = previous.is_none_or(|(_, _, _, resolved)| resolved);
                         let phase = if supported { "queued" } else { "unsupported" };
                         tx.execute(
@@ -230,7 +230,7 @@ impl Store {
         now: i64,
     ) -> Result<AuthDesktopClaimResponse> {
         self.ensure_writer_healthy()?;
-        let attempt = ulid::Ulid::new().to_string();
+        let attempt = ulid::Ulid::generate().to_string();
         let start_by_ms = now.saturating_add(CLAIM_TIMEOUT_MS);
         let result = self
             .connection

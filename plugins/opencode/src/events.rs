@@ -1619,7 +1619,7 @@ impl EventProcessor {
     /// commits; the receipt below is the only durable write.
     fn spawn_context_claim(&mut self, hook: EliotContextHook, turn_id: String, deadline: Instant) {
         let hook_id = hook.hook_id.clone();
-        let consumer_id = ulid::Ulid::new().to_string();
+        let consumer_id = ulid::Ulid::generate().to_string();
         let http = self.http.clone();
         let host = self.host.clone();
         let credential = self.credential.clone();

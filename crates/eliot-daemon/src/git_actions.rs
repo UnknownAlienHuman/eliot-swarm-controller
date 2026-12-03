@@ -86,9 +86,23 @@ pub(crate) struct ProcessResult {
     pub(crate) exit_code: Option<i32>,
     pub(crate) stdout: Vec<u8>,
     pub(crate) stderr_len: usize,
+    pub(crate) access_denied: bool,
     pub(crate) quiescent: bool,
     pub(crate) quiescence_class: Option<&'static str>,
     pub(crate) interrupted: bool,
+}
+
+// These Git client diagnostics inform the owner wait only. They never prove
+// that an authorized remote mutation did not take effect.
+fn git_access_denied(stderr: &[u8]) -> bool {
+    String::from_utf8_lossy(stderr).lines().any(|line| {
+        line.starts_with("fatal: Authentication failed for ")
+            || line.starts_with("fatal: could not read Username for ")
+            || line.starts_with("fatal: could not read Password for ")
+            || (line.starts_with("fatal: unable to access ")
+                && (line.ends_with("The requested URL returned error: 401")
+                    || line.ends_with("The requested URL returned error: 403")))
+    })
 }
 
 fn quiescence_class_for(result: &Result<bool>) -> Option<&'static str> {
@@ -121,6 +135,8 @@ struct GitProcessContext {
     toolchain: GitToolchain,
     environment: TransportEnvironment,
     helper: Option<FrozenSetupFile>,
+    hardened: Option<eliot_core::api::HardenedGitHubBinding>,
+    hardened_receipt: Option<String>,
     protocol: String,
     binding: Option<GitProcessBinding>,
     integration_sender: Option<(
@@ -224,6 +240,7 @@ pub(crate) async fn prepare_fetch(
         expected_old_oid,
         timeout_ms,
         credential_helper: helper,
+        hardened: None,
     };
     frozen.validate()?;
     validate_refs(&frozen.remote, &frozen.source_ref, &frozen.tracking_ref)?;
@@ -717,6 +734,7 @@ pub(crate) async fn push_project_publish(
         expected_old_oid: None,
         timeout_ms: frozen.timeout_ms,
         credential_helper: frozen.credential_helper.clone(),
+        hardened: None,
     };
     if transport.validate().is_err() {
         return publish_push_execution(CommandState::Rejected, "native_not_dispatched", None, None);
@@ -1060,28 +1078,11 @@ pub(crate) async fn preview_conflicting_paths(
             "invalid Git merge preview commits",
         ));
     }
-    let objects = git_path_argument(&shared_object_directory(common)?)?;
-    if objects.contains(['\n', '\r']) {
-        return Err(Error::new(
-            ErrorCode::Invalid,
-            "invalid Git object directory",
-        ));
-    }
-    let view = private_view_path(data_root, &Ulid::new().to_string())?;
+    let view = private_view_path(data_root, &Ulid::generate().to_string())?;
     create_private_environment_root(&view)?;
     let result = async {
-        for directory in ["refs", "objects", "objects/info"] {
-            create_private_directory_new(&view.join(directory))?;
-        }
-        write_private_file_new(&view.join("HEAD"), b"ref: refs/heads/preview\n")?;
+        populate_private_object_view(&view, common, head.len() == 64)?;
         write_private_file_new(&view.join(".eliot-empty-global"), b"")?;
-        let config = if head.len() == 64 {
-            "[core]\n\trepositoryformatversion = 1\n\tbare = true\n[extensions]\n\tobjectformat = sha256\n"
-        } else {
-            "[core]\n\trepositoryformatversion = 0\n\tbare = true\n"
-        };
-        write_private_file_new(&view.join("config"), config.as_bytes())?;
-        write_private_file_new(&view.join("objects/info/alternates"), format!("{objects}\n").as_bytes())?;
         let output = git.preview_merge(&view, upstream, head, deadline).await?;
         if output.code == 0 {
             return Ok(Vec::new());
@@ -1091,21 +1092,141 @@ pub(crate) async fn preview_conflicting_paths(
             return Err(invalid());
         }
         let mut records = output.stdout.split(|byte| *byte == 0);
-        records.next().and_then(|tree| std::str::from_utf8(tree).ok())
-            .filter(|tree| is_git_oid(tree)).ok_or_else(invalid)?;
+        records
+            .next()
+            .and_then(|tree| std::str::from_utf8(tree).ok())
+            .filter(|tree| is_git_oid(tree))
+            .ok_or_else(invalid)?;
         let mut paths = Vec::new();
         for record in records {
             if record.is_empty() {
-                if paths.is_empty() { return Err(invalid()); }
+                if paths.is_empty() {
+                    return Err(invalid());
+                }
                 paths.sort_unstable();
                 paths.dedup();
                 return Ok(paths);
             }
-            paths.push(std::str::from_utf8(record).map_err(|_| invalid())?.to_owned());
+            paths.push(
+                std::str::from_utf8(record)
+                    .map_err(|_| invalid())?
+                    .to_owned(),
+            );
         }
         Err(invalid())
-    }.await;
+    }
+    .await;
     cleanup_after_settlement(data_root, &view);
+    result
+}
+
+fn populate_private_object_view(view: &Path, common: &Path, sha256: bool) -> Result<()> {
+    let objects = git_path_argument(&shared_object_directory(common)?)?;
+    if objects.contains(['\n', '\r']) {
+        return Err(Error::new(
+            ErrorCode::Invalid,
+            "invalid Git object directory",
+        ));
+    }
+    for directory in ["refs", "objects", "objects/info"] {
+        create_private_directory_new(&view.join(directory))?;
+    }
+    write_private_file_new(&view.join("HEAD"), b"ref: refs/heads/preview\n")?;
+    let config = if sha256 {
+        "[core]\n\trepositoryformatversion = 1\n\tbare = true\n[extensions]\n\tobjectformat = sha256\n"
+    } else {
+        "[core]\n\trepositoryformatversion = 0\n\tbare = true\n"
+    };
+    write_private_file_new(&view.join("config"), config.as_bytes())?;
+    write_private_file_new(
+        &view.join("objects/info/alternates"),
+        format!("{objects}\n").as_bytes(),
+    )
+}
+
+/// Fetch missing ancestry into a private object view. Only that view receives
+/// objects and refs. The source ref must still match the observed remote HEAD.
+pub(crate) async fn prove_remote_cleanup_ancestry(
+    data_root: &Path,
+    checkout: &str,
+    common: &Path,
+    endpoint: &str,
+    (branch, advertised): (&str, &str),
+    tip: &str,
+    deadline: Instant,
+) -> Result<()> {
+    let unavailable = || {
+        Error::new(
+            ErrorCode::MergeProofUnavailable,
+            "remote merge proof is unavailable",
+        )
+    };
+    if !valid_cleanup_branch(branch)
+        || !is_git_oid(advertised)
+        || !is_git_oid(tip)
+        || tip.len() != advertised.len()
+    {
+        return Err(unavailable());
+    }
+    let common = common.to_str().ok_or_else(unavailable)?;
+    let repo = repository_binding(checkout, common).await?;
+    let git = GitProbe::new()?;
+    let view = private_view_path(data_root, &Ulid::generate().to_string())?;
+    create_private_environment_root(&view)?;
+    let mut quiescent = true;
+    let result = async {
+        populate_private_object_view(&view, &repo.common_dir, tip.len() == 64)?;
+        let ancestry = ["merge-base", "--is-ancestor", tip, advertised];
+        let mut proof = git.workspace_command(&view, &ancestry, deadline).await?;
+        if !matches!(proof.code, 0 | 1) {
+            let environment = create_transport_environment(&view)?;
+            let process = git_process_context(
+                &git,
+                &repo,
+                &environment,
+                None,
+                endpoint_protocol(endpoint)?,
+                None,
+            )
+            .await?;
+            let args = [
+                OsString::from("fetch"),
+                OsString::from("--no-tags"),
+                OsString::from("--no-write-fetch-head"),
+                OsString::from(native_endpoint_argument(endpoint)?),
+                OsString::from(format!("refs/heads/{branch}:refs/heads/preview")),
+            ];
+            quiescent = false;
+            let fetched = run_owned_git(&process, &view, &args, &[], deadline, None).await?;
+            quiescent = fetched.quiescent;
+            if !quiescent || fetched.interrupted || fetched.exit_code != Some(0) {
+                return Err(unavailable());
+            }
+            let fetched_tip = git
+                .workspace_command(
+                    &view,
+                    &["rev-parse", "--verify", "refs/heads/preview"],
+                    deadline,
+                )
+                .await?;
+            if fetched_tip.code != 0 || one_line(&fetched_tip.stdout)? != advertised {
+                return Err(unavailable());
+            }
+            proof = git.workspace_command(&view, &ancestry, deadline).await?;
+        }
+        match proof.code {
+            0 => Ok(()),
+            1 => Err(Error::new(
+                ErrorCode::Unmerged,
+                "worktree tip is outside the remote default branch",
+            )),
+            _ => Err(unavailable()),
+        }
+    }
+    .await;
+    if quiescent {
+        cleanup_after_settlement(data_root, &view);
+    }
     result
 }
 
@@ -1662,7 +1783,7 @@ async fn advertise_ref(
     helper: Option<&FrozenSetupFile>,
     deadline: Instant,
 ) -> Result<String> {
-    let id = Ulid::new().to_string();
+    let id = Ulid::generate().to_string();
     let root = private_view_path(data_root, &id)?;
     create_private_environment_root(&root)?;
     let environment = create_transport_environment(&root)?;
@@ -2127,6 +2248,8 @@ async fn git_process_context(
         toolchain: git_toolchain(git, repo).await?,
         environment: environment.clone(),
         helper: helper.cloned(),
+        hardened: None,
+        hardened_receipt: None,
         protocol: protocol.to_owned(),
         binding,
         integration_sender: None,
@@ -2189,6 +2312,7 @@ async fn run_owned_git(
             exit_code: None,
             stdout: Vec::new(),
             stderr_len: 0,
+            access_denied: false,
             quiescent: true,
             quiescence_class: None,
             interrupted: true,
@@ -2349,6 +2473,33 @@ async fn run_owned_git(
     if helper.is_some() {
         overrides.push(("credential.helper", "manager".to_owned()));
     }
+    if let Some(hardened) = &context.hardened
+        && args
+            .first()
+            .is_some_and(|arg| matches!(arg.to_str(), Some("push" | "fetch" | "ls-remote")))
+    {
+        let sending = args.first().is_some_and(|arg| arg == "push");
+        let expected =
+            if sending {
+                if context.integration_sender.is_none() {
+                    return Err(not_allowed(
+                        "A hardened Git update requires journal ownership",
+                    ));
+                }
+                Some(context.hardened_receipt.as_deref().ok_or_else(|| {
+                    not_allowed("Hardened publication has no current qualification")
+                })?)
+            } else {
+                None
+            };
+        let helper = task_publication::hardened::git_helper_argument()?;
+        overrides.extend([
+            ("credential.helper", helper),
+            ("credential.useHttpPath", "true".to_owned()),
+            ("http.followRedirects", "false".to_owned()),
+        ]);
+        task_publication::hardened::bind_helper(&mut command, hardened, expected)?;
+    }
     command.env("GIT_CONFIG_COUNT", overrides.len().to_string());
     for (index, (key, value)) in overrides.iter().enumerate() {
         command
@@ -2373,6 +2524,7 @@ async fn run_owned_git(
             exit_code: None,
             stdout: Vec::new(),
             stderr_len: 0,
+            access_denied: false,
             quiescent: true,
             quiescence_class: None,
             interrupted: true,
@@ -2438,6 +2590,7 @@ async fn run_owned_git(
                 exit_code,
                 stdout,
                 stderr_len: stderr.len(),
+                access_denied: git_access_denied(&stderr),
                 quiescent,
                 quiescence_class,
                 interrupted: false,
@@ -2516,6 +2669,7 @@ async fn stop_owned_child(child: &mut OwnedChild) -> ProcessResult {
         exit_code,
         stdout: Vec::new(),
         stderr_len: 0,
+        access_denied: false,
         quiescent,
         quiescence_class,
         interrupted: true,
@@ -2731,7 +2885,7 @@ pub(crate) async fn run_cleanup_transport(
         )
         .await?,
     )?;
-    let id = Ulid::new().to_string();
+    let id = Ulid::generate().to_string();
     let view = private_view_path(data_root, &id)?;
     create_private_environment_root(&view)?;
     let environment = create_transport_environment(&view)?;

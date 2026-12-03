@@ -1458,6 +1458,17 @@ pub enum GitCredentialHelper {
     Manager,
 }
 
+#[derive(
+    schemars::JsonSchema, Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskPublicationMode {
+    #[default]
+    Main,
+    Branch,
+    PullRequest,
+}
+
 /// Owner-selected publication endpoints and optional GitHub CLI integration.
 /// Paths name the existing executable/config directory; credential contents
 /// are never read, copied, or serialized.
@@ -1468,6 +1479,59 @@ pub struct ProjectGitPublicationView {
     pub remotes: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub github_cli: Option<ProjectGitHubCliView>,
+    #[serde(default, skip_serializing_if = "is_main_task_publication_mode")]
+    pub task_publication: TaskPublicationMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hardened: Option<HardenedGitHubPublication>,
+}
+
+#[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HardenedGitHubPublication {
+    pub repository_id: u64,
+    /// Numeric GitHub user ID, or App ID when an installation is configured.
+    pub actor_id: u64,
+    #[serde(default, skip_serializing_if = "crate::is_false")]
+    pub require_os_isolation: bool,
+    #[serde(default, skip_serializing_if = "crate::is_false")]
+    pub require_network_isolation: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app: Option<GitHubAppCredential>,
+}
+
+#[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GitHubAppCredential {
+    pub installation_id: u64,
+    /// Private file supplied by the owner's App JWT provider.
+    pub jwt_file: String,
+}
+
+impl HardenedGitHubPublication {
+    pub(super) fn validate(&self) -> Result<()> {
+        if self.repository_id == 0 || self.actor_id == 0 {
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "Hardened GitHub IDs must be positive",
+            ));
+        }
+        if let Some(app) = &self.app
+            && (app.installation_id == 0
+                || app.jwt_file.len() > 4096
+                || app.jwt_file.chars().any(char::is_control)
+                || !std::path::Path::new(&app.jwt_file).is_absolute())
+        {
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "Hardened GitHub App requires an installation ID and a private JWT file",
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn is_main_task_publication_mode(mode: &TaskPublicationMode) -> bool {
+    *mode == TaskPublicationMode::Main
 }
 
 #[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1591,6 +1655,9 @@ impl ProjectGitView {
             ));
         }
         if let Some(publication) = &self.publication {
+            if let Some(hardened) = &publication.hardened {
+                hardened.validate()?;
+            }
             if publication.remotes.iter().any(|(remote, endpoint)| {
                 !valid_remote(remote, endpoint)
                     || remote.starts_with('.')
@@ -1603,6 +1670,22 @@ impl ProjectGitView {
                 return Err(Error::new(
                     ErrorCode::Invalid,
                     "project Git publication remotes must be bounded nonempty literals",
+                ));
+            }
+            if publication.task_publication != TaskPublicationMode::Main
+                && !publication.remotes.contains_key("origin")
+            {
+                return Err(Error::new(
+                    ErrorCode::Invalid,
+                    "non-main task publication requires an approved origin remote",
+                ));
+            }
+            if publication.task_publication == TaskPublicationMode::PullRequest
+                && publication.github_cli.is_none()
+            {
+                return Err(Error::new(
+                    ErrorCode::Invalid,
+                    "pull-request task publication requires approved GitHub CLI integration",
                 ));
             }
             if let Some(github_cli) = &publication.github_cli {

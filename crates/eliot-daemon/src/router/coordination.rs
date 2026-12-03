@@ -522,7 +522,7 @@ impl Router {
         {
             return;
         }
-        let notice_id = ulid::Ulid::new().to_string();
+        let notice_id = ulid::Ulid::generate().to_string();
         let claim = {
             let mut store = self.inner.store.lock().await;
             match store.notice_claim(recipient, &notice_id, now_ms()) {
@@ -573,7 +573,8 @@ impl Router {
         {
             return Ok(());
         }
-        let mut request = eliot_core::SubmitCommand::new(ulid::Ulid::new().to_string(), "resume");
+        let mut request =
+            eliot_core::SubmitCommand::new(ulid::Ulid::generate().to_string(), "resume");
         request.target = Some(agent.id.clone());
         request.expected_generation = Some(agent.generation);
         let prepared = self.prepare_submission(request, &Principal::Owner).await?;

@@ -199,7 +199,7 @@ impl Router {
                 "select_profile",
             ));
         }
-        let mut request = SubmitCommand::new(ulid::Ulid::new().to_string(), "launch");
+        let mut request = SubmitCommand::new(ulid::Ulid::generate().to_string(), "launch");
         request.args = json!({
             "profile": profile,
             "chat": true,
@@ -612,7 +612,7 @@ impl Router {
                 "harness check exceeded its time budget",
             ));
         }
-        let mut command = SubmitCommand::new(ulid::Ulid::new().to_string(), verb);
+        let mut command = SubmitCommand::new(ulid::Ulid::generate().to_string(), verb);
         command.target = Some(agent_id.to_owned());
         command.expected_generation = Some(generation);
         if let Some(text) = text {
@@ -913,7 +913,7 @@ impl Router {
             return Ok(());
         };
         if !agent.state.is_terminal() {
-            let mut stop = SubmitCommand::new(ulid::Ulid::new().to_string(), "stop");
+            let mut stop = SubmitCommand::new(ulid::Ulid::generate().to_string(), "stop");
             stop.target = Some(agent.id.clone());
             stop.expected_generation = Some(agent.generation);
             if let Ok(prepared) = self.prepare_submission(stop, &Principal::Owner).await
@@ -934,7 +934,7 @@ impl Router {
             }
         }
         let request = eliot_core::api::AgentDeleteRequest {
-            id: ulid::Ulid::new().to_string(),
+            id: ulid::Ulid::generate().to_string(),
             agent: agent_id.to_owned(),
         };
         let params = serde_json::to_value(request).map_err(|_| {

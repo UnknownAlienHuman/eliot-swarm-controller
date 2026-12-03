@@ -31,6 +31,16 @@ pub(crate) const MAX_TEXT_BYTES: usize = 512 * 1024;
 pub(crate) const MAX_ANSWERS_FILE_BYTES: usize = 512 * 1024;
 pub(crate) const WAIT_POLL_INTERVAL: Duration = Duration::from_millis(200);
 
+pub(super) fn utc_datetime(millis: i64) -> Option<jiff::civil::DateTime> {
+    if millis < 0 {
+        return None;
+    }
+    jiff::civil::date(1970, 1, 1)
+        .at(0, 0, 0, 0)
+        .checked_add(jiff::SignedDuration::from_millis(millis))
+        .ok()
+}
+
 pub(super) fn load_text(
     text: Option<String>,
     file: Option<&Path>,
@@ -339,7 +349,7 @@ pub(crate) fn mutation_id(supplied_id: Option<String>) -> Result<String, Failure
             Ulid::from_string(&id).map_err(|_| Failure::new(2, "--id must be a valid ULID"))?;
             id.to_ascii_uppercase()
         }
-        None => Ulid::new().to_string(),
+        None => Ulid::generate().to_string(),
     };
     Ok(id)
 }
