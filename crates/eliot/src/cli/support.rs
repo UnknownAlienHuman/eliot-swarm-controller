@@ -179,11 +179,10 @@ impl Failure {
     }
 
     /// Exit code for an RPC error on a path where a write may have occurred.
-    /// Invalid input exits 2. Exit 3 covers other pre-admission rejections through the
-    /// one Core predicate (shared with the daemon, which marks post-write
-    /// validation and framing failures `unknown` at their source);
-    /// provider/domain failures exit 1; anything else is an uncertain
-    /// effect (exit 4).
+    /// Invalid input exits 2. Deterministic admission refusals exit 3,
+    /// including rejected mutation IDs and stale admission bindings.
+    /// Confirmed failures exit 1. Uncertain effects exit 4 and may need
+    /// readback by the original ID.
     pub(crate) fn mutation_exit_code(code: &str) -> u8 {
         if code == "invalid" {
             return 2;
@@ -191,7 +190,16 @@ impl Failure {
         if code == "failed" {
             return 1;
         }
-        if eliot_core::is_deterministic_pre_admission_rejection(code) {
+        if matches!(
+            code,
+            "id_conflict"
+                | "id_expired"
+                | "stale_item"
+                | "stale_revision"
+                | "stale_subject"
+                | "transition_not_allowed"
+        ) || eliot_core::is_deterministic_pre_admission_rejection(code)
+        {
             return 3;
         }
         4

@@ -6,7 +6,7 @@
 
 **Вход/выход.** Общие команды из [README.md](README.md). Целевые операции: POST prompt для сессии, POST interrupt для текущего хода; результат отправки подтверждается только ответом API или чтением сессии.
 
-**Статус проверки.** OpenCode server/plugin docs сверены 2026-12-01, частично; настоящий server и его failure paths не запускались.
+**Статус проверки.** OpenCode v2.4.3 completed an ordinary chat and a Task report on a private Windows stand. Each Runtime was adopted after its daemon was forcibly terminated. The original chat command had one native turn and one terminal receipt after its caller lost the reply. The stand also observed an interrupt of an exact active chat turn.
 
 ## Контракт API
 
@@ -16,6 +16,18 @@
 - cancel при отзыве задачи сначала фиксирует новое поколение/отзыв в Store, затем вызывает interrupt. Поздний prompt, hook или event от старого поколения не может вернуть задачу в работу.
 - Экспериментальный idle hook не является средством остановки или обязательной доставки. OpenCode server docs не перечисляют session.idle/experimental.idle как поддержанные события; адаптер не включает их в capabilities без отдельной проверки.
 - Если idle hook был включён экспериментально, для явного Stop он отвечает пусто после interrupt/revoke; он не создаёт синтетический prompt, способный перезапустить остановленную сессию.
+
+The detached Runtime keeps the original start binding for `AgentGeneration`
+and `TaskAttempt`. Its owned OpenCode server uses the existing bounded HTTP,
+SSE and message history readers. A Task Attempt uses its own native store and
+Attempt-scoped Swarm MCP transport. Task readiness proves the session identity,
+Workspace, frozen model and native subagent denial before business input.
+
+Task turn steering, in-place Task revision and credential rotation, per-send
+effort overrides and interactive Task-native approval and form handling are
+unsupported. Ordinary chat keeps its existing native approvals and settings.
+The ordinary OpenCode Runtime uses the default daemon-loss bound. It does not
+advertise configurable Agent Runtime turn and tool deadlines.
 
 ## Инварианты, пределы и отказы
 
@@ -27,13 +39,13 @@
 
 ## Внешние факты и проверка
 
-- Официальный адрес [server](https://opencode.ai/docs/server/) перенаправляет на [API](https://opencode.ai/docs/api), где 2026-12-01 повторно проверены POST /api/session/{sessionID}/prompt и POST /api/session/{sessionID}/interrupt. Prompt возвращается после постановки ввода в очередь; завершение читается по session.execution events/wait и сообщениям сессии. Названия старого v1 /message или /abort нельзя смешивать с этой экспериментальной схемой. Версия установленного server и схема закрепляются при квалификации; запросы здесь не запускались.
+- The [v2.4.3 session protocol](https://github.com/anomalyco/opencode/blob/v2.4.3/packages/protocol/src/groups/session.ts) defines the prompt and interrupt calls used by the Runtime. Prompt admission returns the native inbox identity. SSE events bind that identity to one execution, and bounded native message readback supplies terminal evidence.
 - В документации plugin server не найден idle/session.idle/experimental.idle event. Источник: https://opencode.ai/docs/build/plugins/server/, сверено 2026-12-01; отсутствие в перечне не доказывает отсутствие экспериментального API.
-- Маршруты сервера экспериментальны; фактическое продолжение осиротевшего хода и restart recovery не подтверждены настоящим сервером.
+- A daemon-only restart can reattach to the same live OpenCode server. Recovery from death of that server requires separate native session readback and the common custody and source proofs.
 
 ## Приёмка
 
-- На закреплённой версии проверены prompt queue/steer, interrupt, reconnect, status и поведение при неизвестном ответе.
+- Qualify prompt delivery, interrupt, reconnect and retained-session status on the installed version. For daemon reply loss, read back the original operation and verify one native turn. For a lost native HTTP reply, keep uncertainty fenced until native readback proves the exact effect.
 - Отмена задачи отзывает поколение до interrupt; старое событие не возобновляет session.
 - Потерянный ответ на prompt не создаёт дубль; если нет надёжного чтения состояния, оператор получает unknown.
 - Idle hook не используется для enforce stop; если он включён для UX, failure/timeout отдельно квалифицированы по версии.

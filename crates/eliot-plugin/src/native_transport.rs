@@ -431,12 +431,13 @@ pub async fn with_runtime_spawner<T>(
     RUNTIME_SPAWNER.scope(spawner, run).await
 }
 
+/// Start a configured vendor process in the current Runtime's Job when attached.
 #[cfg(windows)]
 #[expect(
     clippy::disallowed_types,
     reason = "Receive the native transport's configured command for the current Runtime."
 )]
-pub(crate) fn spawn_runtime_child(command: &mut Command) -> Option<Result<tokio::process::Child>> {
+pub fn spawn_runtime_child(command: &mut Command) -> Option<Result<tokio::process::Child>> {
     RUNTIME_SPAWNER.try_with(|spawner| spawner(command)).ok()
 }
 

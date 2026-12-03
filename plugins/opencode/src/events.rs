@@ -231,8 +231,14 @@ pub(crate) struct EventConfig {
     pub agent_id: String,
     pub generation: i64,
     pub secrets: Vec<String>,
+    pub runtime_source: Option<(
+        eliot_plugin::peer::journal::Journal,
+        watch::Receiver<Option<PeerClient>>,
+    )>,
+    pub task_source: Option<crate::host::task::TaskSource>,
 }
 
+#[derive(Clone)]
 pub(crate) struct EventHandle {
     actor: EventActor<Control, EventStatus>,
 }
@@ -415,6 +421,7 @@ struct EventProcessor {
     http: OpenCodeHttp,
     host: PeerClient,
     sink: CommitSink,
+    task_source: Option<crate::host::task::TaskSource>,
     credential: String,
     agent_id: String,
     generation: i64,
@@ -693,6 +700,40 @@ impl EventHandle {
         .await
     }
 
+    pub(crate) async fn await_terminal(&self, turn_id: &str, deadline: Instant) -> Result<()> {
+        let mut status = self.actor.watch().clone();
+        let terminal = timeout_at(
+            deadline,
+            status.wait_for(|state| {
+                state.failure.is_some()
+                    || state
+                        .last_turn
+                        .as_ref()
+                        .is_some_and(|turn| turn.turn_id == turn_id && turn.terminal)
+            }),
+        )
+        .await
+        .map_err(|_| {
+            Error::new(
+                ErrorCode::Unknown,
+                "OpenCode Task terminal fact was not observed before shutdown",
+            )
+        })?
+        .map_err(|_| {
+            Error::new(
+                ErrorCode::Unknown,
+                "OpenCode Task source closed before terminal evidence",
+            )
+        })?;
+        if terminal.failure.is_some() {
+            return Err(Error::new(
+                ErrorCode::Unknown,
+                "OpenCode Task source is unresolved",
+            ));
+        }
+        Ok(())
+    }
+
     /// Wait until `ready` for the association of `command_id`: its turn
     /// opened (applied), the source failed/stopped (unknown), or the
     /// deadline elapsed (unknown; the admitted input is never resent). A
@@ -769,12 +810,21 @@ impl EventHandle {
 
 impl EventProcessor {
     fn new(http: OpenCodeHttp, host: PeerClient, config: EventConfig) -> Self {
-        let sink = CommitSink::new(host.clone(), config.credential.clone());
+        let mut sink = CommitSink::new(host.clone(), config.credential.clone());
+        if let Some((journal, daemon)) = config.runtime_source {
+            sink.bind_agent_journal(
+                journal,
+                daemon,
+                eliot_core::SecretPolicy::new(&config.secrets),
+                (&config.agent_id, config.generation),
+            );
+        }
         let (context_tx, context_rx) = mpsc::channel(16);
         Self {
             http,
             host,
             sink,
+            task_source: config.task_source,
             credential: config.credential,
             agent_id: config.agent_id,
             generation: config.generation,
@@ -1011,12 +1061,14 @@ impl EventProcessor {
                     // `process_envelope` never flushes itself, so this loop
                     // always terminates.
                     if let Err(error) = self.process_envelope(envelope).await {
-                        self.stream_source()
-                            .note_event_failure(
-                                &error,
-                                "OpenCode native event could not be normalized",
-                            )
-                            .await;
+                        let reason = "OpenCode native event could not be normalized";
+                        if self.task_source.is_some() {
+                            let _ = self.record_gap(reason).await;
+                        } else {
+                            self.stream_source()
+                                .note_event_failure(&error, reason)
+                                .await;
+                        }
                     } else {
                         let _ = self.flush_buffer().await;
                     }
@@ -1032,7 +1084,6 @@ impl EventProcessor {
                     "OpenCode SSE notification oversized (frame_oversized len={size} limit={MAX_NATIVE_INBOUND_FRAME_BYTES} kind=notification method={method})"
                 );
                 let result = self
-                    .stream_source()
                     .record_coverage_gap(
                         &reason,
                         &["session", "turn", "message", "tool", "request"],
@@ -1760,13 +1811,11 @@ impl EventProcessor {
             }
             let envelope = self.buffer.pop_front().expect("buffer head was checked");
             if let Err(error) = self.process_envelope(envelope).await {
-                return Err(self
-                    .stream_source()
-                    .buffered_failure(
-                        error,
-                        "Buffered OpenCode native event could not be normalized",
-                    )
-                    .await);
+                let reason = "Buffered OpenCode native event could not be normalized";
+                if self.task_source.is_some() {
+                    return self.record_gap(reason).await;
+                }
+                return Err(self.stream_source().buffered_failure(error, reason).await);
             }
         }
         Ok(())
@@ -2122,6 +2171,9 @@ impl EventProcessor {
                         ErrorCode::Unknown,
                         "OpenCode native source already has a gap",
                     ));
+                }
+                if self.task_source.is_some() {
+                    return self.record_gap(&reason).await;
                 }
                 if matches!(
                     kind,
@@ -2512,7 +2564,6 @@ impl EventProcessor {
         if !part.started {
             part.completed = true;
             return self
-                .stream_source()
                 .record_coverage_gap(
                     "OpenCode tool terminal did not match an observed tool start",
                     &["tool"],
@@ -2624,12 +2675,11 @@ impl EventProcessor {
             }
         }
         if paths.len() > MAX_TOOL_PARTS {
-            self.stream_source()
-                .record_coverage_gap(
-                    "OpenCode file edits overflowed the tool fact bound",
-                    &["tool"],
-                )
-                .await?;
+            self.record_coverage_gap(
+                "OpenCode file edits overflowed the tool fact bound",
+                &["tool"],
+            )
+            .await?;
         }
         Ok(())
     }
@@ -2643,12 +2693,11 @@ impl EventProcessor {
             if self.tool_parts.len() >= MAX_TOOL_PARTS {
                 if !self.tool_parts_overflowed {
                     self.tool_parts_overflowed = true;
-                    self.stream_source()
-                        .record_coverage_gap(
-                            "OpenCode tool parts overflowed their per-turn bound",
-                            &["tool"],
-                        )
-                        .await?;
+                    self.record_coverage_gap(
+                        "OpenCode tool parts overflowed their per-turn bound",
+                        &["tool"],
+                    )
+                    .await?;
                 }
                 return Ok(None);
             }
@@ -2670,12 +2719,11 @@ impl EventProcessor {
             (Some(command_id), Some(turn_id)) => Ok(Some((command_id, turn_id))),
             _ if self.resumed && !self.saw_send => Ok(None),
             _ => {
-                self.stream_source()
-                    .record_coverage_gap(
-                        "OpenCode tool event matched no exact active turn",
-                        &["tool"],
-                    )
-                    .await?;
+                self.record_coverage_gap(
+                    "OpenCode tool event matched no exact active turn",
+                    &["tool"],
+                )
+                .await?;
                 Ok(None)
             }
         }
@@ -2871,7 +2919,12 @@ impl EventProcessor {
             )?;
             // A message-event gap does not erase exact terminal text
             // obtained from readback; terminal_turn_data bounds final_text.
-            let _message_commit = self.stream_source().commit_message(native_id, data).await?;
+            if self.task_source.is_some() {
+                self.commit_event("message.completed", native_id, data)
+                    .await?;
+            } else {
+                let _message_commit = self.stream_source().commit_message(native_id, data).await?;
+            }
         }
         let mut data = terminal_turn_data(
             command_id,
@@ -2936,9 +2989,13 @@ impl EventProcessor {
             return Ok(());
         }
         let session = self.status.session_id.clone();
-        self.stream_source()
-            .commit_session_end(session.as_deref())
-            .await?;
+        if let Some(source) = &self.task_source {
+            source.require_settled().await?;
+        } else {
+            self.stream_source()
+                .commit_session_end(session.as_deref())
+                .await?;
+        }
         if let (Some(command_id), Some(turn_id)) = (
             self.status.active_command_id.clone(),
             self.status.active_turn_id.clone(),
@@ -2976,9 +3033,13 @@ impl EventProcessor {
         let current = data["turn_id"]
             .as_str()
             .is_some_and(|turn| self.status.active_turn_id.as_deref() == Some(turn));
-        self.stream_source()
-            .commit_event(kind, native_id, data)
-            .await?;
+        if let Some(source) = &self.task_source {
+            source.retain(kind, native_id, data).await?;
+        } else {
+            self.stream_source()
+                .commit_event(kind, native_id, data)
+                .await?;
+        }
         if current && kind != "turn.unknown" {
             self.refresh_terminal_deadline();
         }
@@ -3209,10 +3270,15 @@ impl EventProcessor {
         if let Some(commands) = guard_commands {
             data[eliot_core::COMMAND_GUARD_CONTEXT_FIELD] = json!({"commands": commands});
         }
-        let refusal = self
-            .stream_source()
-            .commit_request_event(native_id, data)
-            .await?;
+        let refusal = if self.task_source.is_some() {
+            return self
+                .record_gap("OpenCode Task native approval or interactive forms are unsupported")
+                .await;
+        } else {
+            self.stream_source()
+                .commit_request_event(native_id, data)
+                .await?
+        };
         if refusal.as_ref().is_some_and(|refusal| {
             refusal.request_id != pending.id || refusal.turn_id != pending.turn_id
         }) {
@@ -3663,7 +3729,22 @@ impl EventProcessor {
     }
 
     async fn record_gap(&mut self, reason: &str) -> Result<()> {
+        if self.task_source.is_some() {
+            self.writes_blocked = true;
+            self.status.source_unknown = true;
+            self.status.failure = Some(reason.to_owned());
+            return Err(Error::new(ErrorCode::SourceIntegrity, reason));
+        }
         self.stream_source().record_gap(reason).await
+    }
+
+    async fn record_coverage_gap(&mut self, reason: &str, families: &[&str]) -> Result<()> {
+        if self.task_source.is_some() {
+            return self.record_gap(reason).await;
+        }
+        self.stream_source()
+            .record_coverage_gap(reason, families)
+            .await
     }
 
     async fn record_source_gap_once(&mut self, reason: &str) -> Result<()> {
