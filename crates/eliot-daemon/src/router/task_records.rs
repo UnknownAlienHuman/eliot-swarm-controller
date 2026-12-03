@@ -39,6 +39,7 @@ impl Router {
         let request = params.decode()?;
         let policy = self.secret_policy_snapshot();
         let mut store = self.inner.store.lock().await;
+        super::owner_inbox::check_binding(&store)?;
         self.flush_task_controls(&mut store)?;
         let change =
             store.approve_task_budget(&principal_name(principal), &request, &policy, now_ms())?;
@@ -64,6 +65,7 @@ impl Router {
         let request = params.decode()?;
         let policy = self.secret_policy_snapshot();
         let mut store = self.inner.store.lock().await;
+        super::owner_inbox::check_binding(&store)?;
         self.flush_task_controls(&mut store)?;
         let change =
             store.decide_task_gate(&principal_name(principal), &request, &policy, now_ms())?;
@@ -108,6 +110,7 @@ impl Router {
         let scope_admission = self.task_scope_admission(&request.definition).await;
         let policy = self.secret_policy_snapshot();
         let mut store = self.inner.store.lock().await;
+        super::owner_inbox::check_binding(&store)?;
         self.flush_task_controls(&mut store)?;
         let change = store.edit_task(
             &principal_name(principal),
@@ -119,6 +122,54 @@ impl Router {
         self.flush_task_controls(&mut store)?;
         self.publish_locked(&change.events);
         task_reply(change.value)
+    }
+
+    /// Apply the editable goal to the revision's full definition. The Inbox
+    /// decision freezes the revision and only permits the goal field.
+    pub(super) async fn edit_task_goal(
+        &self,
+        action: &eliot_core::api::OwnerAction,
+        principal: &Principal,
+    ) -> Result<Value> {
+        let id = action.args["id"]
+            .as_str()
+            .ok_or_else(Error::invalid_mutation_id)?;
+        let task_id = action.args["task_id"]
+            .as_str()
+            .ok_or_else(|| Error::invalid_field("task_id", "Task ID"))?;
+        let expected_rev = action.args["expected_rev"]
+            .as_i64()
+            .ok_or_else(|| Error::invalid_field("expected_rev", "Task revision"))?;
+        let goal = action.args["goal"]
+            .as_str()
+            .ok_or_else(|| Error::invalid_field("goal", "Task goal text"))?;
+        let mut definition = {
+            let mut store = self.inner.store.lock().await;
+            self.flush_task_controls(&mut store)?;
+            if let Some(receipt) = store.owner_task_action_receipt(id, action)? {
+                return Ok(receipt);
+            }
+            super::owner_inbox::check_binding(&store)?;
+            let (task, definition) = store.task_definition(task_id)?;
+            if task.rev != expected_rev {
+                return Err(Error::new(
+                    ErrorCode::StaleRevision,
+                    "Task revision changed before edit",
+                ));
+            }
+            definition
+        };
+        definition.goal = goal.to_owned();
+        let request = serde_json::to_value(TaskEditRequest {
+            id: id.to_owned(),
+            task_id: task_id.to_owned(),
+            expected_rev,
+            definition,
+        })
+        .map_err(|_| Error::new(ErrorCode::Internal, "Task edit could not be encoded"))?;
+        self.task_edit(RpcParams::new(&request), principal)
+            .await
+            .map(RpcReply::into_value)
     }
 
     async fn task_scope_admission(
@@ -178,6 +229,7 @@ impl Router {
         request.validate()?;
         let policy = self.secret_policy_snapshot();
         let mut store = self.inner.store.lock().await;
+        super::owner_inbox::check_binding(&store)?;
         // Owner cancellation must still reach Store when an earlier journal
         // record is pending. Store sequences the new obligation after it.
         let change = store.cancel_task(&principal_name(principal), &request, &policy, now_ms())?;
@@ -197,6 +249,7 @@ impl Router {
         let request = params.decode()?;
         let policy = self.secret_policy_snapshot();
         let mut store = self.inner.store.lock().await;
+        super::owner_inbox::check_binding(&store)?;
         // Like cancellation, an explicit pause must reach the Store behind
         // any earlier pending record and wake the scoped Stop dispatcher.
         let change = store.stop_task(&principal_name(principal), &request, &policy, now_ms())?;
@@ -214,6 +267,7 @@ impl Router {
         let request = params.decode()?;
         let policy = self.secret_policy_snapshot();
         let mut store = self.inner.store.lock().await;
+        super::owner_inbox::check_binding(&store)?;
         self.flush_task_controls(&mut store)?;
         let change = store.resume_task(&principal_name(principal), &request, &policy, now_ms())?;
         self.flush_task_controls(&mut store)?;
@@ -328,6 +382,11 @@ impl Router {
                     budget: store.task_budget(&request.task_id)?,
                     gate: store.task_gate(&request.task_id)?.gate,
                     wait: store.task_current_wait(&request.task_id, now_ms())?,
+                    decisions: store.task_decisions(&request.task_id, now_ms())?,
+                    edit_goal: (definition.goal.len() <= 12 * 1024
+                        && !policy.contains_native_secret(&definition.goal)
+                        && policy.redact_text(&definition.goal) == definition.goal)
+                        .then(|| definition.goal.clone()),
                 })
             } else {
                 None

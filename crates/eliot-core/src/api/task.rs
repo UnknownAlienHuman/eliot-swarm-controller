@@ -1284,6 +1284,19 @@ pub struct TaskDetailState {
     pub gate: Option<TaskGateView>,
     pub stop: Option<TaskStopView>,
     pub wait: Option<super::OwnerWait>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub decisions: Vec<TaskDecisionGroup>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edit_goal: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, JsonSchema, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct TaskDecisionGroup {
+    pub item: super::OwnerInboxItemRef,
+    pub choices: Vec<super::OwnerAction>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, JsonSchema, Deserialize, Serialize)]

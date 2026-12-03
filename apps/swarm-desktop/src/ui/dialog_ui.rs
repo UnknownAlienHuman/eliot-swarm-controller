@@ -20,6 +20,7 @@ pub(super) struct Focus {
 const GOAL: u8 = 10;
 /// The project page's assignment, transfer or note dialog.
 const PROJECT: u8 = 11;
+const TASK_DECISION: u8 = 12;
 
 pub(super) fn surface(
     context: &mut ViewContext<DesktopApp>,
@@ -87,6 +88,8 @@ impl DesktopApp {
             GOAL
         } else if self.assignment.dialog.is_some() {
             PROJECT
+        } else if self.task.decision_open {
+            TASK_DECISION
         } else {
             0
         }
@@ -130,7 +133,7 @@ impl DesktopApp {
                 let _ = later.send(Message::DialogFocusFallback(epoch, tries));
             }
         };
-        let accepted = if self.dialog.kind == GOAL {
+        let accepted = if matches!(self.dialog.kind, GOAL | TASK_DECISION) {
             self.dialog.field.request_focus_result(fallback)
         } else {
             self.dialog.primary.request_focus_result(fallback)
@@ -194,6 +197,7 @@ impl DesktopApp {
                 self.goal_update(msg, context);
             }
             PROJECT => self.assign_update(assignment_ui::AssignMsg::Closed, context),
+            TASK_DECISION => self.task_update(task_ui::TaskMsg::CloseDecision, context),
             _ => {}
         }
     }
