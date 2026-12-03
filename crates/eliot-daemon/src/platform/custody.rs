@@ -248,6 +248,9 @@ impl OwnedChild {
                 "owned plugin child has no live process ID",
             )
         })?;
+        // Retained custody still requires an unreaped child.
+        #[cfg(not(windows))]
+        let _ = pid;
         #[cfg(target_os = "linux")]
         {
             self.linux_root_identity().ok_or_else(|| {
@@ -267,7 +270,6 @@ impl OwnedChild {
         }
         #[cfg(not(any(target_os = "linux", windows)))]
         {
-            let _ = pid;
             Err(Error::new(
                 ErrorCode::ProcessIdentityUnsupported,
                 "exact plugin process birth identity is unsupported on this platform",
