@@ -2,7 +2,7 @@
 
 use super::*;
 use eliot_core::api::{
-    TaskVerdictDecision, TaskVerdictKind, TaskVerdictRequest, TaskVerdictSubject,
+    SecretScanKey, TaskVerdictDecision, TaskVerdictKind, TaskVerdictRequest, TaskVerdictSubject,
 };
 use eliot_core::{
     AnalysisSubject, AttemptRole, AttemptStatus, BudgetCharge, CommandScope, NativeWorkEvidence,
@@ -22,6 +22,7 @@ struct AnalysisVerdict {
 pub struct TaskAnalysisAdmission {
     pub subject: AnalysisSubject,
     pub project_id: String,
+    pub executor_attempt_id: String,
     pub executor: AcceptedRouteBinding,
     pub executor_family: Option<String>,
 }
@@ -242,6 +243,7 @@ impl Store {
         Ok(Some(TaskAnalysisAdmission {
             subject: subject.clone(),
             project_id,
+            executor_attempt_id: attempt.id.clone(),
             executor: attempt.route_binding.clone(),
             executor_family: analysis_author_family_on(&self.connection, &attempt.route_binding)?,
         }))
@@ -251,6 +253,7 @@ impl Store {
     pub fn admit_task_analyst(
         &mut self,
         subject: &AnalysisSubject,
+        scan: &SecretScanKey,
         choices: &[TaskAnalysisRoute],
         attempt_id: &str,
         start_op_id: &str,
@@ -307,6 +310,19 @@ impl Store {
             if active_executor != executor.id {
                 return Ok(Change { value: false, events: Vec::new() });
             }
+            let base: Option<String> = db!(tx.query_row(
+                "SELECT json_extract(workspace_json,'$.base_oid') FROM task_attempt_custody
+                 WHERE task_id=?1 AND gen=?2 AND attempt_id=?3 AND workspace_state='ready'",
+                params![subject.task_id,subject.r#gen,executor.id], |row| row.get(0),
+            ).optional()).flatten();
+            let scan_receipt = if base.as_deref() == Some(scan.base.as_str()) {
+                crate::check_runs::clean_secret_scan_receipt_on(tx, scan)?
+            } else {
+                None
+            };
+            let Some(scan_receipt) = scan_receipt else {
+                return Ok(Change { value: false, events: Vec::new() });
+            };
             let project_id: String = tx
                 .query_row("SELECT project_id FROM tasks WHERE id=?1", [&subject.task_id], |row| {
                     row.get(0)
@@ -416,7 +432,8 @@ impl Store {
                 None,
                 None,
                 json!({"task_id": subject.task_id, "packet_digest": subject.packet_digest,
-                       "attempt_id": attempt_id, "independence": choice.independence}),
+                       "attempt_id": attempt_id, "independence": choice.independence,
+                       "secret_scan_receipt": scan_receipt}),
             )?);
             Ok(Change { value: true, events })
         })

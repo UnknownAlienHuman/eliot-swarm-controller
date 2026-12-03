@@ -32,6 +32,7 @@ const TASK_INITIAL_INPUT: &str = "Read .swarm/task.md and carry out the task in 
 enum TaskDispatch {
     Runtime(CommandScope),
     Result(String),
+    Analysis(String),
     Steer(TaskDetectorSteer),
 }
 
@@ -39,7 +40,7 @@ impl TaskDispatch {
     fn task(&self) -> &str {
         match self {
             Self::Runtime(scope) => &scope.task,
-            Self::Result(task) => task,
+            Self::Result(task) | Self::Analysis(task) => task,
             Self::Steer(steer) => &steer.scope.task,
         }
     }
@@ -174,6 +175,7 @@ impl Router {
                                         }
                                     }
                                     TaskDispatch::Result(task) => router.drive_task_result(&task, check_shutdown).await?,
+                                    TaskDispatch::Analysis(task) => router.claim_task_analyst(&task, check_shutdown).await?,
                                     TaskDispatch::Steer(steer) => router.dispatch_task_detector_steer(&steer).await?,
                                 }
                                 Ok(())
@@ -194,6 +196,11 @@ impl Router {
                     let dispatch = dispatches.remove(&id).expect("a registered Task dispatch");
                     match (dispatch,result) {
                         (TaskDispatch::Result(task),Ok(())) => queue.push(task),
+                        (TaskDispatch::Analysis(task),Ok(())) => {
+                            if self.inner.store.lock().await.next_task_runtime_intent(&task, now_ms())?.is_some() {
+                                queue.push(task);
+                            }
+                        }
                         (TaskDispatch::Steer(steer),Ok(())) => queue.push(steer.scope.task),
                         (TaskDispatch::Runtime(scope),Ok(())) => {
                             if self.inner.store.lock().await.has_task_result_work(&scope.task)? {
@@ -207,7 +214,7 @@ impl Router {
                                 self.defer_task_reconcile(&scope.task, &defer_error, &mut deferred).await?;
                             }
                         }
-                        (TaskDispatch::Result(task),Err(error)) => {
+                        (TaskDispatch::Result(task) | TaskDispatch::Analysis(task),Err(error)) => {
                             self.defer_task_reconcile(&task, &error, &mut deferred).await?;
                         }
                         (TaskDispatch::Steer(steer),Err(error)) => {
@@ -261,7 +268,6 @@ impl Router {
         self.expire_task_claim(task_id).await?;
         self.claim_ready_task(task_id).await?;
         self.archive_stopped_task_workspaces(task_id).await?;
-        self.claim_task_analyst(task_id).await?;
         if can_dispatch {
             let store = self.inner.store.lock().await;
             if let Some(scope) = store.next_task_runtime_intent(task_id, now_ms())? {
@@ -270,6 +276,9 @@ impl Router {
             if store.has_task_result_work(task_id)? {
                 return Ok(Some(TaskDispatch::Result(task_id.to_owned())));
             }
+            if store.task_analysis_subject(task_id)?.is_some() {
+                return Ok(Some(TaskDispatch::Analysis(task_id.to_owned())));
+            }
             if let Some(steer) = store.next_task_detector_steer(task_id, now_ms())? {
                 return Ok(Some(TaskDispatch::Steer(steer)));
             }
@@ -277,7 +286,7 @@ impl Router {
         Ok(None)
     }
 
-    async fn claim_task_analyst(&self, task: &str) -> Result<()> {
+    async fn claim_task_analyst(&self, task: &str, shutdown: watch::Receiver<bool>) -> Result<()> {
         let admission = {
             let store = self.inner.store.lock().await;
             let Some(subject) = store.task_analysis_subject(task)? else {
@@ -286,6 +295,32 @@ impl Router {
             store.task_analysis_admission(&subject)?
         };
         let Some(admission) = admission else {
+            return Ok(());
+        };
+        let scope = CommandScope {
+            task: admission.subject.task_id.clone(),
+            rev: admission.subject.rev,
+            r#gen: admission.subject.r#gen,
+            attempt_id: admission.executor_attempt_id,
+            op_id: operation_id(),
+        };
+        let input = self
+            .inner
+            .store
+            .lock()
+            .await
+            .task_result_workspace(&scope)?;
+        let frozen = self
+            .inner
+            .workspaces
+            .inspect_task_workspace_result(&scope, &input, false)
+            .await?;
+        // The analyst gets a separate Workspace and the retained stop packet.
+        // Uncommitted executor content is outside this input.
+        let Some(scan) = self
+            .ensure_task_secret_scan(&scope, &input, &frozen.tree, &frozen.commit, shutdown)
+            .await?
+        else {
             return Ok(());
         };
         let choices = self
@@ -305,6 +340,7 @@ impl Router {
         let mut store = self.inner.store.lock().await;
         let result = store.admit_task_analyst(
             &admission.subject,
+            &scan,
             &choices,
             &operation_id(),
             &operation_id(),
