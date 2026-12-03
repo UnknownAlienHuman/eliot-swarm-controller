@@ -436,6 +436,9 @@ impl<'a> TaskAdmission<'a> {
         ));
         insert_task_admission_tx(tx, id, principal, method, &digest, &task_id, &receipt, now)?;
         let mut event_data = json!(value);
+        if matches!(method, "task.steer" | "task.interrupt") {
+            event_data = event_data["receipt"].clone();
+        }
         if method == TASK_GATE_DECIDE {
             event_data["gate_id"] = payload["gate_id"].clone();
             if let Some(reason) = payload.get("reject") {
@@ -1207,6 +1210,22 @@ impl Store {
                     .map(|_| ()),
                 "task.resume" => self
                     .resume_task(
+                        "owner",
+                        &decode_control_payload(&record)?,
+                        secrets,
+                        record.at,
+                    )
+                    .map(|_| ()),
+                "task.steer" => self
+                    .admit_task_steer(
+                        "owner",
+                        &decode_control_payload(&record)?,
+                        secrets,
+                        record.at,
+                    )
+                    .map(|_| ()),
+                "task.interrupt" => self
+                    .admit_task_interrupt(
                         "owner",
                         &decode_control_payload(&record)?,
                         secrets,

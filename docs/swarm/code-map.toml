@@ -4516,6 +4516,15 @@ why = "The Task owner records the same control receipt for live calls and recove
 src = "checked"
 
 [[entry]]
+path = "crates/eliot-store/src/task_attempts/turn_control.rs"
+fate = "keep"
+stage = 7
+target = "runtime.md"
+take = "Bind live Task controls to the current Attempt, Runtime and native turn at admission."
+why = "The original control receipt is read through the existing Task admission and Runtime evidence."
+src = "checked"
+
+[[entry]]
 path = "crates/eliot-store/src/schema.rs"
 fate = "rewrite"
 stage = 7
