@@ -10,6 +10,7 @@ use std::collections::BTreeSet;
 pub const MAX_TASK_DEFINITION_BYTES: usize = crate::limits::MAX_FRAME_BYTES / 4;
 pub const MAX_TASK_LIST_ROWS: usize = 100;
 pub const MAX_TASK_DEFINITION_ITEMS: usize = 64;
+const MAX_TASK_TITLE_BYTES: usize = 160;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, JsonSchema, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -1013,6 +1014,9 @@ pub struct TaskListRequest {
     pub limit: usize,
     #[serde(default)]
     pub after: Option<String>,
+    /// Limit the page to this registered Project and include Task titles.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
 }
 
 const fn default_list_limit() -> usize {
@@ -1036,6 +1040,8 @@ pub struct TaskSummary {
     pub plan_ready: bool,
     pub exported_rev: Option<i64>,
     pub export_blocked_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, JsonSchema, Deserialize, Serialize)]
@@ -1046,6 +1052,14 @@ pub struct TaskListResponse {
 }
 
 impl TaskSummary {
+    pub fn set_title(&mut self, goal: &str, policy: &crate::SecretPolicy) {
+        let title = policy.redact_bounded(goal, MAX_TASK_TITLE_BYTES);
+        self.title = title
+            .lines()
+            .find(|line| !line.trim().is_empty())
+            .map(|line| line.trim().to_owned());
+    }
+
     fn validate(&self) -> Result<()> {
         if validate_ulid(&self.task_id).is_err()
             || (!self.project_id.is_empty()
@@ -1057,6 +1071,10 @@ impl TaskSummary {
             || self
                 .exported_rev
                 .is_some_and(|rev| rev < 1 || rev > self.rev)
+            || self
+                .title
+                .as_ref()
+                .is_some_and(|title| !valid_text(title) || title.len() > MAX_TASK_TITLE_BYTES)
         {
             return Err(invalid_reply());
         }
@@ -1075,11 +1093,25 @@ impl TaskListRequest {
         if let Some(after) = &self.after {
             validate_ulid(after)?;
         }
+        if self
+            .project_id
+            .as_ref()
+            .is_some_and(|project| !valid_text(project) || project.len() > 256)
+        {
+            return Err(Error::invalid_field(
+                "project_id",
+                "nonblank registered Project ID",
+            ));
+        }
         Ok(())
     }
 
     pub fn validate_response(&self, reply: &TaskListResponse) -> Result<()> {
         if reply.tasks.len() > self.limit
+            || self
+                .project_id
+                .as_ref()
+                .is_some_and(|project| reply.tasks.iter().any(|task| &task.project_id != project))
             || !reply
                 .tasks
                 .windows(2)
@@ -1133,7 +1165,7 @@ fn valid_digest(digest: &str) -> bool {
             .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, JsonSchema, Deserialize, Serialize)]
+#[derive(Clone, Debug, PartialEq, JsonSchema, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct TaskGetResponse {
     pub task: TaskSummary,
@@ -1141,11 +1173,44 @@ pub struct TaskGetResponse {
     pub attempt: Option<crate::TaskAttempt>,
     #[serde(default)]
     pub claim_blocker: Option<crate::ClaimBlocker>,
+    /// Included only for the `detail` section.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<TaskDetailState>,
     pub section: String,
     pub content_digest: String,
     pub offset: usize,
     pub text: String,
     pub next_offset: Option<usize>,
+}
+
+#[derive(Clone, Debug, PartialEq, JsonSchema, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct TaskDetailState {
+    pub budget: TaskBudgetView,
+    pub gate: Option<TaskGateView>,
+    pub stop: Option<TaskStopView>,
+    pub wait: Option<super::OwnerWait>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, JsonSchema, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskStopStatus {
+    Planned,
+    Sending,
+    Unknown,
+    Applied,
+    Refused,
+    ConfirmedAbsent,
+    Superseded,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, JsonSchema, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct TaskStopView {
+    pub scope: crate::CommandScope,
+    pub status: TaskStopStatus,
+    pub reason: Option<String>,
+    pub proof_at_ms: Option<i64>,
 }
 
 /// Provenance for a report result.
@@ -1242,6 +1307,7 @@ impl TaskGetRequest {
         if !(matches!(
             self.section.as_str(),
             "task.md"
+                | "detail"
                 | "definition"
                 | "request"
                 | "goal"
@@ -1272,6 +1338,41 @@ impl TaskGetRequest {
 
     pub fn validate_response(&self, reply: &TaskGetResponse) -> Result<()> {
         reply.task.validate()?;
+        if (self.section == "detail") != reply.detail.is_some() {
+            return Err(invalid_reply());
+        }
+        if let Some(detail) = &reply.detail {
+            TaskBudgetGetRequest {
+                task_id: self.task_id.clone(),
+            }
+            .validate_response(&detail.budget)?;
+            TaskGateGetRequest {
+                task_id: self.task_id.clone(),
+            }
+            .validate_response(&TaskGateGetResponse {
+                gate: detail.gate.clone(),
+            })?;
+            if detail.budget.rev != reply.task.rev
+                || detail.budget.status != reply.task.status
+                || detail.gate.as_ref().is_some_and(|gate| {
+                    gate.rev != reply.task.rev || gate.r#gen != reply.task.r#gen
+                })
+                || detail.stop.as_ref().is_some_and(|stop| {
+                    stop.scope.validate().is_err()
+                        || stop.scope.task != self.task_id
+                        || stop.scope.rev > reply.task.rev
+                        || reply.attempt.as_ref().map_or(
+                            stop.scope.r#gen != reply.task.r#gen,
+                            |attempt| {
+                                stop.scope.attempt_id != attempt.id
+                                    || stop.scope.r#gen != attempt.r#gen
+                            },
+                        )
+                })
+            {
+                return Err(invalid_reply());
+            }
+        }
         if reply.task.task_id != self.task_id
             || reply
                 .attempt

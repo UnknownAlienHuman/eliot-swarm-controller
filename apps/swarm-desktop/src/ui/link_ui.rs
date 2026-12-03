@@ -241,7 +241,10 @@ impl DesktopApp {
         self.close_popover();
         // The connection screen covers the Inbox while its reader is parked.
         // Keep that destination so reconnect can replace its page from Store.
-        if !matches!(self.main, Main::Conversation | Main::Inbox) {
+        if !matches!(
+            self.main,
+            Main::Conversation | Main::Inbox | Main::Project | Main::Task
+        ) {
             self.main = Main::Conversation;
             self.reprime_fields(context);
         }
