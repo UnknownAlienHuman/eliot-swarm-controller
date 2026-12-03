@@ -181,7 +181,7 @@ truth about work is stored in Git and in the file system, outside every harness.
   the file system hold the work itself.
 
 Retained task inputs and source copies live in the private `work-truth.git` repository;
-Store binds their refs/revisions to the admitted work. The existing scoped `task.list/get`
+Store binds their refs/revisions to the admitted work. The existing scoped `binding.list/get`
 and `checkpoint.list/get` reads expose that history without copying a vendor transcript
 into another context database. Delivery of a source proves which bytes were supplied,
 not that a model understood or followed them.

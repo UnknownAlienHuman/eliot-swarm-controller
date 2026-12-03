@@ -557,7 +557,7 @@ command id frozen at claim. The settled event's persisted `kind` is exactly
 | `agent.discover` | owner-only native metadata discovery, without creating Agents |
 | `agent.history` | owner-only bounded history of an exact observed subject |
 | `mail.send/inbox/read/ack`, `var.set/get/list` | addressed queued mail with separate acknowledgement, shared variables with CAS and one-scope key paging |
-| `task.list/get`, `checkpoint.list/get` | scoped, revision-bound reads of retained Git work records |
+| `binding.list/get`, `checkpoint.list/get` | scoped, revision-bound reads of retained Git work records |
 | `swarm.reparent` | Owner-only atomic subtree or all-children manager change; generation-bound, no native effect |
 | `who`, `claim.set/list/release` | current-worker file areas plus advisory claims with deferred conflict details |
 
@@ -3984,8 +3984,8 @@ swarm worktree remove AGENT [--generation N]
 swarm checkpoint restore --agent A --generation N --checkpoint-ref REF --workspace PATH
 swarm checkpoint list --agent A --generation N [--limit N] [--cursor JSON]
 swarm checkpoint get --agent A --generation N --checkpoint-ref REF --oid OID [--limit N] [--cursor JSON]
-swarm task list --agent A --generation N [--limit N] [--cursor CURSOR]
-swarm task get --agent A --generation N --task-command ID [--section NAME] [--revision OID --content-digest SHA256 --offset N]
+swarm binding list --agent A --generation N [--limit N] [--cursor CURSOR]
+swarm binding get --agent A --generation N --task-command ID [--section NAME] [--revision OID --content-digest SHA256 --offset N]
 swarm ls | show A | watch [A|SELECTOR] [--after SEQ] | top
 swarm usage [A] [--generation N] [--project P] [--root A]
 swarm heavy [A] [--generation N] [--window-secs N]

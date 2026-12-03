@@ -101,21 +101,56 @@ def compare_thresholds(current, baseline, ref):
         elif isinstance(old_cycles[src], int) and isinstance(new_limit, int) and new_limit < old_cycles[src]:
             better.append(f"max_cycle для {src} снижен относительно базы: {old_cycles[src]} → {new_limit}")
 
-    old_min = baseline.get("codemap", {}).get("min_entries", 0)
-    new_min = current.get("codemap", {}).get("min_entries", 0)
-    if not isinstance(old_min, int) or isinstance(old_min, bool) or old_min < 0:
-        fail.append("базовый codemap.min_entries должен быть неотрицательным целым")
-    if not isinstance(new_min, int) or isinstance(new_min, bool) or new_min < 0:
-        fail.append("codemap.min_entries должен быть целым")
-    elif isinstance(old_min, int) and new_min < old_min:
-        fail.append(f"ratchet.toml ослабляет codemap.min_entries: {new_min} < база {old_min}")
-    elif isinstance(old_min, int) and new_min > old_min:
-        better.append(f"codemap.min_entries повышен относительно базы: {old_min} → {new_min}")
-
     old_spec = baseline.get("automata", {}).get("spec")
     new_spec = current.get("automata", {}).get("spec")
     if old_spec != new_spec:
         fail.append(f"ratchet.toml меняет проверяемую спецификацию автоматов: {old_spec!r} → {new_spec!r}")
+
+
+def codemap_paths(data, label):
+    """{path: fate} from a parsed code-map, or None with a recorded failure."""
+    entries = data.get("entry")
+    if not isinstance(entries, list):
+        fail.append(f"{label} не содержит [[entry]]")
+        return None
+    result = {}
+    for entry in entries:
+        if isinstance(entry, dict) and isinstance(entry.get("path"), str):
+            result[entry["path"]] = entry.get("fate")
+    return result
+
+
+def check_removed_codemap_entries(ref):
+    """Entries present at base but missing now must name a path that is gone.
+
+    delete/donor entries must stay even after their files are removed.
+    """
+    p = subprocess.run(["git", "show", f"{ref}:docs/swarm/code-map.toml"],
+                       capture_output=True, text=True, encoding="utf-8", cwd=root)
+    if p.returncode != 0:
+        fail.append(f"не удалось прочитать code-map.toml из базовой ветки {ref}")
+        return
+    try:
+        base = codemap_paths(tomllib.loads(p.stdout), f"code-map.toml в базовой ветке {ref}")
+    except tomllib.TOMLDecodeError as ex:
+        fail.append(f"code-map.toml в базовой ветке {ref} не разбирается: {ex}")
+        return
+    if base is None:
+        return
+    try:
+        current = codemap_paths(
+            tomllib.loads((root / "docs" / "swarm" / "code-map.toml").read_text(encoding="utf-8")),
+            "code-map.toml")
+    except (OSError, tomllib.TOMLDecodeError):
+        return  # codemap.py already reports an unreadable manifest
+    if current is None:
+        return
+    for path in sorted(set(base) - set(current)):
+        fate = base[path]
+        if fate in ("delete", "donor"):
+            fail.append(f"запись code-map.toml удалена, а {fate} обязан оставаться: {path}")
+        elif (root / path).exists():
+            fail.append(f"запись code-map.toml удалена, а путь остался в дереве: {path}")
 
 
 def cycle_members(config, label):
@@ -230,16 +265,11 @@ if p.returncode != 0:
 p = run("codemap.py")
 if p.returncode != 0:
     fail.append("codemap.py нашёл проблемы в code-map.toml")
-# Записи не удаляются (исполненное delete остаётся в манифесте), поэтому их число только растёт:
-# пропавшая явная запись иначе молча унаследовала бы судьбу каталога.
-m = re.search(r"записей (\d+)", p.stdout)
-need = cfg.get("codemap", {}).get("min_entries", 0)
-if not m:
-    fail.append("codemap.py не напечатал число записей")
-elif int(m.group(1)) < need:
-    fail.append(f"записей в code-map.toml {m.group(1)} < {need}: явную запись удалили")
-elif int(m.group(1)) > need:
-    better.append(f"записей в code-map.toml {m.group(1)} > {need}, поднимите codemap.min_entries")
+# Явная запись, бывшая в базе и пропавшая сейчас, — ошибка, если только её путь
+# не исчез из дерева (delete/donor обязаны оставаться даже после удаления файла:
+# пропавшая запись иначе молча унаследовала бы судьбу каталога).
+if base_cfg is not None:
+    check_removed_codemap_entries(base_ref)
 
 if base_cfg is not None:
     p = run("store_owners.py", "--base", base_ref)
