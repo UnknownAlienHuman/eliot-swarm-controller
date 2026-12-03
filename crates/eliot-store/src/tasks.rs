@@ -92,6 +92,17 @@ const WAITING_CHILDREN: &str = "
         OR (parent.held_reason='blocked:owner_stop' AND parent.held_reason_before='children')
     )";
 
+const REBASED_REVIEW_RESERVATIONS: &str = "
+    SELECT t.id,s.updated_at AS reserved_at,
+           60000*json_extract(workflow.definition,'$.limits.review_ttl_min') AS ttl
+    FROM tasks t
+    JOIN integration_steps s ON s.id=json_extract(t.result,'$.scope.op_id')
+      AND s.task_id=t.id AND s.rev=t.rev AND s.gen=t.gen
+    JOIN accepted_definitions workflow ON workflow.kind='workflow'
+      AND workflow.revision=json_extract(t.result,'$.workflow_rev')
+    WHERE t.status='review' AND t.queue_ticket>0
+      AND s.kind='merge_test' AND s.state='done' AND s.outcome='rebased'";
+
 const TASK_SUMMARY_COLUMNS: &str = "
     t.id,t.rev,t.gen,t.status,t.held_reason,t.kind,t.mode,t.review,t.budget_root_id,
     t.creation_workflow_rev,t.plan_ready,
@@ -111,21 +122,33 @@ pub(super) const PENDING_TASK_DONE: &str = "
       AND json_extract(e.data,'$.scope.attempt_id')=t.current_attempt_id";
 
 impl Store {
-    pub fn release_expired_integration_review_reservations(&mut self, now: i64) -> Result<()> {
+    pub fn release_expired_integration_review_reservations(
+        &mut self,
+        now: i64,
+    ) -> Result<Vec<Event>> {
         self.task_write(|tx| {
-            db!(tx.execute(
+            let mut statement = db!(tx.prepare_cached(&format!(
                 "UPDATE tasks SET queue_ticket=0,updated_at=?1
-                 WHERE status='review' AND queue_ticket>0
-                   AND EXISTS(SELECT 1 FROM integration_steps s
-                     JOIN accepted_definitions workflow ON workflow.kind='workflow'
-                       AND workflow.revision=json_extract(tasks.result,'$.workflow_rev')
-                     WHERE s.id=json_extract(tasks.result,'$.scope.op_id')
-                       AND s.task_id=tasks.id AND s.rev=tasks.rev AND s.gen=tasks.gen
-                       AND s.kind='merge_test' AND s.state='done' AND s.outcome='rebased'
-                       AND s.updated_at <= ?1-60000*json_extract(workflow.definition,'$.limits.review_ttl_min'))",
-                [now],
-            ));
-            Ok(())
+                 WHERE id IN (SELECT id FROM ({REBASED_REVIEW_RESERVATIONS}) WHERE reserved_at<=?1-ttl)
+                 RETURNING id"
+            )));
+            let tasks = db!(statement.query_map([now], |row| row.get::<_, String>(0)))
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .map_err(sql_error)?;
+            tasks
+                .into_iter()
+                .map(|task| {
+                    insert_daemon_event(
+                        tx,
+                        now,
+                        "task.review_reservation_expired",
+                        "task",
+                        None,
+                        None,
+                        json!({"task_id":task}),
+                    )
+                })
+                .collect()
         })
     }
 
@@ -1356,8 +1379,23 @@ pub(super) fn sync_task_wait_tx(
     reason: Option<&str>,
     now: i64,
 ) -> Result<()> {
+    sync_timed_task_wait_tx(tx, task, reason, None, now)
+}
+
+pub(super) fn sync_timed_task_wait_tx(
+    tx: &Transaction<'_>,
+    task: &str,
+    reason: Option<&str>,
+    deadline: Option<i64>,
+    now: i64,
+) -> Result<()> {
     let wait = reason
-        .map(|reason| task_owner_wait_on(tx, task, reason))
+        .map(|reason| {
+            task_owner_wait_on(tx, task, reason).map(|mut wait| {
+                wait.next_at_ms = deadline;
+                wait
+            })
+        })
         .transpose()?;
     super::coordination::sync_owner_wait_tx(tx, &format!("task:{task}"), wait.as_ref(), now)
 }
@@ -1383,7 +1421,7 @@ fn task_owner_wait(reason: &str) -> eliot_core::api::OwnerWait {
         ),
         "integration_unknown" => (
             "integration_unknown",
-            "The recorded publication has no proven outcome. Swarm will read the recorded origin ref again before allowing another push.",
+            "Swarm will read the recorded origin ref again before allowing another push in this repository.",
             None,
         ),
         "integration_preflight" => (
@@ -1392,6 +1430,21 @@ fn task_owner_wait(reason: &str) -> eliot_core::api::OwnerWait {
             Some(
                 "If the wait persists, inspect the Task's workflow, review evidence and approved origin endpoint.",
             ),
+        ),
+        "integration_preparing" => (
+            reason,
+            "Swarm will read origin/main and prepare and check the Candidate before sending.",
+            None,
+        ),
+        "integration_readback" => (
+            reason,
+            "Swarm will read the recorded origin ref to establish the outcome of this push.",
+            None,
+        ),
+        "integration_origin_unreadable" => (
+            reason,
+            "Swarm will retry reading origin/main and hold the Task at its integration deadline if the read still fails. Only this repository's publication queue is waiting.",
+            None,
         ),
         "integration_unexpected" => (
             "integration_unexpected",
@@ -1458,6 +1511,16 @@ fn task_owner_wait(reason: &str) -> eliot_core::api::OwnerWait {
         "review_custody" => (
             "review_custody",
             "Swarm will assign a reviewer when the previous Runtime has drained.",
+            None,
+        ),
+        "review_admission" => (
+            reason,
+            "Swarm will assign a reviewer when custody, a qualified route and capacity permit.",
+            None,
+        ),
+        "review_verdict" => (
+            reason,
+            "Swarm will use the assigned reviewer's Verdict or revoke an expired assignment and retry within the review limit.",
             None,
         ),
         "review_route" => (
@@ -2355,17 +2418,30 @@ pub(super) fn apply_task_execution_state_tx(
     let wait = match state.status {
         TaskStatus::Held => state.held_reason.as_deref(),
         TaskStatus::Queued => Some("queued"),
-        TaskStatus::Review
-            if state
-                .current_attempt
-                .as_ref()
-                .is_some_and(|attempt| attempt.status == eliot_core::AttemptStatus::Stopping) =>
-        {
-            Some("review_custody")
-        }
+        TaskStatus::Review => Some(match state.current_attempt.as_ref() {
+            Some(attempt) if attempt.status == eliot_core::AttemptStatus::Stopping => {
+                "review_custody"
+            }
+            Some(attempt)
+                if attempt.role == eliot_core::AttemptRole::Reviewer
+                    && matches!(
+                        attempt.status,
+                        eliot_core::AttemptStatus::Starting | eliot_core::AttemptStatus::Running
+                    ) =>
+            {
+                "review_verdict"
+            }
+            _ => "review_admission",
+        }),
+        TaskStatus::Integrating => Some("integration_preparing"),
         _ => None,
     };
-    sync_task_wait_tx(tx, &state.task_id, wait, now)
+    let deadline = state
+        .current_attempt
+        .as_ref()
+        .filter(|_| wait == Some("review_verdict"))
+        .map(|attempt| attempt.deadline_ms);
+    sync_timed_task_wait_tx(tx, &state.task_id, wait, deadline, now)
 }
 
 pub(super) fn task_result_on(conn: &Connection, task: &str) -> Result<Option<TaskResult>> {
@@ -3113,19 +3189,35 @@ fn suppress_pending_edit_receipt_tx(
     Ok(())
 }
 
+pub(super) fn rebased_review_deadline(conn: &Connection, task: &str) -> Result<Option<i64>> {
+    conn.prepare_cached(&format!(
+        "SELECT reserved_at,ttl FROM ({REBASED_REVIEW_RESERVATIONS}) WHERE id=?1"
+    ))
+    .map_err(sql_error)?
+    .query_row([task], |row| {
+        Ok(row.get::<_, i64>(0)?.saturating_add(row.get(1)?))
+    })
+    .optional()
+    .map_err(sql_error)
+}
+
 pub(super) fn record_review_decision_tx(
     tx: &Transaction<'_>,
     task: &str,
     approved: bool,
     owner_gate: bool,
+    now: i64,
 ) -> Result<()> {
+    let retain_ticket = approved
+        && !owner_gate
+        && rebased_review_deadline(tx, task)?.is_none_or(|deadline| now < deadline);
     db!(tx.execute(
         "UPDATE tasks SET
            counters=json_set(counters,'$.review_rejects',
                CASE WHEN ?2 THEN 0 ELSE COALESCE(json_extract(counters,'$.review_rejects'),0)+1 END),
-           queue_ticket=CASE WHEN ?2 AND NOT ?3 THEN queue_ticket ELSE 0 END
+           queue_ticket=CASE WHEN ?3 THEN queue_ticket ELSE 0 END
          WHERE id=?1 AND status='review'",
-        params![task, approved, owner_gate],
+        params![task, approved, retain_ticket],
     ));
     Ok(())
 }

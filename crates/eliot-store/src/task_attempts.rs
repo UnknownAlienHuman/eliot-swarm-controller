@@ -518,8 +518,9 @@ mod runtime {
     const REVISION_BOUNDARY_WAIT_MS: i64 = 30_000;
 
     const TASK_CLAIM_EXPIRATIONS: &str = "
-        SELECT i.scope_json, i.task_id, i.op_id, MAX(a.deadline_ms, COALESCE(CASE WHEN json_valid(i.reason)
-            THEN json_extract(i.reason,'$.wait.expire_at_ms') END, 0)) AS deadline
+        SELECT i.scope_json, i.task_id, i.op_id, CASE WHEN a.role='reviewer' THEN a.deadline_ms
+            ELSE MAX(a.deadline_ms, COALESCE(CASE WHEN json_valid(i.reason)
+                THEN json_extract(i.reason,'$.wait.expire_at_ms') END, 0)) END AS deadline
         FROM tasks t
         JOIN task_attempts a ON a.task_id=t.id AND a.gen=t.gen AND a.attempt_id=t.current_attempt_id
         JOIN task_runtime_intents i ON i.op_id=(

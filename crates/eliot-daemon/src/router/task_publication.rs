@@ -65,7 +65,8 @@ impl Router {
     ) -> Result<()> {
         let (steps, candidates) = {
             let mut store = self.inner.store.lock().await;
-            store.release_expired_integration_review_reservations(now_ms())?;
+            let events = store.release_expired_integration_review_reservations(now_ms())?;
+            self.publish_locked(&events);
             (store.integration_steps()?, store.integration_candidates()?)
         };
         for step in steps {
@@ -83,42 +84,50 @@ impl Router {
                 (repository, result)
             });
         }
-        for (task, project) in candidates {
+        for (task, project, repository) in candidates {
             if running.len() >= MAX_REPOSITORIES {
                 break;
             }
-            let plan = self.prepare_publication(&task, &project, running).await;
-            match plan {
-                Ok(Some(step)) => {
-                    let repository = step.transport.common_dir.clone();
-                    running.insert(repository.clone());
-                    let router = self.clone();
-                    let shutdown = shutdown.clone();
-                    workers.spawn(async move {
-                        let result = router.advance_publication(step, shutdown).await;
-                        (repository, result)
-                    });
-                }
-                Ok(None) => {}
-                Err(error) if publication_preflight_wait(&error) => {
-                    self.inner
-                        .store
-                        .lock()
-                        .await
-                        .wait_for_publication_preflight(&task, now_ms())?;
-                }
-                Err(error) => return Err(error),
+            if !running.insert(repository.clone()) {
+                continue;
             }
+            let router = self.clone();
+            let shutdown = shutdown.clone();
+            workers.spawn(async move {
+                let result = router
+                    .start_publication(&task, &project, &repository, shutdown)
+                    .await;
+                (repository, result)
+            });
         }
         Ok(())
+    }
+
+    async fn start_publication(
+        &self,
+        task: &str,
+        project: &str,
+        repository: &str,
+        shutdown: watch::Receiver<bool>,
+    ) -> Result<()> {
+        match self.prepare_publication(task, project, repository).await {
+            Ok(step) => self.advance_publication(step, shutdown).await,
+            Err(error) if publication_preflight_wait(&error) => self
+                .inner
+                .store
+                .lock()
+                .await
+                .wait_for_publication_preflight(task, now_ms()),
+            Err(error) => Err(error),
+        }
     }
 
     async fn prepare_publication(
         &self,
         task: &str,
         project: &str,
-        running: &HashSet<String>,
-    ) -> Result<Option<TaskIntegrationStep>> {
+        repository: &str,
+    ) -> Result<TaskIntegrationStep> {
         let (candidate, registration) = {
             let store = self.inner.store.lock().await;
             let registration = store
@@ -126,8 +135,11 @@ impl Router {
                 .ok_or_else(|| {
                     Error::new(ErrorCode::NotFound, "Publication Project is unavailable")
                 })?;
-            if running.contains(&registration.repo_common_dir) {
-                return Ok(None);
+            if registration.repo_common_dir != repository {
+                return Err(Error::new(
+                    ErrorCode::IdentityChanged,
+                    "Publication Project changed repository before preflight",
+                ));
             }
             (store.integration_candidate(task)?, registration)
         };
@@ -138,7 +150,7 @@ impl Router {
         let mut store = self.inner.store.lock().await;
         let event = store.plan_task_integration(&id, &candidate, &transport, now_ms())?;
         self.publish_locked(&[event]);
-        store.integration_step(&id).map(Some)
+        store.integration_step(&id)
     }
 
     async fn advance_publication(
@@ -159,6 +171,20 @@ impl Router {
                 self.cleanup_publication_view(&step.id);
                 return Ok(());
             }
+        }
+        if step.origin_wait_expired {
+            if let Ok(git) = PublicationGit::open(&self.inner.data_root, &step, shutdown).await
+                && let Ok(Some(tip)) = git.tip().await
+            {
+                let events = self.inner.store.lock().await.finish_unsent_origin_wait(
+                    &step.id,
+                    &tip,
+                    now_ms(),
+                )?;
+                self.publish_locked(&events);
+                self.cleanup_publication_view(&step.id);
+            }
+            return Ok(());
         }
         match step.phase {
             MergeTestPlanned | MergeTestSending => self.drive_merge_test(&step, shutdown).await?,
@@ -244,7 +270,15 @@ impl Router {
             .lock()
             .await
             .begin_integration_preparation(&step.id, now_ms())?;
-        let mut git = PublicationGit::open(&self.inner.data_root, step, shutdown.clone()).await?;
+        let mut git = match PublicationGit::open(&self.inner.data_root, step, shutdown.clone())
+            .await
+        {
+            Ok(git) => git,
+            Err(error) if matches!(error.code, ErrorCode::Unavailable | ErrorCode::NotFound) => {
+                return self.wait_for_integration_origin(step, &shutdown).await;
+            }
+            Err(error) => return Err(error),
+        };
         if let Some(rebuild) = &step.rebuild {
             return self
                 .drive_rebuild_checks(step, &git, rebuild, shutdown)
@@ -252,12 +286,18 @@ impl Router {
         }
         let before = match git.tip().await {
             Ok(Some(tip)) => tip,
-            _ => return Ok(()),
+            _ => return self.wait_for_integration_origin(step, &shutdown).await,
         };
         let base = if step.candidate.base == before {
             before
         } else {
-            git.fetch_tip().await?
+            match git.fetch_tip().await {
+                Ok(tip) => tip,
+                Err(error) if error.code == ErrorCode::Unavailable => {
+                    return self.wait_for_integration_origin(step, &shutdown).await;
+                }
+                Err(error) => return Err(error),
+            }
         };
         if step.candidate.base == base {
             let next = Ulid::new().to_string();
@@ -462,16 +502,20 @@ impl Router {
     ) -> Result<()> {
         let new_oid = outgoing_oid(step)?;
         let old_oid = &step.candidate.base;
-        let mut git =
-            match PublicationGit::open(&self.inner.data_root, step, shutdown.clone()).await {
-                Ok(git) => git,
-                Err(_) if *shutdown.borrow() => return Ok(()),
-                Err(_) => {
-                    return self
-                        .finish_publication(step, IntegrationOutcome::Unexpected, None, true)
-                        .await;
-                }
-            };
+        let mut git = match PublicationGit::open(&self.inner.data_root, step, shutdown.clone())
+            .await
+        {
+            Ok(git) => git,
+            Err(_) if *shutdown.borrow() => return Ok(()),
+            Err(error) if matches!(error.code, ErrorCode::Unavailable | ErrorCode::NotFound) => {
+                return self.wait_for_integration_origin(step, &shutdown).await;
+            }
+            Err(_) => {
+                return self
+                    .finish_publication(step, IntegrationOutcome::Unexpected, None, true)
+                    .await;
+            }
+        };
         let scan = self
             .scan_integration_range(
                 step,
@@ -498,7 +542,7 @@ impl Router {
             };
         }
         let Ok(before) = git.tip().await else {
-            return Ok(());
+            return self.wait_for_integration_origin(step, &shutdown).await;
         };
         if before.as_deref() != Some(old_oid) {
             return self
@@ -604,10 +648,28 @@ impl Router {
             Ok(git) => self.read_publication(step, &git).await,
             Err(_) if *shutdown.borrow() => Ok(()),
             Err(_) => {
-                self.finish_publication(step, IntegrationOutcome::Unknown, None, false)
+                self.finish_publication(step, IntegrationOutcome::OriginUnreadable, None, false)
                     .await
             }
         }
+    }
+
+    async fn wait_for_integration_origin(
+        &self,
+        step: &TaskIntegrationStep,
+        shutdown: &watch::Receiver<bool>,
+    ) -> Result<()> {
+        if *shutdown.borrow() {
+            return Ok(());
+        }
+        let events = self
+            .inner
+            .store
+            .lock()
+            .await
+            .wait_for_integration_origin(&step.id, now_ms())?;
+        self.publish_locked(&events);
+        Ok(())
     }
 
     async fn read_publication(
@@ -637,9 +699,10 @@ impl Router {
                     (NotSent, Some(observed))
                 }
                 Ok((observed, false)) => (Unknown, Some(observed)),
-                Err(_) => (Unknown, Some(tip)),
+                Err(_) => (OriginUnreadable, None),
             },
-            _ => (Unknown, None),
+            Ok(None) => (Unknown, None),
+            Err(_) => (OriginUnreadable, None),
         };
         self.finish_publication(step, outcome, observed.as_deref(), gone)
             .await
@@ -659,7 +722,11 @@ impl Router {
             now_ms(),
         )?;
         self.publish_locked(&events);
-        if outcome != IntegrationOutcome::Unknown && sender_gone {
+        if !matches!(
+            outcome,
+            IntegrationOutcome::Unknown | IntegrationOutcome::OriginUnreadable
+        ) && sender_gone
+        {
             self.cleanup_publication_view(&step.id);
         }
         Ok(())
