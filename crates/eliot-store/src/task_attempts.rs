@@ -4994,7 +4994,7 @@ fn blocker_owner_action(reason: ClaimBlockerReason) -> Option<String> {
 impl Store {
     /// Consume the original proposal once, after both custody and accounting settle.
     pub fn apply_drained_task_plan(&mut self, task_id: &str, now: i64) -> Result<Vec<Event>> {
-        use core::api::TaskPlanStatus;
+        use eliot_core::api::TaskPlanStatus;
 
         self.ensure_task_control_durable()?;
         if pending_task_plan_on(&self.connection, task_id)?.is_none() {
@@ -5008,7 +5008,7 @@ impl Store {
             let mut events = Vec::new();
             if parent.rev != request.rev
                 || parent.r#gen != request.r#gen
-                || parent.status == TaskStatus::Cancelled
+                || matches!(parent.status, TaskStatus::Done | TaskStatus::Cancelled)
             {
                 admission.receipt.status = TaskPlanStatus::Superseded;
                 admission.receipt.reason = Some("The Task revision or lifecycle changed.".into());
@@ -5134,7 +5134,7 @@ fn task_plan_manager_drained_on(
             WHERE stop.op_id=?1 AND stop.task_id=?2 AND stop.rev=?3
               AND stop.gen=?4 AND stop.attempt_id=?5 AND stop.kind='stop'
               AND stop.state='confirmed_absent' AND a.role='manager'
-              AND a.status='stopped' AND a.budget_charge<>'reserved'
+              AND a.authorized_rev=stop.rev AND a.status='stopped' AND a.budget_charge<>'reserved'
               AND a.native_work IN ('observed','confirmed_absent')
               AND (a.native_work='confirmed_absent' OR EXISTS (
                 SELECT 1 FROM task_runtime_intents settled
