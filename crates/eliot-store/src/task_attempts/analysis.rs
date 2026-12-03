@@ -327,7 +327,16 @@ impl Store {
                 return super::hold_task_budget_tx(tx, &scope.task, &scope.op_id, now);
             }
             if wall <= reserved {
-                super::super::tasks::sync_task_wait_tx(tx, &scope.task, Some("review_budget_reserved"), now)?;
+                let missing_elapsed: bool = db!(tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM task_attempts a
+                     JOIN task_attempt_custody c USING(task_id,gen,attempt_id)
+                     JOIN task_runtime_intents i USING(task_id,gen,attempt_id)
+                     WHERE a.task_id=?1 AND a.role='executor' AND a.status='parked'
+                       AND c.stop_proof_json IS NOT NULL AND i.budget_wall_ms>0)",
+                    [&scope.task], |row| row.get(0),
+                ));
+                let reason = if missing_elapsed { "review_budget_receipt_missing" } else { "review_budget_reserved" };
+                super::super::tasks::sync_task_wait_tx(tx, &scope.task, Some(reason), now)?;
                 return Ok(Vec::new());
             }
             if matches!(subject, TaskVerdictSubject::CodeCandidate { .. }) {

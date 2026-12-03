@@ -2228,6 +2228,13 @@ fn task_owner_wait(reason: &str) -> eliot_core::api::OwnerWait {
             "Swarm will retry reviewer admission when the previous wall time reservation is released.",
             None,
         ),
+        "review_budget_receipt_missing" => (
+            "review_budget_receipt_missing",
+            "The executor is parked. Reviewer admission will retry after the wall reservation is settled.",
+            Some(
+                "Preserve the original Runtime journal and native session for elapsed-time readback.",
+            ),
+        ),
         "review_scan_pending" => (
             "review_scan_pending",
             "Swarm will admit a reviewer after the frozen Candidate has an exact clean secret scan.",
