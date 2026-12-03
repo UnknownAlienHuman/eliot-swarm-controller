@@ -1622,7 +1622,6 @@ fn approve_analysis_split_tx(
         },
     )?;
     let mut events = persist_task_result_transition_tx(tx, &transition, now)?;
-    super::super::tasks::sync_task_wait_tx(tx, &scope.task, Some("analysis_split_draining"), now)?;
     events.push(insert_daemon_event(
         tx, now, "task.plan_approved", "task", None, None,
         json!({"task_id":scope.task,"scope":scope,"verdict_id":verdict.request.id,"plan_pending_id":plan.request.id}),

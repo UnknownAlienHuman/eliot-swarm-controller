@@ -2386,6 +2386,23 @@ pub(super) fn task_owner_wait_on(
     task: &str,
     reason: &str,
 ) -> Result<eliot_core::api::OwnerWait> {
+    if reason == "children" {
+        let split: Option<String> = db!(conn
+            .query_row(
+                "SELECT plan_pending_id FROM tasks WHERE id=?1 AND mode='direct'",
+                [task],
+                |row| row.get(0),
+            )
+            .optional())
+        .flatten();
+        if let Some(plan_id) = split {
+            let mut wait = task_owner_wait("analysis_split_draining");
+            wait.next_step = format!(
+                "Swarm will verify Runtime drain and final accounting before applying approved child plan {plan_id}."
+            );
+            return Ok(wait);
+        }
+    }
     let mut wait = task_owner_wait(reason);
     if reason == "infra" {
         let rev = db!(
