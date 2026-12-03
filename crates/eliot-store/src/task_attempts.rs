@@ -6164,7 +6164,8 @@ impl Store {
                     next_step:blocker_next_step(blocker),owner_action:blocker_owner_action(blocker.reason) })
             } else {None};
             let gate_authority = (transition.state.status == TaskStatus::Claimed)
-                .then(|| admission_gate::claim_authority(gate.as_ref(), replacement)).flatten();
+                .then(|| admission_gate::claim_authority(tx, &summary, workflow_rev.unwrap_or_default(), input, gate.as_ref(), replacement))
+                .transpose()?;
             let value = TaskClaimOutcome {
                 task:TaskMutationResponse { id:input.op_id.clone(),task_id:input.task_id.clone(),rev:transition.state.rev,
                     status:transition.state.status,budget_root_id:summary.budget_root_id.clone(),

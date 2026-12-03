@@ -73,20 +73,36 @@ struct PriorExecutorRow {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct ClaimAuthority {
+    workflow_rev: i64,
+    policy_rev: i64,
     gate: Option<TaskGateView>,
     decision_id: Option<String>,
-    route_basis: Option<String>,
+    route_basis: String,
     pub(super) replacement: Option<ReplacementAuthority>,
 }
 
 pub(super) fn claim_authority(
+    conn: &Connection,
+    task: &core::api::TaskSummary,
+    workflow_rev: i64,
+    input: &TaskClaimInput,
     gate: Option<&ExecutorGate>,
     replacement: Option<ReplacementAuthority>,
-) -> Option<ClaimAuthority> {
-    (gate.is_some() || replacement.is_some()).then(|| ClaimAuthority {
+) -> Result<ClaimAuthority> {
+    let route = input.route_binding.as_ref().ok_or_else(missing_route)?;
+    let route_basis = route_basis_on(
+        conn,
+        &task.project_id,
+        route,
+        replacement.as_ref().map(|r| &r.proposal),
+    )?
+    .ok_or_else(missing_route)?;
+    Ok(ClaimAuthority {
+        workflow_rev,
+        policy_rev: task_gate_policy_revision(conn, &task.task_id)?,
         gate: gate.map(|gate| gate.view.clone()),
         decision_id: gate.and_then(|gate| gate.decision_id.clone()),
-        route_basis: gate.map(|gate| gate.basis.clone()),
+        route_basis,
         replacement,
     })
 }
@@ -100,8 +116,9 @@ pub(super) fn claim_authority_on(
             "SELECT json_extract(r.receipt,'$.gate_authority') FROM task_runtime_intents i
          JOIN task_admissions r ON r.id=i.op_id AND r.task_id=i.task_id AND r.method='task.claim'
          WHERE i.task_id=?1 AND i.gen=?2 AND i.attempt_id=?3 AND i.kind='start'
-           AND json_extract(r.receipt,'$.attempt.id')=?3 ORDER BY i.rev,i.created_at LIMIT 1",
-            params![scope.task, scope.r#gen, scope.attempt_id],
+           AND i.rev<=?4 AND json_extract(r.receipt,'$.attempt.id')=?3
+           AND json_extract(r.receipt,'$.attempt.authorized_rev')=i.rev ORDER BY i.rev,i.created_at LIMIT 1",
+            params![scope.task, scope.r#gen, scope.attempt_id, scope.rev],
             |row| row.get::<_, Option<String>>(0),
         )
         .optional())
@@ -114,37 +131,51 @@ pub(super) fn claim_sender_admitted_on(
     scope: &CommandScope,
     binding: &AcceptedRouteBinding,
 ) -> Result<bool> {
-    let Some(authority) = claim_authority_on(conn, scope)? else {
-        return Ok(true);
-    };
     let mut task = super::super::tasks::task_summary(conn, &scope.task)?;
     if task.status != TaskStatus::Claimed {
         return Ok(true);
     }
-    let (workflow_rev, workflow) = super::super::tasks::budget_workflow(conn)?;
-    task.r#gen = scope.r#gen - 1;
-    if let Some(replacement) = &authority.replacement
-        && (!replacement_current_on(conn, &task, workflow_rev, replacement)?
-            || workflow.gate.replace_executor == "owner" && replacement.decision_id.is_none())
-    {
+    if task.rev != scope.rev {
         return Ok(false);
     }
-    let Some(gate) = &authority.gate else {
-        return Ok(true);
+    let (workflow_rev, workflow) = super::super::tasks::budget_workflow(conn)?;
+    let Some(authority) = claim_authority_on(conn, scope)? else {
+        return Ok(workflow.gate.claim == "auto");
     };
-    Ok(gate.state == TaskGateState::Approved
-        && authority.decision_id.is_some()
-        && gate.rev == scope.rev
-        && gate.r#gen == task.r#gen
-        && gate.workflow_rev == workflow_rev
-        && workflow.gate.claim == "owner"
-        && task_gate_policy_revision(conn, &scope.task)? == gate.policy_rev
-        && route_basis_on(
+    if authority.workflow_rev != workflow_rev
+        || authority.policy_rev != task_gate_policy_revision(conn, &scope.task)?
+        || route_basis_on(
             conn,
             &task.project_id,
             binding,
             authority.replacement.as_ref().map(|r| &r.proposal),
-        )? == authority.route_basis)
+        )?
+        .as_ref()
+            != Some(&authority.route_basis)
+    {
+        return Ok(false);
+    }
+    task.r#gen = scope.r#gen - 1;
+    if let Some(replacement) = &authority.replacement {
+        // Edit admission can reauthorize the same Attempt before its first
+        // send. The original claim receipt still owns its route and writer proof.
+        task.rev = replacement.view.rev;
+        if !replacement_current_on(conn, &task, workflow_rev, replacement)?
+            || (workflow.gate.replace_executor == "owner" && replacement.decision_id.is_none())
+        {
+            return Ok(false);
+        }
+    }
+    let Some(gate) = &authority.gate else {
+        return Ok(workflow.gate.claim == "auto");
+    };
+    Ok(gate.state == TaskGateState::Approved
+        && authority.decision_id.is_some()
+        && gate.rev <= scope.rev
+        && gate.r#gen == task.r#gen
+        && gate.workflow_rev == workflow_rev
+        && workflow.gate.claim == "owner"
+        && authority.policy_rev == gate.policy_rev)
 }
 
 pub(super) fn supersede_unsent_start_tx(
@@ -154,12 +185,12 @@ pub(super) fn supersede_unsent_start_tx(
     events: &mut Vec<Event>,
 ) -> Result<Option<core::ExecutorGateRevocation>> {
     let scope = &intent.scope;
-    let Some(authority) = claim_authority_on(tx, scope)? else {
-        return Ok(None);
-    };
     if claim_sender_admitted_on(tx, scope, &intent.attempt.route_binding)? {
         return Ok(None);
     }
+    let Some(authority) = claim_authority_on(tx, scope)? else {
+        return Ok(Some(core::ExecutorGateRevocation::Claim));
+    };
     if let Some(gate) = authority.gate {
         events.push(task_gate_event(tx, &gate, "task.gate_superseded", now)?);
     }
