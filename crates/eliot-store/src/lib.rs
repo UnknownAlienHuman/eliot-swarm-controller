@@ -79,9 +79,9 @@ pub use resolution::{
 };
 pub use retention::{RetentionReport, RetentionSpaceStatus, StoreCompactionReport};
 pub use rules::{
-    RuleCatchUpAction, RuleCatchUpActionOutcome, RuleCatchUpAdmission, RuleCursorOutcome,
-    RuleDefinitionInput, RuleEventAdmission, RuleEventInput, RuleProcessingState,
-    TimerDefinitionInput, TimerSlotAdmission, TimerSlotCommit,
+    FolderTaskInput, RuleCatchUpAction, RuleCatchUpActionOutcome, RuleCatchUpAdmission,
+    RuleCursorOutcome, RuleDefinitionInput, RuleEventAdmission, RuleEventInput,
+    RuleProcessingState, TimerDefinitionInput, TimerSlotAdmission, TimerSlotCommit,
 };
 pub use scripts::ScriptRunAdmission;
 pub use turn_recovery::{ActiveTurnRecovery, HistoricalTurn, HistoricalTurnCursor, RecoveredTurn};

@@ -260,7 +260,7 @@ impl WorkspaceManager {
         Ok(())
     }
 
-    /// The caller has already committed cancellation and confirmed process
+    /// The caller has already committed terminal Task evidence and confirmed process
     /// exit. Preserve the verified branch tip under the deterministic archive
     /// ref. Dirty work remains in the Workspace for the Owner to inspect.
     pub(crate) async fn archive_task_workspace(
@@ -273,7 +273,7 @@ impl WorkspaceManager {
         let input = saved.preparation.ok_or_else(|| {
             problem(
                 ErrorCode::SourceIntegrity,
-                "Cancelled Task Workspace preparation is missing",
+                "Terminal Task Workspace preparation is missing",
             )
         })?;
         let expected_branch = scope.workspace_branch(saved.attempt.role);
@@ -305,7 +305,7 @@ impl WorkspaceManager {
         else {
             return Err(problem(
                 ErrorCode::Unknown,
-                "Cancelled Task Workspace could not be verified for archival",
+                "Terminal Task Workspace could not be verified for archival",
             ));
         };
         let archive = expected_branch.replacen("swarm/", "refs/swarm/archive/", 1);

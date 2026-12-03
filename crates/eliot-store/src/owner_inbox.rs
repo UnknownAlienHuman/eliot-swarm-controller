@@ -187,6 +187,7 @@ pub(super) fn project_into(
     project_task_owner_waits(connection, now, items, None)?;
     project_held_tasks(connection, now, items, None)?;
     project_assignment_waits(connection, now, items, &mut liveness, &[])?;
+    project_folder_timer_waits(connection, now, items, None)?;
     project_timers(connection, now, items, &mut liveness, &[])?;
     project_handoffs(connection, now, items, &mut liveness, &[])?;
     project_switch_fences(connection, now, items, &mut liveness, &[])?;
@@ -224,6 +225,13 @@ pub(crate) fn project_item(
     {
         let mut items = Vec::new();
         project_held_tasks(db, now, &mut items, Some(task_id))?;
+        return Ok(items.pop());
+    }
+    if kind == OwnerInboxKind::LaunchQueue
+        && let Some(rule) = subject.strip_prefix("folder_timer:")
+    {
+        let mut items = Vec::new();
+        project_folder_timer_waits(db, now, &mut items, Some(rule))?;
         return Ok(items.pop());
     }
     if kind == OwnerInboxKind::LaunchQueue
@@ -2947,6 +2955,48 @@ fn project_assignment_waits(
                 vec![inspect],
             ));
         }
+    }
+    Ok(())
+}
+
+fn project_folder_timer_waits(
+    db: &Connection,
+    now: i64,
+    items: &mut dyn OwnerInboxItemSink,
+    rule: Option<&str>,
+) -> eliot_core::Result<()> {
+    let mut statement = db
+        .prepare_cached(
+            "SELECT t.rule,m.delivery_id,m.admitted_at,m.text FROM timers t
+         JOIN rule_state r ON r.principal=t.principal AND r.rule=t.rule
+         JOIN messages m ON m.recipient=0 AND m.thread='folder-timer:' || t.rule
+             AND m.owner_wait_closed_at IS NULL
+         LEFT JOIN paused_assignment_timers p ON p.rule=t.rule
+         WHERE t.principal='owner' AND r.enabled AND p.rule IS NULL
+           AND (?1 IS NULL OR t.rule=?1)",
+        )
+        .map_err(sql_error)?;
+    let mut rows = statement.query([rule]).map_err(sql_error)?;
+    while let Some(row) = rows.next().map_err(sql_error)? {
+        let rule: String = row.get(0).map_err(sql_error)?;
+        let delivery: String = row.get(1).map_err(sql_error)?;
+        let admitted: i64 = row.get(2).map_err(sql_error)?;
+        let raw: String = row.get(3).map_err(sql_error)?;
+        let wait: OwnerWait = serde_json::from_str(&raw).map_err(|_| {
+            crate::Error::new(ErrorCode::Corrupt, "Folder timer wait Envelope is invalid")
+        })?;
+        let mut entry = item(
+            OwnerInboxKind::LaunchQueue,
+            format!("folder_timer:{rule}"),
+            delivery.clone(),
+            now,
+            admitted,
+            &wait.reason,
+            None,
+            vec![action("inspect", "timer.get", json!({"id":rule}))],
+        );
+        apply_owner_wait(&mut entry, Some(delivery), wait);
+        items.push(entry);
     }
     Ok(())
 }
