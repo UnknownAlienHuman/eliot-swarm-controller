@@ -4,7 +4,7 @@ use eliot_core::api::{
     CommandGetRequest, MAX_SWARM_WAIT_MS, SwarmWaitRequest, SwarmWaitResponse, WaitEntryResult,
     WaitTurnRef,
 };
-use eliot_core::{Command, CommandState, ContextWaitRequest};
+use eliot_core::{Command, CommandState, ContextWaitRequest, ErrorCode};
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::json;
 use std::{path::Path, time::Duration};
@@ -14,6 +14,7 @@ use tokio::time::{Instant, sleep_until, timeout_at};
 pub(super) enum WaitClient<'a> {
     Caller(&'a Path),
     StandOwner(&'a Path),
+    UpdateOwner(&'a Path),
 }
 
 impl WaitClient<'_> {
@@ -23,7 +24,9 @@ impl WaitClient<'_> {
         params: &P,
     ) -> eliot_core::Result<R> {
         match self {
-            Self::Caller(path) => eliot_client::client_call_typed(path, method, params).await,
+            Self::Caller(path) | Self::UpdateOwner(path) => {
+                eliot_client::client_call_typed(path, method, params).await
+            }
             Self::StandOwner(path) => stand_owner_call_typed(path, method, params).await,
         }
     }
@@ -133,14 +136,26 @@ impl WaitClient<'_> {
     ) -> Result<T, Failure> {
         let subject = format!("command {}", query.id);
         let mut observation = "no exact command read";
+        let mut retry_owner_peer = matches!(self, Self::UpdateOwner(_));
         loop {
-            let command = wait_read(
+            let result = wait_read(
                 self.call("command.get", query),
                 deadline,
                 &subject,
                 observation,
             )
-            .await?;
+            .await;
+            let command = match result {
+                Err(error)
+                    if retry_owner_peer
+                        && error.wire.as_deref().is_some_and(owner_peer_refused) =>
+                {
+                    retry_owner_peer = false;
+                    pause(deadline).await;
+                    continue;
+                }
+                result => result?,
+            };
             query
                 .validate_response(&command)
                 .map_err(Failure::readback)?;
@@ -177,6 +192,20 @@ impl WaitClient<'_> {
         .await?;
         reply.ok_or_else(|| unsettled(&format!("command {}", query.id), "no validated snapshot"))
     }
+}
+
+fn owner_peer_refused(error: &eliot_core::Error) -> bool {
+    error.code == ErrorCode::NotAllowed
+        && (matches!(
+            error.failure_where.as_deref(),
+            Some(
+                "owner.peer.capture"
+                    | "owner.peer.inspect"
+                    | "owner.peer.job_closed"
+                    | "owner.peer.membership"
+            )
+        ) || error.message.as_str()
+            == "The daemon could not verify this local client process; Owner access was refused.")
 }
 
 fn injection_reportable(command: &Command) -> bool {
