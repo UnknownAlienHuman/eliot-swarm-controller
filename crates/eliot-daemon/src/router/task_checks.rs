@@ -340,20 +340,18 @@ impl Router {
                     "Check scratch cleanup worker stopped",
                 )
             })??;
-            if let Some(cargo) = cargo {
-                if self
+            if let Some(cargo) = cargo
+                && self
                     .inner
                     .store
                     .lock()
                     .await
                     .cargo_check_target_has_writer(&cargo.key)?
-                {
-                    return Err(Error::new(
-                        ErrorCode::CustodyUnproven,
-                        "Cargo check target still has an unsettled writer",
-                    ));
-                }
-                cargo.maintain(false).await?;
+            {
+                return Err(Error::new(
+                    ErrorCode::CustodyUnproven,
+                    "Cargo check target still has an unsettled writer",
+                ));
             }
             Ok(())
         }
@@ -368,7 +366,46 @@ impl Router {
         }
         store.finish_local_check_cleanup(run)?;
         store.set_check_custody_wait(run, false, now_ms())?;
+        drop(store);
+        // The CheckRun is settled. Shared Cargo cache maintenance is an
+        // optimization, not check evidence: it runs after settlement and a
+        // failure is recorded without changing or blocking the outcome.
+        if let Some(cargo) = cargo
+            && let Err(error) = cargo.maintain(false).await
+        {
+            self.record_check_cache_maintenance_failure(run, &error)
+                .await;
+        }
         Ok(Some(outcome))
+    }
+
+    async fn record_check_cache_maintenance_failure(&self, run: &TaskCheckRun, error: &Error) {
+        let policy = self.secret_policy_snapshot();
+        crate::logging::record(
+            &policy,
+            "daemon.check_cargo_maintenance_failed",
+            &[
+                ("producer", "task.check.cache"),
+                ("method", "check.cargo_maintenance"),
+            ],
+            Some(error),
+        );
+        let message = format!(
+            "Cargo cache maintenance for CheckRun {} failed ({}). The check result already settled. The cache was not pruned; the next shared-cache check will retry maintenance. See the daemon log for the failure cause.",
+            run.id,
+            error.code.as_str()
+        );
+        if let Err(error) = self.report_daemon_attention(message).await {
+            crate::logging::record(
+                &policy,
+                "daemon.attention_delivery_failed",
+                &[
+                    ("producer", "daemon.attention"),
+                    ("method", "attention.deliver"),
+                ],
+                Some(&error),
+            );
+        }
     }
 }
 
