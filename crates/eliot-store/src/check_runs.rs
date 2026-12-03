@@ -6,8 +6,8 @@ use super::task_attempts::{
     persist_task_result_transition_tx, task_check_continuation_on,
 };
 use super::tasks::{
-    PENDING_TASK_DONE, budget_workflow, record_report_gate_tx, record_task_queue_ticket_tx,
-    settle_task_submission_tx, task_summary,
+    PENDING_TASK_DONE, bind_task_secret_scan_tx, budget_workflow, record_report_gate_tx,
+    record_task_queue_ticket_tx, settle_task_submission_tx, task_summary,
 };
 use super::*;
 use eliot_core::api::{ProjectPolicyCheck, SecretScanKey, TaskKind, TaskResult, TaskStatus};
@@ -343,10 +343,7 @@ impl Store {
                     if clean_secret_scan_receipt_on(tx, scan)?.is_none() {
                         return Err(Error::new(ErrorCode::SourceIntegrity, "Task result has no clean secret scan receipt"));
                     }
-                    db!(tx.execute(
-                        "UPDATE tasks SET result=json_set(result,'$.secret_scan',json(?2)) WHERE id=?1",
-                        params![task, encode_json(scan)?],
-                    ));
+                    bind_task_secret_scan_tx(tx, &scope, scan)?;
                     (
                         "passed", Some(0), None, None, output_digest,
                         if run.is_some() && !task_summary.review { TaskCheckTransition::GreenQueue } else { TaskCheckTransition::GreenReview },
@@ -414,6 +411,35 @@ impl Store {
     pub fn clean_secret_scan_receipt(&self, key: &SecretScanKey) -> Result<Option<String>> {
         self.ensure_committed_reads()?;
         clean_secret_scan_receipt_on(&self.connection, key)
+    }
+
+    /// Admit the analyst and read its scan receipt under the same write fence.
+    pub fn admit_task_analyst(
+        &mut self,
+        subject: &core::AnalysisSubject,
+        scan: &SecretScanKey,
+        choices: &[TaskAnalysisRoute],
+        attempt_id: &str,
+        start_op_id: &str,
+        now: i64,
+    ) -> Result<Change<bool>> {
+        self.task_write(|tx| {
+            let Some(receipt) = clean_secret_scan_receipt_on(tx, scan)? else {
+                return Ok(Change {
+                    value: false,
+                    events: Vec::new(),
+                });
+            };
+            Self::admit_task_analyst_tx(
+                tx,
+                subject,
+                (&scan.base, &receipt),
+                choices,
+                attempt_id,
+                start_op_id,
+                now,
+            )
+        })
     }
 
     pub fn begin_secret_scan(

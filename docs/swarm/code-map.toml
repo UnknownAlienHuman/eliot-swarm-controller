@@ -126,7 +126,7 @@ target = "task-controller.md"
 take = "Own Task analysis subjects and detector counter observations/steer dedupe as Store extensions of the Task Attempt writer."
 why = "The Stage 3 detector records immutable analysis subjects and fenced counter observations through the same serialized Store ownership as Task Attempts."
 src = "checked"
-edits = [{ stage = 4, what = "Read the exact clean scan receipt alongside the active analysis subject before admitting an analyst.", symbols = ["admit_task_analyst"] }]
+edits = [{ stage = 4, what = "Check the active analysis subject and frozen Workspace base in the transaction that supplies the clean scan receipt.", symbols = ["admit_task_analyst_tx"] }]
 
 [[entry]]
 path = "apps/swarm-desktop/build.rs"
