@@ -2,21 +2,19 @@
 
 **Зачем.** Нативный адаптер нужен для Claude hooks, доставки additionalContext в текущем ходе, interrupt/resume, структурированного события ограничения провайдера и поддерживаемого режима сокрытия ключа. Базовый ACP путь не покрывает эти операции.
 
-**Владеет.** Переводом stream-json, хуками Stop, SubagentStop, PreToolUse, PostToolUse, PostToolBatch и SessionStart(compact), привязкой нативной сессии, обработкой события rate_limit_event и подготовкой ограниченного окружения.
+**Owns.** Stream-JSON translation, native session binding, provider rate-limit evidence and the ordinary Agent callbacks PreToolUse, PostToolUse and PostToolUseFailure. The adapter installs these callbacks through native initialization before readiness.
 
 **Вход/выход.** Общие команды и события — [README.md](README.md), stop/delivery — [hooks.md](../hooks.md), ошибки — [routing.md](../routing.md), секреты — [security.md](../security.md).
 
-**Статус проверки.** Claude Code 2.1.332: Stop response и PostToolUse additionalContext подтверждены локальным запуском; mask и SessionStart(compact) — документацией/CHANGELOG, не запуском.
+**Verification.** The installed Claude Code reports 2.1.335, released 2026-12-03. Context7 served rolling documentation. The prior 2.1.332 run observed Stop response and PostToolUse additionalContext. Stage 8 has no execution evidence for callbacks on 2.1.335. [Release](https://github.com/anthropics/claude-code/releases/tag/v2.1.335)
 
 ## Контракт API
 
 - describe объявляет resume, interrupt, hooks, current-turn context и secret_mask только при подтверждении на закреплённой версии ОС/харнесса.
 - start запускает локальную сессию и возвращает native session id. send передаёт Envelope через поддерживаемый API; accepted в Claude означает, что API принял ввод, а не что модель его выполнила.
-- additionalContext из PreToolUse, PostToolUse или PostToolBatch добавляется к следующему запросу модели в текущем ходе только для событий и версий, где этот путь подтверждён. Если capability отсутствует, durable сообщение остаётся для следующего хода.
-- PostToolBatch — нативное событие Claude по текущей официальной схеме (один callback после всей пачки); это не автоматически объявляемая capability других харнессов. Общий внутренний агрегат runtime не является доказательством наличия такого hook у Codex/ACP.
-- Stop/SubagentStop обрабатываются через нативный формат ответа. Счётчик, evidence и решение «пропустить или блокировать» определяет общий контракт [hooks.md](../hooks.md); встроенный счётчик Claude не является источником истины.
-- SessionStart с source = compact повторно отдаёт актуальные критерии Task и остаток работы. Если событие не пришло, runtime вкладывает тот же материал первым сообщением следующего хода.
-- rate_limit_event переводится в структурированную ошибку только когда событие реально содержит проверяемый код/поле retry_after. Текстовое сообщение о лимите создаёт Stop reason = provider_hint и не ставит Hold.
+- Ordinary context callbacks claim a bounded reply against the exact native request, Agent generation and active turn. Timeout, stale binding or uncertain callback delivery takes the existing pass path. Task Stop and post-compaction Task context require separate Task Runtime qualification., [hooks.md](../hooks.md)
+- The current vendor docs describe PostToolBatch after a full tool batch and SessionStart with a compact source. These are vendor capabilities to qualify. Swarm's installed callback configuration uses its existing per-tool callbacks. [Vendor events](https://code.claude.com/docs/en/hooks#posttoolbatch)
+- Match a structured rate-limit refusal to the native session and turn before using the existing provider restriction path. Text supplies diagnostics. StopFailure's error category supplies evidence for qualification of a future adapter path., [StopFailure](https://code.claude.com/docs/en/hooks#stopfailure)
 
 ## Инварианты безопасности
 
@@ -28,9 +26,7 @@
 
 ## Пределы и отказы
 
-- Общий hook timeout — 2 секунды на ответ runtime; Claude hook получает явный timeout, покрывающий этот предел и запуск процесса. Встроенные timeout Claude — не Swarm budget.
-- Проектный предел — три последовательные блокировки Stop без прогресса. Четвёртый Stop отпускает ход и передаёт turn_end детектору. Прогресс сбрасывает счётчик, только когда меняются и отпечаток F, и ключ исхода K ([task-controller.md](../task-controller.md)).
-- Если runtime недоступен, hook отвечает в нативном формате «continue/allow», пишет причину в stderr и не подтверждает Delivery. После восстановления обязательная работа подбирается из Store/reconcile.
+- The ordinary Agent callback has its existing native timeout and pass behavior. The Stage 8 Task callback budget and Store-owned continuation limit apply only on a qualified Task Runtime., [hooks.md](../hooks.md)
 - Превышение кадра, невалидный ответ API и явный неподдержанный hook — ошибка адаптера без ложного ACK.
 
 ## Внешние факты и проверка
@@ -43,8 +39,7 @@
 
 ## Приёмка
 
-- На каждой поддерживаемой ОС закреплённый запуск подтверждает формат hook response, delivery в текущий ход, Stop counter, компакцию и поведение при timeout.
-- При красных проверках сообщение возвращает агента к работе до трёх блокировок; на четвёртой решение остаётся детектору.
+- Preserve the current ordinary Agent callbacks through lost replies, timeout and resume. Qualify any new Task callback on the exact Task adapter surface and OS before declaring it., [hooks.md](../hooks.md)
 - onFailure включается только для поддерживаемого event/hook type и версии. Приёмка фиксирует фактическую реакцию на реальный failure/timeout и явный fallback для любого неподдержанного или непроверенного случая в doctor/STATUS.
 - Секретные файлы и keyring не читаются; при отсутствии mask действует явно указанная политика риска, а не молчаливое обещание защиты.
 
@@ -53,3 +48,7 @@
 **Этапы.** [Этап 8: хуки](../../backlog.md#этап-8-хуки); [этап 10: секреты второго уровня](../../backlog.md#этап-10-секреты-второго-уровня).
 
 **Донор:** проверить текущие event/host/adaptation paths и удалить файловое чтение quota: plugins/claude/src/{events.rs,host.rs,quota.rs,inference.rs}; текущий host environment construction в crates/eliot-daemon/src/plugin_host/host.rs:2098-2115. Эти пути нужны только для переноса проверенных capability.
+Stage 8 Scope and existing owners — [host.rs:931](../../../../plugins/claude/src/host.rs#L931).
+Stage 8 Контракт API — [events.rs:2481](../../../../plugins/claude/src/events.rs#L2481), [events.rs:2679](../../../../plugins/claude/src/events.rs#L2679), [host.rs:931](../../../../plugins/claude/src/host.rs#L931), [events.rs:1412](../../../../plugins/claude/src/events.rs#L1412), [events.rs:3710](../../../../plugins/claude/src/events.rs#L3710).
+Stage 8 Пределы и отказы — [host.rs:940](../../../../plugins/claude/src/host.rs#L940), [events/hooks.rs:358](../../../../plugins/claude/src/events/hooks.rs#L358).
+Stage 8 Приёмка — [events.rs:2679](../../../../plugins/claude/src/events.rs#L2679).
