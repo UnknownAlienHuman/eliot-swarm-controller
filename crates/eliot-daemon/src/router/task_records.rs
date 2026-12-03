@@ -155,6 +155,7 @@ impl Router {
         let Some(goal) = prepared.args.get(eliot_core::PROJECT_CHECK_GOAL_ARG) else {
             return Ok(None);
         };
+        launch.validate_no_agent_bindings("Task launch omits Agent, turn and request bindings")?;
         let goal: GoalDefinition = serde_json::from_value(goal.clone())
             .map_err(|_| Error::new(ErrorCode::SourceIntegrity, "Frozen launch Goal is invalid"))?;
         let unsupported = |detail: &str| {
