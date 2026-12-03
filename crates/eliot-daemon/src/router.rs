@@ -900,7 +900,7 @@ impl Router {
             .get_mut("_auth")
             .and_then(Value::as_object_mut)
             .and_then(|auth| auth.remove("swarm_mcp_call_id"));
-        let (principal, params, owner_peer) = self.authenticate(wire_params, peer).await?;
+        let (principal, params, owner_peer) = self.authenticate(method, wire_params, peer).await?;
         *log_principal = diagnostic_principal(&principal);
         auth_login::authorize_local(method, &principal, owner_peer.as_ref(), remote.is_some())?;
         let owner_process = (matches!(principal, Principal::Owner)

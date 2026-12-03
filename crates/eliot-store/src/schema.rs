@@ -390,6 +390,186 @@ impl Store {
         tx.commit().map_err(sql_error)
     }
 
+    // Migration 173 is wired after the Stage 3 migrations 170-172 have been
+    // integrated. Keep this helper dormant on older branches so they cannot
+    // record a schema version newer than CURRENT_SCHEMA_VERSION.
+    #[allow(
+        dead_code,
+        reason = "wired when Stage 3 migrations 170-172 are integrated"
+    )]
+    fn migrate_task_auxiliary_generation(&mut self, version: i64) -> Result<()> {
+        self.connection
+            .execute_batch("PRAGMA foreign_keys=OFF;")
+            .map_err(sql_error)?;
+
+        let migration = (|| {
+            let tx = self
+                .connection
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(sql_error)?;
+            tx.execute_batch(
+                "CREATE TABLE task_attempts_new (
+                     task_id TEXT NOT NULL REFERENCES tasks(id),
+                     gen INTEGER NOT NULL CHECK (
+                         (role = 'executor' AND gen > 0)
+                         OR (role IN ('manager','analyst','reviewer') AND gen >= 0)
+                     ),
+                     attempt_id TEXT NOT NULL UNIQUE,
+                     authorized_rev INTEGER NOT NULL CHECK (authorized_rev > 0),
+                     role TEXT NOT NULL CHECK (role IN ('executor','manager','analyst','reviewer')),
+                     n INTEGER NOT NULL CHECK (n > 0),
+                     status TEXT NOT NULL CHECK (status IN
+                         ('starting','running','stopping','stopped','lost','parked')),
+                     budget_charge TEXT NOT NULL CHECK (budget_charge IN
+                         ('reserved','spent','released')),
+                     native_work TEXT NOT NULL CHECK (native_work IN
+                         ('not_observed','confirmed_absent','observed','unknown')),
+                     deadline_ms INTEGER NOT NULL,
+                     route_binding_json TEXT NOT NULL CHECK (json_valid(route_binding_json)),
+                     created_at INTEGER NOT NULL,
+                     updated_at INTEGER NOT NULL,
+                     independence TEXT CHECK (
+                         independence IN ('other_family','other_model','same_model')),
+                     PRIMARY KEY(task_id, gen, attempt_id)
+                 ) WITHOUT ROWID;
+                 INSERT INTO task_attempts_new (
+                     task_id,gen,attempt_id,authorized_rev,role,n,status,budget_charge,
+                     native_work,deadline_ms,route_binding_json,created_at,updated_at,independence
+                 )
+                 SELECT task_id,gen,attempt_id,authorized_rev,role,n,status,budget_charge,
+                        native_work,deadline_ms,route_binding_json,created_at,updated_at,independence
+                 FROM task_attempts;
+
+                 CREATE TABLE task_attempt_custody_new (
+                     task_id TEXT NOT NULL,
+                     gen INTEGER NOT NULL,
+                     attempt_id TEXT NOT NULL UNIQUE,
+                     custody_namespace TEXT NOT NULL,
+                     workspace_json TEXT CHECK (workspace_json IS NULL OR json_valid(workspace_json)),
+                     workspace_ready INTEGER NOT NULL DEFAULT 0 CHECK (workspace_ready IN (0, 1)),
+                     workspace_state TEXT NOT NULL DEFAULT 'not_reserved' CHECK
+                         (workspace_state IN ('not_reserved','reserved','ready','unknown','removed')),
+                     workspace_process_json TEXT CHECK (workspace_process_json IS NULL OR json_valid(workspace_process_json)),
+                     qualification_binding_json TEXT CHECK (qualification_binding_json IS NULL OR json_valid(qualification_binding_json)),
+                     qualified_executable_json TEXT CHECK (qualified_executable_json IS NULL OR json_valid(qualified_executable_json)),
+                     process_identity_json TEXT CHECK (process_identity_json IS NULL OR json_valid(process_identity_json)),
+                     native_scope TEXT,
+                     native_ref TEXT,
+                     turn_id TEXT,
+                     turn_start_op_id TEXT,
+                     turn_start_state TEXT CHECK (turn_start_state IS NULL OR turn_start_state IN
+                         ('planned','sending','unknown','applied','refused','confirmed_absent')),
+                     stop_proof_json TEXT CHECK (stop_proof_json IS NULL OR json_valid(stop_proof_json)),
+                     workspace_archive_oid TEXT,
+                     claim_deadline_rearmed INTEGER NOT NULL DEFAULT 0 CHECK (claim_deadline_rearmed IN (0, 1)),
+                     updated_at INTEGER NOT NULL,
+                     PRIMARY KEY(task_id, gen, attempt_id),
+                     FOREIGN KEY(task_id, gen, attempt_id)
+                         REFERENCES task_attempts(task_id, gen, attempt_id)
+                 ) WITHOUT ROWID;
+                 INSERT INTO task_attempt_custody_new (
+                     task_id,gen,attempt_id,custody_namespace,workspace_json,workspace_ready,
+                     workspace_state,workspace_process_json,qualification_binding_json,
+                     qualified_executable_json,process_identity_json,native_scope,native_ref,
+                     turn_id,turn_start_op_id,turn_start_state,stop_proof_json,
+                     workspace_archive_oid,claim_deadline_rearmed,updated_at
+                 )
+                 SELECT task_id,gen,attempt_id,custody_namespace,workspace_json,workspace_ready,
+                        workspace_state,workspace_process_json,qualification_binding_json,
+                        qualified_executable_json,process_identity_json,native_scope,native_ref,
+                        turn_id,turn_start_op_id,turn_start_state,stop_proof_json,
+                        workspace_archive_oid,claim_deadline_rearmed,updated_at
+                 FROM task_attempt_custody;
+
+                 CREATE TABLE task_runtime_intents_new (
+                     op_id TEXT PRIMARY KEY,
+                     task_id TEXT NOT NULL,
+                     rev INTEGER NOT NULL CHECK (rev > 0),
+                     gen INTEGER NOT NULL CHECK (gen >= 0),
+                     attempt_id TEXT NOT NULL,
+                     kind TEXT NOT NULL CHECK (kind IN ('start','stop','readback','revision_changed')),
+                     reason TEXT,
+                     state TEXT NOT NULL CHECK (state IN
+                         ('planned','sending','unknown','applied','refused','confirmed_absent','superseded')),
+                     scope_json TEXT NOT NULL CHECK (json_valid(scope_json)),
+                     created_at INTEGER NOT NULL,
+                     updated_at INTEGER NOT NULL,
+                     credential_digest TEXT,
+                     source_state TEXT NOT NULL DEFAULT 'closed'
+                         CHECK (source_state IN ('open','closed')),
+                     source_cursor TEXT,
+                     source_last_batch_id TEXT,
+                     source_last_batch_digest BLOB
+                         CHECK (source_last_batch_digest IS NULL OR length(source_last_batch_digest) = 32),
+                     source_last_batch_first_seq INTEGER,
+                     source_last_batch_last_seq INTEGER,
+                     source_runtime_id TEXT,
+                     FOREIGN KEY(task_id, gen, attempt_id)
+                         REFERENCES task_attempts(task_id, gen, attempt_id)
+                 ) WITHOUT ROWID;
+                 INSERT INTO task_runtime_intents_new (
+                     op_id,task_id,rev,gen,attempt_id,kind,reason,state,scope_json,created_at,
+                     updated_at,credential_digest,source_state,source_cursor,source_last_batch_id,
+                     source_last_batch_digest,source_last_batch_first_seq,source_last_batch_last_seq,
+                     source_runtime_id
+                 )
+                 SELECT op_id,task_id,rev,gen,attempt_id,kind,reason,state,scope_json,created_at,
+                        updated_at,credential_digest,source_state,source_cursor,source_last_batch_id,
+                        source_last_batch_digest,source_last_batch_first_seq,source_last_batch_last_seq,
+                        source_runtime_id
+                 FROM task_runtime_intents;
+
+                 DROP TABLE task_runtime_intents;
+                 DROP TABLE task_attempt_custody;
+                 DROP TABLE task_attempts;
+                 ALTER TABLE task_attempts_new RENAME TO task_attempts;
+                 ALTER TABLE task_attempt_custody_new RENAME TO task_attempt_custody;
+                 ALTER TABLE task_runtime_intents_new RENAME TO task_runtime_intents;
+
+                 CREATE INDEX task_attempts_account_occupied ON task_attempts(
+                     json_extract(route_binding_json,'$.account_id'), status)
+                   WHERE status IN ('starting','running','stopping','lost');
+                 CREATE INDEX task_runtime_intents_pending ON task_runtime_intents(state, task_id, gen)
+                   WHERE state IN ('planned','sending','unknown');
+                 CREATE UNIQUE INDEX task_runtime_intents_credential_digest
+                     ON task_runtime_intents(credential_digest)
+                   WHERE credential_digest IS NOT NULL;
+                 CREATE UNIQUE INDEX task_runtime_intents_active_credential
+                     ON task_runtime_intents(task_id, gen, attempt_id)
+                   WHERE credential_digest IS NOT NULL;",
+            )
+            .map_err(sql_error)?;
+
+            let has_fk_violation = {
+                let mut check = tx.prepare("PRAGMA foreign_key_check").map_err(sql_error)?;
+                let mut rows = check.query([]).map_err(sql_error)?;
+                rows.next().map_err(sql_error)?.is_some()
+            };
+            if has_fk_violation {
+                return Err(Error::new(
+                    ErrorCode::InvalidStore,
+                    "task auxiliary generation migration failed foreign-key check",
+                ));
+            }
+            tx.execute(
+                "INSERT INTO schema_migrations(version) VALUES (?1)",
+                [version],
+            )
+            .map_err(sql_error)?;
+            tx.commit().map_err(sql_error)
+        })();
+
+        let restore_foreign_keys = self
+            .connection
+            .execute_batch("PRAGMA foreign_keys=ON;")
+            .map_err(sql_error);
+        match (migration, restore_foreign_keys) {
+            (Err(error), _) => Err(error),
+            (Ok(()), Err(error)) => Err(error),
+            (Ok(()), Ok(())) => Ok(()),
+        }
+    }
+
     fn migrate_checkpoint_restore_intents(&mut self) -> Result<()> {
         self.migrate_sql(
             "CREATE TABLE checkpoint_restore_intents (

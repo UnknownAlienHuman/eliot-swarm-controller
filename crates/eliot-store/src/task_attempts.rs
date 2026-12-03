@@ -3,14 +3,15 @@
 use super::tasks::enum_text;
 use super::*;
 use eliot_core::{
-    AcceptedRouteBinding, AttemptStatus, ClaimBlocker, ClaimBlockerReason, ClaimFacts,
-    CommandScope, NativeWorkEvidence, ProcessIdentity, TaskAttempt, TaskEditRuntime,
-    TaskExecutionEvent, TaskExecutionFact, TaskExecutionIntent, TaskExecutionState, TaskFactKind,
-    TaskFactReceipt, TaskFactRequest, WorkspacePreparationInput,
+    AcceptedRouteBinding, AttemptRole, AttemptStatus, BudgetCharge, ClaimBlocker,
+    ClaimBlockerReason, ClaimFacts, CommandScope, NativeWorkEvidence, ProcessIdentity, TaskAttempt,
+    TaskEditRuntime, TaskExecutionEvent, TaskExecutionFact, TaskExecutionIntent,
+    TaskExecutionState, TaskFactKind, TaskFactReceipt, TaskFactRequest, WorkspacePreparationInput,
     api::{
         RouteExecutableIdentity, RouteQualificationBinding, RouteQualificationStatus,
-        TaskCancelRequest, TaskDefinition, TaskEditRequest, TaskMode, TaskMutationResponse,
-        TaskStatus,
+        TaskCancelRequest, TaskDefinition, TaskEditRequest, TaskManagerStartRequest,
+        TaskManagerStartResponse, TaskMode, TaskMutationResponse, TaskPlanChild, TaskPlanRequest,
+        TaskPlanResponse, TaskPlanStatus, TaskStatus, WorkflowDefinition,
     },
     reduce_task_execution,
 };
@@ -111,7 +112,8 @@ mod runtime {
           SELECT latest.op_id FROM task_runtime_intents latest
           WHERE latest.task_id=t.id AND latest.gen=t.gen AND latest.attempt_id=a.attempt_id
             AND latest.kind='start' ORDER BY latest.created_at DESC,latest.rev DESC,latest.op_id DESC LIMIT 1)
-        WHERE t.status='claimed' AND a.status='starting'
+        WHERE (t.status='claimed' OR (t.status='held' AND t.held_reason='children' AND a.role='manager'))
+          AND a.status='starting'
           AND i.state IN ('planned','sending','unknown','applied','refused')";
 
     const TASK_RUNTIME_DISPATCH: &str = "
@@ -892,21 +894,27 @@ mod runtime {
             {
                 return Ok(false);
             }
-            let (status, current_attempt): (TaskStatus, Option<String>) = self
+            let (status, current_attempt, held_reason): (TaskStatus, Option<String>, Option<String>) = self
                 .connection
                 .query_row(
-                    "SELECT status,current_attempt_id FROM tasks WHERE id=?1 AND rev=?2 AND gen=?3",
+                    "SELECT status,current_attempt_id,held_reason FROM tasks WHERE id=?1 AND rev=?2 AND gen=?3",
                     params![scope.task, scope.rev, scope.r#gen],
-                    |row| Ok((read_runtime_enum_from_row(row, 0)?, row.get(1)?)),
+                    |row| Ok((read_runtime_enum_from_row(row, 0)?, row.get(1)?, row.get(2)?)),
                 )
                 .optional()
                 .map_err(sql_error)?
-                .unwrap_or((TaskStatus::Cancelled, None));
-            if !matches!(status, TaskStatus::Claimed | TaskStatus::Running)
+                .unwrap_or((TaskStatus::Cancelled, None, None));
+            if !intent
+                .attempt
+                .role
+                .matches_task(status, held_reason.as_deref())
                 || current_attempt.as_deref() != Some(scope.attempt_id.as_str())
-                || (status == TaskStatus::Claimed && intent.attempt.deadline_ms <= now)
+                || (status != TaskStatus::Running && intent.attempt.deadline_ms <= now)
             {
                 return Ok(false);
+            }
+            if intent.attempt.role == AttemptRole::Manager {
+                require_task_manager_authority(&self.connection, &scope.task, &scope.attempt_id)?;
             }
             route_qualification_is_exact(
                 &self.connection,
@@ -1124,14 +1132,17 @@ mod runtime {
                         .current_attempt
                         .as_ref()
                         .is_none_or(|attempt| attempt.id != scope.attempt_id)
-                    || (state.status == TaskStatus::Claimed && now >= intent.attempt.deadline_ms)
+                    || (state.status != TaskStatus::Running && now >= intent.attempt.deadline_ms)
                 {
                     return Ok(false);
                 }
                 let command_allowed = match intent.intent_kind {
                     TaskIntentKind::Start => {
                         intent.dispatch_state == TaskDispatchState::Sending
-                            && matches!(state.status, TaskStatus::Claimed | TaskStatus::Running)
+                            && intent
+                                .attempt
+                                .role
+                                .matches_task(state.status, state.held_reason.as_deref())
                             && intent.attempt.status == AttemptStatus::Starting
                     }
                     TaskIntentKind::RevisionChanged => {
@@ -1147,6 +1158,9 @@ mod runtime {
                 };
                 if !command_allowed {
                     return Ok(false);
+                }
+                if intent.attempt.role == AttemptRole::Manager {
+                    require_task_manager_authority(tx, &scope.task, &scope.attempt_id)?;
                 }
                 if provider_holds::task_route_hold_on(
                     tx,
@@ -1702,7 +1716,8 @@ mod runtime {
                 return Err(Error::new(ErrorCode::Conflict, "Task recovery proof does not match recorded process"));
             }
             let state = load_task_execution_state_on(tx, &start.task)?;
-            if state.status == TaskStatus::Claimed && intent.attempt.status == AttemptStatus::Starting
+            if intent.attempt.role.matches_task(state.status, state.held_reason.as_deref())
+                && state.status != TaskStatus::Running && intent.attempt.status == AttemptStatus::Starting
                 && now < intent.attempt.deadline_ms && intent.native_ref.is_none()
             {
                 // Process exit leaves native-session correlation unresolved.
@@ -1746,9 +1761,14 @@ mod runtime {
                 events.extend(persist_task_execution_transition_tx(tx, &held, None, now)?);
                 stopping = held.state;
             }
+            let retry_manager = intent.attempt.role == AttemptRole::Manager && stop_scope.op_id == stop_op_id
+                && intent.attempt.role.matches_task(stopping.status, stopping.held_reason.as_deref())
+                && now < intent.attempt.deadline_ms
+                && require_task_manager_authority(tx, &start.task, &start.attempt_id).is_ok();
             let retry = !trial_pending && intent.native_scope.is_some() && intent.native_ref.is_some()
                 && (stopping.status == TaskStatus::Running
-                    || (stopping.status == TaskStatus::Claimed && now < intent.attempt.deadline_ms));
+                    || (stopping.status == TaskStatus::Claimed && now < intent.attempt.deadline_ms)
+                    || retry_manager);
             let current = stopping.current_attempt.as_ref().ok_or_else(||
                 Error::new(ErrorCode::SourceIntegrity, "Task recovery has no current Attempt"))?;
             stop_scope.validate_owner(current)?;
@@ -1844,11 +1864,15 @@ mod runtime {
             require_nonempty(stop_op_id, "Task stop operation ID")?;
             self.task_write(|tx| {
                 let state = load_task_execution_state_on(tx, &scope.task)?;
-                if state.status != TaskStatus::Claimed
-                    || state.current_attempt.as_ref().is_none_or(|attempt| {
-                        attempt.id != scope.attempt_id || now < attempt.deadline_ms
-                    })
-                {
+                if state.current_attempt.as_ref().is_none_or(|attempt| {
+                    attempt.id != scope.attempt_id
+                        || now < attempt.deadline_ms
+                        || attempt.status != AttemptStatus::Starting
+                        || state.status == TaskStatus::Running
+                        || !attempt
+                            .role
+                            .matches_task(state.status, state.held_reason.as_deref())
+                }) {
                     return Ok(Change {
                         value: false,
                         events: Vec::new(),
@@ -1920,7 +1944,11 @@ mod runtime {
         /// work with a future deadline. Shared wakes only need the ready set.
         pub fn task_controller_keys(&self, now: i64, ready_only: bool) -> Result<Vec<String>> {
             self.ensure_committed_reads()?;
-            let ready = "SELECT id AS task_id FROM tasks WHERE status='ready' AND mode='direct'";
+            let ready = format!(
+                "SELECT id AS task_id FROM tasks WHERE status='ready' AND mode='direct'
+                 UNION SELECT t.id FROM tasks t WHERE {TASK_MANAGER_ELIGIBLE} AND t.plan_ready=0
+                   AND {TASK_MANAGER_AUTO}"
+            );
             let sql = if ready_only {
                 format!("{ready} ORDER BY task_id")
             } else {
@@ -1930,6 +1958,8 @@ mod runtime {
                      UNION SELECT task_id FROM ({TASK_CLAIM_EXPIRATIONS})
                      UNION SELECT task_id FROM dispatch
                      UNION SELECT task_id FROM ({TASK_WORKSPACE_ARCHIVES})
+                     UNION SELECT t.id FROM tasks t JOIN task_attempts a ON a.attempt_id=t.current_attempt_id
+                          WHERE t.held_reason='children' AND a.role='manager' AND a.status='running'
                      ORDER BY task_id"
                 )
             };
@@ -2284,24 +2314,28 @@ mod runtime {
         {
             return Ok(false);
         }
-        let current: Option<(String, Option<String>)> = tx
+        let current: Option<(TaskStatus, Option<String>, Option<String>)> = tx
             .query_row(
-                "SELECT status,current_attempt_id FROM tasks WHERE id=?1 AND rev=?2 AND gen=?3",
+                "SELECT status,current_attempt_id,held_reason FROM tasks WHERE id=?1 AND rev=?2 AND gen=?3",
                 params![scope.task, scope.rev, scope.r#gen],
-                |row| Ok((row.get(0)?, row.get(1)?)),
+                |row| Ok((read_runtime_enum_from_row(row, 0)?, row.get(1)?, row.get(2)?)),
             )
             .optional()
             .map_err(sql_error)?;
-        let Some((status, attempt_id)) = current else {
+        let Some((status, attempt_id, held_reason)) = current else {
             return Ok(false);
         };
-        if !matches!(
-            read_runtime_enum::<TaskStatus>(&status)?,
-            TaskStatus::Claimed | TaskStatus::Running
-        ) || attempt_id.as_deref() != Some(scope.attempt_id.as_str())
-            || (status == "claimed" && intent.attempt.deadline_ms <= now)
+        if !intent
+            .attempt
+            .role
+            .matches_task(status, held_reason.as_deref())
+            || attempt_id.as_deref() != Some(scope.attempt_id.as_str())
+            || (status != TaskStatus::Running && intent.attempt.deadline_ms <= now)
         {
             return Ok(false);
+        }
+        if intent.attempt.role == AttemptRole::Manager {
+            require_task_manager_authority(tx, &scope.task, &scope.attempt_id)?;
         }
         let exact = route_qualification_is_exact(
             tx,
@@ -2574,11 +2608,11 @@ mod workspaces {
     ) -> Result<TaskRuntimeIntent> {
         scope.validate()?;
         let intent = load_task_runtime_intent_on(conn, scope)?.ok_or_else(stale_workspace)?;
-        let task_status = conn
+        let state = conn
         .query_row(
-            "SELECT status FROM tasks WHERE id=?1 AND rev=?2 AND gen=?3 AND current_attempt_id=?4",
+                "SELECT status,held_reason FROM tasks WHERE id=?1 AND rev=?2 AND gen=?3 AND current_attempt_id=?4",
             params![scope.task, scope.rev, scope.r#gen, scope.attempt_id],
-            |row| row.get::<_, String>(0),
+                |row| Ok((read_task_enum::<TaskStatus>(row, 0)?, row.get::<_, Option<String>>(1)?)),
         )
         .optional()
         .map_err(sql_error)?;
@@ -2586,10 +2620,15 @@ mod workspaces {
             || intent.dispatch_state != TaskDispatchState::Planned
             || intent.attempt.status != AttemptStatus::Starting
             || intent.attempt.authorized_rev != scope.rev
-            || !matches!(task_status.as_deref(), Some("claimed" | "running"))
-            || (task_status.as_deref() == Some("claimed") && intent.attempt.deadline_ms <= now)
+            || state.is_none_or(|(status, reason)| {
+                !intent.attempt.role.matches_task(status, reason.as_deref())
+                    || (status != TaskStatus::Running && intent.attempt.deadline_ms <= now)
+            })
         {
             return Err(stale_workspace());
+        }
+        if intent.attempt.role == AttemptRole::Manager {
+            require_task_manager_authority(conn, &scope.task, &scope.attempt_id)?;
         }
         Ok(intent)
     }
@@ -3089,6 +3128,7 @@ pub(crate) fn persist_task_execution_transition_tx(
     qualification: Option<&RouteQualificationBinding>,
     now: i64,
 ) -> Result<Vec<Event>> {
+    let manager_failed = record_manager_exit_tx(tx, transition, now)?;
     super::tasks::apply_task_execution_state_tx(tx, &transition.state, now)?;
     if let Some(attempt) = &transition.state.current_attempt {
         let route_binding = encode_json(&attempt.route_binding)?;
@@ -3160,7 +3200,7 @@ pub(crate) fn persist_task_execution_transition_tx(
         scope.validate_for(attempt)?;
         insert_task_intent_tx(tx, scope, kind, reason, now)?;
     }
-    transition
+    let mut events: Vec<Event> = transition
         .facts
         .iter()
         .map(|fact| {
@@ -3179,7 +3219,56 @@ pub(crate) fn persist_task_execution_transition_tx(
             };
             insert_daemon_event(tx, now, kind, "task", None, None, json!(fact))
         })
-        .collect()
+        .collect::<Result<_>>()?;
+    events.extend(manager_failed);
+    Ok(events)
+}
+
+fn record_manager_exit_tx(
+    tx: &Transaction<'_>,
+    transition: &eliot_core::TaskExecutionTransition,
+    now: i64,
+) -> Result<Option<Event>> {
+    let state = &transition.state;
+    let Some(attempt) = state.current_attempt.as_ref().filter(|attempt| {
+        attempt.role == AttemptRole::Manager
+            && attempt
+                .role
+                .matches_task(state.status, state.held_reason.as_deref())
+            && (attempt.status == AttemptStatus::Stopped
+                || (attempt.status == AttemptStatus::Lost
+                    && attempt.native_work == NativeWorkEvidence::ConfirmedAbsent))
+    }) else {
+        return Ok(None);
+    };
+    let restarts = super::tasks::record_task_manager_failure_tx(tx, &state.task_id, &attempt.id)?;
+    if restarts == Some(3) {
+        let wait = core::api::OwnerWait {
+            reason: "The manager ended three times without submitting a plan".into(),
+            next_step: "Recheck after the manager infrastructure is repaired".into(),
+            next_at_ms: None,
+            owner_action: Some("Review the manager route and its Attempt receipts".into()),
+        };
+        super::coordination::sync_owner_wait_tx(
+            tx,
+            &format!("task-manager:{}", state.task_id),
+            Some(&wait),
+            now,
+        )?;
+    }
+    restarts
+        .map(|restarts| {
+            insert_daemon_event(
+                tx,
+                now,
+                "task.manager_failed",
+                "task",
+                None,
+                None,
+                json!({"task_id":state.task_id,"attempt_id":attempt.id,"aux_restarts":restarts}),
+            )
+        })
+        .transpose()
 }
 
 fn insert_task_intent_tx(
@@ -3334,9 +3423,19 @@ fn supersede_unsent_task_commands(
 /// generation/revision input cannot reach a reducer or become a replay.
 pub(super) fn require_current_task_scope_on(conn: &Connection, scope: &CommandScope) -> Result<()> {
     scope.validate()?;
-    let current: Option<(i64, i64, String, i64, String, String)> = conn
+    type Current = (
+        i64,
+        i64,
+        String,
+        i64,
+        TaskStatus,
+        String,
+        AttemptRole,
+        Option<String>,
+    );
+    let current: Option<Current> = conn
         .query_row(
-            "SELECT t.rev,t.gen,t.current_attempt_id,a.authorized_rev,t.status,a.status
+            "SELECT t.rev,t.gen,t.current_attempt_id,a.authorized_rev,t.status,a.status,a.role,t.held_reason
              FROM tasks t
              JOIN task_attempts a ON a.task_id=t.id AND a.gen=t.gen
                 AND a.attempt_id=t.current_attempt_id
@@ -3348,15 +3447,25 @@ pub(super) fn require_current_task_scope_on(conn: &Connection, scope: &CommandSc
                     row.get(1)?,
                     row.get(2)?,
                     row.get(3)?,
-                    row.get(4)?,
+                    read_task_enum(row, 4)?,
                     row.get(5)?,
+                    read_task_enum(row, 6)?,
+                    row.get(7)?,
                 ))
             },
         )
         .optional()
         .map_err(sql_error)?;
-    let Some((task_rev, task_gen, attempt_id, authorized_rev, task_status, attempt_status)) =
-        current
+    let Some((
+        task_rev,
+        task_gen,
+        attempt_id,
+        authorized_rev,
+        task_status,
+        attempt_status,
+        role,
+        held_reason,
+    )) = current
     else {
         return Err(Error::new(
             ErrorCode::StaleGeneration,
@@ -3375,7 +3484,8 @@ pub(super) fn require_current_task_scope_on(conn: &Connection, scope: &CommandSc
             "Task command scope no longer names the current revision",
         ));
     }
-    if !matches!(task_status.as_str(), "claimed" | "running")
+    if !role.matches_task(task_status, held_reason.as_deref())
+        || (scope.r#gen == 0 && role == AttemptRole::Executor)
         || !matches!(attempt_status.as_str(), "starting" | "running")
     {
         return Err(Error::new(
@@ -4049,6 +4159,135 @@ impl Store {
         })
     }
 
+    /// Read back only the exact committed plan after its admission revoked business authority.
+    pub fn task_plan_replay_scope(
+        &self,
+        credential_digest: &str,
+        request: &TaskPlanRequest,
+    ) -> Result<Option<CommandScope>> {
+        self.ensure_committed_reads()?;
+        request.validate()?;
+        task_plan_replay_scope_on(&self.connection, credential_digest, request)
+    }
+
+    pub fn submit_task_plan(
+        &mut self,
+        scope: &CommandScope,
+        credential_digest: &str,
+        request: &TaskPlanRequest,
+        secrets: &core::SecretPolicy,
+        now: i64,
+    ) -> Result<Change<TaskPlanResponse>> {
+        request.validate()?;
+        if request.task_id != scope.task
+            || request.rev != scope.rev
+            || request.r#gen != scope.r#gen
+            || request.attempt_id != scope.attempt_id
+        {
+            return Err(Error::new(
+                ErrorCode::NotAllowed,
+                "Task plan scope does not match its credential",
+            ));
+        }
+        let payload = serde_json::to_value(request)
+            .map_err(|_| Error::new(ErrorCode::Internal, "Task plan could not be encoded"))?;
+        if secrets.contains_native_value(&payload) {
+            return Err(Error::new(
+                ErrorCode::SecretInPayload,
+                "Task plan contains a credential",
+            ));
+        }
+        let digest = canonical::digest(&payload)?;
+        let principal = format!("attempt:{}", scope.attempt_id);
+        self.task_write(|tx| {
+            if let Some(previous) = super::tasks::replay::<TaskPlanAdmission>(
+                tx,
+                &request.id,
+                &principal,
+                "task.plan",
+                &digest,
+            )? {
+                if task_plan_replay_scope_on(tx, credential_digest, request)?.as_ref()
+                    != Some(scope)
+                {
+                    return Err(Error::new(
+                        ErrorCode::NotAllowed,
+                        "Task plan receipt belongs to another credential",
+                    ));
+                }
+                return Ok(Change {
+                    value: previous.receipt,
+                    events: Vec::new(),
+                });
+            }
+            if Self::task_credential_scope_on(tx, credential_digest)? != *scope {
+                return Err(Error::new(
+                    ErrorCode::NotAllowed,
+                    "Task manager credential changed before submission",
+                ));
+            }
+            if super::command_binding(tx, &request.id)?.is_some()
+                || super::write_exists(tx, &request.id)?
+            {
+                return Err(Error::new(
+                    ErrorCode::IdConflict,
+                    "Task plan id is already bound",
+                ));
+            }
+            super::ensure_no_digest_id(
+                tx,
+                &request.id,
+                "Task plan id is already bound to a digest",
+            )?;
+            validate_id_age(&request.id, now)?;
+            let state = load_task_execution_state_on(tx, &scope.task)?;
+            let transition = reduce_task_execution(
+                &state,
+                &TaskExecutionEvent::ManagerPlan {
+                    scope: scope.clone(),
+                    stop_op_id: request.id.clone(),
+                },
+            )?;
+            require_task_manager_authority(tx, &scope.task, &scope.attempt_id)?;
+            validate_task_plan_children(tx, request)?;
+            super::tasks::write_task_plan_pending_tx(tx, &scope.task, &request.id)?;
+            let receipt = TaskPlanResponse {
+                status: TaskPlanStatus::AcceptedPending,
+                plan_pending_id: request.id.clone(),
+                rev: None,
+                child_ids: Vec::new(),
+                reason: None,
+            };
+            super::tasks::insert_task_admission_tx(
+                tx,
+                &request.id,
+                &principal,
+                "task.plan",
+                &digest,
+                &scope.task,
+                &TaskPlanAdmission {
+                    request: request.clone(),
+                    receipt: receipt.clone(),
+                },
+                now,
+            )?;
+            let mut events = persist_task_execution_transition_tx(tx, &transition, None, now)?;
+            events.push(insert_daemon_event(
+                tx,
+                now,
+                "task.plan_pending",
+                "task",
+                None,
+                None,
+                json!({"task_id":scope.task,"scope":scope,"plan_pending_id":request.id}),
+            )?);
+            Ok(Change {
+                value: receipt,
+                events,
+            })
+        })
+    }
+
     pub fn cancel_task(
         &mut self,
         principal: &str,
@@ -4175,6 +4414,162 @@ impl Store {
             })
             .optional()
             .map_err(sql_error)
+    }
+
+    pub fn ready_task_manager(
+        &self,
+        task_id: &str,
+        principal: Option<&str>,
+    ) -> Result<Option<TaskClaimCandidate>> {
+        self.ensure_committed_reads()?;
+        let candidate = manager_candidate_on(&self.connection, task_id, principal.is_some())?;
+        if let (Some(task), Some(principal)) = (&candidate, principal) {
+            task_manager_authority_on(&self.connection, principal, &task.project_id, 0)?;
+        }
+        Ok(candidate)
+    }
+
+    pub fn settle_finished_task_manager(
+        &mut self,
+        task_id: &str,
+        stop_id: &str,
+        now: i64,
+    ) -> Result<Vec<Event>> {
+        self.ensure_committed_reads()?;
+        let start: Option<String> = self.connection.query_row(
+                "SELECT i.scope_json FROM tasks t JOIN task_attempts a ON a.attempt_id=t.current_attempt_id
+                 JOIN task_runtime_intents i ON i.attempt_id=a.attempt_id AND i.rev=t.rev
+                 WHERE t.id=?1 AND t.status='held' AND t.held_reason='children'
+                   AND a.role='manager' AND a.status='running' AND i.kind='start'
+                 AND EXISTS(SELECT 1 FROM events e WHERE e.task_id=i.task_id AND e.task_rev=i.rev
+                   AND e.task_gen=i.gen AND e.attempt_id=i.attempt_id AND e.runtime_id=i.source_runtime_id
+                   AND e.kind='turn.completed' AND e.source='runtime')
+                 ORDER BY i.created_at DESC,i.op_id DESC LIMIT 1",
+                [task_id], |row| row.get(0),
+            ).optional().map_err(sql_error)?;
+        let Some(start) = start else {
+            return Ok(Vec::new());
+        };
+        let scope = serde_json::from_str(&start).map_err(|_| {
+            Error::new(
+                ErrorCode::SourceIntegrity,
+                "Stored manager scope is invalid",
+            )
+        })?;
+        self.task_write(|tx| {
+            let state = load_task_execution_state_on(tx, task_id)?;
+            let transition = reduce_task_execution(
+                &state,
+                &TaskExecutionEvent::ManagerFinished {
+                    scope,
+                    stop_op_id: stop_id.to_owned(),
+                },
+            )?;
+            persist_task_execution_transition_tx(tx, &transition, None, now)
+        })
+    }
+
+    pub fn task_manager_start_receipt(
+        &self,
+        principal: &str,
+        request: &TaskManagerStartRequest,
+    ) -> Result<Option<TaskManagerStartResponse>> {
+        self.ensure_committed_reads()?;
+        request.validate()?;
+        Ok(super::tasks::replay::<TaskManagerAdmission>(
+            &self.connection,
+            &request.id,
+            principal,
+            "task.manager.start",
+            &canonical::digest_serializable(request)?,
+        )?
+        .map(|record| record.response))
+    }
+
+    pub fn admit_task_manager(
+        &mut self,
+        caller: Option<&str>,
+        request: &TaskManagerStartRequest,
+        input: &TaskClaimInput,
+        now: i64,
+    ) -> Result<Change<TaskManagerStartResponse>> {
+        request.validate()?;
+        validate_ulid(&input.op_id)?;
+        let digest = canonical::digest_serializable(request)?;
+        let explicit = caller.is_some();
+        let principal = caller.unwrap_or(TASK_MANAGER_CONTROLLER);
+        self.task_write(|tx| {
+            if let Some(record) = super::tasks::replay::<TaskManagerAdmission>(
+                tx, &request.id, principal, "task.manager.start", &digest,
+            )? {
+                return Ok(Change { value: record.response, events: Vec::new() });
+            }
+            validate_id_age(&request.id, now)?;
+            if super::command_binding(tx, &request.id)?.is_some() || super::write_exists(tx, &request.id)? {
+                return Err(Error::new(ErrorCode::IdConflict, "Manager assignment id is already bound"));
+            }
+            super::ensure_no_digest_id(tx, &request.id, "Manager assignment id is already bound to a digest")?;
+            let state = load_task_execution_state_on(tx, &request.task_id)?;
+            if state.rev != request.expected_rev {
+                return Err(Error::new(ErrorCode::StaleRevision, "Task revision changed before manager admission"));
+            }
+            let candidate = manager_candidate_on(tx, &request.task_id, explicit)?.ok_or_else(|| {
+                Error::new(ErrorCode::Conflict, "Task already has a manager or pending plan, or cannot start planning")
+            })?;
+            let (workflow_rev, workflow) = manager_workflow_on(tx)?;
+            let authority = task_manager_authority_on(tx, principal, &candidate.project_id, workflow_rev)?;
+            let (wall_left, reserved, usd_left, unknown) = super::tasks::budget_balance(tx, &candidate.task_id)?;
+            let mut blocker = input.external_blockers.first().cloned();
+            let mut events = Vec::new();
+            let mut attempt = None;
+            let route = input.route_binding.as_ref().zip(input.qualification_binding.as_ref());
+            if workflow.gate.claim == "owner" && !matches!(authority, TaskManagerAuthority::Owner) {
+                blocker = Some(manager_blocker(ClaimBlockerReason::Definition, &candidate.task_id,
+                    "The claim Gate requires an explicit Owner manager assignment"));
+            } else if state.attempts_left <= 0 || wall_left <= reserved || unknown || usd_left.is_some_and(|left| left <= 0.0) {
+                events.extend(hold_task_budget_tx(tx, &candidate.task_id, &request.id, now)?);
+                blocker = Some(manager_blocker(ClaimBlockerReason::Budget, &candidate.task_id,
+                    "The Task budget does not admit another manager Attempt"));
+            } else if let Some((route, qualification)) = route {
+                blocker = role_route_admission_blocker_on(tx, &candidate.project_id, route, qualification, usd_left.is_some())?;
+                if blocker.is_none() {
+                    let ordinal: i64 = db!(tx.query_row(
+                        "SELECT COALESCE(MAX(n),0) FROM task_attempts WHERE task_id=?1 AND role='manager'",
+                        [&candidate.task_id], |row| row.get(0),
+                    ));
+                    let admitted = TaskAttempt {
+                        id: request.id.clone(), task: candidate.task_id.clone(), role: AttemptRole::Manager,
+                        n: ordinal.checked_add(1).ok_or_else(|| Error::new(ErrorCode::Unavailable, "Manager Attempt number exhausted"))?,
+                        r#gen: state.r#gen, authorized_rev: state.rev, budget_charge: BudgetCharge::Reserved,
+                        route_binding: route.clone(), status: AttemptStatus::Starting, native_work: NativeWorkEvidence::NotObserved,
+                        deadline_ms: now.saturating_add(i64::try_from(workflow.limits.claim_ttl_min).unwrap_or(i64::MAX).saturating_mul(60_000)),
+                        independence: None,
+                    };
+                    let transition = reduce_task_execution(&state, &TaskExecutionEvent::AssignRole {
+                        attempt: admitted.clone(), start_op_id: input.op_id.clone(),
+                    })?;
+                    events.extend(persist_task_execution_transition_tx(tx, &transition, Some(qualification), now)?);
+                    super::tasks::clear_task_plan_readiness_tx(tx, &candidate.task_id)?;
+                    events.push(insert_daemon_event(tx, now, "task.manager_admitted", "task", None, None,
+                        json!({"task_id":candidate.task_id,"rev":state.rev,"gen":state.r#gen,"attempt_id":admitted.id}))?);
+                    attempt = Some(admitted);
+                }
+            } else if blocker.is_none() {
+                blocker = Some(manager_blocker(ClaimBlockerReason::Definition, &candidate.project_id,
+                    "The Task Project needs a qualified manager route"));
+            }
+            sync_manager_admission_wait(tx, &candidate.task_id, blocker.as_ref(), now)?;
+            let response = TaskManagerStartResponse {
+                id: request.id.clone(), task_id: candidate.task_id, rev: state.rev, attempt, claim_blocker: blocker,
+            };
+            if explicit || response.attempt.is_some() {
+                super::tasks::insert_task_admission_tx(
+                    tx, &request.id, principal, "task.manager.start", &digest, &response.task_id,
+                    &TaskManagerAdmission { response: response.clone(), authority }, now,
+                )?;
+            }
+            Ok(Change { value: response, events })
+        })
     }
 
     pub fn claim_task(
@@ -4506,6 +4901,403 @@ impl Store {
             };
         Ok((attempt, blocker))
     }
+}
+
+const TASK_MANAGER_CONTROLLER: &str = "task-controller";
+
+const TASK_MANAGER_ELIGIBLE: &str = "
+    t.status='held' AND t.held_reason='children' AND t.mode='aggregate'
+    AND t.plan_pending_id IS NULL AND COALESCE(json_extract(t.counters,'$.aux_restarts'),0)<3
+    AND NOT EXISTS(SELECT 1 FROM task_attempts a WHERE a.attempt_id=t.current_attempt_id
+        AND (a.budget_charge='reserved' OR (a.status<>'stopped'
+          AND (a.status<>'lost' OR a.native_work<>'confirmed_absent'))))
+    AND NOT EXISTS(SELECT 1 FROM task_runtime_intents i WHERE i.task_id=t.id
+        AND i.kind IN ('start','stop') AND i.state IN ('sending','unknown'))";
+
+const TASK_MANAGER_AUTO: &str = "COALESCE((SELECT json_extract(definition,'$.plan.manager')
+    FROM accepted_definitions WHERE kind='workflow' ORDER BY revision DESC LIMIT 1),'auto')='auto'";
+
+fn manager_candidate_on(
+    conn: &Connection,
+    task_id: &str,
+    explicit: bool,
+) -> Result<Option<TaskClaimCandidate>> {
+    conn.query_row(
+        &format!(
+            "SELECT t.id,t.project_id,t.rev FROM tasks t WHERE t.id=?1 AND {TASK_MANAGER_ELIGIBLE}
+            AND (?2 OR (t.plan_ready=0 AND {TASK_MANAGER_AUTO}))"
+        ),
+        params![task_id, explicit],
+        |row| {
+            Ok(TaskClaimCandidate {
+                task_id: row.get(0)?,
+                project_id: row.get(1)?,
+                rev: row.get(2)?,
+            })
+        },
+    )
+    .optional()
+    .map_err(sql_error)
+}
+
+#[derive(Deserialize, Serialize)]
+struct TaskManagerAdmission {
+    response: TaskManagerStartResponse,
+    authority: TaskManagerAuthority,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum TaskManagerAuthority {
+    Owner,
+    Workflow {
+        revision: i64,
+    },
+    ProjectLease {
+        project: String,
+        manager: core::api::ProjectManagerIdentity,
+        epoch: i64,
+        revision: i64,
+    },
+}
+
+fn manager_workflow_on(conn: &Connection) -> Result<(i64, WorkflowDefinition)> {
+    let (revision, raw): (i64, String) = db!(conn.query_row(
+        "SELECT revision,definition FROM accepted_definitions WHERE kind='workflow'
+         ORDER BY revision DESC LIMIT 1",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    ));
+    let workflow = serde_json::from_str(&raw).map_err(|_| {
+        Error::new(
+            ErrorCode::SourceIntegrity,
+            "Accepted manager workflow is invalid",
+        )
+    })?;
+    Ok((revision, workflow))
+}
+
+fn task_manager_authority_on(
+    conn: &Connection,
+    principal: &str,
+    project: &str,
+    workflow_rev: i64,
+) -> Result<TaskManagerAuthority> {
+    match principal {
+        "owner" => Ok(TaskManagerAuthority::Owner),
+        TASK_MANAGER_CONTROLLER => Ok(TaskManagerAuthority::Workflow {
+            revision: workflow_rev,
+        }),
+        _ => {
+            let assignment = super::project_assignment::read_assignment(conn, project)?;
+            let Some(manager) = assignment
+                .manager
+                .filter(|_| assignment.state == core::api::ProjectAssignmentState::Active)
+            else {
+                return Err(Error::new(
+                    ErrorCode::NotAllowed,
+                    "Current Project manager authority is required",
+                ));
+            };
+            if !matches!(&manager, core::api::ProjectManagerIdentity::Local { agent, generation }
+                if principal == format!("agent:{agent}:{generation}"))
+            {
+                return Err(Error::new(
+                    ErrorCode::NotAllowed,
+                    "Current Project manager authority is required",
+                ));
+            }
+            Ok(TaskManagerAuthority::ProjectLease {
+                project: project.to_owned(),
+                manager,
+                epoch: assignment.epoch,
+                revision: assignment.revision,
+            })
+        }
+    }
+}
+
+pub(super) fn require_task_manager_authority(
+    conn: &Connection,
+    task_id: &str,
+    attempt_id: &str,
+) -> Result<()> {
+    let raw: String = db!(conn.query_row(
+        "SELECT receipt FROM task_admissions WHERE id=?1 AND task_id=?2 AND method='task.manager.start'",
+        params![attempt_id,task_id], |row| row.get(0),
+    ));
+    let record: TaskManagerAdmission = serde_json::from_str(&raw).map_err(|_| {
+        Error::new(
+            ErrorCode::SourceIntegrity,
+            "Stored manager authority is invalid",
+        )
+    })?;
+    let live = match record.authority {
+        TaskManagerAuthority::Owner => true,
+        TaskManagerAuthority::Workflow { revision } => {
+            let (current, definition) = manager_workflow_on(conn)?;
+            current == revision
+                && definition.plan.manager == "auto"
+                && definition.gate.claim == "auto"
+        }
+        TaskManagerAuthority::ProjectLease {
+            project,
+            manager,
+            epoch,
+            revision,
+        } => {
+            let current = super::project_assignment::read_assignment(conn, &project)?;
+            current.state == core::api::ProjectAssignmentState::Active
+                && current.epoch == epoch
+                && current.revision == revision
+                && current.manager.as_ref() == Some(&manager)
+        }
+    };
+    if !live {
+        return Err(Error::new(
+            ErrorCode::NotAllowed,
+            "Task manager assignment authority was revoked",
+        ));
+    }
+    Ok(())
+}
+
+fn manager_blocker(reason: ClaimBlockerReason, id: &str, detail: &str) -> ClaimBlocker {
+    ClaimBlocker {
+        reason,
+        blocking_ids: vec![id.to_owned()],
+        retry_at_ms: None,
+        detail: Some(detail.to_owned()),
+    }
+}
+
+fn role_route_admission_blocker_on(
+    conn: &Connection,
+    project_id: &str,
+    binding: &AcceptedRouteBinding,
+    qualification: &RouteQualificationBinding,
+    finite_budget: bool,
+) -> Result<Option<ClaimBlocker>> {
+    let routes = definitions::routes(conn)?;
+    let route = routes.definition.as_ref().and_then(|definition| {
+        definition
+            .route
+            .iter()
+            .find(|route| route.id == binding.route_id)
+    });
+    let project = super::projects::project_registration_tx(conn, project_id)?;
+    let eligible = route.filter(|route| {
+        binding.routes_rev == routes.routes_rev
+            && route.harness == binding.harness
+            && route.model == binding.model
+            && route.account == binding.account_id
+            && qualification.target.matches_route(route)
+            && qualification.target.process_profile_id == binding.process_profile_id
+            && qualification.target.process_profile_rev.as_deref()
+                == Some(binding.process_profile_rev.as_str())
+            && qualification.version.as_deref() == Some(binding.verified_version.as_str())
+            && project.as_ref().is_some_and(|project| {
+                project.profiles.is_empty()
+                    || project
+                        .profiles
+                        .iter()
+                        .any(|profile| profile == route.qualification_profile())
+            })
+    });
+    let Some(route) = eligible else {
+        return Ok(Some(manager_blocker(
+            ClaimBlockerReason::RouteQualification,
+            &binding.route_id,
+            "The selected role route changed before admission",
+        )));
+    };
+    if definitions::check_route_qualification(conn, qualification)?
+        != RouteQualificationStatus::Qualified
+    {
+        return Ok(Some(manager_blocker(
+            ClaimBlockerReason::RouteQualification,
+            &binding.route_id,
+            "The selected role route is not qualified",
+        )));
+    }
+    if finite_budget && route.price.as_str() == Some("unknown") {
+        return Ok(Some(manager_blocker(
+            ClaimBlockerReason::RouteQualification,
+            &binding.route_id,
+            "A finite Task cost budget requires a route with finite price metadata",
+        )));
+    }
+    task_account_blocker_on(conn, binding, None)
+}
+
+fn sync_manager_admission_wait(
+    tx: &Transaction<'_>,
+    task: &str,
+    blocker: Option<&ClaimBlocker>,
+    now: i64,
+) -> Result<()> {
+    let wait = blocker
+        .filter(|blocker| blocker.reason != ClaimBlockerReason::Budget)
+        .map(|blocker| core::api::OwnerWait {
+            reason: blocker
+                .detail
+                .clone()
+                .unwrap_or_else(|| "Manager admission is waiting".into()),
+            next_step: blocker_next_step(blocker),
+            next_at_ms: blocker.retry_at_ms,
+            owner_action: blocker_owner_action(blocker.reason),
+        });
+    super::coordination::sync_owner_wait_tx(tx, &format!("task-manager:{task}"), wait.as_ref(), now)
+}
+
+#[derive(Deserialize, Serialize)]
+pub(super) struct TaskPlanAdmission {
+    pub request: TaskPlanRequest,
+    pub receipt: TaskPlanResponse,
+}
+
+fn task_plan_replay_scope_on(
+    conn: &Connection,
+    credential_digest: &str,
+    request: &TaskPlanRequest,
+) -> Result<Option<CommandScope>> {
+    validate_task_credential_digest(credential_digest)?;
+    let payload = serde_json::to_value(request)
+        .map_err(|_| Error::new(ErrorCode::Internal, "Task plan could not be encoded"))?;
+    let digest = canonical::digest(&payload)?;
+    let op: Option<String> = conn.query_row(
+        "SELECT i.op_id FROM task_admissions p JOIN task_runtime_intents i ON i.task_id=p.task_id
+         WHERE p.id=?1 AND p.method='task.plan' AND p.digest=?2
+           AND p.principal='attempt:' || i.attempt_id AND i.credential_digest=?3
+           AND i.task_id=?4 AND i.rev=?5 AND i.gen=?6 AND i.attempt_id=?7",
+        params![request.id, digest, credential_digest, request.task_id, request.rev, request.r#gen, request.attempt_id],
+        |row| row.get(0),
+    ).optional().map_err(sql_error)?;
+    Ok(op.map(|op_id| CommandScope {
+        op_id,
+        task: request.task_id.clone(),
+        rev: request.rev,
+        r#gen: request.r#gen,
+        attempt_id: request.attempt_id.clone(),
+    }))
+}
+
+pub(super) fn validate_task_plan_children(
+    conn: &Connection,
+    request: &TaskPlanRequest,
+) -> Result<()> {
+    let (raw, depth): (String, i64) = db!(conn.query_row(
+        "WITH RECURSIVE ancestors(id, depth) AS (
+            SELECT ?1,0 UNION ALL
+            SELECT t.parent,a.depth+1 FROM ancestors a JOIN tasks t ON t.id=a.id
+            WHERE t.parent IS NOT NULL AND a.depth<3
+         )
+         SELECT p.definition,(SELECT MAX(depth) FROM ancestors) FROM export_pending p
+         WHERE p.task_id=?1 AND p.rev=?2",
+        params![request.task_id, request.rev],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    ));
+    if depth >= 3 {
+        return Err(Error::invalid_field(
+            "full_next_child_set",
+            "Task tree depth at most three",
+        ));
+    }
+    let parent: TaskDefinition = serde_json::from_str(&raw).map_err(|_| {
+        Error::new(
+            ErrorCode::SourceIntegrity,
+            "Stored Task definition is invalid",
+        )
+    })?;
+    for child in &request.full_next_child_set {
+        let (definition, criteria) = match child {
+            TaskPlanChild::Retained {
+                task_id,
+                expected_rev,
+                criteria,
+                ..
+            } => {
+                let retained: Option<String> = conn
+                    .query_row(
+                        "SELECT p.definition FROM tasks t JOIN export_pending p
+                       ON p.task_id=t.id AND p.rev=t.rev
+                     WHERE t.id=?1 AND t.parent=?2 AND t.rev=?3 AND t.status<>'cancelled'",
+                        params![task_id, request.task_id, expected_rev],
+                        |row| row.get(0),
+                    )
+                    .optional()
+                    .map_err(sql_error)?;
+                let raw = retained.ok_or_else(|| Error::new(ErrorCode::StaleRevision,
+                    "Retained child must belong to this goal at the stated revision and remain uncancelled"))?;
+                let definition: TaskDefinition = serde_json::from_str(&raw).map_err(|_| {
+                    Error::new(
+                        ErrorCode::SourceIntegrity,
+                        "Stored child definition is invalid",
+                    )
+                })?;
+                (definition, criteria)
+            }
+            TaskPlanChild::New {
+                definition,
+                criteria,
+                ..
+            } => (definition.clone(), criteria),
+        };
+        if definition.project_id != parent.project_id {
+            return Err(Error::invalid_field(
+                "definition.project_id",
+                "parent Task Project",
+            ));
+        }
+        for criterion in criteria {
+            if !parent
+                .criteria
+                .iter()
+                .any(|entry| entry.split_once(':').is_some_and(|(id, _)| id == criterion))
+            {
+                return Err(Error::invalid_field(
+                    "criteria",
+                    "criterion IDs from the parent Task",
+                ));
+            }
+        }
+        for child_scope in &definition.scope {
+            let child_scope = core::api::normalize_claim_glob(child_scope)?;
+            let mut covered = false;
+            for parent_scope in &parent.scope {
+                let parent_scope = core::api::normalize_claim_glob(parent_scope)?;
+                covered |= parent_scope == child_scope
+                    || parent_scope == "**"
+                    || (!child_scope.contains(['*', '?'])
+                        && core::api::claim_glob_matches_normalized(&parent_scope, &child_scope))
+                    || parent_scope.strip_suffix("/**").is_some_and(|prefix| {
+                        !prefix.contains(['*', '?'])
+                            && child_scope
+                                .strip_prefix(prefix)
+                                .is_some_and(|rest| rest.starts_with('/'))
+                    });
+            }
+            if !covered {
+                return Err(Error::new(
+                    ErrorCode::ScopeConflict,
+                    "Child write scope exceeds its parent Task",
+                ));
+            }
+        }
+        for dep in &definition.depends {
+            let available: bool = db!(conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM tasks WHERE id=?1 AND project_id=?2 AND status<>'cancelled')",
+                params![dep,parent.project_id], |row| row.get(0),
+            ));
+            if dep == &request.task_id || !available {
+                return Err(Error::invalid_field(
+                    "definition.depends",
+                    "existing uncancelled dependencies in the parent Project",
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn read_task_enum<T: serde::de::DeserializeOwned>(
