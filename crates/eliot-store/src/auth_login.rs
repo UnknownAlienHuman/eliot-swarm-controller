@@ -179,6 +179,18 @@ impl Store {
                     )
                     .map_err(sql_error)?;
                 }
+                if supported {
+                    tx.execute(
+                        "INSERT INTO harness_auth_holds(harness,scope,updated_at)
+                         SELECT ?1,scope,updated_at FROM provider_holds
+                         WHERE kind='auth' AND state='held' AND task_only=1
+                           AND task_probe_op IS NULL AND probe_outcome_unknown=0
+                           AND next_probe_at IS NULL AND json_extract(source,'$.harness')=?1
+                         ON CONFLICT(harness,scope) DO UPDATE SET updated_at=excluded.updated_at",
+                        [harness],
+                    )
+                    .map_err(sql_error)?;
+                }
                 commit_transaction(tx, &self.write_faulted)?;
                 Ok(status)
             })();
@@ -505,10 +517,12 @@ impl Store {
 }
 
 fn settle_auth_holds(tx: &Transaction<'_>, harness: &str, now: i64) -> Result<Vec<Event>> {
+    let mut events = super::provider_holds::arm_task_auth_probes_tx(tx, harness, now)?;
     let scopes = {
         let mut statement = tx
             .prepare(
                 "DELETE FROM provider_holds WHERE kind='auth' AND state='held'
+                 AND task_only=0
                  AND probe_command IS NULL AND probe_outcome_unknown=0
                  AND json_extract(source, '$.harness')=?1
                  AND (scope, updated_at) IN
@@ -524,20 +538,19 @@ fn settle_auth_holds(tx: &Transaction<'_>, harness: &str, now: i64) -> Result<Ve
     };
     tx.execute("DELETE FROM harness_auth_holds WHERE harness=?1", [harness])
         .map_err(sql_error)?;
-    scopes
-        .into_iter()
-        .map(|scope| {
-            insert_daemon_event(
-                tx,
-                now,
-                "provider.hold_cleared",
-                "provider",
-                None,
-                None,
-                json!({"scope": scope, "kind": "auth", "reason": "native_sign_in_verified"}),
-            )
-        })
-        .collect()
+    for scope in scopes {
+        super::provider_holds::close_hold_wait_tx(tx, &scope, now)?;
+        events.push(insert_daemon_event(
+            tx,
+            now,
+            "provider.hold_cleared",
+            "provider",
+            None,
+            None,
+            json!({"scope": scope, "kind": "auth", "reason": "native_sign_in_verified"}),
+        )?);
+    }
+    Ok(events)
 }
 
 pub(super) fn project_harness_auth(
@@ -598,6 +611,7 @@ pub(super) fn project_harness_auth(
             recommended: None,
             choices,
             instructions: None,
+            envelope: None,
             group: None,
             blocks_work: false,
             outcome_unknown: phase == "unknown",

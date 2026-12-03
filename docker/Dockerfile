@@ -21,7 +21,7 @@ SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
 # Official versioned installers. Keep their installed packages and notices together.
 RUN curl -fsSL https://chatgpt.com/codex/install.sh -o /tmp/codex-install.sh \
     && CODEX_HOME=/opt/codex CODEX_INSTALL_DIR=/usr/local/bin \
-       CODEX_NON_INTERACTIVE=true sh /tmp/codex-install.sh --release 0.167.1 \
+       CODEX_NON_INTERACTIVE=true sh /tmp/codex-install.sh --release 0.172.0 \
     && /usr/local/bin/codex --version
 RUN mkdir -p /opt/claude \
     && curl -fsSL https://claude.ai/install.sh -o /tmp/claude-install.sh \

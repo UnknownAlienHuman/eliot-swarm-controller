@@ -11,6 +11,16 @@ use crate::{Error, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+/// The bounded, owner-facing content of a committed wait Envelope.
+#[derive(Clone, Debug, PartialEq, Eq, schemars::JsonSchema, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OwnerWait {
+    pub reason: String,
+    pub next_step: String,
+    pub next_at_ms: Option<i64>,
+    pub owner_action: Option<String>,
+}
+
 pub const ATTENTION_TOPIC: &str = "agent.attention";
 pub const ATTENTION_EVENT_KIND: &str = "x.user.agent.attention";
 

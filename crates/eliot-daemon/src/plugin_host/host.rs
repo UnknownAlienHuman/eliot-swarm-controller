@@ -4235,6 +4235,17 @@ fn build_target_environment(
             "1".to_owned(),
         );
     }
+    prepend_controller_path(&mut environment)?;
+    crate::config::verify_stand_native_route(
+        stand_store_root,
+        &agent.harness,
+        &agent.profile_snapshot,
+        Some(&environment),
+    )?;
+    Ok((Value::Object(environment), Value::Object(mcp_environment)))
+}
+
+fn prepend_controller_path(environment: &mut Map<String, Value>) -> Result<()> {
     let executable = std::env::current_exe().map_err(|error| {
         Error::new(
             ErrorCode::PlatformIo,
@@ -4295,14 +4306,8 @@ fn build_target_environment(
                 "managed target PATH is not valid Unicode",
             )
         })?;
-    insert_environment(&mut environment, "PATH", path_value);
-    crate::config::verify_stand_native_route(
-        stand_store_root,
-        &agent.harness,
-        &agent.profile_snapshot,
-        Some(&environment),
-    )?;
-    Ok((Value::Object(environment), Value::Object(mcp_environment)))
+    insert_environment(environment, "PATH", path_value);
+    Ok(())
 }
 
 fn insert_environment(environment: &mut Map<String, Value>, name: &str, value: String) {
