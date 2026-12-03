@@ -548,11 +548,16 @@ fn project_runtime_journal_waits(
                 "Runtime journal wait Envelope is invalid",
             )
         })?;
-        let inspect = match subject.split(':').collect::<Vec<_>>().as_slice() {
-            [_, "agent", agent_id, _] => action("inspect", "agent.get", json!({"id": agent_id})),
-            [_, "task", task_id, _, _] => {
-                action("inspect", "task.get", json!({"task_id": task_id}))
-            }
+        let (retention, actions) = match subject.split(':').collect::<Vec<_>>().as_slice() {
+            [_, "agent", agent_id, _] => (
+                false,
+                vec![action("inspect", "agent.get", json!({"id": agent_id}))],
+            ),
+            [_, "task", task_id, _, _] => (
+                false,
+                vec![action("inspect", "task.get", json!({"task_id": task_id}))],
+            ),
+            [_, "retention", name] if !name.is_empty() => (true, Vec::new()),
             _ => {
                 return Err(crate::Error::new(
                     ErrorCode::Corrupt,
@@ -568,10 +573,10 @@ fn project_runtime_journal_waits(
             admitted,
             &wait.reason,
             None,
-            vec![inspect],
+            actions,
         );
         apply_owner_wait(&mut entry, Some(delivery), wait);
-        entry.blocks_work = true;
+        entry.blocks_work = !retention;
         items.push(entry);
     }
     Ok(())

@@ -363,6 +363,24 @@ const DELIVERY_COLUMNS: &str = "m.delivery_id,
     m.admitted_at, m.presented_at, m.presentation_command, m.read_at";
 
 impl Store {
+    pub fn sync_runtime_retention_wait(
+        &mut self,
+        journal: &str,
+        wait: Option<&eliot_core::api::OwnerWait>,
+        now: i64,
+    ) -> Result<()> {
+        let subject = format!("runtime-journal:retention:{journal}");
+        if wait.is_none() && owner_wait_delivery_on(&self.connection, &subject)?.is_none() {
+            return Ok(());
+        }
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(sql_error)?;
+        sync_owner_wait_tx(&tx, &subject, wait, now)?;
+        commit_transaction(tx, &self.write_faulted)
+    }
+
     pub fn sync_runtime_journal_wait(
         &mut self,
         scope: &eliot_core::ExecutionScope,
