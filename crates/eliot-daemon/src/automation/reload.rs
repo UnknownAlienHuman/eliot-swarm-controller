@@ -1,7 +1,9 @@
 //! Bounded global-rule snapshots and coalesced filesystem wake hints.
 
-use super::definition::{self, RuleDefinition};
+use super::definition::{self, FolderTaskChecks, RuleDefinition};
+use crate::config::AutomationConfig;
 use eliot_core::ErrorCode;
+use eliot_core::api::FolderCompatibility;
 use eliot_core::{Error, Result};
 use eliot_store::{RuleDefinitionInput, RuleProcessingState};
 use notify::{Config, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
@@ -70,12 +72,36 @@ fn load_with_file_override_unlocked(
     data_root: &Path,
     override_file: Option<(&str, &[u8])>,
 ) -> Result<RuleSnapshot> {
-    let mut snapshot = load_rule_directory_with_override(&data_root.join("rules"), override_file)?;
+    let snapshot = load_rule_directory_with_override(&data_root.join("rules"), override_file)?;
     let config = crate::config::load_automation_config(data_root)?;
+    with_assignments(snapshot, &config)
+}
+
+pub(crate) fn folder_compatibility(
+    data_root: &Path,
+    workflow: &Result<FolderTaskChecks>,
+) -> Result<FolderCompatibility> {
+    let (snapshot, config, projects) = {
+        let _guard = rule_file_guard();
+        let (config, projects) = crate::config::load_folder_compatibility_config(data_root)?;
+        let files = load_rule_directory_with_override(&data_root.join("rules"), None)?;
+        (with_assignments(files, &config)?, config, projects)
+    };
+    Ok(FolderCompatibility::Available {
+        definitions: definition::folder_compatibility(
+            &snapshot.definitions,
+            &config,
+            &projects,
+            workflow,
+        ),
+    })
+}
+
+fn with_assignments(mut snapshot: RuleSnapshot, config: &AutomationConfig) -> Result<RuleSnapshot> {
     if !config.assignments.is_empty() {
         let source_files = std::mem::take(&mut snapshot.source_files);
         let mut definitions = snapshot.definitions;
-        for (key, assignment) in config.assignments {
+        for (key, assignment) in &config.assignments {
             let id = format!("assignment-{key}");
             let toml = format!(
                 "[[rule]]\nid = {}\nenabled = {}\non = {{ every = {} }}\ndo = [{{ action = 'launch', workspace = {}, role = {}, assignment = {{ key = {}, folder = {}, max_busy = {}{} }} }}]\n",
@@ -84,7 +110,7 @@ fn load_with_file_override_unlocked(
                 quote_toml(&assignment.interval),
                 quote_toml(&assignment.workspace),
                 quote_toml(&assignment.role),
-                quote_toml(&key),
+                quote_toml(key),
                 quote_toml(&assignment.folder),
                 assignment.max_busy,
                 assignment.goal.as_ref().map(goal_toml).unwrap_or_default(),

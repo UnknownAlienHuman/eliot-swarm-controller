@@ -84,6 +84,15 @@ pub enum TaskCheckOutcome {
 }
 
 impl Store {
+    /// Resolve the same required check set used by Task result admission.
+    pub fn required_task_checks_for_workflow(
+        &self,
+        revision: i64,
+    ) -> Result<Vec<(String, ProjectPolicyCheck)>> {
+        self.ensure_committed_reads()?;
+        required_task_checks(&self.connection, revision)
+    }
+
     pub fn task_result_work_keys(&self) -> Result<Vec<String>> {
         self.ensure_committed_reads()?;
         let sql = format!(
