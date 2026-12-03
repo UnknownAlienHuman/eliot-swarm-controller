@@ -67,26 +67,38 @@ pub enum Batch {
         batch: SourceBatch,
         refused: Vec<usize>,
     },
+    Child {
+        producer: ExecutionScope,
+        batch: SourceBatch,
+    },
     Task(TaskSourceBatch),
 }
 
 impl Batch {
-    fn scope(&self) -> ExecutionScope {
+    fn belongs_to(&self, binding: &Binding, producer_owned: bool) -> bool {
         match self {
-            Self::Agent { batch, .. } => ExecutionScope::AgentGeneration {
-                agent_id: batch.agent_id.clone(),
-                generation: batch.generation,
-            },
-            Self::Task(batch) => batch.scope.execution_scope(),
+            Self::Agent { batch, .. } => identifies_agent(&binding.scope, batch),
+            Self::Child { producer, batch } => {
+                producer_owned
+                    && producer == &binding.scope
+                    && matches!(producer, ExecutionScope::AgentGeneration { agent_id, .. } if agent_id != &batch.agent_id)
+                    && batch.generation > 0
+            }
+            Self::Task(batch) => batch.scope.execution_scope() == binding.scope,
         }
     }
 
     fn cursor(&self) -> Option<&str> {
         match self {
-            Self::Agent { batch, .. } => batch.cursor.as_deref(),
+            Self::Agent { batch, .. } | Self::Child { batch, .. } => batch.cursor.as_deref(),
             Self::Task(batch) => batch.cursor.as_deref(),
         }
     }
+}
+
+fn identifies_agent(scope: &ExecutionScope, batch: &SourceBatch) -> bool {
+    matches!(scope, ExecutionScope::AgentGeneration { agent_id, generation }
+        if agent_id == &batch.agent_id && *generation == batch.generation)
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -101,6 +113,8 @@ enum Record {
     Source {
         batch: Batch,
         digest: [u8; 32],
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        producer_owned: bool,
     },
     Ack {
         source_frame: u64,
@@ -155,6 +169,7 @@ struct PendingSource {
     digest: [u8; 32],
     batch: Batch,
     bytes: u64,
+    producer_owned: bool,
 }
 
 impl Journal {
@@ -246,11 +261,114 @@ impl Journal {
         .await
     }
 
+    /// Reserve the native interrupt for one exact thread and turn. Every Task
+    /// interrupt caller uses this boundary, including a racing shutdown.
+    pub async fn begin_task_interrupt(
+        &self,
+        op_id: String,
+        rev: i64,
+        params: &serde_json::Value,
+    ) -> Result<bool> {
+        let command = Sending {
+            op_id,
+            rev: Some(rev),
+            method: "turn/interrupt".to_owned(),
+            digest: digest(params)?,
+        };
+        self.access(move |state| {
+            if !matches!(state.binding.scope, ExecutionScope::TaskAttempt { .. }) {
+                return Err(integrity("Task interrupt requires a Task Runtime journal"));
+            }
+            if let Some(existing) = state
+                .commands
+                .get(&(command.op_id.clone(), command.method.clone()))
+                && *existing != command
+            {
+                return Err(Error::new(
+                    ErrorCode::IdConflict,
+                    "Task interrupt operation ID was reused with different input or scope",
+                ));
+            }
+            if state.commands.values().any(|existing| {
+                existing.method == command.method && existing.digest == command.digest
+            }) {
+                return Ok(false);
+            }
+            state.append(Record::Sending { command }).map(|_| true)
+        })
+        .await
+    }
+
     /// Retain batch bytes before crossing the Store commit boundary. The
     /// digest binds the exact transport request even when Store redacts data.
     pub async fn source(&self, batch: Batch, digest: [u8; 32]) -> Result<u64> {
-        self.access(move |state| state.append(Record::Source { batch, digest }))
-            .await
+        self.access(move |state| {
+            state.append(Record::Source {
+                batch,
+                digest,
+                producer_owned: false,
+            })
+        })
+        .await
+    }
+
+    pub async fn retain_agent_source(&self, batch: SourceBatch, digest: [u8; 32]) -> Result<u64> {
+        self.access(move |state| {
+            let batch = if identifies_agent(&state.binding.scope, &batch) {
+                Batch::Agent {
+                    batch,
+                    refused: Vec::new(),
+                }
+            } else {
+                Batch::Child {
+                    producer: state.binding.scope.clone(),
+                    batch,
+                }
+            };
+            state.append(Record::Source {
+                batch,
+                digest,
+                producer_owned: true,
+            })
+        })
+        .await
+    }
+
+    pub async fn proves_agent_source(
+        &self,
+        frame: u64,
+        digest: [u8; 32],
+        producer: ExecutionScope,
+        subject: ExecutionScope,
+    ) -> Result<bool> {
+        self.access(move |state| {
+            Ok(state.pending.get(&frame).is_some_and(|pending| {
+                pending.producer_owned
+                    && pending.digest == digest
+                    && state.binding.scope == producer
+                    && match &pending.batch {
+                        Batch::Agent { batch, .. } => {
+                            producer == subject && identifies_agent(&subject, batch)
+                        }
+                        Batch::Child {
+                            producer: owner,
+                            batch,
+                        } => owner == &producer && identifies_agent(&subject, batch),
+                        Batch::Task(_) => false,
+                    }
+            }))
+        })
+        .await
+    }
+
+    pub async fn is_producer_source(&self, frame: u64) -> Result<bool> {
+        self.access(move |state| {
+            Ok(state
+                .pending
+                .get(&frame)
+                .is_some_and(|pending| pending.producer_owned))
+        })
+        .await
     }
 
     /// Record which batch the Store committed before advancing local progress.
@@ -571,7 +689,21 @@ impl State {
                 self.commands.insert(key, command);
                 Ok(())
             }
-            Record::Source { batch, digest } if batch.scope() == self.binding.scope => {
+            Record::Source {
+                batch,
+                digest,
+                producer_owned,
+            } if batch.belongs_to(&self.binding, producer_owned) => {
+                if let Batch::Child { batch, .. } = &batch {
+                    let params = serde_json::to_value(batch).map_err(|_| {
+                        integrity("Runtime child source batch could not be encoded")
+                    })?;
+                    if self::digest(&params)? != digest {
+                        return Err(integrity(
+                            "Runtime child source digest differs from its batch",
+                        ));
+                    }
+                }
                 if self.pending_bytes + bytes > PENDING_LIMIT {
                     return Err(integrity(
                         "Runtime journal has more unsettled source data than its budget",
@@ -583,6 +715,7 @@ impl State {
                         digest,
                         batch,
                         bytes,
+                        producer_owned,
                     },
                 );
                 self.pending_bytes += bytes;

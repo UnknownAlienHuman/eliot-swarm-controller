@@ -191,6 +191,10 @@ pub(crate) struct EventConfig {
     pub native_scope: String,
     pub publish_account_quota: bool,
     pub deadline_activity: Option<watch::Sender<AgentDeadlineActivity>>,
+    pub runtime_source: Option<(
+        eliot_plugin::peer::journal::Journal,
+        watch::Receiver<Option<PeerClient>>,
+    )>,
 }
 
 pub(crate) struct EventHandle {
@@ -210,6 +214,15 @@ enum Control {
         context: Vec<ContextItem>,
         model: Option<String>,
         effort: Option<String>,
+        reply: oneshot::Sender<Result<()>>,
+    },
+    CurrentStatus {
+        reply: oneshot::Sender<EventStatus>,
+    },
+    SettleReadback {
+        thread_id: String,
+        turn: Value,
+        final_text: Option<String>,
         reply: oneshot::Sender<Result<()>>,
     },
     BeginCompaction {
@@ -355,6 +368,28 @@ pub(crate) fn spawn(
 }
 
 impl EventHandle {
+    pub(crate) async fn current_status(&self, deadline: Instant) -> Result<EventStatus> {
+        self.actor
+            .call_by(deadline, |reply| Control::CurrentStatus { reply })
+            .await
+    }
+
+    pub(crate) async fn settle_readback(
+        &self,
+        thread_id: String,
+        turn: Value,
+        final_text: Option<String>,
+        deadline: Instant,
+    ) -> Result<()> {
+        self.actor
+            .call_by(deadline, |reply| Control::SettleReadback {
+                thread_id,
+                turn,
+                final_text,
+                reply,
+            })
+            .await?
+    }
     pub async fn ready(
         &self,
         native_scope: String,
@@ -498,8 +533,16 @@ impl EventHandle {
 }
 
 impl EventProcessor {
-    fn new(native: NativeClient, host: PeerClient, config: EventConfig) -> Self {
-        let sink = CommitSink::new(host.clone(), config.credential.clone());
+    fn new(native: NativeClient, mut host: PeerClient, config: EventConfig) -> Self {
+        let mut sink = CommitSink::new(host.clone(), config.credential.clone());
+        if let Some((journal, attachment)) = config.runtime_source {
+            sink.bind_agent_journal(
+                journal,
+                attachment.clone(),
+                SecretPolicy::new(config.secrets.iter()),
+            );
+            host = host.following(attachment);
+        }
         let preview = eliot_plugin::turn_preview::PreviewSender::new(
             host.clone(),
             config.credential.clone(),
@@ -579,6 +622,20 @@ impl EventProcessor {
                 let result = self
                     .associate_turn(command_id, turn_id, context, model, effort)
                     .await;
+                let _ = reply.send(result);
+                true
+            }
+            Control::CurrentStatus { reply } => {
+                let _ = reply.send(self.status.clone());
+                true
+            }
+            Control::SettleReadback {
+                thread_id,
+                turn,
+                final_text,
+                reply,
+            } => {
+                let result = self.settle_readback(&thread_id, turn, final_text).await;
                 let _ = reply.send(result);
                 true
             }
@@ -822,6 +879,9 @@ impl EventProcessor {
     }
 
     fn should_buffer(&self, method: &str, params: &Value) -> bool {
+        if self.is_repeated_terminal(method, params) {
+            return false;
+        }
         if method == "serverRequest/resolved"
             && params
                 .get("requestId")
@@ -1821,6 +1881,9 @@ impl EventProcessor {
     }
 
     async fn process_notification(&mut self, method: &str, params: Value) -> Result<()> {
+        if self.is_repeated_terminal(method, &params) {
+            return Ok(());
+        }
         if self
             .process_compaction_notification(method, &params)
             .await?
@@ -2337,6 +2400,52 @@ impl EventProcessor {
             .report_session_usage_sample(merged, sample_turn.as_deref())
             .await;
         Ok(())
+    }
+
+    fn is_repeated_terminal(&self, method: &str, params: &Value) -> bool {
+        method == "turn/completed"
+            && self
+                .status
+                .thread_id
+                .as_deref()
+                .is_some_and(|thread| params["threadId"].as_str() == Some(thread))
+            && self.status.last_turn.as_ref().is_some_and(|last| {
+                last.terminal
+                    && params["turn"]["id"].as_str() == Some(last.turn_id.as_str())
+                    && params["turn"]["status"].as_str() == last.status.as_deref()
+            })
+    }
+
+    async fn settle_readback(
+        &mut self,
+        thread_id: &str,
+        turn: Value,
+        final_text: Option<String>,
+    ) -> Result<()> {
+        let params = json!({"threadId": thread_id, "turn": turn});
+        if self.is_repeated_terminal("turn/completed", &params) {
+            return Ok(());
+        }
+        if self.status.thread_id.as_deref() != Some(thread_id)
+            || !self
+                .status
+                .active_turn_id
+                .as_deref()
+                .is_some_and(|id| params["turn"]["id"].as_str() == Some(id))
+            || !matches!(
+                params["turn"]["status"].as_str(),
+                Some("completed" | "interrupted" | "failed")
+            )
+        {
+            return Err(Error::new(
+                ErrorCode::ScopeMismatch,
+                "Codex readback did not prove the exact associated terminal turn",
+            ));
+        }
+        if self.final_text.is_none() {
+            self.final_text = final_text;
+        }
+        self.complete_turn(params).await
     }
 
     async fn complete_turn(&mut self, params: Value) -> Result<()> {

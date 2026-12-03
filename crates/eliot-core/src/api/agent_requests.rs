@@ -66,10 +66,6 @@ impl AgentGetRequest {
                 .as_ref()
                 .is_some_and(|heavy| heavy.validate().is_err())
             || reply
-                .session_growth
-                .as_ref()
-                .is_some_and(|growth| growth.validate().is_err())
-            || reply
                 .work
                 .as_ref()
                 .is_some_and(|work| work.validate().is_err())
@@ -675,10 +671,6 @@ impl AgentStatsRequest {
                 .heavy
                 .as_ref()
                 .is_some_and(|heavy| heavy.validate().is_err())
-            || reply
-                .session_growth
-                .as_ref()
-                .is_some_and(|growth| growth.validate().is_err())
             || reply
                 .work
                 .as_ref()

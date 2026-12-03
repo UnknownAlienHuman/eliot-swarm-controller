@@ -531,7 +531,7 @@ pub struct HarnessCapabilities {
     pub native_access_bounds: Option<NativeAccessReader>,
     /// Workspace-write sessions need extra Git metadata roots to commit.
     pub workspace_write_commit_roots: bool,
-    /// Accepts the `compact` verb and emits a compact hint on session growth.
+    /// Accepts the explicit `compact` verb.
     pub compact: bool,
     /// Native compaction exposes a recoverable boundary after a stream gap.
     pub compaction_gap_recovery: bool,
@@ -603,6 +603,8 @@ pub struct HarnessCapabilities {
     /// The controlled Windows plugin and native agent communicate over pipes
     /// and do not require an inherited console.
     pub windows_detached_stdio: bool,
+    /// This adapter can run in a separately owned Runtime on qualified platforms.
+    pub detached_runtime: bool,
     /// Product prefixes stripped when normalizing `--version` strings.
     pub version_prefixes: &'static [&'static str],
     /// Retained turn status can be a native print result subtype.

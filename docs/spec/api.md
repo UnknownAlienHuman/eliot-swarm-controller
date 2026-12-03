@@ -1642,6 +1642,12 @@ process statistics nor model progress.
 
 ## Command admission
 
+A direct Owner CLI or Fluent launch with a compatible registered Git Project
+Goal returns the admitted Task receipt, including its `task_id`. Read and
+control it with `swarm task` or open its Fluent Task detail. The
+`command.submit` launch opts into this response with `args.task_intake` and
+returns the retained receipt in `outcome.task`.
+
 `swarm launch --queue` calls `launch.enqueue` with a mutation ID and ordinary launch
 arguments. `args.goal`, when present, is a partial Goal object. The Owner may
 override individual defaults, while other principals may only tighten an applied
@@ -2006,7 +2012,7 @@ launch. Admission reserves the name within the repository before any Git write.
 A bare `--worktree` generates a branch.
 Same-harness children inherit native authority and captured credential bindings
 verbatim. An approved
-same-harness profile can set its model, effort, and daemon context ceiling.
+same-harness profile can set its model and effort.
 An allow-listed different harness is an explicit Owner grant of that
 profile's own native policy and bindings; parent credential/native-store bindings
 are never copied across harnesses. Capacity scopes keep every non-profile scope
@@ -3632,8 +3638,17 @@ The CLI checks the running daemon advertises `drain_seconds` in
 full method help before preparing. A daemon without the field yields
 `unsupported`.
 With `--interrupt-on-deadline` it first uses ordinary non-force Stop for
-the captured active turns, busy roots first, and allows the bounded custody and
-settlement interval before cancellation.
+the captured active turns, busy roots first. It binds each Stop to the update
+preparation and reads their original command IDs concurrently. The daemon
+advertises the post-interrupt settlement window in `daemon.restart_status`,
+using the Stop phase budgets plus time for submission and readback. The CLI
+refreshes the lease while waiting, and the absolute lease deadline includes
+the settlement window and time to seal. If the update is cancelled or the
+preparation expires, the running daemon continues the same Stop readback. The
+`on_restart` policy applies to each proven Stop. The daemon and updater
+use the Resume ID retained with that Stop. If custody or the captured turn
+remains unresolved, the owner Inbox has one Envelope with the Agent,
+original Stop ID, and readback action.
 
 Parked rows are durable before the online backup. The seal transaction repeats
 the readiness check before writing its receipt. After an applied Resume on the

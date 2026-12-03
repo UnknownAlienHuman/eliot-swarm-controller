@@ -425,12 +425,33 @@ macro_rules! swarm_methods {
             TaskCancel: "task.cancel", $crate::api::TaskCancelRequest => $crate::api::TaskMutationResponse,
                 true, [Owner], false, 30, direct task_cancel(request, principal),
                 "Cancel a Task at its expected revision. Retain the mutation ID for exact replay.", {"id":$crate::api::discovery::EXAMPLE_ID,"task_id":$crate::api::discovery::EXAMPLE_ID,"expected_rev":1,"reason":"No longer needed"};
+            TaskStop: "task.stop", $crate::api::TaskStopRequest => $crate::api::TaskControlResponse,
+                true, [Owner], false, 30, direct task_stop(request, principal),
+                "Pause a Task at its expected revision. Retain the mutation ID for exact replay.", {"id":$crate::api::discovery::EXAMPLE_ID,"task_id":$crate::api::discovery::EXAMPLE_ID,"expected_rev":1,"reason":"Owner pause"};
+            TaskResume: "task.resume", $crate::api::TaskResumeRequest => $crate::api::TaskControlResponse,
+                true, [Owner], false, 30, direct task_resume(request, principal),
+                "Remove the owner pause from a Task at its expected revision. Retain the mutation ID for exact replay.", {"id":$crate::api::discovery::EXAMPLE_ID,"task_id":$crate::api::discovery::EXAMPLE_ID,"expected_rev":1};
+            TaskSteer: "task.steer", $crate::api::TaskSteerRequest => $crate::api::TaskTurnControlReceipt,
+                true, [Owner], false, 40, direct task_steer(request, principal),
+                "Steer the exact live turn of the expected Task Attempt. Read the original operation with task.turn_control.get.", {"id":$crate::api::discovery::EXAMPLE_ID,"task_id":$crate::api::discovery::EXAMPLE_ID,"expected_rev":1,"gen":1,"attempt_id":$crate::api::discovery::EXAMPLE_ID,"text":"Focus on the failing check."};
+            TaskInterrupt: "task.interrupt", $crate::api::TaskInterruptRequest => $crate::api::TaskTurnControlReceipt,
+                true, [Owner], false, 40, direct task_interrupt(request, principal),
+                "Interrupt the exact live turn of the expected Task Attempt. The Task remains eligible to continue.", {"id":$crate::api::discovery::EXAMPLE_ID,"task_id":$crate::api::discovery::EXAMPLE_ID,"expected_rev":1,"gen":1,"attempt_id":$crate::api::discovery::EXAMPLE_ID};
+            TaskTurnControlGet: "task.turn_control.get", $crate::api::TaskTurnControlGetRequest => $crate::api::TaskTurnControlReceipt,
+                false, [Owner], false, 10, direct task_turn_control_get(request),
+                "Read a Task steer or interrupt by its original operation ID and captured native turn.", {"task_id":$crate::api::discovery::EXAMPLE_ID,"op_id":$crate::api::discovery::EXAMPLE_ID};
             TaskInfraFixed: "task.infra_fixed", $crate::api::TaskInfraFixedRequest => $crate::api::TaskMutationResponse,
                 true, [Owner], false, 30, direct task_infra_fixed(request, principal),
                 "Confirm that the recorded infrastructure hold was repaired at the expected Task revision.", {"id":$crate::api::discovery::EXAMPLE_ID,"task_id":$crate::api::discovery::EXAMPLE_ID,"expected_rev":1};
             TaskBudgetApprove: "task.budget.approve", $crate::api::TaskBudgetApproveRequest => $crate::api::TaskMutationResponse,
                 true, [Owner], false, 30, direct task_budget_approve(request, principal),
                 "Approve an open owner budget-extension Gate at its expected Task revision.", {"id":$crate::api::discovery::EXAMPLE_ID,"task_id":$crate::api::discovery::EXAMPLE_ID,"expected_rev":1,"gate_id":"01ARZ3NDEKTSV4RRFFQ69G5FAV"};
+            TaskGateGet: "task.gate.get", $crate::api::TaskGateGetRequest => $crate::api::TaskGateGetResponse,
+                false, [Owner], false, 30, direct task_gate_get(request),
+                "Read the active owner Gate and its exact subject.", {"task_id":"01ARZ3NDEKTSV4RRFFQ69G5FAV"};
+            TaskGateDecide: "task.gate.decide", $crate::api::TaskGateDecisionRequest => $crate::api::TaskMutationResponse,
+                true, [Owner], false, 30, direct task_gate_decide(request, principal),
+                "Approve or reject the specified current Task Gate by retained decision id.", {"task_id":"01ARZ3NDEKTSV4RRFFQ69G5FAV","expected_rev":1,"gate_id":"01ARZ3NDEKTSV4RRFFQ69G5FAW"};
             TaskList: "task.list", $crate::api::TaskListRequest => $crate::api::TaskListResponse,
                 false, [Owner], false, 30, direct task_list(request),
                 "Page current durable Tasks and their Git export progress.", {"limit":10};
@@ -457,7 +478,7 @@ macro_rules! swarm_methods {
                 "Record a blocker submission for the authenticated Task Attempt.", {"id":$crate::api::discovery::EXAMPLE_ID,"text":"Waiting for the required input."};
             TaskVerdict: "task.verdict", $crate::api::TaskVerdictRequest => $crate::api::TaskMutationResponse,
                 true, [Attempt], false, 30, direct task_verdict(request, principal),
-                "Record a typed review or stagnation-analysis verdict for the authenticated Task Attempt.", {"id":$crate::api::discovery::EXAMPLE_ID,"kind":"review","subject":{"kind":"report","task_id":$crate::api::discovery::EXAMPLE_ID,"rev":1,"gen":1,"payload_digest":"0000000000000000000000000000000000000000000000000000000000000000"},"verdict":"accept","note":"Criteria satisfied"};
+                "Record a typed verdict for the authenticated Task Attempt. Analysis split requires split_plan, using the task.plan child array.", {"id":$crate::api::discovery::EXAMPLE_ID,"kind":"review","subject":{"kind":"report","task_id":$crate::api::discovery::EXAMPLE_ID,"rev":1,"gen":1,"payload_digest":"0000000000000000000000000000000000000000000000000000000000000000"},"verdict":"accept","note":"Criteria satisfied"};
             OwnerInbox: "owner.inbox", $crate::api::OwnerInboxRequest => $crate::api::OwnerInboxResponse,
                 false, [Owner], false, 30, direct owner_inbox(request, principal, current),
                 "Read the Owner decision queue and offered actions.", {};
@@ -715,7 +736,7 @@ macro_rules! swarm_methods {
                 true, [Owner], false, 30, direct swarm_reparent(request, principal),
                 "Move one Agent subtree or all children to a controlled manager; Owner only.", {"id":$crate::api::discovery::EXAMPLE_ID,"agent":"a2","expected_generation":1,"parent":"a3","parent_generation":1};
             SwarmSwitch: "swarm.switch", $crate::api::SwitchRequest => $crate::api::SwitchResponse,
-                true, [Owner, Agent], false, 30, direct swarm_switch(request, principal, owner_process, no_profile_authority),
+                true, [Owner, Agent], false, 30, direct swarm_switch(request, principal, owner_process),
                 "Move a task to a new session in its worktree; Owner anywhere, manager for a worker in scope; launch.project continues a chat in a project.", {"id":$crate::api::discovery::EXAMPLE_ID,"from":"a1","from_generation":1,"task_command":"retained-task","commands":[],"launch":{"harness":$crate::api::discovery::EXAMPLE_SWITCH_HARNESS,"model":"gemini-4-hydrogen-low"}};
             SwarmHandoff: "swarm.handoff", $crate::api::HandoffRequest => $crate::api::HandoffResponse,
                 true, [Owner, Agent], false, 30, direct swarm_handoff(request, principal, owner_process),
@@ -1009,8 +1030,15 @@ checked_requests! {
     super::TaskCreateRequest => super::TaskMutationResponse, TaskCreate;
     super::TaskEditRequest => super::TaskMutationResponse, TaskEdit;
     super::TaskCancelRequest => super::TaskMutationResponse, TaskCancel;
+    super::TaskStopRequest => super::TaskControlResponse, TaskStop;
+    super::TaskResumeRequest => super::TaskControlResponse, TaskResume;
+    super::TaskSteerRequest => super::TaskTurnControlReceipt, TaskSteer;
+    super::TaskInterruptRequest => super::TaskTurnControlReceipt, TaskInterrupt;
+    super::TaskTurnControlGetRequest => super::TaskTurnControlReceipt, TaskTurnControlGet;
     super::TaskInfraFixedRequest => super::TaskMutationResponse, TaskInfraFixed;
     super::TaskBudgetApproveRequest => super::TaskMutationResponse, TaskBudgetApprove;
+    super::TaskGateGetRequest => super::TaskGateGetResponse, TaskGateGet;
+    super::TaskGateDecisionRequest => super::TaskMutationResponse, TaskGateDecide;
     super::TaskListRequest => super::TaskListResponse, TaskList;
     super::TaskGetRequest => super::TaskGetResponse, TaskGet;
     super::TaskManagerStartRequest => super::TaskManagerStartResponse, TaskManagerStart;

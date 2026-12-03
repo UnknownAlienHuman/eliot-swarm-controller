@@ -450,16 +450,13 @@ pub(crate) async fn run_stats(
     )
 }
 
-/// Observe readback for `swarm stats`: the heavy-work rollup and the live
-/// session-growth state. `--json` keeps the raw response; this table never
-/// replaces it.
+/// Heavy-work rollup for `swarm stats`.
 pub(crate) fn print_stats_table(response: &AgentStatsResponse) {
     outln!(
-        "stats {}#{} heavy {} growth {}",
+        "stats {}#{} heavy {}",
         response.agent,
         response.generation,
         heavy_cell(response.heavy.as_ref()),
-        growth_cell(response.session_growth.as_ref()),
     );
     if let Some(heavy) = &response.heavy {
         outln!(
@@ -467,13 +464,6 @@ pub(crate) fn print_stats_table(response: &AgentStatsResponse) {
             heavy.episodes,
             heavy.latest_category.as_deref().unwrap_or("-"),
             heavy.total_cpu_ms,
-        );
-    }
-    if let Some(growth) = &response.session_growth {
-        outln!(
-            "  growth basis {} message {}",
-            growth.basis.as_deref().unwrap_or("-"),
-            growth.message.as_deref().unwrap_or("-"),
         );
     }
 }
@@ -492,16 +482,6 @@ pub(crate) fn heavy_cell(heavy: Option<&eliot_core::api::HeavySummaryView>) -> S
                 .map(|category| format!(":{category}"))
                 .unwrap_or_default(),
         ),
-    }
-}
-
-/// Compact growth cell for agent tables: - while the retained session
-/// signal sits below every threshold, otherwise `!<basis>` (for example
-/// `!tokens`).
-pub(crate) fn growth_cell(growth: Option<&eliot_core::api::SessionGrowthView>) -> String {
-    match growth {
-        None => "-".to_owned(),
-        Some(growth) => format!("!{}", growth.basis.as_deref().unwrap_or("growth")),
     }
 }
 
@@ -1841,17 +1821,9 @@ fn top_row_diagnostic(index: usize, agent_id: Option<&str>, error: CoreError) ->
 /// `DATA` reports observation data availability only, never freshness or
 /// liveness. `--json` keeps printing the raw response; this table never
 /// replaces it.
-/// Compact observe cell for `swarm top`: `-` when no heavy episode was ever
-/// recorded and growth sits below every threshold, otherwise the heavy and
-/// growth cells (for example `3:cargo-build -` or `- !tokens`).
+/// Heavy-process observation for `swarm top`.
 pub(crate) fn observe_cell(summary: &AgentSummary) -> String {
-    let heavy = heavy_cell(summary.heavy.as_ref());
-    let growth = growth_cell(summary.session_growth.as_ref());
-    if heavy == "-" && growth == "-" {
-        "-".to_owned()
-    } else {
-        format!("{heavy} {growth}")
-    }
+    heavy_cell(summary.heavy.as_ref())
 }
 
 pub(crate) fn print_agent_table(

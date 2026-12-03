@@ -149,6 +149,7 @@ fn main() -> ExitCode {
                 "store_schema": eliot_daemon::operator::STORE_SCHEMA_VERSION,
                 "backup_update": true,
                 "update_readiness_v1": true,
+                "container_runtime_protocol": u8::from(cfg!(target_os = "linux")),
             }),
             true,
         );
@@ -247,9 +248,11 @@ async fn run_inner(cli: Cli) -> ExitCode {
     // Keep command futures out of the runtime entry frame. In debug builds
     // those nested frames can exhaust the default Windows main-thread stack.
     let result = match command {
-        CliCommand::Plugin(PluginArgs { command, .. }) => {
-            Box::pin(run_plugin_command(command)).await
-        }
+        CliCommand::Plugin(PluginArgs {
+            command,
+            detached_runtime,
+            ..
+        }) => Box::pin(run_plugin_command(command, detached_runtime)).await,
         command => {
             if !matches!(command, CliCommand::Stand(_)) {
                 match eliot_client::data_dir::read_only_stand_exists(&data_dir) {
@@ -342,7 +345,30 @@ fn report_exit(result: Result<u8, Failure>) -> ExitCode {
     ExitCode::from(render::finish(result))
 }
 
-async fn run_plugin_command(command: PluginCommand) -> Result<u8, Failure> {
+async fn run_plugin_command(command: PluginCommand, detached_runtime: bool) -> Result<u8, Failure> {
+    if detached_runtime {
+        #[cfg(any(windows, target_os = "linux"))]
+        {
+            let result = match command {
+                PluginCommand::Codex => {
+                    eliot_daemon::run_detached_runtime(eliot_plugin_codex::run_attached_codex).await
+                }
+                PluginCommand::Opencode => {
+                    eliot_daemon::run_detached_runtime(eliot_plugin_opencode::run_attached_opencode)
+                        .await
+                }
+                _ => return Err(Failure::new(1, "This harness has no detached Runtime")),
+            };
+            return result
+                .map(|()| 0)
+                .map_err(|error| Failure::new(1, error.to_string()));
+        }
+        #[cfg(not(any(windows, target_os = "linux")))]
+        return Err(Failure::new(
+            1,
+            "Detached Runtime requires Windows or the supervised Linux image",
+        ));
+    }
     match command {
         PluginCommand::Codex => {
             eliot_plugin_codex::run_codex()

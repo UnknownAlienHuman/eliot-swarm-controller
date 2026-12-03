@@ -35,17 +35,17 @@ const MAX_PENDING_CALLS: usize = 16;
 const INVALID_FRAME_RESPONSE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Outcome of a low-priority snapshot that yields to the next host request.
-pub enum SnapshotDispatch<T> {
+pub enum SnapshotDispatch<T, R = RpcRequest> {
     Ready(T),
-    Preempted(Option<RpcRequest>),
+    Preempted(Option<R>),
 }
 
 /// Poll one snapshot concurrently with the host request queue. A control
 /// arriving first cancels the readback future so the adapter can serve it.
-pub async fn preemptible_snapshot<F>(
-    requests: &mut mpsc::Receiver<RpcRequest>,
+pub async fn preemptible_snapshot<F, R>(
+    requests: &mut mpsc::Receiver<R>,
     snapshot: F,
-) -> SnapshotDispatch<F::Output>
+) -> SnapshotDispatch<F::Output, R>
 where
     F: Future,
 {
@@ -81,6 +81,7 @@ pub struct PeerClient {
     pending_slots: Arc<Semaphore>,
     next_id: Arc<AtomicU64>,
     retired: watch::Sender<bool>,
+    attachment: Option<watch::Receiver<Option<PeerClient>>>,
 }
 
 struct PreparedCall {
@@ -97,6 +98,13 @@ struct PendingGuard {
 pub struct CommitSink {
     client: PeerClient,
     credential: String,
+    agent_journal: Option<AgentJournalSource>,
+}
+
+struct AgentJournalSource {
+    journal: journal::Journal,
+    daemon: watch::Receiver<Option<PeerClient>>,
+    policy: eliot_core::SecretPolicy,
 }
 
 impl<R> Peer<R>
@@ -104,7 +112,7 @@ where
     R: AsyncRead + Unpin,
 {
     /// Connect the Eliot plugin peer to arbitrary reader and writer streams.
-    fn from_io<W>(reader: R, writer: W) -> Self
+    pub fn from_io<W>(reader: R, writer: W) -> Self
     where
         W: AsyncWrite + Unpin + Send + 'static,
     {
@@ -119,6 +127,7 @@ where
             pending_slots: Arc::new(Semaphore::new(MAX_PENDING_CALLS)),
             next_id: Arc::new(AtomicU64::new(0)),
             retired: watch::Sender::new(false),
+            attachment: None,
         };
         let reader = FramedRead::new(
             reader,
@@ -135,6 +144,19 @@ where
     /// Clone the handle used to send plugin requests and host responses.
     pub fn client(&self) -> PeerClient {
         self.client.clone()
+    }
+
+    /// Forward host requests to an attachment owner while retaining the exact
+    /// client for the connection that received each request.
+    pub async fn forward_requests(mut self, requests: mpsc::Sender<(RpcRequest, PeerClient)>) {
+        while let Some(request) = self.next_request().await {
+            if requests.send((request, self.client.clone())).await.is_err() {
+                break;
+            }
+        }
+        self.client.retire();
+        self._writer_task.abort();
+        let _ = self._writer_task.await;
     }
 
     /// Read until one host request arrives, routing response frames to pending calls.
@@ -199,11 +221,40 @@ impl Peer<Stdin> {
 }
 
 impl PeerClient {
+    /// Route plugin-originated calls to the daemon currently attached to the
+    /// same Runtime. Request responses still use their exact inbound peer.
+    pub fn following(mut self, attachment: watch::Receiver<Option<PeerClient>>) -> Self {
+        self.attachment = Some(attachment);
+        self
+    }
+
+    pub fn is_retired(&self) -> bool {
+        match &self.attachment {
+            Some(attachment) => attachment
+                .borrow()
+                .as_ref()
+                .is_none_or(|peer| *peer.retired.borrow()),
+            None => *self.retired.borrow(),
+        }
+    }
+
     /// Send a plugin-originated request and await its matching host response.
     pub async fn call(&self, method: &str, params: Value, deadline: Instant) -> Result<Value> {
-        let permit = self.acquire_pending(deadline).await?;
-        let prepared = self.prepare_call(method, params)?;
-        self.call_prepared(prepared, deadline, permit).await
+        let attached;
+        let peer = if let Some(attachment) = &self.attachment {
+            attached = attachment.borrow().clone().ok_or_else(|| {
+                Error::new(
+                    ErrorCode::TransportClosed,
+                    "Runtime has no daemon attachment",
+                )
+            })?;
+            &attached
+        } else {
+            self
+        };
+        let permit = peer.acquire_pending(deadline).await?;
+        let prepared = peer.prepare_call(method, params)?;
+        peer.call_prepared(prepared, deadline, permit).await
     }
 
     /// Respond to a host request before its absolute deadline.
@@ -321,7 +372,7 @@ impl PeerClient {
         true
     }
 
-    pub(crate) fn retire(&self) {
+    pub fn retire(&self) {
         self.retired.send_replace(true);
         self.pending_slots.close();
         self.fail_pending(Error::new(
@@ -347,7 +398,22 @@ impl CommitSink {
         Self {
             client,
             credential: credential.into(),
+            agent_journal: None,
         }
+    }
+
+    pub fn bind_agent_journal(
+        &mut self,
+        journal: journal::Journal,
+        daemon: watch::Receiver<Option<PeerClient>>,
+        policy: eliot_core::SecretPolicy,
+    ) {
+        self.client = self.client.clone().following(daemon.clone());
+        self.agent_journal = Some(AgentJournalSource {
+            journal,
+            daemon,
+            policy,
+        });
     }
 
     /// Send a live sample independently of native event receipts.
@@ -392,7 +458,15 @@ impl CommitSink {
             .filter(|event| event.kind == eliot_core::UNCLASSIFIED_NATIVE_EVENT)
             .count() as i64;
         let expected_cursor = batch.cursor.clone();
-        let ack = self.put_batch(batch, deadline).await?;
+        let (ack, retained) = match &self.agent_journal {
+            Some(source) => {
+                let (ack, frame, digest) = self
+                    .put_producer_agent_batch(source, batch, deadline)
+                    .await?;
+                (ack, Some((&source.journal, frame, digest)))
+            }
+            None => (self.put_batch(batch, deadline).await?, None),
+        };
         let actual_count = match (ack.first_seq, ack.last_seq) {
             (0, 0) => Some(0),
             (first, last) if first > 0 && last >= first => last
@@ -411,7 +485,71 @@ impl CommitSink {
         {
             return Err(self.lost_ack());
         }
+        if let Some((journal, frame, digest)) = retained {
+            journal.ack(frame, digest, &ack).await?;
+        }
         Ok(ack)
+    }
+
+    async fn put_producer_agent_batch(
+        &self,
+        source: &AgentJournalSource,
+        mut batch: SourceBatch,
+        deadline: Instant,
+    ) -> Result<(BatchAck, u64, [u8; 32])> {
+        let policy = &source.policy;
+        if [&batch.agent_id, &batch.batch_id, &batch.source]
+            .into_iter()
+            .chain(batch.cursor.iter())
+            .any(|field| policy.contains_native_secret(field))
+        {
+            return Err(Error::new(
+                ErrorCode::SourceIntegrity,
+                "Runtime source binding contains a credential",
+            ));
+        }
+        for event in &mut batch.events {
+            if policy.contains_native_secret(&event.native_id)
+                || policy.contains_native_secret(&event.kind)
+                || policy.contains_native_key(&event.data)
+            {
+                return Err(Error::new(
+                    ErrorCode::SourceIntegrity,
+                    "Runtime source metadata contains a credential",
+                ));
+            }
+            policy.redact_values(&mut event.data);
+        }
+        let mut params = batch_params(&batch)?;
+        let digest = journal::digest(&params)?;
+        let frame = source.journal.retain_agent_source(batch, digest).await?;
+        params["runtime_source_frame"] = Value::from(frame);
+        let mut daemon = source.daemon.clone();
+        let wire_budget = deadline.saturating_duration_since(Instant::now());
+        loop {
+            // The Runtime's daemon-loss bound owns offline retirement. Keep
+            // this frame pending and give its Store RPC a wire deadline only
+            // when an authenticated attachment is available.
+            let client = daemon
+                .wait_for(|peer| peer.as_ref().is_some_and(|client| !client.is_retired()))
+                .await
+                .map_err(|_| Error::new(ErrorCode::TransportClosed, "Runtime attachment closed"))?
+                .clone()
+                .expect("matched attached peer");
+            let sink = CommitSink::new(client.clone(), self.credential.clone());
+            match sink
+                .put_prepared_batch(params.clone(), digest, Instant::now() + wire_budget)
+                .await
+            {
+                Ok(ack) => return Ok((ack, frame, digest)),
+                Err(error) if error.failure_where.as_deref() == Some("plugin.events.put") => {
+                    source.journal.reject(frame, digest).await?;
+                    return Err(error);
+                }
+                Err(_) if client.is_retired() => continue,
+                Err(error) => return Err(error),
+            }
+        }
     }
 
     /// Persist a frozen Task batch independently of host availability.
@@ -456,7 +594,7 @@ impl CommitSink {
     }
 
     pub fn peer_retired(&self) -> bool {
-        *self.client.retired.borrow()
+        self.client.is_retired()
     }
 
     fn check_batch_events(&self, events: &mut [eliot_core::NativeEvent]) -> Result<()> {
@@ -490,8 +628,17 @@ impl CommitSink {
     }
 
     async fn put_batch(&self, batch: impl Serialize, deadline: Instant) -> Result<BatchAck> {
-        let mut params = batch_params(batch)?;
+        let params = batch_params(batch)?;
         let digest = journal::digest(&params)?;
+        self.put_prepared_batch(params, digest, deadline).await
+    }
+
+    async fn put_prepared_batch(
+        &self,
+        mut params: Value,
+        digest: [u8; 32],
+        deadline: Instant,
+    ) -> Result<BatchAck> {
         params["credential"] = Value::String(self.credential.clone());
         let prepared = self.client.prepare_call("events.put", params)?;
         let permit = self

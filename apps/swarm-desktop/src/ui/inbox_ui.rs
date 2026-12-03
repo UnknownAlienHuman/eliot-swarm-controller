@@ -1,8 +1,8 @@
 //! The Owner inbox (#870) as a page (`Inbox.dc.html`): Swarm runs Agents
 //! by itself and the owner takes part through this one decision queue.
 //! A group filter with counts, Select with Apply recommended and Snooze
-//! (one `owner.decide` per item, a stop confirmed first, then "Applied N ·
-//! skipped N · failed N"), restore commands with Copy. `owner.inbox` items grouped by
+//! (a revision-fenced batch with retained per-item receipts), restore
+//! commands with Copy. `owner.inbox` items grouped by
 //! kind, each with its subject, age and reason, the recommended action as
 //! the filled button, the other offered choices and Snooze; every choice
 //! goes to `owner.decide` bound to the revision shown, so a stale choice
@@ -16,8 +16,8 @@ use std::collections::BTreeMap;
 
 use super::*;
 use eliot_core::api::{
-    OwnerDecideRequest, OwnerDecideResponse, OwnerInboxItem, OwnerInboxItemRef, OwnerInboxKind,
-    OwnerInboxResponse, ProfileCommandIssue,
+    OwnerBulkDecideRequest, OwnerBulkDecideResponse, OwnerDecideRequest, OwnerDecideResponse,
+    OwnerInboxItem, OwnerInboxItemRef, OwnerInboxKind, OwnerInboxResponse, ProfileCommandIssue,
     auth_login::{AuthLoginResponse, AuthLoginStatus},
 };
 
@@ -69,12 +69,9 @@ pub(super) enum InboxMsg {
     BulkConfirmed(bool),
     /// Snooze the selected items.
     BulkSnooze,
-    /// One bulk pass: how many were skipped, and each decision's ledger
-    /// key, item cursor, choice and outcome.
-    BulkFinished(
-        usize,
-        Vec<(String, String, String, MutationResult<OwnerDecideResponse>)>,
-    ),
+    BatchFinished(String, Box<MutationResult<OwnerBulkDecideResponse>>),
+    ReadPending,
+    ApproveSelectedTasks,
     /// A choice from an item's menu: its cursor and revision, a unit
     /// separator, the choice.
     MenuPicked(String),
@@ -88,6 +85,121 @@ struct Outcome {
     text: String,
     error: bool,
 }
+
+struct DecisionBatch {
+    request: OwnerBulkDecideRequest,
+    outcomes: HashMap<String, BatchOutcome>,
+    running: bool,
+    read_after_reply: bool,
+    read_after_connection: bool,
+    task: Option<String>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DecisionStatus {
+    Accepted,
+    Refused,
+    Unknown,
+}
+
+struct BatchOutcome {
+    status: DecisionStatus,
+    text: String,
+    pending: bool,
+}
+
+impl DecisionBatch {
+    fn waiting(&self, decision: &OwnerDecideRequest) -> bool {
+        self.outcomes
+            .get(&decision.id)
+            .is_none_or(|outcome| outcome.pending)
+    }
+}
+
+impl BatchOutcome {
+    fn refused(text: &str, uncertain: bool) -> Self {
+        let (status, label) = if uncertain {
+            (DecisionStatus::Unknown, "Outcome unknown.")
+        } else {
+            (DecisionStatus::Refused, "Refused.")
+        };
+        Self {
+            status,
+            text: format!("{label} {text}"),
+            pending: uncertain,
+        }
+    }
+}
+
+fn decision_outcome(
+    decision: &OwnerDecideRequest,
+    reply: &MutationResult<OwnerBulkDecideResponse>,
+) -> BatchOutcome {
+    let result = match reply {
+        Ok(reply) => reply,
+        Err(error) => {
+            use eliot_core::ErrorCode;
+            // A transport or decoding failure cannot prove that the daemon
+            // refused any individual item. Keep the original IDs for readback.
+            return if matches!(
+                error.code,
+                ErrorCode::FrameTooLarge
+                    | ErrorCode::IdConflict
+                    | ErrorCode::IdExpired
+                    | ErrorCode::Invalid
+                    | ErrorCode::NotAllowed
+                    | ErrorCode::SecretInPayload
+            ) {
+                BatchOutcome::refused(&error.user_message(), false)
+            } else {
+                BatchOutcome::refused(
+                    "No confirmed response from Swarm. Read pending decisions.",
+                    true,
+                )
+            };
+        }
+    };
+    if let Some(outcome) = result
+        .applied
+        .iter()
+        .find(|entry| entry.mutation_id == decision.id && entry.item == decision.item)
+    {
+        let text = match outcome.outcome.as_str() {
+            "suppressed_by_cancel" => "Accepted, then superseded by cancellation.",
+            "snoozed" => "Snoozed for this revision.",
+            _ if outcome.pending => "Accepted. Awaiting the retained outcome.",
+            _ => "Accepted.",
+        };
+        return BatchOutcome {
+            status: DecisionStatus::Accepted,
+            text: text.to_owned(),
+            pending: outcome.pending,
+        };
+    }
+    if let Some(outcome) = result
+        .skipped
+        .iter()
+        .find(|entry| entry.mutation_id == decision.id && entry.item == decision.item)
+    {
+        return BatchOutcome::refused(
+            &format!(
+                "{}. Read the current item.",
+                eliot_core::reason_words(&outcome.reason),
+            ),
+            false,
+        );
+    }
+    let failure = result
+        .failed
+        .iter()
+        .find(|entry| entry.mutation_id == decision.id && entry.item == decision.item);
+    BatchOutcome::refused(
+        failure.map_or("No exact receipt returned.", |entry| entry.message.as_str()),
+        failure.is_none_or(|entry| entry.uncertain),
+    )
+}
+
+const MAX_TRACKED_BATCHES: usize = 16;
 
 #[derive(Default)]
 pub(super) struct InboxState {
@@ -127,7 +239,8 @@ pub(super) struct InboxState {
     /// The Agents Apply recommended would stop, waiting for the owner's
     /// confirmation.
     pub(super) confirm: Option<Vec<String>>,
-    bulk_running: bool,
+    batches: BTreeMap<String, DecisionBatch>,
+    pub(super) task_outcome: Option<(String, String)>,
     /// "Applied N · skipped N · failed N" after a bulk pass.
     bulk_result: Option<String>,
 }
@@ -157,6 +270,7 @@ fn kind_title(kind: OwnerInboxKind) -> &'static str {
         OwnerInboxKind::ArtifactCapacity => "Artifact capacity",
         OwnerInboxKind::CleanupWorktrees => "Worktrees awaiting a decision",
         OwnerInboxKind::ProjectCheck => "Project checks with unknown outcome",
+        OwnerInboxKind::TaskWait => "Waiting Tasks",
     }
 }
 
@@ -177,6 +291,7 @@ fn kind_word(kind: OwnerInboxKind) -> &'static str {
         OwnerInboxKind::ArtifactCapacity => "Capacity",
         OwnerInboxKind::CleanupWorktrees => "Worktree cleanup",
         OwnerInboxKind::ProjectCheck => "Check outcome unknown",
+        OwnerInboxKind::TaskWait => "Task wait",
     }
 }
 
@@ -194,6 +309,7 @@ fn kind_count(kind: OwnerInboxKind, count: usize) -> String {
         OwnerInboxKind::Stuck => ("stuck", "stuck"),
         OwnerInboxKind::Handoff => ("handoff to check", "handoffs to check"),
         OwnerInboxKind::WorkNotInGit => ("item not in Git", "items not in Git"),
+        OwnerInboxKind::TaskWait => ("waiting Task", "waiting Tasks"),
         OwnerInboxKind::HarnessAuth => ("sign-in", "sign-ins"),
         OwnerInboxKind::ArtifactCapacity => ("capacity warning", "capacity warnings"),
         OwnerInboxKind::CleanupWorktrees => ("cleanup sweep", "cleanup sweeps"),
@@ -220,7 +336,21 @@ pub(super) fn counts_line(counts: &BTreeMap<OwnerInboxKind, usize>) -> String {
 }
 
 /// A choice's button words ("resume" → "Resume", "clear_hold" → "Clear hold").
-fn choice_words(choice: &str) -> String {
+fn task_approval(item: &OwnerInboxItem) -> Option<&eliot_core::api::OwnerAction> {
+    if item.kind != OwnerInboxKind::TaskWait {
+        return None;
+    }
+    item.choices.iter().find(|action| {
+        (action.choice.starts_with("approve_") || action.choice == "approve")
+            && action.confirmation.is_none()
+            && action
+                .args
+                .as_object()
+                .is_some_and(|args| args.values().all(|value| !value.is_null()))
+    })
+}
+
+pub(super) fn choice_words(choice: &str) -> String {
     let words = choice.replace(['_', '.'], " ");
     let mut chars = words.chars();
     match chars.next() {
@@ -350,6 +480,7 @@ impl DesktopApp {
                         inbox
                             .auth_outcomes
                             .retain(|key, _| shown_auth.contains(key));
+                        self.read_decisions_after_connection(context);
                     }
                     Err(error) => inbox.error = Some(error),
                 }
@@ -555,7 +686,7 @@ impl DesktopApp {
                 }
             }
             InboxMsg::ApplyRecommended => {
-                if self.inbox.bulk_running {
+                if self.inbox.batches.values().any(|batch| batch.running) {
                     return;
                 }
                 let stops: Vec<String> = self
@@ -574,7 +705,7 @@ impl DesktopApp {
                     })
                     .collect();
                 if stops.is_empty() {
-                    self.run_bulk(false, context);
+                    self.run_bulk(RECOMMENDED, context);
                 } else {
                     self.inbox.confirm = Some(stops);
                 }
@@ -582,65 +713,18 @@ impl DesktopApp {
             InboxMsg::BulkConfirmed(apply) => {
                 self.inbox.confirm = None;
                 if apply {
-                    self.run_bulk(false, context);
+                    self.run_bulk(RECOMMENDED, context);
                 }
             }
             InboxMsg::BulkSnooze => {
-                if !self.inbox.bulk_running {
-                    self.run_bulk(true, context);
+                if !self.inbox.batches.values().any(|batch| batch.running) {
+                    self.run_bulk(SNOOZE, context);
                 }
             }
-            InboxMsg::BulkFinished(skipped, results) => {
-                let inbox = &mut self.inbox;
-                inbox.bulk_running = false;
-                let (mut applied, mut failed) = (0usize, 0usize);
-                for (key, at, _choice, result) in results {
-                    inbox.deciding.remove(&at);
-                    let outcome = match result {
-                        Ok(reply) => {
-                            applied += 1;
-                            inbox.ids.remove(&key);
-                            let prefix = format!("{at}@");
-                            inbox
-                                .selected
-                                .retain(|selected| !selected.starts_with(&prefix));
-                            Outcome {
-                                text: if reply.snoozed {
-                                    "Snoozed until something new happens on it.".to_owned()
-                                } else {
-                                    "Done.".to_owned()
-                                },
-                                error: false,
-                            }
-                        }
-                        // Uncertain: never a new decision on our own; the
-                        // same choice retries this one (same mutation id).
-                        Err(error) if crate::state::uncertain(&error) => {
-                            failed += 1;
-                            Outcome {
-                                text: format!(
-                                    "Outcome unknown ({}). Choosing it again retries the same decision.",
-                                    error.user_message()
-                                ),
-                                error: true,
-                            }
-                        }
-                        Err(error) => {
-                            failed += 1;
-                            inbox.ids.remove(&key);
-                            Outcome {
-                                text: error.user_message(),
-                                error: true,
-                            }
-                        }
-                    };
-                    inbox.outcomes.insert(at, outcome);
-                }
-                inbox.bulk_result = Some(format!(
-                    "Applied {applied} · skipped {skipped} · failed {failed}"
-                ));
-                self.read_inbox(context);
-                self.read_inbox_counts(context);
+            InboxMsg::ApproveSelectedTasks => self.run_bulk("approve", context),
+            InboxMsg::ReadPending => self.read_pending_decisions(context),
+            InboxMsg::BatchFinished(id, result) => {
+                self.finish_decision_batch(&id, *result, context)
             }
             InboxMsg::MenuPicked(key) => {
                 let Some((item_key, choice)) = key.split_once('\u{1f}') else {
@@ -712,84 +796,225 @@ impl DesktopApp {
         });
     }
 
-    /// Decide every selected item in one pass (`owner.decide` per item,
-    /// each with its own retained mutation id, one at a time): Apply
-    /// recommended (`snooze` false) or Snooze. An item without a
-    /// recommended action, or whose recommendation needs its own form
-    /// (an answer, a sign-in, a reason), is skipped.
-    fn run_bulk(&mut self, snooze: bool, context: &ComponentContext<Self>) {
+    pub(super) fn decision_waiting(&self, item: &OwnerInboxItemRef, choice: &str) -> bool {
+        self.inbox.batches.values().any(|batch| {
+            batch.request.decisions.iter().any(|decision| {
+                batch.waiting(decision) && decision.item == *item && decision.choice == choice
+            })
+        })
+    }
+
+    pub(super) fn pending_task_read_enabled(&self, task: &str) -> Option<bool> {
+        let mut batches = self
+            .inbox
+            .batches
+            .values()
+            .filter(|batch| batch.task.as_deref() == Some(task))
+            .peekable();
+        batches.peek()?;
+        Some(batches.any(|batch| !batch.running))
+    }
+
+    pub(super) fn begin_decisions(
+        &mut self,
+        decisions: Vec<OwnerDecideRequest>,
+        task: Option<String>,
+        context: &ComponentContext<Self>,
+    ) {
+        if decisions.is_empty() {
+            return;
+        }
+        let request = OwnerBulkDecideRequest {
+            id: client::new_mutation_id(),
+            items: Vec::new(),
+            decisions,
+            readback: false,
+        };
+        if let Err(error) = request.validate() {
+            self.set_status(*error.message);
+            return;
+        }
+        if self.inbox.batches.len() >= MAX_TRACKED_BATCHES {
+            self.set_status("Read pending decisions before starting another batch.".to_owned());
+            return;
+        }
+        if request
+            .decisions
+            .iter()
+            .any(|decision| self.decision_waiting(&decision.item, &decision.choice))
+        {
+            self.set_status("This decision is awaiting readback.".to_owned());
+            return;
+        }
+        let id = request.id.clone();
+        self.inbox.batches.insert(
+            id.clone(),
+            DecisionBatch {
+                outcomes: HashMap::new(),
+                request,
+                running: false,
+                read_after_reply: false,
+                read_after_connection: false,
+                task,
+            },
+        );
+        self.send_decision_batch(&id, false, context);
+    }
+
+    fn send_decision_batch(&mut self, id: &str, readback: bool, context: &ComponentContext<Self>) {
         let Ok(data_dir) = self.data_dir.clone() else {
             return;
         };
-        let inbox = &mut self.inbox;
-        let mut jobs: Vec<(String, String, String, OwnerDecideRequest)> = Vec::new();
-        let mut skipped = 0usize;
-        for item in inbox
+        let Some(batch) = self
+            .inbox
+            .batches
+            .get_mut(id)
+            .filter(|batch| !batch.running)
+        else {
+            return;
+        };
+        batch.running = true;
+        batch.read_after_connection = false;
+        let mut request = batch.request.clone();
+        request.readback = readback;
+        let _task = context.spawn_background(move |_| {
+            let result = client::block_on(client::owner_decide_bulk(&data_dir, &request));
+            Message::Inbox(InboxMsg::BatchFinished(request.id, Box::new(result)))
+        });
+    }
+
+    pub(super) fn read_pending_decisions(&mut self, context: &ComponentContext<Self>) {
+        for batch in self
+            .inbox
+            .batches
+            .values_mut()
+            .filter(|batch| batch.running)
+        {
+            batch.read_after_reply = true;
+        }
+        let ids: Vec<String> = self.inbox.batches.keys().cloned().collect();
+        for id in ids {
+            self.send_decision_batch(&id, true, context);
+        }
+    }
+
+    /// A short outage can happen entirely between daemon health polls. A new
+    /// committed read also proves the connection can carry readback.
+    pub(super) fn read_decisions_after_connection(&mut self, context: &ComponentContext<Self>) {
+        let waiting: Vec<_> = self
+            .inbox
+            .batches
+            .iter()
+            .filter(|(_, batch)| batch.read_after_connection && !batch.running)
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in waiting {
+            self.send_decision_batch(&id, true, context);
+        }
+    }
+
+    fn finish_decision_batch(
+        &mut self,
+        id: &str,
+        result: MutationResult<OwnerBulkDecideResponse>,
+        context: &ComponentContext<Self>,
+    ) {
+        let Some(batch) = self.inbox.batches.get_mut(id) else {
+            return;
+        };
+        batch.running = false;
+        let read_after_reply = std::mem::take(&mut batch.read_after_reply);
+        let (mut accepted, mut refused, mut unknown) = (0, 0, 0);
+        let mut lines = Vec::new();
+        for decision in &batch.request.decisions {
+            if batch.waiting(decision) {
+                let outcome = decision_outcome(decision, &result);
+                let at = cursor(&decision.item);
+                if !outcome.pending {
+                    self.inbox
+                        .selected
+                        .remove(&format!("{at}@{}", decision.item.revision));
+                }
+                self.inbox.outcomes.insert(
+                    at,
+                    Outcome {
+                        text: outcome.text.clone(),
+                        error: outcome.status != DecisionStatus::Accepted,
+                    },
+                );
+                batch.outcomes.insert(decision.id.clone(), outcome);
+            }
+            let outcome = &batch.outcomes[&decision.id];
+            match outcome.status {
+                DecisionStatus::Accepted => accepted += 1,
+                DecisionStatus::Refused => refused += 1,
+                DecisionStatus::Unknown => unknown += 1,
+            }
+            let choice = choice_words(&decision.choice);
+            lines.push(if batch.task.is_some() {
+                format!("{choice} · {}", outcome.text)
+            } else {
+                format!("{} · {choice} · {}", decision.item.subject, outcome.text)
+            });
+        }
+        let summary = format!("Accepted {accepted} · Refused {refused} · Unknown {unknown}");
+        batch.read_after_connection = result.is_err() && unknown > 0;
+        if let Some(task) = &batch.task {
+            self.inbox.task_outcome = Some((task.clone(), lines.join("\n")));
+        } else {
+            self.inbox.bulk_result = Some(format!("{summary}\n{}", lines.join("\n")));
+        }
+        if batch.outcomes.values().all(|outcome| !outcome.pending) {
+            self.inbox.batches.remove(id);
+        } else if read_after_reply {
+            self.send_decision_batch(id, true, context);
+        }
+        self.read_inbox(context);
+        self.read_inbox_counts(context);
+        if self.main == Main::Task {
+            self.read_task_detail(context);
+        }
+    }
+
+    fn run_bulk(&mut self, choice: &str, context: &ComponentContext<Self>) {
+        let jobs = self
+            .inbox
             .items
             .iter()
-            .filter(|item| inbox.selected.contains(&selection_key(item)))
-        {
-            let at = item.cursor();
-            let choice = if snooze {
-                if item.has_unknown_outcome() {
-                    skipped += 1;
-                    continue;
-                }
-                SNOOZE
-            } else {
-                match item
-                    .recommended
-                    .as_ref()
-                    .map(|action| action.choice.as_str())
-                {
-                    Some("answer" | "sign_in" | "abandon_reservation") | None => {
-                        skipped += 1;
-                        continue;
+            .filter(|item| self.inbox.selected.contains(&selection_key(item)))
+            .filter_map(|item| {
+                let choice = match choice {
+                    SNOOZE if !item.has_unknown_outcome() => SNOOZE,
+                    RECOMMENDED
+                        if item.recommended.as_ref().is_some_and(|action| {
+                            action.confirmation.is_none()
+                                && !matches!(
+                                    action.choice.as_str(),
+                                    "answer" | "sign_in" | "abandon_reservation"
+                                )
+                        }) =>
+                    {
+                        RECOMMENDED
                     }
-                    Some(_) => RECOMMENDED,
-                }
-            };
-            if inbox.deciding.contains(&at) {
-                skipped += 1;
-                continue;
-            }
-            let key = format!("{at}@{}:{choice}", item.revision);
-            let id = inbox
-                .ids
-                .entry(key.clone())
-                .or_insert_with(client::new_mutation_id)
-                .clone();
-            inbox.deciding.insert(at.clone());
-            inbox.outcomes.remove(&at);
-            jobs.push((
-                key,
-                at,
-                choice.to_owned(),
-                OwnerDecideRequest {
-                    id,
-                    item: OwnerInboxItemRef {
-                        kind: item.kind,
-                        subject: item.subject.clone(),
-                        revision: item.revision.clone(),
-                    },
+                    "approve" => task_approval(item)?.choice.as_str(),
+                    _ => return None,
+                };
+                let reference = OwnerInboxItemRef {
+                    kind: item.kind,
+                    subject: item.subject.clone(),
+                    revision: item.revision.clone(),
+                };
+                (!self.inbox.deciding.contains(&item.cursor())
+                    && !self.decision_waiting(&reference, choice))
+                .then(|| OwnerDecideRequest {
+                    id: client::new_mutation_id(),
+                    item: reference,
                     choice: choice.to_owned(),
                     args: None,
-                },
-            ));
-        }
-        inbox.bulk_running = true;
-        inbox.bulk_result = None;
-        inbox.refusal = None;
-        let _task = context.spawn_background(move |_| {
-            let results = jobs
-                .into_iter()
-                .map(|(key, at, choice, request)| {
-                    let result = client::block_on(client::owner_decide(&data_dir, &request));
-                    (key, at, choice, result)
                 })
-                .collect();
-            Message::Inbox(InboxMsg::BulkFinished(skipped, results))
-        });
+            })
+            .collect::<Vec<_>>();
+        self.begin_decisions(jobs, None, context);
     }
 
     /// The Inbox page (`Inbox.dc.html`): the title and Select, the group
@@ -857,11 +1082,21 @@ impl DesktopApp {
         if selecting {
             items.push(KeyedView::new("bulk", self.inbox_bulk_bar(&shown, context)));
         }
+        if !inbox.batches.is_empty() {
+            items.push(KeyedView::new(
+                "pending-decisions",
+                controls::outlined()
+                    .is_enabled(inbox.batches.values().any(|batch| !batch.running))
+                    .on_click(context.message(Message::Inbox(InboxMsg::ReadPending)))
+                    .content(controls::label("Read pending decisions")),
+            ));
+        }
         if let Some(result) = &inbox.bulk_result {
             items.push(KeyedView::new(
                 format!("bulk-result:{result}"),
                 controls::body(result.clone())
                     .automation_name(format!("Result: {result}"))
+                    .text_wrapping(TextWrapping::Wrap)
                     .is_text_selection_enabled(true),
             ));
         }
@@ -963,7 +1198,12 @@ impl DesktopApp {
             .filter(|item| inbox.selected.contains(&selection_key(item)))
             .count();
         let all = selected > 0 && selected == shown.len();
-        let busy = inbox.bulk_running;
+        let busy = inbox.batches.values().any(|batch| batch.running);
+        let approve = selected > 0
+            && shown
+                .iter()
+                .filter(|item| inbox.selected.contains(&selection_key(item)))
+                .all(|item| task_approval(item).is_some());
         Border::new()
             .background(ThemeBrush::CardBackground)
             .border_brush(ThemeBrush::CardStroke)
@@ -1019,11 +1259,21 @@ impl DesktopApp {
                         controls::filled()
                             .grid_column(3)
                             .is_enabled(selected > 0 && !busy)
-                            .automation_name(format!(
-                                "Apply the recommended action to {selected} selected"
-                            ))
-                            .on_click(context.message(Message::Inbox(InboxMsg::ApplyRecommended)))
-                            .content(controls::label("Apply recommended")),
+                            .automation_name(if approve {
+                                format!("Approve {selected} selected Tasks")
+                            } else {
+                                format!("Apply the recommended action to {selected} selected")
+                            })
+                            .on_click(context.message(Message::Inbox(if approve {
+                                InboxMsg::ApproveSelectedTasks
+                            } else {
+                                InboxMsg::ApplyRecommended
+                            })))
+                            .content(controls::label(if approve {
+                                "Approve selected"
+                            } else {
+                                "Apply recommended"
+                            })),
                     )),
             )
             .into()
@@ -1090,6 +1340,13 @@ impl DesktopApp {
             || (item.kind == OwnerInboxKind::HarnessAuth
                 && inbox.auth_signing.contains(&auth_task));
         let agent = subject_agent(&item.subject);
+        let task_id = item.choices.iter().find_map(|choice| {
+            if choice.method.starts_with("task.") {
+                choice.args["task_id"].as_str()
+            } else {
+                None
+            }
+        });
         let mut subject = match agent {
             Some(agent) => self.agent_title(agent),
             None => item.subject.clone(),
@@ -1124,6 +1381,7 @@ impl DesktopApp {
         let recommended = item
             .recommended
             .as_ref()
+            .filter(|_| task_id.is_none())
             .map(|action| action.choice.as_str());
         let main_click = |choice: &str| -> (String, Callback<()>) {
             let words = choice_words(choice);
@@ -1149,6 +1407,7 @@ impl DesktopApp {
         let others: Vec<&str> = item
             .choices
             .iter()
+            .filter(|_| task_id.is_none())
             .map(|choice| choice.choice.as_str())
             .filter(|choice| Some(*choice) != recommended)
             .collect();
@@ -1230,6 +1489,20 @@ impl DesktopApp {
                     )),
             ));
         }
+        if item
+            .envelope
+            .as_ref()
+            .is_some_and(|envelope| !envelope.seen)
+        {
+            actions.push(KeyedView::new(
+                "acknowledge",
+                controls::outlined()
+                    .is_enabled(!busy)
+                    .automation_name(format!("Acknowledge notification: {subject}"))
+                    .on_click(decide("acknowledge", "Acknowledge"))
+                    .content(controls::label("Acknowledge")),
+            ));
+        }
         actions.push(KeyedView::new(
             "snooze",
             controls::icon_button()
@@ -1260,10 +1533,20 @@ impl DesktopApp {
         } else {
             0
         };
-        let title: View = match agent {
+        let title: View = match (task_id, agent) {
+            (Some(task), _) => controls::inline_button()
+                .automation_name(format!("Open Task {task}"))
+                .on_click(context.message(Message::Shell(ShellMsg::Task(
+                    super::task_ui::TaskMsg::Open(task.to_owned()),
+                ))))
+                .content(
+                    controls::text(format!("{subject} · {kind}"), tokens::page::HEADING)
+                        .text_trimming(TextTrimming::CharacterEllipsis),
+                )
+                .into(),
             // As tall as its line and starting where the reason under it
             // starts.
-            Some(agent) => controls::inline_button()
+            (None, Some(agent)) => controls::inline_button()
                 .automation_name(format!("Open {subject}"))
                 .on_click(context.message(Message::Inbox(InboxMsg::OpenAgent(agent.to_owned()))))
                 .content(
@@ -1271,7 +1554,7 @@ impl DesktopApp {
                         .text_trimming(TextTrimming::CharacterEllipsis),
                 )
                 .into(),
-            None => controls::text(format!("{subject} · {kind}"), tokens::page::HEADING)
+            (None, None) => controls::text(format!("{subject} · {kind}"), tokens::page::HEADING)
                 .text_trimming(TextTrimming::CharacterEllipsis)
                 .into(),
         };
@@ -1289,6 +1572,22 @@ impl DesktopApp {
         ];
         if let Some(audits) = self.goal_audits(item) {
             text.push(KeyedView::new("audits", audits));
+        }
+        if let Some(wait) = item.owner_wait() {
+            let mut next = wait.next_step.clone();
+            if let Some(at) = wait.next_at_ms {
+                next.push_str(&format!("\nDue {}", crate::config_view::local_time(at)));
+            }
+            if let Some(action) = &wait.owner_action {
+                next.push('\n');
+                next.push_str(action);
+            }
+            text.push(KeyedView::new(
+                "wait",
+                controls::secondary(next)
+                    .text_wrapping(TextWrapping::Wrap)
+                    .is_text_selection_enabled(true),
+            ));
         }
         if let Some(commands) = &item.instructions {
             text.push(KeyedView::new(

@@ -37,6 +37,9 @@ const STALE_CHECK: &str = "
               AND s.kind='push_main' AND s.state='planned'
         ))
         OR (r.ci_receipt IS NULL AND (
+        (t.status='held' AND t.held_reason='blocked:owner_stop' AND t.prev_status='checking'
+         AND EXISTS(SELECT 1 FROM json_each(t.result,'$.check_run_ids') ids WHERE ids.value=r.id))
+        OR
         (t.current_attempt_id IS NOT r.attempt_id AND NOT EXISTS (
             SELECT 1 FROM integration_steps s
             WHERE s.task_id=r.task_id AND s.rev=r.rev AND s.gen=r.gen
@@ -899,7 +902,11 @@ pub(crate) fn clean_secret_scan_receipt_on(
         .optional()))
 }
 
-fn supersede_stale_task_checks_tx(tx: &Transaction<'_>, task: &str, now: i64) -> Result<()> {
+pub(super) fn supersede_stale_task_checks_tx(
+    tx: &Transaction<'_>,
+    task: &str,
+    now: i64,
+) -> Result<()> {
     let sql = format!(
         "UPDATE check_runs SET status='superseded',finished_at=?2
          WHERE id IN (SELECT r.id {STALE_CHECK} AND t.id=?1)"
@@ -1012,17 +1019,21 @@ fn required_result_checks(
     rev: i64,
 ) -> Result<Vec<(String, ProjectPolicyCheck)>> {
     let current = required_task_checks(conn, rev)?;
-    let folder_check: Option<(i64, Option<String>)> = conn
+    let intake_check: Option<(i64, Option<String>)> = conn
         .query_row(
             "SELECT t.creation_workflow_rev,json_extract(p.definition,'$.checks[0]')
-         FROM assignment_admissions source JOIN tasks t ON t.id=source.task_id
-         LEFT JOIN export_pending p ON p.task_id=t.id AND p.rev=1 WHERE t.id=?1",
-            [task],
+         FROM tasks t LEFT JOIN export_pending p ON p.task_id=t.id AND p.rev=1
+         WHERE t.id=?1 AND (
+             EXISTS (SELECT 1 FROM assignment_admissions source WHERE source.task_id=t.id)
+             OR EXISTS (SELECT 1 FROM task_admissions source
+                 WHERE source.id=t.id AND source.method=?2)
+         )",
+            params![task, super::tasks::LAUNCH_TASK_CREATE_METHOD],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()
         .map_err(sql_error)?;
-    if let Some((original_revision, check)) = folder_check {
+    if let Some((original_revision, check)) = intake_check {
         let required = required_task_checks(conn, original_revision)?;
         if !required
             .iter()
@@ -1030,7 +1041,7 @@ fn required_result_checks(
         {
             return Err(Error::new(
                 ErrorCode::Unsupported,
-                "Restore the folder's original required check command and deadline before accepting this Task result.",
+                "Restore the original required Goal check command and deadline before accepting this Task result.",
             ));
         }
     }
@@ -1695,20 +1706,28 @@ pub(super) fn settle_external_ci_tx(
     external_ci_progress(rows.iter(), &scope.outgoing_oid, now)
 }
 
+#[derive(serde::Serialize)]
+pub(super) struct ExternalCiAdmission {
+    pub id: String,
+    repository_id: Option<u64>,
+    native_id: Option<u64>,
+    producer_id: Option<u64>,
+}
+
 pub(super) fn passing_external_ci_on(
     conn: &Connection,
     author: &CommandScope,
     scope: &ExternalCiScope,
     requirements: &ExternalCiRequirements,
-    observed_at: i64,
-) -> Result<Vec<String>> {
+    observed_at: Option<i64>,
+) -> Result<Vec<ExternalCiAdmission>> {
     requirements
         .iter()
         .map(|(key, check)| {
             let (id, status, receipt) = external_ci_on(conn, author, scope, key, check)?
                 .ok_or_else(|| ci_stale("Required external CI receipt is missing"))?;
             if status != "passed"
-                || receipt.observed_at != Some(observed_at)
+                || observed_at.is_some_and(|at| receipt.observed_at != Some(at))
                 || !receipt.repository_id.is_some_and(|id| {
                     id > 0
                         && scope
@@ -1724,7 +1743,17 @@ pub(super) fn passing_external_ci_on(
                     "Required external CI is not passing for the prepared OID",
                 ));
             }
-            Ok(id)
+            Ok(ExternalCiAdmission {
+                id,
+                repository_id: receipt.repository_id,
+                native_id: receipt
+                    .observation
+                    .as_ref()
+                    .and_then(|observation| observation.native_id),
+                producer_id: receipt
+                    .observation
+                    .and_then(|observation| observation.producer_id),
+            })
         })
         .collect()
 }

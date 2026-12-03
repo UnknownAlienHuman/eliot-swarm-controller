@@ -1127,8 +1127,8 @@ model or effort selection follows the [launch bounds](configuration.md#launch-mo
 An allow-listed cross-harness profile is an explicit Owner grant of that profile's
 freshly frozen harness, model, permissions and MCP policy. The child gets its own
 credential/selector bindings; parent bindings and native policy names never cross
-harnesses. Approved same-harness profiles can set their model, effort, and daemon
-context ceiling under the parent's native authority and captured credential bindings.
+harnesses. Approved same-harness profiles can set their model and effort under the parent's
+native authority and captured credential bindings.
 Every frozen account or proxy capacity scope of the parent
 is kept with the same bounds, alongside the child's own scopes; conflicting bounds
 reject. Control is narrowed or equal. The daemon freezes `profile_snapshot`. An Agent
@@ -1746,7 +1746,7 @@ transaction releases only that switch's fence, rejects known live writers or act
 workspace operations, and records the Owner's reason.
 
 Switch reservations outside an explicit Owner switch have a durable budget of three per
-continuation lineage. This includes automatic held/lost/provider, rule and session-growth
+continuation lineage. This includes automatic held/lost/provider and rule
 switches and manager-routed switches. Store maps each Agent generation to its lineage,
 initially the root Agent ID, and carries that mapping through completed switches and resume.
 The budget and last outcome live in Store independently of retained events. Store charges

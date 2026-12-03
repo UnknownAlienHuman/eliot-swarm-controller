@@ -51,7 +51,6 @@ mod quota;
 mod resolution;
 mod routing;
 mod rules;
-mod session_growth;
 mod sources;
 mod status;
 mod swarm_usage;
@@ -86,7 +85,7 @@ use crate::{
     bus::Bus,
     common::{now_ms, valid_environment_name},
     config::OnRestart,
-    monitor::{Monitoring, ObservationFacts, ObserveThresholds},
+    monitor::{Monitoring, ObservationFacts},
     scripts::auth::{RunCredentialGuard, RunCredentialRegistry, SavedRunPrincipal},
     workspaces::WorkspaceManager,
 };
@@ -94,7 +93,7 @@ use eliot_core::{
     Agent, AgentOrigin, AgentState, Command, CommandState, Error, Event, FrozenScriptContext,
     FrozenScriptRun, NativeStoreBinding, Result, RunDefinitionArgs, ScriptProcessResult,
     SecretPolicy, SessionUsage, SubmitCommand, Turn, TurnOutcome, TurnState, WorkspacePhase,
-    WorkspacePreparation, WorkspacePreparationInput,
+    WorkspacePreparationInput,
     api::{
         AgentConfigView, AgentDiscoverRequest, AgentEditsRequest, AgentEditsResponse,
         AgentGetRequest, AgentGetResponse, AgentGitRequest, AgentGitResponse, AgentHistoryRequest,
@@ -104,17 +103,16 @@ use eliot_core::{
         CommandSubmitRequest, CommandSubmitResponse, CrashMarker, DaemonShutdownRequest,
         DaemonShutdownResponse, DiscoverPage, DoctorHarnessEntry, EventsBoundsRequest,
         EventsBoundsResponse, EventsFilter, EventsReadRequest, EventsReadResponse,
-        EventsSubscribeRequest, EventsSubscribeResponse, FrozenGitPublish, GitFetchDefinitionArgs,
-        GitPublishTrigger, GitView, HarnessCheckOutcome, HarnessDoctorRequest,
-        HarnessDoctorResponse, HeavyAgentTotals, HeavyEpisodeView, HeavySummaryView,
-        LaunchCommandArgs, MAX_OBSERVATION_PAGE_BYTES, MAX_SWARM_WAIT_MS, MAX_SWARM_WAIT_TARGETS,
-        MAX_WAIT_FINAL_TEXT_BYTES, MAX_WAIT_FRAME_BYTES, MaintenancePurgeLegacyAttentionRequest,
-        MaintenancePurgeLegacyAttentionResponse, MaintenanceRunRequest, MaintenanceRunResponse,
-        ObservationPage, ObservationQuery, ObservationView, ObserveHeavyRequest,
-        ObserveHeavyResponse, ProcessPageCursor, ProjectCheckConfiguration, ProjectCheckPassed,
-        ProjectDiscoverRequest, ProjectRegistrationView, ProviderClearHoldRequest,
-        ProviderHoldsRequest, RuleGetRequest, RuleStateView, SWITCH_BLANK_SCOPE_ARG,
-        SWITCH_PROJECT_REVISION_ARG, SessionGrowthView, ShutdownMode, SourceState,
+        EventsSubscribeRequest, EventsSubscribeResponse, GitFetchDefinitionArgs, GitView,
+        HarnessCheckOutcome, HarnessDoctorRequest, HarnessDoctorResponse, HeavyAgentTotals,
+        HeavyEpisodeView, HeavySummaryView, LaunchCommandArgs, MAX_OBSERVATION_PAGE_BYTES,
+        MAX_SWARM_WAIT_MS, MAX_SWARM_WAIT_TARGETS, MAX_WAIT_FINAL_TEXT_BYTES, MAX_WAIT_FRAME_BYTES,
+        MaintenancePurgeLegacyAttentionRequest, MaintenancePurgeLegacyAttentionResponse,
+        MaintenanceRunRequest, MaintenanceRunResponse, ObservationPage, ObservationQuery,
+        ObservationView, ObserveHeavyRequest, ObserveHeavyResponse, ProcessPageCursor,
+        ProjectCheckConfiguration, ProjectDiscoverRequest, ProjectRegistrationView,
+        ProviderClearHoldRequest, ProviderHoldsRequest, RuleGetRequest, RuleStateView,
+        SWITCH_BLANK_SCOPE_ARG, SWITCH_PROJECT_REVISION_ARG, ShutdownMode, SourceState,
         SwarmWaitRequest, SwarmWaitResponse, TimerGetRequest, TimerStateView, TurnGetRequest,
         UsageScopeView, UsageSummaryRequest, UsageSummaryResponse, WaitEntryResult,
         WorkSummaryView, WorkerTaskHealth, WorkerTaskStatus, fair_excerpt_cap,
@@ -169,7 +167,7 @@ const MODE_RESTART: u8 = 2;
 const MODE_DRAIN: u8 = 3;
 const MODE_FORCE: u8 = 4;
 const RESTART_LEASE: Duration = Duration::from_secs(120);
-const RESTART_DRAIN_GRACE: Duration = Duration::from_secs(60);
+const RESTART_SEAL_GRACE: Duration = Duration::from_secs(10);
 const RESTART_WRITES_BUSY: &str = "an admitted mutation is still running";
 
 struct RestartLease {
@@ -184,7 +182,9 @@ impl RestartLease {
         let now = tokio::time::Instant::now();
         let deadline = now
             + drain_seconds.map_or(RESTART_LEASE, |seconds| {
-                Duration::from_secs(seconds) + RESTART_DRAIN_GRACE
+                Duration::from_secs(seconds)
+                    + command_verbs::update_stop_settle_wait()
+                    + RESTART_SEAL_GRACE
             });
         Self {
             id,
@@ -286,7 +286,6 @@ struct RouterInner {
     var_worker: AsyncMutex<Option<tokio::task::JoinHandle<()>>>,
     plugin_host: PluginHost,
     monitoring: Monitoring,
-    observe: Mutex<ObserveThresholds>,
     workspaces: WorkspaceManager,
     workspace_recovery_error: Mutex<Option<String>>,
     plugin_crashes: Mutex<PluginCrashStatus>,
@@ -713,9 +712,6 @@ macro_rules! rpc_argument {
     (current, $request:ident, $principal:ident, $context:ident, $name:expr) => {
         false
     };
-    (no_profile_authority, $request:ident, $principal:ident, $context:ident, $name:expr) => {
-        None
-    };
 }
 
 macro_rules! await_rpc {
@@ -853,7 +849,6 @@ impl Router {
                 var_worker: AsyncMutex::new(None),
                 plugin_host,
                 monitoring,
-                observe: Mutex::new(ObserveThresholds::default()),
                 workspaces,
                 workspace_recovery_error: Mutex::new(None),
                 plugin_crashes: Mutex::new(PluginCrashStatus::default()),
@@ -1272,13 +1267,6 @@ impl Router {
         self.inner.monitoring.clone()
     }
 
-    /// Install the [daemon] observe thresholds once at startup, on the
-    /// Router readbacks and the monitor sweeps together.
-    pub(crate) fn set_observe_thresholds(&self, thresholds: ObserveThresholds) {
-        *self.inner.observe.lock_recover() = thresholds;
-        self.inner.monitoring.set_observe_thresholds(thresholds);
-    }
-
     pub(crate) fn set_git_base_notice_config(&self, config: crate::config::GitBaseNoticeConfig) {
         self.inner.monitoring.set_git_base_notice_config(config);
     }
@@ -1346,6 +1334,20 @@ impl Router {
     }
 
     pub(crate) async fn stop_for_restart(&self) {
+        #[cfg(target_os = "linux")]
+        if std::env::var_os("ELIOT_CONTAINER_SUPERVISOR").is_some()
+            && let Some(attempt) = self.inner.plugin_host.planned_restart_attempt()
+            && let Err(error) =
+                crate::platform::unix::supervisor::commit_update(&self.inner.data_root, &attempt)
+                    .await
+        {
+            crate::logging::record(
+                &self.secret_policy_snapshot(),
+                "daemon.container_update_handoff_failed",
+                &[],
+                Some(&error),
+            );
+        }
         self.inner.workspaces.stop_all(true).await;
         self.inner.plugin_host.force_all(true).await;
     }
@@ -1481,7 +1483,7 @@ impl Router {
         Ok(())
     }
 
-    pub(crate) async fn recover_agent_runtime_sources(&self) -> Result<()> {
+    pub(crate) async fn recover_agent_runtime_sources(&self) -> Result<Vec<eliot_core::Event>> {
         self.inner.plugin_host.recover_agent_journals().await
     }
 
@@ -1493,6 +1495,7 @@ impl Router {
                 store.recover_accepted_command_keys(after, STATUS_BLOCKER_MAX)?
             };
             if keys.is_empty() {
+                self.spawn_cancelled_update_recovery(None);
                 return Ok(());
             }
             let mut resumes = Vec::with_capacity(RESTART_RESUME_BATCH_SIZE);
@@ -2132,12 +2135,36 @@ impl Router {
         authorize_command(principal, &mut request)?;
         self.authorize_submission_scope(&mut request, principal)
             .await?;
-        let replay_request = request.clone();
-        if let Some(result) = self
-            .replay_command_submission(&mut request, principal, remote)
-            .await?
+        let task_intake = request.verb == "launch"
+            && matches!(principal, Principal::Owner)
+            && request.args["task_intake"] == true;
+        if request.verb == "launch"
+            && let Some(args) = request.args.as_object_mut()
         {
-            return Ok(result);
+            args.remove("task_intake");
+        }
+        let replay_request = request.clone();
+        match self
+            .replay_command_submission(&mut request, principal, remote)
+            .await
+        {
+            Ok(Some(result)) => return Ok(result),
+            Ok(None) => {}
+            Err(error) if task_intake && error.code == ErrorCode::IdConflict => {
+                let receipt = self
+                    .inner
+                    .store
+                    .lock()
+                    .await
+                    .launch_task_receipt(&replay_request)?;
+                return receipt.map(task_launch_submit_result).ok_or(error);
+            }
+            Err(error) => return Err(error),
+        }
+        if task_intake
+            && let Some(receipt) = self.admit_managed_goal_launch(&replay_request).await?
+        {
+            return Ok(task_launch_submit_result(receipt));
         }
         let (submission, workspace) = match async {
             if is_user_event_verb(&request.verb) {
@@ -2308,6 +2335,39 @@ impl Router {
             .flatten();
         if restart_id.is_none() {
             self.check_command_admission_mode(&request.verb)?;
+        }
+        if let Some(preparation) = request.args.get(eliot_core::UPDATE_STOP_PREPARATION_ARG)
+            && !(context.direct_command_rpc
+                && principal == "owner"
+                && context.remote.is_none()
+                && request.verb == "stop"
+                && request.args["force"] == false
+                && request.args[eliot_core::UPDATE_STOP_RESUME_ARG]
+                    .as_str()
+                    .is_some_and(|id| {
+                        id != request.id
+                            && ulid::Ulid::from_string(id)
+                                .is_ok_and(|parsed| parsed.to_string() == id)
+                    })
+                && request.target.is_some()
+                && request.expected_generation.is_some()
+                && request.expected_turn_id.is_some()
+                && self.inner.mode.load(Ordering::SeqCst) == MODE_QUIESCE
+                && self
+                    .inner
+                    .restart_lease
+                    .lock_recover()
+                    .as_ref()
+                    .is_some_and(|lease| {
+                        preparation.as_str() == Some(lease.id.as_str())
+                            && lease.lossless
+                            && lease.expires > Instant::now()
+                    }))
+        {
+            return Err(Error::new(
+                ErrorCode::NotAllowed,
+                "an update Stop requires the Owner's open preparation and an exact Agent and turn",
+            ));
         }
         if request.verb == "answer" {
             validate_answer_request(store, request)?;
@@ -3069,169 +3129,6 @@ impl Router {
             .await
     }
 
-    async fn prepare_git_publish_submission(
-        &self,
-        mut request: SubmitCommand,
-        principal: &Principal,
-        expected_registration: Option<&ProjectRegistrationView>,
-    ) -> Result<PreparedSubmission> {
-        if request.verb != "git.publish" || request.has_agent_bindings() {
-            return Err(Error::new(
-                ErrorCode::Invalid,
-                "git.publish must be a targetless project-check action",
-            ));
-        }
-        authorize_command(principal, &mut request)?;
-        if contains_known_secret(&request.args, &self.inner.secrets) {
-            return Err(Error::new(
-                ErrorCode::SecretInPayload,
-                "git.publish request contains a known credential",
-            ));
-        }
-        let trigger: GitPublishTrigger =
-            eliot_core::api::discovery::decode_params_at(request.args.clone(), "params.args")?;
-        trigger.validate()?;
-        let Principal::ProjectRule {
-            registration: saved,
-        } = principal
-        else {
-            return Err(Error::new(
-                ErrorCode::NotAllowed,
-                "git.publish requires a project rule principal",
-            ));
-        };
-        if trigger.repository != saved.id
-            || expected_registration.is_some_and(|expected| expected != saved.as_ref())
-        {
-            return Err(Error::new(
-                ErrorCode::NotAllowed,
-                "git.publish project differs from its saved rule principal",
-            ));
-        }
-        let (registration, agent, workspace, event) = self
-            .load_git_publish_facts(
-                &trigger.repository,
-                &trigger.agent,
-                trigger.source_event_seq,
-                "git.publish Agent is no longer retained",
-            )
-            .await?;
-        if &registration != saved.as_ref()
-            || expected_registration.is_some_and(|expected| expected != &registration)
-            || event.kind != "project.check.passed"
-            || event.agent.as_deref() != Some(trigger.agent.as_str())
-            || event.generation != Some(trigger.generation)
-            || event
-                .subject
-                .as_ref()
-                .and_then(|subject| subject.workspace.as_deref())
-                != Some(trigger.workspace.as_str())
-        {
-            return Err(Error::new(
-                ErrorCode::NotAllowed,
-                "git.publish no longer matches its successful project check event",
-            ));
-        }
-        Self::verify_git_publish_check(event.data, &trigger.check)?;
-        let frozen: FrozenGitPublish =
-            crate::publication::freeze(&registration, &agent, &workspace, trigger).await?;
-        request.args = serde_json::to_value(frozen).map_err(|_| {
-            Error::new(
-                ErrorCode::Internal,
-                "frozen git.publish intent cannot be encoded",
-            )
-        })?;
-        self.prepare_submission_after_authorization(request, principal, true, false)
-            .await
-    }
-
-    pub(crate) async fn verify_git_publish_state(&self, frozen: &FrozenGitPublish) -> Result<()> {
-        frozen.validate()?;
-        let (registration, agent, workspace, event) = self
-            .load_git_publish_facts(
-                &frozen.repository,
-                &frozen.agent,
-                frozen.source_event_seq,
-                "git.publish Agent is not retained",
-            )
-            .await?;
-        if !frozen.matches_registration(&registration)
-            || !registration
-                .actions
-                .iter()
-                .any(|action| action == "git.publish")
-            || !frozen.matches_managed_workspace(&registration, &agent, &workspace)
-            || event.kind != "project.check.passed"
-            || event.agent.as_deref() != Some(frozen.agent.as_str())
-            || event.generation != Some(frozen.generation)
-            || event
-                .subject
-                .as_ref()
-                .and_then(|subject| subject.workspace.as_deref())
-                != Some(frozen.workspace.as_str())
-        {
-            return Err(Error::new(
-                ErrorCode::NotAllowed,
-                "git.publish project-check state changed before its effect",
-            ));
-        }
-        Self::verify_git_publish_check(event.data, &frozen.check)
-    }
-
-    async fn load_git_publish_facts(
-        &self,
-        repository: &str,
-        agent: &str,
-        event_seq: i64,
-        missing_agent: &str,
-    ) -> Result<(ProjectRegistrationView, Agent, WorkspacePreparation, Event)> {
-        let store = self.inner.store.lock().await;
-        let registration = store
-            .get_project_registration("owner", repository)?
-            .ok_or_else(|| {
-                Error::new(
-                    ErrorCode::NotAllowed,
-                    "git.publish project is not registered",
-                )
-            })?;
-        let agent_record = store
-            .get_agent(agent)?
-            .ok_or_else(|| Error::new(ErrorCode::NotAllowed, missing_agent))?;
-        let workspace = store.get_workspace(agent)?.ok_or_else(|| {
-            Error::new(
-                ErrorCode::NotAllowed,
-                "git.publish managed workspace is absent",
-            )
-        })?;
-        let event = store
-            .read_events(event_seq - 1, 1, Some(event_seq))?
-            .pop()
-            .filter(|event| event.seq == event_seq)
-            .ok_or_else(|| {
-                Error::new(
-                    ErrorCode::NotFound,
-                    "git.publish check event is not retained",
-                )
-            })?;
-        Ok((registration, agent_record, workspace, event))
-    }
-
-    fn verify_git_publish_check(data: Value, expected: &ProjectCheckPassed) -> Result<()> {
-        let check: ProjectCheckPassed = serde_json::from_value(data).map_err(|_| {
-            Error::new(
-                ErrorCode::SourceIntegrity,
-                "project check event data is invalid",
-            )
-        })?;
-        if &check != expected {
-            return Err(Error::new(
-                ErrorCode::NotAllowed,
-                "git.publish check evidence differs from its retained event",
-            ));
-        }
-        Ok(())
-    }
-
     pub(crate) async fn prepare_owner_submission(
         &self,
         mut request: SubmitCommand,
@@ -3379,9 +3276,6 @@ impl Router {
             } else if request.verb == "git.fetch" {
                 self.prepare_git_fetch_submission(request, &principal, Some(registration))
                     .await?
-            } else if request.verb == "git.publish" {
-                self.prepare_git_publish_submission(request, &principal, Some(registration))
-                    .await?
             } else {
                 self.prepare_submission(request, &principal).await?
             };
@@ -3442,14 +3336,6 @@ impl Router {
             };
             return self
                 .prepare_git_fetch_submission(request, &principal, Some(registration))
-                .await;
-        }
-        if request.verb == "git.publish" {
-            let principal = Principal::ProjectRule {
-                registration: Box::new(registration.clone()),
-            };
-            return self
-                .prepare_git_publish_submission(request, &principal, Some(registration))
                 .await;
         }
         validate_rule_launch_action(&request, Some(registration))?;
@@ -6154,7 +6040,7 @@ impl Router {
             })
             .collect::<Result<Vec<_>>>()?;
         let session_usage = self.session_usage(&agent).await?;
-        let (heavy, session_growth, work) = self.advisory_agent_readbacks(&agent).await;
+        let (heavy, work) = self.advisory_agent_readbacks(&agent).await;
         // Current model/effort overlay for `swarm show`: the latest
         // retained revision with its effective values plus the original
         // frozen profile values and provenance. `profile` repeats the
@@ -6205,7 +6091,6 @@ impl Router {
             session_usage,
             config,
             heavy,
-            session_growth,
             work,
             provider_hold,
             native_notice,
@@ -6239,24 +6124,16 @@ impl Router {
         store.get_session_usage(&agent.id, agent.generation)
     }
 
-    /// Heavy-work, session-growth and work readbacks are advisory: a degraded
+    /// Heavy-process and work readbacks are advisory: a degraded
     /// journal yields `None` instead of failing the Agent view.
     async fn advisory_agent_readbacks(
         &self,
         agent: &Agent,
-    ) -> (
-        Option<HeavySummaryView>,
-        Option<SessionGrowthView>,
-        Option<WorkSummaryView>,
-    ) {
-        let growth = self.inner.observe.lock_recover().growth;
+    ) -> (Option<HeavySummaryView>, Option<WorkSummaryView>) {
         let store = self.inner.store.lock().await;
         (
             store
                 .heavy_rollup(&agent.id, agent.generation)
-                .unwrap_or(None),
-            store
-                .session_growth_view(&agent.harness, &agent.id, agent.generation, &growth)
                 .unwrap_or(None),
             store
                 .work_summary(
@@ -6458,14 +6335,13 @@ impl Router {
         }
         let observation = self.observation_view(&agent).await;
         let session_usage = self.session_usage(&agent).await?;
-        let (heavy, session_growth, work) = self.advisory_agent_readbacks(&agent).await;
+        let (heavy, work) = self.advisory_agent_readbacks(&agent).await;
         RpcReply::encode(AgentStatsResponse {
             agent: agent.id,
             generation: agent.generation,
             observation,
             session_usage,
             heavy,
-            session_growth,
             work,
         })
         .map_err(|_| Error::new(ErrorCode::Internal, "stats view could not be encoded"))
@@ -6585,15 +6461,14 @@ impl Router {
         after: Option<&str>,
         limit: usize,
         now: i64,
-        growth: &eliot_core::SessionGrowthThresholds,
     ) -> Result<eliot_store::AgentListPage> {
         match agent_caller {
-            None => store.list_agent_summaries(filter, after, limit, now, growth),
+            None => store.list_agent_summaries(filter, after, limit, now),
             Some(id) => {
                 let caller = store.get_agent(id)?.ok_or_else(|| {
                     Error::new(ErrorCode::NotFound, format!("Agent {id} was not found"))
                 })?;
-                store.list_agent_summaries_scoped(&caller, filter, after, limit, now, growth)
+                store.list_agent_summaries_scoped(&caller, filter, after, limit, now)
             }
         }
     }
@@ -6640,7 +6515,6 @@ impl Router {
         let limit = request.limit;
         let observations = request.observations;
         let after = request.after.clone();
-        let growth = self.inner.observe.lock_recover().growth;
         let page = if !observations {
             let permit = self
                 .inner
@@ -6661,7 +6535,6 @@ impl Router {
                         after.as_deref(),
                         limit,
                         now_ms(),
-                        &growth,
                     )
                 })
             })
@@ -6676,7 +6549,6 @@ impl Router {
                 after.as_deref(),
                 limit,
                 now_ms(),
-                &growth,
             )?
         };
         if !observations {
@@ -8001,7 +7873,11 @@ impl Router {
         } else {
             Some("an admitted Store operation is still running".to_owned())
         };
-        Ok(eliot_core::api::DaemonRestartStatusResponse { blocker })
+        Ok(eliot_core::api::DaemonRestartStatusResponse {
+            blocker,
+            interrupt_settle_seconds: lossless
+                .then(|| command_verbs::update_stop_settle_wait().as_secs()),
+        })
     }
 
     fn restart_blocker(
@@ -8189,6 +8065,7 @@ impl Router {
                 ShutdownMode::CancelRestart => {
                     *lease = None;
                     self.inner.mode.store(MODE_OPEN, Ordering::SeqCst);
+                    self.spawn_cancelled_update_recovery(request.restart_id);
                 }
                 ShutdownMode::Restart => {
                     // A definite pre-seal failure leaves native intake live.
@@ -8249,8 +8126,217 @@ impl Router {
                     Some(&error),
                 );
             }
+            self.spawn_cancelled_update_recovery(Some(id.to_owned()));
             return;
         }
+    }
+
+    fn spawn_cancelled_update_recovery(&self, restart_id: Option<String>) {
+        let router = self.clone();
+        tokio::spawn(async move {
+            router
+                .recover_cancelled_update_stops(restart_id.as_deref())
+                .await;
+        });
+    }
+
+    /// A cancelled preparation owns the exact admitted Stops across a lost
+    /// updater reply or daemon boot. Normal Stops never enter this recovery.
+    async fn recover_cancelled_update_stops(&self, restart_id: Option<&str>) {
+        if let Err(error) = self.continue_cancelled_update_stops(restart_id).await {
+            crate::logging::record(
+                &self.secret_policy_snapshot(),
+                "daemon.cancelled_update_recovery_failed",
+                &[],
+                Some(&error),
+            );
+        }
+    }
+
+    async fn continue_cancelled_update_stops(&self, restart_id: Option<&str>) -> Result<()> {
+        if crate::config::load_daemon_config(&self.inner.data_root)?.on_restart == OnRestart::Hold {
+            return Ok(());
+        }
+        let mut cursor = None;
+        let mut held = HashSet::new();
+        loop {
+            let page = self.inner.store.lock().await.cancelled_update_stops(
+                restart_id,
+                cursor,
+                RESTART_RESUME_BATCH_SIZE,
+            )?;
+            let Some((last, _)) = page.last() else {
+                return Ok(());
+            };
+            cursor = Some(*last);
+            for layer in page.chunk_by(|(left, _), (right, _)| left.0 == right.0) {
+                let mut reads = Vec::with_capacity(layer.len());
+                for (_, stop) in layer {
+                    reads.push(self.continue_cancelled_update_stop(stop, &held));
+                }
+                let results = futures_util::future::join_all(reads).await;
+                for result in results {
+                    if let Some(agent) = result? {
+                        held.insert(agent);
+                    }
+                }
+            }
+        }
+    }
+
+    async fn continue_cancelled_update_stop(
+        &self,
+        stop: &Command,
+        held_parents: &HashSet<String>,
+    ) -> Result<Option<String>> {
+        let (Some(agent), Some(generation)) = (stop.target.as_deref(), stop.expected_generation)
+        else {
+            return Err(Error::new(
+                ErrorCode::SourceIntegrity,
+                "update Stop scope is missing",
+            ));
+        };
+        let resume_id = stop.args[eliot_core::UPDATE_STOP_RESUME_ARG]
+            .as_str()
+            .ok_or_else(|| Error::new(ErrorCode::SourceIntegrity, "update Resume id is missing"))?;
+        let mut changed = self.progress_receiver();
+        let readback_wait = Duration::from_secs(120);
+        let result = async {
+            if self
+                .inner
+                .store
+                .lock()
+                .await
+                .get_agent(agent)?
+                .and_then(|current| current.parent)
+                .is_some_and(|parent| held_parents.contains(&parent))
+            {
+                return Err(Error::new(
+                    ErrorCode::BadState,
+                    "the interrupted parent still needs recovery",
+                ));
+            }
+            let should_resume = tokio::time::timeout(readback_wait, async {
+                loop {
+                    let (current, receipt) = {
+                        let store = self.inner.store.lock().await;
+                        (store.get_agent(agent)?, store.get_command(&stop.id)?)
+                    };
+                    if current
+                        .is_none_or(|current| current.generation != generation || current.archived)
+                    {
+                        return Ok(false);
+                    }
+                    let receipt = receipt.ok_or_else(|| {
+                        Error::new(
+                            ErrorCode::NotFound,
+                            "original update Stop receipt is unavailable",
+                        )
+                    })?;
+                    match receipt.state {
+                        CommandState::Applied => return Ok(true),
+                        CommandState::Rejected | CommandState::Cancelled => return Ok(false),
+                        CommandState::Failed => {
+                            return Err(Error::new(
+                                ErrorCode::BadState,
+                                "original update Stop failed",
+                            ));
+                        }
+                        _ => changed.changed().await.map_err(|_| {
+                            Error::new(ErrorCode::Unavailable, "update Stop readback closed")
+                        })?,
+                    }
+                }
+            })
+            .await
+            .map_err(|_| {
+                Error::new(ErrorCode::Unknown, "the original update Stop is unresolved")
+            })??;
+            if !should_resume {
+                return Ok(());
+            }
+            tokio::time::timeout(readback_wait, async {
+                let mut receipt = self.inner.store.lock().await.get_command(resume_id)?;
+                // An older daemon may have admitted this ID with a text continuation.
+                if receipt.is_none() {
+                    let mut resume = SubmitCommand::new(resume_id, "resume");
+                    resume.target = Some(agent.to_owned());
+                    resume.expected_generation = Some(generation);
+                    resume.args = json!({(eliot_core::CONTINUE_FROM_STOP_ARG): stop.id});
+                    let params = serde_json::to_value(resume).map_err(|_| {
+                        Error::new(ErrorCode::Internal, "cannot encode update Resume")
+                    })?;
+                    let submitted =
+                        Box::pin(self.submit(&params, &Principal::Owner, "daemon.update_recovery"))
+                            .await;
+                    receipt = self.inner.store.lock().await.get_command(resume_id)?;
+                    if receipt.is_none() {
+                        submitted?;
+                    }
+                }
+                loop {
+                    let command = receipt.ok_or_else(|| {
+                        Error::new(ErrorCode::NotFound, "update Resume receipt is unavailable")
+                    })?;
+                    if command.verb != "resume"
+                        || command.principal != "owner"
+                        || command.target.as_deref() != Some(agent)
+                        || command.expected_generation != Some(generation)
+                    {
+                        return Err(Error::new(
+                            ErrorCode::SourceIntegrity,
+                            "update Resume receipt binding changed",
+                        ));
+                    }
+                    match command.state {
+                        CommandState::Applied => return Ok(()),
+                        state if state.is_terminal() => {
+                            return Err(Error::new(
+                                ErrorCode::ResumeRejected,
+                                "update Resume did not apply",
+                            ));
+                        }
+                        _ => changed.changed().await.map_err(|_| {
+                            Error::new(ErrorCode::Unavailable, "update Resume readback closed")
+                        })?,
+                    }
+                    receipt = self.inner.store.lock().await.get_command(resume_id)?;
+                }
+            })
+            .await
+            .map_err(|_| Error::new(ErrorCode::Unknown, "the update Resume is unresolved"))?
+        }
+        .await;
+        let error = match result {
+            Ok(()) => {
+                self.inner
+                    .store
+                    .lock()
+                    .await
+                    .sync_update_stop_wait(&stop.id, None, now_ms())?;
+                return Ok(None);
+            }
+            Err(error) => error,
+        };
+        let wait = eliot_core::api::OwnerWait {
+            reason: format!("Cancelled update could not restore {agent} generation {generation}"),
+            next_step: format!(
+                "Read the original Stop {} and its custody proof ({}) before continuing.",
+                stop.id,
+                error.code.as_str()
+            ),
+            next_at_ms: None,
+            owner_action: Some(format!(
+                "Run swarm cmd show {}. Preserve the original Runtime and its journal while the outcome is unknown. After Stop is proven, inspect Resume {resume_id} before resuming {agent}.",
+                stop.id
+            )),
+        };
+        self.inner
+            .store
+            .lock()
+            .await
+            .sync_update_stop_wait(&stop.id, Some(&wait), now_ms())?;
+        Ok(Some(agent.to_owned()))
     }
 
     async fn settle_run_worker_unknown(&self, run_id: &str, cause: &str) {
@@ -10500,6 +10586,17 @@ fn rule_principal(project: Option<&str>) -> String {
         || "owner".to_owned(),
         |project| format!("project:{project}"),
     )
+}
+
+fn task_launch_submit_result(receipt: eliot_core::api::TaskMutationResponse) -> Value {
+    json!(CommandSubmitResponse {
+        command_id: receipt.id.clone(),
+        agent: None,
+        generation: None,
+        state: CommandState::Applied,
+        outcome: Some(json!({ "task": receipt })),
+        linked_command: None,
+    })
 }
 
 fn submit_result(command: &Command, linked: Option<&Command>) -> CommandSubmitResponse {

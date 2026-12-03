@@ -8,7 +8,7 @@ use eliot_core::{Error, ErrorCode, Result};
 use eliot_store::{
     IntegrationOutcome, IntegrationPhase, IntegrationRebuildInput, SecretScanOutcome,
     SecretScanWork, TaskCheckStep, TaskExternalCiWork, TaskForgeIntent, TaskForgeOutcome,
-    TaskIntegrationStep, TaskPublicationCandidate,
+    TaskIntegrationStep, TaskPublicationCandidate, TaskPushAdmission, TaskPushTarget,
 };
 use std::{
     collections::{BTreeMap, HashMap},
@@ -485,6 +485,13 @@ impl Router {
         step: &TaskIntegrationStep,
         shutdown: watch::Receiver<bool>,
     ) -> Result<()> {
+        let refreshed = self
+            .inner
+            .store
+            .lock()
+            .await
+            .refresh_task_publication_gate(step, now_ms())?;
+        self.publish_locked(&refreshed);
         let new_oid = outgoing_oid(step)?;
         let ci_observed_at = match self
             .external_ci_preflight(step, new_oid, shutdown.clone())
@@ -534,17 +541,46 @@ impl Router {
                 .finish_publication(step, IntegrationOutcome::LeaseLost, Some(&before), true)
                 .await;
         }
+        let owner_mode = self
+            .inner
+            .store
+            .lock()
+            .await
+            .publication_owner_tree_required()?;
+        let origin_tree = if owner_mode {
+            match git.commit_tree_oid(&before).await {
+                Ok(tree) => Some(tree),
+                Err(error) => return self.defer_unsent_publication(step, error, &shutdown).await,
+            }
+        } else {
+            None
+        };
         let sender_boot = boot_id()?;
         let committed = self.inner.store.lock().await.begin_integration_push(
             &step.id,
-            (&step.transport, &before, git.hardened_receipt()),
+            TaskPushTarget {
+                transport: &step.transport,
+                old_oid: &before,
+                origin_tree: origin_tree.as_deref(),
+                hardened_receipt: git.hardened_receipt(),
+            },
             &scan,
             &sender_boot,
             ci_observed_at,
             now_ms(),
         );
-        if let Err(error) = committed {
-            return self.defer_unsent_publication(step, error, &shutdown).await;
+        match committed {
+            Ok(TaskPushAdmission::Sending(events)) => self.publish_locked(&events),
+            Ok(TaskPushAdmission::Waiting(events)) => {
+                self.publish_locked(&events);
+                return Ok(());
+            }
+            Ok(TaskPushAdmission::Settled(events)) => {
+                self.publish_locked(&events);
+                self.cleanup_publication_view(&step.id);
+                return Ok(());
+            }
+            Err(error) => return self.defer_unsent_publication(step, error, &shutdown).await,
         }
         let lease = IntegrationLease::for_task_step(&self.inner.store, &step.id);
         let reply = git
@@ -591,7 +627,7 @@ impl Router {
             None
         } else {
             let remaining = deadline.saturating_duration_since(Instant::now());
-            match crate::publication::task_github_repository(
+            match task_publication::task_github_repository(
                 &probe.github,
                 &step.transport.endpoint,
                 &step.transport.canonical_checkout,
@@ -616,7 +652,7 @@ impl Router {
             if remaining.is_zero() {
                 BTreeMap::new()
             } else {
-                crate::publication::read_task_external_ci(
+                task_publication::read_task_external_ci(
                     &probe.github,
                     new_oid,
                     &probe.requirements,
@@ -894,7 +930,7 @@ impl Router {
             Err(error) => return self.defer_unsent_publication(step, error, &shutdown).await,
         };
         let policy = self.secret_policy_snapshot();
-        let repository_id = match crate::publication::task_pr_repository(
+        let repository_id = match task_publication::task_pr_repository(
             &gh,
             &step.transport.endpoint,
             &step.transport.canonical_checkout,
@@ -922,7 +958,7 @@ impl Router {
             Ok(_) => return self.settle_forge(step, TaskForgeOutcome::Conflict).await,
             Err(_) => return self.settle_forge(step, TaskForgeOutcome::Unreadable).await,
         }
-        let preflight = crate::publication::read_task_pr(
+        let preflight = task_publication::read_task_pr(
             &gh,
             &intent,
             &step.transport.canonical_checkout,
@@ -934,12 +970,12 @@ impl Router {
             Ok(value) => value,
             Err(_) => return self.settle_forge(step, TaskForgeOutcome::Unreadable).await,
         };
-        if matches!(preflight, crate::publication::TaskPrRead::Match(_))
-            || matches!(preflight, crate::publication::TaskPrRead::Conflict)
+        if matches!(preflight, task_publication::TaskPrRead::Match(_))
+            || matches!(preflight, task_publication::TaskPrRead::Conflict)
             || matches!(
                 (&preflight, &intent.previous),
-                (crate::publication::TaskPrRead::Prior, None)
-                    | (crate::publication::TaskPrRead::Absent, Some(_))
+                (task_publication::TaskPrRead::Prior, None)
+                    | (task_publication::TaskPrRead::Absent, Some(_))
             )
         {
             return self.settle_forge(step, TaskForgeOutcome::Conflict).await;
@@ -965,7 +1001,7 @@ impl Router {
             .lock()
             .await
             .arm_task_integration_sender(&step.id)?;
-        let _ = crate::publication::send_task_pr(
+        let _ = task_publication::send_task_pr(
             &gh,
             &intent,
             &step.transport.canonical_checkout,
@@ -991,7 +1027,7 @@ impl Router {
     ) -> Result<()> {
         let current = self.inner.store.lock().await.integration_step(&step.id)?;
         let policy = self.secret_policy_snapshot();
-        let read = crate::publication::read_task_pr(
+        let read = task_publication::read_task_pr(
             gh,
             intent,
             &step.transport.canonical_checkout,
@@ -1000,18 +1036,18 @@ impl Router {
         )
         .await;
         let outcome = match read {
-            Ok(crate::publication::TaskPrRead::Match(receipt)) => {
+            Ok(task_publication::TaskPrRead::Match(receipt)) => {
                 TaskForgeOutcome::PrPublished(receipt)
             }
-            Ok(crate::publication::TaskPrRead::Conflict) => TaskForgeOutcome::Conflict,
-            Ok(crate::publication::TaskPrRead::Prior)
-            | Ok(crate::publication::TaskPrRead::Absent)
+            Ok(task_publication::TaskPrRead::Conflict) => TaskForgeOutcome::Conflict,
+            Ok(task_publication::TaskPrRead::Prior) | Ok(task_publication::TaskPrRead::Absent)
                 if !current.sender_started =>
             {
                 TaskForgeOutcome::NotSent
             }
-            Ok(crate::publication::TaskPrRead::Prior)
-            | Ok(crate::publication::TaskPrRead::Absent) => TaskForgeOutcome::Unknown,
+            Ok(task_publication::TaskPrRead::Prior) | Ok(task_publication::TaskPrRead::Absent) => {
+                TaskForgeOutcome::Unknown
+            }
             Err(_) => TaskForgeOutcome::Unreadable,
         };
         self.settle_forge(&current, outcome).await
@@ -1218,9 +1254,7 @@ impl Router {
         }
         let refresh = matches!(
             reason,
-            "integration_target_configuration"
-                | "integration_owner_gate"
-                | "integration_workflow_changed"
+            "integration_target_configuration" | "integration_workflow_changed"
         ) && location != Some("publication.target.ref");
         let events = if refresh {
             self.inner
@@ -1358,7 +1392,6 @@ fn publication_preflight_wait(error: &Error) -> bool {
 
 fn publication_wait_reason(error: &Error) -> &'static str {
     match error.failure_where.as_deref() {
-        Some("publication.admission.owner_gate") => "integration_owner_gate",
         Some("publication.admission.workflow") => "integration_workflow_changed",
         Some("publication.hardened.target") => "integration_hardened_target",
         Some("publication.hardened.forge_steps") => "integration_hardened_forge_steps",

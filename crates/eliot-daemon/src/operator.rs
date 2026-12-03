@@ -436,7 +436,6 @@ pub fn stand_copy_agents(stand: &Path, request: &AgentListRequest) -> Result<Age
         request.after.as_deref(),
         request.limit,
         crate::common::now_ms(),
-        &Default::default(),
     )?;
     let result = AgentListResponse {
         state_totals: page.state_totals,

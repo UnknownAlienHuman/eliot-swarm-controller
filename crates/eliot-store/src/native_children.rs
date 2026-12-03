@@ -1082,7 +1082,8 @@ fn require_parent(
         ));
     }
     if parent.id != producer.id {
-        let binding = registration_for_child(connection, producer, &parent)?;
+        let binding =
+            registration_for_child(connection, (&producer.id, producer.generation), &parent)?;
         require_child_identity(connection, &parent, &binding)?;
     }
     Ok(parent)
@@ -1090,7 +1091,7 @@ fn require_parent(
 
 fn registration_for_child(
     connection: &Connection,
-    producer: &Agent,
+    producer: (&str, i64),
     child: &Agent,
 ) -> Result<ChildRegistration> {
     let request: Option<String> = connection
@@ -1098,8 +1099,8 @@ fn registration_for_child(
             "SELECT request FROM native_child_registrations
          WHERE producer = ?1 AND producer_generation = ?2 AND child = ?3",
             params![
-                parse_agent_id(&producer.id)?,
-                producer.generation,
+                parse_agent_id(producer.0)?,
+                producer.1,
                 parse_agent_id(&child.id)?
             ],
             |row| row.get(0),
@@ -1113,6 +1114,30 @@ fn registration_for_child(
         )
     })?;
     decode_child_registration(&request)
+}
+
+/// Backup receipts can outlive the producer's live grant and open source.
+pub(super) fn require_retained_grant(
+    connection: &Connection,
+    producer: (&str, i64),
+    batch: &core::SourceBatch,
+) -> Result<()> {
+    let child = load_agent_by_num(connection, parse_agent_id(&batch.agent_id)?)?
+        .ok_or_else(|| Error::new(ErrorCode::NotFound, "retained native child was not found"))?;
+    let request = registration_for_child(connection, producer, &child)?;
+    if child.origin != core::AgentOrigin::Native
+        || !child.observe_only
+        || child.generation != batch.generation
+        || child.native_scope.as_deref() != Some(&request.native_scope)
+        || child.native_ref.as_deref() != Some(&request.native_ref)
+        || batch.source != INITIAL_SOURCE
+    {
+        return Err(Error::new(
+            ErrorCode::SourceIntegrity,
+            "retained native child source identity differs",
+        ));
+    }
+    Ok(())
 }
 
 fn require_child_identity(
@@ -1171,7 +1196,7 @@ pub(super) fn require_grant(
             "native child source generation changed",
         ));
     }
-    let request = registration_for_child(connection, &producer, child)?;
+    let request = registration_for_child(connection, (&producer.id, producer.generation), child)?;
     require_parent(connection, &producer, &request)?;
     require_child_identity(connection, child, &request)?;
     if source != INITIAL_SOURCE {

@@ -634,6 +634,8 @@ async fn bulk_decide_inbox(
     let request = OwnerBulkDecideRequest {
         id: mutation_id(id)?,
         items: refs,
+        decisions: Vec::new(),
+        readback: false,
     };
     request.validate().map_err(Failure::for_mutation)?;
     let response: OwnerBulkDecideResponse =
@@ -854,12 +856,22 @@ fn print_owner_inbox(response: &OwnerInboxResponse, json_output: bool) -> Result
                 outln!("  {detail}");
             }
             if let Some(envelope) = &item.envelope {
-                outln!("  Envelope {}", envelope.id);
-                outln!("  Next automatic step: {}", envelope.wait.next_step);
-                if let Some(at) = envelope.wait.next_at_ms {
+                let receipt = if envelope.seen { " (acknowledged)" } else { "" };
+                outln!("  Envelope {}{receipt}", envelope.id);
+                if !envelope.seen {
+                    outln!(
+                        "  Acknowledge: swarm inbox decide {}@{} acknowledge",
+                        item.cursor(),
+                        item.revision
+                    );
+                }
+            }
+            if let Some(wait) = item.owner_wait() {
+                outln!("  Next automatic step: {}", wait.next_step);
+                if let Some(at) = wait.next_at_ms {
                     outln!("  Due: {}", super::daemon::provider_timestamp(at));
                 }
-                if let Some(action) = &envelope.wait.owner_action {
+                if let Some(action) = &wait.owner_action {
                     outln!("  Owner action: {action}");
                 }
             }

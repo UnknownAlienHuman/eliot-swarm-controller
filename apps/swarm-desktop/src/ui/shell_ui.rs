@@ -23,6 +23,7 @@ pub(super) enum Main {
     Conversation,
     /// A project's page: its tasks, worktrees, check and automations.
     Project,
+    Task,
     /// The Owner inbox: what waits for the owner's decision.
     Inbox,
     /// The fleet: every Agent as a tree, with the summary and autonomy.
@@ -44,6 +45,7 @@ pub(super) enum Location {
     Agent(String),
     /// A project page, by its sidebar key.
     Project(String),
+    Task(String),
     /// Inbox, Agents or Automations.
     Place(page_ui::Place),
     Settings(settings_ui::Page),
@@ -185,6 +187,7 @@ pub(super) enum ShellMsg {
     Refreshed(Vec<ShellMsg>),
     /// An inbox read that replied with the sidebar's refresh.
     Inbox(super::inbox_ui::InboxMsg),
+    Task(super::task_ui::TaskMsg),
     /// A sidebar-search page (`agent.list` with `query`): its read epoch,
     /// the query it answers, whether it appends, and the page.
     SearchLoaded(u64, String, bool, Fallible<AgentPage>),
@@ -297,6 +300,7 @@ impl ShellMsg {
             Self::ProjectsPolled(read) => read.is_err(),
             Self::Inbox(InboxMsg::Status(read)) => read.is_err(),
             Self::Inbox(InboxMsg::Loaded(_, read)) => read.is_err(),
+            Self::Task(super::task_ui::TaskMsg::Loaded(_, read)) => read.is_err(),
             _ => false,
         }
     }
@@ -526,6 +530,8 @@ impl DesktopApp {
                         // read again from the daemon.
                         self.set_status("Swarm is running again.");
                         self.load_queue(context);
+                        self.resnapshot_task_surfaces(context);
+                        self.read_pending_decisions(context);
                         if self.chat.convo.is_some() {
                             self.start_snapshot(context);
                         }
@@ -570,6 +576,7 @@ impl DesktopApp {
                         self.load_projects(context);
                     }
                     self.load_agents(context, None);
+                    self.resnapshot_task_surfaces(context);
                 }
             }
             ShellMsg::QueueLoaded(read) => {
@@ -798,6 +805,7 @@ impl DesktopApp {
                 self.watch_list(delay, context);
             }
             ShellMsg::Inbox(msg) => self.inbox_update(msg, context),
+            ShellMsg::Task(msg) => self.task_update(msg, context),
             ShellMsg::AttentionReports(cursor, read) => {
                 self.monitor.sidebar_reading = false;
                 // An open panel's refresh owns the cursor meanwhile.
@@ -1287,6 +1295,9 @@ impl DesktopApp {
                 if self.main == Main::Project {
                     self.read_project(context);
                 }
+                if self.main == Main::Task && !self.task.reading {
+                    self.read_task_detail(context);
+                }
                 self.nav.batch = Some(Vec::new());
                 // While the Agents page shows, its fleet read (the Monitor's
                 // chain) feeds the sidebar's rows instead (`take_fleet_rows`),
@@ -1380,6 +1391,7 @@ impl DesktopApp {
         Some(match self.main {
             Main::Settings => Location::Settings(self.settings_page),
             Main::Project => Location::Project(self.project.key.clone()),
+            Main::Task => Location::Task(self.task.id.clone()),
             Main::Inbox => Location::Place(page_ui::Place::Inbox),
             Main::Agents => Location::Place(page_ui::Place::Agents),
             Main::Automations => Location::Place(page_ui::Place::Automations),
@@ -1509,6 +1521,7 @@ impl DesktopApp {
             Location::Project(key) => {
                 self.open_project(key, context);
             }
+            Location::Task(task) => self.visit_task(task.clone(), context),
             Location::Place(place) => self.open_place(*place, context),
             Location::Settings(page) => self.open_settings(Some(*page), context),
         }
@@ -2570,6 +2583,8 @@ impl DesktopApp {
             Some(dialog)
         } else if self.assignment.dialog.is_some() {
             self.assignment_dialog(context)
+        } else if let Some(dialog) = self.task_decision_dialog(context) {
+            Some(dialog)
         } else {
             Some(self.task_dialog(context))
         };

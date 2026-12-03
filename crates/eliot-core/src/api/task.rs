@@ -10,6 +10,7 @@ use std::collections::BTreeSet;
 pub const MAX_TASK_DEFINITION_BYTES: usize = crate::limits::MAX_FRAME_BYTES / 4;
 pub const MAX_TASK_LIST_ROWS: usize = 100;
 pub const MAX_TASK_DEFINITION_ITEMS: usize = 64;
+const MAX_TASK_TITLE_BYTES: usize = 160;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, JsonSchema, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -186,6 +187,296 @@ pub struct TaskCancelRequest {
     pub reason: String,
 }
 
+/// Owner request to pause one Task at the revision they reviewed.
+#[derive(Clone, Debug, PartialEq, Eq, JsonSchema, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct TaskStopRequest {
+    /// Caller-retained ULID for exact replay.
+    pub id: String,
+    pub task_id: String,
+    pub expected_rev: i64,
+    /// Human-readable pause reason, bounded to keep mutation records small.
+    #[schemars(length(min = 1, max = MAX_TASK_REASON_BYTES), extend("x-maxBytes" = MAX_TASK_REASON_BYTES))]
+    pub reason: String,
+}
+
+/// Owner request to remove the owner pause from one Task at the revision reviewed.
+#[derive(Clone, Debug, PartialEq, Eq, JsonSchema, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct TaskResumeRequest {
+    /// Caller-retained ULID for exact replay.
+    pub id: String,
+    pub task_id: String,
+    pub expected_rev: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, JsonSchema, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct TaskSteerRequest {
+    pub id: String,
+    pub task_id: String,
+    pub expected_rev: i64,
+    pub r#gen: i64,
+    pub attempt_id: String,
+    pub text: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, JsonSchema, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct TaskInterruptRequest {
+    pub id: String,
+    pub task_id: String,
+    pub expected_rev: i64,
+    pub r#gen: i64,
+    pub attempt_id: String,
+}
+
+impl TaskSteerRequest {
+    pub fn validate(&self) -> Result<()> {
+        validate_task_turn_scope(&self.scope())?;
+        validate_task_steer_text(&self.text)
+    }
+
+    pub fn validate_response(&self, reply: &TaskTurnControlReceipt) -> Result<()> {
+        if reply.scope != self.scope() {
+            return Err(invalid_reply());
+        }
+        reply.validate()
+    }
+
+    pub fn scope(&self) -> crate::CommandScope {
+        task_turn_scope(
+            &self.id,
+            &self.task_id,
+            self.expected_rev,
+            self.r#gen,
+            &self.attempt_id,
+        )
+    }
+}
+
+impl TaskInterruptRequest {
+    pub fn validate(&self) -> Result<()> {
+        validate_task_turn_scope(&self.scope())
+    }
+
+    pub fn validate_response(&self, reply: &TaskTurnControlReceipt) -> Result<()> {
+        if reply.scope != self.scope() {
+            return Err(invalid_reply());
+        }
+        reply.validate()
+    }
+
+    pub fn scope(&self) -> crate::CommandScope {
+        task_turn_scope(
+            &self.id,
+            &self.task_id,
+            self.expected_rev,
+            self.r#gen,
+            &self.attempt_id,
+        )
+    }
+}
+
+fn validate_task_turn_scope(scope: &crate::CommandScope) -> Result<()> {
+    validate_task_control_request(&scope.op_id, &scope.task, scope.rev)?;
+    validate_ulid(&scope.attempt_id)?;
+    scope.validate()
+}
+
+fn validate_task_steer_text(text: &str) -> Result<()> {
+    if !valid_text(text) || text.len() > crate::limits::MAX_TEXT_BYTES {
+        return Err(Error::invalid_field("text", "nonblank bounded steer text"));
+    }
+    Ok(())
+}
+
+fn task_turn_scope(
+    id: &str,
+    task_id: &str,
+    rev: i64,
+    generation: i64,
+    attempt_id: &str,
+) -> crate::CommandScope {
+    crate::CommandScope {
+        op_id: id.to_owned(),
+        task: task_id.to_owned(),
+        rev,
+        r#gen: generation,
+        attempt_id: attempt_id.to_owned(),
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, JsonSchema, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct TaskTurnControlGetRequest {
+    pub task_id: String,
+    pub op_id: String,
+}
+
+impl TaskTurnControlGetRequest {
+    pub fn validate(&self) -> Result<()> {
+        validate_ulid(&self.task_id)?;
+        validate_ulid(&self.op_id)
+    }
+
+    pub fn validate_response(&self, reply: &TaskTurnControlReceipt) -> Result<()> {
+        if reply.scope.task != self.task_id || reply.scope.op_id != self.op_id {
+            return Err(invalid_reply());
+        }
+        reply.validate()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, JsonSchema, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskTurnControlState {
+    Applied,
+    Refused,
+    Unsupported,
+    Unknown,
+}
+
+/// The original operation and captured turn stay addressable after the Task moves on.
+#[derive(Clone, Debug, PartialEq, Eq, JsonSchema, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct TaskTurnControlReceipt {
+    pub scope: crate::CommandScope,
+    pub turn_id: String,
+    pub state: TaskTurnControlState,
+    pub terminal_outcome: Option<crate::TurnOutcome>,
+}
+
+impl TaskTurnControlReceipt {
+    fn validate(&self) -> Result<()> {
+        validate_task_turn_scope(&self.scope)?;
+        validate_native_turn_id(&self.turn_id)
+    }
+
+    pub fn native_id(&self) -> String {
+        format!("task-turn-control:{}", self.scope.op_id)
+    }
+
+    pub fn source_data(&self) -> Result<serde_json::Value> {
+        let receipt = serde_json::to_value(self)
+            .map_err(|_| Error::new(ErrorCode::Internal, "Task turn receipt encoding failed"))?;
+        Ok(serde_json::json!({"code": "task_turn_control_receipt", "receipt": receipt}))
+    }
+}
+
+/// Runtime-only command. The daemon captures the native turn in Store before dispatch.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct TaskTurnCommand {
+    pub scope: crate::CommandScope,
+    pub runtime_id: String,
+    pub turn_id: String,
+    pub action: TaskTurnAction,
+}
+
+impl TaskTurnCommand {
+    pub fn validate(&self) -> Result<()> {
+        validate_task_turn_scope(&self.scope)?;
+        validate_ulid(&self.runtime_id)?;
+        validate_native_turn_id(&self.turn_id)?;
+        if let TaskTurnAction::Steer { text } = &self.action {
+            validate_task_steer_text(text)?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum TaskTurnAction {
+    Steer { text: String },
+    Interrupt,
+}
+
+fn validate_native_turn_id(turn_id: &str) -> Result<()> {
+    if !valid_text(turn_id)
+        || turn_id.len() > crate::limits::MAX_COMMAND_ID_BYTES
+        || turn_id.chars().any(char::is_control)
+    {
+        return Err(Error::invalid_field(
+            "turn_id",
+            "bounded native turn identity",
+        ));
+    }
+    Ok(())
+}
+
+/// Readback for a Task owner control, including admission queued behind integration.
+#[derive(Clone, Debug, PartialEq, Eq, JsonSchema, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct TaskControlResponse {
+    pub id: String,
+    pub task_id: String,
+    pub rev: i64,
+    pub status: TaskStatus,
+    pub held_reason: Option<String>,
+    /// True while an admitted control waits for the current integration to settle.
+    pub pending: bool,
+}
+
+fn validate_task_control_request(id: &str, task_id: &str, expected_rev: i64) -> Result<()> {
+    validate_ulid(id)?;
+    validate_ulid(task_id)?;
+    if expected_rev < 1 {
+        return Err(Error::invalid_field(
+            "expected_rev",
+            "positive Task revision",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_task_control_response(
+    id: &str,
+    task_id: &str,
+    expected_rev: i64,
+    reply: &TaskControlResponse,
+) -> Result<()> {
+    if reply.id != id
+        || reply.task_id != task_id
+        || reply.rev < expected_rev
+        || reply
+            .held_reason
+            .as_deref()
+            .is_some_and(|reason| !valid_text(reason))
+    {
+        return Err(invalid_reply());
+    }
+    Ok(())
+}
+
+impl TaskStopRequest {
+    pub fn validate(&self) -> Result<()> {
+        validate_task_control_request(&self.id, &self.task_id, self.expected_rev)?;
+        if !valid_text(&self.reason) || self.reason.len() > MAX_TASK_REASON_BYTES {
+            return Err(Error::invalid_field(
+                "reason",
+                "nonblank pause reason up to 4096 UTF-8 bytes",
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn validate_response(&self, reply: &TaskControlResponse) -> Result<()> {
+        validate_task_control_response(&self.id, &self.task_id, self.expected_rev, reply)
+    }
+}
+
+impl TaskResumeRequest {
+    pub fn validate(&self) -> Result<()> {
+        validate_task_control_request(&self.id, &self.task_id, self.expected_rev)
+    }
+
+    pub fn validate_response(&self, reply: &TaskControlResponse) -> Result<()> {
+        validate_task_control_response(&self.id, &self.task_id, self.expected_rev, reply)
+    }
+}
+
 /// Owner confirmation that the recorded Task infrastructure failure was repaired.
 #[derive(Clone, Debug, PartialEq, Eq, JsonSchema, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -233,6 +524,203 @@ pub struct TaskBudgetApproveRequest {
     pub expected_rev: i64,
     #[schemars(length(min = 1, max = MAX_TASK_GATE_ID_BYTES), extend("x-maxBytes" = MAX_TASK_GATE_ID_BYTES))]
     pub gate_id: String,
+}
+
+/// Read the current owner Gate by its Task.
+#[derive(Clone, Debug, PartialEq, Eq, JsonSchema, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct TaskGateGetRequest {
+    pub task_id: String,
+}
+
+#[derive(Clone, Debug, PartialEq, JsonSchema, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct TaskGateGetResponse {
+    pub gate: Option<TaskGateView>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, JsonSchema, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskGateState {
+    Open,
+    Approved,
+}
+
+#[derive(Clone, Debug, PartialEq, JsonSchema, Deserialize, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum TaskGateSubject {
+    Merge {
+        step_id: String,
+        base: String,
+        tree: String,
+        candidate: String,
+        outgoing: String,
+        registration_rev: i64,
+    },
+    AcceptReview {
+        result: TaskVerdictSubject,
+        verdict_id: Option<String>,
+    },
+    AnalysisVerdict {
+        subject: TaskVerdictSubject,
+        verdict_id: String,
+        verdict: TaskVerdictDecision,
+        analyst_attempt_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        plan_pending_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        split_plan: Option<TaskPlanBody>,
+    },
+    Dependency {
+        edit_id: String,
+        definition_digest: String,
+        depends: Vec<String>,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, JsonSchema, Deserialize, Serialize)]
+pub struct TaskGateView {
+    pub id: String,
+    pub task_id: String,
+    pub rev: i64,
+    pub r#gen: i64,
+    pub workflow_rev: i64,
+    pub policy_rev: i64,
+    pub subject: TaskGateSubject,
+    pub state: TaskGateState,
+}
+
+impl TaskGateGetRequest {
+    pub fn validate(&self) -> Result<()> {
+        validate_ulid(&self.task_id)
+    }
+
+    pub fn validate_response(&self, reply: &TaskGateGetResponse) -> Result<()> {
+        if let Some(gate) = &reply.gate
+            && (gate.task_id != self.task_id
+                || validate_ulid(&gate.id).is_err()
+                || gate.rev < 1
+                || gate.r#gen < 0
+                || gate.workflow_rev < 0
+                || gate.policy_rev < 0
+                || !gate.valid_subject())
+        {
+            return Err(invalid_reply());
+        }
+        Ok(())
+    }
+}
+
+impl TaskGateView {
+    fn valid_subject(&self) -> bool {
+        let coordinates = (self.task_id.as_str(), self.rev, self.r#gen);
+        match &self.subject {
+            TaskGateSubject::Merge {
+                step_id,
+                base,
+                tree,
+                candidate,
+                outgoing,
+                registration_rev,
+            } => {
+                self.r#gen > 0
+                    && validate_ulid(step_id).is_ok()
+                    && *registration_rev >= 0
+                    && [base, tree, candidate, outgoing]
+                        .into_iter()
+                        .all(|oid| super::is_git_oid(oid))
+            }
+            TaskGateSubject::AcceptReview { result, verdict_id } => {
+                result.coordinates() == coordinates
+                    && !matches!(result, TaskVerdictSubject::Analysis { .. })
+                    && verdict_id
+                        .as_ref()
+                        .is_none_or(|id| validate_ulid(id).is_ok())
+            }
+            TaskGateSubject::AnalysisVerdict {
+                subject,
+                verdict_id,
+                verdict,
+                analyst_attempt_id,
+                plan_pending_id,
+                split_plan,
+            } => {
+                self.r#gen > 0
+                    && subject.coordinates() == coordinates
+                    && matches!(subject, TaskVerdictSubject::Analysis { packet_digest, .. } if valid_digest(packet_digest))
+                    && validate_ulid(verdict_id).is_ok()
+                    && validate_ulid(analyst_attempt_id).is_ok()
+                    && plan_pending_id.is_some() == split_plan.is_some()
+                    && (split_plan.is_none() || *verdict == TaskVerdictDecision::Split)
+                    && plan_pending_id
+                        .as_ref()
+                        .is_none_or(|id| validate_ulid(id).is_ok())
+                    && split_plan
+                        .as_ref()
+                        .is_none_or(|plan| plan.validate(&self.task_id).is_ok())
+            }
+            TaskGateSubject::Dependency {
+                edit_id,
+                definition_digest,
+                depends,
+            } => {
+                edit_id == &self.id
+                    && valid_digest(definition_digest)
+                    && depends.iter().all(|id| validate_ulid(id).is_ok())
+            }
+        }
+    }
+}
+
+/// Approve a current Gate, or reject it with a nonblank reason.
+#[derive(Clone, Debug, PartialEq, Eq, JsonSchema, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct TaskGateDecisionRequest {
+    /// Caller-retained ULID for exact replay.
+    pub id: String,
+    pub task_id: String,
+    pub expected_rev: i64,
+    pub gate_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(length(min = 1, max = MAX_TASK_REASON_BYTES), extend("x-maxBytes" = MAX_TASK_REASON_BYTES))]
+    pub reject: Option<String>,
+}
+
+impl TaskGateDecisionRequest {
+    pub fn validate(&self) -> Result<()> {
+        validate_ulid(&self.id)?;
+        validate_ulid(&self.task_id)?;
+        validate_ulid(&self.gate_id)?;
+        if self.expected_rev < 1 {
+            return Err(Error::invalid_field(
+                "expected_rev",
+                "positive Task revision",
+            ));
+        }
+        if self
+            .reject
+            .as_ref()
+            .is_some_and(|reason| !valid_text(reason) || reason.len() > MAX_TASK_REASON_BYTES)
+        {
+            return Err(Error::invalid_field(
+                "reject",
+                "nonblank rejection reason up to 4096 UTF-8 bytes",
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn validate_response(&self, reply: &TaskMutationResponse) -> Result<()> {
+        if reply.id != self.id
+            || reply.task_id != self.task_id
+            || (reply.rev != self.expected_rev
+                && (self.reject.is_some() || self.expected_rev.checked_add(1) != Some(reply.rev)))
+            || validate_ulid(&reply.budget_root_id).is_err()
+        {
+            return Err(invalid_reply());
+        }
+        Ok(())
+    }
 }
 
 /// Current durable budget state for one Task.
@@ -349,7 +837,7 @@ impl TaskVerdictSubject {
 
 /// Authenticated reviewer/analyst submission.  `author_attempt_id` is never
 /// accepted from the wire: the daemon obtains it from the Attempt principal.
-#[derive(Clone, Debug, PartialEq, Eq, JsonSchema, Deserialize, Serialize)]
+#[derive(Clone, Debug, PartialEq, JsonSchema, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct TaskVerdictRequest {
     pub id: String,
@@ -360,6 +848,19 @@ pub struct TaskVerdictRequest {
     pub note: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub evidence: Option<String>,
+    /// Required for an analyst split. Uses the same child array as task.plan.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_split_plan"
+    )]
+    pub split_plan: Option<TaskPlanBody>,
+}
+
+fn deserialize_split_plan<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<TaskPlanBody>, D::Error> {
+    TaskPlanBody::deserialize(deserializer).map(Some)
 }
 
 impl TaskVerdictRequest {
@@ -462,6 +963,16 @@ impl TaskVerdictRequest {
                 "decision is valid for kind",
             ));
         }
+        match (&self.split_plan, self.verdict) {
+            (Some(plan), TaskVerdictDecision::Split) => plan.validate(task_id)?,
+            (None, TaskVerdictDecision::Split) | (Some(_), _) => {
+                return Err(Error::invalid_field(
+                    "split_plan",
+                    "required only for analysis/split",
+                ));
+            }
+            (None, _) => {}
+        }
         for (field, value) in [
             ("note", self.note.as_deref()),
             ("evidence", self.evidence.as_deref()),
@@ -554,6 +1065,11 @@ pub enum TaskPlanChild {
     },
 }
 
+/// Complete next child set shared by a manager plan and an analyst split.
+#[derive(Clone, Debug, PartialEq, JsonSchema, Deserialize, Serialize)]
+#[serde(transparent)]
+pub struct TaskPlanBody(pub Vec<TaskPlanChild>);
+
 #[derive(Clone, Debug, PartialEq, JsonSchema, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct TaskPlanRequest {
@@ -562,7 +1078,7 @@ pub struct TaskPlanRequest {
     pub rev: i64,
     pub r#gen: i64,
     pub attempt_id: String,
-    pub full_next_child_set: Vec<TaskPlanChild>,
+    pub full_next_child_set: TaskPlanBody,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, JsonSchema, Deserialize, Serialize)]
@@ -587,25 +1103,16 @@ pub struct TaskPlanResponse {
     pub reason: Option<String>,
 }
 
-impl TaskPlanRequest {
-    pub fn validate(&self) -> Result<()> {
-        for id in [&self.id, &self.task_id, &self.attempt_id] {
-            validate_ulid(id)?;
-        }
-        if self.rev < 1 || self.r#gen < 0 {
-            return Err(Error::invalid_field(
-                "scope",
-                "Task revision and generation",
-            ));
-        }
-        if !(1..=MAX_TASK_PLAN_CHILDREN).contains(&self.full_next_child_set.len()) {
+impl TaskPlanBody {
+    fn validate(&self, parent_id: &str) -> Result<()> {
+        if !(1..=MAX_TASK_PLAN_CHILDREN).contains(&self.0.len()) {
             return Err(Error::invalid_field(
                 "full_next_child_set",
                 "one to ten children",
             ));
         }
         let mut retained = BTreeSet::new();
-        for child in &self.full_next_child_set {
+        for child in &self.0 {
             let (criteria, allocation) = match child {
                 TaskPlanChild::Retained {
                     task_id,
@@ -614,7 +1121,7 @@ impl TaskPlanRequest {
                     allocation,
                 } => {
                     validate_ulid(task_id)?;
-                    if task_id == &self.task_id || *expected_rev < 1 || !retained.insert(task_id) {
+                    if task_id == parent_id || *expected_rev < 1 || !retained.insert(task_id) {
                         return Err(Error::invalid_field(
                             "full_next_child_set",
                             "unique retained children at positive revisions",
@@ -651,16 +1158,36 @@ impl TaskPlanRequest {
                 ));
             }
         }
-        let size = serde_json::to_vec(self)
-            .map_err(|_| Error::new(ErrorCode::Internal, "Task plan encoding failed"))?
-            .len();
-        if size > MAX_TASK_DEFINITION_BYTES {
-            return Err(Error::new(
-                ErrorCode::FrameTooLarge,
-                "Task plan exceeds the byte limit",
+        validate_task_plan_size(self)
+    }
+}
+
+fn validate_task_plan_size(plan: &impl Serialize) -> Result<()> {
+    let size = serde_json::to_vec(plan)
+        .map_err(|_| Error::new(ErrorCode::Internal, "Task plan encoding failed"))?
+        .len();
+    if size > MAX_TASK_DEFINITION_BYTES {
+        return Err(Error::new(
+            ErrorCode::FrameTooLarge,
+            "Task plan exceeds the byte limit",
+        ));
+    }
+    Ok(())
+}
+
+impl TaskPlanRequest {
+    pub fn validate(&self) -> Result<()> {
+        for id in [&self.id, &self.task_id, &self.attempt_id] {
+            validate_ulid(id)?;
+        }
+        if self.rev < 1 || self.r#gen < 0 {
+            return Err(Error::invalid_field(
+                "scope",
+                "Task revision and generation",
             ));
         }
-        Ok(())
+        self.full_next_child_set.validate(&self.task_id)?;
+        validate_task_plan_size(self)
     }
 
     pub fn validate_response(&self, reply: &TaskPlanResponse) -> Result<()> {
@@ -671,7 +1198,7 @@ impl TaskPlanRequest {
             TaskPlanStatus::AppliedRevision => {
                 reply.rev.is_some()
                     && reply.rev == self.rev.checked_add(1)
-                    && reply.child_ids.len() == self.full_next_child_set.len()
+                    && reply.child_ids.len() == self.full_next_child_set.0.len()
                     && reply.child_ids.iter().collect::<BTreeSet<_>>().len()
                         == reply.child_ids.len()
                     && reply.child_ids.iter().all(|id| validate_ulid(id).is_ok())
@@ -698,6 +1225,7 @@ impl TaskPlanRequest {
 pub enum TaskEditDisposition {
     AppliedRevision,
     AcceptedPending,
+    Rejected,
     FollowUpTaskId(String),
     SuppressedByCancel,
 }
@@ -784,13 +1312,24 @@ impl TaskEditRequest {
             }
             Some(TaskEditDisposition::AcceptedPending) => {
                 if reply.rev != self.expected_rev
-                    || !matches!(reply.status, TaskStatus::Integrating | TaskStatus::Held)
-                    || reply.plan_ready
+                    || !matches!(
+                        reply.status,
+                        TaskStatus::Ready
+                            | TaskStatus::Claimed
+                            | TaskStatus::Running
+                            | TaskStatus::Integrating
+                            | TaskStatus::Held
+                    )
                     || reply
                         .held_reason
                         .as_deref()
                         .is_some_and(|reason| !valid_text(reason))
                 {
+                    return Err(invalid_reply());
+                }
+            }
+            Some(TaskEditDisposition::Rejected) => {
+                if reply.rev != self.expected_rev {
                     return Err(invalid_reply());
                 }
             }
@@ -884,6 +1423,9 @@ pub struct TaskListRequest {
     pub limit: usize,
     #[serde(default)]
     pub after: Option<String>,
+    /// Limit the page to this registered Project and include Task titles.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
 }
 
 const fn default_list_limit() -> usize {
@@ -907,6 +1449,8 @@ pub struct TaskSummary {
     pub plan_ready: bool,
     pub exported_rev: Option<i64>,
     pub export_blocked_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, JsonSchema, Deserialize, Serialize)]
@@ -917,6 +1461,14 @@ pub struct TaskListResponse {
 }
 
 impl TaskSummary {
+    pub fn set_title(&mut self, goal: &str, policy: &crate::SecretPolicy) {
+        let title = policy.redact_bounded(goal, MAX_TASK_TITLE_BYTES);
+        self.title = title
+            .lines()
+            .find(|line| !line.trim().is_empty())
+            .map(|line| line.trim().to_owned());
+    }
+
     fn validate(&self) -> Result<()> {
         if validate_ulid(&self.task_id).is_err()
             || (!self.project_id.is_empty()
@@ -928,6 +1480,10 @@ impl TaskSummary {
             || self
                 .exported_rev
                 .is_some_and(|rev| rev < 1 || rev > self.rev)
+            || self
+                .title
+                .as_ref()
+                .is_some_and(|title| !valid_text(title) || title.len() > MAX_TASK_TITLE_BYTES)
         {
             return Err(invalid_reply());
         }
@@ -946,11 +1502,25 @@ impl TaskListRequest {
         if let Some(after) = &self.after {
             validate_ulid(after)?;
         }
+        if self
+            .project_id
+            .as_ref()
+            .is_some_and(|project| !valid_text(project) || project.len() > 256)
+        {
+            return Err(Error::invalid_field(
+                "project_id",
+                "nonblank registered Project ID",
+            ));
+        }
         Ok(())
     }
 
     pub fn validate_response(&self, reply: &TaskListResponse) -> Result<()> {
         if reply.tasks.len() > self.limit
+            || self
+                .project_id
+                .as_ref()
+                .is_some_and(|project| reply.tasks.iter().any(|task| &task.project_id != project))
             || !reply
                 .tasks
                 .windows(2)
@@ -1004,7 +1574,7 @@ fn valid_digest(digest: &str) -> bool {
             .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, JsonSchema, Deserialize, Serialize)]
+#[derive(Clone, Debug, PartialEq, JsonSchema, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct TaskGetResponse {
     pub task: TaskSummary,
@@ -1012,11 +1582,57 @@ pub struct TaskGetResponse {
     pub attempt: Option<crate::TaskAttempt>,
     #[serde(default)]
     pub claim_blocker: Option<crate::ClaimBlocker>,
+    /// Included only for the `detail` section.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<TaskDetailState>,
     pub section: String,
     pub content_digest: String,
     pub offset: usize,
     pub text: String,
     pub next_offset: Option<usize>,
+}
+
+#[derive(Clone, Debug, PartialEq, JsonSchema, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct TaskDetailState {
+    pub budget: TaskBudgetView,
+    pub gate: Option<TaskGateView>,
+    pub stop: Option<TaskStopView>,
+    pub wait: Option<super::OwnerWait>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub decisions: Vec<TaskDecisionGroup>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edit_goal: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, JsonSchema, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct TaskDecisionGroup {
+    pub item: super::OwnerInboxItemRef,
+    pub choices: Vec<super::OwnerAction>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, JsonSchema, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskStopStatus {
+    Planned,
+    Sending,
+    Unknown,
+    Applied,
+    Refused,
+    ConfirmedAbsent,
+    Superseded,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, JsonSchema, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct TaskStopView {
+    pub scope: crate::CommandScope,
+    pub status: TaskStopStatus,
+    pub reason: Option<String>,
+    pub proof_at_ms: Option<i64>,
 }
 
 /// Provenance for a report result.
@@ -1113,6 +1729,7 @@ impl TaskGetRequest {
         if !(matches!(
             self.section.as_str(),
             "task.md"
+                | "detail"
                 | "definition"
                 | "request"
                 | "goal"
@@ -1143,6 +1760,41 @@ impl TaskGetRequest {
 
     pub fn validate_response(&self, reply: &TaskGetResponse) -> Result<()> {
         reply.task.validate()?;
+        if (self.section == "detail") != reply.detail.is_some() {
+            return Err(invalid_reply());
+        }
+        if let Some(detail) = &reply.detail {
+            TaskBudgetGetRequest {
+                task_id: self.task_id.clone(),
+            }
+            .validate_response(&detail.budget)?;
+            TaskGateGetRequest {
+                task_id: self.task_id.clone(),
+            }
+            .validate_response(&TaskGateGetResponse {
+                gate: detail.gate.clone(),
+            })?;
+            if detail.budget.rev != reply.task.rev
+                || detail.budget.status != reply.task.status
+                || detail.gate.as_ref().is_some_and(|gate| {
+                    gate.rev != reply.task.rev || gate.r#gen != reply.task.r#gen
+                })
+                || detail.stop.as_ref().is_some_and(|stop| {
+                    stop.scope.validate().is_err()
+                        || stop.scope.task != self.task_id
+                        || stop.scope.rev > reply.task.rev
+                        || reply.attempt.as_ref().map_or(
+                            stop.scope.r#gen != reply.task.r#gen,
+                            |attempt| {
+                                stop.scope.attempt_id != attempt.id
+                                    || stop.scope.r#gen != attempt.r#gen
+                            },
+                        )
+                })
+            {
+                return Err(invalid_reply());
+            }
+        }
         if reply.task.task_id != self.task_id
             || reply
                 .attempt

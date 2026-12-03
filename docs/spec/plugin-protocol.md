@@ -186,7 +186,7 @@ An initial plugin may declare:
 The [`PluginManifest`](../../crates/eliot-plugin/src/protocol.rs) DTO owns the manifest
 field catalog. Its version identifies the adapter package. Swarm reads the installed
 vendor version through install discovery and reports it with the last check for that
-version in [`harness.doctor`](monitoring.md#heavy-work-session-growth-and-harness-checks).
+version in [`harness.doctor`](monitoring.md#heavy-work-and-harness-checks).
 A newly observed installation is eligible for explicit launches and reports
 `not_checked` until qualified. The separate automatic-routing policy can defer a
 route after a failed check.

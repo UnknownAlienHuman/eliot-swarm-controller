@@ -10,7 +10,6 @@ use eliot_core::{
         OwnerBulkDecisionApplied, OwnerBulkDecisionFailed, OwnerBulkDecisionSkipped,
         OwnerDecideRequest, OwnerDecideResponse, OwnerInboxItemRef,
     },
-    classify_dispatched_error,
 };
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -33,110 +32,147 @@ impl Router {
         let request: OwnerBulkDecideRequest = params.decode()?;
         request.validate()?;
 
-        // Bind the ordered snapshot before the first item can have an effect.
-        // The compact record result is an envelope marker; per-item owner.decide
-        // receipts retain the original inner mutation IDs for exact replay.
-        let semantic_payload = json!({"items": &request.items});
-        self.inner.store.lock().await.record_write(
-            &request.id,
-            "owner",
-            "owner.decide.bulk",
-            &semantic_payload,
-            &json!({"bound": true}),
-            super::now_ms(),
-        )?;
-
+        let explicit = !request.decisions.is_empty();
+        let semantic_payload = if explicit {
+            json!({"decisions": &request.decisions})
+        } else {
+            json!({"items": &request.items})
+        };
+        // Bind the ordered snapshot before the first action can have an effect.
+        let bound = {
+            let mut store = self.inner.store.lock().await;
+            if request.readback {
+                store.owner_decision_batch_bound(&request.id, &semantic_payload)?
+            } else {
+                store.record_write(
+                    &request.id,
+                    "owner",
+                    "owner.decide.bulk",
+                    &semantic_payload,
+                    &json!({"bound": true}),
+                    super::now_ms(),
+                )?;
+                true
+            }
+        };
+        let decisions = if explicit {
+            request.decisions
+        } else {
+            request
+                .items
+                .into_iter()
+                .map(|item| {
+                    Ok(OwnerDecideRequest {
+                        id: per_item_mutation_id(&request.id, &item)?,
+                        item,
+                        choice: "recommended".to_owned(),
+                        args: None,
+                    })
+                })
+                .collect::<Result<Vec<_>>>()?
+        };
         let mut result = OwnerBulkDecideResponse::default();
-        for item in request.items {
-            let mutation_id = per_item_mutation_id(&request.id, &item)?;
-            let decision = OwnerDecideRequest {
-                id: mutation_id.clone(),
-                item: item.clone(),
-                choice: "recommended".to_owned(),
-                args: None,
+        for decision in decisions {
+            let item = decision.item.clone();
+            let mutation_id = decision.id.clone();
+            let response = if request.readback {
+                let receipt = if bound {
+                    self.inner.store.lock().await.read_owner_decision(&decision)
+                } else {
+                    Ok(None)
+                };
+                receipt.and_then(|value| {
+                    value.ok_or_else(|| {
+                        Error::new(
+                            ErrorCode::AdmissionUnknown,
+                            "Retained decision receipt is unavailable.",
+                        )
+                    })
+                })
+            } else {
+                let params = serde_json::to_value(&decision).map_err(|_| {
+                    Error::new(ErrorCode::Internal, "owner decision could not be encoded")
+                })?;
+                self.owner_decide(RpcParams::new(&params), principal, context)
+                    .await
+                    .map(RpcReply::into_value)
             };
-            let decision_params = serde_json::to_value(decision).map_err(|_| {
-                Error::new(ErrorCode::Internal, "owner decision could not be encoded")
-            })?;
-            match self
-                .owner_decide(RpcParams::new(&decision_params), principal, context)
-                .await
-            {
-                Ok(value) => {
-                    match serde_json::from_value::<OwnerDecideResponse>(value.into_value()) {
-                        Ok(response) if !response.snoozed => {
-                            let submit_ack = response.result.as_ref().and_then(|value| {
-                                serde_json::from_value::<CommandSubmitResponse>(value.clone()).ok()
-                            });
-                            match submit_ack.map(|ack| ack.state) {
-                                Some(CommandState::Rejected) => {
-                                    result.failed.push(OwnerBulkDecisionFailed {
-                                        item,
-                                        mutation_id,
-                                        code: "command_rejected".to_owned(),
-                                        message: "recommended command submission was rejected"
-                                            .to_owned(),
-                                        uncertain: false,
-                                    });
-                                }
-                                Some(CommandState::Failed) => {
-                                    result.failed.push(OwnerBulkDecisionFailed {
-                                        item,
-                                        mutation_id,
-                                        code: "command_failed".to_owned(),
-                                        message: "recommended command execution failed".to_owned(),
-                                        uncertain: false,
-                                    });
-                                }
-                                Some(CommandState::Cancelled) => {
-                                    result.failed.push(OwnerBulkDecisionFailed {
-                                        item,
-                                        mutation_id,
-                                        code: "command_cancelled".to_owned(),
-                                        message: "recommended command was cancelled".to_owned(),
-                                        uncertain: false,
-                                    });
-                                }
-                                Some(CommandState::Unknown) => {
-                                    result.failed.push(OwnerBulkDecisionFailed {
-                                        item,
-                                        mutation_id,
-                                        code: "unknown".to_owned(),
-                                        message:
-                                            "recommended command submission has an unknown outcome"
-                                                .to_owned(),
-                                        uncertain: true,
-                                    });
-                                }
-                                Some(state) => result.applied.push(OwnerBulkDecisionApplied {
+            match response {
+                Ok(value) => match serde_json::from_value::<OwnerDecideResponse>(value) {
+                    Ok(response) => {
+                        let submit_ack = response.result.as_ref().and_then(|value| {
+                            serde_json::from_value::<CommandSubmitResponse>(value.clone()).ok()
+                        });
+                        let pending = response.result.as_ref().is_some_and(|value| {
+                            value["pending"].as_bool() == Some(true)
+                                || value["edit_disposition"].as_str() == Some("accepted_pending")
+                                || (decision.choice == "cancel_task"
+                                    && value["status"].as_str().is_some()
+                                    && value["status"].as_str() != Some("cancelled")
+                                    && !request.readback)
+                        });
+                        match submit_ack.map(|ack| ack.state) {
+                            Some(CommandState::Rejected) => {
+                                result.failed.push(OwnerBulkDecisionFailed {
                                     item,
                                     mutation_id,
-                                    outcome: command_state_name(state).to_owned(),
-                                }),
-                                None => result.applied.push(OwnerBulkDecisionApplied {
-                                    item,
-                                    mutation_id,
-                                    outcome: "applied".to_owned(),
-                                }),
+                                    code: "command_rejected".to_owned(),
+                                    message: "recommended command submission was rejected"
+                                        .to_owned(),
+                                    uncertain: false,
+                                });
                             }
+                            Some(CommandState::Failed) => {
+                                result.failed.push(OwnerBulkDecisionFailed {
+                                    item,
+                                    mutation_id,
+                                    code: "command_failed".to_owned(),
+                                    message: "recommended command execution failed".to_owned(),
+                                    uncertain: false,
+                                });
+                            }
+                            Some(CommandState::Cancelled) => {
+                                result.failed.push(OwnerBulkDecisionFailed {
+                                    item,
+                                    mutation_id,
+                                    code: "command_cancelled".to_owned(),
+                                    message: "recommended command was cancelled".to_owned(),
+                                    uncertain: false,
+                                });
+                            }
+                            Some(CommandState::Unknown) => {
+                                result.failed.push(OwnerBulkDecisionFailed {
+                                    item,
+                                    mutation_id,
+                                    code: "unknown".to_owned(),
+                                    message:
+                                        "recommended command submission has an unknown outcome"
+                                            .to_owned(),
+                                    uncertain: true,
+                                });
+                            }
+                            Some(state) => result.applied.push(OwnerBulkDecisionApplied {
+                                item,
+                                mutation_id,
+                                outcome: command_state_name(state).to_owned(),
+                                pending: !state.is_terminal(),
+                            }),
+                            None => result.applied.push(OwnerBulkDecisionApplied {
+                                item,
+                                mutation_id,
+                                outcome: decision_outcome(&response, pending).to_owned(),
+                                pending,
+                            }),
                         }
-                        Ok(_) => result.failed.push(OwnerBulkDecisionFailed {
-                            item,
-                            mutation_id,
-                            code: "internal".to_owned(),
-                            message: "recommended action returned an unexpected decision result"
-                                .to_owned(),
-                            uncertain: true,
-                        }),
-                        Err(_) => result.failed.push(OwnerBulkDecisionFailed {
-                            item,
-                            mutation_id,
-                            code: "internal".to_owned(),
-                            message: "owner.decide returned an invalid response".to_owned(),
-                            uncertain: true,
-                        }),
                     }
-                }
+                    Err(_) => result.failed.push(OwnerBulkDecisionFailed {
+                        item,
+                        mutation_id,
+                        code: "internal".to_owned(),
+                        message: "owner.decide returned an invalid response".to_owned(),
+                        uncertain: true,
+                    }),
+                },
                 Err(error) if error.code == ErrorCode::StaleItem => {
                     result.skipped.push(OwnerBulkDecisionSkipped {
                         item,
@@ -163,6 +199,20 @@ impl Router {
                 "owner decision batch could not be encoded",
             )
         })
+    }
+}
+
+fn decision_outcome(response: &OwnerDecideResponse, pending: bool) -> &'static str {
+    if pending {
+        "accepted_pending"
+    } else if response.snoozed {
+        "snoozed"
+    } else if let Some(result) = &response.result
+        && result["edit_disposition"].as_str() == Some("suppressed_by_cancel")
+    {
+        "suppressed_by_cancel"
+    } else {
+        "applied"
     }
 }
 
@@ -193,7 +243,23 @@ fn failed_error(
     mutation_id: String,
     error: Error,
 ) -> OwnerBulkDecisionFailed {
-    let uncertain = classify_dispatched_error(error.code.as_str()) == CommandState::Unknown;
+    let uncertain = !matches!(
+        error.code,
+        ErrorCode::BadState
+            | ErrorCode::Busy
+            | ErrorCode::Conflict
+            | ErrorCode::FrameTooLarge
+            | ErrorCode::IdConflict
+            | ErrorCode::IdExpired
+            | ErrorCode::Invalid
+            | ErrorCode::NativeNotDispatched
+            | ErrorCode::NotAllowed
+            | ErrorCode::NotFound
+            | ErrorCode::SecretInPayload
+            | ErrorCode::StaleItem
+            | ErrorCode::StaleRevision
+            | ErrorCode::TransitionNotAllowed
+    );
     OwnerBulkDecisionFailed {
         item,
         mutation_id,

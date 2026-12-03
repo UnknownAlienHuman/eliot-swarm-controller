@@ -472,6 +472,8 @@ async fn initialize_runtime(
         }
         return Err(Error::new(error.code, message));
     }
+    store.require_legacy_publication_drained()?;
+    crate::automation::check_legacy_publication_rules(data_dir.path()).await?;
     store.interrupt_bulk_cleanup_jobs(now_ms())?;
     crate::config::bootstrap_definitions(data_dir.path(), &mut store, &policy)
         .map_err(startup_config_failure)?;
@@ -589,14 +591,12 @@ async fn initialize_runtime(
         );
         router.set_previous_crash(Some(previous));
     }
-    router.recover_agent_runtime_sources().await?;
-    let recovered = {
+    let recovered = router.recover_agent_runtime_sources().await?;
+    {
         let mut store = store.lock().await;
-        let events = store.recover_on_restart(now_ms())?;
         store.inference_recover()?;
-        bus.publish(&events);
-        events
-    };
+    }
+    bus.publish(&recovered);
     router.note_events(&recovered);
     router.recover_checkpoint_restores().await?;
     router.reconcile_git_integrations(None).await?;
@@ -634,12 +634,9 @@ async fn initialize_runtime(
     let cloud_mcp_config =
         crate::config::load_cloud_mcp_config(data_dir.path()).map_err(startup_config_failure)?;
     let attention_config = router.attention_config();
-    // Install [daemon] observe thresholds once: monitor sweeps and Router
-    // readbacks share them; the daemon never re-reads the file per sweep.
-    router.set_observe_thresholds(crate::monitor::ObserveThresholds {
-        heavy: daemon_config.heavy_thresholds()?,
-        growth: daemon_config.session_growth_thresholds()?,
-    });
+    router
+        .monitoring()
+        .set_heavy_thresholds(daemon_config.heavy_thresholds()?);
     // Install `[daemon.limits]` once, before IPC binds: every launch and
     // selector admission in this run checks these bounds.
     {
@@ -1616,6 +1613,15 @@ async fn shutdown_supervision(
     }
     if router.is_force_requested() {
         router.force_owned_processes().await;
+        #[cfg(windows)]
+        if let Err(error) = router.force_detached_tasks().await {
+            logging::record(
+                &policy,
+                "daemon.detached_task_inventory_failed",
+                &[],
+                Some(&error),
+            );
+        }
     } else if router.is_restart_requested() {
         router.stop_for_restart().await;
     }

@@ -12,6 +12,32 @@ use eliot_core::ErrorCode;
 pub(crate) use reload::folder_compatibility;
 pub(crate) use schedule::parse_positive_duration_ms;
 
+const LEGACY_PUBLICATION_RULE: &str = "automation.legacy_publication_rule";
+
+pub(crate) async fn check_legacy_publication_rules(data_root: &Path) -> Result<()> {
+    let check = |snapshot: Result<reload::RuleSnapshot>, scope: &str| {
+        if let Err(error) = snapshot
+            && error.failure_where.as_deref() == Some(LEGACY_PUBLICATION_RULE)
+        {
+            return Err(Error::new(
+                error.code,
+                format!("{scope}: {}", error.message),
+            ));
+        }
+        Ok(())
+    };
+    check(reload::load(data_root), "Owner rules")?;
+    for project in crate::config::load_project_registration_config(data_root)? {
+        if let Ok(registration) = projects::rule_edit_registration(data_root, &project.id).await {
+            check(
+                reload::load_project(Path::new(&registration.checkout)),
+                &project.id,
+            )?;
+        }
+    }
+    Ok(())
+}
+
 use crate::{common::now_ms, logging, router::Router};
 use eliot_core::{
     Error, Event, FrozenScriptContext, Result, ScriptRuleContext, ScriptTimerContext,
@@ -42,12 +68,6 @@ pub(crate) fn git_integrate_timeout_ms(timeout: Option<&str>) -> Result<i64> {
         ));
     }
     Ok(value)
-}
-pub(crate) fn git_publish_timeout_ms(timeout: Option<&str>) -> Result<i64> {
-    match timeout {
-        Some(timeout) => schedule::parse_positive_duration_ms(timeout),
-        None => Ok(eliot_core::api::DEFAULT_GIT_PUBLISH_TIMEOUT_MS),
-    }
 }
 use eliot_store::{
     RuleCursorOutcome, RuleDefinitionInput, RuleProcessingState, TimerDefinitionInput,

@@ -616,8 +616,8 @@ pub(crate) struct LaunchArgs {
     /// and, for an Agent principal, its parent's frozen profile.
     #[arg(long, value_name = "AGENT")]
     pub(crate) parent: Option<String>,
-    /// Optional initial prompt. A successful `--wait` requires a positively
-    /// observed successful turn outcome; process exit alone is not success.
+    /// Optional initial prompt. For an Agent launch, `--wait` requires a
+    /// successful turn outcome. Managed Git Goal launches return a Task receipt.
     #[arg(value_name = "PROMPT", conflicts_with = "text_file")]
     pub(crate) prompt: Option<String>,
     /// Read the prompt from a UTF-8 file, or `-` for stdin.
@@ -1029,6 +1029,53 @@ pub(crate) enum TaskCommand {
         #[arg(long)]
         reason: String,
     },
+    /// Pause a Task at the expected revision. Requires --id.
+    Stop {
+        #[arg(long)]
+        task_id: String,
+        #[arg(long, value_parser = clap::value_parser!(i64).range(1..))]
+        expected_rev: i64,
+        #[arg(long)]
+        reason: String,
+    },
+    /// Remove the owner pause from a Task at the expected revision. Requires --id.
+    Resume {
+        #[arg(long)]
+        task_id: String,
+        #[arg(long, value_parser = clap::value_parser!(i64).range(1..))]
+        expected_rev: i64,
+    },
+    /// Deliver text to the current Task Attempt turn. Requires --id.
+    Steer {
+        #[arg(value_name = "TASK_ID")]
+        task_id: String,
+        #[arg(value_name = "TEXT")]
+        text: String,
+        #[arg(long, value_parser = clap::value_parser!(i64).range(1..))]
+        expected_rev: i64,
+        #[arg(long = "gen", value_parser = clap::value_parser!(i64).range(0..))]
+        generation: i64,
+        #[arg(long)]
+        attempt_id: String,
+    },
+    /// Interrupt the current Task Attempt turn. Requires --id.
+    Interrupt {
+        #[arg(value_name = "TASK_ID")]
+        task_id: String,
+        #[arg(long, value_parser = clap::value_parser!(i64).range(1..))]
+        expected_rev: i64,
+        #[arg(long = "gen", value_parser = clap::value_parser!(i64).range(0..))]
+        generation: i64,
+        #[arg(long)]
+        attempt_id: String,
+    },
+    /// Read a retained Task turn-control operation.
+    TurnControl {
+        #[arg(value_name = "TASK_ID")]
+        task_id: String,
+        #[arg(value_name = "OP_ID")]
+        op_id: String,
+    },
     /// Retry an infrastructure-held Task after repairing the cause. Requires --id.
     InfraFixed {
         #[arg(long)]
@@ -1049,6 +1096,23 @@ pub(crate) enum TaskCommand {
         expected_rev: i64,
         #[arg(long)]
         gate_id: String,
+    },
+    /// Read the current Owner gate for one Task.
+    Gate {
+        #[arg(long)]
+        task_id: String,
+    },
+    /// Decide the current Owner gate at the expected Task revision.
+    GateDecide {
+        #[arg(long)]
+        task_id: String,
+        #[arg(long, value_parser = clap::value_parser!(i64).range(1..))]
+        expected_rev: i64,
+        #[arg(long)]
+        gate_id: String,
+        /// Reject the gate with this required reason; omit to approve.
+        #[arg(long)]
+        reject: Option<String>,
     },
     /// List durable Tasks after an opaque cursor.
     List {
@@ -1646,12 +1710,17 @@ pub(crate) struct PluginArgs {
     /// stdin line before any RPC.
     #[arg(long, hide = true)]
     pub(crate) crash_nonce_stdin: bool,
+    #[arg(long, hide = true, global = true)]
+    pub(crate) detached_runtime: bool,
     #[command(subcommand)]
     pub(crate) command: PluginCommand,
 }
 
 #[derive(Args)]
 pub(crate) struct DaemonArgs {
+    #[cfg(target_os = "linux")]
+    #[arg(long, hide = true, conflicts_with = "foreground")]
+    pub(crate) container_supervisor: bool,
     /// Run the daemon in this process instead of detaching it.
     #[arg(long)]
     pub(crate) foreground: bool,

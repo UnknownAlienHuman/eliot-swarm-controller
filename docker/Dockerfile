@@ -82,4 +82,4 @@ VOLUME ["/data"]
 USER 10001:10001
 STOPSIGNAL SIGINT
 ENTRYPOINT ["swarm"]
-CMD ["daemon", "--foreground"]
+CMD ["daemon", "--container-supervisor"]

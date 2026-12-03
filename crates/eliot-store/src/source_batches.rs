@@ -564,7 +564,11 @@ fn is_late_task_fact(event: &NativeEvent) -> bool {
     matches!(
         event.kind.as_str(),
         "turn.completed" | "tool.completed" | "session.usage"
-    ) || (event.kind == "turn.notice" && event.data["code"] == "runtime_deadline")
+    ) || (event.kind == "turn.notice"
+        && matches!(
+            event.data["code"].as_str(),
+            Some("runtime_deadline" | "task_shutdown_interrupt" | "task_turn_control_receipt")
+        ))
 }
 
 fn task_batch_ack(
@@ -617,8 +621,12 @@ impl Store {
     pub fn restore_agent_source_ack(
         &self,
         prepared: &PreparedSourceBatch,
+        native_producer: Option<(&str, i64)>,
     ) -> Result<Option<BatchAck>> {
         let batch = prepared.as_batch();
+        if let Some(producer) = native_producer {
+            native_children::require_retained_grant(&self.connection, producer, batch)?;
+        }
         let agent = parse_agent_id(&batch.agent_id)?;
         let Some(source) =
             load_source_state(&self.connection, agent, batch.generation, &batch.source)?
@@ -738,10 +746,8 @@ impl Store {
     }
 
     /// Read one retained Task source fact by its native id under the exact
-    /// proven start scope, without admitting new facts. Restore proves a
-    /// Runtime-owned `turn/interrupt` against the `turn.notice` fact the
-    /// deadline path retained just before journaling the interrupt: its kind,
-    /// retained task revision and payload.
+    /// proven start scope, without admitting new facts. Restore uses the
+    /// notices retained before deadline and shutdown interrupts.
     pub fn restore_task_source_fact(
         &self,
         runtime: &core::CommandScope,
@@ -942,6 +948,9 @@ impl Store {
         for (index, event) in events.iter().enumerate() {
             if refused.binary_search(&index).is_err() && stale && !is_late_task_fact(event) {
                 continue;
+            }
+            if event.kind == "turn.notice" && event.data["code"] == "task_turn_control_receipt" {
+                task_attempts::validate_turn_control_fact(&tx, runtime, &scope, event)?;
             }
             let family = if refused.binary_search(&index).is_ok() {
                 "source"

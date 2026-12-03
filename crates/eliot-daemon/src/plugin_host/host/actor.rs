@@ -138,8 +138,12 @@ pub(super) async fn settle_observed_root_exit(
     // NTSTATUS for crash statuses) with the redacted stderr tail is recorded
     // on `agent.lost` below. A killed process has no code; the tail still
     // says what it last reported.
-    let exit =
-        eliot_core::ProcessExit::from_code(status.as_ref().ok().and_then(|status| status.code()));
+    let exit = eliot_core::ProcessExit::from_code(
+        status
+            .as_ref()
+            .ok()
+            .and_then(|status| child.reported_exit_code(*status)),
+    );
     let stderr_tail = stderr.snapshot().text;
     if status.is_ok() {
         let _ = monitoring.sample_generation(agent).await;
@@ -214,7 +218,7 @@ pub(super) async fn run_agent_inner(
     mut child: Option<OwnedChild>,
     client: PluginClient,
     mut event_task: tokio::task::JoinHandle<()>,
-    mut messages: mpsc::Receiver<RuntimeMessage>,
+    messages: mpsc::Receiver<RuntimeMessage>,
     started: oneshot::Sender<Result<Value>>,
     stderr_capture: &mut Option<StderrCapture>,
     pending_failure: &mut Option<PendingFailure>,
@@ -237,7 +241,38 @@ pub(super) async fn run_agent_inner(
     {
         return;
     }
-    let AgentActorConfig {
+    let ready = ReadyAgentActor {
+        state: actor.state,
+        monitoring: actor.monitoring,
+        key: actor.key,
+        agent: actor.agent,
+        journal: actor.journal,
+        plugin_credential: actor.plugin_credential,
+        source_credentials: actor.source_credentials,
+        stderr: actor.stderr,
+    };
+    *pending_failure = run_ready_agent(ready, child, client, event_task, messages).await;
+}
+
+pub(super) struct ReadyAgentActor {
+    pub state: Weak<super::HostState>,
+    pub monitoring: super::Monitoring,
+    pub key: super::AgentKey,
+    pub agent: super::Agent,
+    pub journal: eliot_plugin::peer::journal::Journal,
+    pub plugin_credential: String,
+    pub source_credentials: Arc<[String]>,
+    pub stderr: super::StderrView,
+}
+
+pub(super) async fn run_ready_agent(
+    actor: ReadyAgentActor,
+    mut child: Option<OwnedChild>,
+    client: PluginClient,
+    mut event_task: tokio::task::JoinHandle<()>,
+    mut messages: mpsc::Receiver<RuntimeMessage>,
+) -> Option<PendingFailure> {
+    let ReadyAgentActor {
         state,
         monitoring,
         key,
@@ -246,8 +281,8 @@ pub(super) async fn run_agent_inner(
         plugin_credential,
         source_credentials,
         stderr,
-        ..
     } = actor;
+    let mut failure = None;
     let mut pending_steers: FuturesUnordered<PendingSteerFuture> = FuturesUnordered::new();
     let mut pending_snapshots: FuturesUnordered<PendingSnapshotFuture> = FuturesUnordered::new();
     drive_agent_dispatch(AgentDispatch {
@@ -264,7 +299,7 @@ pub(super) async fn run_agent_inner(
         messages: &mut messages,
         pending_steers: &mut pending_steers,
         pending_snapshots: &mut pending_snapshots,
-        pending_failure,
+        pending_failure: &mut failure,
     })
     .await;
     settle_agent_actor(
@@ -277,9 +312,10 @@ pub(super) async fn run_agent_inner(
         &agent,
         &stderr,
         &source_credentials,
-        pending_failure,
+        &mut failure,
     )
     .await;
+    failure
 }
 
 /// Borrowed dispatch-loop handles. Every handle stays owned by
@@ -1139,8 +1175,14 @@ async fn drive_agent_dispatch(dispatch: AgentDispatch<'_>) {
                         break;
                     }
                     RuntimeMessage::DaemonForce { restart, reply } => {
+                        if restart && child.is_detached_runtime() {
+                            let _ = reply.send(Ok(()));
+                            event_task.abort();
+                            break;
+                        }
                         let guarantee = child.guarantee();
-                        let terminated = child.terminate().is_ok();
+                        // Detached roots are signalled only from the Store sweep.
+                        let terminated = child.is_detached_runtime() || child.terminate().is_ok();
                         let exited = wait_child(&mut *child, STOP_GRACE, monitoring, agent).await;
                         if restart && terminated && exited {
                             // Preserve the generation projection and its custody reservation.

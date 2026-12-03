@@ -1,0 +1,277 @@
+//! Admission and evidence lookup for controls targeting a live native Task turn.
+
+use super::super::tasks::{TaskAdmission, TaskAdmissionOutcome, admission_response, decode};
+use super::*;
+use eliot_core::api::{
+    TaskInterruptRequest, TaskSteerRequest, TaskTurnAction, TaskTurnCommand,
+    TaskTurnControlReceipt, TaskTurnControlState,
+};
+use eliot_core::{NativeEvent, TurnOutcome};
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct TaskTurnAdmission {
+    pub runtime: CommandScope,
+    pub identity: ProcessIdentity,
+    pub receipt: TaskTurnControlReceipt,
+    interrupt: bool,
+    dispatch_digest: [u8; 32],
+}
+
+impl TaskTurnAdmission {
+    pub fn command(&self, action: TaskTurnAction) -> TaskTurnCommand {
+        TaskTurnCommand {
+            scope: self.receipt.scope.clone(),
+            runtime_id: self.runtime.op_id.clone(),
+            turn_id: self.receipt.turn_id.clone(),
+            action,
+        }
+    }
+
+    pub fn proves_dispatch(&self, runtime: &CommandScope, rev: i64, digest: &[u8; 32]) -> bool {
+        &self.runtime == runtime && self.receipt.scope.rev == rev && &self.dispatch_digest == digest
+    }
+
+    pub fn interrupt_turn(&self, runtime: &CommandScope, rev: i64) -> Option<&str> {
+        (self.interrupt && &self.runtime == runtime && self.receipt.scope.rev == rev)
+            .then_some(self.receipt.turn_id.as_str())
+    }
+
+    pub fn decode_source_receipt(&self, data: &Value) -> Result<TaskTurnControlReceipt> {
+        let receipt: TaskTurnControlReceipt =
+            serde_json::from_value(data["receipt"].clone()).map_err(|_| invalid_receipt())?;
+        if data["code"] != "task_turn_control_receipt"
+            || receipt.scope != self.receipt.scope
+            || receipt.turn_id != self.receipt.turn_id
+            || receipt.state == TaskTurnControlState::Unknown
+            || receipt.terminal_outcome.is_some()
+        {
+            return Err(invalid_receipt());
+        }
+        Ok(receipt)
+    }
+}
+
+impl Store {
+    pub fn admit_task_steer(
+        &mut self,
+        principal: &str,
+        request: &TaskSteerRequest,
+        secrets: &core::SecretPolicy,
+        now: i64,
+    ) -> Result<Change<TaskTurnAdmission>> {
+        request.validate()?;
+        let admission =
+            TaskAdmission::prepare(principal, &request.id, "task.steer", request, secrets, now)?;
+        self.admit_task_turn_control(
+            principal,
+            admission,
+            request.scope(),
+            TaskTurnAction::Steer {
+                text: request.text.clone(),
+            },
+        )
+    }
+
+    pub fn admit_task_interrupt(
+        &mut self,
+        principal: &str,
+        request: &TaskInterruptRequest,
+        secrets: &core::SecretPolicy,
+        now: i64,
+    ) -> Result<Change<TaskTurnAdmission>> {
+        request.validate()?;
+        let admission = TaskAdmission::prepare(
+            principal,
+            &request.id,
+            "task.interrupt",
+            request,
+            secrets,
+            now,
+        )?;
+        self.admit_task_turn_control(
+            principal,
+            admission,
+            request.scope(),
+            TaskTurnAction::Interrupt,
+        )
+    }
+
+    fn admit_task_turn_control(
+        &mut self,
+        principal: &str,
+        admission: TaskAdmission<'_>,
+        scope: CommandScope,
+        action: TaskTurnAction,
+    ) -> Result<Change<TaskTurnAdmission>> {
+        if principal != "owner" {
+            return Err(Error::new(
+                ErrorCode::NotAllowed,
+                "Only the Owner can control a live Task turn",
+            ));
+        }
+        self.ensure_committed_reads()?;
+        if let Some(value) = admission.replay_on(&self.connection)? {
+            return Ok(Change {
+                value,
+                events: Vec::new(),
+            });
+        }
+        self.task_write(|tx| admission.commit_with(tx, |tx, _| {
+            require_current_task_scope_on(tx, &scope)?;
+            let runtime = task_source_runtime_on(tx, &scope)?.ok_or_else(no_live_turn)?;
+            let (turn_id, identity): (String, String) = db!(tx.query_row(
+                "SELECT c.turn_id,c.process_identity_json
+                 FROM task_attempt_custody c JOIN task_attempts a ON a.attempt_id=c.attempt_id
+                 WHERE c.task_id=?1 AND c.gen=?2 AND c.attempt_id=?3
+                   AND a.status='running' AND c.turn_start_state='applied'
+                   AND c.turn_id IS NOT NULL AND c.process_identity_json IS NOT NULL
+                   AND NOT EXISTS(SELECT 1 FROM task_detector_steers s WHERE s.attempt_id=c.attempt_id
+                      AND s.state IN ('sending','unknown'))
+                   AND NOT EXISTS(SELECT 1 FROM task_runtime_intents r WHERE r.attempt_id=c.attempt_id
+                      AND r.kind='revision_changed' AND r.state IN ('planned','sending','unknown'))
+                   AND NOT EXISTS(SELECT 1 FROM events e WHERE e.runtime_id=?4
+                      AND e.task_id=c.task_id AND e.task_gen=c.gen AND e.attempt_id=c.attempt_id
+                      AND e.source='runtime' AND e.kind='turn.completed'
+                      AND json_extract(e.data,'$.turn_id')=c.turn_id)",
+                params![scope.task, scope.r#gen, scope.attempt_id, runtime.op_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            ).optional()).ok_or_else(no_live_turn)?;
+            let interrupt = matches!(action, TaskTurnAction::Interrupt);
+            let command = TaskTurnCommand { scope, runtime_id: runtime.op_id.clone(), turn_id, action };
+            command.validate()?;
+            let dispatch_digest = core::canonical_json_sha256(&admission_response(&command)?)
+                .map_err(|_| Error::new(ErrorCode::Internal, "Task turn command digest failed"))?;
+            let response = TaskTurnAdmission {
+                runtime,
+                identity: decode(&identity)?,
+                receipt: TaskTurnControlReceipt {
+                    scope: command.scope,
+                    turn_id: command.turn_id,
+                    state: TaskTurnControlState::Unknown,
+                    terminal_outcome: None,
+                },
+                interrupt,
+                dispatch_digest,
+            };
+            Ok(TaskAdmissionOutcome {
+                task_id: response.receipt.scope.task.clone(),
+                receipt: admission_response(&response)?,
+                response,
+                event_kind: "task.turn_control_admitted",
+                events: Vec::new(),
+                requeue: false,
+            })
+        }))
+    }
+
+    pub fn task_turn_admission(
+        &self,
+        task_id: &str,
+        op_id: &str,
+    ) -> Result<Option<TaskTurnAdmission>> {
+        self.ensure_committed_reads()?;
+        turn_admission_on(&self.connection, task_id, op_id)
+    }
+
+    pub fn task_turn_control_receipt(
+        &self,
+        admission: &TaskTurnAdmission,
+        pending: Option<TaskTurnControlReceipt>,
+    ) -> Result<TaskTurnControlReceipt> {
+        self.ensure_committed_reads()?;
+        let source =
+            self.restore_task_source_fact(&admission.runtime, &admission.receipt.native_id())?;
+        let mut receipt = match source {
+            Some((kind, rev, data))
+                if kind == "turn.notice" && rev == admission.receipt.scope.rev =>
+            {
+                admission.decode_source_receipt(&data)?
+            }
+            Some(_) => return Err(invalid_receipt()),
+            None => pending.unwrap_or_else(|| admission.receipt.clone()),
+        };
+        let scope = &receipt.scope;
+        let outcome: Option<String> = db!(self
+            .connection
+            .query_row(
+                "SELECT json_extract(data,'$.outcome') FROM events
+             WHERE task_id=?1 AND task_rev=?2 AND task_gen=?3 AND attempt_id=?4 AND runtime_id=?5
+               AND source='runtime' AND kind='turn.completed' AND json_extract(data,'$.turn_id')=?6
+               AND json_extract(data,'$.outcome') IN ('success','failure','interrupted')
+             ORDER BY seq DESC LIMIT 1",
+                params![
+                    scope.task,
+                    scope.rev,
+                    scope.r#gen,
+                    scope.attempt_id,
+                    admission.runtime.op_id,
+                    receipt.turn_id
+                ],
+                |row| row.get(0),
+            )
+            .optional());
+        receipt.terminal_outcome = match outcome.as_deref() {
+            Some("interrupted") => Some(TurnOutcome::Interrupted),
+            Some("success") => Some(TurnOutcome::Success),
+            Some("failure") => Some(TurnOutcome::Failure),
+            _ => None,
+        };
+        if admission.interrupt && receipt.state == TaskTurnControlState::Applied {
+            receipt.state = match receipt.terminal_outcome {
+                Some(TurnOutcome::Interrupted) => TaskTurnControlState::Applied,
+                Some(TurnOutcome::Success | TurnOutcome::Failure) => TaskTurnControlState::Refused,
+                _ => TaskTurnControlState::Unknown,
+            };
+        }
+        Ok(receipt)
+    }
+}
+
+fn turn_admission_on(
+    conn: &Connection,
+    task_id: &str,
+    op_id: &str,
+) -> Result<Option<TaskTurnAdmission>> {
+    let encoded: Option<String> =
+        db!(conn.query_row(
+        "SELECT receipt FROM task_admissions WHERE id=?1 AND task_id=?2 AND principal='owner'
+           AND method IN ('task.steer','task.interrupt')",
+        params![op_id, task_id],
+        |row| row.get(0),
+    ).optional());
+    encoded.as_deref().map(decode).transpose()
+}
+
+pub(crate) fn validate_turn_control_fact(
+    conn: &Connection,
+    runtime: &CommandScope,
+    source: &CommandScope,
+    event: &NativeEvent,
+) -> Result<()> {
+    let receipt: TaskTurnControlReceipt =
+        serde_json::from_value(event.data["receipt"].clone()).map_err(|_| invalid_receipt())?;
+    let admission =
+        turn_admission_on(conn, &source.task, &receipt.scope.op_id)?.ok_or_else(invalid_receipt)?;
+    if &admission.runtime != runtime
+        || receipt.scope.rev != source.rev
+        || event.native_id != receipt.native_id()
+    {
+        return Err(invalid_receipt());
+    }
+    admission.decode_source_receipt(&event.data)?;
+    Ok(())
+}
+
+fn invalid_receipt() -> Error {
+    Error::new(
+        ErrorCode::SourceIntegrity,
+        "Task turn receipt does not match its original operation, Runtime and turn",
+    )
+}
+
+fn no_live_turn() -> Error {
+    Error::new(
+        ErrorCode::StaleTurn,
+        "The current Task Attempt has no proven live native turn",
+    )
+}

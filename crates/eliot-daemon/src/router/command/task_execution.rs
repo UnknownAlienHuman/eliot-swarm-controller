@@ -141,7 +141,7 @@ impl Router {
                         if let Some(task) = task_event_key(&event) {
                             deferred.remove(task);
                             queue.push(task.to_owned());
-                            if matches!(event.kind.as_str(), "task.done" | "task.cancelled")
+                            if terminal_task_event(&event)
                                 && let Some(parent) = self.inner.store.lock().await
                                     .task_aggregate_parent_for_child(task)?
                             {
@@ -611,6 +611,59 @@ impl Router {
     }
 
     async fn reconcile_task_start(&self, intent: &TaskRuntimeIntent) -> Result<()> {
+        self.reconcile_task_start_with_adoption(intent, cfg!(any(windows, target_os = "linux")))
+            .await
+    }
+
+    #[cfg(windows)]
+    pub(crate) async fn force_detached_tasks(&self) -> Result<()> {
+        let mut after = None;
+        loop {
+            let page = self
+                .inner
+                .store
+                .lock()
+                .await
+                .task_runtime_shutdown_intents(after.as_deref(), 64)?;
+            if page.is_empty() {
+                return Ok(());
+            }
+            after = page.last().map(|scope| scope.op_id.clone());
+            for scope in page {
+                let outcome = async {
+                    let intent = self.inner.store.lock().await.task_runtime_intent(&scope)?;
+                    if let Some(intent) = intent
+                        && self
+                            .inner
+                            .plugin_host
+                            .force_task_runtime_root(&intent)
+                            .await?
+                    {
+                        self.reconcile_task_start_with_adoption(&intent, false)
+                            .await?;
+                    }
+                    Ok(())
+                }
+                .await;
+                if let Err(error) = outcome {
+                    crate::logging::record(
+                        &self.secret_policy_snapshot(),
+                        "daemon.detached_task_stop_unconfirmed",
+                        &[("task", &scope.task), ("attempt", &scope.attempt_id)],
+                        Some(&error),
+                    );
+                }
+            }
+        }
+    }
+
+    async fn reconcile_task_start_with_adoption(
+        &self,
+        intent: &TaskRuntimeIntent,
+        adopt: bool,
+    ) -> Result<()> {
+        #[cfg(not(any(windows, target_os = "linux")))]
+        let _ = adopt;
         let mut readback_scope = None;
         let mut readback_error = None;
         let proof = if intent.process_identity.is_some() {
@@ -620,6 +673,22 @@ impl Router {
                 store.plan_task_start_readback(&intent.scope, &operation_id(), now_ms())?
             };
             readback_scope = Some(readback.scope.clone());
+            #[cfg(any(windows, target_os = "linux"))]
+            if adopt {
+                match self
+                    .inner
+                    .plugin_host
+                    .adopt_task_runtime(intent, &readback.scope)
+                    .await
+                {
+                    Ok(Some(events)) => {
+                        self.publish_locked(&events);
+                        return Ok(());
+                    }
+                    Ok(None) => {}
+                    Err(error) => readback_error = Some(error),
+                }
+            }
             match self
                 .inner
                 .plugin_host
@@ -640,7 +709,9 @@ impl Router {
                 }
                 Ok(_) => None,
                 Err(error) => {
-                    readback_error = Some(error);
+                    if readback_error.is_none() {
+                        readback_error = Some(error);
+                    }
                     None
                 }
             }
@@ -750,7 +821,34 @@ impl Router {
                 {
                     return Ok(());
                 }
-                self.recover_task_start(&start).await
+                let error = match self.recover_task_start(&start).await {
+                    Err(error) => error,
+                    Ok(()) => {
+                        let store = self.inner.store.lock().await;
+                        if store
+                            .task_runtime_intent(&intent.scope)?
+                            .is_some_and(|stop| {
+                                matches!(
+                                    stop.dispatch_state,
+                                    eliot_store::TaskDispatchState::ConfirmedAbsent
+                                )
+                            })
+                        {
+                            return Ok(());
+                        }
+                        Error::new(
+                            ErrorCode::ProcessCustodyUnproven,
+                            "Readback of the original Task start has not proved closed custody",
+                        )
+                    }
+                };
+                self.defer_task_intent(
+                    &intent.scope,
+                    TaskIntentWork::Readback,
+                    "task.stop_unconfirmed",
+                    &error,
+                )
+                .await
             }
             TaskIntentKind::Stop => {
                 if !journal_pending
@@ -1387,29 +1485,36 @@ impl Router {
         crate::proxy::check_profile_ready(&profile)
             .await
             .map_err(|error| error.with_code(ErrorCode::ProfileError))?;
-        let native_store = self
-            .inner
-            .plugin_host
-            .profile_store(
-                profile.clone(),
-                workspace
-                    .to_str()
-                    .ok_or_else(|| Error::new(ErrorCode::Invalid, "Task Workspace is not UTF-8"))?,
-            )
-            .await?;
-        if resume_session
-            .as_ref()
-            .is_some_and(|session| session.native_scope != native_store.binding.native_scope)
+        // External native stores need separate profile readback. OpenCode
+        // owns an isolated store addressed by the exact Attempt at launch.
+        if eliot_core::api::HarnessCapabilities::of(&binding.harness)
+            .frozen_store_environment
+            .is_some()
         {
-            return Err(Error::new(
-                ErrorCode::NativeScopeUnverified,
-                "Task native session no longer matches the verified store",
-            ));
-        }
-        profile["native_store_binding"] = json!(native_store.binding);
-        if let Some(digest) = native_store.catalogue_digest {
-            profile["native_launch_metadata"] =
-                json!({"command_id": intent.scope.op_id, "catalogue_digest": digest});
+            let native_store = self
+                .inner
+                .plugin_host
+                .profile_store(
+                    profile.clone(),
+                    workspace.to_str().ok_or_else(|| {
+                        Error::new(ErrorCode::Invalid, "Task Workspace is not UTF-8")
+                    })?,
+                )
+                .await?;
+            if resume_session
+                .as_ref()
+                .is_some_and(|session| session.native_scope != native_store.binding.native_scope)
+            {
+                return Err(Error::new(
+                    ErrorCode::NativeScopeUnverified,
+                    "Task native session no longer matches the verified store",
+                ));
+            }
+            profile["native_store_binding"] = json!(native_store.binding);
+            if let Some(digest) = native_store.catalogue_digest {
+                profile["native_launch_metadata"] =
+                    json!({"command_id": intent.scope.op_id, "catalogue_digest": digest});
+            }
         }
         crate::config::verify_stand_native_route(
             self.inner.stand_store_root.as_deref(),
@@ -1773,16 +1878,22 @@ fn emergency_task_stop(
     {
         return Ok(None);
     }
-    // Only an explicit Owner cancellation can move a Task to Cancelled.
-    // The exemption follows the cancelled Task's current Attempt.
+    // Cancellation and a retained Owner pause can stop the exact current
+    // Runtime while their control records await durability.
     let (task, _) = store.task_definition(&scope.task)?;
-    if task.status != TaskStatus::Cancelled {
-        return Ok(None);
-    }
     let (current, _) = store.task_execution_projection(&scope.task)?;
-    Ok(current
-        .is_some_and(|attempt| scope.validate_owner(&attempt).is_ok())
-        .then_some(intent))
+    let Some(attempt) = current else {
+        return Ok(None);
+    };
+    let allowed = match task.status {
+        TaskStatus::Cancelled => scope.validate_owner(&attempt).is_ok(),
+        TaskStatus::Held if task.held_reason.as_deref() == Some("blocked:owner_stop") => {
+            scope.validate_for(&attempt).is_ok()
+                && store.retained_owner_pause_for_stop(scope, task.rev)?
+        }
+        _ => false,
+    };
+    Ok(allowed.then_some(intent))
 }
 
 fn accepted_task_route(
@@ -1841,11 +1952,10 @@ fn task_event_key(event: &Event) -> Option<&str> {
 fn shared_task_wake(event: &Event) -> bool {
     event.kind.starts_with("provider.hold_")
         || event.kind.starts_with("capacity.")
+        || terminal_task_event(event)
         || matches!(
             event.kind.as_str(),
-            "task.cancelled"
-                | "task.done"
-                | "task.route_qualified"
+            "task.route_qualified"
                 | "task.launch_failed"
                 | "task.stop_confirmed"
                 | "task.custody_reaped"
@@ -1854,6 +1964,14 @@ fn shared_task_wake(event: &Event) -> bool {
                 | "command.refused"
                 | "command.failed"
         )
+}
+
+fn terminal_task_event(event: &Event) -> bool {
+    matches!(
+        event.kind.as_str(),
+        "task.done" | "task.cancelled" | "task.step_merged" | "task.integration_cancel_applied"
+    ) || (event.kind.starts_with("task.")
+        && matches!(event.data["status"].as_str(), Some("done" | "cancelled")))
 }
 
 async fn next_task_wake(

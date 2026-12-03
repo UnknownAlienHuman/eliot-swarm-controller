@@ -377,8 +377,8 @@ impl Store {
         result
     }
 
-    /// Commit one daemon-observed diagnostic event (`activity.heavy`,
-    /// `session.growth`) with optional Agent/generation binding, in a single
+    /// Commit one daemon-observed diagnostic event with optional
+    /// Agent/generation binding, in a single
     /// transaction. Kinds are closed: anything else rejects as invalid so no
     /// new surface can smuggle one in. A bound generation must equal the
     /// Agent's current generation; mismatched evidence rejects with
@@ -394,7 +394,7 @@ impl Store {
     ) -> Result<Event> {
         if !matches!(
             kind,
-            core::ACTIVITY_HEAVY_KIND | core::SESSION_GROWTH_KIND | "agent.restart_resume_blocked"
+            core::ACTIVITY_HEAVY_KIND | "agent.restart_resume_blocked"
         ) {
             return Err(Error::new(ErrorCode::Invalid, "unknown observe event kind"));
         }

@@ -57,6 +57,48 @@ pub(super) fn owner_wait_delivery_on(
         .map_err(sql_error)
 }
 
+pub(super) fn owner_wait_envelope_on(
+    conn: &rusqlite::Connection,
+    id: String,
+) -> Result<eliot_core::api::OwnerWaitEnvelope> {
+    let (raw, seen): (String, bool) = db!(conn.query_row(
+        "SELECT text,read_at IS NOT NULL FROM messages
+         WHERE recipient=0 AND delivery_id=?1 AND owner_wait_closed_at IS NULL",
+        [&id],
+        |row| Ok((row.get(0)?, row.get(1)?))
+    ));
+    let wait = serde_json::from_str(&raw).map_err(|_| {
+        Error::new(
+            ErrorCode::SourceIntegrity,
+            "Stored Owner Envelope is invalid",
+        )
+    })?;
+    Ok(eliot_core::api::OwnerWaitEnvelope { id, wait, seen })
+}
+
+pub(super) fn acknowledge_owner_wait_tx(
+    tx: &Transaction<'_>,
+    envelope: &eliot_core::api::OwnerWaitEnvelope,
+    now: i64,
+) -> Result<()> {
+    // The caller resolved this Envelope from the exact Inbox revision in the
+    // same transaction. Keep the original delivery separate from live guidance.
+    let digest = canonical::digest_serializable(&envelope.wait)?;
+    let updated = db!(tx.execute(
+        "UPDATE messages SET read_at=COALESCE(read_at,?3)
+         WHERE recipient=0 AND delivery_id=?1 AND content_digest=?2
+           AND owner_wait_closed_at IS NULL",
+        params![envelope.id, digest, now]
+    ));
+    if updated != 1 {
+        return Err(Error::new(
+            ErrorCode::SourceIntegrity,
+            "Current Owner Envelope does not match its retained delivery",
+        ));
+    }
+    Ok(())
+}
+
 /// The owner mailbox uses recipient zero, which cannot be an Agent id.
 pub(super) fn sync_owner_wait_tx(
     tx: &Transaction<'_>,
@@ -363,6 +405,30 @@ const DELIVERY_COLUMNS: &str = "m.delivery_id,
     m.admitted_at, m.presented_at, m.presentation_command, m.read_at";
 
 impl Store {
+    pub fn sync_runtime_custody_wait(
+        &mut self,
+        scope: &eliot_core::ExecutionScope,
+        wait: Option<&eliot_core::api::OwnerWait>,
+        now: i64,
+    ) -> Result<()> {
+        scope.validate()?;
+        let subject = match scope {
+            eliot_core::ExecutionScope::AgentGeneration {
+                agent_id,
+                generation,
+            } => format!("runtime-adoption:agent:{agent_id}:{generation}"),
+            eliot_core::ExecutionScope::TaskAttempt { attempt_id, .. } => {
+                format!("task-custody:{attempt_id}")
+            }
+        };
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(sql_error)?;
+        sync_owner_wait_tx(&tx, &subject, wait, now)?;
+        commit_transaction(tx, &self.write_faulted)
+    }
+
     pub fn sync_runtime_retention_wait(
         &mut self,
         journal: &str,

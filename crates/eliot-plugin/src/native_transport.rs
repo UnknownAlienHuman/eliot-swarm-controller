@@ -409,6 +409,38 @@ pub struct NativeLaunch {
     pub environment: Vec<(OsString, OsString)>,
 }
 
+// Only the detached Runtime entrypoint provides a platform Job owner. The
+// adapter uses the same native transport and launches through that owner.
+#[cfg(windows)]
+tokio::task_local! {
+    static RUNTIME_SPAWNER: Box<NativeSpawner>;
+}
+
+#[cfg(windows)]
+#[expect(
+    clippy::disallowed_types,
+    reason = "The Runtime spawner accepts the native transport's configured Windows command."
+)]
+type NativeSpawner = dyn Fn(&mut Command) -> Result<tokio::process::Child> + Send;
+
+#[cfg(windows)]
+pub async fn with_runtime_spawner<T>(
+    spawner: Box<NativeSpawner>,
+    run: impl std::future::Future<Output = T>,
+) -> T {
+    RUNTIME_SPAWNER.scope(spawner, run).await
+}
+
+/// Start a configured vendor process in the current Runtime's Job when attached.
+#[cfg(windows)]
+#[expect(
+    clippy::disallowed_types,
+    reason = "Receive the native transport's configured command for the current Runtime."
+)]
+pub fn spawn_runtime_child(command: &mut Command) -> Option<Result<tokio::process::Child>> {
+    RUNTIME_SPAWNER.try_with(|spawner| spawner(command)).ok()
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StreamState {
     Open,
@@ -1007,25 +1039,39 @@ impl NativeChild {
             crate::native_cli::detach_from_console(&mut command);
         }
 
-        let mut child = command.spawn().map_err(|error| {
-            Error::new(
-                // Only Command::spawn failure proves no child was created.
-                // Later pipe/custody failures retain the conservative code.
-                ErrorCode::NativeSpawnRefused,
-                policy.redact_text(&format!(
-                    "could not start the configured {}: {error}",
-                    labels.server
-                )),
-            )
-            .with_where(format!(
-                "plugin.{}.start.spawn",
-                labels.short.to_ascii_lowercase()
-            ))
-            .with_origin(
-                eliot_core::FailureOrigin::Environment,
-                "OS refused native process creation",
-            )
-        })?;
+        #[expect(
+            clippy::disallowed_types,
+            reason = "The default spawner owns this adapter's configured native command."
+        )]
+        let spawn = |command: &mut Command| {
+            command.spawn().map_err(|error| {
+                Error::new(
+                    // Only Command::spawn failure proves no child was created.
+                    // Later pipe/custody failures retain the conservative code.
+                    ErrorCode::NativeSpawnRefused,
+                    policy.redact_text(&format!(
+                        "could not start the configured {}: {error}",
+                        labels.server
+                    )),
+                )
+                .with_where(format!(
+                    "plugin.{}.start.spawn",
+                    labels.short.to_ascii_lowercase()
+                ))
+                .with_origin(
+                    eliot_core::FailureOrigin::Environment,
+                    "OS refused native process creation",
+                )
+            })
+        };
+        #[cfg(windows)]
+        let mut child = if let Some(result) = spawn_runtime_child(&mut command) {
+            result?
+        } else {
+            spawn(&mut command)?
+        };
+        #[cfg(not(windows))]
+        let mut child = spawn(&mut command)?;
         let stdin = child.stdin.take().ok_or_else(|| {
             Error::new(
                 ErrorCode::NativeSpawn,

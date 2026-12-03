@@ -4,7 +4,7 @@
 use super::{
     PluginEndpoint, PluginHost, RunningPlugin, TaskPluginEntry, TaskPluginProcess,
     build_process_environment, diagnose_error, open_runtime_journal, prepend_controller_path,
-    source_secret_snapshot, write_plugin_crash_nonce,
+    source_secret_snapshot,
 };
 use crate::common::now_ms;
 use crate::platform;
@@ -12,9 +12,12 @@ use eliot_core::{
     CommandScope, Error, ErrorCode, ProcessIdentity, Result, RuntimeDeadlines, SecretPolicy,
     TaskAttemptInitialSendParams, TaskAttemptStartParams, TaskNativeSession, TaskRevisionAck,
     TaskRevisionChangedParams, TaskSendConfig,
-    api::{RouteExecutableIdentity, RouteQualificationBinding},
+    api::{
+        RouteExecutableIdentity, RouteQualificationBinding, TaskTurnAction, TaskTurnControlReceipt,
+    },
 };
 use eliot_plugin::sync::LockExt;
+use eliot_store::TaskTurnAdmission;
 use serde_json::{Map, Value};
 use std::{path::PathBuf, sync::Arc, time::Duration};
 use tokio::sync::Mutex;
@@ -70,6 +73,17 @@ pub(crate) struct TaskRuntimeError {
     pub receipt: TaskRuntimeReceipt,
 }
 
+struct TaskPluginAttachment {
+    command: crate::platform::OwnedChild,
+    connection: super::PluginConnection,
+    capture: eliot_plugin::StderrCapture,
+    identity: eliot_core::ProcessIdentity,
+    instance_dir: std::path::PathBuf,
+    journal: eliot_plugin::peer::journal::Journal,
+    source_credentials: Arc<[String]>,
+    credential: String,
+}
+
 impl PluginEndpoint {
     async fn call(&self, method: &str, params: Value, deadline: Instant) -> Result<Value> {
         self.client
@@ -123,6 +137,78 @@ impl PluginHost {
                 "Task runtime plugin is not retained for this ExecutionScope",
             )
         })
+    }
+
+    pub(crate) async fn dispatch_task_turn_control(
+        &self,
+        admission: &TaskTurnAdmission,
+        action: TaskTurnAction,
+    ) -> Result<()> {
+        let scope = &admission.receipt.scope;
+        let endpoint = self
+            .state
+            .running
+            .lock_recover()
+            .task(&scope.execution_scope())
+            .filter(|entry| entry.identity == admission.identity)
+            .map(|entry| entry.endpoint.clone())
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorCode::StaleGeneration,
+                    "The original Task Runtime is no longer attached",
+                )
+            })?;
+        let command = admission.command(action);
+        command.validate()?;
+        let params = serde_json::to_value(command).map_err(|_| {
+            Error::new(
+                ErrorCode::Internal,
+                "Task turn control could not be encoded",
+            )
+        })?;
+        tokio::time::timeout(
+            super::RPC_DEADLINE + super::STOP_GRACE,
+            endpoint.call_task_effect(scope, &scope.op_id, "task.turn_control", params),
+        )
+        .await
+        .map_err(|_| {
+            Error::new(
+                ErrorCode::Unknown,
+                "Task turn control reply expired. Read the original operation.",
+            )
+        })??;
+        Ok(())
+    }
+
+    pub(crate) async fn read_task_turn_journal(
+        &self,
+        admission: &TaskTurnAdmission,
+    ) -> Result<Option<TaskTurnControlReceipt>> {
+        let Some(journal) =
+            open_runtime_journal(&self.state.data_root, (&admission.runtime).into(), false).await?
+        else {
+            return Ok(None);
+        };
+        let native_id = admission.receipt.native_id();
+        let original = &admission.receipt.scope;
+        for (_, _, batch) in journal.pending().await? {
+            let eliot_plugin::peer::journal::Batch::Task(batch) = batch else {
+                return Err(Error::new(
+                    ErrorCode::SourceIntegrity,
+                    "Task Runtime journal contains an unrelated source",
+                ));
+            };
+            if batch.scope.execution_scope() == original.execution_scope()
+                && batch.scope.rev == original.rev
+                && let Some(event) = batch
+                    .events
+                    .iter()
+                    .find(|event| event.kind == "turn.notice" && event.native_id == native_id)
+            {
+                return admission.decode_source_receipt(&event.data).map(Some);
+            }
+        }
+        Ok(None)
     }
 
     pub(crate) async fn check_task_effort(&self, scope: &CommandScope, effort: &str) -> Result<()> {
@@ -617,19 +703,28 @@ impl PluginHost {
             ));
         }
         let attempt_credential = self.issue_task_credential(&request.scope).await?;
-        let mut command = self
+        let startup = self.state.startup_gate.lock().await;
+        if self
             .state
-            .agent_custodies
-            .spawn(&scope_key, || {
-                crate::platform::OwnedChild::spawn_agent(
-                    command,
-                    &namespace,
-                    &scope_key,
-                    generation,
-                    crate::harness_capabilities::HarnessCapabilities::of(harness)
-                        .windows_detached_stdio,
-                )
-            })
+            .startup_closed
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            super::remove_empty_instance_dir(&instance_dir);
+            return Err(Error::new(
+                ErrorCode::NativeNotDispatched,
+                "Task Runtime startup is closed",
+            ));
+        }
+        let starting = self
+            .start_plugin_process(
+                command,
+                &namespace,
+                &scope_key,
+                generation,
+                harness,
+                (&request.scope).into(),
+            )
+            .await
             .map_err(|spawn_error| match spawn_error {
                 crate::platform::custody::AgentSpawnError::NotSpawned(error)
                 | crate::platform::custody::AgentSpawnError::ProgramUnrunnable(error) => {
@@ -639,39 +734,25 @@ impl PluginHost {
                     error.with_code(ErrorCode::Unknown)
                 }
             })?;
-        let identity = command.root_process_identity()?;
+        let identity = starting.identity()?;
         receipt.process = Some(identity.clone());
         self.state.store.lock().await.record_task_runtime_process(
             &request.scope,
             &identity,
             now_ms(),
         )?;
+        drop(startup);
         self.state
             .store
             .lock()
             .await
             .open_task_source(&request.scope)?;
 
-        let mut stdin = command.take_stdin().ok_or_else(|| {
-            Error::new(
-                ErrorCode::ProcessPipes,
-                "Codex Task plugin has no stdin pipe",
-            )
-        })?;
-        let stdout = command.take_stdout().ok_or_else(|| {
-            Error::new(
-                ErrorCode::ProcessPipes,
-                "Codex Task plugin has no stdout pipe",
-            )
-        })?;
-        let stderr = command.take_stderr().ok_or_else(|| {
-            Error::new(
-                ErrorCode::ProcessPipes,
-                "Codex Task plugin has no stderr pipe",
-            )
-        })?;
+        let credential = starting.source_credential(credential);
         let crash_nonce = format!("{}{}", Ulid::generate(), Ulid::generate());
-        write_plugin_crash_nonce(&mut stdin, &crash_nonce).await;
+        let (command, connection, stderr) = starting
+            .attach(&self.state.agent_custodies, &scope_key, &crash_nonce)
+            .await?;
         let source_credentials = source_secret_snapshot(
             &request.profile,
             &request.target_environment,
@@ -691,63 +772,19 @@ impl PluginHost {
                 identity.pid
             ),
         );
-        let connection = super::PluginConnection::new(stdout, stdin);
-        let client = connection.client();
-        let endpoint = PluginEndpoint {
-            client: client.clone(),
-            journal,
-            stderr: capture.view(),
-            source_credentials: Arc::clone(&source_credentials),
-        };
-        let (drained, source_drained) = tokio::sync::watch::channel(false);
-        let process = Arc::new(Mutex::new(TaskPluginProcess {
-            child: command,
-            stderr: Some(capture),
-            exit: None,
-            family_closed: false,
-            source_drained,
-        }));
-        let owner = request.scope.execution_scope();
-        {
-            use std::collections::hash_map::Entry;
-            let mut running = self.state.running.lock_recover();
-            match running.0.entry(owner.clone()) {
-                Entry::Vacant(slot) => {
-                    slot.insert(RunningPlugin::Task(TaskPluginEntry {
-                        endpoint: endpoint.clone(),
-                        process: Arc::clone(&process),
-                        identity,
-                        instance_dir: instance_dir.clone(),
-                    }));
-                }
-                Entry::Occupied(_) => {
-                    return Err(Error::new(
-                        ErrorCode::Conflict,
-                        "Task Attempt already has an owned plugin",
-                    ));
-                }
-            }
-        }
-        let process = Arc::downgrade(&process);
-        tokio::spawn(super::source_intake::serve_plugin_requests(
-            connection,
-            super::source_intake::TaskEventSource {
-                store: self.state.store.clone(),
-                bus: self.state.bus.clone(),
+        let client = self.install_task_plugin(
+            &request.scope,
+            TaskPluginAttachment {
+                command,
+                connection,
+                capture,
+                identity,
+                instance_dir: instance_dir.clone(),
+                journal,
                 source_credentials,
-                state: Arc::downgrade(&self.state),
-                runtime: request.scope.clone(),
-                expected_credential: credential.clone(),
-                journal: endpoint.journal.clone(),
-                drained,
+                credential: credential.clone(),
             },
-        ));
-        tokio::spawn(async move {
-            endpoint.client.wait_closed().await;
-            if let Some(process) = process.upgrade() {
-                process.lock().await.observe_exit(&owner, &endpoint).await;
-            }
-        });
+        )?;
         let _manifest = client
             .call(
                 "initialize",
@@ -1036,11 +1073,14 @@ impl PluginHost {
                 // A parked Attempt can already have closed custody from a different stop operation.
                 proof
             } else if let Some(identity) = &receipt.process {
+                if !intent.custody_namespace.trim().is_empty() {
+                    self.request_task_shutdown(&scope, identity).await?;
+                }
                 let exit_code = self
                     .prove_task_plugin_exit(&scope, &intent.custody_namespace, identity)
                     .await?;
                 let runtime = self.state.store.lock().await.task_source_runtime(&scope)?;
-                self.recover_task_pending_source(&scope, runtime.as_ref())
+                self.recover_task_pending_source(&scope, runtime.as_ref(), identity)
                     .await?;
                 eliot_store::TaskStopProof::ProcessExited {
                     identity: identity.clone(),
@@ -1085,8 +1125,261 @@ impl PluginHost {
         }
     }
 
+    async fn request_task_shutdown(
+        &self,
+        scope: &CommandScope,
+        identity: &ProcessIdentity,
+    ) -> Result<()> {
+        let owner = scope.execution_scope();
+        let owned = self.state.running.lock_recover().task(&owner).map(|entry| {
+            (
+                Arc::clone(&entry.process),
+                entry.endpoint.clone(),
+                entry.identity.clone(),
+            )
+        });
+        let Some((process, endpoint, retained_identity)) = owned else {
+            return Ok(());
+        };
+        if &retained_identity != identity {
+            return Err(Error::new(
+                ErrorCode::ProcessCustodyUnproven,
+                "Task shutdown named a different Runtime process",
+            ));
+        }
+        if endpoint.client.reader_closed() {
+            return Ok(());
+        }
+
+        // The Store committed this stop before dispatch. Keep source intake
+        // open for terminal facts while Codex interrupts and drains its turn.
+        let shutdown = endpoint
+            .call(
+                "shutdown",
+                serde_json::to_value(scope).map_err(|_| {
+                    Error::new(ErrorCode::Internal, "Task Stop scope could not be encoded")
+                })?,
+                Instant::now() + super::RPC_DEADLINE * 2 + super::STOP_GRACE,
+            )
+            .await
+            .and_then(super::validate_shutdown);
+        let mut process = process.lock().await;
+        process.observe_exit(&owner, &endpoint).await;
+        let failure = shutdown.err().or_else(|| {
+            (!process.family_closed).then(|| {
+                Error::new(
+                    ErrorCode::Timeout,
+                    "Task plugin family did not exit after shutdown acknowledgement",
+                )
+            })
+        });
+        if let Some(error) = failure {
+            crate::logging::record(
+                &SecretPolicy::new(endpoint.source_credentials.iter()),
+                "task.plugin_shutdown",
+                &[("context_id", &scope.task), ("attempt", &scope.attempt_id)],
+                Some(&error),
+            );
+        }
+        Ok(())
+    }
+
     /// Restart readback is intentionally separate from Task state settlement;
     /// Router commits its `RecoveryEvidence` with the Store reducer.
+    fn install_task_plugin(
+        &self,
+        scope: &CommandScope,
+        attachment: TaskPluginAttachment,
+    ) -> Result<super::PluginClient> {
+        let TaskPluginAttachment {
+            command,
+            connection,
+            capture,
+            identity,
+            instance_dir,
+            journal,
+            source_credentials,
+            credential,
+        } = attachment;
+        let client = connection.client();
+        let endpoint = PluginEndpoint {
+            client: client.clone(),
+            journal,
+            stderr: capture.view(),
+            source_credentials: Arc::clone(&source_credentials),
+        };
+        let (drained, source_drained) = tokio::sync::watch::channel(false);
+        let process = Arc::new(Mutex::new(TaskPluginProcess {
+            child: command,
+            stderr: Some(capture),
+            exit: None,
+            family_closed: false,
+            source_drained,
+        }));
+        let owner = scope.execution_scope();
+        {
+            use std::collections::hash_map::Entry;
+            let mut running = self.state.running.lock_recover();
+            match running.0.entry(owner.clone()) {
+                Entry::Vacant(slot) => {
+                    slot.insert(RunningPlugin::Task(TaskPluginEntry {
+                        endpoint: endpoint.clone(),
+                        process: Arc::clone(&process),
+                        identity,
+                        instance_dir: instance_dir.clone(),
+                    }));
+                }
+                Entry::Occupied(_) => {
+                    return Err(Error::new(
+                        ErrorCode::Conflict,
+                        "Task Attempt already has an owned plugin",
+                    ));
+                }
+            }
+        }
+        let process = Arc::downgrade(&process);
+        tokio::spawn(super::source_intake::serve_plugin_requests(
+            connection,
+            super::source_intake::TaskEventSource {
+                store: self.state.store.clone(),
+                bus: self.state.bus.clone(),
+                source_credentials,
+                state: Arc::downgrade(&self.state),
+                runtime: scope.clone(),
+                expected_credential: credential.clone(),
+                journal: endpoint.journal.clone(),
+                drained,
+            },
+        ));
+        tokio::spawn(async move {
+            endpoint.client.wait_closed().await;
+            if let Some(process) = process.upgrade() {
+                process.lock().await.observe_exit(&owner, &endpoint).await;
+            }
+        });
+        Ok(client)
+    }
+
+    #[cfg(any(windows, target_os = "linux"))]
+    pub(crate) async fn adopt_task_runtime(
+        &self,
+        intent: &eliot_store::TaskRuntimeIntent,
+        readback: &CommandScope,
+    ) -> Result<Option<Vec<eliot_core::Event>>> {
+        use eliot_plugin::peer::journal::Binding;
+        if !self.detached_runtime_enabled(&intent.attempt.route_binding.harness) {
+            return Ok(None);
+        }
+        let identity = intent.process_identity.clone().ok_or_else(|| {
+            Error::new(
+                ErrorCode::ProcessCustodyUnrecorded,
+                "Task Runtime has no committed process birth identity",
+            )
+        })?;
+        let scope = &intent.scope;
+        let key = task_scope_key(scope);
+        let binding = Binding::from(scope);
+        let attached = self
+            .state
+            .running
+            .lock_recover()
+            .task(&scope.execution_scope())
+            .map(|entry| {
+                (
+                    entry.identity.clone(),
+                    Arc::clone(&entry.process),
+                    entry.endpoint.client.clone(),
+                )
+            });
+        if let Some((recorded, process, client)) = attached {
+            if recorded != identity || !process.lock().await.child.is_detached_runtime() {
+                return Ok(None);
+            }
+            let value = super::read_runtime_start(&client, &binding).await?;
+            let change = self.state.store.lock().await.settle_task_start_adoption(
+                scope,
+                readback,
+                &identity,
+                &task_session_readback(&value),
+                now_ms(),
+            )?;
+            return Ok(change.value.then_some(change.events));
+        }
+        let bootstrap = self.runtime_bootstrap(
+            binding.clone(),
+            &intent.custody_namespace,
+            &key,
+            scope.r#gen,
+        )?;
+        if !super::runtime_platform::is_retained_runtime(&identity) {
+            return Ok(None);
+        }
+        #[cfg(windows)]
+        let stream = bootstrap.attach(&identity, false).await?;
+        #[cfg(target_os = "linux")]
+        let stream = super::runtime_platform::attach(&bootstrap, &identity, false).await?;
+        let (reader, writer) = tokio::io::split(stream);
+        let connection = super::PluginConnection::new(reader, writer);
+        let value = super::read_runtime_start(&connection.client(), &binding).await?;
+        let session = task_session_readback(&value);
+        let journal = open_runtime_journal(&self.state.data_root, binding, false)
+            .await?
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorCode::SourceIntegrity,
+                    "Task Runtime has no retained journal for the original start",
+                )
+            })?;
+        let instance = value["instance_dir"].as_str().ok_or_else(|| {
+            Error::new(
+                ErrorCode::ScopeMismatch,
+                "Task Runtime has no retained instance directory",
+            )
+        })?;
+        let instance_dir = self.canonical_plugin_instance_dir(std::path::Path::new(instance))?;
+        let credential = bootstrap.source_credential();
+        let command =
+            crate::platform::OwnedChild::detached_runtime(identity.clone(), bootstrap.job_name)?;
+        let command = self
+            .state
+            .agent_custodies
+            .register(&key, command)
+            .map_err(crate::platform::custody::AgentSpawnError::into_error)?;
+        let adopted = self.state.store.lock().await.settle_task_start_adoption(
+            scope,
+            readback,
+            &identity,
+            &session,
+            now_ms(),
+        )?;
+        if !adopted.value {
+            return Err(Error::new(
+                ErrorCode::ScopeMismatch,
+                "Task Runtime does not match its committed start and current Attempt",
+            ));
+        }
+        let source_credentials: Arc<[String]> =
+            vec![self.state.owner_token.clone(), credential.clone()].into();
+        let capture = eliot_plugin::spawn_stderr(
+            tokio::io::empty(),
+            Arc::new(SecretPolicy::new(source_credentials.iter())),
+        );
+        self.install_task_plugin(
+            scope,
+            TaskPluginAttachment {
+                command,
+                connection,
+                capture,
+                identity,
+                instance_dir,
+                journal,
+                source_credentials,
+                credential,
+            },
+        )?;
+        Ok(Some(adopted.events))
+    }
+
     pub(crate) async fn recover_task_custody(
         &self,
         intent: &eliot_store::TaskRuntimeIntent,
@@ -1102,18 +1395,30 @@ impl PluginHost {
             scope: intent.scope.clone(),
             process: intent.process_identity.clone(),
             exit_code: None,
-            native_session: task_native_session(&intent.native_scope, &intent.native_ref)?,
+            native_session: None,
             first_turn_id: intent.turn_id.clone(),
             state: TaskRuntimeState::Unknown,
         };
         let Some(identity) = &intent.process_identity else {
             return Ok(receipt);
         };
-        receipt.exit_code = self
-            .prove_task_plugin_exit(&intent.scope, &intent.custody_namespace, identity)
-            .await?;
-        self.recover_task_pending_source(&intent.scope, Some(original_start))
-            .await?;
+        let recovered = async {
+            receipt.exit_code = self
+                .prove_task_plugin_exit(&intent.scope, &intent.custody_namespace, identity)
+                .await?;
+            receipt.native_session = task_native_session(&intent.native_scope, &intent.native_ref)?;
+            self.recover_task_pending_source(&intent.scope, Some(original_start), identity)
+                .await
+        }
+        .await;
+        #[cfg(any(windows, target_os = "linux"))]
+        if let Err(error) = &recovered
+            && super::runtime_platform::is_retained_runtime(identity)
+        {
+            self.report_runtime_custody(&intent.scope.execution_scope(), identity, error)
+                .await?;
+        }
+        recovered?;
         receipt.state = TaskRuntimeState::Stopped;
         Ok(receipt)
     }
@@ -1122,14 +1427,12 @@ impl PluginHost {
         &self,
         scope: &CommandScope,
         runtime: Option<&CommandScope>,
+        exited: &ProcessIdentity,
     ) -> Result<()> {
         let Some(runtime) = runtime else {
             return self
-                .state
-                .store
-                .lock()
-                .await
-                .prove_task_stop_turn(scope, None, []);
+                .prove_task_terminal_or_readback(scope, None, exited)
+                .await;
         };
         let secrets: Vec<_> = self.state.secrets.lock_recover().iter().cloned().collect();
         // A legacy Runtime can still have one fact batch staged by the old writer.
@@ -1160,13 +1463,23 @@ impl PluginHost {
                 pending.push((frame, digest, batch));
             }
         }
-        self.state.store.lock().await.prove_task_stop_turn(
+        let store = self.state.store.lock().await;
+        let source_proof = store.prove_task_stop_turn(
             scope,
             Some(runtime),
             legacy
                 .iter()
                 .chain(pending.iter().map(|(_, _, batch)| batch)),
-        )?;
+        );
+        if let Err(error) = source_proof
+            && (error.code != ErrorCode::ProcessCustodyUnproven
+                || store
+                    .task_terminal_readback(scope, Some(runtime), exited)?
+                    .is_none())
+        {
+            return Err(error);
+        }
+        drop(store);
         if let Some(batch) = legacy {
             let change =
                 self.state
@@ -1201,7 +1514,40 @@ impl PluginHost {
             &runtime.execution_scope(),
             false,
             now_ms(),
-        )
+        )?;
+        self.prove_task_terminal_or_readback(scope, Some(runtime), exited)
+            .await
+    }
+
+    /// The caller has confirmed family exit and recovered any retained source.
+    async fn prove_task_terminal_or_readback(
+        &self,
+        scope: &CommandScope,
+        runtime: Option<&CommandScope>,
+        exited: &ProcessIdentity,
+    ) -> Result<()> {
+        let (target, missing) = {
+            let store = self.state.store.lock().await;
+            match store.prove_task_stop_turn(scope, runtime, []) {
+                Ok(()) => return Ok(()),
+                Err(error) if error.code == ErrorCode::ProcessCustodyUnproven => {
+                    (store.task_terminal_readback(scope, runtime, exited)?, error)
+                }
+                Err(error) => return Err(error),
+            }
+        };
+        let target = target.ok_or_else(|| missing.clone())?;
+        let outcome = self.task_turn_evidence(&target).await?.ok_or(missing)?;
+        if let Some(event) = self
+            .state
+            .store
+            .lock()
+            .await
+            .record_task_terminal_readback(scope, exited, &target, outcome, now_ms())?
+        {
+            self.state.bus.publish(&[event]);
+        }
+        Ok(())
     }
 
     async fn prove_task_plugin_exit(
@@ -1210,13 +1556,28 @@ impl PluginHost {
         namespace: &str,
         identity: &ProcessIdentity,
     ) -> Result<Option<i32>> {
+        let owner = scope.execution_scope();
+        #[cfg(any(windows, target_os = "linux"))]
+        let detached = super::runtime_platform::is_retained_runtime(identity);
+        #[cfg(not(any(windows, target_os = "linux")))]
+        let detached = false;
+        #[cfg(any(windows, target_os = "linux"))]
+        if detached {
+            self.terminate_detached_runtime(
+                &owner,
+                namespace,
+                &task_scope_key(scope),
+                scope.r#gen,
+                identity,
+            )
+            .await?;
+        }
         if namespace.trim().is_empty() {
             return Err(Error::new(
                 ErrorCode::ProcessCustodyUnproven,
                 "Task stop has no recorded custody namespace",
             ));
         }
-        let owner = scope.execution_scope();
         let owned = self.state.running.lock_recover().task(&owner).map(|entry| {
             (
                 Arc::clone(&entry.process),
@@ -1233,7 +1594,11 @@ impl PluginHost {
             }
             let mut process = process.lock().await;
             if !process.family_closed {
-                let termination = process.child.terminate();
+                let termination = if detached {
+                    Ok(())
+                } else {
+                    process.child.terminate()
+                };
                 process.observe_exit(&owner, &endpoint).await;
                 if !process.family_closed {
                     termination?;
@@ -1266,6 +1631,11 @@ impl PluginHost {
             return Ok(exit_code);
         }
 
+        // The Store-backed check above already proved the detached root and
+        // the Runtime-owned Job closed. The legacy Task Job contains its root.
+        if detached {
+            return Ok(None);
+        }
         let scope_key = task_scope_key(scope);
         let generation = scope.r#gen;
         let namespace = namespace.to_owned();
@@ -1278,6 +1648,28 @@ impl PluginHost {
         .await
         .map_err(|_| Error::new(ErrorCode::Unknown, "Task custody recovery task failed"))??;
         Ok(None)
+    }
+
+    #[cfg(windows)]
+    pub(crate) async fn force_task_runtime_root(
+        &self,
+        intent: &eliot_store::TaskRuntimeIntent,
+    ) -> Result<bool> {
+        let Some(identity) = &intent.process_identity else {
+            return Ok(false);
+        };
+        if !crate::platform::windows::runtime::is_retained_runtime(identity) {
+            return Ok(false);
+        }
+        self.terminate_detached_runtime(
+            &intent.scope.execution_scope(),
+            &intent.custody_namespace,
+            &task_scope_key(&intent.scope),
+            intent.scope.r#gen,
+            identity,
+        )
+        .await?;
+        Ok(true)
     }
 
     pub(crate) fn retire_task_plugin(&self, scope: &CommandScope, identity: &ProcessIdentity) {
@@ -1361,6 +1753,17 @@ fn read_pending_task_fact(path: &std::path::Path) -> Result<Option<eliot_core::T
 
 pub(crate) fn task_scope_key(scope: &CommandScope) -> String {
     format!("task-{}-{}", scope.task, scope.attempt_id)
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+fn task_session_readback(value: &Value) -> TaskNativeSession {
+    TaskNativeSession {
+        native_scope: value["native_scope"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned(),
+        native_ref: value["native_ref"].as_str().unwrap_or_default().to_owned(),
+    }
 }
 
 fn task_native_session(

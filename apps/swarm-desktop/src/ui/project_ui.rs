@@ -13,6 +13,7 @@ use super::assignment_ui::{self, AssignMsg};
 use super::menu_ui::{MenuMsg, Target as MenuTarget};
 use super::*;
 use eliot_core::AgentState;
+use eliot_core::api::TaskListResponse;
 
 /// Task rows per page of one state group.
 const PAGE: usize = 25;
@@ -74,6 +75,9 @@ pub(super) enum ProjectMsg {
     Loaded(u64, Group, bool, Fallible<AgentPage>),
     /// The group's next page.
     More(Group),
+    TasksLoaded(u64, u64, Option<String>, Fallible<TaskListResponse>),
+    TaskPage(Option<String>),
+    OpenTask(String),
     /// Open this project's check in Settings › Projects.
     EditCheck,
     /// Who works where (`who`): the read's epoch and its reply.
@@ -106,6 +110,7 @@ pub(super) struct ProjectState {
     pub(super) checkout: String,
     /// Tags reads: a reply for an older project or refresh is dropped.
     epoch: u64,
+    tasks: TaskPage,
     lists: [GroupList; 4],
     /// Who works where, as last read.
     who: Option<Fallible<eliot_core::api::WhoResponse>>,
@@ -113,7 +118,22 @@ pub(super) struct ProjectState {
     finished_open: bool,
 }
 
+#[derive(Clone, Default, PartialEq)]
+struct TaskPage {
+    seq: u64,
+    reading: bool,
+    after: Option<String>,
+    loaded: Option<TaskListResponse>,
+    error: Option<String>,
+}
+
 impl DesktopApp {
+    pub(super) fn resnapshot_project_tasks(&mut self, context: &ComponentContext<Self>) {
+        if !self.project.id.is_empty() {
+            self.read_committed_tasks(self.project.tasks.after.clone(), context);
+        }
+    }
+
     pub(super) fn project_update(&mut self, msg: ProjectMsg, context: &ComponentContext<Self>) {
         match msg {
             ProjectMsg::Loaded(epoch, group, append, page) => {
@@ -148,6 +168,22 @@ impl DesktopApp {
                     self.read_group(group, after, context);
                 }
             }
+            ProjectMsg::TasksLoaded(epoch, seq, after, result) => {
+                let page = &mut self.project.tasks;
+                if epoch == self.project.epoch && seq == page.seq {
+                    page.reading = false;
+                    match result {
+                        Ok(loaded) => {
+                            page.after = after;
+                            page.loaded = Some(loaded);
+                            page.error = None;
+                        }
+                        Err(error) => page.error = Some(error),
+                    }
+                }
+            }
+            ProjectMsg::TaskPage(after) => self.read_committed_tasks(after, context),
+            ProjectMsg::OpenTask(task) => self.visit_task(task, context),
             ProjectMsg::WhoLoaded(epoch, read) => {
                 if epoch == self.project.epoch {
                     self.project.who_reading = false;
@@ -219,6 +255,9 @@ impl DesktopApp {
     /// A group whose read is still running keeps it: on a busy daemon a read
     /// slower than the poll still lands instead of being replaced.
     pub(super) fn read_project(&mut self, context: &ComponentContext<Self>) {
+        if !self.project.tasks.reading {
+            self.read_committed_tasks(self.project.tasks.after.clone(), context);
+        }
         for group in Group::LISTED {
             if !self.project.lists[group as usize].reading {
                 self.read_group(group, None, context);
@@ -226,6 +265,31 @@ impl DesktopApp {
         }
         self.read_who(context);
         self.read_assignment(context);
+    }
+
+    pub(super) fn read_committed_tasks(
+        &mut self,
+        after: Option<String>,
+        context: &ComponentContext<Self>,
+    ) {
+        let Ok(data_dir) = self.data_dir.clone() else {
+            return;
+        };
+        let (id, epoch) = (self.project.id.clone(), self.project.epoch);
+        let page = &mut self.project.tasks;
+        page.seq += 1;
+        page.reading = true;
+        let seq = page.seq;
+        let _task = context.spawn_background(move |_| {
+            let read = client::block_on(config_client::project_tasks(
+                &data_dir,
+                id,
+                after.clone(),
+                PAGE,
+            ))
+            .map_err(|error| error.user_message());
+            Message::Project(ProjectMsg::TasksLoaded(epoch, seq, after, read))
+        });
     }
 
     /// Every task row the page has read, in every group.
@@ -535,6 +599,7 @@ impl DesktopApp {
             refreshing,
             can_launch: self.can_launch_here(&state.checkout),
             target,
+            committed_tasks: state.tasks.clone(),
             groups,
             queued,
             finished_open: state.finished_open,
@@ -704,6 +769,7 @@ pub(super) struct ProjectInput {
     can_launch: bool,
     /// The project's row menu (the sidebar's), when the sidebar lists it.
     target: Option<MenuTarget>,
+    committed_tasks: TaskPage,
     groups: Vec<GroupView>,
     queued: Vec<String>,
     finished_open: bool,
@@ -807,7 +873,11 @@ impl Component for ProjectView {
             assignment_ui::summary_panel(input.manager.as_ref(), context),
         ));
         let left = vec![
-            KeyedView::new("tasks", tasks_panel(input, context)),
+            KeyedView::new(
+                "tasks",
+                committed_tasks_panel(&input.committed_tasks, context),
+            ),
+            KeyedView::new("conversations", tasks_panel(input, context)),
             KeyedView::new("check", check_panel(input, context)),
         ];
         let right = vec![
@@ -825,6 +895,64 @@ impl Component for ProjectView {
             items,
         )
     }
+}
+
+fn committed_tasks_panel(page: &TaskPage, context: &mut ViewContext<ProjectView>) -> View {
+    let mut rows = vec![KeyedView::new("head", page_ui::panel_head("Tasks", None))];
+    let read = |after| context.message(Message::Project(ProjectMsg::TaskPage(after)));
+    if let Some(error) = &page.error {
+        rows.push(KeyedView::new(
+            "error",
+            page_ui::read_failed(error, "Retry", !page.reading, read(page.after.clone())),
+        ));
+    }
+    if let Some(result) = &page.loaded {
+        if result.tasks.is_empty() {
+            rows.push(KeyedView::new(
+                "empty",
+                page_ui::quiet("No Tasks on this page."),
+            ));
+        }
+        for task in &result.tasks {
+            let id = &task.task_id;
+            let title = task.title.clone().unwrap_or_else(|| format!("Task {id}"));
+            let status = super::task_ui::status_label(task.status);
+            rows.push(KeyedView::new(
+                id.as_str(),
+                controls::row(false)
+                    .automation_name(format!("Open Task {title}, {status}"))
+                    .on_click(context.message(Message::Project(ProjectMsg::OpenTask(id.clone()))))
+                    .content(page_ui::two_lines(&title, status)),
+            ));
+        }
+        if page.after.is_some() || result.next_after.is_some() {
+            rows.push(KeyedView::new(
+                "pagination",
+                StackPanel::new()
+                    .orientation(Orientation::Horizontal)
+                    .spacing(tokens::spacing::SM)
+                    .keyed_children(crate::views::slots([
+                        page.after.is_some().then(|| {
+                            controls::outlined()
+                                .is_enabled(!page.reading)
+                                .on_click(read(None))
+                                .content(controls::label("First page"))
+                                .into()
+                        }),
+                        result.next_after.clone().map(|after| {
+                            controls::outlined()
+                                .is_enabled(!page.reading)
+                                .on_click(read(Some(after)))
+                                .content(controls::label("Next page"))
+                                .into()
+                        }),
+                    ])),
+            ));
+        }
+    } else if page.reading {
+        rows.push(KeyedView::new("loading", page_ui::quiet("Reading Tasks…")));
+    }
+    page_ui::panel(tokens::spacing::SM, rows)
 }
 
 /// A row of the Tasks panel (`.item`): the state mark, the title and its
@@ -878,7 +1006,10 @@ fn group_label(text: String, action: Option<View>) -> View {
 }
 
 fn tasks_panel(input: &ProjectInput, context: &mut ViewContext<ProjectView>) -> View {
-    let mut rows: Vec<KeyedView> = vec![KeyedView::new("head", page_ui::panel_head("Tasks", None))];
+    let mut rows: Vec<KeyedView> = vec![KeyedView::new(
+        "head",
+        page_ui::panel_head("Agent conversations", None),
+    )];
     let mut any = false;
     for group in &input.groups {
         let title = group.group.title();
