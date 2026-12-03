@@ -1810,7 +1810,7 @@ async fn serve_connection_with_write_timeout(
     let handle_started = Instant::now();
     let mut measured = false;
     let mut rpc_context = None;
-    let mut store_wait = Duration::ZERO;
+    let mut store_timing = crate::rpc_latency::RequestTiming::default();
     let mut latency_method = None;
     let response = match incoming {
         Ok(Some(Ok(line))) if line.len().saturating_add(1) <= MAX_RPC_FRAME_BYTES => {
@@ -1827,13 +1827,14 @@ async fn serve_connection_with_write_timeout(
                     // nears the worker stack, and the disconnect select
                     // below must not grow this task's future further.
                     let handler = Box::pin(crate::rpc_latency::measure_store_wait(
+                        measured.then_some(handle_started.into_std()),
                         router.handle_rpc_with_log_context(&request, peer),
                     ));
                     // One connection carries one request. A preview watch
                     // long-poll holds a bounded slot for up to 20 seconds; if
                     // the peer goes away first, drop the handler so its
                     // PreviewWatch releases instead of lingering to timeout.
-                    let ((result, context), waited) = if request.method == "turn.preview.watch" {
+                    let ((result, context), timing) = if request.method == "turn.preview.watch" {
                         tokio::select! {
                             output = handler => output,
                             () = peer_disconnected(&mut framed) => return,
@@ -1841,7 +1842,7 @@ async fn serve_connection_with_write_timeout(
                     } else {
                         handler.await
                     };
-                    store_wait = waited;
+                    store_timing = timing;
                     let response = match result {
                         Ok(result) => {
                             arm_shutdown = is_shutdown;
@@ -1905,6 +1906,7 @@ async fn serve_connection_with_write_timeout(
     };
 
     let handle_ns = nanos(handle_started.elapsed());
+    let encode_started = store_timing.admission.is_some().then(Instant::now);
     let mut encoded = if measured {
         #[derive(Serialize)]
         struct TimedResponse<'a> {
@@ -1926,6 +1928,12 @@ async fn serve_connection_with_write_timeout(
     {
         // Optional diagnostics never displace a semantic result that fits.
         encoded = serde_json::to_string(&response);
+    }
+    if let Some(method) = latency_method
+        && let Some(admission) = store_timing.admission
+        && let Some(encode_started) = encode_started
+    {
+        router.record_store_admission(method, admission, encode_started.elapsed());
     }
     #[cfg(debug_assertions)]
     let sending_panic_ack = arm_panic
@@ -1954,7 +1962,7 @@ async fn serve_connection_with_write_timeout(
             && context.principal != "unauthenticated"
             && let Some(method) = latency_method
         {
-            router.record_rpc_latency(method, accepted_at.elapsed(), store_wait);
+            router.record_rpc_latency(method, accepted_at.elapsed(), store_timing.wait);
         }
     } else {
         let (principal, method) = rpc_context

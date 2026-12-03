@@ -89,15 +89,18 @@ impl Router {
         // Keep the Store guard through admission so a workflow edit cannot
         // move the head between the policy read and the Task commit.
         let workflow = store.current_workflow_policy();
-        let change = store.create_task(
-            &principal_name(principal),
-            &request,
-            workflow,
-            scope_admission,
-            &policy,
-            now_ms(),
-        )?;
+        let change = crate::rpc_latency::measure_admission(|| {
+            store.create_task(
+                &principal_name(principal),
+                &request,
+                workflow,
+                scope_admission,
+                &policy,
+                now_ms(),
+            )
+        })?;
         self.flush_task_controls(&mut store)?;
+        crate::rpc_latency::record_owner_ack();
         self.publish_locked(&change.events);
         task_reply(change.value)
     }
@@ -113,14 +116,17 @@ impl Router {
         let mut store = self.inner.store.lock().await;
         super::owner_inbox::check_binding(&store)?;
         self.flush_task_controls(&mut store)?;
-        let change = store.edit_task(
-            &principal_name(principal),
-            &request,
-            scope_admission,
-            &policy,
-            now_ms(),
-        )?;
+        let change = crate::rpc_latency::measure_admission(|| {
+            store.edit_task(
+                &principal_name(principal),
+                &request,
+                scope_admission,
+                &policy,
+                now_ms(),
+            )
+        })?;
         self.flush_task_controls(&mut store)?;
+        crate::rpc_latency::record_owner_ack();
         self.publish_locked(&change.events);
         task_reply(change.value)
     }
@@ -390,8 +396,13 @@ impl Router {
         super::owner_inbox::check_binding(&store)?;
         // Owner cancellation must still reach Store when an earlier journal
         // record is pending. Store sequences the new obligation after it.
-        let change = store.cancel_task(&principal_name(principal), &request, &policy, now_ms())?;
+        let change = crate::rpc_latency::measure_admission(|| {
+            store.cancel_task(&principal_name(principal), &request, &policy, now_ms())
+        })?;
         let durability = self.flush_task_controls(&mut store);
+        if durability.is_ok() {
+            crate::rpc_latency::record_owner_ack();
+        }
         // Wake the existing Stop dispatcher even if the RPC must return an
         // unknown admission outcome.
         self.publish_locked(&change.events);
@@ -410,8 +421,13 @@ impl Router {
         super::owner_inbox::check_binding(&store)?;
         // Like cancellation, an explicit pause must reach the Store behind
         // any earlier pending record and wake the scoped Stop dispatcher.
-        let change = store.stop_task(&principal_name(principal), &request, &policy, now_ms())?;
+        let change = crate::rpc_latency::measure_admission(|| {
+            store.stop_task(&principal_name(principal), &request, &policy, now_ms())
+        })?;
         let durability = self.flush_task_controls(&mut store);
+        if durability.is_ok() {
+            crate::rpc_latency::record_owner_ack();
+        }
         self.publish_locked(&change.events);
         durability?;
         task_reply(change.value)
@@ -427,8 +443,11 @@ impl Router {
         let mut store = self.inner.store.lock().await;
         super::owner_inbox::check_binding(&store)?;
         self.flush_task_controls(&mut store)?;
-        let change = store.resume_task(&principal_name(principal), &request, &policy, now_ms())?;
+        let change = crate::rpc_latency::measure_admission(|| {
+            store.resume_task(&principal_name(principal), &request, &policy, now_ms())
+        })?;
         self.flush_task_controls(&mut store)?;
+        crate::rpc_latency::record_owner_ack();
         self.publish_locked(&change.events);
         task_reply(change.value)
     }

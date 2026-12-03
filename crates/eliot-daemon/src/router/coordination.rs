@@ -25,6 +25,7 @@ use eliot_plugin::sync::LockExt;
 use eliot_store::{MailSendOutcome, MailSendResult};
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
+use std::time::Instant;
 use tokio::{
     sync::{oneshot, watch},
     time::{Duration, MissedTickBehavior, interval},
@@ -40,7 +41,14 @@ pub(super) fn changed_var(event: &Event) -> Option<VarSetResponse> {
 pub(super) struct PendingVarWrite {
     principal: String,
     request: VarSetRequest,
-    reply: oneshot::Sender<Result<eliot_core::api::VarSetResponse>>,
+    queued_at: Option<Instant>,
+    reply: oneshot::Sender<Result<VarWriteReceipt>>,
+}
+
+struct VarWriteReceipt {
+    value: VarSetResponse,
+    commit: Option<(Instant, Duration)>,
+    writer_wait: Duration,
 }
 
 #[derive(Default)]
@@ -318,6 +326,7 @@ impl Router {
             pending.pending.push_back(PendingVarWrite {
                 principal: name,
                 request: request.clone(),
+                queued_at: crate::rpc_latency::observes_admission().then(Instant::now),
                 reply,
             });
             // One owned consumer for every queued group, including after caller
@@ -343,8 +352,11 @@ impl Router {
                 "variable write result was not delivered",
             )
         })??;
-        request.validate_response(&response)?;
-        RpcReply::encode(response)
+        if let Some(commit) = response.commit {
+            crate::rpc_latency::record_admission(commit, response.writer_wait);
+        }
+        request.validate_response(&response.value)?;
+        RpcReply::encode(response.value)
             .map_err(|_| Error::new(ErrorCode::Internal, "variable write could not be encoded"))
     }
 
@@ -355,6 +367,7 @@ impl Router {
         };
         loop {
             let mut store = self.inner.store.lock().await;
+            let acquired_at = Instant::now();
             let pending: Vec<_> = {
                 let mut queue = self.inner.var_writes.lock_recover();
                 if queue.pending.is_empty() {
@@ -369,7 +382,11 @@ impl Router {
                 .iter()
                 .map(|write| (write.principal.clone(), write.request.clone()))
                 .collect();
-            let results = store.var_set_group(&requests, now_ms());
+            let (results, commit) = if pending.iter().any(|write| write.queued_at.is_some()) {
+                eliot_store::observe_commit(|| store.var_set_group(&requests, now_ms()))
+            } else {
+                (store.var_set_group(&requests, now_ms()), None)
+            };
             // Publish all committed rows in Store order before another writer can
             // publish a later sequence, then deliver each caller's own outcome.
             for change in results.iter().filter_map(|result| result.as_ref().ok()) {
@@ -378,7 +395,17 @@ impl Router {
             drop(store);
             self.signal_progress();
             for (write, result) in pending.into_iter().zip(results) {
-                let _ = write.reply.send(result.map(|change| change.value));
+                let _ = write.reply.send(result.map(|change| {
+                    let commit =
+                        commit.filter(|_| write.queued_at.is_some() && !change.events.is_empty());
+                    VarWriteReceipt {
+                        value: change.value,
+                        commit,
+                        writer_wait: write.queued_at.map_or(Duration::ZERO, |queued| {
+                            acquired_at.saturating_duration_since(queued)
+                        }),
+                    }
+                }));
             }
         }
     }
