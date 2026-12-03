@@ -9,6 +9,7 @@ use super::tasks::{
 };
 use super::*;
 
+mod admission_gate;
 mod analysis;
 pub(crate) use analysis::accepted_code_review_on;
 mod detector;
@@ -2746,7 +2747,8 @@ mod runtime {
         pub fn task_controller_keys(&self, now: i64, ready_only: bool) -> Result<Vec<String>> {
             self.ensure_committed_reads()?;
             let ready = format!(
-                "SELECT id AS task_id FROM tasks WHERE status='ready' AND mode='direct'
+                "SELECT id AS task_id FROM tasks WHERE mode='direct' AND (status='ready' OR held_reason='gate:claim')
+                 UNION SELECT t.id FROM tasks t WHERE t.mode='direct' AND t.held_reason IN ('provider','gate:replace_executor')
                  UNION SELECT t.id FROM tasks t JOIN task_attempts a ON a.attempt_id=t.current_attempt_id
                    WHERE t.status='review' AND (a.status IN ('parked','stopped')
                      OR (a.status='lost' AND a.native_work='confirmed_absent'))
@@ -2813,7 +2815,7 @@ mod runtime {
                         JOIN task_admissions r ON r.id=(SELECT id FROM task_admissions
                           WHERE task_id=t.id AND method='task.claim' ORDER BY created_at DESC,id DESC LIMIT 1)
                         JOIN json_each(r.receipt,'$.claim_blockers') b
-                        WHERE t.status='ready' AND t.mode='direct'
+                        WHERE (t.status='ready' OR t.held_reason='gate:claim') AND t.mode='direct'
                           AND json_extract(r.receipt,'$.task.rev')=t.rev
                     ),
                     deadlines AS (
@@ -3165,6 +3167,18 @@ mod runtime {
         if intent.attempt.role == AttemptRole::Manager {
             require_task_manager_authority(tx, &scope.task, &scope.attempt_id)?;
         }
+        if intent.attempt.role == AttemptRole::Executor
+            && !super::admission_gate::claim_sender_admitted_on(
+                tx,
+                scope,
+                &intent.attempt.route_binding,
+            )?
+        {
+            return Err(Error::new(
+                ErrorCode::ProfileError,
+                "Executor Gate basis changed before start",
+            ));
+        }
         let exact = route_qualification_is_exact(
             tx,
             &intent.attempt.route_binding,
@@ -3482,6 +3496,16 @@ mod workspaces {
             .map(parse_workspace_scope)
             .transpose()?
             .ok_or_else(unproven)?;
+        if super::admission_gate::claim_authority_on(conn, scope)?
+            .and_then(|authority| authority.replacement)
+            .is_some_and(|replacement| {
+                replacement.quarantined && replacement.prior_attempt_id() == prior.attempt_id
+            })
+        {
+            // The prior custody row and account slot remain reserved. Start from
+            // the new generation's base without opening the quarantined checkout.
+            return Ok(None);
+        }
         let source = load_task_runtime_intent_on(conn, &prior)?.ok_or_else(unproven)?;
         let workspace = source.workspace.ok_or_else(unproven)?;
         let stopped = match (&workspace.stop_proof, &source.process_identity) {
@@ -3775,6 +3799,8 @@ pub struct TaskClaimOutcome {
     /// Present only when this claim changed the blocker and created a new notice.
     pub new_blocker_notice: Option<TaskClaimBlockerTransition>,
     pub facts: Vec<TaskExecutionFact>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    gate_authority: Option<admission_gate::ClaimAuthority>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -5730,7 +5756,7 @@ impl Store {
         self.connection
             .prepare_cached(
                 "SELECT id,project_id,rev FROM tasks
-                 WHERE id=?1 AND status='ready' AND mode='direct'",
+                 WHERE id=?1 AND mode='direct' AND (status='ready' OR held_reason='gate:claim')",
             )
             .map_err(sql_error)?
             .query_row([task_id], |row| {
@@ -5924,10 +5950,21 @@ impl Store {
                 return Ok(Change { value, events: Vec::new() });
             }
             validate_id_age(&input.op_id,now)?;
-            let state = load_task_execution_state_on(tx,&input.task_id)?;
-            if state.rev != input.expected_rev || state.status != TaskStatus::Ready {
+            let current = load_task_execution_state_on(tx,&input.task_id)?;
+            if current.rev != input.expected_rev || !(current.status == TaskStatus::Ready
+                || current.status == TaskStatus::Held && current.held_reason.as_deref() == Some(admission_gate::CLAIM_WAIT)) {
                 return Err(Error::new(ErrorCode::StaleRevision,"Task changed before claim admission"));
             }
+            let mut state = current.clone();
+            state.status = TaskStatus::Ready;
+            state.held_reason = None;
+            let summary = super::tasks::task_summary(tx,&input.task_id)?;
+            let mut gate_events = Vec::new();
+            let replacement = admission_gate::refresh_replacement_for_claim_tx(tx, &summary, input, now, &mut gate_events)?;
+            if !gate_events.is_empty() && replacement.is_none() {
+                return finish_waiting_claim(tx, input, gate_events);
+            }
+            let released_prior = replacement.as_ref().map(|replacement| replacement.prior_attempt_id());
             let definition_json: String = tx.query_row(
                 "SELECT definition FROM export_pending WHERE task_id=?1 AND rev=?2",
                 params![input.task_id,input.expected_rev], |row| row.get(0),
@@ -5957,7 +5994,8 @@ impl Store {
             }
             if state.current_attempt.as_ref().is_some_and(|attempt|
                 !matches!(attempt.status,AttemptStatus::Stopped)
-                && !(attempt.status==AttemptStatus::Lost && attempt.native_work==NativeWorkEvidence::ConfirmedAbsent)) {
+                && !(attempt.status==AttemptStatus::Lost && attempt.native_work==NativeWorkEvidence::ConfirmedAbsent)
+                && !(matches!(attempt.status,AttemptStatus::Lost | AttemptStatus::Parked) && released_prior == Some(attempt.id.as_str()))) {
                 let attempt_id=state.current_attempt.as_ref().map(|attempt|attempt.id.clone()).unwrap_or_default();
                 push_blocker(&mut blockers,ClaimBlockerReason::PriorCustody,vec![attempt_id],
                     "Prior Task Attempt custody is still active or unknown",None);
@@ -6010,9 +6048,8 @@ impl Store {
             }
             let route_ok = match (&input.route_binding,&input.qualification_binding) {
                 (Some(route),Some(qualification)) => {
-                    let routes = definitions::routes(tx)?;
-                    let current_route = routes.definition.as_ref().and_then(|value| value.route.iter().find(|v|v.id==route.route_id));
-                    current_route.is_some_and(|current| route.routes_rev==routes.routes_rev
+                    let current_route = admission_gate::selected_for_task_on(tx, &input.task_id, &definition.project_id)?;
+                    current_route.is_some_and(|(_, current)| current.id==route.route_id
                         && current.harness==route.harness
                         && current.model==route.model && current.account==route.account_id
                         && qualification.target.route_id==route.route_id
@@ -6071,17 +6108,34 @@ impl Store {
             if workflow.is_none() {
                 push_blocker(&mut blockers,ClaimBlockerReason::Definition,vec![input.task_id.clone()],
                     "Accepted workflow policy is unavailable",None);
-            } else if workflow.as_ref().is_some_and(|workflow| workflow.gate.claim != "auto") {
-                push_blocker(&mut blockers,ClaimBlockerReason::Definition,vec![input.task_id.clone()],
-                    "Accepted workflow requires Owner approval for claim",None);
+            }
+            let owner_gate = workflow.as_ref().is_some_and(|workflow| workflow.gate.claim == "owner");
+            let gate = admission_gate::refresh_claim_gate_tx(
+                tx, &summary, workflow_rev.unwrap_or_default(), owner_gate, input, now, &mut gate_events,
+            )?;
+            if owner_gate && blockers.is_empty() && !gate.as_ref().map(|gate| admission_gate::approved_claim_matches(gate, input)).transpose()?.unwrap_or(false) {
+                if gate.is_none() {
+                    gate_events.push(admission_gate::open_claim_gate_tx(tx, &summary, input, workflow_rev.unwrap_or_default(), now)?);
+                }
+                return finish_waiting_claim(tx, input, gate_events);
             }
             let claim_ttl_min = workflow.map(|workflow| workflow.limits.claim_ttl_min);
             let claim_deadline_ms = now.saturating_add(i64::try_from(claim_ttl_min.unwrap_or(0)).unwrap_or(0).saturating_mul(60_000));
             let facts = ClaimFacts { task_id:input.task_id.clone(),expected_rev:input.expected_rev,
                 next_gen:state.r#gen.saturating_add(1),attempt_id:input.attempt_id.clone(),op_id:input.op_id.clone(),
                 now_ms:now,claim_deadline_ms,attempts_left:state.attempts_left,
-                route_binding:input.route_binding.clone(),blockers:blockers.clone() };
+                route_binding:input.route_binding.clone(),released_prior_attempt_id:released_prior.map(str::to_owned),
+                blockers:blockers.clone() };
             let mut transition = reduce_task_execution(&state,&TaskExecutionEvent::Claim(facts))?;
+            if gate.is_some() {
+                if transition.state.status == TaskStatus::Claimed || budget_blocked {
+                    admission_gate::write_claim_gate_tx(tx, &input.task_id, None)?;
+                } else {
+                    transition.state = current.clone();
+                }
+            } else if replacement.is_some() && transition.state.status == TaskStatus::Claimed {
+                admission_gate::consume_replacement_gate_tx(tx, &input.task_id)?;
+            }
             let budget_events = if budget_blocked {
                 let events = hold_task_budget_tx(tx,&input.task_id,&input.op_id,now)?;
                 transition.state = load_task_execution_state_on(tx,&input.task_id)?;
@@ -6092,7 +6146,6 @@ impl Store {
             });
             let prior = latest_claim_blocker(tx,&input.task_id)?;
             let changed_blocker = primary.as_ref().is_some_and(|blocker| !same_blocker(prior.as_ref(),blocker));
-            let summary = super::tasks::task_summary(tx,&input.task_id)?;
             let blocker_transition = if let Some(blocker)=primary.as_ref() {
                 Some(TaskClaimBlockerTransition { task_id:input.task_id.clone(),project_id:summary.project_id.clone(),
                     transition_key:if changed_blocker { input.op_id.clone() } else { prior.as_ref().map(|v|v.transition_key.clone()).unwrap_or_else(||input.op_id.clone()) },
@@ -6100,6 +6153,8 @@ impl Store {
                     retry_at_ms:blocker.retry_at_ms,changed_at_ms:if changed_blocker {now}else{prior.as_ref().map(|v|v.changed_at_ms).unwrap_or(now)},
                     next_step:blocker_next_step(blocker),owner_action:blocker_owner_action(blocker.reason) })
             } else {None};
+            let gate_authority = (transition.state.status == TaskStatus::Claimed)
+                .then(|| admission_gate::claim_authority(gate.as_ref(), replacement)).flatten();
             let value = TaskClaimOutcome {
                 task:TaskMutationResponse { id:input.op_id.clone(),task_id:input.task_id.clone(),rev:transition.state.rev,
                     status:transition.state.status,budget_root_id:summary.budget_root_id.clone(),
@@ -6107,10 +6162,11 @@ impl Store {
                 attempt:transition.state.current_attempt.clone(),claim_blocker:primary,claim_blockers:blockers,
                 new_blocker_notice:changed_blocker.then(||blocker_transition.clone()).flatten(),blocker_transition,
                 facts:transition.facts.clone(),
+                gate_authority,
             };
             let mut events=if budget_blocked {
                 budget_events
-            } else if transition.state != state {
+            } else if transition.state != current {
                 if let Some(workflow_rev)=workflow_rev {
                     super::tasks::pin_task_workflow_tx(tx,&input.task_id,workflow_rev)?;
                 }
@@ -6135,6 +6191,7 @@ impl Store {
                 };
                 coordination::sync_owner_wait_tx(tx, &key, Some(&wait), now)?;
             }
+            events.splice(0..0, gate_events);
             Ok(Change { value,events })
         })
     }
@@ -6399,6 +6456,36 @@ pub(super) fn require_task_manager_authority(
         ));
     }
     Ok(())
+}
+
+fn finish_waiting_claim(
+    tx: &Transaction<'_>,
+    input: &TaskClaimInput,
+    events: Vec<Event>,
+) -> Result<Change<TaskClaimOutcome>> {
+    let task = super::tasks::task_summary(tx, &input.task_id)?;
+    Ok(Change {
+        value: TaskClaimOutcome {
+            task: TaskMutationResponse {
+                id: input.op_id.clone(),
+                task_id: task.task_id,
+                rev: task.rev,
+                status: task.status,
+                budget_root_id: task.budget_root_id,
+                held_reason: task.held_reason,
+                plan_ready: task.plan_ready,
+                edit_disposition: None,
+            },
+            attempt: None,
+            claim_blocker: None,
+            claim_blockers: Vec::new(),
+            blocker_transition: None,
+            new_blocker_notice: None,
+            facts: Vec::new(),
+            gate_authority: None,
+        },
+        events,
+    })
 }
 
 fn manager_blocker(reason: ClaimBlockerReason, id: &str, detail: &str) -> ClaimBlocker {

@@ -3,10 +3,11 @@
 use super::*;
 use eliot_core::AcceptedRouteBinding;
 use eliot_core::api::{
-    TaskBudgetView, TaskCreateRequest, TaskDefinition, TaskEditRequest, TaskListRequest,
-    TaskListResponse, TaskMode, TaskMutationResponse, TaskPlanAllocation, TaskPlanChild,
-    TaskPlanRequest, TaskPlanResponse, TaskReportScope, TaskResult, TaskStatus, TaskSummary,
-    WorkflowDefinition, is_git_oid,
+    TaskBudgetView, TaskCreateRequest, TaskDefinition, TaskEditRequest, TaskGateDecisionRequest,
+    TaskGateGetRequest, TaskGateGetResponse, TaskGateState, TaskGateSubject, TaskGateView,
+    TaskListRequest, TaskListResponse, TaskMode, TaskMutationResponse, TaskPlanAllocation,
+    TaskPlanChild, TaskPlanRequest, TaskPlanResponse, TaskReportScope, TaskResult, TaskStatus,
+    TaskSummary, WorkflowDefinition, is_git_oid,
 };
 
 pub struct TaskExport {
@@ -19,6 +20,163 @@ pub struct TaskExport {
 
 pub(super) const TASK_INFRA_FIXED_METHOD: &str = "task.infra_fixed";
 pub(super) const TASK_GATE_DECIDE: &str = "task.gate.decide";
+
+impl Store {
+    pub fn task_gate(&self, request: &TaskGateGetRequest) -> Result<TaskGateGetResponse> {
+        self.ensure_committed_reads()?;
+        let task = &request.task_id;
+        let summary = task_summary(&self.connection, task)?;
+        let gate = if matches!(summary.status, TaskStatus::Done | TaskStatus::Cancelled) {
+            Self::cleanup_task_gate_on(&self.connection, task, request.workspace_id.as_deref())?
+        } else if request.workspace_id.is_none() {
+            match Self::claim_task_gate_on(&self.connection, task)? {
+                Some(gate) => Some(gate),
+                None => Self::merge_task_gate_on(&self.connection, task)?,
+            }
+        } else {
+            None
+        };
+        Ok(TaskGateGetResponse { gate })
+    }
+
+    pub fn decide_task_gate(
+        &mut self,
+        principal: &str,
+        request: &TaskGateDecisionRequest,
+        secrets: &core::SecretPolicy,
+        now: i64,
+    ) -> Result<Change<TaskMutationResponse>> {
+        request.validate()?;
+        if principal != "owner" {
+            return Err(Error::new(
+                ErrorCode::NotAllowed,
+                "Gate decisions require Owner authority",
+            ));
+        }
+        let admission = TaskAdmission::prepare(
+            principal,
+            &request.id,
+            TASK_GATE_DECIDE,
+            request,
+            secrets,
+            now,
+        )?;
+        self.ensure_committed_reads()?;
+        if let Some(value) = replay(
+            &self.connection,
+            &request.id,
+            principal,
+            TASK_GATE_DECIDE,
+            &admission.digest,
+        )? {
+            return Ok(Change {
+                value,
+                events: Vec::new(),
+            });
+        }
+        self.task_write(|tx| {
+            admission.commit_with_events(tx, |tx, events| {
+                if Self::decide_cleanup_task_gate_tx(tx, request, now)?
+                    || Self::decide_claim_task_gate_tx(tx, request, now, events)?
+                    || Self::decide_merge_task_gate_tx(tx, request, now)?
+                {
+                    return gate_decision_response(tx, request);
+                }
+                Err(stale_task_gate())
+            })
+        })
+        .map_err(|mut error| {
+            if error.code == ErrorCode::StaleSubject {
+                error.code = ErrorCode::Conflict;
+                if error.failure_where.is_none() {
+                    return error.with_where("task.gate.basis");
+                }
+            }
+            error
+        })
+    }
+}
+
+pub(super) fn require_open_task_gate(
+    request: &TaskGateDecisionRequest,
+    gate: &TaskGateView,
+) -> Result<()> {
+    if request.task_id == gate.task_id
+        && request.gate_id == gate.id
+        && request.expected_rev == gate.rev
+        && gate.state == TaskGateState::Open
+    {
+        return Ok(());
+    }
+    Err(stale_task_gate())
+}
+
+fn stale_task_gate() -> Error {
+    Error::new(
+        ErrorCode::StaleSubject,
+        "Gate changed. Read the current Task Gate.",
+    )
+}
+
+pub(super) fn open_task_gate_on(
+    conn: &Connection,
+    task: &TaskSummary,
+    workflow_rev: i64,
+    subject: TaskGateSubject,
+) -> Result<TaskGateView> {
+    Ok(TaskGateView {
+        id: ulid::Ulid::generate().to_string(),
+        task_id: task.task_id.clone(),
+        rev: task.rev,
+        r#gen: task.r#gen,
+        workflow_rev,
+        policy_rev: task_gate_policy_revision(conn, &task.task_id)?,
+        subject,
+        state: TaskGateState::Open,
+    })
+}
+
+pub(super) fn task_gate_policy_revision(conn: &Connection, task: &str) -> Result<i64> {
+    Ok(db!(conn.query_row(
+        "SELECT COALESCE(policy_rev,0) FROM tasks WHERE id=?1",
+        [task],
+        |row| row.get(0),
+    )))
+}
+
+pub(super) fn task_gate_event(
+    tx: &Transaction<'_>,
+    gate: &TaskGateView,
+    kind: &str,
+    now: i64,
+) -> Result<Event> {
+    insert_daemon_event(
+        tx,
+        now,
+        kind,
+        "task",
+        None,
+        None,
+        json!({"task_id":gate.task_id,"gate_id":gate.id,"rev":gate.rev,"gen":gate.r#gen,"subject":gate.subject}),
+    )
+}
+
+fn gate_decision_response(
+    conn: &Connection,
+    request: &TaskGateDecisionRequest,
+) -> Result<TaskMutationResponse> {
+    let summary = task_summary(conn, &request.task_id)?;
+    Ok(TaskMutationResponse {
+        id: request.id.clone(),
+        task_id: request.task_id.clone(),
+        rev: summary.rev,
+        status: summary.status,
+        budget_root_id: summary.budget_root_id,
+        held_reason: summary.held_reason,
+        plan_ready: summary.plan_ready,
+        edit_disposition: None,
+    })
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -322,6 +480,14 @@ impl<'a> TaskAdmission<'a> {
         tx: &Transaction<'_>,
         apply: impl FnOnce(&Transaction<'_>) -> Result<TaskMutationResponse>,
     ) -> Result<Change<TaskMutationResponse>> {
+        self.commit_with_events(tx, |tx, _events| apply(tx))
+    }
+
+    fn commit_with_events(
+        self,
+        tx: &Transaction<'_>,
+        apply: impl FnOnce(&Transaction<'_>, &mut Vec<Event>) -> Result<TaskMutationResponse>,
+    ) -> Result<Change<TaskMutationResponse>> {
         let Self {
             principal,
             id,
@@ -352,7 +518,8 @@ impl<'a> TaskAdmission<'a> {
             ));
         }
         let control = task_control_context(tx, principal, method, &payload)?;
-        let value = apply(tx)?;
+        let mut events = Vec::new();
+        let value = apply(tx, &mut events)?;
         db!(insert_write_tx(
             tx, id, principal, method, &digest, "null", now
         ));
@@ -406,23 +573,13 @@ impl<'a> TaskAdmission<'a> {
                 event_data["reason"] = reason.clone();
             }
         }
-        let event = insert_daemon_event(tx, now, kind, "task", None, None, event_data)?;
+        events.push(insert_daemon_event(
+            tx, now, kind, "task", None, None, event_data,
+        )?);
         record_task_control_tx(
-            tx,
-            control,
-            principal,
-            method,
-            &digest,
-            payload,
-            secrets,
-            &value,
-            std::slice::from_ref(&event),
-            now,
+            tx, control, principal, method, &digest, payload, secrets, &value, &events, now,
         )?;
-        Ok(Change {
-            value,
-            events: vec![event],
-        })
+        Ok(Change { value, events })
     }
 }
 
@@ -1934,6 +2091,26 @@ fn task_owner_wait(reason: &str) -> eliot_core::api::OwnerWait {
             "Wait for the claim decision before assigning the executor.",
             Some("Review the proposed Task claim."),
         ),
+        "claim_gate_approved" => (
+            reason,
+            "Swarm will recheck the approved route, dependencies, writer scope, budget and capacity before claiming.",
+            None,
+        ),
+        "claim_gate_rejected" => (
+            reason,
+            "Swarm will wait for a changed claim basis or a Task edit.",
+            None,
+        ),
+        "replacement_gate_rejected" => (
+            reason,
+            "Swarm will wait for a changed replacement basis.",
+            None,
+        ),
+        "replacement_route" => (
+            reason,
+            "Swarm will recheck the configured replacement route and prior writer custody.",
+            None,
+        ),
         "review_custody" => (
             "review_custody",
             "Swarm will assign a reviewer when the previous Runtime has drained.",
@@ -3405,11 +3582,20 @@ pub(super) fn set_task_merge_gate_tx(
     task: &str,
     gate: Option<&str>,
 ) -> Result<()> {
+    set_task_gate_wait_tx(tx, task, "merge", gate, gate.map(|_| "integrating"))
+}
+
+pub(super) fn set_task_gate_wait_tx(
+    tx: &Transaction<'_>,
+    task: &str,
+    kind: &str,
+    gate: Option<&str>,
+    wait_from: Option<&str>,
+) -> Result<()> {
     let updated = db!(tx.execute(
-        "UPDATE tasks SET gate_wait=?2,
-         prev_status=CASE WHEN json_extract(?2,'$.state')='open' THEN 'integrating' ELSE NULL END
-         WHERE id=?1 AND (gate_wait IS NULL OR json_extract(gate_wait,'$.subject.kind')='merge')",
-        params![task, gate],
+        "UPDATE tasks SET gate_wait=?2,prev_status=CASE WHEN json_extract(?2,'$.state')='open' THEN ?4 ELSE NULL END
+         WHERE id=?1 AND (gate_wait IS NULL OR json_extract(gate_wait,'$.subject.kind')=?3)",
+        params![task, gate, kind, wait_from],
     ));
     if updated == 0 && gate.is_some() {
         return Err(Error::new(

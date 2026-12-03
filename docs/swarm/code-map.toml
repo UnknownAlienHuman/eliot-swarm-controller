@@ -6437,3 +6437,12 @@ target = "integrator.md"
 take = "Bind retained owner decisions to the exact prepared main Step and recheck the basis before effect."
 why = "The existing Task admission writer journals decisions. The integration journal records the decision applied to the outgoing Step."
 src = "checked"
+
+[[entry]]
+path = "crates/eliot-store/src/task_attempts/admission_gate.rs"
+fate = "keep"
+stage = 7
+target = "task-controller.md"
+take = "Bind executor claim and replacement Gates to the selected route, proposal, custody and policy. Recheck the committed decision before start."
+why = "The Task controller uses the existing claim transaction and original Start intent for effects and recovery."
+src = "checked"

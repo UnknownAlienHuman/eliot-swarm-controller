@@ -2269,13 +2269,13 @@ mod cleanup {
                         if workflow.gate.cleanup == "owner" && cleanup_gate_matches(tx, &step, &gate, rev)? {
                             step.admission.gate = Some(gate);
                         } else {
-                            events.push(merge_gate::gate_event(tx, &gate.view, "task.gate_superseded", now)?);
+                            events.push(crate::tasks::task_gate_event(tx, &gate.view, "task.gate_superseded", now)?);
                         }
                     }
                     if workflow.gate.cleanup == "owner" && !cleanup_approved(&step) {
                         if step.admission.gate.is_none() {
                             let gate = open_cleanup_gate(tx, &step, rev)?;
-                            events.push(merge_gate::gate_event(tx, &gate.view, "task.gate_opened", now)?);
+                            events.push(crate::tasks::task_gate_event(tx, &gate.view, "task.gate_opened", now)?);
                             step.admission.gate = Some(gate);
                             db!(tx.execute(
                                 "UPDATE integration_steps SET admissions=?2 WHERE id=?1",
@@ -2414,11 +2414,8 @@ mod cleanup {
         let mut step = read_cleanup(tx, &id)?;
         let mut gate = step.admission.gate.take().ok_or_else(cleanup_integrity)?;
         let (rev, workflow) = budget_workflow(tx)?;
-        if gate.view.state != TaskGateState::Open
-            || gate.view.rev != request.expected_rev
-            || workflow.gate.cleanup != "owner"
-            || !cleanup_gate_matches(tx, &step, &gate, rev)?
-        {
+        crate::tasks::require_open_task_gate(request, &gate.view)?;
+        if workflow.gate.cleanup != "owner" || !cleanup_gate_matches(tx, &step, &gate, rev)? {
             return Err(stale(
                 "Cleanup Gate changed. Read the current Workspace Gate.",
             ));
@@ -2449,16 +2446,7 @@ mod cleanup {
         let task = &step.workspace.scope.task;
         let summary = task_summary(conn, task)?;
         Ok(CleanupGate {
-            view: TaskGateView {
-                id: ulid::Ulid::generate().to_string(),
-                task_id: task.clone(),
-                rev: summary.rev,
-                r#gen: summary.r#gen,
-                workflow_rev: rev,
-                policy_rev: merge_gate::policy_revision(conn, task)?,
-                subject: cleanup_subject(step)?,
-                state: TaskGateState::Open,
-            },
+            view: crate::tasks::open_task_gate_on(conn, &summary, rev, cleanup_subject(step)?)?,
             writer_basis: cleanup_writer_basis(step)?,
             decision_id: None,
         })
@@ -2501,7 +2489,7 @@ mod cleanup {
                 && gate.view.rev == step.task_rev
                 && gate.view.r#gen == summary.r#gen
                 && gate.view.workflow_rev == workflow_rev
-                && gate.view.policy_rev == merge_gate::policy_revision(conn, task)?
+                && gate.view.policy_rev == crate::tasks::task_gate_policy_revision(conn, task)?
                 && step.effect != TaskCleanupEffect::Archive
                 && gate.view.subject == cleanup_subject(step)?
                 && gate.writer_basis == cleanup_writer_basis(step)?,

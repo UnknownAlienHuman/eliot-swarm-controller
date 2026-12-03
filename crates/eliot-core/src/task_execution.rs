@@ -399,6 +399,8 @@ pub struct ClaimFacts {
     pub claim_deadline_ms: i64,
     pub attempts_left: i64,
     pub route_binding: Option<AcceptedRouteBinding>,
+    /// Exact prior writer whose replacement custody was proven by Store admission.
+    pub released_prior_attempt_id: Option<String>,
     pub blockers: Vec<ClaimBlocker>,
 }
 
@@ -1221,11 +1223,22 @@ pub fn reduce_task_execution(
                     blockers: claim.blockers.clone(),
                 });
             } else {
-                if state.current_attempt.as_ref().is_some_and(|attempt| {
-                    !matches!(attempt.status, AttemptStatus::Stopped)
-                        && !(attempt.status == AttemptStatus::Lost
-                            && attempt.native_work == NativeWorkEvidence::ConfirmedAbsent)
-                }) {
+                if state
+                    .current_attempt
+                    .as_ref()
+                    .is_some_and(|attempt| match attempt.status {
+                        AttemptStatus::Stopped => false,
+                        AttemptStatus::Lost
+                            if attempt.native_work == NativeWorkEvidence::ConfirmedAbsent =>
+                        {
+                            false
+                        }
+                        AttemptStatus::Lost | AttemptStatus::Parked => {
+                            claim.released_prior_attempt_id.as_deref() != Some(&attempt.id)
+                        }
+                        _ => true,
+                    })
+                {
                     return Err(invalid_transition(
                         "claim lacks proof that prior Attempt custody is closed",
                     ));

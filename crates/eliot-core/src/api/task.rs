@@ -255,11 +255,20 @@ pub struct TaskGateGetResponse {
 pub enum TaskGateState {
     Open,
     Approved,
+    Rejected,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, JsonSchema, Deserialize, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum TaskGateSubject {
+    Claim {
+        route_binding: crate::AcceptedRouteBinding,
+    },
+    ReplaceExecutor {
+        prior_attempt_id: String,
+        reason: String,
+        route_binding: crate::AcceptedRouteBinding,
+    },
     Merge {
         step_id: String,
         base: String,
@@ -300,6 +309,19 @@ impl TaskGateGetRequest {
     pub fn validate_response(&self, reply: &TaskGateGetResponse) -> Result<()> {
         if let Some(gate) = &reply.gate {
             let subject_valid = match &gate.subject {
+                TaskGateSubject::Claim { route_binding } => {
+                    self.workspace_id.is_none() && valid_gate_route(route_binding)
+                }
+                TaskGateSubject::ReplaceExecutor {
+                    prior_attempt_id,
+                    reason,
+                    route_binding,
+                } => {
+                    self.workspace_id.is_none()
+                        && crate::validate_command_id(prior_attempt_id).is_ok()
+                        && valid_text(reason)
+                        && valid_gate_route(route_binding)
+                }
                 TaskGateSubject::Merge {
                     step_id,
                     base,
@@ -345,6 +367,21 @@ impl TaskGateGetRequest {
         }
         Ok(())
     }
+}
+
+fn valid_gate_route(route: &crate::AcceptedRouteBinding) -> bool {
+    route.routes_rev >= 0
+        && [
+            &route.route_id,
+            &route.harness,
+            &route.verified_version,
+            &route.model,
+            &route.account_id,
+            &route.process_profile_id,
+            &route.process_profile_rev,
+        ]
+        .into_iter()
+        .all(|value| valid_text(value))
 }
 
 /// Approve a current Gate, or reject it with a nonblank reason.
