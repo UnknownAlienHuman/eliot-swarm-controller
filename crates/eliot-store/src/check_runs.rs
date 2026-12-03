@@ -1702,20 +1702,28 @@ pub(super) fn settle_external_ci_tx(
     external_ci_progress(rows.iter(), &scope.outgoing_oid, now)
 }
 
+#[derive(serde::Serialize)]
+pub(super) struct ExternalCiAdmission {
+    pub id: String,
+    repository_id: Option<u64>,
+    native_id: Option<u64>,
+    producer_id: Option<u64>,
+}
+
 pub(super) fn passing_external_ci_on(
     conn: &Connection,
     author: &CommandScope,
     scope: &ExternalCiScope,
     requirements: &ExternalCiRequirements,
-    observed_at: i64,
-) -> Result<Vec<String>> {
+    observed_at: Option<i64>,
+) -> Result<Vec<ExternalCiAdmission>> {
     requirements
         .iter()
         .map(|(key, check)| {
             let (id, status, receipt) = external_ci_on(conn, author, scope, key, check)?
                 .ok_or_else(|| ci_stale("Required external CI receipt is missing"))?;
             if status != "passed"
-                || receipt.observed_at != Some(observed_at)
+                || observed_at.is_some_and(|at| receipt.observed_at != Some(at))
                 || !receipt.repository_id.is_some_and(|id| {
                     id > 0
                         && scope
@@ -1731,7 +1739,17 @@ pub(super) fn passing_external_ci_on(
                     "Required external CI is not passing for the prepared OID",
                 ));
             }
-            Ok(id)
+            Ok(ExternalCiAdmission {
+                id,
+                repository_id: receipt.repository_id,
+                native_id: receipt
+                    .observation
+                    .as_ref()
+                    .and_then(|observation| observation.native_id),
+                producer_id: receipt
+                    .observation
+                    .and_then(|observation| observation.producer_id),
+            })
         })
         .collect()
 }

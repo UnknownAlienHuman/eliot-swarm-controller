@@ -18,6 +18,7 @@ pub struct TaskExport {
 }
 
 pub(super) const TASK_INFRA_FIXED_METHOD: &str = "task.infra_fixed";
+pub(super) const TASK_GATE_DECIDE: &str = "task.gate.decide";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -350,6 +351,8 @@ impl<'a> TaskAdmission<'a> {
                 event_kind: match method {
                     "task.create" => "task.created",
                     TASK_INFRA_FIXED_METHOD => TASK_INFRA_FIXED_METHOD,
+                    TASK_GATE_DECIDE if payload.get("reject").is_some() => "task.gate_rejected",
+                    TASK_GATE_DECIDE => "task.gate_approved",
                     _ if deferred_edit => "task.edit_pending",
                     _ => "task.edited",
                 },
@@ -418,7 +421,14 @@ impl<'a> TaskAdmission<'a> {
             tx, id, principal, method, &digest, "null", now
         ));
         insert_task_admission_tx(tx, id, principal, method, &digest, &task_id, &receipt, now)?;
-        let event = insert_daemon_event(tx, now, event_kind, "task", None, None, json!(value))?;
+        let mut event_data = json!(value);
+        if method == TASK_GATE_DECIDE {
+            event_data["gate_id"] = payload["gate_id"].clone();
+            if let Some(reason) = payload.get("reject") {
+                event_data["reason"] = reason.clone();
+            }
+        }
+        let event = insert_daemon_event(tx, now, event_kind, "task", None, None, event_data)?;
         if requeue {
             record_task_queue_ticket_tx(tx, &task_id, event.seq)?;
         }
@@ -1064,6 +1074,14 @@ impl Store {
                     .map(|_| ()),
                 "task.budget.approve" => self
                     .approve_task_budget(
+                        "owner",
+                        &decode_control_payload(&record)?,
+                        secrets,
+                        record.at,
+                    )
+                    .map(|_| ()),
+                TASK_GATE_DECIDE => self
+                    .decide_task_gate(
                         "owner",
                         &decode_control_payload(&record)?,
                         secrets,
@@ -1781,11 +1799,11 @@ fn task_owner_wait(reason: &str) -> eliot_core::api::OwnerWait {
                 "Restore read access and check whether the approved credential may write the ref.",
             ),
         ),
-        "integration_owner_gate" => (
-            reason,
-            "Swarm will recheck the merge Gate against the current workflow before sending.",
+        "integration_owner_gate" | "gate:merge" => (
+            "integration_owner_gate",
+            "Swarm will recheck the approved Candidate, current policy and target before sending.",
             Some(
-                "Use auto merge for this workflow while owner merge approval is unavailable, or cancel the Task.",
+                "Read the current Gate with swarm task gate. Use swarm task gate-decide to approve or reject it.",
             ),
         ),
         "integration_workflow_changed" => (
@@ -1975,11 +1993,6 @@ fn task_owner_wait(reason: &str) -> eliot_core::api::OwnerWait {
             reason,
             "Wait for the claim decision before assigning the executor.",
             Some("Review the proposed Task claim."),
-        ),
-        "gate:merge" => (
-            reason,
-            "Wait for the merge decision on the checked Candidate.",
-            Some("Review the Candidate and approve the merge gate when ready."),
         ),
         "review_custody" => (
             "review_custody",
@@ -3478,6 +3491,26 @@ pub(super) fn record_task_queue_ticket_tx(
         "UPDATE tasks SET queue_ticket=?2 WHERE id=?1 AND status='queued' AND queue_ticket=0",
         params![task, seq]
     ));
+    Ok(())
+}
+
+pub(super) fn set_task_merge_gate_tx(
+    tx: &Transaction<'_>,
+    task: &str,
+    gate: Option<&str>,
+) -> Result<()> {
+    let updated = db!(tx.execute(
+        "UPDATE tasks SET gate_wait=?2,
+         prev_status=CASE WHEN json_extract(?2,'$.state')='open' THEN 'integrating' ELSE NULL END
+         WHERE id=?1 AND (gate_wait IS NULL OR json_extract(gate_wait,'$.subject.kind')='merge')",
+        params![task, gate],
+    ));
+    if updated == 0 && gate.is_some() {
+        return Err(Error::new(
+            ErrorCode::StaleSubject,
+            "Task is waiting on another Gate",
+        ));
+    }
     Ok(())
 }
 

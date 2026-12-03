@@ -771,6 +771,7 @@ fn prune_acknowledged_mail_select() -> String {
     format!(
         "SELECT delivery_id FROM messages
         WHERE {MAIL_ACKNOWLEDGED} AND {ACK_AGE} AND {ACK_UNPINNED}
+          AND (recipient<>0 OR owner_wait_closed_at IS NOT NULL)
         ORDER BY read_at, delivery_id LIMIT ?2"
     )
 }

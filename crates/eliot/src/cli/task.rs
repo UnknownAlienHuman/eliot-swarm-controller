@@ -4,7 +4,8 @@ use super::{
 };
 use eliot_core::api::{
     TaskBudgetApproveRequest, TaskBudgetGetRequest, TaskBudgetView, TaskCancelRequest,
-    TaskControlResponse, TaskCreateRequest, TaskDefinition, TaskEditRequest, TaskGetRequest,
+    TaskControlResponse, TaskCreateRequest, TaskDefinition, TaskEditRequest,
+    TaskGateDecisionRequest, TaskGateGetRequest, TaskGateGetResponse, TaskGetRequest,
     TaskGetResponse, TaskInfraFixedRequest, TaskListRequest, TaskListResponse,
     TaskMutationResponse, TaskResumeRequest, TaskStopRequest,
 };
@@ -324,6 +325,37 @@ async fn run_command(
                 &data_dir,
                 json_output,
                 "task.budget.approve",
+                request,
+                TaskMutationResponse
+            )
+        }
+        TaskCommand::Gate { task_id } => {
+            let request = TaskGateGetRequest { task_id };
+            read_and_print!(
+                &data_dir,
+                json_output,
+                "task.gate.get",
+                request,
+                TaskGateGetResponse
+            )
+        }
+        TaskCommand::GateDecide {
+            task_id,
+            expected_rev,
+            gate_id,
+            reject,
+        } => {
+            let request = TaskGateDecisionRequest {
+                id: required_id()?,
+                task_id,
+                expected_rev,
+                gate_id,
+                reject,
+            };
+            mutate_and_print!(
+                &data_dir,
+                json_output,
+                "task.gate.decide",
                 request,
                 TaskMutationResponse
             )

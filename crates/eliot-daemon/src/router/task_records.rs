@@ -4,7 +4,8 @@ use eliot_core::ErrorCode;
 use eliot_core::api::{
     BindingGetRequest, BindingGetResponse, BindingListRequest, BindingListResponse, SecretScanKey,
     TaskBudgetApproveRequest, TaskBudgetGetRequest, TaskBudgetView, TaskCancelRequest,
-    TaskControlResponse, TaskCreateRequest, TaskEditRequest, TaskGetRequest, TaskGetResponse,
+    TaskControlResponse, TaskCreateRequest, TaskEditRequest, TaskGateDecisionRequest,
+    TaskGateGetRequest, TaskGateGetResponse, TaskGetRequest, TaskGetResponse,
     TaskInfraFixedRequest, TaskKind, TaskListRequest, TaskListResponse, TaskManagerStartRequest,
     TaskManagerStartResponse, TaskMutationResponse, TaskPlanRequest, TaskPlanResponse, TaskResult,
     TaskResumeRequest, TaskStopRequest,
@@ -43,6 +44,32 @@ impl Router {
             store.approve_task_budget(&principal_name(principal), &request, &policy, now_ms())?;
         self.flush_task_controls(&mut store)?;
         self.publish_locked(&change.events);
+        task_reply(change.value)
+    }
+
+    pub(super) async fn task_gate_get(
+        &self,
+        params: RpcParams<'_, TaskGateGetRequest>,
+    ) -> Result<RpcReply<TaskGateGetResponse>> {
+        let request = params.decode()?;
+        request.validate()?;
+        task_reply(self.inner.store.lock().await.task_gate(&request.task_id)?)
+    }
+
+    pub(super) async fn task_gate_decide(
+        &self,
+        params: RpcParams<'_, TaskGateDecisionRequest>,
+        principal: &Principal,
+    ) -> Result<RpcReply<TaskMutationResponse>> {
+        let request = params.decode()?;
+        let policy = self.secret_policy_snapshot();
+        let mut store = self.inner.store.lock().await;
+        self.flush_task_controls(&mut store)?;
+        let change =
+            store.decide_task_gate(&principal_name(principal), &request, &policy, now_ms())?;
+        self.flush_task_controls(&mut store)?;
+        self.publish_locked(&change.events);
+        self.signal_launch_arbitration();
         task_reply(change.value)
     }
 

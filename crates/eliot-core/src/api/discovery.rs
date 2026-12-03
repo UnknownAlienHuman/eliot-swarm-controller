@@ -437,6 +437,12 @@ macro_rules! swarm_methods {
             TaskBudgetApprove: "task.budget.approve", $crate::api::TaskBudgetApproveRequest => $crate::api::TaskMutationResponse,
                 true, [Owner], false, 30, direct task_budget_approve(request, principal),
                 "Approve an open owner budget-extension Gate at its expected Task revision.", {"id":$crate::api::discovery::EXAMPLE_ID,"task_id":$crate::api::discovery::EXAMPLE_ID,"expected_rev":1,"gate_id":"01ARZ3NDEKTSV4RRFFQ69G5FAV"};
+            TaskGateGet: "task.gate.get", $crate::api::TaskGateGetRequest => $crate::api::TaskGateGetResponse,
+                false, [Owner], false, 30, direct task_gate_get(request),
+                "Read the active owner Gate and its exact publication subject.", {"task_id":"01ARZ3NDEKTSV4RRFFQ69G5FAV"};
+            TaskGateDecide: "task.gate.decide", $crate::api::TaskGateDecisionRequest => $crate::api::TaskMutationResponse,
+                true, [Owner], false, 30, direct task_gate_decide(request, principal),
+                "Approve or reject the specified current Task Gate by retained decision id.", {"task_id":"01ARZ3NDEKTSV4RRFFQ69G5FAV","expected_rev":1,"gate_id":"01ARZ3NDEKTSV4RRFFQ69G5FAW"};
             TaskList: "task.list", $crate::api::TaskListRequest => $crate::api::TaskListResponse,
                 false, [Owner], false, 30, direct task_list(request),
                 "Page current durable Tasks and their Git export progress.", {"limit":10};
@@ -721,7 +727,7 @@ macro_rules! swarm_methods {
                 true, [Owner], false, 30, direct swarm_reparent(request, principal),
                 "Move one Agent subtree or all children to a controlled manager; Owner only.", {"id":$crate::api::discovery::EXAMPLE_ID,"agent":"a2","expected_generation":1,"parent":"a3","parent_generation":1};
             SwarmSwitch: "swarm.switch", $crate::api::SwitchRequest => $crate::api::SwitchResponse,
-                true, [Owner, Agent], false, 30, direct swarm_switch(request, principal, owner_process, no_profile_authority),
+                true, [Owner, Agent], false, 30, direct swarm_switch(request, principal, owner_process),
                 "Move a task to a new session in its worktree; Owner anywhere, manager for a worker in scope; launch.project continues a chat in a project.", {"id":$crate::api::discovery::EXAMPLE_ID,"from":"a1","from_generation":1,"task_command":"retained-task","commands":[],"launch":{"harness":$crate::api::discovery::EXAMPLE_SWITCH_HARNESS,"model":"gemini-4-hydrogen-low"}};
             SwarmHandoff: "swarm.handoff", $crate::api::HandoffRequest => $crate::api::HandoffResponse,
                 true, [Owner, Agent], false, 30, direct swarm_handoff(request, principal, owner_process),
@@ -1019,6 +1025,8 @@ checked_requests! {
     super::TaskResumeRequest => super::TaskControlResponse, TaskResume;
     super::TaskInfraFixedRequest => super::TaskMutationResponse, TaskInfraFixed;
     super::TaskBudgetApproveRequest => super::TaskMutationResponse, TaskBudgetApprove;
+    super::TaskGateGetRequest => super::TaskGateGetResponse, TaskGateGet;
+    super::TaskGateDecisionRequest => super::TaskMutationResponse, TaskGateDecide;
     super::TaskListRequest => super::TaskListResponse, TaskList;
     super::TaskGetRequest => super::TaskGetResponse, TaskGet;
     super::TaskManagerStartRequest => super::TaskManagerStartResponse, TaskManagerStart;
