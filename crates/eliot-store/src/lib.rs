@@ -3351,6 +3351,7 @@ impl Store {
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sql_error)?;
+        coordination::close_released_runtime_waits_tx(&tx, now)?;
         let mut adopted = BTreeMap::new();
         let mut refusals = BTreeMap::new();
         for readback in runtime_readbacks {

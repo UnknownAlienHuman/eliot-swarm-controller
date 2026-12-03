@@ -814,6 +814,12 @@ impl Store {
             .map_err(sql_error)?;
             let mut events = Vec::new();
             if release_proven_generation_tx(&tx, agent_num, generation)? {
+                coordination::sync_owner_wait_tx(
+                    &tx,
+                    &format!("runtime-adoption:agent:{agent}:{generation}"),
+                    None,
+                    now,
+                )?;
                 let custody = if orphan_possible {
                     ScriptCustody::Degraded
                 } else {

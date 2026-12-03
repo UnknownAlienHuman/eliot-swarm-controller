@@ -1136,6 +1136,15 @@ impl PluginHost {
                             proof
                         }
                         Err(error) => {
+                            crate::logging::record(
+                                &SecretPolicy::new(self.state.secrets.lock_recover().iter()),
+                                "daemon.runtime_adoption_refused",
+                                &[
+                                    ("agent", &agent.id),
+                                    ("generation", &agent.generation.to_string()),
+                                ],
+                                Some(&error),
+                            );
                             self.retire_refused_agent(&agent).await?;
                             let reason = match error.code {
                                 ErrorCode::ProcessGone => "The recorded Runtime already exited",
