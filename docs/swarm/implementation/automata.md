@@ -155,6 +155,7 @@ Gate фиксирует `{id, task_id, kind, target, rev, gen, subject, workflow
 | `result_change` | агент: swarm done для kind = change | running |
 | `result_no_change` | агент: swarm done --no-change с обоснованием | running |
 | `result_report` | агент: swarm done для kind = report | running |
+| `report_acceptance_wait` | task controller evaluates an owner-configured report acceptance gate | running |
 | `result_unavailable` | task controller could not capture and verify the submitted result | running |
 | `continue_false_done` | task controller receives custody proof after a false done | running |
 | `check_outcome_unknown` | check runner lacks proof of a CheckRun outcome | checking |
@@ -237,6 +238,7 @@ Gate фиксирует `{id, task_id, kind, target, rev, gen, subject, workflow
 | running | `result_no_change` | kind = change; сохранены неизменяемый payload и замороженный base\_oid | checking | — | записать Task.result {kind=no\_change, base\_oid, tree, payload\_digest, evidence\_ref} и check intents с тем же subject\_key; Candidate не создавать; исполнить весь configured required set на base\_oid |
 | running | `result_report` | kind = report; review = true <!-- reducer: review_required --> | review | — | ReviewSubject report с digest сохранённого payload; Candidate не создаётся |
 | running | `result_report` | kind = report; review = false <!-- reducer: review_disabled --> | done | accept\_review | приёмка отчёта по Gate; Candidate не создаётся |
+| running | `report_acceptance_wait` | Report is saved, review is disabled, and accept_review requires the Owner <!-- reducer: owner_gate --> | held(gate) | — | Persist the digest-bound acceptance gate and park the executor. |
 | running, held | `cloud_result` | cloud\_import\_allowed; provider\_state = terminal\_ok; import\_outcome = ready; result\_class = change | checking | — | закрыть terminal Attempt/slot; Candidate {rev, gen, base, tree, commit, source = vendor} по frozen OID и check intents; повтор import не создаёт executor |
 | running, held | `cloud_result` | cloud\_import\_allowed; provider\_state = terminal\_ok; import\_outcome = ready; result\_class = no\_change | checking | — | закрыть terminal Attempt/slot; Task.result с frozen base/tree/payload/evidence и check intents; Candidate не создавать; ReviewSubject появится после checks |
 | running, held | `cloud_result` | cloud\_import\_allowed; provider\_state = terminal\_ok; import\_outcome = ready; result\_class = report | review | — | закрыть terminal Attempt/slot; ReviewSubject report с digest сохранённого payload; cloud report всегда проходит ревью независимо от review policy |

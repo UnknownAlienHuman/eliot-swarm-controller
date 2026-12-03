@@ -2,23 +2,20 @@
 
 use super::task_attempts::{
     enter_task_analysis_tx, load_task_execution_state_on, persist_task_execution_transition_tx,
+    persist_task_result_transition_tx, task_check_continuation_on,
 };
-use super::tasks::{record_task_queue_ticket_tx, settle_task_submission_tx, task_summary};
+use super::tasks::{
+    PENDING_TASK_DONE, budget_workflow, record_report_gate_tx, record_task_queue_ticket_tx,
+    settle_task_submission_tx, task_result_on, task_summary,
+};
 use super::*;
 use eliot_core::api::{ProjectPolicyCheck, TaskKind, TaskResult, TaskStatus};
 use eliot_core::{
-    AttemptStatus, CommandScope, TaskCheckContinuation, TaskCheckTransition, TaskExecutionEvent,
-    TaskFactRequest, TaskResultTransition, WorkspacePreparationInput, reduce_task_execution,
+    AttemptStatus, CommandScope, TaskCheckTransition, TaskExecutionEvent, TaskFactRequest,
+    TaskResultTransition, WorkspacePreparationInput, reduce_task_execution,
 };
 
-const CURRENT_DONE: &str = "
-    FROM tasks t JOIN task_attempts a ON a.attempt_id=t.current_attempt_id
-    JOIN events e ON json_extract(e.data,'$.task_id')=t.id AND e.seq>t.done_seq
-    WHERE e.kind='task.done_submitted' AND e.source='daemon'
-      AND t.status='running' AND a.status='running' AND a.role='executor'
-      AND json_extract(e.data,'$.scope.rev')=t.rev
-      AND json_extract(e.data,'$.scope.gen')=t.gen
-      AND json_extract(e.data,'$.scope.attempt_id')=t.current_attempt_id";
+const CURRENT_DONE: &str = "AND t.status='running' AND a.status='running'";
 
 const READY_CHECK: &str = "
     FROM tasks t JOIN task_attempts a ON a.attempt_id=t.current_attempt_id
@@ -77,7 +74,7 @@ impl Store {
     pub fn task_result_work_keys(&self) -> Result<Vec<String>> {
         self.ensure_committed_reads()?;
         let sql = format!(
-            "SELECT t.id {CURRENT_DONE}
+            "SELECT t.id {PENDING_TASK_DONE} {CURRENT_DONE}
              UNION SELECT t.id {READY_CHECK}
              UNION SELECT t.id {STALE_CHECK}"
         );
@@ -89,7 +86,7 @@ impl Store {
     pub fn has_task_result_work(&self, task: &str) -> Result<bool> {
         self.ensure_committed_reads()?;
         let sql = format!(
-            "SELECT EXISTS(SELECT 1 {CURRENT_DONE} AND t.id=?1
+            "SELECT EXISTS(SELECT 1 {PENDING_TASK_DONE} {CURRENT_DONE} AND t.id=?1
              UNION ALL SELECT 1 {READY_CHECK} AND t.id=?1
              UNION ALL SELECT 1 {STALE_CHECK} AND t.id=?1)"
         );
@@ -101,11 +98,6 @@ impl Store {
     pub fn next_task_done_submission(&self, task: &str) -> Result<Option<TaskDoneSubmission>> {
         self.ensure_committed_reads()?;
         read_submission(&self.connection, task)
-    }
-
-    pub fn task_result(&self, task: &str) -> Result<Option<TaskResult>> {
-        self.ensure_committed_reads()?;
-        read_result(&self.connection, task)
     }
 
     pub fn task_result_workspace(&self, scope: &CommandScope) -> Result<WorkspacePreparationInput> {
@@ -180,10 +172,16 @@ impl Store {
                 TaskDoneObservation::Report if task.kind == TaskKind::Report => {
                     let artifact = submission.request.text.as_ref().filter(|text| !text.trim().is_empty())
                         .ok_or_else(|| Error::new(ErrorCode::SourceIntegrity, "Task report has no stored artifact"))?;
-                    result = Some(TaskResult::Report {
-                        scope: scope.clone(), artifact: artifact.clone(), payload_digest: core::task_revision_digest(artifact.as_bytes()),
-                    });
-                    (TaskResultTransition::Report { review: task.review }, "task.result_report", None)
+                    let payload_digest = core::task_revision_digest(artifact.as_bytes());
+                    let (workflow_rev, workflow) = budget_workflow(tx)?;
+                    let disposition = if !task.review && workflow.gate.accept_review == "owner" {
+                        record_report_gate_tx(tx, scope, &payload_digest, workflow_rev)?;
+                        TaskResultTransition::ReportOwnerGate
+                    } else {
+                        TaskResultTransition::Report { review: task.review }
+                    };
+                    result = Some(TaskResult::Report { scope: scope.clone(), artifact: artifact.clone(), payload_digest });
+                    (disposition, "task.result_report", None)
                 }
                 TaskDoneObservation::Unavailable(detail) => {
                     (TaskResultTransition::Unavailable, "task.result_unavailable", Some(detail))
@@ -204,6 +202,11 @@ impl Store {
                 events.extend(enter_task_analysis_tx(tx,scope,&fact,now)?);
             }
             events.push(fact);
+            if transition.state.status == TaskStatus::Done {
+                events.push(insert_daemon_event(tx, now, "task.done", "task", None, None, json!({
+                    "scope":scope,"submission_seq":submission.seq,"kind":"report",
+                }))?);
+            }
             events.sort_unstable_by_key(|event| event.seq);
             Ok(events)
         })
@@ -258,7 +261,7 @@ impl Store {
             if !check_matches(tx, task, run)? {
                 return Ok(Vec::new());
             }
-            let Some(TaskResult::Change { scope, .. }) = read_result(tx, task)? else {
+            let Some(TaskResult::Change { scope, .. }) = task_result_on(tx, task)? else {
                 return Err(Error::new(ErrorCode::SourceIntegrity, "Checking Task has no frozen change"));
             };
             let state = load_task_execution_state_on(tx, task)?;
@@ -289,14 +292,16 @@ impl Store {
             }
             let continuation = findings.as_ref().filter(|_| state.current_attempt.as_ref().is_some_and(
                 |attempt| attempt.status == AttemptStatus::Parked
-            )).map(|findings| TaskCheckContinuation {
-                op_id: format!("result-resume-{}",scope.op_id),
-                text: format!("Swarm's project check failed with exit code {}. Address the findings in this workspace, then submit done again.\n\n{findings}", exit_code.unwrap_or_default()),
-            });
+            )).map(|findings| task_check_continuation_on(
+                tx,
+                task,
+                format!("result-resume-{}",scope.op_id),
+                format!("Swarm's project check failed with exit code {}. Address the findings in this workspace, then submit done again.\n\n{findings}", exit_code.unwrap_or_default()),
+            )).transpose()?;
             let transition = reduce_task_execution(&state, &TaskExecutionEvent::ChecksSettled {
                 scope: scope.clone(), outcome: disposition, continuation,
             })?;
-            let mut events = persist_task_execution_transition_tx(tx, &transition, None, now)?;
+            let mut events = persist_task_result_transition_tx(tx, &transition, now)?;
             let event = insert_daemon_event(tx, now, event_kind, "task", None, None, json!({
                 "scope":scope,"check_run_id":run.map(|run| &run.id),"exit_code":exit_code,"reason":reason,"false_done":transition.state.false_done,
             }))?;
@@ -323,7 +328,9 @@ fn decode<T: serde::de::DeserializeOwned>(raw: &str) -> Result<T> {
 }
 
 fn read_submission(conn: &Connection, task: &str) -> Result<Option<TaskDoneSubmission>> {
-    let sql = format!("SELECT e.seq,e.data {CURRENT_DONE} AND t.id=?1 ORDER BY e.seq LIMIT 1");
+    let sql = format!(
+        "SELECT e.seq,e.data {PENDING_TASK_DONE} {CURRENT_DONE} AND t.id=?1 ORDER BY e.seq LIMIT 1"
+    );
     let row: Option<(i64, String)> = db!(conn
         .query_row(&sql, [task], |row| Ok((row.get(0)?, row.get(1)?)),)
         .optional());
@@ -347,18 +354,6 @@ fn read_submission(conn: &Connection, task: &str) -> Result<Option<TaskDoneSubmi
         })
     })
     .transpose()
-}
-
-fn read_result(conn: &Connection, task: &str) -> Result<Option<TaskResult>> {
-    let raw: Option<String> = db!(conn
-        .query_row(
-            "SELECT result FROM tasks WHERE id=?1 AND json_extract(result,'$.scope.rev')=rev
-           AND json_extract(result,'$.scope.gen')=gen",
-            [task],
-            |row| row.get(0),
-        )
-        .optional());
-    raw.as_deref().map(decode).transpose()
 }
 
 fn insert_check_run(
