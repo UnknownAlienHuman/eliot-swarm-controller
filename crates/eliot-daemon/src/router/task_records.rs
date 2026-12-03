@@ -4,7 +4,8 @@ use eliot_core::api::{
     BindingGetRequest, BindingGetResponse, BindingListRequest, BindingListResponse,
     TaskBudgetApproveRequest, TaskBudgetGetRequest, TaskBudgetView, TaskCancelRequest,
     TaskCreateRequest, TaskEditRequest, TaskGetRequest, TaskGetResponse, TaskKind, TaskListRequest,
-    TaskListResponse, TaskMutationResponse, TaskResult,
+    TaskListResponse, TaskManagerStartRequest, TaskManagerStartResponse, TaskMutationResponse,
+    TaskPlanRequest, TaskPlanResponse, TaskResult,
 };
 use eliot_store::{TaskCheckOutcome, TaskCheckWork, TaskDoneObservation, TaskDoneSubmission};
 
@@ -181,6 +182,38 @@ impl Router {
             &self.secret_policy_snapshot(),
         )?;
         task_reply(response)
+    }
+
+    pub(super) async fn task_manager_start(
+        &self,
+        params: RpcParams<'_, TaskManagerStartRequest>,
+        principal: &Principal,
+    ) -> Result<RpcReply<TaskManagerStartResponse>> {
+        let request = params.decode()?;
+        let response = self
+            .admit_task_manager(&principal_name(principal), &request)
+            .await?;
+        task_reply(response)
+    }
+
+    pub(super) async fn task_plan(
+        &self,
+        params: RpcParams<'_, TaskPlanRequest>,
+        principal: &Principal,
+    ) -> Result<RpcReply<TaskPlanResponse>> {
+        let Principal::Attempt(scope, credential_digest) = principal else {
+            return Err(Error::new(
+                ErrorCode::NotAllowed,
+                "Task plan submission requires an Attempt",
+            ));
+        };
+        let request = params.decode()?;
+        let policy = self.secret_policy_snapshot();
+        let mut store = self.inner.store.lock().await;
+        let change =
+            store.submit_task_plan(scope, credential_digest, &request, &policy, now_ms())?;
+        self.publish_locked(&change.events);
+        task_reply(change.value)
     }
 
     pub(super) async fn drive_task_result(

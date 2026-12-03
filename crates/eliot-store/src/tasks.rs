@@ -1563,11 +1563,22 @@ pub(super) fn remember_review_hold_tx(tx: &Transaction<'_>, task: &str) -> Resul
     Ok(())
 }
 
-pub(super) fn reopen_rejected_parent_plan_tx(tx: &Transaction<'_>, task: &str) -> Result<()> {
-    db!(tx.execute(
-        "UPDATE tasks SET plan_ready=0 WHERE id=?1 AND json_array_length(children)>0",
-        [task],
+pub(super) fn write_task_plan_pending_tx(
+    tx: &Transaction<'_>,
+    task: &str,
+    plan: &str,
+) -> Result<()> {
+    let changed = db!(tx.execute(
+        "UPDATE tasks SET plan_pending_id=?2,plan_ready=0
+         WHERE id=?1 AND mode='aggregate' AND plan_pending_id IS NULL",
+        params![task, plan],
     ));
+    if changed != 1 {
+        return Err(Error::new(
+            ErrorCode::Conflict,
+            "A Task plan is already pending",
+        ));
+    }
     Ok(())
 }
 
@@ -1620,6 +1631,26 @@ pub(super) fn record_report_gate_tx(
         params![scope.task, scope.rev, scope.r#gen, encode_json(&gate)?],
     ));
     Ok(())
+}
+
+pub(super) fn clear_task_plan_readiness_tx(tx: &Transaction<'_>, task: &str) -> Result<()> {
+    db!(tx.execute("UPDATE tasks SET plan_ready=0 WHERE id=?1", [task]));
+    Ok(())
+}
+
+pub(super) fn record_task_manager_failure_tx(
+    tx: &Transaction<'_>,
+    task: &str,
+    attempt: &str,
+) -> Result<Option<i64>> {
+    tx.query_row(
+        "UPDATE tasks SET counters=json_set(counters,'$.aux_restarts',COALESCE(json_extract(counters,'$.aux_restarts'),0)+1)
+         WHERE id=?1 AND current_attempt_id=?2 AND plan_pending_id IS NULL
+           AND EXISTS(SELECT 1 FROM task_attempts a WHERE a.attempt_id=?2
+                      AND a.status<>'stopped' AND (a.status<>'lost' OR a.native_work<>'confirmed_absent'))
+         RETURNING json_extract(counters,'$.aux_restarts')",
+        params![task, attempt], |row| row.get(0),
+    ).optional().map_err(sql_error)
 }
 
 pub(super) fn pin_task_workflow_tx(

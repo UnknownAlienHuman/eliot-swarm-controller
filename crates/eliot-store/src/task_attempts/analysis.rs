@@ -7,7 +7,7 @@ use eliot_core::api::{
 use eliot_core::{
     AnalysisSubject, AttemptRole, AttemptStatus, BudgetCharge, CommandScope, NativeWorkEvidence,
     RouteIndependence, TaskAttempt, TaskExecutionEvent,
-    api::{RouteQualificationBinding, RouteQualificationStatus, TaskStatus, WorkflowDefinition},
+    api::{RouteQualificationBinding, TaskStatus, WorkflowDefinition},
 };
 
 #[derive(Serialize, Deserialize)]
@@ -515,10 +515,9 @@ fn admit_independent_attempt_tx(
             |row| row.get(0),
         )
         .map_err(sql_error)?;
-    let project = crate::projects::project_registration_tx(tx, &project_id)?
-        .ok_or_else(|| Error::new(ErrorCode::NotFound, "Task Project is not registered"))?;
     let routes = definitions::routes(tx)?;
     let workflow = task_verdict_workflow(tx, &scope.task)?;
+    let (_, _, usd, _) = budget_balance(tx, &scope.task)?;
     let author_family = analysis_author_family_on(tx, author)?;
     let mut selected = None;
     for choice in choices {
@@ -535,29 +534,23 @@ fn admit_independent_attempt_tx(
         }) else {
             continue;
         };
-        if choice.binding.routes_rev != routes.routes_rev
-            || route.harness != choice.binding.harness
-            || route.model != choice.binding.model
-            || route.account != choice.binding.account_id
-            || choice.independence
-                != RouteIndependence::compare(
-                    &author.model,
-                    author_family.as_deref(),
-                    &route.model,
-                    &route.family,
-                )
-            || (!project.profiles.is_empty()
-                && !project
-                    .profiles
-                    .iter()
-                    .any(|profile| profile == route.qualification_profile()))
-            || !choice.qualification.target.matches_route(route)
-            || definitions::check_route_qualification(tx, &choice.qualification)?
-                != RouteQualificationStatus::Qualified
+        if choice.independence
+            != RouteIndependence::compare(
+                &author.model,
+                author_family.as_deref(),
+                &route.model,
+                &route.family,
+            )
+            || super::role_route_admission_blocker_on(
+                tx,
+                &project_id,
+                &choice.binding,
+                &choice.qualification,
+                usd.is_some(),
+                Some(scope),
+            )?
+            .is_some()
         {
-            continue;
-        }
-        if super::task_account_blocker_on(tx, &choice.binding, Some(scope))?.is_some() {
             continue;
         }
         selected = Some(choice);
@@ -575,7 +568,11 @@ fn admit_independent_attempt_tx(
         id: scope.attempt_id.clone(),
         task: scope.task.clone(),
         role,
-        n: scope.r#gen,
+        n: db!(tx.query_row(
+            "SELECT COALESCE(MAX(n),0)+1 FROM task_attempts WHERE task_id=?1 AND role=?2",
+            params![scope.task, enum_text(role)?],
+            |row| row.get(0),
+        )),
         r#gen: scope.r#gen,
         authorized_rev: scope.rev,
         budget_charge: BudgetCharge::Reserved,
@@ -589,21 +586,14 @@ fn admit_independent_attempt_tx(
         native_work: NativeWorkEvidence::NotObserved,
         independence: Some(choice.independence),
     };
-    let start_op_id = scope.op_id.clone();
-    let event = if role == AttemptRole::Reviewer {
-        TaskExecutionEvent::AssignReviewer {
-            attempt,
-            start_op_id,
-        }
-    } else {
-        TaskExecutionEvent::AssignAnalyst {
-            attempt,
-            start_op_id,
-        }
-    };
-    let transition = reduce_task_execution(state, &event)?;
-    let events =
-        persist_task_execution_transition_tx(tx, &transition, Some(&choice.qualification), now)?;
+    let events = super::admit_auxiliary_attempt_tx(
+        tx,
+        state,
+        attempt,
+        &scope.op_id,
+        &choice.qualification,
+        now,
+    )?;
     Ok(Some((choice.independence, events)))
 }
 
@@ -1003,7 +993,7 @@ pub(super) fn resolve_review_stop_tx(
         },
     )?;
     if has_children {
-        super::super::tasks::reopen_rejected_parent_plan_tx(tx, &scope.task)?;
+        super::super::tasks::clear_task_plan_readiness_tx(tx, &scope.task)?;
     }
     let mut events = persist_task_result_transition_tx(tx, &transition, now)?;
     let event = insert_daemon_event(
