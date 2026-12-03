@@ -88,10 +88,115 @@ struct Outcome {
 
 struct DecisionBatch {
     request: OwnerBulkDecideRequest,
-    unresolved: HashSet<String>,
+    outcomes: HashMap<String, BatchOutcome>,
     running: bool,
     read_after_reply: bool,
+    read_after_connection: bool,
     task: Option<String>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DecisionStatus {
+    Accepted,
+    Refused,
+    Unknown,
+}
+
+struct BatchOutcome {
+    status: DecisionStatus,
+    text: String,
+    pending: bool,
+}
+
+impl DecisionBatch {
+    fn waiting(&self, decision: &OwnerDecideRequest) -> bool {
+        self.outcomes
+            .get(&decision.id)
+            .is_none_or(|outcome| outcome.pending)
+    }
+}
+
+impl BatchOutcome {
+    fn refused(text: &str, uncertain: bool) -> Self {
+        let (status, label) = if uncertain {
+            (DecisionStatus::Unknown, "Outcome unknown.")
+        } else {
+            (DecisionStatus::Refused, "Refused.")
+        };
+        Self {
+            status,
+            text: format!("{label} {text}"),
+            pending: uncertain,
+        }
+    }
+}
+
+fn decision_outcome(
+    decision: &OwnerDecideRequest,
+    reply: &MutationResult<OwnerBulkDecideResponse>,
+) -> BatchOutcome {
+    let result = match reply {
+        Ok(reply) => reply,
+        Err(error) => {
+            use eliot_core::ErrorCode;
+            // A transport or decoding failure cannot prove that the daemon
+            // refused any individual item. Keep the original IDs for readback.
+            return if matches!(
+                error.code,
+                ErrorCode::FrameTooLarge
+                    | ErrorCode::IdConflict
+                    | ErrorCode::IdExpired
+                    | ErrorCode::Invalid
+                    | ErrorCode::NotAllowed
+                    | ErrorCode::SecretInPayload
+            ) {
+                BatchOutcome::refused(&error.user_message(), false)
+            } else {
+                BatchOutcome::refused(
+                    "No confirmed response from Swarm. Read pending decisions.",
+                    true,
+                )
+            };
+        }
+    };
+    if let Some(outcome) = result
+        .applied
+        .iter()
+        .find(|entry| entry.mutation_id == decision.id && entry.item == decision.item)
+    {
+        let text = match outcome.outcome.as_str() {
+            "suppressed_by_cancel" => "Accepted, then superseded by cancellation.",
+            "snoozed" => "Snoozed for this revision.",
+            _ if outcome.pending => "Accepted. Awaiting the retained outcome.",
+            _ => "Accepted.",
+        };
+        return BatchOutcome {
+            status: DecisionStatus::Accepted,
+            text: text.to_owned(),
+            pending: outcome.pending,
+        };
+    }
+    if let Some(outcome) = result
+        .skipped
+        .iter()
+        .find(|entry| entry.mutation_id == decision.id && entry.item == decision.item)
+    {
+        return BatchOutcome::refused(
+            &format!(
+                "{}. Read the current item.",
+                eliot_core::reason_words(&outcome.reason),
+            ),
+            false,
+        );
+    }
+    let failure = result
+        .failed
+        .iter()
+        .find(|entry| entry.mutation_id == decision.id && entry.item == decision.item);
+    BatchOutcome::refused(
+        failure.map_or("No exact receipt returned.", |entry| entry.message.as_str()),
+        failure.is_none_or(|entry| entry.uncertain),
+    )
 }
 
 const MAX_TRACKED_BATCHES: usize = 16;
@@ -375,6 +480,7 @@ impl DesktopApp {
                         inbox
                             .auth_outcomes
                             .retain(|key, _| shown_auth.contains(key));
+                        self.read_decisions_after_connection(context);
                     }
                     Err(error) => inbox.error = Some(error),
                 }
@@ -690,14 +796,23 @@ impl DesktopApp {
         });
     }
 
-    pub(super) fn decision_waiting(&self, item: &OwnerInboxItemRef) -> bool {
+    pub(super) fn decision_waiting(&self, item: &OwnerInboxItemRef, choice: &str) -> bool {
         self.inbox.batches.values().any(|batch| {
-            batch
-                .request
-                .decisions
-                .iter()
-                .any(|decision| batch.unresolved.contains(&decision.id) && decision.item == *item)
+            batch.request.decisions.iter().any(|decision| {
+                batch.waiting(decision) && decision.item == *item && decision.choice == choice
+            })
         })
+    }
+
+    pub(super) fn pending_task_read_enabled(&self, task: &str) -> Option<bool> {
+        let mut batches = self
+            .inbox
+            .batches
+            .values()
+            .filter(|batch| batch.task.as_deref() == Some(task))
+            .peekable();
+        batches.peek()?;
+        Some(batches.any(|batch| !batch.running))
     }
 
     pub(super) fn begin_decisions(
@@ -726,7 +841,7 @@ impl DesktopApp {
         if request
             .decisions
             .iter()
-            .any(|decision| self.decision_waiting(&decision.item))
+            .any(|decision| self.decision_waiting(&decision.item, &decision.choice))
         {
             self.set_status("This decision is awaiting readback.".to_owned());
             return;
@@ -735,14 +850,11 @@ impl DesktopApp {
         self.inbox.batches.insert(
             id.clone(),
             DecisionBatch {
-                unresolved: request
-                    .decisions
-                    .iter()
-                    .map(|decision| decision.id.clone())
-                    .collect(),
+                outcomes: HashMap::new(),
                 request,
                 running: false,
                 read_after_reply: false,
+                read_after_connection: false,
                 task,
             },
         );
@@ -762,6 +874,7 @@ impl DesktopApp {
             return;
         };
         batch.running = true;
+        batch.read_after_connection = false;
         let mut request = batch.request.clone();
         request.readback = readback;
         let _task = context.spawn_background(move |_| {
@@ -785,6 +898,21 @@ impl DesktopApp {
         }
     }
 
+    /// A short outage can happen entirely between daemon health polls. A new
+    /// committed read also proves the connection can carry readback.
+    pub(super) fn read_decisions_after_connection(&mut self, context: &ComponentContext<Self>) {
+        let waiting: Vec<_> = self
+            .inbox
+            .batches
+            .iter()
+            .filter(|(_, batch)| batch.read_after_connection && !batch.running)
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in waiting {
+            self.send_decision_batch(&id, true, context);
+        }
+    }
+
     fn finish_decision_batch(
         &mut self,
         id: &str,
@@ -799,122 +927,44 @@ impl DesktopApp {
         let (mut accepted, mut refused, mut unknown) = (0, 0, 0);
         let mut lines = Vec::new();
         for decision in &batch.request.decisions {
-            if !batch.unresolved.contains(&decision.id) {
-                continue;
-            }
-            let (text, error, pending) = match &result {
-                Ok(result) => {
-                    if let Some(outcome) = result.applied.iter().find(|entry| {
-                        entry.mutation_id == decision.id && entry.item == decision.item
-                    }) {
-                        accepted += 1;
-                        (
-                            match outcome.outcome.as_str() {
-                                "suppressed_by_cancel" => {
-                                    "Accepted, then superseded by cancellation.".to_owned()
-                                }
-                                "snoozed" => "Snoozed for this revision.".to_owned(),
-                                _ if outcome.pending => {
-                                    "Accepted. Awaiting the retained outcome.".to_owned()
-                                }
-                                _ => "Accepted.".to_owned(),
-                            },
-                            false,
-                            outcome.pending,
-                        )
-                    } else if let Some(outcome) = result.skipped.iter().find(|entry| {
-                        entry.mutation_id == decision.id && entry.item == decision.item
-                    }) {
-                        refused += 1;
-                        (
-                            format!(
-                                "Refused. {}. Read the current item.",
-                                eliot_core::reason_words(&outcome.reason)
-                            ),
-                            true,
-                            false,
-                        )
-                    } else {
-                        let outcome = result.failed.iter().find(|entry| {
-                            entry.mutation_id == decision.id && entry.item == decision.item
-                        });
-                        let uncertain = outcome.is_none_or(|entry| entry.uncertain);
-                        if uncertain {
-                            unknown += 1;
-                        } else {
-                            refused += 1;
-                        }
-                        let why = outcome
-                            .map_or("No exact receipt returned.", |entry| entry.message.as_str());
-                        (
-                            format!(
-                                "{} {why}",
-                                if uncertain {
-                                    "Outcome unknown."
-                                } else {
-                                    "Refused."
-                                }
-                            ),
-                            true,
-                            uncertain,
-                        )
-                    }
+            if batch.waiting(decision) {
+                let outcome = decision_outcome(decision, &result);
+                let at = cursor(&decision.item);
+                if !outcome.pending {
+                    self.inbox
+                        .selected
+                        .remove(&format!("{at}@{}", decision.item.revision));
                 }
-                Err(error) => {
-                    let uncertain = crate::state::uncertain(error)
-                        || error.code == eliot_core::ErrorCode::AdmissionUnknown;
-                    if uncertain {
-                        unknown += 1;
-                    } else {
-                        refused += 1;
-                    }
-                    (
-                        format!(
-                            "{} {}",
-                            if uncertain {
-                                "Outcome unknown."
-                            } else {
-                                "Refused."
-                            },
-                            error.user_message()
-                        ),
-                        true,
-                        uncertain,
-                    )
-                }
-            };
-            let at = cursor(&decision.item);
-            if !pending {
-                batch.unresolved.remove(&decision.id);
-                self.inbox
-                    .selected
-                    .remove(&format!("{at}@{}", decision.item.revision));
+                self.inbox.outcomes.insert(
+                    at,
+                    Outcome {
+                        text: outcome.text.clone(),
+                        error: outcome.status != DecisionStatus::Accepted,
+                    },
+                );
+                batch.outcomes.insert(decision.id.clone(), outcome);
             }
-            self.inbox.outcomes.insert(
-                at,
-                Outcome {
-                    text: text.clone(),
-                    error,
-                },
-            );
-            lines.push(format!(
-                "{} · {} · {}",
-                decision.item.subject,
-                choice_words(&decision.choice),
-                text
-            ));
+            let outcome = &batch.outcomes[&decision.id];
+            match outcome.status {
+                DecisionStatus::Accepted => accepted += 1,
+                DecisionStatus::Refused => refused += 1,
+                DecisionStatus::Unknown => unknown += 1,
+            }
+            let choice = choice_words(&decision.choice);
+            lines.push(if batch.task.is_some() {
+                format!("{choice} · {}", outcome.text)
+            } else {
+                format!("{} · {choice} · {}", decision.item.subject, outcome.text)
+            });
         }
         let summary = format!("Accepted {accepted} · Refused {refused} · Unknown {unknown}");
+        batch.read_after_connection = result.is_err() && unknown > 0;
         if let Some(task) = &batch.task {
             self.inbox.task_outcome = Some((task.clone(), lines.join("\n")));
         } else {
-            self.inbox.bulk_result = Some(if lines.is_empty() {
-                summary
-            } else {
-                format!("{summary}\n{}", lines.join("\n"))
-            });
+            self.inbox.bulk_result = Some(format!("{summary}\n{}", lines.join("\n")));
         }
-        if batch.unresolved.is_empty() {
+        if batch.outcomes.values().all(|outcome| !outcome.pending) {
             self.inbox.batches.remove(id);
         } else if read_after_reply {
             self.send_decision_batch(id, true, context);
@@ -937,10 +987,11 @@ impl DesktopApp {
                     SNOOZE if !item.has_unknown_outcome() => SNOOZE,
                     RECOMMENDED
                         if item.recommended.as_ref().is_some_and(|action| {
-                            !matches!(
-                                action.choice.as_str(),
-                                "answer" | "sign_in" | "abandon_reservation"
-                            )
+                            action.confirmation.is_none()
+                                && !matches!(
+                                    action.choice.as_str(),
+                                    "answer" | "sign_in" | "abandon_reservation"
+                                )
                         }) =>
                     {
                         RECOMMENDED
@@ -954,7 +1005,7 @@ impl DesktopApp {
                     revision: item.revision.clone(),
                 };
                 (!self.inbox.deciding.contains(&item.cursor())
-                    && !self.decision_waiting(&reference))
+                    && !self.decision_waiting(&reference, choice))
                 .then(|| OwnerDecideRequest {
                     id: client::new_mutation_id(),
                     item: reference,

@@ -93,7 +93,9 @@ impl DesktopApp {
                 self.read_pending_decisions(context);
             }
             TaskMsg::Choose(item, action) => {
-                if !self.task_has_choice(&item, &action) || self.decision_waiting(&item) {
+                if !self.task_has_choice(&item, &action)
+                    || self.decision_waiting(&item, &action.choice)
+                {
                     return;
                 }
                 let field = decision_input(&action);
@@ -160,6 +162,7 @@ impl DesktopApp {
                     Ok(snapshot) => {
                         self.task.snapshot = Some(snapshot);
                         self.task.error = None;
+                        self.read_decisions_after_connection(context);
                     }
                     Err(error) => self.task.error = Some(error),
                 }
@@ -194,7 +197,7 @@ impl DesktopApp {
                         } else {
                             eliot_core::api::MAX_TASK_REASON_BYTES
                         }))
-            && !self.decision_waiting(&draft.item)
+            && !self.decision_waiting(&draft.item, &draft.action.choice)
     }
 
     fn submit_task_choice(
@@ -309,6 +312,15 @@ impl DesktopApp {
             ));
         }
         if let Some(snapshot) = &state.snapshot {
+            if let Some(enabled) = self.pending_task_read_enabled(&state.id) {
+                items.push(KeyedView::new(
+                    "pending-decision",
+                    controls::outlined()
+                        .is_enabled(enabled)
+                        .on_click(context.message(Message::Inbox(inbox_ui::InboxMsg::ReadPending)))
+                        .content(controls::label("Read pending decisions")),
+                ));
+            }
             if let Some((task, result)) = &self.inbox.task_outcome
                 && task == &state.id
             {
@@ -338,7 +350,7 @@ impl DesktopApp {
                             controls::outlined()
                                 .is_enabled(
                                     self.task_has_choice(&key, action)
-                                        && !self.decision_waiting(&key),
+                                        && !self.decision_waiting(&key, &action.choice),
                                 )
                                 .on_click(context.message(Message::Shell(ShellMsg::Task(
                                     TaskMsg::Choose(key, chosen),
