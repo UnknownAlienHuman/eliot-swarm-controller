@@ -58,6 +58,10 @@ unusable scanner holds the Task and creates one owner Envelope with recovery ins
 hold the Task without retaining scanner output. A cancelled or interrupted run is reconciled from its
 own CheckRun before the Task can continue.
 
+Analysis admission freezes the parked executor's committed range under the original Workspace
+base. The analyst uses a separate Workspace and receives the retained stop packet. The admission
+transaction checks the active analysis subject and the exact passing scan receipt together.
+
 The publication transaction uses the passing SecretScan CheckRun for its own `old_oid..new_oid`
 and corresponding tree, command, environment and rules digests. A receipt on the executor's tip
 cannot authorize a different outgoing range, including one produced by rebase or squash.
