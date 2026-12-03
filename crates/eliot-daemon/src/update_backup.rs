@@ -541,11 +541,17 @@ fn recover_runtime_restore_inner(root: &Path, marker: &Path, store: &Store) -> R
     for entry in fs::read_dir(&plugins).map_err(|error| io_error("list Runtime journals", error))? {
         let entry = entry.map_err(|error| io_error("enumerate Runtime journals", error))?;
         let file = entry.file_name();
-        if file
-            .to_str()
-            .is_some_and(|name| runtime_journal_name(name) || legacy_task_source_name(name))
-        {
+        let Some(name) = file.to_str() else { continue };
+        if runtime_journal_name(name) || legacy_task_source_name(name) {
             journals.push(entry.path());
+        }
+        if let Some(original) = name.strip_suffix(".quarantine")
+            && (runtime_journal_name(original) || legacy_task_source_name(original))
+            && !existing_store_file(&plugins.join(original))?
+        {
+            return Err(restore_gap(format!(
+                "Quarantined Runtime journal {original} is missing"
+            )));
         }
     }
     journals.sort_unstable();
