@@ -25,6 +25,7 @@ const CLEANUP_BACKFILL_LIMIT: usize = 1_024;
 const CLEANUP_BACKFILL_BUDGET: Duration = Duration::from_secs(8);
 const CLEANUP_ABSENCE_OBSERVATION_BUDGET: Duration = Duration::from_secs(25);
 const CLEANUP_PLAN_MAX_PREFLIGHT: Duration = Duration::from_secs(15);
+const PREFLIGHT_UNMEASURED: &str = "preflight_unmeasured";
 const MAX_REPORTED_CLEANUP_OBSERVATIONS: usize = 4096;
 
 #[derive(Clone, Copy)]
@@ -1775,14 +1776,22 @@ impl Router {
         let manual_listing = !auto_cleanup && !bulk;
         let mut middle = Vec::new();
         if manual_listing {
-            let waves = artifacts_total.div_ceil(CLEANUP_BACKFILL_BATCH).max(1) as u32;
-            let per_item = (call_deadline.saturating_duration_since(Instant::now()) / waves)
-                .min(CLEANUP_PLAN_MAX_PREFLIGHT);
-            middle = futures_util::stream::iter(artifacts)
-                .map(|artifact| self.classify_manual_cleanup(artifact, principal, per_item))
-                .buffered(CLEANUP_BACKFILL_BATCH)
-                .try_collect()
-                .await?;
+            let mut artifacts = artifacts.into_iter();
+            while !artifacts.as_slice().is_empty() {
+                let deadline = Instant::now() + CLEANUP_PLAN_MAX_PREFLIGHT;
+                if deadline > call_deadline {
+                    break;
+                }
+                // Leave the unstarted suffix to the continuation. Every
+                // started wave gets the same budget regardless of page size.
+                let wave: Vec<_> =
+                    futures_util::stream::iter(artifacts.by_ref().take(CLEANUP_BACKFILL_BATCH))
+                        .map(|artifact| self.classify_manual_cleanup(artifact, principal, deadline))
+                        .buffered(CLEANUP_BACKFILL_BATCH)
+                        .try_collect()
+                        .await?;
+                middle.extend(wave);
+            }
         } else {
             for artifact in artifacts {
                 let mut candidate = CleanupCandidate {
@@ -1864,9 +1873,9 @@ impl Router {
                         &mut candidate,
                         auto_cleanup,
                         !matches!(principal, Principal::Owner),
-                        !auto_cleanup,
                         true,
                         retention_reason.is_some(),
+                        Instant::now() + CLEANUP_PLAN_MAX_PREFLIGHT,
                     )
                     .await;
                     if bulk && cleanup_operation_failed(&candidate.reason) {
@@ -2028,7 +2037,7 @@ impl Router {
         &self,
         artifact: ArtifactView,
         principal: &Principal,
-        budget: Duration,
+        deadline: Instant,
     ) -> Result<CleanupCandidate> {
         let mut candidate = CleanupCandidate {
             artifact,
@@ -2040,20 +2049,32 @@ impl Router {
             candidate.reason.clone_from(&candidate.artifact.state);
             return Ok(candidate);
         }
-        if !self.cleanup_plan_agent_gate(&mut candidate, false).await? {
+        let Ok(eligible) = timeout_at(
+            deadline,
+            self.cleanup_plan_agent_gate(&mut candidate, false),
+        )
+        .await
+        else {
+            candidate.verdict = "unmeasured".to_owned();
+            candidate.reason = PREFLIGHT_UNMEASURED.to_owned();
+            return Ok(candidate);
+        };
+        if !eligible? {
             return Ok(candidate);
         }
         let classify = async {
-            self.require_cleanup_ownership(&candidate.artifact).await?;
+            if candidate.artifact.kind != ArtifactKind::Worktree {
+                self.require_cleanup_ownership(&candidate.artifact).await?;
+            }
             match candidate.artifact.kind {
                 ArtifactKind::Worktree => {
                     self.classify_worktree(
                         &mut candidate,
                         false,
                         !matches!(principal, Principal::Owner),
-                        true,
                         false,
                         false,
+                        deadline,
                     )
                     .await;
                 }
@@ -2062,7 +2083,7 @@ impl Router {
                         Error::new(ErrorCode::SourceIntegrity, "branch Git binding absent")
                     })?;
                     candidate.artifact.identity = self
-                        .cleanup_branch_tip(&candidate.artifact, git, Instant::now() + budget)
+                        .cleanup_branch_tip(&candidate.artifact, git, deadline)
                         .await?;
                     candidate.verdict = "safe".to_owned();
                     candidate.reason = "local_branch_retirement".to_owned();
@@ -2090,10 +2111,13 @@ impl Router {
             }
             Ok(())
         };
-        match timeout(budget, classify).await {
+        match timeout_at(deadline, classify).await {
             Ok(Ok(())) => {}
             Ok(Err(error)) => cleanup_plan_refusal(&mut candidate, false, error),
-            Err(_) => candidate.reason = ErrorCode::InventoryTimeout.as_str().to_owned(),
+            Err(_) => {
+                candidate.verdict = "unmeasured".to_owned();
+                candidate.reason = PREFLIGHT_UNMEASURED.to_owned();
+            }
         }
         Ok(candidate)
     }
@@ -2205,9 +2229,9 @@ impl Router {
         candidate: &mut CleanupCandidate,
         automatic: bool,
         manager: bool,
-        observe_missing: bool,
         measure: bool,
         early_reclaim: bool,
+        deadline: Instant,
     ) {
         let require_merged = automatic || manager;
         if candidate.artifact.state != "registered" {
@@ -2215,7 +2239,7 @@ impl Router {
             return;
         }
         let preflight = self
-            .worktree_cleanup_preflight(&candidate.artifact, automatic, observe_missing)
+            .worktree_cleanup_preflight(&candidate.artifact, automatic, !automatic, deadline)
             .await;
         match preflight {
             Ok(None) => {
@@ -2247,7 +2271,13 @@ impl Router {
                 .to_owned();
             }
             Err(error) => {
-                candidate.reason = if require_merged
+                candidate.reason = if !measure
+                    && error.code == ErrorCode::Unavailable
+                    && Instant::now() >= deadline
+                {
+                    candidate.verdict = "unmeasured".to_owned();
+                    PREFLIGHT_UNMEASURED.to_owned()
+                } else if require_merged
                     && error.code == ErrorCode::NotAllowed
                     && error.message.as_ref()
                         == "untracked or ignored file lies outside allowed scratch"
@@ -2319,6 +2349,7 @@ impl Router {
         artifact: &ArtifactView,
         automatic: bool,
         observe_missing: bool,
+        deadline: Instant,
     ) -> Result<Option<String>> {
         self.require_cleanup_ownership(artifact).await?;
         if !cfg!(windows) {
@@ -2357,13 +2388,7 @@ impl Router {
         let preflight = self
             .inner
             .workspaces
-            .removal_candidates(
-                &git,
-                &preparation,
-                &removal_profile,
-                None,
-                Instant::now() + CLEANUP_PLAN_MAX_PREFLIGHT,
-            )
+            .removal_candidates(&git, &preparation, &removal_profile, None, deadline)
             .await?;
         Ok(Some(preflight.tip))
     }
@@ -3065,7 +3090,7 @@ impl Router {
                     artifact_id: item.artifact.id.clone(),
                     detail: (matches!(
                         item.artifact.kind,
-                        ArtifactKind::Branch | ArtifactKind::NativeSession
+                        ArtifactKind::Branch | ArtifactKind::NativeSession | ArtifactKind::Worktree
                     ) || matches!(mode, CleanupApplyMode::ChildCompletion(_)))
                     .then(|| {
                         let secrets: Vec<_> =
@@ -4396,8 +4421,15 @@ impl Router {
             return candidate;
         }
         if candidate.artifact.kind == ArtifactKind::Worktree {
-            self.classify_worktree(&mut candidate, false, false, true, true, false)
-                .await;
+            self.classify_worktree(
+                &mut candidate,
+                false,
+                false,
+                true,
+                false,
+                Instant::now() + CLEANUP_PLAN_MAX_PREFLIGHT,
+            )
+            .await;
             return candidate;
         }
         let gate = self

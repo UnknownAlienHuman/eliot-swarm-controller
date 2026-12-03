@@ -1079,6 +1079,12 @@ impl WorkspaceManager {
         let mut files = Vec::with_capacity(candidates.len());
         let mut seen = HashSet::new();
         for candidate in candidates {
+            if Instant::now() >= deadline {
+                return Err(problem(
+                    ErrorCode::Unavailable,
+                    "scratch path verification deadline elapsed",
+                ));
+            }
             let file = self.checked_scratch_file(preparation, &scratch, &candidate)?;
             if !seen.insert(file.clone()) {
                 return Err(problem(
