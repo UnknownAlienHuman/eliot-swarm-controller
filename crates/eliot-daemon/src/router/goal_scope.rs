@@ -28,6 +28,10 @@ use std::{
 const LISTED_PATHS: usize = 20;
 /// Room a scope finding keeps in the 4 KiB Goal observation.
 const FINDING_BYTES: usize = 1536;
+/// A Task continuation can carry a larger path list alongside its frozen scope.
+const TASK_SCOPE_PATH_BYTES: usize = 8 * 1024;
+/// Leave room in the persisted event for JSON escaping and submission metadata.
+const TASK_SCOPE_FINDING_BYTES: usize = 10 * 1024;
 const PREVIOUS_CHECK_IDENTITY_VERSION: u8 = 3;
 const CHECK_IDENTITY_VERSION: u8 = 4;
 
@@ -275,9 +279,11 @@ pub(super) fn task_result_finding(
         })
         .collect::<Vec<_>>();
     if !outside.is_empty() {
-        let paths = finding(
+        let paths = bounded_path_finding(
             "Task result changes paths outside its write scope",
             &outside,
+            outside.len(),
+            TASK_SCOPE_PATH_BYTES,
         );
         let scope = if scope.is_empty() {
             "<unrestricted>".to_owned()
@@ -290,7 +296,11 @@ pub(super) fn task_result_finding(
             project_scope.join(", ")
         };
         let limits = format!("Task write scope: {scope}\nProject write scope: {policy_scope}");
-        return Some(with_finding(&paths, Some(&limits), FINDING_BYTES * 2));
+        return Some(with_finding(
+            &paths,
+            Some(&limits),
+            TASK_SCOPE_FINDING_BYTES,
+        ));
     }
     let inputs = normalized(policy.map_or(&[][..], |policy| policy.check_inputs.as_slice()));
     let changed = paths
@@ -336,15 +346,25 @@ pub(super) fn changed_check_inputs<'a>(
 
 /// One bounded finding: a title, the path count and the first paths.
 pub(super) fn finding(title: &str, paths: &[&str]) -> String {
+    bounded_path_finding(title, paths, LISTED_PATHS, FINDING_BYTES)
+}
+
+fn bounded_path_finding(title: &str, paths: &[&str], path_limit: usize, budget: usize) -> String {
     let mut text = format!("{title} ({} paths):", paths.len());
-    for path in paths.iter().take(LISTED_PATHS) {
+    let omission_bytes = format!("\n- … and {} more", paths.len()).len();
+    let mut listed = 0;
+    for path in paths.iter().take(path_limit) {
+        if text.len() + "\n- ".len() + path.len() + omission_bytes > budget {
+            break;
+        }
         text.push_str("\n- ");
         text.push_str(path);
+        listed += 1;
     }
-    if paths.len() > LISTED_PATHS {
-        text.push_str(&format!("\n- … and {} more", paths.len() - LISTED_PATHS));
+    if paths.len() > listed {
+        text.push_str(&format!("\n- … and {} more", paths.len() - listed));
     }
-    truncate_bytes(&text, FINDING_BYTES).0.to_owned()
+    text
 }
 
 /// The finding first, then as much of the check observation as fits.
