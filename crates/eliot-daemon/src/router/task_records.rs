@@ -6,13 +6,14 @@ use eliot_core::api::{
     TaskBudgetApproveRequest, TaskBudgetGetRequest, TaskBudgetView, TaskCancelRequest,
     TaskControlResponse, TaskCreateRequest, TaskEditRequest, TaskGateDecisionRequest,
     TaskGateGetRequest, TaskGateGetResponse, TaskGetRequest, TaskGetResponse,
-    TaskInfraFixedRequest, TaskKind, TaskListRequest, TaskListResponse, TaskManagerStartRequest,
-    TaskManagerStartResponse, TaskMutationResponse, TaskPlanRequest, TaskPlanResponse, TaskResult,
-    TaskResumeRequest, TaskStopRequest,
+    TaskInfraFixedRequest, TaskInterruptRequest, TaskKind, TaskListRequest, TaskListResponse,
+    TaskManagerStartRequest, TaskManagerStartResponse, TaskMutationResponse, TaskPlanRequest,
+    TaskPlanResponse, TaskResult, TaskResumeRequest, TaskSteerRequest, TaskStopRequest,
+    TaskTurnAction, TaskTurnControlGetRequest, TaskTurnControlReceipt, TaskTurnControlState,
 };
 use eliot_store::{
-    SecretScanOutcome, SecretScanWork, TaskCheckStep, TaskCheckWork, TaskDoneObservation,
-    TaskDoneSubmission,
+    SecretScanOutcome, SecretScanWork, Store, TaskCheckStep, TaskCheckWork, TaskDoneObservation,
+    TaskDoneSubmission, TaskTurnAdmission,
 };
 
 impl Router {
@@ -364,6 +365,117 @@ impl Router {
         self.flush_task_controls(&mut store)?;
         self.publish_locked(&change.events);
         task_reply(change.value)
+    }
+
+    pub(super) async fn task_steer(
+        &self,
+        params: RpcParams<'_, TaskSteerRequest>,
+        principal: &Principal,
+    ) -> Result<RpcReply<TaskTurnControlReceipt>> {
+        let request = params.decode()?;
+        let action = TaskTurnAction::Steer {
+            text: request.text.clone(),
+        };
+        self.submit_task_turn_control(action, |store, policy| {
+            store.admit_task_steer(&principal_name(principal), &request, policy, now_ms())
+        })
+        .await
+    }
+
+    pub(super) async fn task_interrupt(
+        &self,
+        params: RpcParams<'_, TaskInterruptRequest>,
+        principal: &Principal,
+    ) -> Result<RpcReply<TaskTurnControlReceipt>> {
+        let request = params.decode()?;
+        self.submit_task_turn_control(TaskTurnAction::Interrupt, |store, policy| {
+            store.admit_task_interrupt(&principal_name(principal), &request, policy, now_ms())
+        })
+        .await
+    }
+
+    async fn submit_task_turn_control(
+        &self,
+        action: TaskTurnAction,
+        admit: impl FnOnce(&mut Store, &SecretPolicy) -> Result<eliot_store::Change<TaskTurnAdmission>>,
+    ) -> Result<RpcReply<TaskTurnControlReceipt>> {
+        let policy = self.secret_policy_snapshot();
+        let change = {
+            let mut store = self.inner.store.lock().await;
+            self.flush_task_controls(&mut store)?;
+            let change = admit(&mut store, &policy)?;
+            self.flush_task_controls(&mut store)?;
+            store.ensure_task_control_durable()?;
+            self.publish_locked(&change.events);
+            change
+        };
+        // A repeated input only reads the previous result, even if that
+        // operation never made it to the Runtime or its reply was lost.
+        if !change.events.is_empty()
+            && let Err(error) = self
+                .inner
+                .plugin_host
+                .dispatch_task_turn_control(&change.value, action)
+                .await
+        {
+            crate::logging::record(
+                &policy,
+                "task.turn_control_unconfirmed",
+                &[
+                    ("context_id", &change.value.receipt.scope.task),
+                    ("operation", &change.value.receipt.scope.op_id),
+                ],
+                Some(&error),
+            );
+        }
+        task_reply(self.read_task_turn_control(&change.value).await?)
+    }
+
+    pub(super) async fn task_turn_control_get(
+        &self,
+        params: RpcParams<'_, TaskTurnControlGetRequest>,
+    ) -> Result<RpcReply<TaskTurnControlReceipt>> {
+        let request = params.decode()?;
+        request.validate()?;
+        let admission = self
+            .inner
+            .store
+            .lock()
+            .await
+            .task_turn_admission(&request.task_id, &request.op_id)?
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorCode::NotFound,
+                    "Task turn control operation was not admitted",
+                )
+            })?;
+        task_reply(self.read_task_turn_control(&admission).await?)
+    }
+
+    async fn read_task_turn_control(
+        &self,
+        admission: &TaskTurnAdmission,
+    ) -> Result<TaskTurnControlReceipt> {
+        let committed = self
+            .inner
+            .store
+            .lock()
+            .await
+            .task_turn_control_receipt(admission, None)?;
+        if committed.state != TaskTurnControlState::Unknown {
+            return Ok(committed);
+        }
+        let pending = self
+            .inner
+            .plugin_host
+            .read_task_turn_journal(admission)
+            .await?;
+        // Intake can move a journal receipt to the Store during the read.
+        self.inner
+            .store
+            .lock()
+            .await
+            .task_turn_control_receipt(admission, pending)
     }
 
     pub(super) async fn task_infra_fixed(

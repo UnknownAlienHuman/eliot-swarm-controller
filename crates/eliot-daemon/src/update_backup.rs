@@ -937,6 +937,15 @@ fn prove_runtime_command(
     let Some(rev) = command.rev else {
         return Ok(false);
     };
+    if command.method == "task.turn_control" {
+        let Some(admission) = store.task_turn_admission(&start.task, &command.op_id)? else {
+            return Ok(false);
+        };
+        return Ok(admission.proves_dispatch(start, rev, command.digest())
+            && (!terminal
+                || store.task_turn_control_receipt(&admission, None)?.state
+                    != eliot_core::api::TaskTurnControlState::Unknown));
+    }
     let scope = eliot_core::CommandScope {
         op_id: command.op_id.clone(),
         rev,
