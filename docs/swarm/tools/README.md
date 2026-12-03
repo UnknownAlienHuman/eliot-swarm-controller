@@ -86,7 +86,8 @@ On first registration, the checker derives the baseline from Git source. Existin
 
 Границы:
 
-- Вызов `receiver.method()` связывается по типу из параметра, типизированной локальной переменной или простого конструктора; если тип неизвестен, используется только уникальное одноимённое определение. Неоднозначные методы, сложное выведение типов, макросы и строковые пути не разбираются. Скрипт не заменяет Rust type-checker.
+- Method calls use a receiver inferred from a parameter, typed local or simple constructor. A common method name such as `push` or `entry` needs a non-standard receiver with one defining file. Other method names may fall back to a single defining file when receiver inference is inconclusive.
+- Macro invocations use their own lookup. A custom macro must resolve to one `macro_rules!` definition file through its path, an import or a crate export. Standard macros such as bare `matches!` never resolve through a same-named function. The scanner preserves explicit import edges and does not expand macros, follow string paths or perform Rust type checking.
 - Верность судьбы по коду не проверяется: записи с src = inferred исполнитель сверяет при открытии этапа.
 - Правки, не занесённые в refs или symbols, машинно не подтверждаются. Статическая карта не доказывает, что поведение изменено так, как задумано.
 - Удаление явной записи сравнивается с базовой веткой: путь, бывший в базе и пропавший сейчас, — ошибка, если он остался в дереве или запись была delete/donor (такие записи остаются после удаления файла). Ratchet называет удалённые пути.
