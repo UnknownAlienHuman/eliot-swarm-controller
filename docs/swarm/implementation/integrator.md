@@ -71,7 +71,7 @@ cannot authorize a different outgoing range, including one produced by rebase or
 
 An owner Envelope reports the next automatic action while a Task waits for review,
 preparation or origin readback. A rebased Candidate reserves its repository's FIFO
-head through the frozen workflow's `review_ttl_min`; an assigned reviewer on that
+head through the frozen workflow's `review_ttl_min`. An assigned reviewer on that
 reservation can expire at the same boundary. Publication preflight and Git
 observation run in the repository workers.
 
@@ -104,10 +104,7 @@ observation run in the repository workers.
 An unreadable origin keeps the Step open. If a probe still fails at the frozen
 workflow's `integrate_ttl_min` deadline for the current phase, commit
 `step_unknown` and `held(integration_unknown)`. The open Step keeps that repository
-fenced. A Step that never authorized a push retains its pre-send phase. Once
-origin is readable, apply any pending control or return the Candidate to the FIFO
-tail for new preparation. An authorized push continues readback for its exact
-outgoing OID with pending controls intact.
+fenced and probes continue in that repository's worker.
 
 - push ветки: --force-with-lease=<ветка>:<ожидаемый SHA>; перед повтором ls-remote.
 - push main: только fast-forward на проверенный OID; после потери ответа — проверка достижимости.

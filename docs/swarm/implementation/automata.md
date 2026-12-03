@@ -629,6 +629,14 @@ Cleanup — тот же IntegrationStep, привязанный к конкре�
 
 `queue_ticket` — Event.seq первой постановки Candidate в `queued`, а не отдельная очередь. Обычный `queue_turn`, rebase без повторного review и rebase с exact Verdict reuse сохраняют его; `step_lease_lost` освобождает ticket и ставит повторную попытку в хвост с новым Event.seq. Если свежий merge-tree меняет review identity, `step_rebased` возвращает Task в `review` с тем же ticket; это единственная ограниченная reservation головы очереди репозитория, максимум до первого существующего `review_ttl`. До TTL интегратор удерживает следующий publish того же repo, но остальные репозитории и исполнители продолжают работу. `review_accept` до TTL возвращает Candidate с исходным ticket. TTL/aux crash/любой уход в held/owner Gate/edit/reject/cancel/unknown освобождают reservation и очищают ticket; повторная постановка получает новый Event.seq и идёт в хвост. Это не долгий merge lock и не второй queue state machine.
 
+A Step that reaches the origin wait deadline before authorizing a push retains its
+local preparation or planned phase. The Task enters `held(integration_unknown)`
+and the Step keeps the repository fenced. Apply pending owner controls while
+the Step is still unsent. Otherwise, once origin/main is readable, close the
+unsent Step and requeue the Candidate at the tail for fresh preparation. A Step
+that authorized a push uses exact outgoing-OID readback and retains pending
+controls until settlement.
+
 `IntegrationStep.sending` для push устанавливается COMMIT до сетевого вызова и является границей разрешённого remote effect. Изменение workflow/policy, которое COMMIT-ится раньше, делает старый approved Gate неприменимым и требует повторной оценки до send; изменение после этой границы, как и owner stop/cancel после неё, не откатывает внешний эффект и только ждёт reconciliation. У локальной подготовки собственный sending не разрешает последующий push: публикация получает отдельный шаг и свежий допуск.
 
 #### Переходы Gate
