@@ -14,6 +14,9 @@ pub(crate) enum ClientIdentity {
         run_command_id: String,
         token: String,
     },
+    Attempt {
+        token: String,
+    },
 }
 
 const AGENT_IDENTITY_ENV: [&str; 3] = [
@@ -25,6 +28,8 @@ const AGENT_IDENTITY_ENV: [&str; 3] = [
 /// spawning daemon (see [`normalize_identity_data_dir`]).
 pub const AGENT_DATA_DIR_ENV: &str = "ELIOT_AGENT_DATA_DIR";
 pub const AGENT_DATA_SCOPE_ENV: &str = "ELIOT_AGENT_DATA_SCOPE";
+pub const TASK_CREDENTIAL_ENV: &str = "ELIOT_TASK_CREDENTIAL";
+pub const TASK_DATA_SCOPE_ENV: &str = "ELIOT_TASK_DATA_SCOPE";
 pub const SHELL_IDENTITY_DISABLED_ENV: &str = "ELIOT_SHELL_IDENTITY_DISABLED";
 const RUN_IDENTITY_ENV: [&str; 2] = ["ELIOT_RUN_COMMAND_ID", "ELIOT_RUN_TOKEN"];
 const OWNER_IDENTITY_ENV: [&str; 3] = [
@@ -109,6 +114,10 @@ pub(crate) fn caller_identity_for_target(target: &Path) -> Result<ClientIdentity
         AGENT_IDENTITY_ENV.map(std::env::var_os),
         std::env::var_os(AGENT_DATA_DIR_ENV),
         std::env::var_os(AGENT_DATA_SCOPE_ENV),
+        [
+            std::env::var_os(TASK_CREDENTIAL_ENV),
+            std::env::var_os(TASK_DATA_SCOPE_ENV),
+        ],
         RUN_IDENTITY_ENV.map(std::env::var_os),
         OWNER_IDENTITY_ENV.map(std::env::var_os),
     )?;
@@ -130,24 +139,72 @@ pub fn client_is_owner(target: &Path) -> Result<bool> {
     caller_identity_for_target(target).map(|identity| matches!(identity, ClientIdentity::Owner))
 }
 
+/// Validate the managed Attempt bootstrap even before its revision ACK.
+pub fn require_attempt_identity(target: &Path) -> Result<()> {
+    if matches!(
+        caller_identity_for_target(target)?,
+        ClientIdentity::Attempt { .. }
+    ) {
+        return Ok(());
+    }
+    Err(Error::new(
+        ErrorCode::NotAllowed,
+        "managed MCP requires a Task Attempt identity",
+    ))
+}
+
 fn caller_identity_from(
     target: &Path,
     agent_values: [Option<std::ffi::OsString>; 3],
     agent_data_dir: Option<std::ffi::OsString>,
     agent_data_scope: Option<std::ffi::OsString>,
+    task_values: [Option<std::ffi::OsString>; 2],
     run_values: [Option<std::ffi::OsString>; 2],
     owner_values: [Option<std::ffi::OsString>; 3],
 ) -> Result<ClientIdentity> {
     let has_agent = agent_values.iter().any(Option::is_some)
         || agent_data_dir.is_some()
         || agent_data_scope.is_some();
+    let has_task = task_values.iter().any(Option::is_some);
     let has_run = run_values.iter().any(Option::is_some);
     let has_owner = owner_values.iter().any(Option::is_some);
-    if has_owner || (has_agent && has_run) {
+    let managed_roles = [has_agent, has_task, has_run]
+        .into_iter()
+        .filter(|present| *present)
+        .count();
+    if has_owner || managed_roles > 1 {
         return Err(Error::new(
             ErrorCode::NotAllowed,
             "managed role credentials conflict",
         ));
+    }
+
+    if has_task {
+        let credential = task_values[0]
+            .as_ref()
+            .and_then(|value| value.to_str())
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorCode::NotAllowed,
+                    "Task Attempt credentials are incomplete",
+                )
+            })?;
+        let scope = task_values[1]
+            .as_ref()
+            .and_then(|value| value.to_str())
+            .ok_or_else(|| {
+                Error::new(ErrorCode::NotAllowed, "Task Attempt data scope is invalid")
+            })?;
+        if scope != identity_data_scope(target) {
+            return Err(Error::new(
+                ErrorCode::NotAllowed,
+                "Task Attempt credentials belong to another daemon data directory",
+            ));
+        }
+        return Ok(ClientIdentity::Attempt {
+            token: credential.to_owned(),
+        });
     }
 
     if has_agent {
@@ -249,5 +306,7 @@ pub fn inherited_non_owner_context() -> bool {
         .any(|name| std::env::var_os(name).is_some())
         || std::env::var_os(AGENT_DATA_DIR_ENV).is_some()
         || std::env::var_os(AGENT_DATA_SCOPE_ENV).is_some()
+        || std::env::var_os(TASK_CREDENTIAL_ENV).is_some()
+        || std::env::var_os(TASK_DATA_SCOPE_ENV).is_some()
         || std::env::var_os(SHELL_IDENTITY_DISABLED_ENV).is_some()
 }

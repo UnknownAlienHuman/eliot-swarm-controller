@@ -1,7 +1,7 @@
 use super::*;
 use eliot_core::ErrorCode;
 
-pub(super) const CURRENT_SCHEMA_VERSION: i64 = TASK_CONTROL_LOG_VERSION;
+pub(super) const CURRENT_SCHEMA_VERSION: i64 = TASK_RUNTIME_SOURCE_FACTS_VERSION;
 const HARNESS_CHECK_SCHEMA_VERSION: i64 = 112;
 const WORK_TRUTH_VERSION: i64 = 113;
 const WORK_TRUTH_INTENT_VERSION: i64 = 114;
@@ -58,6 +58,7 @@ const ROUTE_QUALIFICATION_VERSION: i64 = 164;
 const TASK_EXECUTION_VERSION: i64 = 165;
 const TASK_RUNTIME_INTENT_KIND_VERSION: i64 = 166;
 const TASK_CONTROL_LOG_VERSION: i64 = 167;
+const TASK_RUNTIME_SOURCE_FACTS_VERSION: i64 = 168;
 
 fn has_restart_continuation_brief_column(connection: &Connection) -> Result<bool> {
     connection
@@ -3140,6 +3141,37 @@ impl Store {
                  CREATE INDEX task_admissions_control_pending ON task_admissions(control_seq)
                      WHERE control_record IS NOT NULL;",
                 Some(TASK_CONTROL_LOG_VERSION),
+            )?;
+        }
+        if current < TASK_RUNTIME_SOURCE_FACTS_VERSION {
+            self.migrate_sql(
+                "ALTER TABLE task_runtime_intents ADD COLUMN credential_digest TEXT;
+                 ALTER TABLE task_runtime_intents ADD COLUMN source_state TEXT NOT NULL DEFAULT 'closed'
+                     CHECK (source_state IN ('open','closed'));
+                 ALTER TABLE task_runtime_intents ADD COLUMN source_cursor TEXT;
+                 ALTER TABLE task_runtime_intents ADD COLUMN source_last_batch_id TEXT;
+                 ALTER TABLE task_runtime_intents ADD COLUMN source_last_batch_digest BLOB
+                     CHECK (source_last_batch_digest IS NULL OR length(source_last_batch_digest) = 32);
+                 ALTER TABLE task_runtime_intents ADD COLUMN source_last_batch_first_seq INTEGER;
+                 ALTER TABLE task_runtime_intents ADD COLUMN source_last_batch_last_seq INTEGER;
+                 ALTER TABLE task_runtime_intents ADD COLUMN source_runtime_id TEXT;
+                 CREATE UNIQUE INDEX task_runtime_intents_credential_digest
+                     ON task_runtime_intents(credential_digest)
+                     WHERE credential_digest IS NOT NULL;
+                 CREATE UNIQUE INDEX task_runtime_intents_active_credential
+                     ON task_runtime_intents(task_id, gen, attempt_id)
+                     WHERE credential_digest IS NOT NULL;
+                 ALTER TABLE events ADD COLUMN task_id TEXT;
+                 ALTER TABLE events ADD COLUMN task_rev INTEGER;
+                 ALTER TABLE events ADD COLUMN task_gen INTEGER;
+                 ALTER TABLE events ADD COLUMN attempt_id TEXT;
+                 ALTER TABLE events ADD COLUMN runtime_id TEXT;
+                 ALTER TABLE events ADD COLUMN current INTEGER NOT NULL DEFAULT 1
+                     CHECK (current IN (0,1));
+                 CREATE UNIQUE INDEX events_task_runtime_native
+                     ON events(task_id, task_gen, attempt_id, runtime_id, native_id)
+                     WHERE task_id IS NOT NULL AND native_id IS NOT NULL;",
+                Some(TASK_RUNTIME_SOURCE_FACTS_VERSION),
             )?;
         }
         Ok(())

@@ -1,12 +1,33 @@
 use super::{
-    args::{TaskArgs, TaskCommand},
+    args::{TaskArgs, TaskCommand, TaskDoneArgs, TaskFactArgs},
     support::{Failure, load_text, mutate_and_print, mutation_id, print_value, read_and_print},
 };
 use eliot_core::api::{
     TaskCancelRequest, TaskCreateRequest, TaskDefinition, TaskEditRequest, TaskGetRequest,
     TaskGetResponse, TaskListRequest, TaskListResponse, TaskMutationResponse,
 };
+use eliot_core::{TaskFactKind, TaskFactReceipt, TaskFactRequest};
 use std::path::PathBuf;
+
+fn fact_text(text: Option<String>, text_file: Option<PathBuf>) -> Result<Option<String>, Failure> {
+    load_text(text, text_file.as_deref())
+}
+
+async fn submit_fact(
+    data_dir: &std::path::Path,
+    json_output: bool,
+    kind: TaskFactKind,
+    request: TaskFactRequest,
+) -> Result<u8, Failure> {
+    request.validate(kind).map_err(Failure::for_mutation)?;
+    let response: TaskFactReceipt = super::support::call_typed(data_dir, kind.method(), &request)
+        .await
+        .map_err(Failure::for_mutation)?;
+    let result = serde_json::to_value(response)
+        .map_err(|_| Failure::new(4, "Task fact response is invalid"))?;
+    print_value(&result, json_output);
+    Ok(0)
+}
 
 fn definition_value(
     path: Option<PathBuf>,
@@ -136,6 +157,29 @@ async fn run_command(
             .and_then(|id| mutation_id(Some(id)))
     };
     match args.command {
+        TaskCommand::Done(TaskDoneArgs { text, text_file }) => {
+            let request = TaskFactRequest {
+                id: required_id()?,
+                text: fact_text(text, text_file)?,
+            };
+            submit_fact(&data_dir, json_output, TaskFactKind::Done, request).await
+        }
+        TaskCommand::Note(TaskFactArgs { text, text_file }) => {
+            let text = super::support::required_text(fact_text(text, text_file)?)?;
+            let request = TaskFactRequest {
+                id: required_id()?,
+                text: Some(text),
+            };
+            submit_fact(&data_dir, json_output, TaskFactKind::Note, request).await
+        }
+        TaskCommand::Blocked(TaskFactArgs { text, text_file }) => {
+            let text = super::support::required_text(fact_text(text, text_file)?)?;
+            let request = TaskFactRequest {
+                id: required_id()?,
+                text: Some(text),
+            };
+            submit_fact(&data_dir, json_output, TaskFactKind::Blocked, request).await
+        }
         TaskCommand::Create {
             project,
             definition: path,

@@ -362,11 +362,10 @@ struct ParsedStart {
 }
 
 /// Outcome of start phase 4: either a created session ready for the
-/// readiness publish, or a pre-session failure that settled
-/// as a definite failed start (no native session or prompt was ever
-/// dispatched, so the daemon settles failed, never unknown). The session is
-/// boxed: it dwarfs the failed value, and the size gap would trip the
-/// large-variant lint.
+/// readiness publish, or a failure result. The failure can carry a definite
+/// pre-effect refusal or post-effect facts for unknown settlement, including
+/// the exact native session when known. The session is boxed to keep the
+/// variant sizes comparable.
 enum CreateOutcome {
     Created(Box<AgentSession>, SessionInfo, Value),
     Failed(Value),

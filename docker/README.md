@@ -32,7 +32,7 @@ Resolved from official sources on 2026-11-16; Dockerfile pins the amd64 manifest
 | --- | --- |
 | Official Rust bookworm | 1.99.1; `sha256:4715c3ad743951a3cea90e8b432f2a17e0ef5f3f3c3abf75108879e783b396f0` |
 | Official Debian bookworm-slim | `sha256:c67e92c8099ba22853ab4cfda7cfb494d253d6012ca82dee98ba8976772af018` |
-| Codex CLI | 0.167.1; [official versioned installer](https://learn.chatgpt.com/docs/codex/cli) |
+| Codex CLI | 0.172.0; [official versioned installer](https://learn.chatgpt.com/docs/codex/cli) |
 | Claude Code | 2.1.325; [official versioned installer](https://code.claude.com/docs/en/setup#install-a-specific-version) |
 | OpenCode | 2.2.7; [official v2 installer](https://opencode.ai/v2/install) |
 | Muse | 1.4.0-R4161.1; [official Linux release manifest](https://lookaside.facebook.com/lookaside/muse/download/?channel=muse&version=1.4.0-R4161.1&file=manifest.json), SHA-256 checked |

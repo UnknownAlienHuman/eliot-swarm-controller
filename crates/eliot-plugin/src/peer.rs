@@ -380,13 +380,65 @@ impl CommitSink {
 
     /// Commit one complete event batch and validate its acknowledgement.
     pub async fn commit(&mut self, mut batch: SourceBatch, deadline: Instant) -> Result<BatchAck> {
+        self.check_batch_events(&mut batch.events)?;
+        let offered_count = batch.events.len();
+        let expected_count = i64::try_from(offered_count)
+            .map_err(|_| Error::new(ErrorCode::FrameTooLarge, "event batch is too large"))?;
+        let offered_diagnostics = batch
+            .events
+            .iter()
+            .filter(|event| event.kind == eliot_core::UNCLASSIFIED_NATIVE_EVENT)
+            .count() as i64;
+        let expected_cursor = batch.cursor.clone();
+        let ack = self.put_batch(batch, deadline).await?;
+        let actual_count = match (ack.first_seq, ack.last_seq) {
+            (0, 0) => Some(0),
+            (first, last) if first > 0 && last >= first => last
+                .checked_sub(first)
+                .and_then(|range| range.checked_add(1)),
+            _ => None,
+        };
+        let refused_fields = &ack.refused_native_fields;
+        if !(0..=offered_diagnostics).contains(&ack.dropped_unclassified)
+            || refused_fields
+                .last()
+                .is_some_and(|last| *last >= offered_count)
+            || !refused_fields.windows(2).all(|pair| pair[0] < pair[1])
+            || actual_count != Some(expected_count - ack.dropped_unclassified)
+            || ack.cursor != expected_cursor
+        {
+            return Err(self.lost_ack());
+        }
+        Ok(ack)
+    }
+
+    /// Commit a frozen Task batch through the same authenticated host sink.
+    pub async fn commit_task(
+        &self,
+        mut batch: eliot_core::TaskSourceBatch,
+        deadline: Instant,
+    ) -> Result<BatchAck> {
+        self.check_batch_events(&mut batch.events)?;
+        let cursor = batch.cursor.clone();
+        let ack = self.put_batch(batch, deadline).await?;
+        if ack.cursor != cursor
+            || ack.first_seq < 0
+            || ack.last_seq < ack.first_seq
+            || (ack.first_seq == 0 && ack.last_seq != 0)
+        {
+            return Err(self.lost_ack());
+        }
+        Ok(ack)
+    }
+
+    fn check_batch_events(&self, events: &mut [eliot_core::NativeEvent]) -> Result<()> {
         if self.credential.len() > crate::protocol::MAX_CREDENTIAL_BYTES {
             return Err(Error::new(
                 ErrorCode::Invalid,
                 "event credential exceeds its size limit",
             ));
         }
-        for event in &mut batch.events {
+        for event in events.iter_mut() {
             if event.kind == "turn.completed" && event.data["final_text"].is_string() {
                 bound_terminal_text(&mut event.data, MAX_EVENT_BYTES);
             }
@@ -399,22 +451,17 @@ impl CommitSink {
                 ));
             }
         }
-        if batch.events.is_empty() {
+        if events.is_empty() {
             return Err(Error::new(
                 ErrorCode::Invalid,
                 "native event batch must contain at least one event",
             ));
         }
 
-        let offered_count = batch.events.len();
-        let expected_count = i64::try_from(offered_count)
-            .map_err(|_| Error::new(ErrorCode::FrameTooLarge, "event batch is too large"))?;
-        let offered_diagnostics = batch
-            .events
-            .iter()
-            .filter(|event| event.kind == eliot_core::UNCLASSIFIED_NATIVE_EVENT)
-            .count() as i64;
-        let expected_cursor = batch.cursor.clone();
+        Ok(())
+    }
+
+    async fn put_batch(&self, batch: impl Serialize, deadline: Instant) -> Result<BatchAck> {
         let mut params = serde_json::to_value(batch)
             .map_err(|_| Error::new(ErrorCode::Invalid, "event batch could not be encoded"))?;
         params["credential"] = Value::String(self.credential.clone());
@@ -440,26 +487,7 @@ impl CommitSink {
             }
             Err(_) => return Err(self.lost_ack()),
         };
-        let ack: BatchAck = serde_json::from_value(value).map_err(|_| self.lost_ack())?;
-        let actual_count = match (ack.first_seq, ack.last_seq) {
-            (0, 0) => Some(0),
-            (first, last) if first > 0 && last >= first => last
-                .checked_sub(first)
-                .and_then(|range| range.checked_add(1)),
-            _ => None,
-        };
-        let refused_fields = &ack.refused_native_fields;
-        if !(0..=offered_diagnostics).contains(&ack.dropped_unclassified)
-            || refused_fields
-                .last()
-                .is_some_and(|last| *last >= offered_count)
-            || !refused_fields.windows(2).all(|pair| pair[0] < pair[1])
-            || actual_count != Some(expected_count - ack.dropped_unclassified)
-            || ack.cursor != expected_cursor
-        {
-            return Err(self.lost_ack());
-        }
-        Ok(ack)
+        serde_json::from_value(value).map_err(|_| self.lost_ack())
     }
 
     fn lost_ack(&self) -> Error {

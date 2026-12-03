@@ -6334,6 +6334,41 @@ fn insert_native_event(tx: &Transaction<'_>, event: NativeEventInsert<'_>) -> Re
     )
 }
 
+fn insert_task_native_event(
+    tx: &Transaction<'_>,
+    mut event: EventInsert<'_>,
+    scope: &core::CommandScope,
+    runtime_id: &str,
+    current: bool,
+) -> Result<Event> {
+    let data = event.data.as_object_mut().ok_or_else(|| {
+        Error::new(
+            ErrorCode::Invalid,
+            "Task native event data must be an object",
+        )
+    })?;
+    data.insert("task_id".to_owned(), json!(scope.task));
+    data.insert("scope".to_owned(), json!(scope));
+    data.insert("runtime_id".to_owned(), json!(runtime_id));
+    data.insert("current".to_owned(), Value::Bool(current));
+    let stored = insert_event(tx, event)?;
+    db!(tx.execute(
+        "UPDATE events
+         SET task_id=?1,task_rev=?2,task_gen=?3,attempt_id=?4,runtime_id=?5,current=?6
+         WHERE seq=?7",
+        params![
+            scope.task,
+            scope.rev,
+            scope.r#gen,
+            scope.attempt_id,
+            runtime_id,
+            current,
+            stored.seq
+        ],
+    ));
+    Ok(stored)
+}
+
 fn insert_event(tx: &Transaction<'_>, mut event: EventInsert<'_>) -> Result<Event> {
     if event.kind == "turn.unknown" {
         let fields = event.data.as_object_mut().ok_or_else(|| {

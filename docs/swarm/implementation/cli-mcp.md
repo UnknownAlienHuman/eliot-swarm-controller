@@ -25,7 +25,7 @@
 | name | Уникальное стабильное имя метода |
 | request / response | Типы и JSON-схемы; Checked проверяет предметные ограничения |
 | mutates | Чтение либо мутация; используется для admission и прав |
-| principals | Непустой разрешённый набор: owner, remote_manager, swarm, memory_inference, agent, project_rule, run |
+| principals | Непустой разрешённый набор: owner, remote_manager, swarm, memory_inference, agent, project_rule, run, attempt |
 | remote | false по умолчанию; true разрешает рассмотрение удалённого вызова, но не заменяет Grant |
 | deadline_s | По умолчанию 30 секунд; больший срок только у явно объявленной операции |
 | handler | Связь с типизированным обработчиком, проверяемая сборкой |
@@ -198,6 +198,9 @@ Stop отличается от cancel: held(blocked:owner_stop) сохраняе
 | Метод | Допуск и аргументы | Результат |
 | --- | --- | --- |
 | task.create | owner, либо допустимый project trigger; устойчивый id, полная definition. `definition.mode` — `direct` по умолчанию или `aggregate`; aggregate имеет `kind=report` и создаётся в `held(children)` с `plan_ready=false` | Созданная Task с rev и budget_root_id; повтор id возвращает тот же результат |
+| task.done | Current authenticated Attempt. `{id, text?}`. CLI `swarm task done`. | Records the scoped completion submission and returns its Event sequence. Result verification belongs to Stage 3 item 6. |
+| task.note | Current authenticated Attempt. `{id, text}`. CLI `swarm task note`. | Records the scoped note submission and returns its Event sequence. |
+| task.blocked | Current authenticated Attempt. `{id, text}`. CLI `swarm task blocked`. | Records the scoped blocker submission and returns its Event sequence. The controller interprets blocker types in a later slice. |
 | task.manager.start | Явное назначение; по умолчанию менеджера цели назначает controller. Owner либо текущий ProjectAssignment manager для проекта; `{id, task_id, expected_rev}`. Только второй вариант требует действующую project lease | Один bounded manager Attempt на том же goal budget; сохраняет источник полномочия, не создаёт analyst split или отдельный child Task |
 | task.plan | текущий manager Attempt; `{id, task_id, rev, gen, attempt_id, full_next_child_set}`. Полный набор содержит retained child id/rev и новые definitions, allocations и criteria mapping | `accepted_pending` с `plan_pending_id`; manager останавливается и drain-ится, после чего controller атомарно применяет один edit `rev+1` и создаёт дочерние Task только после финального учёта usage. Повтор того же id сохраняет те же child ids |
 | task.edit | owner либо назначенный manager в пределах scope/бюджета; expected_rev, полная проверенная definition. Изменение parent доступно owner, требует expected_rev обоих родителей, quiescent subtree и того же budget_root_id | Применённая rev+1 либо accepted_pending с pending_edit_id; aggregate остаётся aggregate. Reparent и проверка scope/ролей существующих детей атомарны; при уже ожидающей иной правке — edit_pending, без перезаписи тела |

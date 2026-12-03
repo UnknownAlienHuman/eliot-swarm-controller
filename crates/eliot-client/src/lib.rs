@@ -22,7 +22,7 @@ use eliot_core::ErrorCode;
 pub use identity::{
     AGENT_DATA_DIR_ENV, AGENT_DATA_SCOPE_ENV, SHELL_IDENTITY_DISABLED_ENV, client_is_owner,
     identity_data_dirs_equal, identity_data_scope, inherited_non_owner_context,
-    normalize_identity_data_dir,
+    normalize_identity_data_dir, require_attempt_identity,
 };
 pub use process::daemon_alive;
 #[cfg(not(windows))]

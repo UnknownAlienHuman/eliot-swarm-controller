@@ -21,7 +21,11 @@ use crate::monitor::Monitoring;
 use eliot_core::limits::{
     MAX_TOOL_BATCHES_PER_GROUP, MAX_TOOL_EVENTS_PER_BATCH, MAX_TOOL_GROUP_BYTES,
 };
-use eliot_core::{Error, PermissionRefusal, Result, SecretPolicy, SourceBatch, SourceGap};
+use eliot_core::{
+    CommandScope, Error, PermissionRefusal, Result, SecretPolicy, SourceBatch, SourceGap,
+    TaskSourceBatch,
+};
+use eliot_plugin::RpcRequest;
 use eliot_plugin::protocol::{
     HookEvent, HookResponse, SessionUsageSampleAck, SessionUsageSampleRequest,
 };
@@ -215,7 +219,87 @@ impl ReadyToolBatches {
     }
 }
 
-pub(super) async fn serve_plugin_requests(mut connection: PluginConnection, source: EventSource) {
+/// The authenticated source owned by a TaskAttempt. Unlike the legacy Agent
+/// source, a Task runtime has no Agent-generation fallback: its only accepted
+/// callback is an events.put carrying the exact frozen CommandScope.
+pub(super) struct TaskEventSource {
+    pub(super) store: StoreHandle,
+    pub(super) bus: Bus,
+    pub(super) source_credentials: Arc<[String]>,
+    pub(super) state: Weak<HostState>,
+    pub(super) runtime: CommandScope,
+    pub(super) expected_credential: String,
+}
+
+pub(super) enum IntakeSource {
+    Agent(Box<EventSource>),
+    Task(TaskEventSource),
+}
+
+impl From<EventSource> for IntakeSource {
+    fn from(source: EventSource) -> Self {
+        Self::Agent(Box::new(source))
+    }
+}
+
+impl From<TaskEventSource> for IntakeSource {
+    fn from(source: TaskEventSource) -> Self {
+        Self::Task(source)
+    }
+}
+
+pub(super) async fn serve_plugin_requests<S>(mut connection: PluginConnection, source: S)
+where
+    S: Into<IntakeSource>,
+{
+    let source = source.into();
+    let stream_order = match &source {
+        IntakeSource::Agent(source) => source
+            .state
+            .upgrade()
+            .map(|host| host.tool_batches.stream_order(&source.key)),
+        IntakeSource::Task(_) => None,
+    };
+    let client = connection.client();
+    while let Some(request) = connection.next_request().await {
+        let request_id = request.id.clone();
+        let reply_deadline = deadline();
+        let (result, unsettled) = match &source {
+            IntakeSource::Agent(source) => {
+                dispatch_agent_request(source, request, reply_deadline, stream_order.as_deref())
+                    .await
+            }
+            IntakeSource::Task(source) => {
+                dispatch_task_request(source, request, reply_deadline).await
+            }
+        };
+        let credentials = match &source {
+            IntakeSource::Agent(source) => source.source_credentials.as_ref(),
+            IntakeSource::Task(source) => source.source_credentials.as_ref(),
+        };
+        let result = result.map_err(|error| redact_native_error(error, credentials));
+        let replied = client.respond(request_id, result, reply_deadline).await;
+        if unsettled || (replied.is_err() && !client.reader_closed()) {
+            let _ = client.close_input(Instant::now() + RPC_GRACE).await;
+            break;
+        }
+    }
+    if let IntakeSource::Agent(source) = &source
+        && let Some(state) = source.state.upgrade()
+    {
+        if source.observation.is_none() {
+            fence_runtime_generation(&state, &source.key);
+        }
+        signal_progress(&state);
+    }
+}
+
+async fn dispatch_agent_request(
+    source: &EventSource,
+    request: RpcRequest,
+    reply_deadline: Instant,
+    stream_order: Option<&AsyncMutex<()>>,
+) -> (Result<Value>, bool) {
     let EventSource {
         store,
         bus,
@@ -229,438 +313,504 @@ pub(super) async fn serve_plugin_requests(mut connection: PluginConnection, sour
         observation,
         command_guard_policy,
     } = source;
+    let generation = *generation;
+    let agent_id = agent_id.as_str();
     let binding = source_handoff::SourceBinding {
-        agent_id: &agent_id,
+        agent_id,
         generation,
         observation: observation.as_ref(),
     };
-    let client = connection.client();
-    let stream_order = state
-        .upgrade()
-        .map(|host| host.tool_batches.stream_order(&key));
-    while let Some(request) = connection.next_request().await {
-        let request_id = request.id.clone();
-        let method = request.method.clone();
-        let reply_deadline = deadline();
-        // A Store lock timeout must leave time to transmit the proven rejection.
-        let request_deadline = match method.as_str() {
-            "events.put" => reply_deadline - RPC_GRACE,
-            "usage.sample" => Instant::now() + std::time::Duration::from_millis(150),
-            _ => reply_deadline,
-        };
-        let mut rejected_batch = None;
-        let mut stream_guard = None;
-        let result = if !matches!(
-            method.as_str(),
-            "events.put"
-                | "usage.sample"
-                | PUT_PREVIEW
-                | "source.gap"
-                | "source.handoff"
-                | "source.health"
-                | "source.state"
-                | "process.put"
-                | "child"
-                | "hook.event"
-        ) {
-            Err(Error::new(
-                ErrorCode::Unsupported,
-                "plugin host request method is unsupported",
-            ))
+    let request_id = request.id.clone();
+    let method = request.method.clone();
+    // A Store lock timeout must leave time to transmit the proven rejection.
+    let request_deadline = match method.as_str() {
+        "events.put" => reply_deadline - RPC_GRACE,
+        "usage.sample" => Instant::now() + std::time::Duration::from_millis(150),
+        _ => reply_deadline,
+    };
+    let mut rejected_batch = None;
+    let mut stream_guard = None;
+    let result = if !matches!(
+        method.as_str(),
+        "events.put"
+            | "usage.sample"
+            | PUT_PREVIEW
+            | "source.gap"
+            | "source.handoff"
+            | "source.health"
+            | "source.state"
+            | "process.put"
+            | "child"
+            | "hook.event"
+    ) {
+        Err(Error::new(
+            ErrorCode::Unsupported,
+            "plugin host request method is unsupported",
+        ))
+    } else {
+        let params = request.params;
+        let child_wire = if method == "child" {
+            Some(params.clone())
         } else {
-            let mut params = request.params;
-            let child_wire = if method == "child" {
-                Some(params.clone())
-            } else {
-                None
-            };
-            let credential = params
-                .as_object_mut()
-                .and_then(|object| object.remove("credential"))
-                .and_then(|value| value.as_str().map(ToOwned::to_owned));
-            if !credential
-                .as_deref()
-                .is_some_and(|credential| secure_eq(credential, &expected_credential))
-            {
-                Err(Error::new(
-                    ErrorCode::NotAllowed,
-                    "plugin credential is invalid",
-                ))
-            } else if let Some(error) = observation::callback_error(
-                &store,
-                observation.as_ref(),
-                &method,
-                &params,
-                request_deadline,
-            )
-            .await
-            {
-                Err(error)
-            } else {
-                match method.as_str() {
-                    PUT_PREVIEW => {
-                        let current = state
-                            .upgrade()
-                            .is_some_and(|state| state.running.lock_recover().contains_key(&key));
-                        match serde_json::from_value::<TurnPreviewChunk>(params) {
-                            Ok(chunk)
-                                if observation.is_none()
-                                    && current
-                                    && chunk.agent_id == agent_id
-                                    && chunk.generation == generation
-                                    && chunk.valid() =>
-                            {
-                                bus.previews.put(chunk, Arc::clone(&source_credentials));
-                                Ok(Value::Bool(true))
+            None
+        };
+        let params = match authenticate_plugin_params(params, expected_credential) {
+            Ok(params) => params,
+            Err(error) => return (Err(error), false),
+        };
+        if let Some(error) = observation::callback_error(
+            store,
+            observation.as_ref(),
+            &method,
+            &params,
+            request_deadline,
+        )
+        .await
+        {
+            Err(error)
+        } else {
+            match method.as_str() {
+                PUT_PREVIEW => {
+                    let current = state
+                        .upgrade()
+                        .is_some_and(|state| state.running.lock_recover().contains_key(key));
+                    match serde_json::from_value::<TurnPreviewChunk>(params) {
+                        Ok(chunk)
+                            if observation.is_none()
+                                && current
+                                && chunk.agent_id == agent_id
+                                && chunk.generation == generation
+                                && chunk.valid() =>
+                        {
+                            bus.previews.put(chunk, Arc::clone(source_credentials));
+                            Ok(Value::Bool(true))
+                        }
+                        _ => Err(Error::new(
+                            ErrorCode::Invalid,
+                            "preview chunk or source binding is invalid",
+                        )),
+                    }
+                }
+                "process.put" => {
+                    let current = state
+                        .upgrade()
+                        .is_some_and(|state| state.running.lock_recover().contains_key(key));
+                    if !current
+                        || params.get("agent_id").and_then(Value::as_str) != Some(agent_id)
+                        || params.get("generation").and_then(Value::as_i64) != Some(generation)
+                    {
+                        Err(Error::new(
+                            ErrorCode::StaleGeneration,
+                            "process.put does not match the current plugin generation",
+                        ))
+                    } else {
+                        match (
+                            params
+                                .get("pid")
+                                .and_then(Value::as_u64)
+                                .and_then(|pid| u32::try_from(pid).ok())
+                                .filter(|pid| *pid > 0),
+                            params.get("role").and_then(Value::as_str),
+                        ) {
+                            (Some(pid), Some("harness")) => {
+                                match timeout_at(
+                                    request_deadline,
+                                    monitoring.process_put(agent_id, generation, pid, "harness"),
+                                )
+                                .await
+                                {
+                                    Ok(result) => result,
+                                    Err(_) => Err(Error::new(
+                                        ErrorCode::Unknown,
+                                        "process.put acknowledgement deadline elapsed",
+                                    )),
+                                }
                             }
                             _ => Err(Error::new(
                                 ErrorCode::Invalid,
-                                "preview chunk or source binding is invalid",
+                                "process.put requires a nonzero PID and the harness role",
                             )),
                         }
                     }
-                    "process.put" => {
-                        let current = state
-                            .upgrade()
-                            .is_some_and(|state| state.running.lock_recover().contains_key(&key));
-                        if !current
-                            || params.get("agent_id").and_then(Value::as_str)
-                                != Some(agent_id.as_str())
-                            || params.get("generation").and_then(Value::as_i64) != Some(generation)
-                        {
-                            Err(Error::new(
-                                ErrorCode::StaleGeneration,
-                                "process.put does not match the current plugin generation",
-                            ))
-                        } else {
-                            match (
-                                params
-                                    .get("pid")
-                                    .and_then(Value::as_u64)
-                                    .and_then(|pid| u32::try_from(pid).ok())
-                                    .filter(|pid| *pid > 0),
-                                params.get("role").and_then(Value::as_str),
-                            ) {
-                                (Some(pid), Some("harness")) => {
-                                    match timeout_at(
-                                        request_deadline,
-                                        monitoring
-                                            .process_put(&agent_id, generation, pid, "harness"),
-                                    )
-                                    .await
-                                    {
-                                        Ok(result) => result,
-                                        Err(_) => Err(Error::new(
-                                            ErrorCode::Unknown,
-                                            "process.put acknowledgement deadline elapsed",
-                                        )),
-                                    }
-                                }
-                                _ => Err(Error::new(
-                                    ErrorCode::Invalid,
-                                    "process.put requires a nonzero PID and the harness role",
-                                )),
-                            }
-                        }
+                }
+                "usage.sample" => {
+                    let current = state
+                        .upgrade()
+                        .is_some_and(|state| state.running.lock_recover().contains_key(key));
+                    if observation.is_some()
+                        || !current
+                        || params.get("agent_id").and_then(Value::as_str) != Some(agent_id)
+                        || params.get("generation").and_then(Value::as_i64) != Some(generation)
+                    {
+                        Err(Error::new(
+                            ErrorCode::StaleGeneration,
+                            "usage.sample does not match the current plugin generation",
+                        ))
+                    } else {
+                        put_usage_sample(
+                            store,
+                            monitoring,
+                            params,
+                            agent_id,
+                            generation,
+                            source_credentials,
+                            request_deadline,
+                        )
+                        .await
                     }
-                    "usage.sample" => {
-                        let current = state
-                            .upgrade()
-                            .is_some_and(|state| state.running.lock_recover().contains_key(&key));
-                        if observation.is_some()
-                            || !current
-                            || params.get("agent_id").and_then(Value::as_str)
-                                != Some(agent_id.as_str())
-                            || params.get("generation").and_then(Value::as_i64) != Some(generation)
-                        {
-                            Err(Error::new(
-                                ErrorCode::StaleGeneration,
-                                "usage.sample does not match the current plugin generation",
-                            ))
-                        } else {
-                            put_usage_sample(
-                                &store,
-                                &monitoring,
-                                params,
-                                &agent_id,
-                                generation,
-                                &source_credentials,
-                                request_deadline,
-                            )
-                            .await
-                        }
-                    }
-                    "events.put" => {
-                        if let Some(order) = &stream_order
-                            && params["source"].as_str() == Some("stream")
-                            && params["agent_id"].as_str() == Some(&agent_id)
-                            && params["generation"].as_i64() == Some(generation)
-                        {
-                            match timeout_at(request_deadline, order.lock()).await {
-                                Ok(guard) => stream_guard = Some(guard),
-                                Err(_) => {
-                                    // Coverage is unresolved while the earlier batch owns the
-                                    // stream. Retirement settles the missing suffix in order.
-                                    let result = Err(late_batch_error(
-                                        &state,
-                                        &agent_id,
+                }
+                "events.put" => {
+                    if let Some(order) = stream_order
+                        && params["source"].as_str() == Some("stream")
+                        && params["agent_id"].as_str() == Some(agent_id)
+                        && params["generation"].as_i64() == Some(generation)
+                    {
+                        match timeout_at(request_deadline, order.lock()).await {
+                            Ok(guard) => stream_guard = Some(guard),
+                            Err(_) => {
+                                // Coverage is unresolved while the earlier batch owns the
+                                // stream. Retirement settles the missing suffix in order.
+                                return (
+                                    Err(late_batch_error(
+                                        state,
+                                        agent_id,
                                         generation,
                                         "stream_order",
-                                    ));
-                                    let _ =
-                                        client.respond(request_id, result, reply_deadline).await;
-                                    let _ = client.close_input(Instant::now() + RPC_GRACE).await;
-                                    break;
-                                }
+                                    )),
+                                    true,
+                                );
                             }
                         }
-                        let result = put_events(
-                            &store,
-                            &bus,
+                    }
+                    let result = put_events(
+                        store,
+                        bus,
+                        params,
+                        binding,
+                        BatchIntake {
+                            host: state,
+                            monitoring,
+                            credentials: source_credentials,
+                            policy: command_guard_policy,
+                        },
+                        request_deadline,
+                        &mut rejected_batch,
+                    )
+                    .await;
+                    match result {
+                        Err(error) if error.code == ErrorCode::Unknown => Err(late_batch_error(
+                            state,
+                            agent_id,
+                            generation,
+                            "store_commit",
+                        )),
+                        result => result,
+                    }
+                }
+                "source.gap" => {
+                    let is_producer = params.get("agent_id").and_then(Value::as_str)
+                        == Some(agent_id)
+                        && params.get("generation").and_then(Value::as_i64) == Some(generation);
+                    if is_producer {
+                        record_source_gap(
+                            store,
+                            bus,
                             params,
                             binding,
-                            BatchIntake {
-                                host: &state,
-                                monitoring: &monitoring,
-                                credentials: &source_credentials,
-                                policy: &command_guard_policy,
-                            },
+                            source_credentials,
                             request_deadline,
-                            &mut rejected_batch,
                         )
-                        .await;
-                        match result {
-                            Err(error) if error.code == ErrorCode::Unknown => Err(
-                                late_batch_error(&state, &agent_id, generation, "store_commit"),
-                            ),
-                            result => result,
-                        }
-                    }
-                    "source.gap" => {
-                        let is_producer = params.get("agent_id").and_then(Value::as_str)
-                            == Some(agent_id.as_str())
-                            && params.get("generation").and_then(Value::as_i64) == Some(generation);
-                        if is_producer {
-                            record_source_gap(
-                                &store,
-                                &bus,
-                                params,
-                                binding,
-                                &source_credentials,
-                                request_deadline,
-                            )
-                            .await
-                        } else if observation.is_some() {
-                            Err(Error::new(
-                                ErrorCode::NotAllowed,
-                                "source.gap binding does not match this Agent generation",
-                            ))
-                        } else {
-                            native_children::record_child_gap(
-                                &store,
-                                &bus,
-                                params,
-                                &agent_id,
-                                generation,
-                                &source_credentials,
-                                request_deadline,
-                            )
-                            .await
-                        }
-                    }
-                    "source.handoff" => {
-                        source_handoff::record_source_handoff(
-                            &store,
-                            &bus,
+                        .await
+                    } else if observation.is_some() {
+                        Err(Error::new(
+                            ErrorCode::NotAllowed,
+                            "source.gap binding does not match this Agent generation",
+                        ))
+                    } else {
+                        native_children::record_child_gap(
+                            store,
+                            bus,
                             params,
-                            binding,
-                            &source_credentials,
+                            agent_id,
+                            generation,
+                            source_credentials,
                             request_deadline,
                         )
                         .await
                     }
-                    "source.health" => {
-                        source_handoff::record_source_health(
-                            &store,
-                            &bus,
-                            params,
-                            binding,
-                            &source_credentials,
-                            request_deadline,
-                        )
-                        .await
-                    }
-                    "source.state" => {
-                        let is_producer = params.get("agent_id").and_then(Value::as_str)
-                            == Some(agent_id.as_str())
-                            && params.get("generation").and_then(Value::as_i64) == Some(generation);
-                        if is_producer {
-                            match source_state_binding(&params, &agent_id, generation) {
-                                Ok(source_name) => {
-                                    match timeout_at(request_deadline, store.lock()).await {
-                                        Ok(store) => {
-                                            match store.read_source_state(
-                                                &agent_id,
-                                                generation,
-                                                &source_name,
-                                            ) {
-                                                Ok(mut source_state) => {
-                                                    crate::redaction::redact_value(
-                                                        &mut source_state,
-                                                        &source_credentials,
-                                                    );
-                                                    Ok(source_state)
-                                                }
-                                                Err(error) => Err(redact_native_error(
-                                                    error,
-                                                    &source_credentials,
-                                                )),
+                }
+                "source.handoff" => {
+                    source_handoff::record_source_handoff(
+                        store,
+                        bus,
+                        params,
+                        binding,
+                        source_credentials,
+                        request_deadline,
+                    )
+                    .await
+                }
+                "source.health" => {
+                    source_handoff::record_source_health(
+                        store,
+                        bus,
+                        params,
+                        binding,
+                        source_credentials,
+                        request_deadline,
+                    )
+                    .await
+                }
+                "source.state" => {
+                    let is_producer = params.get("agent_id").and_then(Value::as_str)
+                        == Some(agent_id)
+                        && params.get("generation").and_then(Value::as_i64) == Some(generation);
+                    if is_producer {
+                        match source_state_binding(&params, agent_id, generation) {
+                            Ok(source_name) => {
+                                match timeout_at(request_deadline, store.lock()).await {
+                                    Ok(store) => {
+                                        match store.read_source_state(
+                                            agent_id,
+                                            generation,
+                                            &source_name,
+                                        ) {
+                                            Ok(mut source_state) => {
+                                                crate::redaction::redact_value(
+                                                    &mut source_state,
+                                                    source_credentials,
+                                                );
+                                                Ok(source_state)
+                                            }
+                                            Err(error) => {
+                                                Err(redact_native_error(error, source_credentials))
                                             }
                                         }
-                                        Err(_) => Err(Error::new(
-                                            ErrorCode::Busy,
-                                            "Store lock deadline elapsed for source.state",
-                                        )),
                                     }
-                                }
-                                Err(error) => Err(error),
-                            }
-                        } else if observation.is_some() {
-                            Err(Error::new(
-                                ErrorCode::NotAllowed,
-                                "source.state is outside this plugin's Agent binding",
-                            ))
-                        } else {
-                            native_children::read_child_state(
-                                &store,
-                                &params,
-                                &agent_id,
-                                generation,
-                                &source_credentials,
-                                request_deadline,
-                            )
-                            .await
-                        }
-                    }
-                    "child" => {
-                        let wire = child_wire.unwrap_or(Value::Null);
-                        drop(params);
-                        if observation.is_some() {
-                            Err(Error::new(
-                                ErrorCode::NotAllowed,
-                                "observer callbacks cannot register native children",
-                            ))
-                        } else {
-                            native_children::register_child(
-                                &store,
-                                &bus,
-                                wire,
-                                &agent_id,
-                                generation,
-                                &source_credentials,
-                                request_deadline,
-                            )
-                            .await
-                        }
-                    }
-                    "hook.event" => {
-                        if observation.is_some() {
-                            Err(Error::new(
-                                ErrorCode::NotAllowed,
-                                "observer callbacks cannot claim turn context",
-                            ))
-                        } else {
-                            match serde_json::from_value::<HookEvent>(params) {
-                                Err(_) => Err(Error::new(
-                                    ErrorCode::Invalid,
-                                    "hook.event params are malformed",
-                                )),
-                                Ok(event)
-                                    if !matches!(
-                                        event.hook.as_str(),
-                                        "before_tool" | "after_tool" | "before_model"
-                                    ) || event.turn_id.trim().is_empty()
-                                        || event.consumer_id.trim().is_empty() =>
-                                {
-                                    Err(Error::new(
-                                        ErrorCode::Invalid,
-                                        "hook.event requires before_tool or before_model with an exact turn and consumer",
-                                    ))
-                                }
-                                Ok(event) => match timeout_at(request_deadline, store.lock()).await
-                                {
-                                    Ok(mut store) => match store.claim_turn_safe_point_context(
-                                        &agent_id,
-                                        generation,
-                                        &event.turn_id,
-                                        &event.consumer_id,
-                                        (&event.hook, &request_id),
-                                        now_ms(),
-                                    ) {
-                                        Ok(change) => {
-                                            bus.publish(&change.events);
-                                            serde_json::to_value(HookResponse {
-                                                context: change.value,
-                                            })
-                                            .map_err(|_| {
-                                                Error::new(
-                                                    ErrorCode::Internal,
-                                                    "hook context response could not be encoded",
-                                                )
-                                            })
-                                        }
-                                        Err(error) => Err(error),
-                                    },
                                     Err(_) => Err(Error::new(
                                         ErrorCode::Busy,
-                                        "hook context claim Store deadline elapsed",
+                                        "Store lock deadline elapsed for source.state",
                                     )),
-                                },
+                                }
                             }
+                            Err(error) => Err(error),
+                        }
+                    } else if observation.is_some() {
+                        Err(Error::new(
+                            ErrorCode::NotAllowed,
+                            "source.state is outside this plugin's Agent binding",
+                        ))
+                    } else {
+                        native_children::read_child_state(
+                            store,
+                            &params,
+                            agent_id,
+                            generation,
+                            source_credentials,
+                            request_deadline,
+                        )
+                        .await
+                    }
+                }
+                "child" => {
+                    let wire = child_wire.unwrap_or(Value::Null);
+                    drop(params);
+                    if observation.is_some() {
+                        Err(Error::new(
+                            ErrorCode::NotAllowed,
+                            "observer callbacks cannot register native children",
+                        ))
+                    } else {
+                        native_children::register_child(
+                            store,
+                            bus,
+                            wire,
+                            agent_id,
+                            generation,
+                            source_credentials,
+                            request_deadline,
+                        )
+                        .await
+                    }
+                }
+                "hook.event" => {
+                    if observation.is_some() {
+                        Err(Error::new(
+                            ErrorCode::NotAllowed,
+                            "observer callbacks cannot claim turn context",
+                        ))
+                    } else {
+                        match serde_json::from_value::<HookEvent>(params) {
+                            Err(_) => Err(Error::new(
+                                ErrorCode::Invalid,
+                                "hook.event params are malformed",
+                            )),
+                            Ok(event)
+                                if !matches!(
+                                    event.hook.as_str(),
+                                    "before_tool" | "after_tool" | "before_model"
+                                ) || event.turn_id.trim().is_empty()
+                                    || event.consumer_id.trim().is_empty() =>
+                            {
+                                Err(Error::new(
+                                    ErrorCode::Invalid,
+                                    "hook.event requires before_tool or before_model with an exact turn and consumer",
+                                ))
+                            }
+                            Ok(event) => match timeout_at(request_deadline, store.lock()).await {
+                                Ok(mut store) => match store.claim_turn_safe_point_context(
+                                    agent_id,
+                                    generation,
+                                    &event.turn_id,
+                                    &event.consumer_id,
+                                    (&event.hook, &request_id),
+                                    now_ms(),
+                                ) {
+                                    Ok(change) => {
+                                        bus.publish(&change.events);
+                                        serde_json::to_value(HookResponse {
+                                            context: change.value,
+                                        })
+                                        .map_err(|_| {
+                                            Error::new(
+                                                ErrorCode::Internal,
+                                                "hook context response could not be encoded",
+                                            )
+                                        })
+                                    }
+                                    Err(error) => Err(error),
+                                },
+                                Err(_) => Err(Error::new(
+                                    ErrorCode::Busy,
+                                    "hook context claim Store deadline elapsed",
+                                )),
+                            },
                         }
                     }
-                    _ => Err(Error::new(
-                        ErrorCode::Unsupported,
-                        "plugin request method is not implemented",
-                    )),
                 }
+                _ => Err(Error::new(
+                    ErrorCode::Unsupported,
+                    "plugin request method is not implemented",
+                )),
             }
-        };
-        let result = if let Some(gap) = rejected_batch
-            && !persist_rejected_batch_gap(&store, &bus, binding, gap, reply_deadline).await
-        {
-            Err(late_batch_error(
-                &state,
-                &agent_id,
-                generation,
-                "rejected_gap",
-            ))
-        } else {
-            result
-        };
-        drop(stream_guard);
-        let result = result.map_err(|error| redact_native_error(error, &source_credentials));
-        let unsettled = matches!(
-            method.as_str(),
-            "events.put" | "source.gap" | "source.handoff" | "source.health"
-        ) && result
-            .as_ref()
-            .is_err_and(|error| error.code == ErrorCode::Unknown);
-        let replied = client.respond(request_id, result, reply_deadline).await;
-        // On a broken reply path, the runtime actor owns source retirement and
-        // generation loss. A reader that already reached EOF may still have
-        // terminal facts queued, so drain them before the actor settles loss.
-        if unsettled || (replied.is_err() && !client.reader_closed()) {
-            let _ = client.close_input(Instant::now() + RPC_GRACE).await;
-            break;
         }
-    }
-    if let Some(state) = state.upgrade() {
-        if observation.is_none() {
-            fence_runtime_generation(&state, &key);
+    };
+    let result = if let Some(gap) = rejected_batch
+        && !persist_rejected_batch_gap(store, bus, binding, gap, reply_deadline).await
+    {
+        Err(late_batch_error(
+            state,
+            agent_id,
+            generation,
+            "rejected_gap",
+        ))
+    } else {
+        result
+    };
+    drop(stream_guard);
+    let unsettled = matches!(
+        method.as_str(),
+        "events.put" | "source.gap" | "source.handoff" | "source.health"
+    ) && result
+        .as_ref()
+        .is_err_and(|error| error.code == ErrorCode::Unknown);
+    (result, unsettled)
+}
+
+async fn dispatch_task_request(
+    source: &TaskEventSource,
+    request: RpcRequest,
+    reply_deadline: Instant,
+) -> (Result<Value>, bool) {
+    let method = request.method.clone();
+    let request_deadline = if method == "events.put" {
+        reply_deadline - RPC_GRACE
+    } else {
+        reply_deadline
+    };
+    let params = authenticate_plugin_params(request.params, &source.expected_credential);
+    let result = match params {
+        Err(error) => Err(error),
+        Ok(_) if method != "events.put" => Err(Error::new(
+            ErrorCode::Unsupported,
+            "Task plugin host supports only events.put",
+        )),
+        Ok(params) => {
+            let mut exact_secrets = source.source_credentials.to_vec();
+            if let Some(state) = source.state.upgrade() {
+                exact_secrets.extend(state.secrets.lock_recover().iter().cloned());
+            }
+            put_task_events(
+                &source.store,
+                &source.bus,
+                params,
+                &source.runtime,
+                &exact_secrets,
+                request_deadline,
+            )
+            .await
         }
-        signal_progress(&state);
+    };
+    let unsettled = result
+        .as_ref()
+        .is_err_and(|error| error.code == ErrorCode::Unknown);
+    (result, unsettled)
+}
+
+fn authenticate_plugin_params(params: Value, expected_credential: &str) -> Result<Value> {
+    let mut params = params;
+    let credential = params
+        .as_object_mut()
+        .and_then(|object| object.remove("credential"))
+        .and_then(|value| value.as_str().map(ToOwned::to_owned));
+    if credential
+        .as_deref()
+        .is_some_and(|credential| secure_eq(credential, expected_credential))
+    {
+        Ok(params)
+    } else {
+        Err(Error::new(
+            ErrorCode::NotAllowed,
+            "plugin credential is invalid",
+        ))
     }
+}
+
+async fn put_task_events(
+    store: &StoreHandle,
+    bus: &Bus,
+    params: Value,
+    runtime: &CommandScope,
+    exact_secrets: &[String],
+    until: Instant,
+) -> Result<Value> {
+    runtime.validate()?;
+    let batch: TaskSourceBatch = serde_json::from_value(params)
+        .map_err(|_| Error::new(ErrorCode::Invalid, "Task events.put params are malformed"))?;
+    batch.scope.validate()?;
+    if batch.scope.task != runtime.task
+        || batch.scope.r#gen != runtime.r#gen
+        || batch.scope.attempt_id != runtime.attempt_id
+    {
+        return Err(Error::new(
+            ErrorCode::ScopeMismatch,
+            "Task events.put scope does not match the retained runtime",
+        ));
+    }
+    let change = match timeout_at(until, store.lock()).await {
+        Ok(mut store) => store.put_task_batch(runtime, batch, exact_secrets, now_ms()),
+        Err(_) => Err(Error::new(
+            ErrorCode::Busy,
+            "Store lock deadline elapsed for Task events.put",
+        )),
+    }?;
+    bus.publish(&change.events);
+    serde_json::to_value(change.value).map_err(|_| {
+        Error::new(
+            ErrorCode::Internal,
+            "Task events.put acknowledgement could not be encoded",
+        )
+    })
 }
 
 async fn completion_capture(
