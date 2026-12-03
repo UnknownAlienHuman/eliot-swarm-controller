@@ -20,7 +20,9 @@
 
 ## Кто пишет
 
-Физически SQL выполняет один поток. Логически Task и Attempt принадлежат task controller, ProjectAssignment — project API, Runtime и Hold — harness supervisor, CheckRun — check runner, IntegrationStep — интегратору, Workspace — workspace. Контроллер передаёт типизированное изменение владельцу таблицы. Межсущностный переход выполняется одной транзакцией через методы владельцев; прямого SQL из демона и вызова соседнего контроллера нет. Task-specific проверки применяются к TaskAttempt; обычный chat сохраняет существующие Agent command semantics.
+One writable Store connection serializes business transactions. A single transaction owner holds it until the transaction settles.
+
+Логически Task и Attempt принадлежат task controller, ProjectAssignment — project API, Runtime и Hold — harness supervisor, CheckRun — check runner, IntegrationStep — интегратору, Workspace — workspace. Контроллер передаёт типизированное изменение владельцу таблицы. Межсущностный переход выполняется одной транзакцией через методы владельцев; прямого SQL из демона и вызова соседнего контроллера нет. Task-specific проверки применяются к TaskAttempt; обычный chat сохраняет существующие Agent command semantics.
 
 Реестр «таблица → модуль-владелец → вызывающие» строится по живой схеме и DML при открытии этапа 1, в store-owners.toml рядом с ratchet. Формат, исключения миграций и правила сравнения — [tools/README.md](../tools/README.md#реестр-владельцев-store-этап-1). Временные исключения — точные пары таблица/модуль, которые после первой фиксации можно только сокращать. Новые таблицы сразу имеют одного владельца. Старые количества таблиц и функций не задают целевую схему; этап 1 не требует переписать весь Store.
 
