@@ -29,9 +29,11 @@ Codex `PostCompact` remains an observation. [Codex 0.172.0 runtime](https://gith
 
 ## Bounded Task Stop decision
 
-- A live Task executor callback may request a continuation for actionable committed evidence such as a current red CheckRun with a correction. A Note can supply evidence. The Store validates the frozen scope, evidence and deadline, then commits the decision, its key and digest, and any counter change together. The existing false-done controller handles submitted results and their continuation.
+- A live Task executor callback may request a continuation for actionable committed evidence such as a current red CheckRun with a correction. A Note can supply evidence. The Store validates the frozen scope, evidence and deadline, then commits the decision, its key and digest, and any counter change together. A committed terminal receipt for the exact turn, including native readback and Runtime-exit evidence, releases the callback even while custody is still settling. The existing false-done controller handles submitted results and their continuation.
 - Allow up to three unique committed block decisions without a proved change in both F and K. The fourth callback continues to turn completion and the existing detector. Unknown F/K supplies no reset or no-progress evidence. An exact duplicate reads the retained decision, and a different digest conflicts. Apply a native block only to its original live invocation within its deadline. If COMMIT won before the reply was lost or expired, retain its count and receipt. Recovery never executes a late block. [automata.md](automata.md)
 - A callback governs only its native reply. Task pause, cancel, interrupt, Runtime exit and publication retain their existing admission and evidence paths.
+
+The Windows Codex 0.174.0 probe ran three preset Stop blocks followed by continue on one native turn. All four executions shared the same session, turn and app-server handler ID. The command received byte-identical input on executions two through four. The managed Task route stays continue-only until a qualified surface supplies an authenticated invocation key that survives retry and a reply bound to that invocation's deadline. [Stop input](https://github.com/openai/codex/blob/rust-v0.174.0/codex-rs/hooks/src/schema.rs) · [Handler ID](https://github.com/openai/codex/blob/rust-v0.174.0/codex-rs/hooks/src/engine/mod.rs) · [Lifecycle notifications](https://github.com/openai/codex/blob/rust-v0.174.0/codex-rs/app-server-protocol/src/protocol/v2/hook.rs)
 
 ## Deadlines and recovery
 

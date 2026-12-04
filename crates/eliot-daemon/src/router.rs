@@ -2259,14 +2259,8 @@ impl Router {
         authorize_command(principal, &mut request)?;
         self.authorize_submission_scope(&mut request, principal)
             .await?;
-        let task_intake = request.verb == "launch"
-            && matches!(principal, Principal::Owner)
-            && request.args["task_intake"] == true;
-        if request.verb == "launch"
-            && let Some(args) = request.args.as_object_mut()
-        {
-            args.remove("task_intake");
-        }
+        let task_intake =
+            request.verb == "launch" && take_task_launch_intake(&mut request.args, principal);
         let replay_request = request.clone();
         match self
             .replay_command_submission(&mut request, principal, remote)
@@ -9200,6 +9194,13 @@ fn principal_name(principal: &Principal) -> String {
         Principal::Agent { id, generation } => format!("agent:{id}:{generation}"),
         Principal::Attempt(scope, _) => format!("attempt:{}:{}", scope.attempt_id, scope.rev),
     }
+}
+
+fn take_task_launch_intake(args: &mut Value, principal: &Principal) -> bool {
+    args.as_object_mut()
+        .and_then(|args| args.remove("task_intake"))
+        .is_some_and(|flag| flag == Value::Bool(true))
+        && matches!(principal, Principal::Owner)
 }
 
 fn task_launch_submit_result(receipt: eliot_core::api::TaskMutationResponse) -> Value {

@@ -59,9 +59,15 @@ evidence comes from publication readback. Workspace retirement uses verified
 Attempt exit. Finish legacy Agent work with its existing completion and custody
 path before cutover. The durable folder fence preserves prior admissions.
 
-An Owner's direct CLI or Fluent launch with a managed Git Goal can admit a Task
-in its registered Project when the workflow preserves the Goal's constraints.
-The required workflow check must match the Goal check.
+An Owner's direct or queued CLI or Fluent launch with a managed Git Goal can
+admit a Task in its registered Project when the workflow preserves the Goal's
+constraints. The required workflow check must match the Goal check. A queued
+Goal waits in the Task scheduler, and the original launch intent reads back the
+admitted Task id. Previously queued Agent launches keep their original receipts.
+A launch that inherits its Goal from Project policy uses the Agent path with
+that check when Task admission cannot preserve the requested route, named
+worktree, or check. An explicit launch Goal requires a compatible Task mapping
+in a registered Git Project.
 
 ### Запуск Task
 
@@ -158,7 +164,7 @@ The Store freezes the aggregate report with reviewer admission. The admission ev
 
 При подтверждённом отказе провайдера controller сверяет неизвестный исход по исходному op_id и подтверждает custody прежнего Attempt. Затем он выбирает следующий квалифицированный маршрут по [routing.md](routing.md). При отсутствии доступного маршрута Task ждёт в held(provider) со своей причиной, следующим шагом и одним Owner Envelope. Неизменные F/K и повторное ложное «готово» остаются входами детектора и разбора.
 
-A local refusal before sending a retained executor Start parks its existing session. The Task waits in `held(blocked:route_missing)` when the frozen route is absent, or `held(blocked:route_qualification)` when the route needs a current qualification. Task detail names the route and the Owner action. Accepted route edits and qualification receipts wake the controller. Once the same route is compatible and qualified, the controller rechecks admission and journals a fresh Start on the same Attempt. A provider Hold already applicable to that route takes effect through its own recovery path.
+A local route refusal before sending a new executor Start closes the Attempt and returns the Task to normal claim admission. An unsent external adoption waits for the route on its existing Attempt and rechecks the claim before sending a fresh Start for that session. A local refusal before sending a retained executor Start parks its existing session. The Task waits in `held(blocked:route_missing)` when the frozen route is absent, or `held(blocked:route_qualification)` when the route needs a current qualification. Task detail names the route and the Owner action. Accepted route edits and qualification receipts wake the controller. Once the same route is compatible and qualified, the controller rechecks admission and journals a fresh Start on the same Attempt at the current Task revision. Edits during the wait preserve the original refusal receipt. A provider Hold already applicable to that route takes effect through its own recovery path.
 
 ### Изменения общих правил
 
