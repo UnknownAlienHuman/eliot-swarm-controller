@@ -229,7 +229,8 @@ impl Router {
             let probe = async {
                 let mut git =
                     PublicationGit::open(&self.inner.data_root, &step, shutdown.clone()).await?;
-                git.qualify_hardened(self.secret_policy_snapshot()).await?;
+                git.qualify_hardened(step.phase, self.secret_policy_snapshot())
+                    .await?;
                 git.qualify_target().await
             }
             .await;
@@ -1190,7 +1191,8 @@ impl Router {
             )
             .with_where("publication.admission.scope"));
         }
-        git.qualify_hardened(self.secret_policy_snapshot()).await?;
+        git.qualify_hardened(step.phase, self.secret_policy_snapshot())
+            .await?;
         let observed = git.qualify_target().await?;
         Ok((git, observed))
     }
