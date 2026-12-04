@@ -1250,9 +1250,17 @@ pub(super) fn apply_settle_agent_transition(
         let agent = load_agent_by_num(tx, agent_num)?
             .ok_or_else(|| Error::new(ErrorCode::NotFound, "stop target Agent was not found"))?;
         if agent.state == AgentState::Lost {
-            settle_lost_stop_after_owned_exit_inner(tx, id, now, events, true)?;
+            settle_lost_stop_after_owned_exit_inner(tx, id, now, events, StopSettlement::Live)?;
         } else {
-            stop_agent_tx(tx, agent_num, generation, id, now, events, true)?;
+            stop_agent_tx(
+                tx,
+                agent_num,
+                generation,
+                id,
+                now,
+                events,
+                StopSettlement::Live,
+            )?;
         }
     }
     Ok(())
@@ -2211,7 +2219,23 @@ pub(crate) fn settle_lost_stop_after_owned_exit_tx(
     now: i64,
     events: &mut Vec<Event>,
 ) -> Result<()> {
-    settle_lost_stop_after_owned_exit_inner(tx, command_id, now, events, false)
+    settle_lost_stop_after_owned_exit_inner(tx, command_id, now, events, StopSettlement::Historical)
+}
+
+pub(crate) fn settle_lost_stop_after_restart_tx(
+    tx: &Transaction<'_>,
+    command_id: &str,
+    now: i64,
+    events: &mut Vec<Event>,
+) -> Result<()> {
+    settle_lost_stop_after_owned_exit_inner(tx, command_id, now, events, StopSettlement::Restart)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StopSettlement {
+    Live,
+    Historical,
+    Restart,
 }
 
 fn settle_lost_stop_after_owned_exit_inner(
@@ -2219,7 +2243,7 @@ fn settle_lost_stop_after_owned_exit_inner(
     command_id: &str,
     now: i64,
     events: &mut Vec<Event>,
-    interrupt_owner_turn: bool,
+    settlement: StopSettlement,
 ) -> Result<()> {
     let stop = load_command_record(tx, command_id)?
         .ok_or_else(|| Error::new(ErrorCode::NotFound, "proven stop command was not found"))?;
@@ -2251,13 +2275,7 @@ fn settle_lost_stop_after_owned_exit_inner(
         ));
     }
     stop_agent_tx(
-        tx,
-        agent_num,
-        generation,
-        command_id,
-        now,
-        events,
-        interrupt_owner_turn,
+        tx, agent_num, generation, command_id, now, events, settlement,
     )
 }
 
@@ -2268,7 +2286,7 @@ fn stop_agent_tx(
     command_id: &str,
     now: i64,
     events: &mut Vec<Event>,
-    interrupt_owner_turn: bool,
+    settlement: StopSettlement,
 ) -> Result<()> {
     let Some(agent) = load_agent_by_num(tx, agent_num)? else {
         return Err(Error::new(
@@ -2294,13 +2312,13 @@ fn stop_agent_tx(
             "stop command disappeared during settlement",
         )
     })?;
-    if unproven_stop_turn_on(tx, &stop)?.is_some() {
+    if settlement != StopSettlement::Restart && unproven_stop_turn_on(tx, &stop)?.is_some() {
         return Err(Error::new(
             ErrorCode::Unknown,
             "Stop requires the captured turn's terminal outcome",
         ));
     }
-    let owner_stop = interrupt_owner_turn && stop.command.principal == "owner";
+    let owner_stop = settlement == StopSettlement::Live && stop.command.principal == "owner";
     let captured_turn = stop.expected_turn_id.as_deref().filter(|_| owner_stop);
     if let Some(turn_id) = agent.active_turn.as_deref() {
         super::native_events::settle_unfinished_tools_tx(

@@ -239,6 +239,17 @@ impl Store {
                     "reviewed stop command disappeared",
                 )
             })?;
+            if let Some(seq) = stop.restart_custody_seq {
+                evidence::settle_restart_stop_tx(
+                    &tx,
+                    &record,
+                    (agent_num, stop.generation),
+                    seq,
+                    now,
+                    &mut events,
+                )?;
+                continue;
+            }
             let command = CommandResolveRequest {
                 id: request.id.clone(),
                 command_id: stop.command_id.clone(),
@@ -1213,9 +1224,19 @@ fn historical_settlement_page(
                         "reviewed stop command disappeared",
                     )
                 })?;
-                if super::capacity::has_owned_exit_and_reader_drain_tx(
+                let exit_proven = super::capacity::has_owned_exit_and_reader_drain_tx(
                     connection, agent, generation,
-                )? && super::lifecycle::unproven_stop_turn_on(connection, &stop)?.is_none()
+                )?;
+                let restart_custody_seq = if exit_proven {
+                    super::capacity::exact_restart_custody_receipt_on(
+                        connection, agent, generation,
+                    )?
+                } else {
+                    None
+                };
+                if exit_proven
+                    && (restart_custody_seq.is_some()
+                        || super::lifecycle::unproven_stop_turn_on(connection, &stop)?.is_none())
                 {
                     stops.push(StoppedCommandSettlement {
                         agent: super::format_agent_id(agent),
@@ -1223,6 +1244,7 @@ fn historical_settlement_page(
                         command_id,
                         mark_stopped: is_lost && lost.insert(agent),
                         interrupted_turn: None,
+                        restart_custody_seq,
                         interrupt_fallback: interrupt_fallback
                             .filter(|fallback| interrupts.insert(fallback.command_id.clone())),
                     });
