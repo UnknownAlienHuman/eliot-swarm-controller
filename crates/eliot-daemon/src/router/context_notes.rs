@@ -149,21 +149,15 @@ pub(crate) async fn run_context_notes(
             }
             page
         };
-        if let Some(last_seq) = page.last().map(|event| event.seq) {
+        if !page.is_empty() {
             for event in page {
-                // Every context effect needs an Agent generation. Advance the
-                // cursor for unbound facts at the next checkpoint in this page.
-                let bound = event.agent.is_some() && event.generation.is_some();
-                if bound && let Err(error) = router.note_committed_fact(&event).await {
+                if let Err(error) = router.note_committed_fact(&event).await {
                     crate::logging::record(
                         &router.secret_policy_snapshot(),
                         "daemon.context_note_fact_failed",
                         &[("seq", &event.seq.to_string()), ("event_kind", &event.kind)],
                         Some(&error),
                     );
-                }
-                if !bound && event.seq != last_seq {
-                    continue;
                 }
                 let mut store = router.inner.store.lock().await;
                 if router.is_restart_requested() {

@@ -137,7 +137,7 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    sync::{Mutex as AsyncMutex, RwLock, broadcast, watch},
+    sync::{Mutex as AsyncMutex, RwLock, Semaphore, broadcast, oneshot, watch},
     time::{Instant, timeout_at},
 };
 
@@ -248,6 +248,27 @@ struct EncodedFleetRow {
     facts: Option<Arc<ObservationFacts>>,
 }
 
+struct OwnerSubmissionQueue {
+    slots: Semaphore,
+    pending: Mutex<VecDeque<PendingOwnerSubmission>>,
+    flush: AsyncMutex<()>,
+}
+
+impl Default for OwnerSubmissionQueue {
+    fn default() -> Self {
+        Self {
+            slots: Semaphore::new(eliot_store::MAX_OWNER_SUBMISSION_GROUP * 2),
+            pending: Mutex::default(),
+            flush: AsyncMutex::default(),
+        }
+    }
+}
+
+struct PendingOwnerSubmission {
+    input: (String, Option<String>, OwnerProcess),
+    reply: oneshot::Sender<(Result<()>, std::time::Instant)>,
+}
+
 struct RouterInner {
     rpc_latencies: crate::rpc_latency::RpcLatencies,
     update_boot: Mutex<update_health::BootHealth>,
@@ -283,6 +304,7 @@ struct RouterInner {
     profile_cache: Mutex<crate::config::ProfileCache>,
     catalog_refresh: tokio::sync::Notify,
     catalog_updates: tokio::sync::watch::Sender<catalog::AggregateUpdate>,
+    owner_submissions: OwnerSubmissionQueue,
     var_writes: Mutex<coordination::VarWriteQueue>,
     var_worker: AsyncMutex<Option<tokio::task::JoinHandle<()>>>,
     plugin_host: PluginHost,
@@ -846,6 +868,7 @@ impl Router {
                 profile_cache: Mutex::new(crate::config::ProfileCache::default()),
                 catalog_refresh: tokio::sync::Notify::new(),
                 catalog_updates: tokio::sync::watch::channel(None).0,
+                owner_submissions: OwnerSubmissionQueue::default(),
                 var_writes: Mutex::new(coordination::VarWriteQueue::default()),
                 var_worker: AsyncMutex::new(None),
                 plugin_host,
@@ -1156,23 +1179,29 @@ impl Router {
                 .get("id")
                 .and_then(Value::as_str)
                 .filter(|id| ulid::Ulid::from_string(id).is_ok());
-            let mut store = self.inner.store.lock().await;
-            match store.record_owner_submission(method, mutation_id, process, now_ms()) {
-                Ok(event) => self.publish_locked(&[event]),
-                Err(error) => {
-                    let pid = process.pid.map(|pid| pid.to_string()).unwrap_or_default();
-                    crate::logging::record(
-                        &self.secret_policy_snapshot(),
-                        "owner.submission_record_failed",
-                        &[
-                            ("method", method),
-                            ("command_id", mutation_id.unwrap_or_default()),
-                            ("pid", &pid),
-                            ("path", process.image_path.as_deref().unwrap_or_default()),
-                        ],
-                        Some(&error),
-                    );
-                }
+            let batched = method == "var.set"
+                || (method == "command.submit"
+                    && params["verb"].as_str().is_some_and(is_user_event_verb));
+            let result = if batched {
+                self.record_ready_owner_submission(method, mutation_id, process)
+                    .await
+            } else {
+                self.record_owner_submission(method, mutation_id, process)
+                    .await
+            };
+            if let Err(error) = result {
+                let pid = process.pid.map(|pid| pid.to_string()).unwrap_or_default();
+                crate::logging::record(
+                    &self.secret_policy_snapshot(),
+                    "owner.submission_record_failed",
+                    &[
+                        ("method", method),
+                        ("command_id", mutation_id.unwrap_or_default()),
+                        ("pid", &pid),
+                        ("path", process.image_path.as_deref().unwrap_or_default()),
+                    ],
+                    Some(&error),
+                );
             }
         }
         // Debug mode times every RPC at this single choke point. Standard
@@ -1214,6 +1243,77 @@ impl Router {
             }
         }
         result
+    }
+
+    async fn record_owner_submission(
+        &self,
+        method: &str,
+        mutation_id: Option<&str>,
+        process: &OwnerProcess,
+    ) -> Result<()> {
+        let mut store = self.inner.store.lock().await;
+        let event = store.record_owner_submission(method, mutation_id, process, now_ms())?;
+        self.publish_locked(&[event]);
+        Ok(())
+    }
+
+    async fn record_ready_owner_submission(
+        &self,
+        method: &str,
+        mutation_id: Option<&str>,
+        process: &OwnerProcess,
+    ) -> Result<()> {
+        use eliot_store::MAX_OWNER_SUBMISSION_GROUP;
+
+        let queue = &self.inner.owner_submissions;
+        let queued_at = std::time::Instant::now();
+        let prior_wait = crate::rpc_latency::store_wait();
+        let _slot = queue.slots.acquire().await.expect("audit slots stay open");
+        let (reply, mut received) = oneshot::channel();
+        {
+            let mut pending = queue.pending.lock_recover();
+            pending.retain(|write| !write.reply.is_closed());
+            pending.push_back(PendingOwnerSubmission {
+                input: (
+                    method.to_owned(),
+                    mutation_id.map(str::to_owned),
+                    process.clone(),
+                ),
+                reply,
+            });
+        }
+        loop {
+            // One live RPC leads. If it is cancelled while acquiring the writer,
+            // another waiter takes over with the same ready FIFO.
+            let _flush = tokio::select! {
+                biased;
+                receipt = &mut received => {
+                    let (result, acquired_at) = receipt.map_err(|_| {
+                        Error::new(ErrorCode::Unknown, "Owner audit result was not delivered")
+                    })?;
+                    crate::rpc_latency::set_store_wait(
+                        prior_wait + acquired_at.saturating_duration_since(queued_at),
+                    );
+                    return result;
+                }
+                guard = queue.flush.lock() => guard,
+            };
+            let mut store = self.inner.store.lock().await;
+            let acquired_at = std::time::Instant::now();
+            let (inputs, replies): (Vec<_>, Vec<_>) = {
+                let mut pending = queue.pending.lock_recover();
+                let count = pending.len().min(MAX_OWNER_SUBMISSION_GROUP);
+                pending
+                    .drain(..count)
+                    .map(|write| (write.input, write.reply))
+                    .unzip()
+            };
+            let results = store.record_owner_submission_group(&inputs, now_ms());
+            for (result, reply) in results.into_iter().zip(replies) {
+                let result = result.map(|event| self.publish_locked(&[event]));
+                let _ = reply.send((result, acquired_at));
+            }
+        }
     }
 
     pub(crate) async fn handle_rpc_with_log_context(

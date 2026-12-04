@@ -359,6 +359,7 @@ mod config_overlay;
 mod context;
 mod coordination;
 pub use coordination::MAX_VAR_WRITE_GROUP;
+pub const MAX_OWNER_SUBMISSION_GROUP: usize = MAX_VAR_WRITE_GROUP;
 mod digests;
 mod dispatch;
 pub use dispatch::HARNESS_UPGRADE_PRINCIPAL;
@@ -1447,20 +1448,71 @@ impl Store {
                 .connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(sql_error!())?;
-            let event = insert_daemon_event(
-                &tx,
-                now,
-                "owner.submitted",
-                "owner",
-                None,
-                None,
-                json!({"method": method, "mutation_id": mutation_id, "owner_process": process}),
-            )?;
+            let event = owner_submission_event_tx(&tx, method, mutation_id, process, now)?;
             commit_transaction(tx, &self.write_faulted)?;
             Ok(event)
         })();
         self.fault_on_persistence_error(&result);
         result
+    }
+
+    /// Commit a bounded group of already-authenticated Owner RPC audit facts.
+    /// Each known item refusal is isolated by a savepoint and returned after
+    /// the common FULL-WAL commit. An unconfirmed outer commit fails every item.
+    pub fn record_owner_submission_group(
+        &mut self,
+        submissions: &[(String, Option<String>, OwnerProcess)],
+        now: i64,
+    ) -> Vec<Result<Event>> {
+        if submissions.is_empty() {
+            return Vec::new();
+        }
+        if submissions.len() > MAX_OWNER_SUBMISSION_GROUP {
+            return submissions
+                .iter()
+                .map(|_| {
+                    Err(Error::new(
+                        ErrorCode::Invalid,
+                        "Owner submission group exceeds bound",
+                    ))
+                })
+                .collect();
+        }
+
+        let result = (|| {
+            self.ensure_writer_healthy()?;
+            let tx = self
+                .connection
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(sql_error!(@ "BEGIN IMMEDIATE"))?;
+            let mut outcomes = Vec::with_capacity(submissions.len());
+            for (method, mutation_id, process) in submissions {
+                tx.execute_batch("SAVEPOINT owner_submission")
+                    .map_err(sql_error!(@ "SAVEPOINT owner_submission"))?;
+                let outcome =
+                    owner_submission_event_tx(&tx, method, mutation_id.as_deref(), process, now);
+                if let Err(error) = &outcome {
+                    if error.code == ErrorCode::Busy
+                        || error.code == ErrorCode::Internal
+                        || error.is_persistence_failure()
+                    {
+                        return Err(error.clone());
+                    }
+                    tx.execute_batch("ROLLBACK TO owner_submission")
+                        .map_err(sql_error!(@ "ROLLBACK TO owner_submission"))?;
+                }
+                tx.execute_batch("RELEASE owner_submission")
+                    .map_err(sql_error!(@ "RELEASE owner_submission"))?;
+                outcomes.push(outcome);
+            }
+            commit_transaction(tx, &self.write_faulted)?;
+            Ok(outcomes)
+        })();
+        self.fault_on_persistence_error(&result);
+        match result {
+            Ok(outcomes) => outcomes,
+            Err(error) => submissions.iter().map(|_| Err(error.clone())).collect(),
+        }
     }
 
     /// Persist an idempotent non-command write. L1 uses this for daemon shutdown;
@@ -6625,6 +6677,24 @@ fn write_command_state(
     coordination::settle_notice_terminal_tx(tx, id, state, now)?;
     handoff::refresh_parent_tx(tx, id, now)?;
     switch::refresh_disposal_parent_tx(tx, id, state, now)
+}
+
+fn owner_submission_event_tx(
+    tx: &Transaction<'_>,
+    method: &str,
+    mutation_id: Option<&str>,
+    process: &OwnerProcess,
+    now: i64,
+) -> Result<Event> {
+    insert_daemon_event(
+        tx,
+        now,
+        "owner.submitted",
+        "owner",
+        None,
+        None,
+        json!({"method": method, "mutation_id": mutation_id, "owner_process": process}),
+    )
 }
 
 fn insert_daemon_event(
