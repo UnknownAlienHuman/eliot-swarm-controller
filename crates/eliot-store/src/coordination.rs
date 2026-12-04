@@ -24,7 +24,7 @@ use eliot_core::ErrorCode;
 use eliot_core::{
     Agent, AgentState, CommandState,
     api::{
-        MAIL_NOTICE_COOLDOWN_MS, MailAckRequest, MailAckResponse, MailDefinitionArgs,
+        CrashMarker, MAIL_NOTICE_COOLDOWN_MS, MailAckRequest, MailAckResponse, MailDefinitionArgs,
         MailDeliveredEvent, MailDelivery, MailDeliverySummary, MailInboxRequest, MailInboxResponse,
         MailLimits, MailMode, MailReadRequest, MailSendRequest, MailSendResponse,
         SWARM_MAIL_SENDER, VarDefinitionArgs, VarGetRequest, VarGetResponse, VarListCursor,
@@ -453,7 +453,12 @@ impl Store {
                 next_at_ms: None,
                 owner_action: Some("Check available disk space, database permissions, and storage health.".to_owned()),
             };
-            self.record_daemon_incident(&format!("store-writer:{}", recovery.incident), &wait, now)
+            self.record_daemon_incident(
+                &format!("store-writer:{}", recovery.incident),
+                &wait,
+                now,
+                None,
+            )
         })();
         self.fault_on_persistence_error(&result);
         result?;
@@ -467,20 +472,58 @@ impl Store {
         wait: &eliot_core::api::OwnerWait,
         occurred_at: i64,
     ) -> Result<()> {
-        self.record_daemon_incident(&format!("daemon-restart:{incident}"), wait, occurred_at)
+        self.record_daemon_incident(
+            &format!("daemon-restart:{incident}"),
+            wait,
+            occurred_at,
+            None,
+        )?;
+        Ok(())
     }
 
+    /// Attach redacted evidence to the original delivery before retiring its marker.
     pub fn record_daemon_panic(
         &mut self,
         incident: ulid::Ulid,
         wait: &eliot_core::api::OwnerWait,
-        occurred_at: i64,
-    ) -> Result<()> {
+        crash: &CrashMarker,
+    ) -> Result<bool> {
+        crash.validate()?;
         self.ensure_writer_healthy()?;
-        let result =
-            self.record_daemon_incident(&format!("daemon-panic:{incident}"), wait, occurred_at);
+        let result = self.record_daemon_incident(
+            &format!("daemon-panic:{incident}"),
+            wait,
+            crash.timestamp,
+            Some(crash),
+        );
         self.fault_on_persistence_error(&result);
         result
+    }
+
+    pub fn latest_daemon_panic(&self) -> Result<Option<CrashMarker>> {
+        self.ensure_committed_reads()?;
+        let raw: Option<String> = db!(self
+            .connection
+            .query_row(
+                "SELECT panic_evidence_json FROM messages
+             WHERE recipient=0 AND owner_wait_closed_at IS NULL
+               AND thread GLOB 'daemon-panic:*' AND panic_evidence_json IS NOT NULL
+             ORDER BY admitted_at DESC, id DESC LIMIT 1",
+                [],
+                |row| row.get(0),
+            )
+            .optional());
+        raw.map(|raw| {
+            let crash: CrashMarker = serde_json::from_str(&raw).map_err(|_| {
+                Error::new(
+                    ErrorCode::SourceIntegrity,
+                    "Stored daemon panic evidence is invalid",
+                )
+            })?;
+            crash.validate()?;
+            Ok(crash)
+        })
+        .transpose()
     }
 
     fn record_daemon_incident(
@@ -488,7 +531,8 @@ impl Store {
         subject: &str,
         wait: &eliot_core::api::OwnerWait,
         occurred_at: i64,
-    ) -> Result<()> {
+        panic_evidence: Option<&CrashMarker>,
+    ) -> Result<bool> {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -496,7 +540,20 @@ impl Store {
         if owner_wait_delivery_on(&tx, subject)?.is_none() {
             sync_owner_wait_tx(&tx, subject, Some(wait), occurred_at)?;
         }
-        commit_transaction(tx, &self.write_faulted)
+        let attached = if let Some(crash) = panic_evidence {
+            // A replay can enrich a legacy incident without replacing its
+            // delivered text, acknowledgement or content digest.
+            db!(tx.execute(
+                "UPDATE messages SET panic_evidence_json=?2
+                 WHERE recipient=0 AND thread=?1 AND owner_wait_closed_at IS NULL
+                   AND panic_evidence_json IS NULL",
+                params![subject, encode_json(crash)?],
+            )) != 0
+        } else {
+            false
+        };
+        commit_transaction(tx, &self.write_faulted)?;
+        Ok(attached)
     }
 
     pub fn sync_runtime_custody_wait(
