@@ -525,12 +525,26 @@ impl MusePlugin {
             });
         }
         if !matches!(command.action, TaskTurnAction::Interrupt) {
+            let events = self
+                .session
+                .as_ref()
+                .ok_or_else(|| {
+                    Error::new(
+                        ErrorCode::NativeReadback,
+                        "Muse Task session is not retained",
+                    )
+                })?
+                .events
+                .clone();
             let receipt = TaskTurnControlReceipt {
                 scope: command.scope,
                 turn_id: command.turn_id,
                 state: TaskTurnControlState::Unsupported,
                 terminal_outcome: None,
             };
+            events
+                .retain_task_event("turn.notice", receipt.native_id(), receipt.source_data()?)
+                .await?;
             self.task.as_mut().expect("Task was checked").control = Some(receipt.clone());
             return serde_json::to_value(receipt).map_err(|_| {
                 Error::new(
