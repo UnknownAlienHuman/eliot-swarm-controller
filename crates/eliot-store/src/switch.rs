@@ -12,7 +12,10 @@ use serde::{Deserialize, Serialize};
 mod automatic;
 mod recovery;
 pub(super) use automatic::provider_response_restored_event_tx;
-pub use automatic::{AutomaticHandoff, HANDOFF_QUEUED, HANDOFF_SETTLED, HANDOFF_WAITING};
+pub use automatic::{
+    AutomaticHandoff, HANDOFF_QUEUED, HANDOFF_SETTLED, HANDOFF_WAITING,
+    PROVIDER_CYBER_POLICY_REFUSED,
+};
 pub(super) use recovery::{
     has_releasable_switch_fence, owner_release_switch_fence_tx, release_rejected_switch_fence_tx,
 };
@@ -954,6 +957,9 @@ fn continuation_directive(
             kind.map_or("quota", core::ProviderRestrictionKind::as_str)
         ),
         HandoffReason::ProviderResponseWithheld => "the provider withheld the response".to_owned(),
+        HandoffReason::CyberPolicy => format!(
+            "the provider refused the last {source} turn under its cyber policy; this session runs on an allowed route with a verified cyber access program"
+        ),
         HandoffReason::SessionLost => format!("the {source} session was lost or failed"),
         HandoffReason::SessionBroken => {
             format!("the {source} native session reported broken history")

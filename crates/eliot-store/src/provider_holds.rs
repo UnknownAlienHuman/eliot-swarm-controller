@@ -267,6 +267,31 @@ pub(super) struct TaskTurnOutcome {
     outcome: core::TurnOutcome,
     origin: Option<String>,
     provider_restriction: Option<ProviderRestriction>,
+    #[serde(default)]
+    native_error: Option<TaskNativeError>,
+}
+
+/// The bounded diagnostic the adapter attached to a failed native turn.
+#[derive(serde::Deserialize)]
+pub(super) struct TaskNativeError {
+    #[serde(default)]
+    pub(super) code: Option<String>,
+    #[serde(default)]
+    pub(super) message: Option<String>,
+}
+
+impl TaskTurnOutcome {
+    pub(super) fn turn_id(&self) -> &str {
+        &self.turn_id
+    }
+
+    /// Only the adapter's structured `cyber_policy` code qualifies; text never does.
+    pub(super) fn cyber_policy_refusal(&self) -> Option<&TaskNativeError> {
+        self.native_error.as_ref().filter(|error| {
+            self.outcome == core::TurnOutcome::Failure
+                && error.code.as_deref() == Some(core::CYBER_POLICY_REFUSAL)
+        })
+    }
 }
 
 pub(super) enum TaskProviderTransition {
@@ -275,6 +300,11 @@ pub(super) enum TaskProviderTransition {
         attempts: Vec<core::CommandScope>,
     },
     AuxHeld {
+        scope: core::CommandScope,
+    },
+    /// A per-request cyber-policy refusal of the current executor turn. It
+    /// says nothing about the route's availability, so no Hold is written.
+    CyberRefused {
         scope: core::CommandScope,
     },
     ProbeSucceeded,
@@ -613,6 +643,16 @@ pub(super) fn apply_task_turn_outcome_tx(
             events: Vec::new(),
         });
     }
+    if outcome.cyber_policy_refusal().is_some() {
+        // Other Tasks on this route stay unaffected. Auxiliary roles keep their
+        // ordinary failed-turn path; only the executor continues on a fallback.
+        return Ok(Change {
+            value: current.then(|| TaskProviderTransition::CyberRefused {
+                scope: scope.clone(),
+            }),
+            events: Vec::new(),
+        });
+    }
     let restriction = outcome.provider_restriction.as_ref().filter(|restriction| {
         outcome.origin.as_deref() == Some("provider")
             && matches!(
@@ -757,14 +797,6 @@ pub(super) fn activate_task_route_hold_wait_tx(
 }
 
 impl Store {
-    pub fn activate_task_provider_wait(
-        &mut self,
-        task: &str,
-        now: i64,
-    ) -> Result<Vec<core::Event>> {
-        self.task_write(|tx| activate_task_provider_wait_tx(tx, task, now))
-    }
-
     pub fn activate_task_manager_provider_wait(&mut self, task: &str, now: i64) -> Result<bool> {
         self.task_write(|tx| activate_task_manager_provider_wait_tx(tx, task, now))
     }

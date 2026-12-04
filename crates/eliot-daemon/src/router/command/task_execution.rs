@@ -2121,6 +2121,12 @@ impl Router {
         else {
             return Ok(());
         };
+        let refusal = self
+            .inner
+            .store
+            .lock()
+            .await
+            .task_cyber_policy_refusal(task_id)?;
         let input = self
             .task_claim_input(&task, Some(AttemptRole::Executor))
             .await?;
@@ -2131,7 +2137,52 @@ impl Router {
             .await
             .reconcile_task_replacement(&input, now_ms())?;
         self.publish_locked(&events);
+        if let (Some(refusal), Some(route)) = (refusal, &input.route_binding)
+            && events
+                .iter()
+                .any(|event| event.kind == "task.gate_auto_approved")
+        {
+            let message = format!(
+                "Task {} Attempt {} on route {}: the provider refused turn {} with its structured cyber_policy refusal (\"{}\"). Swarm replaced the executor on route {} with the Task handoff. A refusal there is final.",
+                refusal.task_id,
+                refusal.attempt_id,
+                refusal.route_id,
+                refusal.turn_id,
+                refusal.message.as_deref().unwrap_or("no message"),
+                route.route_id,
+            );
+            self.notify_cyber_policy_reroute(
+                &json!(["task", refusal.task_id, refusal.seq]),
+                refusal.ts,
+                &message,
+            )
+            .await?;
+        }
         Ok(())
+    }
+
+    /// Keep only the refused route's cyber-verified fallbacks while a Task
+    /// waits on a cyber-policy refusal; a final refusal keeps none.
+    async fn cyber_policy_routes(
+        &self,
+        task: &str,
+        mut routes: Vec<(i64, RouteDefinition)>,
+    ) -> Result<Vec<(i64, RouteDefinition)>> {
+        let Some(refusal) = self
+            .inner
+            .store
+            .lock()
+            .await
+            .task_cyber_policy_refusal(task)?
+        else {
+            return Ok(routes);
+        };
+        if refusal.r#final {
+            return Ok(Vec::new());
+        }
+        let eligible = self.cyber_policy_fallbacks(&refusal.route_id).await?;
+        routes.retain(|(_, route)| eligible.iter().any(|(allowed, _)| allowed.id == route.id));
+        Ok(routes)
     }
 
     async fn reconcile_task_manager(&self, task_id: &str) -> Result<()> {
@@ -2239,6 +2290,12 @@ impl Router {
             } else {
                 store.select_task_executor_routes(&task.task_id, &task.project_id)
             }
+        };
+        let routes = match routes {
+            Ok(routes) if role == AttemptRole::Executor => {
+                self.cyber_policy_routes(&task.task_id, routes).await
+            }
+            routes => routes,
         };
         match routes {
             Ok(routes) if routes.is_empty() => {

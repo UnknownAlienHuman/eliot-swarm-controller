@@ -1,9 +1,10 @@
 //! Durable Task Attempt execution, runtime outbox and recovery custody.
 
 use super::tasks::{
-    INFRA_TASK_CUSTODY_OPEN, LEGACY_LOCAL_INFRA_KIND, TASK_INFRA_PROBES,
-    TASK_INTEGRATION_RETRY_READY, TASK_LOCAL_INFRA_RETRIES, TaskAdmission, TaskAdmissionOutcome,
-    enum_text, insert_task_admission_tx, replay, task_summary,
+    CYBER_POLICY_ROUTE_WAIT, CYBER_POLICY_WAIT, INFRA_TASK_CUSTODY_OPEN, LEGACY_LOCAL_INFRA_KIND,
+    TASK_CYBER_POLICY_REFUSED, TASK_INFRA_PROBES, TASK_INTEGRATION_RETRY_READY,
+    TASK_LOCAL_INFRA_RETRIES, TaskAdmission, TaskAdmissionOutcome, enum_text,
+    insert_task_admission_tx, latest_task_cyber_policy_refusal_on, replay, task_summary,
 };
 use super::*;
 
@@ -38,6 +39,25 @@ use eliot_core::{
     },
     reduce_task_execution,
 };
+
+impl Store {
+    /// Project the Owner wait of a Task whose executor route set is empty.
+    /// A cyber-policy refusal names no Hold, so its wait is the Task's own.
+    pub fn activate_task_provider_wait(&mut self, task: &str, now: i64) -> Result<Vec<Event>> {
+        self.task_write(|tx| {
+            if let Some(refusal) = super::tasks::task_cyber_policy_wait_on(tx, task)? {
+                let wait = if refusal.r#final {
+                    CYBER_POLICY_WAIT
+                } else {
+                    CYBER_POLICY_ROUTE_WAIT
+                };
+                super::tasks::sync_task_wait_tx(tx, task, Some(wait), now)?;
+                return Ok(Vec::new());
+            }
+            provider_holds::activate_task_provider_wait_tx(tx, task, now)
+        })
+    }
+}
 
 fn begin_remote_runtime_intent_tx(
     tx: &Transaction<'_>,
@@ -5248,6 +5268,8 @@ pub(super) fn owner_inbox_task_waits(
           a.attempt_id,a.gen,i.op_id,i.kind,i.state,
           COALESCE(i.updated_at,t.updated_at),i.reason,
           CASE WHEN json_extract(manager.text,'$.reason')='gate:manager_claim' THEN 'gate:manager_claim'
+            WHEN t.status='held' AND t.held_reason='provider' AND t.provider_wait_scope='cyber_policy'
+              THEN COALESCE(json_extract(m.text,'$.reason'),'cyber_policy_route')
             WHEN t.status='held' THEN COALESCE(t.held_reason,'provider')
             WHEN t.status='running' AND h.task_probe_op IS NOT NULL THEN 'provider'
             WHEN t.status IN ('queued','review','integrating','checking') AND m.delivery_id IS NOT NULL
@@ -6431,6 +6453,9 @@ impl Store {
                             events.extend(enter_task_provider_hold_tx(tx, &attempt, &scope, now)?);
                         }
                     }
+                    Some(provider_holds::TaskProviderTransition::CyberRefused { scope }) => {
+                        events.extend(enter_task_cyber_policy_tx(tx, &scope, turn, *seq, now)?);
+                    }
                     Some(provider_holds::TaskProviderTransition::AuxHeld { scope }) => {
                         let state = load_task_execution_state_on(tx, &scope.task)?;
                         let stop_op_id = format!("provider-stop-{}", scope.op_id);
@@ -6489,7 +6514,7 @@ impl Store {
                         AND a.task_id=t.id AND a.gen=t.gen AND a.authorized_rev=t.rev AND a.role='executor'
                      LEFT JOIN provider_holds h ON h.scope=t.provider_wait_scope
                      WHERE t.status='held' AND t.held_reason='provider'
-                       AND a.status='parked'
+                       AND a.status='parked' AND t.provider_wait_scope IS NOT ?3
                        AND (h.scope IS NULL OR (h.task_only=1
                          AND h.next_probe_at<=?1 AND h.task_probe_op IS NULL
                          AND h.state='held' AND h.probe_outcome_unknown=0))
@@ -6497,7 +6522,7 @@ impl Store {
                     )
                     .map_err(sql_error!())?;
                 stmt.query_map(
-                    params![now, crate::PROVIDER_PROBE_BATCH_LIMIT as i64],
+                    params![now, crate::PROVIDER_PROBE_BATCH_LIMIT as i64, CYBER_POLICY_WAIT],
                     |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?,
                               row.get::<_, Option<String>>(2)?, row.get::<_, Option<String>>(3)?)),
                 )
@@ -6680,6 +6705,60 @@ fn retained_route_wait_on(conn: &Connection, task: &str) -> Result<Option<TaskRu
                 && intent.process_identity.is_none()
                 && intent.initial_turn_state.is_none())
     }))
+}
+
+/// Stop the refused executor through the ordinary provider-hold transition,
+/// without a route Hold, and record the refusal with its one-hop decision.
+fn enter_task_cyber_policy_tx(
+    tx: &Transaction<'_>,
+    scope: &CommandScope,
+    turn: &provider_holds::TaskTurnOutcome,
+    turn_seq: i64,
+    now: i64,
+) -> Result<Vec<Event>> {
+    let state = load_task_execution_state_on(tx, &scope.task)?;
+    let Some(attempt) = state.current_attempt.as_ref().filter(|attempt| {
+        state.status == TaskStatus::Running
+            && attempt.status == AttemptStatus::Running
+            && scope.validate_for(attempt).is_ok()
+    }) else {
+        return Ok(Vec::new());
+    };
+    let rerouted = latest_task_cyber_policy_refusal_on(tx, &scope.task)?.is_some();
+    let message = turn
+        .cyber_policy_refusal()
+        .and_then(|error| error.message.as_deref())
+        .map(|message| core::bound_chars(message, 1024));
+    let mut events = vec![insert_daemon_event(
+        tx,
+        now,
+        TASK_CYBER_POLICY_REFUSED,
+        "task",
+        None,
+        None,
+        json!({
+            "task_id": scope.task,
+            "rev": scope.rev,
+            "gen": scope.r#gen,
+            "attempt_id": scope.attempt_id,
+            "turn_id": turn.turn_id(),
+            "turn_seq": turn_seq,
+            "route_id": attempt.route_binding.route_id,
+            "code": core::CYBER_POLICY_REFUSAL,
+            "message": message,
+            "final": rerouted,
+        }),
+    )?];
+    events.extend(enter_task_provider_hold_tx(
+        tx,
+        scope,
+        CYBER_POLICY_WAIT,
+        now,
+    )?);
+    if rerouted {
+        super::tasks::sync_task_wait_tx(tx, &scope.task, Some(CYBER_POLICY_WAIT), now)?;
+    }
+    Ok(events)
 }
 
 pub(super) fn continue_task_provider_tx(

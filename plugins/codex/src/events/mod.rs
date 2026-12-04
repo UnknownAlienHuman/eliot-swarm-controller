@@ -3396,7 +3396,9 @@ pub(crate) fn attach_native_error(
     eliot_plugin::session::attach_native_error_with_code(
         data,
         Some(&error.message),
-        error.is_cyber_policy_refusal().then_some("cyber_policy"),
+        error
+            .is_cyber_policy_refusal()
+            .then_some(eliot_core::CYBER_POLICY_REFUSAL),
         policy,
     );
 }

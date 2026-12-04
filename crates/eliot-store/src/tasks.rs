@@ -2096,6 +2096,82 @@ pub(super) fn record_task_control_tx(
     Ok(())
 }
 
+/// `tasks.provider_wait_scope` marker for a Task held by a cyber-policy
+/// refusal. It names no Hold; route Holds use `route:`/`account-id:` scopes.
+pub(super) const CYBER_POLICY_WAIT: &str = "cyber_policy";
+/// Owner wait while the one allowed reroute has no eligible fallback route.
+pub(super) const CYBER_POLICY_ROUTE_WAIT: &str = "cyber_policy_route";
+/// Durable record of each executor cyber-policy refusal and its decision.
+pub const TASK_CYBER_POLICY_REFUSED: &str = "task.cyber_policy_refused";
+
+/// The retained executor refusal behind a Task's cyber-policy provider wait.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TaskCyberPolicyRefusal {
+    pub seq: i64,
+    pub ts: i64,
+    pub task_id: String,
+    pub attempt_id: String,
+    pub turn_id: String,
+    pub route_id: String,
+    pub message: Option<String>,
+    /// A refusal after the one allowed reroute at this revision ends final.
+    pub r#final: bool,
+}
+
+/// Latest refusal recorded for the Task's current revision, regardless of
+/// its current status. Replacement authority stays bound to this exact record.
+pub(super) fn latest_task_cyber_policy_refusal_on(
+    conn: &Connection,
+    task: &str,
+) -> Result<Option<TaskCyberPolicyRefusal>> {
+    Ok(db!(conn
+        .query_row(
+            "SELECT e.seq,json_extract(e.data,'$.attempt_id'),json_extract(e.data,'$.turn_id'),
+                json_extract(e.data,'$.route_id'),json_extract(e.data,'$.message'),
+                json_extract(e.data,'$.final'),e.ts
+             FROM tasks t JOIN events e INDEXED BY events_kind ON e.kind=?2
+               AND json_extract(e.data,'$.task_id')=t.id AND json_extract(e.data,'$.rev')=t.rev
+             WHERE t.id=?1 ORDER BY e.seq DESC LIMIT 1",
+            params![task, TASK_CYBER_POLICY_REFUSED],
+            |row| Ok(TaskCyberPolicyRefusal {
+                seq: row.get(0)?,
+                task_id: task.to_owned(),
+                attempt_id: row.get(1)?,
+                turn_id: row.get(2)?,
+                route_id: row.get(3)?,
+                message: row.get(4)?,
+                r#final: row.get(5)?,
+                ts: row.get(6)?,
+            }),
+        )
+        .optional()))
+}
+
+/// The refusal a Task is currently held on, if its provider wait is a cyber-policy refusal.
+pub(super) fn task_cyber_policy_wait_on(
+    conn: &Connection,
+    task: &str,
+) -> Result<Option<TaskCyberPolicyRefusal>> {
+    let waiting: bool = db!(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM tasks WHERE id=?1 AND status='held'
+           AND held_reason='provider' AND provider_wait_scope=?2)",
+        params![task, CYBER_POLICY_WAIT],
+        |row| row.get(0),
+    ));
+    if !waiting {
+        return Ok(None);
+    }
+    latest_task_cyber_policy_refusal_on(conn, task)
+}
+
+impl Store {
+    /// The cyber-policy refusal behind a Task's current provider wait.
+    pub fn task_cyber_policy_refusal(&self, task: &str) -> Result<Option<TaskCyberPolicyRefusal>> {
+        self.ensure_committed_reads()?;
+        task_cyber_policy_wait_on(&self.connection, task)
+    }
+}
+
 pub(super) fn sync_task_wait_tx(
     tx: &Transaction<'_>,
     task: &str,
@@ -2415,6 +2491,18 @@ fn task_owner_wait(reason: &str) -> eliot_core::api::OwnerWait {
             "Swarm will recheck the configured replacement route and prior writer custody.",
             None,
         ),
+        "cyber_policy" => (
+            reason,
+            "OpenAI refused the executor turn under its cyber policy after the one reroute allowed for this Task revision. Swarm will not reroute it again.",
+            Some("Edit or cancel the Task."),
+        ),
+        "cyber_policy_route" => (
+            reason,
+            "Swarm will continue on the first route in the refused route's fallback list whose qualified profile has a model/list-verified cyber access program.",
+            Some(
+                "Add a qualified route with an approved cyber access program to the refused route's fallback list, or edit or cancel the Task.",
+            ),
+        ),
         "review_custody" => (
             "review_custody",
             "Swarm will assign a reviewer when the previous Runtime has drained.",
@@ -2636,6 +2724,18 @@ pub(super) fn task_owner_wait_on(
         };
         wait.next_step = detail;
         wait.owner_action = Some(action);
+        return Ok(wait);
+    }
+    if matches!(reason, "cyber_policy" | "cyber_policy_route")
+        && let Some(refusal) = latest_task_cyber_policy_refusal_on(conn, task)?
+    {
+        wait.next_step = format!(
+            "Evidence: Attempt {} on route {} received the structured cyber_policy refusal: {}\n\n{}",
+            refusal.attempt_id,
+            refusal.route_id,
+            refusal.message.as_deref().unwrap_or("no message"),
+            wait.next_step
+        );
         return Ok(wait);
     }
     if reason == "auth_required" {
@@ -3354,7 +3454,11 @@ pub(super) fn apply_task_execution_state_tx(
         }
     }
     let wait = match state.status {
-        TaskStatus::Held if state.held_reason.as_deref() == Some("provider") => None,
+        TaskStatus::Held if state.held_reason.as_deref() == Some("provider") => {
+            task_cyber_policy_wait_on(tx, &state.task_id)?
+                .filter(|refusal| refusal.r#final)
+                .map(|_| CYBER_POLICY_WAIT)
+        }
         TaskStatus::Held => state.held_reason.as_deref(),
         TaskStatus::Queued => Some("queued"),
         TaskStatus::Review => Some(match state.current_attempt.as_ref() {
