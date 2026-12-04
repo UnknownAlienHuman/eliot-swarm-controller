@@ -1,7 +1,7 @@
 use super::*;
 use eliot_core::ErrorCode;
 
-pub(super) const CURRENT_SCHEMA_VERSION: i64 = SUPERSEDED_READBACK_SETTLE_VERSION;
+pub(super) const CURRENT_SCHEMA_VERSION: i64 = TASK_ADOPTION_PENDING_VERSION;
 const HARNESS_CHECK_SCHEMA_VERSION: i64 = 112;
 const WORK_TRUTH_VERSION: i64 = 113;
 const WORK_TRUTH_INTENT_VERSION: i64 = 114;
@@ -89,6 +89,7 @@ const DEFINITIONS_OBJECT_CHECK_VERSION: i64 = 196;
 const FIRST_OWNER_MESSAGE_REPIN_VERSION: i64 = 197;
 const TASK_ADOPTION_RECEIPT_VERSION: i64 = 198;
 const SUPERSEDED_READBACK_SETTLE_VERSION: i64 = 199;
+const TASK_ADOPTION_PENDING_VERSION: i64 = 200;
 
 pub(super) fn validate_read_only_schema(connection: &Connection) -> Result<()> {
     let has_versions: bool = connection
@@ -4182,6 +4183,33 @@ impl Store {
                                  AND (s.created_at, s.op_id) >
                                      (task_runtime_intents.created_at, task_runtime_intents.op_id));",
                 Some(SUPERSEDED_READBACK_SETTLE_VERSION),
+            )?;
+        }
+        if current < TASK_ADOPTION_PENDING_VERSION {
+            // Adoptions that wait for an Owner claim gate keep their Task,
+            // gate and session binding without an Attempt yet. The admitted
+            // receipt table requires a bound attempt, so pending adoptions
+            // live here until the approval-time claim binds them.
+            self.migrate_sql(
+                "CREATE TABLE task_adoption_pending (
+                     adoption_id TEXT NOT NULL PRIMARY KEY,
+                     task_id TEXT NOT NULL,
+                     request_digest BLOB NOT NULL,
+                     native_scope TEXT NOT NULL,
+                     native_ref TEXT NOT NULL,
+                     project_id TEXT NOT NULL,
+                     project_revision INTEGER NOT NULL CHECK (project_revision > 0),
+                     project_checkout TEXT NOT NULL,
+                     project_common_dir TEXT NOT NULL,
+                     claim_input_json TEXT NOT NULL CHECK (json_valid(claim_input_json)),
+                     created_at INTEGER NOT NULL,
+                     updated_at INTEGER NOT NULL,
+                     UNIQUE(native_scope, native_ref),
+                     FOREIGN KEY(task_id) REFERENCES tasks(id) ON DELETE CASCADE
+                 ) WITHOUT ROWID;
+                 CREATE INDEX task_adoption_pending_task
+                     ON task_adoption_pending(task_id);",
+                Some(TASK_ADOPTION_PENDING_VERSION),
             )?;
         }
         Ok(())

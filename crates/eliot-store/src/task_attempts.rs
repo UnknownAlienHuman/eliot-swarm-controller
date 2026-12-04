@@ -30,11 +30,11 @@ use eliot_core::{
     TaskFactReceipt, TaskFactRequest, WorkspacePreparationInput,
     api::{
         ProjectRegistrationView, RouteExecutableIdentity, RouteQualificationBinding,
-        RouteQualificationStatus, TaskAdoptRequest, TaskAdoptResponse, TaskCancelRequest,
-        TaskCreateRequest, TaskDefinition, TaskEditRequest, TaskGateDecisionRequest,
-        TaskGateSubject, TaskGateView, TaskManagerStartRequest, TaskManagerStartResponse, TaskMode,
-        TaskMutationResponse, TaskPlanChild, TaskPlanRequest, TaskPlanResponse, TaskPlanSection,
-        TaskPlanStatus, TaskStatus, WorkflowDefinition,
+        RouteQualificationStatus, TaskAdoptRequest, TaskAdoptResponse, TaskAdoptionState,
+        TaskCancelRequest, TaskCreateRequest, TaskDefinition, TaskEditRequest,
+        TaskGateDecisionRequest, TaskGateSubject, TaskGateView, TaskManagerStartRequest,
+        TaskManagerStartResponse, TaskMode, TaskMutationResponse, TaskPlanChild, TaskPlanRequest,
+        TaskPlanResponse, TaskPlanSection, TaskPlanStatus, TaskStatus, WorkflowDefinition,
     },
     reduce_task_execution,
 };
@@ -7585,6 +7585,14 @@ impl Store {
             } else {
                 Vec::new()
             };
+            if transition.state.status == TaskStatus::Cancelled {
+                // A cancelled adoption never binds: release its pending session.
+                tx.execute(
+                    "DELETE FROM task_adoption_pending WHERE task_id=?1",
+                    [&request.task_id],
+                )
+                .map_err(sql_error!())?;
+            }
             let summary = super::tasks::task_summary(tx, &request.task_id)?;
             let value = TaskMutationResponse {
                 id: request.id.clone(),
@@ -7998,15 +8006,59 @@ impl Store {
                     ));
                 }
                 let claim_change = Self::claim_task_tx(tx, claim, now, &claim_digest)?;
-                let attempt = claim_change.value.attempt.as_ref().ok_or_else(|| {
-                    let detail = claim_change
-                        .value
-                        .claim_blocker
-                        .as_ref()
-                        .and_then(|blocker| blocker.detail.as_deref())
-                        .unwrap_or("Task claim admission is waiting for an Owner gate or blocker");
-                    Error::new(ErrorCode::Conflict, detail)
-                })?;
+                let Some(attempt) = claim_change.value.attempt.as_ref() else {
+                    // The claim opened an Owner gate instead of admitting an
+                    // Attempt: keep the Task, gate and session binding and
+                    // wait for approval. Anything else without an Attempt is
+                    // still a conflict.
+                    if Self::claim_task_gate_on(tx, &request.id)?.is_none() {
+                        let detail = claim_change
+                            .value
+                            .claim_blocker
+                            .as_ref()
+                            .and_then(|blocker| blocker.detail.as_deref())
+                            .unwrap_or(
+                                "Task claim admission is waiting for an Owner gate or blocker",
+                            );
+                        return Err(Error::new(ErrorCode::Conflict, detail));
+                    }
+                    let response = TaskAdoptResponse {
+                        id: request.id.clone(),
+                        task_id: request.id.clone(),
+                        attempt_id: None,
+                        start_id: None,
+                        state: TaskAdoptionState::Pending,
+                    };
+                    tx.execute(
+                        "INSERT INTO task_adoption_pending(
+                            adoption_id,task_id,request_digest,native_scope,native_ref,
+                            project_id,project_revision,project_checkout,project_common_dir,
+                            claim_input_json,created_at,updated_at
+                         ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?11)",
+                        params![
+                            request.id,
+                            request.id,
+                            request_digest,
+                            request.native.native_scope,
+                            request.native.native_ref,
+                            accepted_project.id,
+                            accepted_project.revision,
+                            accepted_project.checkout,
+                            accepted_project.repo_common_dir,
+                            encode_json(claim)?,
+                            now,
+                        ],
+                    )
+                    .map_err(sql_error!())?;
+                    return Ok(TaskAdmissionOutcome {
+                        task_id: created.task_id.clone(),
+                        receipt: super::tasks::admission_response(&response)?,
+                        response,
+                        event_kind: "task.adoption_pending",
+                        events: claim_change.events,
+                        requeue: false,
+                    });
+                };
                 if &attempt.route_binding != binding
                     || attempt.task != request.id
                     || attempt.r#gen != 1
@@ -8021,8 +8073,9 @@ impl Store {
                 let response = TaskAdoptResponse {
                     id: request.id.clone(),
                     task_id: request.id.clone(),
-                    attempt_id: attempt.id.clone(),
-                    start_id: claim.op_id.clone(),
+                    attempt_id: Some(attempt.id.clone()),
+                    start_id: Some(claim.op_id.clone()),
+                    state: TaskAdoptionState::Admitted,
                 };
                 tx.execute(
                     "INSERT INTO task_adoption_receipts(
@@ -8033,8 +8086,8 @@ impl Store {
                     params![
                         response.task_id,
                         attempt.r#gen,
-                        response.attempt_id,
-                        response.start_id,
+                        attempt.id,
+                        claim.op_id,
                         request_digest,
                         request.native.native_scope,
                         request.native.native_ref,
@@ -8057,19 +8110,21 @@ impl Store {
                 })
                 })?
             };
-            if restoring {
+            if restoring && change.value.state != TaskAdoptionState::Pending {
+                let (Some(start_id), Some(attempt_id)) =
+                    (change.value.start_id.as_deref(), change.value.attempt_id.as_deref())
+                else {
+                    return Err(Error::new(
+                        ErrorCode::SourceIntegrity,
+                        "Restored Task adoption has no bound start intent",
+                    ));
+                };
                 let changed = tx
                     .execute(
                         "UPDATE task_runtime_intents SET state='unknown',updated_at=?4
                          WHERE op_id=?1 AND task_id=?2 AND gen=?3 AND attempt_id=?5
                            AND kind='start' AND state IN ('planned','sending','unknown','applied')",
-                        params![
-                            change.value.start_id,
-                            request.id,
-                            1,
-                            now,
-                            change.value.attempt_id,
-                        ],
+                        params![start_id, request.id, 1, now, attempt_id,],
                     )
                     .map_err(sql_error!())?;
                 if changed != 1 {
@@ -8117,13 +8172,7 @@ impl Store {
         connection: &Connection,
         id: &str,
     ) -> Result<TaskClaimInput> {
-        let (task_id, generation, attempt_id, start_op_id, raw): (
-            String,
-            i64,
-            String,
-            String,
-            String,
-        ) = connection
+        let bound: Option<(String, i64, String, String, String)> = connection
             .query_row(
                 "SELECT task_id,gen,attempt_id,start_op_id,claim_input_json
                  FROM task_adoption_receipts WHERE adoption_id=?1",
@@ -8139,10 +8188,45 @@ impl Store {
                 },
             )
             .optional()
-            .map_err(sql_error!())?
-            .ok_or_else(|| {
-                Error::new(ErrorCode::NotFound, "Task adoption claim input is missing")
+            .map_err(sql_error!())?;
+        if let Some((task_id, generation, attempt_id, start_op_id, raw)) = bound {
+            let claim: TaskClaimInput = serde_json::from_str(&raw).map_err(|_| {
+                Error::new(
+                    ErrorCode::SourceIntegrity,
+                    "Stored Task adoption claim input is invalid",
+                )
             })?;
+            validate_ulid(&claim.op_id)?;
+            validate_ulid(&claim.attempt_id)?;
+            if claim.task_id != task_id
+                || claim.task_id != id
+                || claim.expected_rev != 1
+                || generation != 1
+                || claim.attempt_id != attempt_id
+                || claim.op_id != start_op_id
+                || claim.op_id == id
+            {
+                return Err(Error::new(
+                    ErrorCode::SourceIntegrity,
+                    "Stored Task adoption claim input has an invalid start binding",
+                ));
+            }
+            return Ok(claim);
+        }
+        let pending: Option<(String, String)> = connection
+            .query_row(
+                "SELECT task_id,claim_input_json FROM task_adoption_pending WHERE adoption_id=?1",
+                [id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(sql_error!())?;
+        let Some((task_id, raw)) = pending else {
+            return Err(Error::new(
+                ErrorCode::NotFound,
+                "Task adoption claim input is missing",
+            ));
+        };
         let claim: TaskClaimInput = serde_json::from_str(&raw).map_err(|_| {
             Error::new(
                 ErrorCode::SourceIntegrity,
@@ -8154,9 +8238,6 @@ impl Store {
         if claim.task_id != task_id
             || claim.task_id != id
             || claim.expected_rev != 1
-            || generation != 1
-            || claim.attempt_id != attempt_id
-            || claim.op_id != start_op_id
             || claim.op_id == id
         {
             return Err(Error::new(
@@ -8174,10 +8255,15 @@ impl Store {
     ) -> Result<Option<TaskAdoptResponse>> {
         let row = connection
             .query_row(
-                "SELECT request_digest,task_id,attempt_id,start_op_id
+                "SELECT request_digest,task_id,attempt_id,start_op_id,state
              FROM task_adoption_receipts WHERE adoption_id=?1",
                 [id],
                 |row| {
+                    let state: String = row.get(4)?;
+                    let state = match state.as_str() {
+                        "refused" => TaskAdoptionState::Refused,
+                        _ => TaskAdoptionState::Admitted,
+                    };
                     Ok((
                         row.get::<_, Vec<u8>>(0)?,
                         TaskAdoptResponse {
@@ -8185,6 +8271,7 @@ impl Store {
                             task_id: row.get(1)?,
                             attempt_id: row.get(2)?,
                             start_id: row.get(3)?,
+                            state,
                         },
                     ))
                 },
@@ -8192,7 +8279,31 @@ impl Store {
             .optional()
             .map_err(sql_error!())?;
         match row {
-            Some((prior, receipt)) if prior == digest => Ok(Some(receipt)),
+            Some((prior, receipt)) if prior == digest => return Ok(Some(receipt)),
+            Some(_) => {
+                return Err(Error::new(
+                    ErrorCode::IdConflict,
+                    "Task adoption ID is already bound to another request",
+                ));
+            }
+            None => {}
+        }
+        let pending: Option<(Vec<u8>, String)> = connection
+            .query_row(
+                "SELECT request_digest,task_id FROM task_adoption_pending WHERE adoption_id=?1",
+                [id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(sql_error!())?;
+        match pending {
+            Some((prior, task_id)) if prior == digest => Ok(Some(TaskAdoptResponse {
+                id: id.to_owned(),
+                task_id,
+                attempt_id: None,
+                start_id: None,
+                state: TaskAdoptionState::Pending,
+            })),
             Some(_) => Err(Error::new(
                 ErrorCode::IdConflict,
                 "Task adoption ID is already bound to another request",
@@ -8651,6 +8762,11 @@ impl Store {
         } else {
             Vec::new()
         };
+        if transition.state.status == TaskStatus::Claimed
+            && let Some(attempt) = transition.state.current_attempt.as_ref()
+        {
+            Self::admit_pending_task_adoption_tx(tx, input, attempt.r#gen, now)?;
+        }
         super::tasks::insert_task_admission_tx(
             tx,
             &input.op_id,
@@ -8694,6 +8810,46 @@ impl Store {
         Ok(Change { value, events })
     }
 
+    /// Bind a gate-waiting adoption when its approval-time claim admits an
+    /// Attempt: move the pending row into the admitted receipts with the
+    /// real Attempt and start ids. No pending row means no adoption waits.
+    fn admit_pending_task_adoption_tx(
+        tx: &Transaction<'_>,
+        input: &TaskClaimInput,
+        r#gen: i64,
+        now: i64,
+    ) -> Result<()> {
+        let moved = tx
+            .execute(
+                "INSERT INTO task_adoption_receipts(
+                    task_id,gen,attempt_id,adoption_id,start_op_id,request_digest,native_scope,native_ref,
+                    project_id,project_revision,project_checkout,project_common_dir,
+                    claim_input_json,state,created_at,updated_at
+                 ) SELECT ?1,?2,?3,?1,?4,request_digest,native_scope,native_ref,
+                         project_id,project_revision,project_checkout,project_common_dir,
+                         ?5,'admitted',?6,?6
+                   FROM task_adoption_pending WHERE task_id=?1",
+                params![
+                    input.task_id,
+                    r#gen,
+                    input.attempt_id,
+                    input.op_id,
+                    encode_json(input)?,
+                    now,
+                ],
+            )
+            .map_err(sql_error!())?;
+        if moved == 0 {
+            return Ok(());
+        }
+        tx.execute(
+            "DELETE FROM task_adoption_pending WHERE task_id=?1",
+            [&input.task_id],
+        )
+        .map_err(sql_error!())?;
+        Ok(())
+    }
+
     fn require_external_session_unmanaged(
         connection: &Connection,
         native_scope: &str,
@@ -8703,7 +8859,10 @@ impl Store {
         .query_row(
             "SELECT EXISTS(SELECT 1 FROM agents WHERE native_scope=?1 AND native_ref=?2)
                 OR EXISTS(SELECT 1 FROM task_attempt_custody WHERE native_scope=?1 AND native_ref=?2)
-                OR EXISTS(SELECT 1 FROM task_adoption_receipts WHERE native_scope=?1 AND native_ref=?2)",
+                OR EXISTS(SELECT 1 FROM task_adoption_receipts WHERE native_scope=?1 AND native_ref=?2)
+                OR EXISTS(SELECT 1 FROM task_adoption_pending p JOIN tasks t ON t.id=p.task_id
+                          WHERE p.native_scope=?1 AND p.native_ref=?2
+                            AND t.status NOT IN ('done','cancelled'))",
             params![native_scope, native_ref],
             |row| row.get(0),
         )
