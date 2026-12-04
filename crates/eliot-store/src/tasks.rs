@@ -881,7 +881,7 @@ impl RemoteFence {
                 for agent in agents {
                     let project: Option<String> = db!(tx
                         .query_row(
-                            "SELECT project FROM agents WHERE num=?1",
+                            "SELECT project FROM agents WHERE id=?1",
                             [core::parse_agent_id(agent)?],
                             |row| row.get(0),
                         )
