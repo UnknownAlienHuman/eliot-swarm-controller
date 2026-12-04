@@ -214,7 +214,11 @@ pub(super) fn settle_task_budget_receipt_tx(
     event: &Event,
     now: i64,
 ) -> Result<Option<Event>> {
-    if event.kind != "turn.completed" {
+    if event.kind != "turn.completed"
+        || !event.data["turn_id"]
+            .as_str()
+            .is_some_and(|id| !id.is_empty())
+    {
         return Ok(None);
     }
     settle_task_budget_values_tx(tx, scope, event.seq, &event.data, None, now)
@@ -233,9 +237,10 @@ fn settle_task_budget_values_tx(
     estimate: Option<ParkedWallEstimate>,
     now: i64,
 ) -> Result<Option<Event>> {
-    let reservation: Option<(i64, Option<f64>, String, Option<i64>)> = db!(tx
+    type ReservedTurnBudget = (i64, Option<f64>, String, Option<i64>, i64);
+    let reservation: Option<ReservedTurnBudget> = db!(tx
         .query_row(
-            "SELECT i.budget_wall_ms,t.usd_left,a.route_binding_json,i.budget_terminal_seq
+            "SELECT i.budget_wall_ms,t.usd_left,a.route_binding_json,i.budget_terminal_seq,i.budget_unknown_usd
          FROM task_runtime_intents i JOIN task_attempts a ON a.attempt_id=i.attempt_id
          JOIN tasks t ON t.id=i.task_id
          WHERE i.op_id=?1 AND i.scope_json=?2 AND i.budget_wall_ms IS NOT NULL
@@ -246,10 +251,10 @@ fn settle_task_budget_values_tx(
                 estimate.is_some(),
                 receipt_seq
             ],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
         )
         .optional());
-    let Some((reserved, usd_left, route, prior_receipt)) = reservation else {
+    let Some((reserved, usd_left, route, prior_receipt, unknown)) = reservation else {
         return Ok(None);
     };
     let elapsed = measured_task_elapsed(data);
@@ -268,12 +273,23 @@ fn settle_task_budget_values_tx(
     })?;
     let cost = task_turn_cost(tx, &route, usage.as_ref())?;
     let unresolved = wall_charge.is_none() || (usd_left.is_some() && cost.is_none());
+    // Debit the known part and retain the unspent reservation until the
+    // charge is known. Owner approval can fund more work but leaves this
+    // reservation and its acknowledged-unknown status in place.
+    let retained = unresolved.then(|| reserved.saturating_sub(wall_charge.unwrap_or(0)).max(0));
     // A terminal receipt without elapsed may already have settled USD.
     let cost_charge = if prior_receipt.is_none() { cost } else { None };
     db!(tx.execute(
         "UPDATE task_runtime_intents SET budget_wall_ms=?2,budget_terminal_seq=?3,budget_unknown_usd=?4
          WHERE op_id=?1",
-        params![scope.op_id,wall_charge.is_none().then_some(reserved),receipt_seq,unresolved],
+        params![scope.op_id, retained, receipt_seq, if unresolved { unknown.max(1) } else { 0 }],
+    ));
+    // The terminal event proves work on this Attempt even if its start
+    // reply was lost or the Task has since moved on to another Attempt.
+    db!(tx.execute(
+        "UPDATE task_attempts SET budget_charge='spent',native_work='observed',updated_at=?4
+         WHERE task_id=?1 AND gen=?2 AND attempt_id=?3 AND budget_charge='reserved'",
+        params![scope.task, scope.r#gen, scope.attempt_id, now],
     ));
     super::tasks::debit_task_turn_tx(tx, &scope.task, wall_charge, cost_charge)?;
     let mut charge = json!({"task_id":scope.task,"scope":scope,"receipt_seq":receipt_seq,
@@ -330,7 +346,11 @@ fn parked_executor_budget_receipt_on(
                    AND COALESCE(json_type(e.data,'$.active_elapsed_ms'),'null')='null'
                    AND json_extract(c.stop_proof_json,'$.kind')='process_exited'
                    AND json_type(c.stop_proof_json,'$.observed_at_ms')='integer'
-                   AND i.created_at>0 AND json_extract(c.stop_proof_json,'$.observed_at_ms')>i.created_at))
+                   AND i.created_at>0 AND json_extract(c.stop_proof_json,'$.observed_at_ms')>i.created_at
+                   AND NOT EXISTS (SELECT 1 FROM events charged
+                       WHERE charged.kind='task.budget_charged' AND charged.seq>e.seq
+                         AND json_extract(charged.data,'$.receipt_seq')=e.seq
+                         AND json_type(charged.data,'$.wall_estimate')='object')))
            AND e.runtime_id=(SELECT start.op_id FROM task_runtime_intents start
                WHERE start.task_id=i.task_id AND start.gen=i.gen AND start.attempt_id=i.attempt_id
                  AND start.kind='start' ORDER BY start.created_at DESC,start.rev DESC,start.op_id DESC LIMIT 1)
@@ -2404,7 +2424,8 @@ mod runtime {
                 events
             };
             tx.execute(
-                "UPDATE task_runtime_intents SET state='refused',updated_at=?2
+                "UPDATE task_runtime_intents SET state='refused',updated_at=?2,
+                    budget_wall_ms=CASE WHEN ?7 AND budget_terminal_seq IS NULL THEN NULL ELSE budget_wall_ms END
                  WHERE op_id=?1 AND task_id=?3 AND rev=?4 AND gen=?5 AND attempt_id=?6
                    AND kind='start' AND state IN ('planned','sending','unknown')",
                 params![
@@ -2413,7 +2434,8 @@ mod runtime {
                     scope.task,
                     scope.rev,
                     scope.r#gen,
-                    scope.attempt_id
+                    scope.attempt_id,
+                    current_start_absent,
                 ],
             )
             .map_err(sql_error)?;
