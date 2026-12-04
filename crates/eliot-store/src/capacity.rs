@@ -16,22 +16,48 @@ pub enum CapacityIdentity {
 const MIGRATION_BATCH_SIZE: i64 = 128;
 const RETAINED_PAGE_SIZE: i64 = 128;
 
-// Bind eligibility and the note to the same loss or clean exit. The prior
-// daemon can commit a drained root exit just before it stops.
+// Bind eligibility and the continuation to the same loss or clean exit.
+// Recovery of a terminal source gap can clear active_turn before the loss is
+// recorded. In that case use the exact unknown turn bound to that gap.
 const RESTART_RESUME_EVENT: &str = r#"
     JOIN events restart ON restart.seq = (
         SELECT e.seq FROM events e
         WHERE e.agent = a.id AND e.generation = a.generation
           AND ((e.kind = 'agent.lost'
-                AND json_extract(e.data, '$.reason') IN ('daemon_restart', 'root_exited'))
+                AND json_extract(e.data, '$.reason') IN (
+                    'daemon_restart', 'root_exited', 'stream_eof_without_session_terminal',
+                    'stream_task_failed', 'plugin_owner_closed_without_session_terminal'
+                ))
             OR (e.kind = 'agent.stopped'
                 AND json_extract(e.data, '$.reason') = 'owned_exit_before_restart'))
         ORDER BY e.seq DESC LIMIT 1
+    )
+    LEFT JOIN events gap_turn ON gap_turn.seq = (
+        SELECT unknown.seq FROM source_state source
+        JOIN events gap ON gap.seq = source.gap_seq
+        JOIN events unknown INDEXED BY events_agent
+            ON unknown.agent = source.agent AND unknown.seq > gap.seq AND unknown.seq < restart.seq
+        JOIN turns t ON t.agent = unknown.agent AND t.generation = unknown.generation
+            AND t.turn_id = json_extract(unknown.data, '$.turn_id')
+        WHERE restart.kind = 'agent.lost' AND json_type(restart.data, '$.turn_id') IS NULL
+          AND source.agent = a.id AND source.generation = a.generation
+          AND source.source = 'stream' AND source.state = 'closed'
+          AND gap.agent = a.id AND gap.generation = a.generation
+          AND gap.kind = 'source.gap' AND gap.source = 'daemon'
+          AND source.gap_id = 'host-root-exit:a' || a.id || ':' || a.generation || ':stream'
+          AND json_extract(gap.data, '$.gap_id') = source.gap_id
+          AND unknown.generation = a.generation AND t.state = 'unknown'
+          AND unknown.kind = 'turn.unknown' AND unknown.source = 'daemon'
+          AND json_extract(unknown.data, '$.source_event_seq') = gap.seq
+          AND t.insertion_seq = (SELECT MAX(latest.insertion_seq) FROM turns latest
+                                 WHERE latest.agent = a.id AND latest.generation = a.generation)
+        ORDER BY unknown.seq DESC LIMIT 1
     )
 "#;
 
 const RESTART_INTERRUPTED_WORK: &str = "restart.kind = 'agent.lost'
     AND (json_type(restart.data, '$.turn_id') IS 'text'
+         OR gap_turn.seq IS NOT NULL
          OR COALESCE(json_extract(restart.data, '$.previous_state') IN ('busy', 'waiting'), 0))";
 // `owned_exit_before_restart` is emitted only after Store proves the prior
 // generation was idle with no active/unknown turn, pending request, or open
@@ -41,7 +67,7 @@ const RESTART_CLEAN_IDLE_SESSION: &str = "(
         AND json_extract(restart.data, '$.reason') = 'owned_exit_before_restart')
     OR (restart.kind = 'agent.lost'
         AND json_extract(restart.data, '$.previous_state') = 'idle'
-        AND json_type(restart.data, '$.turn_id') IS NULL)
+        AND json_type(restart.data, '$.turn_id') IS NULL AND gap_turn.seq IS NULL)
 )";
 const RESTART_UNDELIVERED_INPUT: &str = "json_extract(restart.data, '$.undelivered_input') IS 1";
 const RESTART_LINKED_LAUNCH_INPUT_VALID: &str = "EXISTS (
@@ -68,6 +94,8 @@ fn restart_resume_base_eligibility() -> String {
     AND json_extract(a.profile_snapshot, '$._provider_probe') IS NOT 1
     AND json_type(a.profile_snapshot, '$._harness_check') IS NULL
     AND a.state IN ('lost', 'stopped')
+    AND NOT EXISTS (SELECT 1 FROM broken_native_sessions b
+                    WHERE b.agent = a.id AND b.generation = a.generation)
     AND (({interrupted_work}) OR ({clean_idle_session}) OR ({undelivered_input}))
     AND a.capacity_generation IS NULL
     AND a.harness IN (SELECT value FROM json_each(?3))
@@ -105,8 +133,8 @@ fn restart_resume_base_eligibility() -> String {
         SELECT 1 FROM turns t
         WHERE t.agent = a.id AND t.generation = a.generation
           AND (t.state = 'running'
-               OR (t.state = 'unknown'
-                   AND t.turn_id IS NOT json_extract(restart.data, '$.turn_id')))
+               OR (t.state = 'unknown' AND t.turn_id IS NOT COALESCE(
+                   json_extract(restart.data, '$.turn_id'), json_extract(gap_turn.data, '$.turn_id'))))
     )
     AND NOT EXISTS (
         SELECT 1 FROM pending_requests r
@@ -702,7 +730,7 @@ impl Store {
         let query = format!(
             "SELECT a.id, a.generation, a.depth,
                     ({interrupted_work}),
-                    json_extract(restart.data, '$.turn_id'),
+                    COALESCE(json_extract(restart.data, '$.turn_id'), json_extract(gap_turn.data, '$.turn_id')),
                     json_extract(restart.data, '$.undelivered_send_id'),
                     (SELECT json_extract(send.args, '$.text') FROM commands send
                      WHERE send.id = json_extract(restart.data, '$.undelivered_send_id'))

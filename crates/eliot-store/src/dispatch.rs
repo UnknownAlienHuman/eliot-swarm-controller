@@ -435,6 +435,12 @@ fn dispatch_resume_tx(
             ],
         ));
     }
+    coordination::sync_owner_wait_tx(
+        tx,
+        &format!("handoff:agent:{}:{old_generation}", agent.id),
+        None,
+        now,
+    )?;
     Store::inherit_handoff_lineage_tx(tx, agent_num, old_generation, next_generation)?;
     let reason = if restart_resume {
         eliot_core::api::GenerationReason::RestartResume

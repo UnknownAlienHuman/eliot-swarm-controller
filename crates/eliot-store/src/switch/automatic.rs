@@ -712,13 +712,15 @@ fn owed_work(
             return Ok(None);
         }
     }
-    let resume_blocker = if reason == HandoffReason::SessionLost {
-        let Some(blocker) = session_lost_resume_blocker(connection, agent)? else {
-            return Ok(None);
-        };
-        Some(blocker)
-    } else {
-        None
+    let resume_blocker = match reason {
+        HandoffReason::SessionLost => {
+            let Some(blocker) = session_lost_resume_blocker(connection, agent)? else {
+                return Ok(None);
+            };
+            Some(blocker)
+        }
+        HandoffReason::SessionBroken => Some("The native harness reported broken session history."),
+        _ => None,
     };
     let mut statement = connection
         .prepare(
@@ -1334,12 +1336,6 @@ impl Store {
                     "resume_blocker": owed.resume_blocker,
                 }),
             )?);
-            super::super::coordination::sync_owner_wait_tx(
-                &tx,
-                &format!("handoff:agent:{}:{}", agent.id, agent.generation),
-                None,
-                now,
-            )?;
             commit_transaction(tx, &self.write_faulted)?;
             Ok(Change {
                 value: Some(change.value),
@@ -1371,25 +1367,52 @@ impl Store {
             else {
                 return Ok(Vec::new());
             };
-            let (waiting_turn, resume_blocker) = if candidate.reason == HandoffReason::SessionLost {
-                if !matches!(agent.state, AgentState::Lost | AgentState::Failed)
-                    || handoff::current_successor(&tx, source)?.is_some()
-                    || super::super::has_pending_resume_tx(&tx, source, agent.generation, "")?
-                {
-                    return Ok(Vec::new());
+            let (waiting_turn, resume_blocker) = match candidate.reason {
+                HandoffReason::SessionLost | HandoffReason::SessionBroken => {
+                    let broken = super::super::native_session_failure::is_broken(
+                        &tx,
+                        source,
+                        agent.generation,
+                    )?;
+                    let current = if candidate.reason == HandoffReason::SessionBroken {
+                        broken
+                    } else {
+                        !broken && matches!(agent.state, AgentState::Lost | AgentState::Failed)
+                    };
+                    if !current || handoff::current_successor(&tx, source)?.is_some() {
+                        return Ok(Vec::new());
+                    }
+                    let Some(owed) = owed_work(
+                        &tx,
+                        &agent,
+                        candidate.reason,
+                        None,
+                        self.hierarchy_limits,
+                        now,
+                    )?
+                    else {
+                        return Ok(Vec::new());
+                    };
+                    (
+                        handoff::last_unfinished_turn(&tx, source, agent.generation)?,
+                        owed.resume_blocker,
+                    )
                 }
-                let Some(resume_blocker) = session_lost_resume_blocker(&tx, &agent)? else {
-                    return Ok(Vec::new());
-                };
-                (
-                    handoff::last_unfinished_turn(&tx, source, agent.generation)?,
-                    Some(resume_blocker),
-                )
-            } else {
-                (None, None)
+                _ => (None, None),
             };
             if fallback_empty && let Some(resume_blocker) = resume_blocker {
                 let blocker = format!("handoff:agent:{}:{}", agent.id, agent.generation);
+                let owner_action = if candidate.reason == HandoffReason::SessionBroken {
+                    format!(
+                        "Configure a fallback route or switch Agent {} to a fresh session. `swarm resume {}` requires usable native history.",
+                        agent.id, agent.id
+                    )
+                } else {
+                    format!(
+                        "When the retained native session is available, resume Agent {} with `swarm resume {}`.",
+                        agent.id, agent.id
+                    )
+                };
                 let wait = core::api::OwnerWait {
                     reason: resume_blocker.to_owned(),
                     next_step: format!(
@@ -1397,10 +1420,7 @@ impl Store {
                         agent.id,
                     ),
                     next_at_ms: None,
-                    owner_action: Some(format!(
-                        "When the retained native session is available, resume Agent {} with `swarm resume {}`.",
-                        agent.id, agent.id
-                    )),
+                    owner_action: Some(owner_action),
                 };
                 super::super::coordination::sync_owner_wait_tx(&tx, &blocker, Some(&wait), now)?;
             }

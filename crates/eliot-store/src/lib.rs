@@ -7988,9 +7988,9 @@ fn validate_resume_ready_subject_tx(
     agent_num: i64,
     generation: i64,
     native_event: &NativeEvent,
-) -> Result<Option<i64>> {
+) -> Result<()> {
     if native_event.kind != "session.ready" {
-        return Ok(None);
+        return Ok(());
     }
     let (count, command_id): (i64, Option<String>) = tx
         .query_row(
@@ -8002,7 +8002,7 @@ fn validate_resume_ready_subject_tx(
         )
         .map_err(sql_error!())?;
     if count == 0 {
-        return Ok(None);
+        return Ok(());
     }
     if count != 1 {
         return Err(Error::new(
@@ -8073,7 +8073,7 @@ fn validate_resume_ready_subject_tx(
                 "fresh restart readiness requires a new native subject",
             ));
         }
-        return Ok(Some(old_generation));
+        return Ok(());
     }
     let retained_scope = projection
         .native_scope
@@ -8107,7 +8107,7 @@ fn validate_resume_ready_subject_tx(
             "resumed session readiness changed its retained native subject",
         ));
     }
-    Ok(Some(old_generation))
+    Ok(())
 }
 
 fn command_cause_for_turn_tx(
