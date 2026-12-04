@@ -8,12 +8,12 @@
 
 **Статус проверки.** OpenCode v2.4.3 completed an ordinary chat and a Task report on a private Windows stand. Each Runtime was adopted after its daemon was forcibly terminated. The original chat command had one native turn and one terminal receipt after its caller lost the reply. The stand also observed an interrupt of an exact active chat turn.
 
-On 2026-12-04, Swarm `4fd1cf3b7` qualified the native-login Task path on a private
+On 2026-12-04, Swarm `0a062d81` qualified the native-login Task path on a private
 Windows stand with OpenCode v2.4.4. The `oc-ernie-openrouter` profile selected
 `openrouter/baidu/ernie-5.5-flash-preview:free` without an auth selector or
-provider environment references. For Task `01M911R38HTWNV4MXMBWW3EH6S`, the
-owned Runtime PID 79696 ran `serve` as child PID 81804. The Attempt recorded
-session `ses_dbde3e6acffecKVD8QgcJsK46t` in the native default store and read
+provider environment references. For Task `01M912YY2WKM5TK3AJZEGHSST9`, the
+owned Runtime PID 88648 ran `serve` as child PID 53076. The Attempt recorded
+session `ses_dbdd06879ffeZOfGlfEy97hsQc` in the native default store and read
 back the report `A981_STAGE10_TASK_OK`. Stand teardown reaped the process family.
 
 ## Контракт API
@@ -43,7 +43,7 @@ discovery, both Runtime scopes and resume from the original database.
 
 The retired transfer wrote to `plugins/opencode-<agent>/data`. The later
 Swarm login path used `native-login/opencode`. In a private stand with
-OpenCode databases in both layouts, cleanup plan `01M911VGQ2X9K8QKMG06T2T9PN`
+OpenCode databases in both layouts, cleanup plan `01M9130M5GD3481SJ85YJMM45J`
 offered neither directory. Stand teardown removed both under the stand's root
 custody. Native session cleanup acts on the exact session through OpenCode's
 API. Directory reclamation still needs a custody record that distinguishes a
