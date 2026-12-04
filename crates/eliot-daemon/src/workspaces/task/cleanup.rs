@@ -2,7 +2,6 @@
 
 use super::*;
 use crate::git_integration::{IntegrationLease, boot_id, sender_closed};
-use crate::git_monitor::{GitBinding, GitProbe};
 use crate::platform::script_file::Directory;
 use crate::scripts::process::run_integration_process_with_input;
 use eliot_core::api::is_git_oid;
@@ -74,8 +73,17 @@ impl WorkspaceManager {
         let deadline = Instant::now() + GIT_TIME;
         let tip = match step.tip.as_ref() {
             Some(tip) => tip.clone(),
-            None => git.retained_tip().await?,
+            None => {
+                let head = git.retained_tip().await?;
+                if let Some(wip) = &workspace.wip {
+                    require_task_wip(&git.preparation, wip, &head).await?;
+                    wip.commit.clone()
+                } else {
+                    head
+                }
+            }
         };
+        let branch_tip = cleanup_branch_tip(step, &tip);
         let refs = git.refs(deadline).await?;
         let mutation = match step.effect {
             Effect::Archive if refs.archive.as_deref() == Some(&tip) => None,
@@ -86,37 +94,45 @@ impl WorkspaceManager {
                 ));
             }
             Effect::Archive => {
-                if refs.branch.as_deref() != Some(&tip) || git.retained_tip().await? != tip {
+                if refs.branch.as_deref() != Some(branch_tip)
+                    || git.retained_tip().await? != branch_tip
+                {
                     return Err(identity_changed());
                 }
                 Some(format!(
-                    "start\noption no-deref\nverify {} {tip}\noption no-deref\ncreate {} {tip}\nprepare\ncommit\n",
+                    "start\noption no-deref\nverify {} {branch_tip}\noption no-deref\ncreate {} {tip}\nprepare\ncommit\n",
                     git.branch, git.archive
                 ))
             }
             Effect::RemoveWorktree => {
                 git.require_archive(&refs, &tip, deadline).await?;
-                if refs.branch.as_deref().is_some_and(|branch| branch != tip) {
+                if refs
+                    .branch
+                    .as_deref()
+                    .is_some_and(|branch| branch != branch_tip)
+                {
                     return Err(identity_changed());
                 }
                 None
             }
             Effect::RemoveBranch => {
                 git.require_archive(&refs, &tip, deadline).await?;
-                git.require_unused_branch(&tip, refs.branch.as_deref(), deadline)
+                git.require_unused_branch(branch_tip, refs.branch.as_deref(), deadline)
                     .await?;
-                refs.branch.as_ref().map(|_| format!("start\noption no-deref\nverify {} {tip}\noption no-deref\ndelete {} {tip}\nprepare\ncommit\n", git.archive, git.branch))
+                refs.branch.as_ref().map(|_| format!("start\noption no-deref\nverify {} {tip}\noption no-deref\ndelete {} {branch_tip}\nprepare\ncommit\n", git.archive, git.branch))
             }
         };
 
         let task_card = if step.effect == Effect::RemoveWorktree
-            && !git.checkout_absent(refs.branch.as_deref(), &tip).await
+            && !git
+                .checkout_absent(refs.branch.as_deref(), branch_tip)
+                .await
         {
             require_managed_cleanup_path(
                 &self.inner.data_root,
                 Path::new(&git.preparation.worktree_path),
             )?;
-            Some(git.preflight_removal(step, &tip, deadline).await?)
+            Some(git.preflight_removal(step, branch_tip, deadline).await?)
         } else {
             None
         };
@@ -148,7 +164,7 @@ impl WorkspaceManager {
             }
             let command = git
                 .workspace
-                .prepare_remove(&git.preparation, &tip, deadline)
+                .prepare_remove(&git.preparation, branch_tip, deadline)
                 .await?;
             git.require_archive(&git.refs(deadline).await?, &tip, deadline)
                 .await?;
@@ -157,7 +173,7 @@ impl WorkspaceManager {
         } else if let Some(transaction) = mutation {
             if step.effect == Effect::RemoveBranch {
                 git.require_unused_branch(
-                    &tip,
+                    branch_tip,
                     git.refs(deadline).await?.branch.as_deref(),
                     deadline,
                 )
@@ -442,11 +458,12 @@ impl TaskCleanupGit {
         }
         let deadline = Instant::now() + CLEANUP_TIME;
         let refs = self.refs(deadline).await?;
+        let branch_tip = cleanup_branch_tip(step, tip);
         match step.effect {
             Effect::Archive
                 if refs.archive.is_none()
-                    && refs.branch.as_deref() == Some(tip)
-                    && self.retained_tip().await? == tip =>
+                    && refs.branch.as_deref() == Some(branch_tip)
+                    && self.retained_tip().await? == branch_tip =>
             {
                 Ok(false)
             }
@@ -456,24 +473,35 @@ impl TaskCleanupGit {
             }
             Effect::RemoveWorktree => {
                 self.require_archive(&refs, tip, deadline).await?;
-                if self.checkout_absent(refs.branch.as_deref(), tip).await {
+                if self
+                    .checkout_absent(refs.branch.as_deref(), branch_tip)
+                    .await
+                {
                     return Ok(true);
                 }
                 // An intact, clean checkout proves Git did not remove it. A
                 // partial deletion or an unreadable checkout stays unknown.
-                self.preflight_removal(step, tip, deadline)
+                self.preflight_removal(step, branch_tip, deadline)
                     .await
                     .map_err(|_| unknown_effect())?;
                 Ok(false)
             }
             Effect::RemoveBranch => {
                 self.require_archive(&refs, tip, deadline).await?;
-                self.require_unused_branch(tip, refs.branch.as_deref(), deadline)
+                self.require_unused_branch(branch_tip, refs.branch.as_deref(), deadline)
                     .await?;
                 Ok(refs.branch.is_none())
             }
         }
     }
+}
+
+fn cleanup_branch_tip<'a>(step: &'a TaskCleanupStep, archive_tip: &'a str) -> &'a str {
+    step.workspace
+        .wip
+        .as_ref()
+        .filter(|wip| wip.commit == archive_tip)
+        .map_or(archive_tip, |wip| wip.parent.as_str())
 }
 
 fn identity_changed() -> Error {

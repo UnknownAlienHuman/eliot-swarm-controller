@@ -1093,11 +1093,12 @@ impl PluginHost {
     }
 
     /// Stop one exact TaskAttempt using its caller-owned stop operation scope.
-    /// Store persists the proof only after platform containment confirms it.
+    /// Return custody proof for the controller to settle after Workspace capture.
     pub(crate) async fn stop_task(
         &self,
         scope: CommandScope,
-    ) -> std::result::Result<TaskRuntimeReceipt, Box<TaskRuntimeError>> {
+    ) -> std::result::Result<(TaskRuntimeReceipt, eliot_store::TaskStopProof), Box<TaskRuntimeError>>
+    {
         let mut receipt = TaskRuntimeReceipt {
             scope: scope.clone(),
             process: None,
@@ -1150,28 +1151,15 @@ impl PluginHost {
                     observed_at_ms: now_ms(),
                 }
             };
-            let change =
-                self.state
-                    .store
-                    .lock()
-                    .await
-                    .record_task_stop_proof(&scope, &proof, now_ms())?;
-            self.state.bus.publish(&change.events);
-            if let eliot_store::TaskStopProof::ProcessExited {
-                identity,
-                exit_code,
-                ..
-            } = proof
-            {
-                receipt.exit_code = exit_code;
-                self.retire_task_plugin(&scope, &identity);
+            if let eliot_store::TaskStopProof::ProcessExited { exit_code, .. } = &proof {
+                receipt.exit_code = *exit_code;
             }
             receipt.state = TaskRuntimeState::Stopped;
-            Ok(())
+            Ok(proof)
         }
         .await;
         match result {
-            Ok(()) => Ok(receipt),
+            Ok(proof) => Ok((receipt, proof)),
             Err(error) => {
                 receipt.state = if error.code == ErrorCode::NativeNotDispatched {
                     TaskRuntimeState::Refused
