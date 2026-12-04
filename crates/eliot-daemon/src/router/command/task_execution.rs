@@ -879,6 +879,20 @@ impl Router {
                 TaskIntentKind::Readback => self.recover_task_start(scope).await,
             };
         }
+        if intent.intent_kind == TaskIntentKind::Stop
+            && let Some(proof) = &intent.recovery_exit
+        {
+            if !self
+                .inner
+                .store
+                .lock()
+                .await
+                .begin_task_stop(scope, now_ms())?
+            {
+                return Ok(());
+            }
+            return self.finish_local_task_stop(&intent, proof, shutdown).await;
+        }
         match intent.intent_kind {
             TaskIntentKind::Start if intent.recovery_deferred => {
                 if let Err(error) = self.reconcile_task_start(&intent).await {
@@ -959,33 +973,14 @@ impl Router {
                         if receipt.scope == *scope
                             && receipt.state == TaskRuntimeState::Stopped =>
                     {
-                        let wip = match self
-                            .inner
-                            .workspaces
-                            .capture_stopped_task(&intent, &proof, shutdown)
-                            .await
-                        {
-                            Ok(wip) => wip,
-                            Err(error) => {
-                                return self
-                                    .defer_task_intent(
-                                        scope,
-                                        TaskIntentWork::Readback,
-                                        "task.stop_wip_unconfirmed",
-                                        &error,
-                                    )
-                                    .await;
-                            }
-                        };
-                        let mut store = self.inner.store.lock().await;
-                        let change =
-                            store.record_task_stop_proof(scope, &proof, wip.as_ref(), now_ms())?;
-                        self.publish_locked(&change.events);
-                        drop(store);
-                        if let TaskStopProof::ProcessExited { identity, .. } = &proof {
-                            self.inner.plugin_host.retire_task_plugin(scope, identity);
+                        if matches!(proof, TaskStopProof::ProcessExited { .. }) {
+                            self.inner
+                                .store
+                                .lock()
+                                .await
+                                .retain_task_stop_exit(scope, &proof)?;
                         }
-                        Ok(())
+                        self.finish_local_task_stop(&intent, &proof, shutdown).await
                     }
                     Ok(_) => Err(Error::new(
                         ErrorCode::SourceIntegrity,
@@ -1020,6 +1015,41 @@ impl Router {
             TaskIntentKind::Readback => self.reconcile_task_start(&intent).await,
             TaskIntentKind::RevisionChanged => self.dispatch_task_revision(intent).await,
         }
+    }
+
+    async fn finish_local_task_stop(
+        &self,
+        intent: &TaskRuntimeIntent,
+        proof: &TaskStopProof,
+        shutdown: watch::Receiver<bool>,
+    ) -> Result<()> {
+        let scope = &intent.scope;
+        let wip = match self
+            .inner
+            .workspaces
+            .capture_stopped_task(intent, proof, shutdown)
+            .await
+        {
+            Ok(wip) => wip,
+            Err(error) => {
+                return self
+                    .defer_task_intent(
+                        scope,
+                        TaskIntentWork::Readback,
+                        "task.stop_wip_unconfirmed",
+                        &error,
+                    )
+                    .await;
+            }
+        };
+        let mut store = self.inner.store.lock().await;
+        let change = store.record_task_stop_proof(scope, proof, wip.as_ref(), now_ms())?;
+        self.publish_locked(&change.events);
+        drop(store);
+        if let TaskStopProof::ProcessExited { identity, .. } = proof {
+            self.inner.plugin_host.retire_task_plugin(scope, identity);
+        }
+        Ok(())
     }
 
     async fn cleanup_terminal_task_workspace(
