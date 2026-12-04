@@ -1,7 +1,7 @@
 use super::*;
 use eliot_core::ErrorCode;
 
-pub(super) const CURRENT_SCHEMA_VERSION: i64 = TASK_COUNTER_BUDGET_REMOVAL_VERSION;
+pub(super) const CURRENT_SCHEMA_VERSION: i64 = DAEMON_PANIC_EVIDENCE_VERSION;
 const HARNESS_CHECK_SCHEMA_VERSION: i64 = 112;
 const WORK_TRUTH_VERSION: i64 = 113;
 const WORK_TRUTH_INTENT_VERSION: i64 = 114;
@@ -83,6 +83,7 @@ const TASK_STOP_CALLBACKS_VERSION: i64 = 190;
 const DEFINITION_CODEC_VERSION: i64 = 191;
 const REPAIR_STRINGIFIED_ROUTES_VERSION: i64 = 192;
 const TASK_COUNTER_BUDGET_REMOVAL_VERSION: i64 = 193;
+const DAEMON_PANIC_EVIDENCE_VERSION: i64 = 194;
 
 pub(super) fn validate_read_only_schema(connection: &Connection) -> Result<()> {
     let has_versions: bool = connection
@@ -4050,6 +4051,13 @@ impl Store {
                    WHERE status='held' AND held_reason='blocked:owner_stop'
                      AND held_reason_before IN ('budget','gate:budget_extend');",
                 Some(TASK_COUNTER_BUDGET_REMOVAL_VERSION),
+            )?;
+        }
+        if current < DAEMON_PANIC_EVIDENCE_VERSION {
+            self.migrate_sql(
+                "ALTER TABLE messages ADD COLUMN panic_evidence_json TEXT
+                     CHECK(panic_evidence_json IS NULL OR json_valid(panic_evidence_json));",
+                Some(DAEMON_PANIC_EVIDENCE_VERSION),
             )?;
         }
         Ok(())
