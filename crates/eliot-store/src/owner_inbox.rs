@@ -226,6 +226,7 @@ pub(crate) fn project_item(
     if kind == OwnerInboxKind::Stuck
         && (subject.starts_with("runtime-journal:")
             || subject.starts_with("runtime-adoption:")
+            || subject.starts_with("handoff:agent:")
             || subject.starts_with("disk-reserve:")
             || super::coordination::is_daemon_incident_subject(subject)
             || subject.starts_with("update-stop:"))
@@ -660,6 +661,7 @@ fn project_supervisor_waits(
             "SELECT thread,delivery_id,admitted_at,text FROM messages
          WHERE recipient=0 AND owner_wait_closed_at IS NULL
            AND (thread GLOB 'runtime-journal:*' OR thread GLOB 'runtime-adoption:*'
+                OR thread GLOB 'handoff:agent:*'
                 OR thread GLOB 'update-stop:*' OR thread GLOB 'daemon-restart:*'
                 OR thread GLOB 'daemon-panic:*' OR thread GLOB 'disk-reserve:*')
            AND (?1 IS NULL OR thread=?1)",
@@ -675,6 +677,29 @@ fn project_supervisor_waits(
             crate::Error::new(ErrorCode::Corrupt, "Supervisor wait Envelope is invalid")
         })?;
         let (informational, actions) = match subject.split(':').collect::<Vec<_>>().as_slice() {
+            ["handoff", "agent", agent_id, generation] => {
+                let generation = generation.parse::<i64>().map_err(|_| {
+                    crate::Error::new(ErrorCode::Corrupt, "Handoff wait generation is invalid")
+                })?;
+                let agent = crate::parse_agent_id(agent_id)?;
+                if crate::load_agent_by_num(db, agent)?
+                    .is_none_or(|agent| agent.generation != generation || agent.archived)
+                {
+                    continue;
+                }
+                (
+                    false,
+                    vec![
+                        action("inspect", "agent.get", json!({"id": agent_id})),
+                        action(
+                            "resume",
+                            "command.submit",
+                            json!({"verb": "resume", "target": agent_id,
+                                   "expected_generation": generation, "args": {}}),
+                        ),
+                    ],
+                )
+            }
             [_, "agent", agent_id, _] => (
                 false,
                 vec![action("inspect", "agent.get", json!({"id": agent_id}))],
