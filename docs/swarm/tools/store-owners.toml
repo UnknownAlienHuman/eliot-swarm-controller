@@ -911,6 +911,12 @@ legacy_writers = []
 callers = ["src/router/task_records.rs", "src/router/command/task_execution.rs"]
 
 [[table]]
+name = "task_adoption_pending"
+owner = "src/task_attempts.rs"
+legacy_writers = []
+callers = ["src/router/task_records.rs", "src/router/command/task_execution.rs"]
+
+[[table]]
 name = "tasks"
 owner = "src/tasks.rs"
 legacy_writers = []
