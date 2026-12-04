@@ -485,13 +485,11 @@ impl Router {
 }
 
 fn drop_create_reply(scope: &CommandScope, reply: &Value) -> bool {
-    cfg!(debug_assertions)
-        && matches!(
-            reply["state"].as_str(),
-            Some("created" | "created_unresolved")
-        )
-        && std::env::var("ELIOT_COPILOT_QUALIFICATION_DROP_CREATE_REPLY").as_deref()
-            == Ok(scope.task.as_str())
+    matches!(
+        reply["state"].as_str(),
+        Some("created" | "created_unresolved")
+    ) && std::env::var("ELIOT_COPILOT_QUALIFICATION_DROP_CREATE_REPLY").as_deref()
+        == Ok(scope.task.as_str())
 }
 
 fn parse_observation(mut reply: Value) -> Option<Observation> {
