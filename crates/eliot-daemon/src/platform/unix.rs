@@ -897,24 +897,27 @@ impl ProcessObserver {
         if !members_complete {
             snapshot.complete = false;
         }
+        snapshot.samples.extend(
+            members
+                .into_iter()
+                .map(|(pid, stat)| self.sample(pid, stat, "child", owner, now)),
+        );
+        // The refreshed root is part of the family too. Its identity and group
+        // must survive the same I/O read as those of its children.
         let mut current = std::collections::HashMap::new();
-        let mut activity_complete = sweep.complete && members_complete;
-        for (pid, stat) in members {
-            snapshot
-                .samples
-                .push(self.sample(pid, stat, "child", owner, now));
-            let identity = ProcessIdentity {
-                host_boot_id: self.root.host_boot_id.clone(),
-                pid,
-                start_time: stat.start_ticks,
-            };
-            let (Some(cpu_time_ns), Some((read_bytes, written_bytes))) =
-                (stat.cpu_time_ns, process_io_bytes(pid, stat))
+        let mut activity_complete = snapshot.complete;
+        for sample in &snapshot.samples {
+            let identity = &sample.record.identity;
+            let Some((cpu_time_ns, (read_bytes, written_bytes))) =
+                sample.cpu_time_ns.and_then(|cpu| {
+                    process_io_bytes(identity.pid, identity.start_time, self.group.pgid)
+                        .map(|io| (cpu, io))
+                })
             else {
                 activity_complete = false;
                 continue;
             };
-            current.insert(identity, (cpu_time_ns, read_bytes, written_bytes));
+            current.insert(identity.clone(), (cpu_time_ns, read_bytes, written_bytes));
         }
         if !self.group_is_current() {
             // The identity-bound leader is the authority for this PGID. A
@@ -1230,9 +1233,9 @@ pub(crate) fn process_start_unix_ms(start_ticks: u64) -> Option<i64> {
 /// reads bracket `/proc/<pid>/io` so PID reuse or exit races make coverage
 /// incomplete instead of looking like inactivity.
 #[cfg(target_os = "linux")]
-fn process_io_bytes(pid: u32, expected: LinuxProcessStat) -> Option<(u64, u64)> {
+fn process_io_bytes(pid: u32, start_ticks: u64, pgid: i32) -> Option<(u64, u64)> {
     let before = read_linux_process_stat(pid).ok()?;
-    if before.start_ticks != expected.start_ticks || before.pgid != expected.pgid {
+    if before.start_ticks != start_ticks || before.pgid != pgid {
         return None;
     }
     let contents = fs::read_to_string(format!("/proc/{pid}/io")).ok()?;
@@ -1246,7 +1249,7 @@ fn process_io_bytes(pid: u32, expected: LinuxProcessStat) -> Option<(u64, u64)> 
         }
     }
     let after = read_linux_process_stat(pid).ok()?;
-    if after.start_ticks != expected.start_ticks || after.pgid != expected.pgid {
+    if after.start_ticks != start_ticks || after.pgid != pgid {
         return None;
     }
     Some((read_bytes?, written_bytes?))
