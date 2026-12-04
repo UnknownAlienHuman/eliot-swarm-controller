@@ -1004,6 +1004,14 @@ pub struct CheckDefinition {
     pub artifact: String,
     #[serde(default)]
     pub exclusive: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence: Option<CheckEvidence>,
+}
+
+#[derive(schemars::JsonSchema, Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CheckEvidence {
+    CargoTests,
 }
 
 impl CheckDefinition {
