@@ -2016,7 +2016,6 @@ pub struct UnsettledCommandSummary {
 /// proves the native effect did not happen; it only means the Store has no
 /// recorded active turn for that generation.
 #[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct RunningTurnSummary {
     #[serde(deserialize_with = "required_text")]
     pub agent: String,
@@ -2055,7 +2054,6 @@ pub enum OwnedProcessKind {
 /// One live owned process that blocks drain, bounded by the drain report cap.
 /// An absent entry never proves no native effect occurred.
 #[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct OwnedProcessSummary {
     #[serde(deserialize_with = "required_text")]
     pub agent: String,
@@ -2083,7 +2081,6 @@ impl OwnedProcessSummary {
 /// whether `cmd resolve` can retire it (false for observe-only commands,
 /// which the Store refuses by design); `hint` is the bounded owner action.
 #[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct RetainedUnknownSummary {
     #[serde(deserialize_with = "required_text")]
     pub id: String,
@@ -2128,7 +2125,6 @@ impl RetainedUnknownSummary {
 /// under `retained_unresolved` instead of blocking: the receipt names each
 /// one with its resolvability and owner action.
 #[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct DrainReport {
     pub running_turns_count: usize,
     #[serde(deserialize_with = "objects")]
@@ -2290,7 +2286,6 @@ pub enum CloudMcpCustody {
 /// records them, normally on a failed or finished run, and stay absent while
 /// both children are still starting.
 #[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct CloudMcpStatus {
     pub public_url: String,
     pub health: CloudMcpHealth,
@@ -2323,7 +2318,6 @@ impl CloudMcpStatus {
 /// when `config.toml` could not be read: settings then read back absent while
 /// the SQLite page inventory remains available.
 #[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct RetentionView {
     pub events_days: Option<i64>,
     pub commands_days: Option<i64>,
@@ -2411,7 +2405,6 @@ impl RetentionView {
 }
 
 #[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct AutomaticCleanupView {
     pub policy: AutomaticCleanupPolicy,
     pub enabled: bool,
@@ -2430,7 +2423,6 @@ pub enum AutomaticCleanupPolicy {
 }
 
 #[derive(schemars::JsonSchema, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct AutomaticCleanupSweep {
     pub finished_at: i64,
     pub enabled: bool,
@@ -2447,7 +2439,6 @@ pub struct AutomaticCleanupSweep {
 }
 
 #[derive(schemars::JsonSchema, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct AutomaticCleanupBytes {
     #[serde(default)]
     pub planned: u64,
@@ -2471,7 +2462,6 @@ impl AutomaticCleanupBytes {
 /// dispatcher. The count shares the `daemon.status` liveness confirmation
 /// gate; the oldest age is measured from the same projection timestamp.
 #[derive(schemars::JsonSchema, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct CommandWithoutDispatcherStatus {
     pub count: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2499,7 +2489,6 @@ impl CommandWithoutDispatcherStatus {
 /// `bytes` is absent with a typed `error_code` when an exact total was not
 /// available; missing bucket directories report zero bytes.
 #[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct DiskUsageDirectory {
     pub bytes: Option<u64>,
     pub error_code: Option<String>,
@@ -2519,7 +2508,6 @@ impl DiskUsageDirectory {
 /// The decision count is unknown until a complete automatic cleanup sweep
 /// has supplied evidence or the latest sweep failed.
 #[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct DiskUsageView {
     pub artifacts: DiskUsageDirectory,
     pub worktrees: DiskUsageDirectory,
@@ -2560,7 +2548,6 @@ impl DiskUsageView {
 }
 
 #[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct DaemonHealthSummary {
     pub goals_without_progress: usize,
     /// Kept on the wire for clients whose status decoder requires this field.
@@ -2571,14 +2558,12 @@ pub struct DaemonHealthSummary {
 }
 
 #[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct DaemonSidebarResponse {
     pub owner_inbox: BTreeMap<super::OwnerInboxKind, usize>,
     pub profile_command_issues: Vec<super::ProfileCommandIssue>,
 }
 
 #[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct DaemonStatusResponse {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rpc_latency: Option<super::RpcLatencyReport>,
@@ -2649,7 +2634,6 @@ pub struct DaemonStatusResponse {
 /// Compile-time release identity and the exact executable observed at daemon
 /// startup. Missing values are reported as unavailable instead of inferred.
 #[derive(schemars::JsonSchema, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct DaemonBuildIdentity {
     pub version: String,
     #[serde(default)]
@@ -2884,7 +2868,6 @@ pub enum WorkerTaskHealth {
 /// message. `last_failure` is a bounded, redacted summary retained through recovery.
 /// `restart_count` counts scheduled restart attempts in this daemon run.
 #[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct WorkerTaskStatus {
     pub name: String,
     pub health: WorkerTaskHealth,

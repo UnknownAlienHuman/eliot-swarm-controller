@@ -59,6 +59,8 @@ eliot-client зависит из внутренних крейтов тольк�
 
 Открытие существующего data-dir проверяет владельца/права и читает daemon-info и owner token только для владельческого клиента. Создание приватного каталога, ACL, daemon lock, listener и проверка peer принадлежат демону. Общие безопасные операции чтения не дублируются: демон может использовать eliot-client, обратной зависимости нет.
 
+Daemon discovery advertises the major RPC protocol version. The client checks it before sending a request and declares its version in the authenticated envelope. The daemon checks that version before dispatch. Unversioned peers use protocol 1. Releases on the same major may add optional status fields. Required shape or semantic changes need a new major or an explicitly versioned method.
+
 CLI передаёт точный путь собственного исполняемого файла; desktop — путь swarm рядом со своим бинарником. Неявного поиска другого swarm через PATH нет. Запуск: `swarm --data-dir <каталог> daemon --foreground`, остановка: `swarm --data-dir <каталог> daemon stop`. Desktop ожидает готовность до deadline, закрытие окна не останавливает демон.
 
 Два клиента при первом запуске могут одновременно породить демон; эксклюзивная блокировка одного data-dir оставляет один живой процесс. Клиенты ждут его готовности и не захватывают серверную блокировку. Перезапуск из UI остаётся явной операцией stop → start; desktop не выполняет серверный цикл в своём процессе.
