@@ -3311,7 +3311,7 @@ mod runtime {
             && target.process_profile_id == accepted.process_profile_id
             && target.process_profile_rev.as_deref() == Some(accepted.process_profile_rev.as_str())
             && target.executable.as_ref() == Some(executable)
-            && crate::definitions::check_route_qualification(conn, qualification)?
+            && crate::definitions::check_task_route_qualification(conn, qualification)?
                 == RouteQualificationStatus::Qualified)
         {
             return Ok(false);
@@ -7185,7 +7185,7 @@ fn role_route_admission_blocker_on(
             "The selected role route changed before admission",
         )));
     };
-    if definitions::check_route_qualification(conn, qualification)?
+    if definitions::check_task_route_qualification(conn, qualification)?
         != RouteQualificationStatus::Qualified
     {
         return Ok(Some(manager_blocker(
