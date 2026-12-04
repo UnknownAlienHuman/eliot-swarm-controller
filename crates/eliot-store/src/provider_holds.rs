@@ -207,13 +207,14 @@ pub(super) fn task_route_hold_on(
     .map_err(sql_error!())
 }
 
-pub(super) fn is_task_probe_on(connection: &Connection, op: &str) -> Result<bool> {
+pub(super) fn task_probe_scope_on(connection: &Connection, op: &str) -> Result<Option<String>> {
     connection
         .query_row(
-            "SELECT EXISTS(SELECT 1 FROM provider_holds WHERE task_probe_op=?1)",
+            "SELECT scope FROM provider_holds WHERE task_probe_op=?1",
             [op],
             |row| row.get(0),
         )
+        .optional()
         .map_err(sql_error!())
 }
 
@@ -492,17 +493,11 @@ fn settle_task_provider_probe_tx(
 
 pub(super) fn settle_absent_task_probe_tx(
     tx: &Transaction<'_>,
+    hold: &str,
     scope: &core::CommandScope,
     now: i64,
 ) -> Result<core::Event> {
-    let hold: String = tx
-        .query_row(
-            "SELECT scope FROM provider_holds WHERE task_probe_op=?1",
-            [&scope.op_id],
-            |row| row.get(0),
-        )
-        .map_err(sql_error!())?;
-    reschedule_task_probe_tx(tx, &hold, scope, false, &task_probe_policy(tx)?, now)
+    reschedule_task_probe_tx(tx, hold, scope, false, &task_probe_policy(tx)?, now)
 }
 
 fn reschedule_task_probe_tx(
@@ -687,7 +682,8 @@ pub(super) fn activate_task_provider_wait_tx(
         .query_row(
             "SELECT t.provider_wait_scope,a.route_binding_json
              FROM tasks t JOIN task_attempts a ON a.attempt_id=t.current_attempt_id
-             WHERE t.id=?1 AND t.status='held' AND t.held_reason='provider'",
+             WHERE t.id=?1 AND t.status='held' AND t.held_reason='provider'
+               AND t.provider_wait_scope IS NOT NULL",
             [task],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )

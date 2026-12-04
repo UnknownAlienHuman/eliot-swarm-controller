@@ -1332,13 +1332,13 @@ mod runtime {
                     row.get::<_, i64>(8)?,
                     row.get::<_, String>(9)?,
                     row.get::<_, String>(10)?,
-                    row.get::<_, String>(11)?,
-                    row.get::<_, i64>(12)?,
+                    row.get::<_, i64>(11)?,
+                    row.get::<_, String>(12)?,
                     row.get::<_, String>(13)?,
-                    row.get::<_, String>(14)?,
-                    row.get::<_, Option<String>>(15)?,
-                    row.get::<_, bool>(16)?,
-                    row.get::<_, String>(17)?,
+                    row.get::<_, Option<String>>(14)?,
+                    row.get::<_, bool>(15)?,
+                    row.get::<_, String>(16)?,
+                    row.get::<_, Option<String>>(17)?,
                     row.get::<_, Option<String>>(18)?,
                     row.get::<_, Option<String>>(19)?,
                     row.get::<_, Option<String>>(20)?,
@@ -1351,11 +1351,10 @@ mod runtime {
                     row.get::<_, Option<String>>(27)?,
                     row.get::<_, Option<String>>(28)?,
                     row.get::<_, Option<String>>(29)?,
-                    row.get::<_, Option<String>>(30)?,
-                    row.get::<_, Option<i64>>(31)?,
-                    row.get::<_, Option<String>>(32)?,
-                    row.get::<_, bool>(33)?,
-                    row.get::<_, Option<String>>(34)?,
+                    row.get::<_, Option<i64>>(30)?,
+                    row.get::<_, Option<String>>(31)?,
+                    row.get::<_, bool>(32)?,
+                    row.get::<_, Option<String>>(33)?,
                 ))
             },
         )
@@ -1372,7 +1371,6 @@ mod runtime {
             n,
             authorized_rev,
             status,
-            _budget_charge,
             native_work,
             deadline_ms,
             route_binding_json,
@@ -2635,7 +2633,7 @@ mod runtime {
             if current_start_absent
                 && intent.process_identity.is_none()
                 && intent.initial_turn_state.is_none()
-                && provider_holds::is_task_probe_on(tx, &scope.op_id)?
+                && let Some(hold) = provider_holds::task_probe_scope_on(tx, &scope.op_id)?
             {
                 let state = load_task_execution_state_on(tx, &scope.task)?;
                 if state.status == TaskStatus::Running {
@@ -2643,6 +2641,7 @@ mod runtime {
                         &state,
                         &TaskExecutionEvent::ProviderTrialRefused { scope: scope.clone() },
                     )?;
+                    super::super::tasks::set_provider_wait_tx(tx, &scope.task, Some(&hold))?;
                     let mut events = persist_task_execution_transition_tx(tx, &parked, None, now)?;
                     tx.execute(
                         "UPDATE task_attempt_custody SET stop_proof_json=?4,updated_at=?5
@@ -2654,7 +2653,7 @@ mod runtime {
                         "UPDATE task_runtime_intents SET state='refused',updated_at=?2 WHERE op_id=?1",
                         params![scope.op_id, now],
                     ).map_err(sql_error!())?;
-                    events.push(provider_holds::settle_absent_task_probe_tx(tx, scope, now)?);
+                    events.push(provider_holds::settle_absent_task_probe_tx(tx, &hold, scope, now)?);
                     return Ok(Change { value: true, events });
                 }
             }
@@ -3296,12 +3295,13 @@ mod runtime {
             } else {
                 NativeWorkEvidence::Unknown
             };
-            let trial_pending = provider_holds::is_task_probe_on(tx, &start.op_id)?;
-            if trial_pending && stopping.status == TaskStatus::Running {
+            let trial_hold = provider_holds::task_probe_scope_on(tx, &start.op_id)?;
+            if let Some(hold) = trial_hold.as_deref() && stopping.status == TaskStatus::Running {
                 let held = reduce_task_execution(&stopping, &TaskExecutionEvent::ProviderHold {
                     scope: CommandScope { rev: stopping.rev, ..stop_scope.clone() },
                     stop_op_id: stop_scope.op_id.clone(),
                 })?;
+                super::super::tasks::set_provider_wait_tx(tx, &start.task, Some(hold))?;
                 events.extend(persist_task_execution_transition_tx(tx, &held, None, now)?);
                 stopping = held.state;
             }
@@ -3309,7 +3309,7 @@ mod runtime {
                 && intent.attempt.role.matches_task(stopping.status, stopping.held_reason.as_deref())
                 && now < intent.attempt.deadline_ms
                 && require_task_manager_authority(tx, &start.task, &start.attempt_id).is_ok();
-            let retry = !trial_pending && intent.native_scope.is_some() && intent.native_ref.is_some()
+            let retry = trial_hold.is_none() && intent.native_scope.is_some() && intent.native_ref.is_some()
                 && (stopping.status == TaskStatus::Running
                     || (stopping.status == TaskStatus::Claimed && now < intent.attempt.deadline_ms)
                     || retry_manager);
@@ -5924,8 +5924,8 @@ impl Store {
         let waiting: bool = self
             .connection
             .query_row(
-                "SELECT EXISTS(SELECT 1 FROM tasks WHERE provider_wait_scope IS NOT NULL
-               AND status='held') OR EXISTS(SELECT 1 FROM provider_holds WHERE task_probe_op IS NOT NULL)",
+                "SELECT EXISTS(SELECT 1 FROM tasks WHERE status='held' AND held_reason='provider')
+                   OR EXISTS(SELECT 1 FROM provider_holds WHERE task_probe_op IS NOT NULL)",
                 [],
                 |row| row.get(0),
             )
@@ -5994,17 +5994,20 @@ impl Store {
                 provider_holds::record_task_provider_cursor_tx(tx, *seq)?;
             }
             provider_holds::refresh_unknown_task_probes_tx(tx)?;
-            if available == 0 {
-                return Ok(events);
-            }
             let tasks = {
                 let mut stmt = tx
                     .prepare_cached(
-                        "SELECT t.id,h.scope FROM tasks t
-                     JOIN task_attempts a ON a.attempt_id=t.current_attempt_id
+                        "SELECT t.id,h.scope,CASE WHEN h.scope IS NULL THEN a.route_binding_json END,
+                            CASE WHEN h.scope IS NULL THEN (
+                              SELECT probe.scope FROM provider_holds probe
+                              JOIN task_runtime_intents i ON i.op_id=probe.task_probe_op
+                              WHERE i.task_id=t.id AND i.gen=t.gen AND i.attempt_id=a.attempt_id
+                              ORDER BY probe.scope LIMIT 1) END
+                     FROM tasks t JOIN task_attempts a ON a.attempt_id=t.current_attempt_id
+                        AND a.task_id=t.id AND a.gen=t.gen AND a.authorized_rev=t.rev AND a.role='executor'
                      LEFT JOIN provider_holds h ON h.scope=t.provider_wait_scope
                      WHERE t.status='held' AND t.held_reason='provider'
-                       AND t.provider_wait_scope IS NOT NULL AND a.status='parked'
+                       AND a.status='parked'
                        AND (h.scope IS NULL OR (h.task_only=1
                          AND h.next_probe_at<=?1 AND h.task_probe_op IS NULL
                          AND h.state='held' AND h.probe_outcome_unknown=0))
@@ -6013,15 +6016,30 @@ impl Store {
                     .map_err(sql_error!())?;
                 stmt.query_map(
                     params![now, crate::PROVIDER_PROBE_BATCH_LIMIT as i64],
-                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?)),
+                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?,
+                              row.get::<_, Option<String>>(2)?, row.get::<_, Option<String>>(3)?)),
                 )
                 .map_err(sql_error!())?
                 .collect::<rusqlite::Result<Vec<_>>>()
                 .map_err(sql_error!())?
             };
             let mut selected = std::collections::HashSet::new();
-            for (task, hold) in tasks {
-                if hold
+            for (task, hold, unlinked_route, pending_probe) in tasks {
+                if let Some(raw) = unlinked_route {
+                    let active_hold = match pending_probe {
+                        Some(scope) => Some(scope),
+                        None => provider_holds::task_route_hold_on(
+                            tx, &runtime::decode_runtime_json(&raw)?, None,
+                        )?.map(|(scope, _)| scope),
+                    };
+                    if let Some(scope) = active_hold {
+                        super::tasks::set_provider_wait_tx(tx, &task, Some(&scope))?;
+                        events.push(insert_daemon_event(tx, now, "task.provider_wait_relinked", "task", None, None,
+                            json!({"task_id":task,"hold_scope":scope}))?);
+                        continue;
+                    }
+                }
+                if available == 0 || hold
                     .as_ref()
                     .is_some_and(|scope| selected.contains(scope) || selected.len() >= available)
                 {
@@ -6126,6 +6144,7 @@ pub(super) fn continue_task_provider_tx(
         },
     )?;
     let mut events = admission_gate::supersede_provider_gate_tx(tx, task, now)?;
+    super::tasks::set_provider_wait_tx(tx, task, probe_hold)?;
     events.extend(persist_task_execution_transition_tx(
         tx,
         &transition,
@@ -6134,8 +6153,6 @@ pub(super) fn continue_task_provider_tx(
     )?);
     if let Some(hold) = probe_hold {
         super::provider_holds::reserve_task_probe_tx(tx, hold, &scope, now)?;
-    } else {
-        super::tasks::set_provider_wait_tx(tx, task, None)?;
     }
     // The terminal receipt that led to the Hold remains committed in events.
     // Reset only the dispatch slot on this reaped endpoint.
