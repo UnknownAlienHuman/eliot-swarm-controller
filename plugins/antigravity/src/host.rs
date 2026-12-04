@@ -448,11 +448,9 @@ impl Plugin {
             "runtime.start_readback" => self
                 .runtime_start_readback(&request.params)
                 .map(DispatchOutcome::Immediate),
-            "quota.read" => Ok(DispatchOutcome::Immediate(json!({
-                "status":"unsupported",
-                "note":"Antigravity has no verified read-only quota path",
-                "details":{},
-            }))),
+            "quota.read" => crate::install::quota_read(&request.params)
+                .await
+                .map(DispatchOutcome::Immediate),
             "profile.store" => Err(Error::new(
                 ErrorCode::Unsupported,
                 "Antigravity exposes no verified metadata-only native-store readback",
@@ -832,7 +830,9 @@ impl Plugin {
                 if let Some((journal, daemon)) = runtime_binding {
                     session.bind_agent_journal(journal, daemon).await;
                 }
-                let result = session.start(&plan, peer, &credential).await;
+                let result = session
+                    .start(&plan, peer, &credential, params.owner_rules.as_deref())
+                    .await;
                 match result {
                     Err(error) if error.code == ErrorCode::NativeModelUnavailable => {
                         if session.terminate(true).await.is_ok() {
@@ -979,7 +979,12 @@ impl Plugin {
         let task = self.task.as_mut().expect("Task Runtime was installed");
         let result = task
             .session
-            .start(&plan, peer, &params.task_credential)
+            .start(
+                &plan,
+                peer,
+                &params.task_credential,
+                agent_params.owner_rules.as_deref(),
+            )
             .await?;
         let native_scope = result
             .get("native_scope")

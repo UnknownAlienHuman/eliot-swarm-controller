@@ -224,7 +224,7 @@ impl Store {
                 .connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(sql_error!())?;
-            if let (Some(agent_num), Some(generation)) = (agent_num, generation) {
+            let current = if let (Some(agent_num), Some(generation)) = (agent_num, generation) {
                 let current = load_agent_by_num(&tx, agent_num)?.ok_or_else(|| {
                     Error::new(ErrorCode::NotFound, "Swarm MCP Agent was not found")
                 })?;
@@ -234,7 +234,10 @@ impl Store {
                         "Swarm MCP completion does not match a live Agent generation",
                     ));
                 }
-            }
+                Some(current)
+            } else {
+                None
+            };
 
             let start_id = call_native_id(call_id, "started");
             let Some((kind, started)) =
@@ -295,6 +298,17 @@ impl Store {
                 &completed,
                 now,
             )?;
+            if status == SwarmMcpToolStatus::Completed
+                && let Some(mut agent) = current
+                && let Some(effective) = agent.effective.as_mut()
+                && effective["swarm_mcp_offered"] == Value::Bool(true)
+                && effective["mcp_servers"].is_null()
+            {
+                // The authenticated call proves this connection for this
+                // generation. Other native servers remain unobserved.
+                effective["mcp_servers"] = json!([{"name":"eliot-swarm", "status":"connected"}]);
+                update_agent_projection(&tx, &agent)?;
+            }
             commit_transaction(tx, &self.write_faulted).map(|()| vec![event])
         })();
         self.fault_on_persistence_error(&result);

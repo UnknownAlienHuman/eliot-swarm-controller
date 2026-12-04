@@ -30,10 +30,12 @@
 - Both scopes use the accepted workflow daemon-loss limit. Reattachment within the limit preserves the original Runtime. Expiry records the deadline in its original journal and ends its owned native process family.
 - A Command Guard refusal on an authenticated permission request answers the exact native request with a one-time rejection or cancellation. The approval closes after delivery, and uncertain writes remain fenced.
 - The installed-version self-check uses the declared native read-only mode and keeps interactive permission checks enabled. It can select an explicitly configured Gemini 4 Hydrogen Low profile for the unattended scenario.
-- ACP `session/new` and `session/load` receive the scoped Swarm MCP entry for the AgentGeneration or TaskAttempt. The readiness field `swarm_mcp_offered` records that offer. ACP v1 supplies no connected-server inventory, so `mcp_servers` stays null and `mcp_servers_verified` stays false. A successful Swarm tool call with the expected scope proves the connection. Agent approvals keep their existing path. The adapter refuses interactive Task permission requests without Task approval.
-- Stop hook переводит нативное решение continue в общий ответ «block»; иное решение разрешает завершение хода. Сообщение и счёт блокировок формирует [hooks.md](../hooks.md).
+- A fresh ACP connection uses negotiated `session/resume` for an exact retained session, with `session/load` for agents that only advertise loading. An unresolved dispatched restore retains the original operation.
+- Minimal MCP mode disables Antigravity's default customizations. When Antigravity advertises system prompt append, ACP session setup sends frozen Swarm owner rules through that extension. Antigravity continues to own its native sign-in.
+- ACP receives the scoped Swarm MCP entry for the AgentGeneration or TaskAttempt. The readiness field `swarm_mcp_offered` records that offer. ACP v1 supplies no connected-server inventory. In the Agent view, a completed authenticated Swarm tool call on an exact generation and turn records the observed `eliot-swarm` connection. `mcp_servers_verified` stays false because the full inventory is unknown. Agent approvals keep their existing path. The adapter refuses interactive Task permission requests without Task approval.
+- The Stop hook supplies terminal observation. Task Stop-hook continuation decisions are unavailable on this route until callbacks can be bound to a distinct invocation as required by [hooks.md](../hooks.md).
 - Документация не описывает onFailure для hooks. До проверки конкретной версии адаптер не рассчитывает на fail-closed реакцию; все обязательные запреты выполняются действиями демона и интегратора.
-- Ошибка квоты, представленная лишь текстом «Individual quota reached», завершает нативный ход как Failure. В данных `turn.completed` записывается `provider_hint = {kind: "quota_exhausted", retry_after_ms?, source: "text_warning"}`. Задержка берётся из нативного `reset_delay_ms`; при её отсутствии поле опускается. Hint предназначен для диагностики в событии/журнале: роутер его не читает, ProviderRestriction и квотный Hold из него не создаются. Существующая обычная ошибка хода остаётся видна владельцу; её нельзя маркировать как требующее Hold провайдерское уведомление. Структурированный ответ с HTTP/RPC code и retry_after идёт в общую классификацию routing. При подключении этого пути на этапе 12 убрать временный `clear_retired_text_quota_holds` и его startup/maintenance callers, чтобы новые структурные Hold не попадали под очистку старых текстовых предупреждений.
+- The native CLI route reads structured quota windows from bounded `agy usage --json` output. The response includes supported Gemini and Claude windows. Command text and invocation telemetry are discarded. Exact text-only individual and third-party quota warnings fail the turn and retain a diagnostic provider hint. Only structured provider evidence enters routing and hold policy.
 - Failure не запускает общий повтор исходного SEND или provider-switch. Сохраняются явные event rules с self/depth/rate ограничениями и фоновое уведомление о завершившемся процессе: не более одного wake на turn, новый wake требует собственного tool.started и отсутствия более нового хода/stop/interrupt. Это отдельные действия существующих владельцев, не квотный cooldown или гарантия отсутствия любых пользовательских повторов.
 
 ## Инварианты, пределы и отказы
@@ -41,7 +43,7 @@
 - Пределы кадров и progress-stall contract заданы [runtime.md](../runtime.md); адаптер не расширяет их.
 - Неизвестный hook event, ошибка API или незаявленная capability дают явный unsupported/permanent error, а не тихое продолжение как successful delivery.
 - При потерянном ответе на отправку или отмену effect = unknown до сверки; вторая сессия не запускается автоматически.
-- Ключи входа и данные квоты не читаются адаптером; см. [security.md](../security.md).
+- The CLI owns authentication. Swarm receives a structured quota response from the CLI without accessing its credential storage. See [security.md](../security.md).
 
 ## Внешние факты и проверка
 
@@ -53,11 +55,11 @@
 
 - Doctor сверяет закреплённую версию и успешный запуск agy acp до первого claim.
 - На настоящем CLI проверены create/prompt/cancel/resume, hook response, таймаут и общий результат error mapping.
-- Оба пути завершения текстовой квоты дают Failure и один и тот же диагностический provider_hint; Hold возникает лишь из структурного сигнала. При переходе с прежней реализации до запуска очереди снимаются только доказанно принадлежащие Antigravity квотные Hold без retry_after и неразрешённой пробы; очистка имеет durable receipt. После разрешения старой пробы maintenance повторяет ту же очистку; остальные ограничения сохраняются.
+- Both text-only quota paths produce Failure with the same diagnostic provider hint. Quota readback identifies the current native credential route and reads a bounded, structured window response.
 - При ошибке hook mandatory stop всё равно обеспечен revoke/interrupt/Store, а не hook-ответом.
 
 **Зависит от.** [README.md](README.md), [acp.md](acp.md), [runtime.md](../runtime.md), [hooks.md](../hooks.md), [routing.md](../routing.md), [security.md](../security.md).
 
 **Этап.** [Этап 12: вторая волна и эксплуатация](../../backlog.md#этап-12-вторая-волна-и-эксплуатация).
 
-**Донор:** проверить профиль запуска, timeout границу и удалить чтение квоты из текущей адаптации: plugins/antigravity/src/{profile.rs,host.rs,quota.rs}; историческая квота читала Windows Credential Manager, она не входит в целевой контракт.
+**Донор:** профиль запуска и границы timeout в `plugins/antigravity/src/{profile.rs,host.rs}`.

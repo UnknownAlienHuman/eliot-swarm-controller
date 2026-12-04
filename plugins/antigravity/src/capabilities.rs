@@ -2,14 +2,14 @@
 
 use eliot_core::api::harness::{
     AdhocLaunchDefaults, AdhocModel, AdhocPermissions, LegacyPreWriteRefusal, NativeAccessBounds,
-    NativeRoute, ProfileCapabilities, ProfileFieldDeclaration,
+    NativeQuotaReadback, NativeRoute, ProfileCapabilities, ProfileFieldDeclaration,
 };
 use eliot_core::api::native_profile::NativeSubagentsPolicy;
 use eliot_core::api::{
     ConfigureSessionMode, HarnessCapabilities, OwnerRulesDeliveryMethod, TaskRouteCapability,
 };
 use eliot_core::{CommandVerb, InjectPoint, McpPolicy};
-use eliot_plugin::capabilities::adhoc_launch;
+use eliot_plugin::capabilities::{adhoc_launch, quota_readback};
 use serde_json::Value;
 
 pub(crate) const CANCEL_TURN_REFUSAL: &str = "cancel does not match a healthy exact native turn";
@@ -80,7 +80,14 @@ pub fn declaration() -> HarnessCapabilities {
                 "Antigravity profile selects external auth; native keyring quota would describe another route",
             )
         }),
-        retired_text_quota_holds: true,
+        quota_readback: Some(NativeQuotaReadback {
+            method: "usage --json",
+            ..quota_readback(
+                crate::install::quota_evidence,
+                crate::install::quota_usage_windows,
+                |_| "Antigravity native CLI quota",
+            )
+        }),
         adhoc_launch: Some(AdhocLaunchDefaults {
             model: AdhocModel::Explicit,
             ..adhoc_launch(
@@ -105,7 +112,7 @@ pub fn declaration() -> HarnessCapabilities {
             disabled_key: "disabled",
             http_keys: &["serverUrl", "url", "httpUrl"],
         }),
-        owner_rules_delivery: OwnerRulesDeliveryMethod::FirstInput,
+        owner_rules_delivery: OwnerRulesDeliveryMethod::AntigravitySystemPromptAppend,
         user_instruction_files: crate::instructions::USER_FILES,
         reader_executable_discovery: true,
         resume_config: true,

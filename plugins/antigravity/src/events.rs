@@ -71,9 +71,15 @@ const NATIVE_TRIGGER: &str = "PreInvocation";
 fn quota_warning_hint(text: &str) -> Option<Value> {
     let text = text.trim();
     let text = text.strip_prefix("⚠ ").unwrap_or(text);
-    let suffix = text.strip_prefix(
-        "Individual quota reached. Please upgrade your subscription to increase your limits.",
-    )?;
+    let suffix = text
+        .strip_prefix(
+            "Individual quota reached. Please upgrade your subscription to increase your limits.",
+        )
+        .or_else(|| {
+            text.strip_prefix(
+                "Third-party quota reached. Please switch to Gemini models or upgrade your subscription to increase your limits.",
+            )
+        })?;
     let mut hint = json!({
         "kind": "quota_exhausted",
         "source": "text_warning",
