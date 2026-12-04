@@ -55,7 +55,7 @@ pub struct TaskRemoteRuntime {
     pub repository_owner: String,
     pub repository_name: String,
     pub repository_id: u64,
-    pub credential_locator: String,
+    pub forge_binding: String,
     pub account_id: String,
     pub launch_marker: String,
     pub task_id: Option<String>,
@@ -82,7 +82,7 @@ pub struct TaskRemoteImportBinding {
 
 impl Store {
     /// Commits the original scoped start as sending before the provider POST.
-    /// The repo, provider, credential selector and LaunchMarker are immutable.
+    /// The repo, forge configuration binding and LaunchMarker are immutable.
     #[allow(
         clippy::too_many_arguments,
         reason = "The arguments are the frozen remote start authority."
@@ -94,7 +94,7 @@ impl Store {
         repository_owner: &str,
         repository_name: &str,
         repository_id: u64,
-        credential_locator: &str,
+        forge_binding: &str,
         launch_marker: &str,
         now: i64,
     ) -> Result<bool> {
@@ -102,7 +102,17 @@ impl Store {
         validate_remote_text(vendor, 96, "provider")?;
         validate_remote_text(repository_owner, 100, "repository owner")?;
         validate_remote_text(repository_name, 100, "repository name")?;
-        validate_remote_text(credential_locator, 512, "credential locator")?;
+        validate_remote_text(forge_binding, 128, "forge binding")?;
+        if forge_binding.len() != 64
+            || !forge_binding
+                .bytes()
+                .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+        {
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "invalid forge configuration binding",
+            ));
+        }
         if repository_id == 0 || repository_id > i64::MAX as u64 {
             return Err(Error::new(
                 ErrorCode::Invalid,
@@ -144,11 +154,11 @@ impl Store {
             db!(tx.execute(
                 "INSERT INTO task_remote_runtimes
                    (op_id,swarm_task_id,rev,gen,attempt_id,scope_json,vendor,repository_owner,
-                    repository_name,repository_id,credential_locator,account_id,launch_marker,
+                    repository_name,repository_id,forge_binding,account_id,launch_marker,
                     state_class,next_poll_at_ms,created_at_ms,updated_at_ms)
                  VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,'unknown',?14,?15,?15)",
                 params![scope.op_id,scope.task,scope.rev,scope.r#gen,scope.attempt_id,encode_json(scope)?,
-                vendor,repository_owner,repository_name,repository_id as i64,credential_locator,
+                vendor,repository_owner,repository_name,repository_id as i64,forge_binding,
                     intent.attempt.route_binding.account_id,launch_marker,now,now],
             ));
             insert_daemon_event(tx,now,"task.remote_start_sending","task",None,None,
@@ -621,7 +631,7 @@ pub(crate) fn load_remote_runtime_on(
     let row = conn
         .query_row(
             "SELECT scope_json,vendor,repository_owner,repository_name,repository_id,
-            credential_locator,account_id,launch_marker,task_id,session_id,poll_cursor,
+            forge_binding,account_id,launch_marker,task_id,session_id,poll_cursor,
             last_observation,provider_state,state_class,orphan,orphan_reason,terminal_id,
             next_poll_at_ms,result_branch,result_oid,updated_at_ms
          FROM task_remote_runtimes WHERE op_id=?1 AND swarm_task_id=?2 AND rev=?3 AND gen=?4
@@ -675,7 +685,7 @@ pub(crate) fn load_remote_runtime_on(
                     "Remote repository identity is invalid",
                 )
             })?,
-            credential_locator: row.5,
+            forge_binding: row.5,
             account_id: row.6,
             launch_marker: row.7,
             task_id: row.8,

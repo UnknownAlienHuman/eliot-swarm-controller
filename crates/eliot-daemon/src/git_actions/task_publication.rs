@@ -338,29 +338,21 @@ pub(crate) async fn fetch_cloud_result_branch(
     Ok(tip)
 }
 
-/// Read the configured repository policy before authorizing a cloud create.
-pub(crate) async fn qualify_cloud_policy(
+/// Resolve the approved local GitHub user and repository for a Copilot Attempt.
+pub(crate) fn cloud_forge_binding(
     registration: &ProjectRegistrationView,
-    root: &Path,
-    repository_id: u64,
-    policy: Arc<SecretPolicy>,
-    shutdown: watch::Receiver<bool>,
-) -> Result<ProjectGitHubCliView> {
+) -> Result<eliot_core::api::HardenedGitHubBinding> {
     let publication = registration
         .git
         .as_ref()
         .and_then(|git| git.publication.as_ref())
         .ok_or_else(missing_target)?;
-    let hardened = publication
-        .hardened
-        .as_ref()
-        .filter(|policy| policy.repository_id == repository_id)
-        .ok_or_else(|| {
-            hardened::refuse(
-                "policy",
-                "Cloud execution requires a hardened policy for the same repository",
-            )
-        })?;
+    let hardened = publication.hardened.as_ref().ok_or_else(|| {
+        hardened::refuse(
+            "policy",
+            "Cloud execution requires an approved hardened repository policy",
+        )
+    })?;
     let cli = publication.github_cli.as_ref().ok_or_else(missing_target)?;
     verify_github_integration(
         cli,
@@ -374,12 +366,30 @@ pub(crate) async fn qualify_cloud_policy(
             "Cloud execution requires approved main publication",
         ));
     }
+    if hardened.app.is_some() {
+        return Err(hardened::refuse(
+            "actor",
+            "Copilot requires the approved GitHub CLI user login",
+        ));
+    }
     let binding = eliot_core::api::HardenedGitHubBinding {
         policy: hardened.clone(),
         cli: cli.clone(),
     };
-    hardened::qualify(&binding, root, policy, shutdown).await?;
-    Ok(cli.clone())
+    binding.validate()?;
+    Ok(binding)
+}
+
+/// Read the configured repository policy before authorizing a cloud create.
+pub(crate) async fn qualify_cloud_policy(
+    binding: &eliot_core::api::HardenedGitHubBinding,
+    root: &Path,
+    policy: Arc<SecretPolicy>,
+    shutdown: watch::Receiver<bool>,
+) -> Result<()> {
+    hardened::qualify(binding, root, policy, shutdown)
+        .await
+        .map(|_| ())
 }
 
 /// Fetch the approved publication base into the registered repository's object
@@ -1279,13 +1289,7 @@ fn build_gh_command(gh: &ProjectGitHubCliView, args: &[&str], workspace: &str) -
     let mut command = local_process_command(&gh.program)?;
     command
         .current_dir(workspace)
-        .env("GH_CONFIG_DIR", &gh.config_dir)
-        .env("GH_HOST", &gh.host)
-        .env("GH_PROMPT_DISABLED", "1")
-        .env("GH_NO_UPDATE_NOTIFIER", "1")
-        .env("GH_PAGER", "")
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .envs(gh.native_login_environment())
         .args(args);
     Ok(command)
 }

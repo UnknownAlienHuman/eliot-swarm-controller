@@ -483,8 +483,8 @@ impl Router {
                     route.model,
                     route.account,
                 ]))?),
-                // Project CloudCopilot SecretRef applicability is checked at
-                // Task admission, where the registered Project is available.
+                // The Project's approved GitHub CLI and user binding are
+                // checked at Task admission, where the Project is available.
                 credential_selector: Some(CredentialRouteSelector {
                     identity: qualification_metadata_digest(&json!([
                         "github-copilot-agent-tasks",

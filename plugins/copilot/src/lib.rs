@@ -21,12 +21,9 @@ const MAX_TASK_DETAILS: usize = 150;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const READBACK_TIMEOUT: Duration = Duration::from_secs(90);
 const RESPONSE_TIMEOUT: Duration = Duration::from_secs(120);
-const PROVIDER_TOKEN_ENV: &str = "ELIOT_COPILOT_PROVIDER_TOKEN";
-const GH_PROGRAM_ENV: &str = "ELIOT_COPILOT_GH_PROGRAM";
 
 struct ProviderAuth {
-    token: String,
-    gh_path: std::path::PathBuf,
+    github_cli: eliot_core::api::ProjectGitHubCliView,
 }
 
 pub async fn run() -> Result<()> {
@@ -67,21 +64,12 @@ async fn dispatch(request: &RpcRequest, provider_auth: &mut Option<ProviderAuth>
                     "Copilot plugin requires eliot-plugin/1",
                 ));
             }
-            let token = std::env::var(PROVIDER_TOKEN_ENV)
-                .ok()
-                .filter(|value| {
-                    !value.trim().is_empty()
-                        && value.len() <= 8_192
-                        && !value.chars().any(char::is_control)
-                })
-                .ok_or_else(|| {
-                    Error::new(
-                        ErrorCode::NotAllowed,
-                        "Copilot provider SecretRef is unavailable",
-                    )
-                })?;
-            let gh_path = resolve_gh_path()?;
-            *provider_auth = Some(ProviderAuth { token, gh_path });
+            let github_cli: eliot_core::api::ProjectGitHubCliView = decode(
+                &request.params["github_cli"],
+                "Invalid Owner-selected GitHub CLI",
+            )?;
+            validate_github_cli(&github_cli)?;
+            *provider_auth = Some(ProviderAuth { github_cli });
             Ok(json!({
                 "protocol": "eliot-plugin/1",
                 "name": "copilot",
@@ -112,7 +100,7 @@ async fn dispatch(request: &RpcRequest, provider_auth: &mut Option<ProviderAuth>
                     "webhook": {"implemented":false,"qualified":false},
                     "max_session_min": null
                 },
-                "credential": "explicit provider SecretRef passed only to GitHub CLI child",
+                "credential": "Owner-selected GitHub CLI native login in isolated forge child",
                 "required_repository_permission": "Agent tasks read/write"
             }))
         }
@@ -121,13 +109,10 @@ async fn dispatch(request: &RpcRequest, provider_auth: &mut Option<ProviderAuth>
             let params: StartRequest = decode(&request.params, "Invalid Copilot start")?;
             params.validate()?;
             let marker = params.marker();
-            if verify_repository(provider_auth, &params.binding)
-                .await
-                .is_err()
-            {
+            if let Err(error) = verify_repository(provider_auth, &params.binding).await {
                 return Ok(scoped_result(
                     &params.binding.scope,
-                    json!({"state":"refused","marker":marker,"reason":"repository binding or default branch check failed"}),
+                    json!({"state":"refused","marker":marker,"reason":error.message}),
                 ));
             }
             match start_once(provider_auth, &params.binding, &params.prompt, &marker).await {
@@ -198,9 +183,10 @@ async fn dispatch(request: &RpcRequest, provider_auth: &mut Option<ProviderAuth>
             }
         }
         "cloud.cancel" => {
-            require_initialized(provider_auth)?;
+            let provider_auth = require_initialized(provider_auth)?;
             let params: BoundRequest = decode(&request.params, "Invalid Copilot cancel")?;
             params.validate()?;
+            params.validate_cli(provider_auth)?;
             Ok(scoped_result(
                 &params.scope,
                 json!({"state":"unsupported","reason":"GitHub Agent Tasks exposes no cancellation endpoint; keep the remote slot reserved until terminal readback"}),
@@ -239,6 +225,7 @@ struct BoundRequest {
     owner: String,
     repo: String,
     repository_id: u64,
+    actor_id: u64,
 }
 
 impl BoundRequest {
@@ -247,8 +234,21 @@ impl BoundRequest {
         validate_repo_part(&self.owner)?;
         validate_repo_part(&self.repo)?;
         validate_role(&self.role)?;
-        if self.repository_id == 0 {
+        if self.repository_id == 0 || self.actor_id == 0 {
             return Err(Error::new(ErrorCode::Invalid, "invalid repository binding"));
+        }
+        Ok(())
+    }
+
+    fn validate_cli(&self, auth: &ProviderAuth) -> Result<()> {
+        let mut parts = auth.github_cli.repository.split('/');
+        let owner = parts.next().unwrap_or_default();
+        let repo = parts.next().unwrap_or_default();
+        if !owner.eq_ignore_ascii_case(&self.owner) || !repo.eq_ignore_ascii_case(&self.repo) {
+            return Err(Error::new(
+                ErrorCode::ScopeConflict,
+                "Copilot request differs from the Owner-selected GitHub repository",
+            ));
         }
         Ok(())
     }
@@ -379,6 +379,14 @@ async fn start_once(
 }
 
 async fn verify_repository(auth: &ProviderAuth, binding: &BoundRequest) -> Result<()> {
+    binding.validate_cli(auth)?;
+    let user = gh_api(auth, "GET", "user", None).await?;
+    if user["id"].as_u64() != Some(binding.actor_id) {
+        return Err(Error::new(
+            ErrorCode::NotAllowed,
+            "GitHub CLI native login differs from the Owner-approved publication actor",
+        ));
+    }
     let repo = gh_api(auth, "GET", &binding.repo_path(), None).await?;
     let expected = format!("{}/{}", binding.owner, binding.repo);
     if repo["id"].as_u64() != Some(binding.repository_id)
@@ -391,16 +399,12 @@ async fn verify_repository(auth: &ProviderAuth, binding: &BoundRequest) -> Resul
             "GitHub repository binding changed",
         ));
     }
-    if repo["private"].as_bool() != Some(true) {
+    if repo["default_branch"].as_str() != Some(auth.github_cli.base_ref.as_str())
+        || auth.github_cli.base_ref != "main"
+    {
         return Err(Error::new(
             ErrorCode::NotAllowed,
-            "qualification repository must be private",
-        ));
-    }
-    if repo["default_branch"].as_str() != Some("main") {
-        return Err(Error::new(
-            ErrorCode::NotAllowed,
-            "qualification repository default branch must be main",
+            "Copilot repository default branch differs from the approved main publication base",
         ));
     }
     Ok(())
@@ -750,7 +754,7 @@ async fn gh_api(
     path: &str,
     body: Option<Value>,
 ) -> Result<Value> {
-    let mut command = gh_command(auth)?;
+    let mut command = gh_command(auth);
     command.kill_on_drop(true);
     command
         .arg("api")
@@ -831,13 +835,16 @@ async fn gh_api(
     serde_json::from_str(body).map_err(|_| provider_unavailable())
 }
 
-fn resolve_gh_path() -> Result<std::path::PathBuf> {
-    let value = std::env::var_os(GH_PROGRAM_ENV).ok_or_else(provider_unavailable)?;
-    let path = std::path::PathBuf::from(value);
-    if !path.is_absolute() || !path.is_file() {
+fn validate_github_cli(cli: &eliot_core::api::ProjectGitHubCliView) -> Result<()> {
+    cli.validate()?;
+    if cli.host != "github.com"
+        || cli.base_ref != "main"
+        || !std::path::Path::new(&cli.program).is_file()
+        || !std::path::Path::new(&cli.config_dir).is_dir()
+    {
         return Err(provider_unavailable());
     }
-    Ok(path)
+    Ok(())
 }
 
 #[expect(
@@ -846,17 +853,38 @@ fn resolve_gh_path() -> Result<std::path::PathBuf> {
 )]
 #[expect(
     clippy::disallowed_types,
-    reason = "The provider process isolates an explicit token to one GitHub CLI child."
+    reason = "The forge child runs the Owner-selected GitHub CLI with only its configured native login."
 )]
-fn gh_command(auth: &ProviderAuth) -> Result<Command> {
-    let mut command = Command::new(&auth.gh_path);
-    command.env_clear();
+fn gh_command(auth: &ProviderAuth) -> Command {
+    let mut command = Command::new(&auth.github_cli.program);
     command
-        .env("GH_TOKEN", &auth.token)
-        .env("GH_HOST", "github.com")
-        .env("GH_PROMPT_DISABLED", "1");
-    if let Some(system_root) = std::env::var_os("SystemRoot") {
-        command.env("SystemRoot", system_root);
+        .env_clear()
+        .envs(auth.github_cli.native_login_environment());
+    for variable in [
+        "PATH",
+        "PATHEXT",
+        "SystemRoot",
+        "SystemDrive",
+        "WINDIR",
+        "TEMP",
+        "TMP",
+        "USERPROFILE",
+        "HOMEDRIVE",
+        "HOMEPATH",
+        "HOME",
+        "APPDATA",
+        "LOCALAPPDATA",
+        "COMSPEC",
+        "TMPDIR",
+        "USER",
+        "LOGNAME",
+        "LANG",
+        "LC_ALL",
+        "LC_CTYPE",
+    ] {
+        if let Some(value) = std::env::var_os(variable) {
+            command.env(variable, value);
+        }
     }
-    Ok(command)
+    command
 }

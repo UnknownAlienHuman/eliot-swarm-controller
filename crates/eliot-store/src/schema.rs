@@ -1,7 +1,7 @@
 use super::*;
 use eliot_core::ErrorCode;
 
-pub(super) const CURRENT_SCHEMA_VERSION: i64 = TASK_REMOTE_RUNTIME_VERSION;
+pub(super) const CURRENT_SCHEMA_VERSION: i64 = TASK_REMOTE_FORGE_BINDING_VERSION;
 const HARNESS_CHECK_SCHEMA_VERSION: i64 = 112;
 const WORK_TRUTH_VERSION: i64 = 113;
 const WORK_TRUTH_INTENT_VERSION: i64 = 114;
@@ -78,6 +78,7 @@ const REMOVE_RUNTIME_TIMERS_VERSION: i64 = 185;
 const EXTENSION_CONFIG_VERSION: i64 = 186;
 const EXTERNAL_CALL_ID_RETENTION_VERSION: i64 = 187;
 const TASK_REMOTE_RUNTIME_VERSION: i64 = 188;
+const TASK_REMOTE_FORGE_BINDING_VERSION: i64 = 189;
 
 fn has_restart_continuation_brief_column(connection: &Connection) -> Result<bool> {
     connection
@@ -3836,6 +3837,15 @@ impl Store {
                      WHERE terminal_id IS NULL OR (state_class='terminal_ok' AND result_oid IS NULL AND orphan=0);
                  CREATE INDEX task_remote_runtime_attempt ON task_remote_runtimes(swarm_task_id,gen,attempt_id,rev DESC);",
                 Some(TASK_REMOTE_RUNTIME_VERSION),
+            )?;
+        }
+        if current < TASK_REMOTE_FORGE_BINDING_VERSION {
+            self.migrate_sql(
+                "ALTER TABLE task_remote_runtimes
+                     RENAME COLUMN credential_locator TO forge_binding;
+                 UPDATE task_remote_runtimes
+                 SET forge_binding = 'legacy-credential-ref:' || forge_binding;",
+                Some(TASK_REMOTE_FORGE_BINDING_VERSION),
             )?;
         }
         Ok(())

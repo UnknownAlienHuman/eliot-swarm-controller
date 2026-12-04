@@ -365,7 +365,8 @@ Base — `de9d6d7a7428b0b8192fb8967d9d11c9de121aa3`, 2026-12-03.
 Open alongside earlier stages.
 
 - [ ] **Qualify one cloud adapter.** Verify the selected API, credentials and repository scope on the Owner-designated registered Project. For Copilot, use the production `UnknownAlienHuman/eliot-swarm-controller` repository and its existing publication policy. Exercise create, exact marker readback after a lost reply, bounded polling, terminal states, cancellation or its explicit refusal, and a result that can be pinned to a Git OID. Record which operations the provider can prove. An ambiguous or incomplete marker search leaves create unknown.
-  Needs: Stage 10's credential contract and one available provider account with access to the Owner-designated repository.
+  Run on the production daemon and registered production Project. Copilot uses that Project's configured `git.publication.github_cli` identity through the separate forge process. It creates no provider SecretRef or token and never exposes the CLI login to an Agent shell. Record that the provider session can write only its assigned `copilot/*` branch and that the existing integrator publishes through the configured forge path.
+  Needs: the production Project's working GitHub CLI keyring login and one available Copilot account with access to the production repository.
 - [ ] **Run one remote Task Attempt through the existing lifecycle.** Commit the scoped start intent and operation marker before dispatch. Extend the Store's existing Runtime start intent with the provider session reference, polling position, last observation and provider state. Recover the same start after restart. Cancel the Task immediately when requested. Keep the original Attempt's account slot reserved while external execution is unproven. Mark the Attempt orphaned, notify the owner, and settle that reservation on exact terminal readback. Unknown provider states and orphan output cannot enter the Candidate path.
   Needs: item 1 and the existing Stage 3 Attempt admission and Stage 6 Runtime and account custody paths.
 - [ ] **Import one verified cloud result as a Candidate.** Fetch the bound terminal result into a dedicated ref, pin the exact OID and scan it before admitting the ordinary Candidate. Retry an uncertain import from the known session and original operation. Run the existing local checks and review on the pinned OID. Qualify the cloud repository policy by proving that the provider cannot push to main and that the existing integrator can publish the approved Candidate.
@@ -379,7 +380,7 @@ Open alongside earlier stages.
 
 **Критерии приёмки.** One real provider runs a Task Attempt, survives a lost create reply without a duplicate session, and hands off one checked Candidate by OID. Unproven custody stays reserved and the provider cannot push to main on the qualified route. One real MCP client can discover and invoke only the methods allowed for its current project Grant. Verify [scenarios 18–21](implementation/scenarios.md).
 
-**Зависимости.** Cloud execution uses the existing Task, Runtime, Candidate and forge paths and Stage 10 credential handling. Remote MCP uses its own Access and Grant prerequisites and can proceed independently.
+**Зависимости.** Cloud execution uses the existing Task, Runtime, Candidate and forge paths and the Stage 10 credential boundary. Remote MCP uses its own Access and Grant prerequisites and can proceed independently.
 
 **На реальной машине.** Record the actual provider API, tunnel and client versions and the observed outcomes. Additional providers, clients and hosting products stay outside this opening.
 

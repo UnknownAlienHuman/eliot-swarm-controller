@@ -1,16 +1,18 @@
 //! Copilot's remote Runtime uses the original Store start and Attempt fences.
 
 use super::{Router, now_ms, transient_admission_change};
-use crate::git_actions::task_publication::{qualify_cloud_policy, verify_github_integration};
+use crate::git_actions::task_publication::{cloud_forge_binding, qualify_cloud_policy};
 use crate::scripts::process::{ProcessOutcome, local_process_command, run_owned_process};
-use eliot_core::api::{ProjectGitHubCliView, ProjectRegistrationView, TaskKind};
-use eliot_core::{AttemptRole, CommandScope, Error, ErrorCode, Result, SecretPolicy};
+use eliot_core::api::{
+    HardenedGitHubBinding, ProjectRegistrationView, TaskKind, inference::sha256_hex,
+};
+use eliot_core::{AttemptRole, CommandScope, Error, ErrorCode, Result};
 use eliot_store::{
     RemoteProviderStateClass as State, TaskDispatchState, TaskRuntimeIntent, TaskStopProof,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::{path::Path, sync::Arc, time::Duration};
+use std::{path::Path, time::Duration};
 use tokio::sync::watch;
 
 pub(super) const HARNESS: &str = "copilot";
@@ -22,29 +24,37 @@ const PROVIDER_TIMEOUT: Duration = Duration::from_secs(155);
 struct CloudProject {
     owner: String,
     repository: String,
-    repository_id: u64,
-    credential_locator: String,
-    cli: ProjectGitHubCliView,
+    forge: HardenedGitHubBinding,
+    forge_digest: String,
 }
 
 impl CloudProject {
-    fn request_binding(&self, scope: &CommandScope) -> Value {
-        json!({"scope":scope,"role":"executor","owner":self.owner,"repo":self.repository,
-            "repository_id":self.repository_id})
+    fn from_registration(project: &ProjectRegistrationView) -> Result<Self> {
+        let forge = cloud_forge_binding(project)?;
+        let (owner, repository) = forge
+            .cli
+            .repository
+            .split_once('/')
+            .ok_or_else(provider_unknown)?;
+        let encoded = serde_json::to_vec(&forge).map_err(|_| provider_unknown())?;
+        Ok(Self {
+            owner: owner.to_owned(),
+            repository: repository.to_owned(),
+            forge,
+            forge_digest: sha256_hex(&encoded),
+        })
     }
 
-    fn credential(&self) -> Result<String> {
-        std::env::var(&self.credential_locator)
-            .ok()
-            .filter(|value| {
-                !value.is_empty() && value.trim() == value && !value.chars().any(char::is_control)
-            })
-            .ok_or_else(|| {
-                Error::new(
-                    ErrorCode::ProfileError,
-                    "The selected Copilot environment SecretRef is unavailable",
-                )
-            })
+    fn request_binding(&self, scope: &CommandScope) -> Value {
+        json!({"scope":scope,"role":"executor","owner":self.owner,"repo":self.repository,
+            "repository_id":self.forge.policy.repository_id,"actor_id":self.forge.policy.actor_id})
+    }
+
+    fn matches_runtime(&self, runtime: &eliot_store::TaskRemoteRuntime) -> bool {
+        self.forge.policy.repository_id == runtime.repository_id
+            && self.owner == runtime.repository_owner
+            && self.repository == runtime.repository_name
+            && self.forge_digest == runtime.forge_binding
     }
 }
 
@@ -67,53 +77,6 @@ struct Observation {
 }
 
 impl Router {
-    fn cloud_project(&self, project: &ProjectRegistrationView) -> Result<CloudProject> {
-        let configured = crate::config::load_project_registration_config(&self.inner.data_root)?
-            .into_iter()
-            .find(|entry| entry.id == project.id && entry.git == project.git)
-            .and_then(|entry| entry.cloud_copilot)
-            .ok_or_else(|| {
-                Error::new(
-                    ErrorCode::ProfileError,
-                    "The Project has no approved cloud_copilot binding",
-                )
-            })?;
-        let publication = project
-            .git
-            .as_ref()
-            .and_then(|git| git.publication.as_ref())
-            .ok_or_else(|| {
-                Error::new(
-                    ErrorCode::ProfileError,
-                    "The Copilot Project has no approved publication target",
-                )
-            })?;
-        let cli = publication.github_cli.as_ref().ok_or_else(|| {
-            Error::new(
-                ErrorCode::ProfileError,
-                "The Copilot Project has no approved GitHub CLI",
-            )
-        })?;
-        let endpoint = publication.remotes.get("origin").ok_or_else(|| {
-            Error::new(
-                ErrorCode::ProfileError,
-                "The Copilot Project has no approved origin",
-            )
-        })?;
-        verify_github_integration(cli, endpoint)?;
-        let (owner, repository) = cli
-            .repository
-            .split_once('/')
-            .ok_or_else(provider_unknown)?;
-        Ok(CloudProject {
-            owner: owner.to_owned(),
-            repository: repository.to_owned(),
-            repository_id: configured.repository_id,
-            credential_locator: configured.credential.locator().to_owned(),
-            cli: cli.clone(),
-        })
-    }
-
     pub(super) async fn dispatch_cloud_start(
         &self,
         intent: TaskRuntimeIntent,
@@ -152,13 +115,11 @@ impl Router {
                     "Copilot qualification supports change Tasks only",
                 ));
             }
-            let (qualification, project, prompt, _) = self.task_start_inputs(&intent).await?;
-            let cloud = self.cloud_project(&project)?;
-            cloud.credential()?;
+            let (_, project, prompt, _) = self.task_start_inputs(&intent).await?;
+            let cloud = CloudProject::from_registration(&project)?;
             qualify_cloud_policy(
-                &project,
+                &cloud.forge,
                 &self.inner.data_root,
-                cloud.repository_id,
                 self.secret_policy_snapshot(),
                 shutdown.clone(),
             )
@@ -169,10 +130,10 @@ impl Router {
                     "The Task card exceeds the cloud prompt bound or contains a secret",
                 ));
             }
-            Ok::<_, Error>((qualification, project, prompt, cloud))
+            Ok::<_, Error>((project, prompt, cloud))
         }
         .await;
-        let (_, project, prompt, cloud) = match ready {
+        let (project, prompt, cloud) = match ready {
             Ok(input) => input,
             Err(error) if transient_admission_change(&error) => return Ok(()),
             Err(error) => return self.refuse_task_start(scope, true, None, &error).await,
@@ -208,6 +169,12 @@ impl Router {
         let sending = {
             let mut store = self.inner.store.lock().await;
             store.ensure_task_control_durable()?;
+            if !store
+                .get_project_registration("owner", &intent.project_id)?
+                .is_some_and(|current| current.revision == project.revision)
+            {
+                return Ok(());
+            }
             if !store.executor_start_gate_current(&intent)? {
                 drop(store);
                 return self
@@ -227,8 +194,8 @@ impl Router {
                 VENDOR,
                 &cloud.owner,
                 &cloud.repository,
-                cloud.repository_id,
-                &cloud.credential_locator,
+                cloud.forge.policy.repository_id,
+                &cloud.forge_digest,
                 &marker,
                 now_ms(),
             )?
@@ -255,7 +222,7 @@ impl Router {
                 self.publish_locked(&changed.events);
                 return Ok(());
             }
-            Ok(reply) if drop_create_reply(&reply) => (None, "create_reply_dropped"),
+            Ok(reply) if drop_create_reply(scope, &reply) => (None, "create_reply_dropped"),
             Ok(reply) => (parse_observation(reply), "create_readback_required"),
             Err(_) => (None, "create_outcome_unknown"),
         };
@@ -282,12 +249,9 @@ impl Router {
         };
         let cursor = runtime.poll_cursor.saturating_add(1);
         let reply = async {
-            let cloud = self.cloud_project(project.as_ref().ok_or_else(provider_unknown)?)?;
-            if cloud.repository_id != runtime.repository_id
-                || cloud.owner != runtime.repository_owner
-                || cloud.repository != runtime.repository_name
-                || cloud.credential_locator != runtime.credential_locator
-            {
+            let cloud =
+                CloudProject::from_registration(project.as_ref().ok_or_else(provider_unknown)?)?;
+            if !cloud.matches_runtime(&runtime) {
                 return Err(provider_unknown());
             }
             let binding = cloud.request_binding(scope);
@@ -343,11 +307,8 @@ impl Router {
         }
         let mut refused = false;
         if let Some(project) = project
-            && let Ok(cloud) = self.cloud_project(&project)
-            && cloud.repository_id == runtime.repository_id
-            && cloud.owner == runtime.repository_owner
-            && cloud.repository == runtime.repository_name
-            && cloud.credential_locator == runtime.credential_locator
+            && let Ok(cloud) = CloudProject::from_registration(&project)
+            && cloud.matches_runtime(&runtime)
         {
             // This adapter refuses the request without an external mutation.
             refused = self
@@ -452,22 +413,19 @@ impl Router {
         shutdown: watch::Receiver<bool>,
     ) -> Result<Value> {
         let program = std::env::current_exe().map_err(|_| provider_unknown())?;
-        let secret = cloud.credential()?;
-        let secret_policy = Arc::new(SecretPolicy::new([secret.as_str()]));
+        let secret_policy = self.secret_policy_snapshot();
         let mut command = local_process_command(&program)?;
         command
             .current_dir(&self.inner.data_root)
             .arg("--data-dir")
             .arg(&self.inner.data_root)
-            .args(["plugin", "copilot"])
-            .env("ELIOT_COPILOT_PROVIDER_TOKEN", &secret)
-            .env("ELIOT_COPILOT_GH_PROGRAM", &cloud.cli.program);
+            .args(["plugin", "copilot"]);
         let mut input = Vec::new();
         for (id, method, params) in [
             (
                 "initialize",
                 "initialize",
-                json!({"protocol":"eliot-plugin/1"}),
+                json!({"protocol":"eliot-plugin/1","github_cli":cloud.forge.cli}),
             ),
             (scope.op_id.as_str(), method, params),
             ("shutdown", "shutdown", json!({})),
@@ -526,10 +484,14 @@ impl Router {
     }
 }
 
-fn drop_create_reply(reply: &Value) -> bool {
+fn drop_create_reply(scope: &CommandScope, reply: &Value) -> bool {
     cfg!(debug_assertions)
-        && reply["state"] == "created"
-        && std::env::var("ELIOT_COPILOT_QUALIFICATION_DROP_CREATE_REPLY").as_deref() == Ok("1")
+        && matches!(
+            reply["state"].as_str(),
+            Some("created" | "created_unresolved")
+        )
+        && std::env::var("ELIOT_COPILOT_QUALIFICATION_DROP_CREATE_REPLY").as_deref()
+            == Ok(scope.task.as_str())
 }
 
 fn parse_observation(mut reply: Value) -> Option<Observation> {
