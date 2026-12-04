@@ -998,6 +998,21 @@ impl EventHandle {
     }
 }
 
+/// A well-formed item frame of the owned session naming a settled turn (a
+/// late background completion, a stale replay): observable but not
+/// committable against the active turn. Callers record it as unclassified
+/// instead of gapping the source, so one odd notification never blocks
+/// all later input.
+fn item_names_idle_turn(
+    owned_session: Option<&str>,
+    active_turn: Option<&str>,
+    frame_session: &str,
+    frame_turn: Option<&str>,
+) -> bool {
+    owned_session == Some(frame_session)
+        && frame_turn.is_some_and(|turn| !turn.trim().is_empty() && active_turn != Some(turn))
+}
+
 impl EventProcessor {
     fn new(native: NativeClient, host: PeerClient, sink: CommitSink, config: EventConfig) -> Self {
         Self {
@@ -3125,6 +3140,19 @@ impl EventProcessor {
                         notification.item.turn_id.as_deref(),
                     )?;
                 } else {
+                    if item_names_idle_turn(
+                        self.status.session_id.as_deref(),
+                        self.status.active_turn_id.as_deref(),
+                        &notification.session_id,
+                        notification.item.turn_id.as_deref(),
+                    ) {
+                        return self
+                            .record_unclassified_native(
+                                "muse.item.started.out_of_turn",
+                                &notification.item.kind,
+                            )
+                            .await;
+                    }
                     self.validate_item_turn(
                         &notification.session_id,
                         notification.item.turn_id.as_ref(),
@@ -3175,6 +3203,19 @@ impl EventProcessor {
                     self.complete_compaction(&notification.session_id, &notification.item)
                         .await?;
                 } else {
+                    if item_names_idle_turn(
+                        self.status.session_id.as_deref(),
+                        self.status.active_turn_id.as_deref(),
+                        &notification.session_id,
+                        notification.item.turn_id.as_deref(),
+                    ) {
+                        return self
+                            .record_unclassified_native(
+                                "muse.item.completed.out_of_turn",
+                                &notification.item.kind,
+                            )
+                            .await;
+                    }
                     self.validate_item_turn(
                         &notification.session_id,
                         notification.item.turn_id.as_ref(),
@@ -3341,9 +3382,11 @@ impl EventProcessor {
         Ok(())
     }
 
-    /// Items outside the exact active turn are gaps. A turn-less item (only
-    /// `userShell`) carries no Eliot turn binding and stays unmapped; a
-    /// turn-bound `userShell` normalizes like `toolCall` under its kind.
+    /// Items outside the exact active turn are gaps here; callers divert
+    /// well-formed idle-turn items to unclassified first (see
+    /// `item_names_idle_turn`). A turn-less item (only `userShell`) carries
+    /// no Eliot turn binding and stays unmapped; a turn-bound `userShell`
+    /// normalizes like `toolCall` under its kind.
     fn validate_item_turn(&self, session_id: &str, turn_id: Option<&String>) -> Result<()> {
         if self.status.session_id.as_deref() != Some(session_id) {
             return Err(Error::new(
