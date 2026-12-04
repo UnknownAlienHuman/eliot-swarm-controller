@@ -7,9 +7,10 @@ use std::fs::{self, OpenOptions};
 use std::path::{Component, Path, PathBuf};
 
 pub const OWNER_TOKEN_FILE: &str = "owner.token";
-pub const DATA_DIR_ACL_LOCATION: &str = "data_dir.acl";
-pub const DATA_DIR_OWNER_LOCATION: &str = "data_dir.owner";
-pub const DATA_DIR_ACL_UNREPAIRABLE_LOCATION: &str = "data_dir.acl.unrepairable";
+pub use crate::platform::{
+    DATA_DIR_ACL_LOCATION, DATA_DIR_ACL_UNREPAIRABLE_LOCATION, DATA_DIR_OWNER_LOCATION,
+    ForeignDataDirAce,
+};
 
 pub const DAEMON_INFO_FILE: &str = "daemon.json";
 /// Present from an Owner's `daemon.shutdown` until the next daemon start:
@@ -160,17 +161,6 @@ pub fn read_only_stand_exists(root: &Path) -> Result<bool> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
         Err(error) => Err(io_error("inspect read-only stand", error)),
     }
-}
-
-/// An entry outside the expected current-user entry on a Windows private root.
-#[derive(Serialize)]
-pub struct ForeignDataDirAce {
-    pub path: PathBuf,
-    pub sid: Option<String>,
-    pub rights: Option<u32>,
-    pub ace_type: u8,
-    pub flags: u8,
-    pub allowed: bool,
 }
 
 /// Read the ACL of an existing root for local diagnostics, including entries
