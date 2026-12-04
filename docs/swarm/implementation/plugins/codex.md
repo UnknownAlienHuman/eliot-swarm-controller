@@ -10,6 +10,8 @@
 
 On Windows with Codex 0.174.0, route qualification reads the effective managed Stop and PostCompact handlers on an ephemeral thread. The Task Runtime checks the recorded configuration digest against its own thread on start and exact-session resume. The native continue command runs before its lifecycle observation is published. Duplicate summaries leave invocation count ambiguous. A missing or mismatched hook configuration leaves normal Task execution available. The Store projects hook diagnostics only for the current Runtime and authorized revision. [0.174.0 release](https://github.com/openai/codex/releases/tag/rust-v0.174.0), [0.174.0 hook notifications](https://github.com/openai/codex/blob/rust-v0.174.0/codex-rs/app-server-protocol/src/protocol/v2/hook.rs#L93-L148)
 
+The Windows Task stand on Swarm `9aa9b7d54` observed Stop and PostCompact on the bound turn with Codex 0.174.0. Replaying one native completion frame retained one diagnostic and marked its count incomplete. A two-second timeout, nonzero exit, malformed output and disabled hooks all let the native turn complete. An unavailable pinned executable parked the Task in `blocked:route_qualification` before native dispatch. After requalification the same Attempt and session completed a new turn with callbacks enabled.
+
 ## Контракт API
 
 - describe публикует resume, steer, interrupt, hooks и inject_items только для закреплённой версии, где каждую возможность подтвердили.
