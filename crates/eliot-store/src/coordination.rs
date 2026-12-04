@@ -1809,13 +1809,11 @@ impl Store {
                 )
             })
             .transpose()?;
-        if remote.is_some() {
-            if digest_id_bound(&tx, &request.id)? {
-                return Err(Error::new(
-                    ErrorCode::IdConflict,
-                    "mail write id is already used by a completion digest",
-                ));
-            }
+        if remote.is_some() && digest_id_bound(&tx, &request.id)? {
+            return Err(Error::new(
+                ErrorCode::IdConflict,
+                "mail write id is already used by a completion digest",
+            ));
         }
         // Digest-path exact conversion gate: a pending digest id may only be
         // consumed by a mail to exactly the frozen parent recipient on the

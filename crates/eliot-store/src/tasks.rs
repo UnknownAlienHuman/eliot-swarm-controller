@@ -867,7 +867,6 @@ impl RemoteFence {
                 }
                 let definition = &payload["definition"];
                 if let Some(project) = definition.get("project_id").and_then(Value::as_str) {
-                    require_registered_task_project(tx, project)?;
                     projects.push(project.to_owned());
                 }
                 for task in definition["depends"].as_array().into_iter().flatten() {
@@ -900,6 +899,15 @@ impl RemoteFence {
         }
         projects.sort();
         projects.dedup();
+        for project in &projects {
+            require_registered_task_project(tx, project).map_err(|error| {
+                if error.code == ErrorCode::NotFound {
+                    remote_scope_refusal()
+                } else {
+                    error
+                }
+            })?;
+        }
         Ok(VerifiedRemoteScope {
             primary_project,
             projects,
