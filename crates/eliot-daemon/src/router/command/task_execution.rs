@@ -79,7 +79,7 @@ impl Router {
         &self,
         mut shutdown: watch::Receiver<bool>,
     ) -> Result<()> {
-        let mut events = self.subscribe_rule_events();
+        let mut events = self.subscribe_events();
         let mut configuration = self.launch_arbitration_receiver();
         let mut deferred = HashSet::new();
         self.recover_task_starts(&mut deferred).await?;
@@ -126,7 +126,7 @@ impl Router {
                         // A missing final broadcast has no later event to signal the gap.
                         // Probe Store at one controller-wide deadline, even when idle.
                         let pending_control = self.inner.store.lock().await.next_task_control(0)?.is_some();
-                        if pending_control || !deferred.is_empty() || self.rule_high_water().await? != cursor {
+                        if pending_control || !deferred.is_empty() || self.event_high_water().await? != cursor {
                             cursor = self.rebuild_task_queue(&mut queue).await?;
                             deferred.clear();
                         }
@@ -746,7 +746,7 @@ impl Router {
             Some(proof) => {
                 self.inner
                     .workspaces
-                    .capture_stopped_task(intent, proof, self.run_cancellation_receiver())
+                    .capture_stopped_task(intent, proof, self.operation_cancellation_receiver())
                     .await?
             }
             None => None,

@@ -58,10 +58,6 @@ pub use rpc_latency::{
     RpcAdmissionPercentiles, RpcLatencyPercentiles, RpcLatencyReport, RpcMethodLatency,
     RpcStoreAdmissionLatency, SlowRpcCall,
 };
-mod rule_edit;
-mod rules;
-mod script_edit;
-mod scripts;
 mod task;
 pub use task::*;
 mod task_record;
@@ -71,7 +67,6 @@ pub use turn_preview::*;
 mod string_list;
 mod swarm_usage;
 mod switch;
-mod timers;
 mod usage;
 mod waits;
 mod wakes;
@@ -116,13 +111,12 @@ pub use config_views::{
     MAX_OWNER_RULES_BYTES, MAX_PROFILES_SOURCE_BYTES, OWNER_RULES_WARNING_BYTES,
     PROJECT_RULES_WARNING_BYTES, ProfileListRequest, ProfileListResponse, ProfileSummary,
     ProjectPolicyBudget, ProjectPolicyCheck, ProjectPolicyConfig, REDACTION_MARKER,
-    RoutingPreviewRequest, RoutingPreviewResponse, RuleListEntry, RuleListRequest,
-    RuleListResponse, SettingsClientSource, SettingsHistoryEntry, SettingsHistoryStatus,
-    SettingsReadIssue, SettingsReadRequest, SettingsReadResponse, SettingsReadWarning,
-    SettingsSaveRequest, SettingsSaveResponse, SettingsSection, config_error_at,
-    default_attention_suspicion_secs, desktop_window_in_bounds, normalize_project_command_argv,
-    normalize_project_policy, section_name, section_source, section_value, source_location,
-    stored_settings_section, validate_absolute_setting_path,
+    RoutingPreviewRequest, RoutingPreviewResponse, SettingsClientSource, SettingsHistoryEntry,
+    SettingsHistoryStatus, SettingsReadIssue, SettingsReadRequest, SettingsReadResponse,
+    SettingsReadWarning, SettingsSaveRequest, SettingsSaveResponse, SettingsSection,
+    config_error_at, default_attention_suspicion_secs, desktop_window_in_bounds,
+    normalize_project_command_argv, normalize_project_policy, section_name, section_source,
+    section_value, source_location, stored_settings_section, validate_absolute_setting_path,
 };
 pub use coordination::{
     ClaimConflict, ClaimListRequest, ClaimListResponse, ClaimReleaseRequest, ClaimReleaseResponse,
@@ -234,10 +228,9 @@ pub use notify::{
     NotifyDefinitionArgs, OwnerWait, UserEventCommand,
 };
 pub use observe::{
-    DEFAULT_OBSERVE_WINDOW_SECS, DoctorHarnessEntry, FolderCompatibility,
-    FolderDefinitionCompatibility, HarnessCheckOutcome, HarnessCheckStatus, HarnessDoctorRequest,
-    HarnessDoctorResponse, HeavyAgentTotals, HeavyEpisodeView, HeavySummaryView,
-    MAX_DOCTOR_HARNESSES, MAX_HEAVY_EPISODES, MAX_OBSERVE_WINDOW_SECS,
+    DEFAULT_OBSERVE_WINDOW_SECS, DoctorHarnessEntry, HarnessCheckOutcome, HarnessCheckStatus,
+    HarnessDoctorRequest, HarnessDoctorResponse, HeavyAgentTotals, HeavyEpisodeView,
+    HeavySummaryView, MAX_DOCTOR_HARNESSES, MAX_HEAVY_EPISODES, MAX_OBSERVE_WINDOW_SECS,
     MAX_UNCONFIGURED_PROJECT_CHECKS, ObserveHeavyRequest, ObserveHeavyResponse,
     OwnerRulesGlobalFile, OwnerRulesGlobalFileStatus, ProfileCommandIssue,
     ProjectCheckConfiguration, WorkSummaryView, is_read_only_or_audit_profile,
@@ -261,33 +254,13 @@ pub use provider::{
 };
 pub use reads::{
     AgentResultRequest, AgentResultResponse, CommandChildrenRequest, CommandChildrenResponse,
-    CommandGetRequest, GenerationBoundary, GenerationReason, ResultCursor, RuleGetRequest,
-    RuleStateView, TurnGetRequest,
+    CommandGetRequest, GenerationBoundary, GenerationReason, ResultCursor, TurnGetRequest,
 };
 pub use resolutions::{
     CommandResolution, CommandResolveRequest, CommandResolveResponse, FailedCustodyResolveRequest,
     FailedCustodyResolveResponse, InterruptFallbackSettlement, RequestReplySettlement,
     SettleStoppedRequest, SettleStoppedResponse, StoppedCommandSettlement, TurnResolveRequest,
     TurnResolveResponse, TurnResolveStatus,
-};
-pub use rule_edit::{
-    MAX_RULE_FILE_BYTES, MAX_RULE_PATH_BYTES, RULE_REVISION_HEX_LEN, RuleDeleteRequest,
-    RuleDeleteResponse, RuleReadRequest, RuleReadResponse, RuleSaveRequest, RuleSaveResponse,
-};
-pub use rules::{
-    MAX_RULE_REJECTION_MESSAGE_BYTES, MAX_RULE_SHOW_STDERR_BYTES, MAX_RULE_SHOW_STDERR_LINES,
-    RuleCatchUpRequest, RuleLastOutcome, RuleLastRefusal, RuleLimit, RuleLimitScope, RuleShowView,
-};
-pub use script_edit::{
-    MAX_SCRIPT_EDIT_BYTES, MAX_SCRIPT_ENTRIES, MAX_SCRIPT_PAGE_BYTES, MAX_SCRIPT_PATH_BYTES,
-    ScriptEntryView, ScriptListRequest, ScriptListResponse, ScriptReadRequest, ScriptReadResponse,
-    ScriptRootView, ScriptSaveRequest, ScriptSaveResponse,
-};
-pub use scripts::{
-    FrozenScriptContext, FrozenScriptInterpreter, FrozenScriptRun, RunDefinitionArgs,
-    ScriptActionRecord, ScriptCommandContext, ScriptCustody, ScriptDirectExit, ScriptInputContext,
-    ScriptInterpreter, ScriptProcessResult, ScriptRuleContext, ScriptRunApplied,
-    ScriptTimerContext, ScriptTimerInvocation, bound_script_outcome_stderr,
 };
 pub use swarm_usage::{
     MAX_SWARM_MCP_TURNS, SWARM_MCP_EVENT_ORIGIN, SWARM_MCP_EVENT_TOOL, SwarmMcpToolEventData,
@@ -297,7 +270,6 @@ pub use switch::{
     HandoffReason, SWITCH_BLANK_SCOPE_ARG, SWITCH_PROJECT_REVISION_ARG, SwitchAgent, SwitchLaunch,
     SwitchRequest, SwitchResponse, SwitchWarning, SwitchWarningCode,
 };
-pub use timers::{CatchUp, TimerGetRequest, TimerRunRequest, TimerSchedule, TimerStateView};
 pub use usage::{
     AgentUsageTurn, AttemptUsage, FirstCallInput, MAX_ASSIGNMENT_USAGE_PAGE,
     MAX_ATTEMPT_USAGE_TURNS, MAX_FIRST_CALL_TURNS, MAX_NATIVE_CHILD_TURN_MARKERS,
@@ -317,6 +289,7 @@ pub use wakes::{
     AgentWakeCondition, AgentWakeRequest, AgentWakeResponse, DEFAULT_AGENT_WAKE_TIMEOUT_SECS,
     MAX_AGENT_WAKE_ID_BYTES, MAX_AGENT_WAKE_PATH_BYTES, MAX_AGENT_WAKE_PATH_COMPONENTS,
     MAX_AGENT_WAKE_RUN_ID_BYTES, MAX_AGENT_WAKE_TIMEOUT_SECS, MAX_AGENT_WAKE_TURN_ID_BYTES,
+    ScriptCustody, ScriptDirectExit, ScriptProcessResult, ScriptRunApplied,
 };
 pub use workspaces::{ManagedWorkspaceView, WorkspaceListRequest, WorkspaceListResponse};
 
@@ -595,3 +568,5 @@ mod project_assignment;
 pub use project_assignment::*;
 mod project_transfer;
 pub use project_transfer::*;
+mod extension;
+pub use extension::*;

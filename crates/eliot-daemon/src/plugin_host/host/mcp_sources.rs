@@ -6,7 +6,7 @@ use std::{
 };
 
 use eliot_core::{
-    Agent, Error, McpPolicy, Result, api::harness::NativeMcpSources, display_path,
+    Error, McpPolicy, Result, api::harness::NativeMcpSources, display_path,
     is_swarm_reserved_server_name, parse_snapshot_allow_list, parse_snapshot_cloud_hostname,
 };
 use eliot_plugin::owner_scan;
@@ -26,11 +26,12 @@ impl Drop for PreparedConfig {
 
 pub(super) fn prepare(
     layout: NativeMcpSources,
-    agent: &Agent,
+    profile_snapshot: &Value,
+    workspace: Option<&Path>,
     environment: &Value,
     instance: &Path,
 ) -> Result<Option<PreparedConfig>> {
-    let profile = agent.profile_snapshot.as_object().ok_or_else(|| {
+    let profile = profile_snapshot.as_object().ok_or_else(|| {
         Error::new(
             ErrorCode::ProfileError,
             format!("{} requires a frozen profile", layout.name),
@@ -44,9 +45,7 @@ pub(super) fn prepare(
             "mcp_allow requires minimal",
         ));
     }
-    let workspace = agent
-        .workspace
-        .as_deref()
+    let workspace = workspace
         .and_then(|path| fs::canonicalize(path).ok())
         .ok_or_else(|| {
             Error::new(

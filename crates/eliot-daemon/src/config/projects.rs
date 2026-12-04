@@ -1,9 +1,8 @@
 //! Project registrations, approved actions and chat workspace configuration.
 
-use super::automation::normalize_run_grant;
 use super::{
-    FileConfig, MAX_PROFILE_NAME_LEN, MAX_PROFILES, config_error_at,
-    configured_route_credential_env_names, read_config, validate_profile_name,
+    FileConfig, MAX_PROFILE_NAME_LEN, MAX_PROFILES, config_error_at, read_config,
+    validate_profile_name,
 };
 use crate::command_guard::ProjectCommandGuard;
 use eliot_client::data_dir::{
@@ -32,14 +31,14 @@ pub(crate) enum ProjectWorkspaceMode {
     Shared,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct ProjectRegistrationConfig {
     pub id: String,
     pub path: String,
     pub profiles: Vec<String>,
     pub actions: Vec<String>,
     pub git: Option<core::api::ProjectGitView>,
-    pub interpreters: BTreeMap<String, core::api::ScriptInterpreter>,
+    pub interpreters: BTreeMap<String, toml::Value>,
     pub run_env: Vec<String>,
     pub format: Vec<String>,
     pub policy: Option<ProjectPolicyConfig>,
@@ -243,7 +242,7 @@ pub(super) struct ProjectEntry {
     #[serde(default)]
     git: Option<core::api::ProjectGitView>,
     #[serde(default)]
-    interpreters: BTreeMap<String, core::api::ScriptInterpreter>,
+    interpreters: BTreeMap<String, toml::Value>,
     #[serde(default)]
     run_env: Vec<String>,
     /// Explicit argv run after a debounced file edit to format the Agent worktree.
@@ -308,11 +307,21 @@ pub(super) fn project_registrations_in(
     }
 
     let global_profiles: HashSet<&str> = config.profiles.keys().map(String::as_str).collect();
-    let route_credential_env_names = configured_route_credential_env_names(&config.proxies);
     let mut projects = Vec::with_capacity(config.projects.len());
     for (id, spanned) in &config.projects {
         let entry = spanned.get_ref();
         let offset = spanned.span().start;
+        if entry.actions.iter().any(|action| action == "run")
+            || !entry.interpreters.is_empty()
+            || !entry.run_env.is_empty()
+        {
+            return Err(core::Error::new(
+                ErrorCode::Unsupported,
+                format!(
+                    "project `{id}` has legacy Run authority; move supported work to an accepted Task or message trigger"
+                ),
+            ));
+        }
         if validate_profile_name(id).is_err() {
             return Err(config_error_at(
                 source,
@@ -381,14 +390,8 @@ pub(super) fn project_registrations_in(
         if let Some(git) = &git {
             validate_project_git_config(git, source, offset, id)?;
         }
-        let run_grant = normalize_run_grant(
-            &entry.interpreters,
-            &entry.run_env,
-            &route_credential_env_names,
-            source,
-            offset,
-            &format!("projects.{id}"),
-        )?;
+        let interpreters = entry.interpreters.clone();
+        let run_env = entry.run_env.clone();
         validate_project_command_guards(id, &entry.command_guards, source, offset)?;
 
         projects.push(ProjectRegistrationConfig {
@@ -397,8 +400,8 @@ pub(super) fn project_registrations_in(
             profiles,
             actions,
             git,
-            interpreters: run_grant.interpreters,
-            run_env: run_grant.run_env,
+            interpreters,
+            run_env,
             format,
             policy,
             command_guards: entry.command_guards.clone(),

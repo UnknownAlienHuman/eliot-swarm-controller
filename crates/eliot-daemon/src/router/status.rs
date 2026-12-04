@@ -3,7 +3,7 @@
 use super::{Router, RpcParams, RpcReply, STATUS_BLOCKER_MAX};
 use eliot_core::ErrorCode;
 use eliot_core::{
-    Agent, AgentState, Command, CommandState, Error, Result, SecretPolicy,
+    Agent, AgentState, Command, Error, Result, SecretPolicy,
     api::{
         AutonomyRequest, AutonomyResponse, DaemonHealthSummary, DaemonSidebarRequest,
         DaemonSidebarResponse, DaemonStatusRequest, DaemonStatusResponse, DrainReport,
@@ -565,53 +565,6 @@ impl Router {
                 command_id: command.id.clone(),
                 state: command.state,
             });
-        }
-        // Live script Run workers gate drain explicitly: the worker registry
-        // is separate from the command rows, and a worker can outlive its
-        // row settlement while output admission finishes. Workers whose
-        // command is still unsettled are already listed above (or counted in
-        // the overflow remainder below when the page omits them); only the
-        // settled-row remainder needs its own entry, and every unfinished
-        // worker either appears here or is counted, never silently dropped.
-        let run_workers: Vec<(String, bool)> = self
-            .inner
-            .run_workers
-            .lock_recover()
-            .iter()
-            .map(|(id, worker)| (id.clone(), worker.task.is_finished()))
-            .collect();
-        for (run_id, finished) in run_workers {
-            if finished || unsettled_ids.contains(&run_id) {
-                continue;
-            }
-            let row = {
-                let store = self.inner.store.lock().await;
-                store.get_command(&run_id)?
-            };
-            let live = row.as_ref().is_some_and(|command| {
-                matches!(
-                    command.state,
-                    CommandState::Accepted
-                        | CommandState::Queued
-                        | CommandState::Dispatched
-                        | CommandState::Unknown
-                )
-            });
-            match row.filter(|_| live) {
-                Some(command) => {
-                    // The excluding total below counts this row whether or
-                    // not the bounded page lists it, so only fill a still
-                    // free slot: the remainder counts exactly the omitted.
-                    if unsettled_ids.len() < STATUS_BLOCKER_MAX {
-                        unsettled_ids.insert(command.id.clone());
-                        blockers.push(StatusBlocker::CommandUnsettled {
-                            command_id: command.id,
-                            state: command.state,
-                        });
-                    }
-                }
-                None => blockers.push(StatusBlocker::ScriptRunActive { run_id }),
-            }
         }
         // The bounded list is diagnostic: the excluding total is the drain
         // decision, so any live command the bound omits keeps blocking with

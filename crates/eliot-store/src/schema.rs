@@ -75,6 +75,7 @@ const SCOPED_CONFIG_VERSION: i64 = 182;
 const TRIGGERS_VERSION: i64 = 183;
 const TASK_STOP_WIP_VERSION: i64 = 184;
 const REMOVE_RUNTIME_TIMERS_VERSION: i64 = 185;
+const EXTENSION_CONFIG_VERSION: i64 = 186;
 const EXTERNAL_CALL_ID_RETENTION_VERSION: i64 = 187;
 
 fn has_restart_continuation_brief_column(connection: &Connection) -> Result<bool> {
@@ -3745,16 +3746,39 @@ impl Store {
                     SET definition=json_remove(definition,'$.limits.turn_max_min','$.limits.tool_max_min')
                     WHERE kind='workflow';
                  UPDATE accepted_definitions AS saved
-                    SET definition=json_set(definition,'$.route', (
+                    SET definition=json_set(definition,'$.route', json((
                         SELECT json_group_array(json_remove(route.value,'$.turn_max_min')
                                                 ORDER BY CAST(route.key AS INTEGER))
                         FROM json_each(saved.definition,'$.route') AS route
-                    ))
+                    )))
                     WHERE kind='routes' AND json_type(definition,'$.route')='array';
                  UPDATE tasks SET counters=json_remove(counters,'$.silence','$.turn_deadlines','$.tool_deadlines');
                  CREATE INDEX events_task_turn_progress ON events(task_id,task_gen,attempt_id,runtime_id,seq DESC)
                     WHERE task_id IS NOT NULL AND family IN ('turn','message','tool','request');",
                 Some(REMOVE_RUNTIME_TIMERS_VERSION),
+            )?;
+        }
+        // The retention branch recorded 187 before it included extension config.
+        let has_extension_config: bool = self
+            .connection
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE version = ?1)",
+                [EXTENSION_CONFIG_VERSION],
+                |row| row.get(0),
+            )
+            .map_err(sql_error!())?;
+        if !has_extension_config {
+            self.migrate_sql(
+                "CREATE TABLE accepted_definitions_v186 (
+                     kind TEXT NOT NULL CHECK (kind IN ('routes', 'workflow', 'triggers', 'config')),
+                     revision INTEGER NOT NULL CHECK (revision > 0),
+                     definition TEXT NOT NULL CHECK (json_valid(definition)),
+                     PRIMARY KEY (kind, revision)
+                 ) WITHOUT ROWID;
+                 INSERT INTO accepted_definitions_v186 SELECT * FROM accepted_definitions;
+                 DROP TABLE accepted_definitions;
+                 ALTER TABLE accepted_definitions_v186 RENAME TO accepted_definitions;",
+                Some(EXTENSION_CONFIG_VERSION),
             )?;
         }
         if current < EXTERNAL_CALL_ID_RETENTION_VERSION {

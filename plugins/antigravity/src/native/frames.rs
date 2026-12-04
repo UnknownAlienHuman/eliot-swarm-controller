@@ -15,26 +15,24 @@
 //! lossy-overflow reply contract: routing never waits behind the emit
 //! queue, and an overflow latches the existing stream-fault gap.
 
-use eliot_core::ErrorCode;
 use std::{
     collections::HashMap,
     process::ExitStatus,
     sync::{Arc, Mutex as StdMutex},
 };
 
-use eliot_core::{Error, Result, SecretPolicy, StderrSnapshot};
+use eliot_core::{Error, ErrorCode, Result, SecretPolicy};
 use eliot_plugin::{
-    StderrView,
+    acp::Client as AcpClient,
     native_transport::{
-        NativeChild, NativeLabels, NativeLaunch, NativeRpcError, NativeStreamFault, NativeWriter,
-        OutboundNotification, OutboundRequest, OutboundResponse, OutboundResult, PendingCalls,
-        PendingGuard, PumpAction, PumpMode, encode_frame, spawn_pumped,
+        NativeChild, NativeLabels, NativeLaunch, NativeStreamFault, PendingGuard, PumpAction,
+        PumpMode, spawn_pumped,
     },
 };
 use serde_json::Value;
 use tokio::{
     sync::{mpsc, watch},
-    time::{Instant, timeout_at},
+    time::Instant,
 };
 
 const LABELS: NativeLabels = NativeLabels {
@@ -137,11 +135,8 @@ impl Drop for FencedGuard {
 
 #[derive(Clone)]
 pub(crate) struct AgyClient {
-    writer: NativeWriter,
-    pending: PendingCalls,
+    acp: AcpClient,
     fenced: Arc<StdMutex<HashMap<String, FencedKind>>>,
-    stderr: StderrView,
-    policy: SecretPolicy,
 }
 
 pub(crate) struct AgyProcess {
@@ -183,11 +178,14 @@ impl AgyProcess {
         )
         .await?;
         let client = AgyClient {
-            writer: transport.writer(),
-            pending,
+            acp: AcpClient::new(
+                transport.writer(),
+                pending,
+                transport.stderr_view(),
+                policy,
+                LABELS,
+            ),
             fenced,
-            stderr: transport.stderr_view(),
-            policy,
         };
         Ok(Self {
             transport,
@@ -247,14 +245,12 @@ impl AgyProcess {
 
 impl AgyClient {
     pub(crate) async fn shutdown_input(&self, deadline: Instant) -> Result<()> {
-        self.writer.shutdown_input(deadline).await
+        self.acp.shutdown_input(deadline).await
     }
 
     /// One correlated ACP request/response round trip.
     pub async fn call(&self, method: &str, params: Value, deadline: Instant) -> Result<Value> {
-        self.call_inner(method, params, deadline)
-            .await
-            .map_err(|error| self.diagnostic_error(error))
+        self.acp.call(method, params, deadline).await
     }
 
     /// One ACP notification (no reply is expected or awaited).
@@ -264,21 +260,7 @@ impl AgyClient {
         params: Option<Value>,
         deadline: Instant,
     ) -> Result<()> {
-        if method.trim().is_empty() || params.as_ref().is_some_and(|value| !value.is_object()) {
-            return Err(Error::new(
-                ErrorCode::Invalid,
-                "Antigravity notification has invalid method or params",
-            ));
-        }
-        let encoded = encode_frame(
-            LABELS.server,
-            &OutboundNotification {
-                jsonrpc: "2.0",
-                method,
-                params,
-            },
-        )?;
-        self.write_encoded(encoded, deadline).await
+        self.acp.notify(method, params, deadline).await
     }
 
     /// Reserve the exact request id and its ordered response route without
@@ -290,27 +272,13 @@ impl AgyClient {
         params: Value,
         kind: FencedKind,
     ) -> Result<PreparedFencedCall> {
-        if method.trim().is_empty() || !params.is_object() {
-            return Err(Error::new(
-                ErrorCode::Invalid,
-                "Antigravity fenced call requires a method and object params",
-            ));
-        }
-        let id = self.pending.mint_id()?;
-        let encoded = encode_frame(
-            LABELS.server,
-            &OutboundRequest {
-                jsonrpc: "2.0",
-                id: id.clone(),
-                method,
-                params,
-            },
-        )?;
+        let request = self.acp.prepare_request(method, params)?;
+        let id = request.id.clone();
         self.fenced
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(id.clone(), kind);
-        let (guard, _receiver) = self.pending.insert(id.clone(), method, encoded.len());
+        let guard = self.acp.register_response(&request);
         let registration = FencedGuard {
             _guard: guard,
             fenced: Arc::clone(&self.fenced),
@@ -320,7 +288,7 @@ impl AgyClient {
             write: FencedWrite {
                 id,
                 method: method.to_owned(),
-                encoded,
+                encoded: request.encoded,
             },
             registration,
         })
@@ -350,7 +318,7 @@ impl AgyClient {
             method,
             encoded,
         } = write;
-        match self.write_encoded(encoded, deadline).await {
+        match self.acp.send(encoded, deadline).await {
             Ok(()) => Ok(id),
             Err(error) => {
                 if error.code == ErrorCode::NativeNotDispatched {
@@ -375,21 +343,7 @@ impl AgyClient {
         result: Value,
         deadline: Instant,
     ) -> Result<()> {
-        if !result.is_object() {
-            return Err(Error::new(
-                ErrorCode::Invalid,
-                "Antigravity permission answer requires an object result",
-            ));
-        }
-        let encoded = encode_frame(
-            LABELS.server,
-            &OutboundResult {
-                jsonrpc: "2.0",
-                id,
-                result,
-            },
-        )?;
-        self.write_encoded(encoded, deadline).await
+        self.acp.respond(id, result, deadline).await
     }
 
     /// Reject one agent-to-client request as unsupported. Filesystem and
@@ -405,78 +359,11 @@ impl AgyClient {
         params: &Value,
         deadline: Instant,
     ) -> Result<()> {
-        let (code, message) = if method.trim().is_empty() || !params.is_object() {
-            (-32600, "unsupported native request envelope")
-        } else {
-            (-32601, "unsupported")
-        };
-        let encoded = encode_frame(
-            LABELS.server,
-            &OutboundResponse {
-                jsonrpc: "2.0",
-                id,
-                error: NativeRpcError { code, message },
-            },
-        )?;
-        self.write_encoded(encoded, deadline).await
-    }
-
-    pub fn stderr_snapshot(&self) -> StderrSnapshot {
-        self.stderr.snapshot()
+        self.acp.reject(id, method, params, deadline).await
     }
 
     pub fn diagnostic_error(&self, error: Error) -> Error {
-        eliot_plugin::harness_diagnostic(error, &self.policy, Some(self.stderr_snapshot()))
-    }
-
-    async fn call_inner(&self, method: &str, params: Value, deadline: Instant) -> Result<Value> {
-        if method.trim().is_empty() || !params.is_object() {
-            return Err(Error::new(
-                ErrorCode::Invalid,
-                "Antigravity call requires a method and object params",
-            ));
-        }
-        let id = self.pending.mint_id()?;
-        let encoded = encode_frame(
-            LABELS.server,
-            &OutboundRequest {
-                jsonrpc: "2.0",
-                id: id.clone(),
-                method,
-                params,
-            },
-        )?;
-        let (_guard, response_rx) = self.pending.insert(id, method, encoded.len());
-        if let Err(error) = self.write_encoded(encoded, deadline).await {
-            if error.code == ErrorCode::NativeNotDispatched {
-                return Err(error);
-            }
-            return Err(Error::new(
-                ErrorCode::Unknown,
-                format!("Antigravity {method} dispatch outcome is unknown"),
-            ));
-        }
-        timeout_at(deadline, response_rx)
-            .await
-            .map_err(|_| {
-                Error::new(
-                    ErrorCode::Unknown,
-                    format!("Antigravity {method} response is unknown"),
-                )
-            })?
-            .map_err(|_| {
-                Error::new(
-                    ErrorCode::Unknown,
-                    format!("Antigravity {method} response channel closed"),
-                )
-            })?
-    }
-
-    async fn write_encoded(&self, encoded: String, deadline: Instant) -> Result<()> {
-        self.writer
-            .send(encoded, deadline)
-            .await
-            .map_err(|error| self.diagnostic_error(error))
+        self.acp.diagnostic_error(error)
     }
 }
 

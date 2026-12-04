@@ -1,18 +1,10 @@
-//! Settings-backed folder assignment uses the normal timer launch path.
-//! Publish a closed brief with an empty marker or observe its stability.
-//! Store records the selected name in the launch admission transaction.
+//! Folder trigger intake keeps the Stage 4 stable-file and dedupe contract.
+//! Store records the selected brief with the admitted Task transaction.
 
-use super::{
-    Router,
-    definition::{self, FolderTaskTarget, RuleDefinition},
-};
-use eliot_core::ErrorCode;
-use eliot_core::{
-    Error, Result, SubmitCommand,
-    api::{OwnerWait, TaskCreateRequest, TaskDefinition, TaskKind, TaskMode},
-    limits::MAX_EVENT_BYTES,
-};
-use serde_json::Value;
+use super::Router;
+use eliot_core::api::{TaskCreateRequest, TaskDefinition};
+use eliot_core::limits::MAX_EVENT_BYTES;
+use eliot_core::{Error, ErrorCode, Result};
 use std::{
     collections::{HashMap, HashSet},
     fs::{self, File, Metadata, OpenOptions},
@@ -24,136 +16,50 @@ use std::{
 const MAX_BRIEF_ENTRIES: usize = 500;
 const READY_DIRECTORY: &str = ".ready";
 const STABILITY_WINDOW: Duration = Duration::from_secs(3);
-pub(super) const EMPTY_FOLDER: &str = "assignment.folder.empty";
+pub(crate) const EMPTY_FOLDER: &str = "assignment.folder.empty";
 
-pub(crate) struct FolderTaskPlan {
-    target: FolderTaskTarget,
-}
-
-/// Return a Task cutover plan only after the durable assignment fence is set.
-/// Before that fence, callers must continue using the legacy launch path.
-pub(crate) async fn task_source_plan(
+/// Resolve one accepted folder trigger to an immutable ordinary Task request.
+/// Store admission records the trigger firing and folder source receipt together.
+pub(crate) async fn prepare_trigger_task_source(
     router: &Router,
-    definition: &RuleDefinition,
-    action: &SubmitCommand,
-) -> Result<Option<FolderTaskPlan>> {
-    let Some(assignment) = action.args.get("assignment") else {
-        return Ok(None);
-    };
-    let Some(key) = assignment.get("key").and_then(Value::as_str) else {
-        return Err(Error::new(ErrorCode::Invalid, "assignment key is missing"));
-    };
-    // The first Task admission records this fence atomically; a compatible
-    // pre-fence plan must therefore proceed so that admission can install it.
-    let (cutover, workflow, data_root) = router.folder_task_context(key).await?;
-    let candidate = async {
-        let (snapshot, config, projects) =
-            super::reload::folder_compatibility_snapshot(&data_root)?;
-        let digest = definition.semantic_digest()?;
-        if !snapshot.definitions.iter().any(|loaded| {
-            loaded.id == definition.id
-                && loaded.enabled == definition.enabled
-                && loaded
-                    .semantic_digest()
-                    .is_ok_and(|loaded| loaded == digest)
-        }) {
-            return Err(Error::new(
-                ErrorCode::StaleSubject,
-                "Folder timer changed before Task planning",
-            ));
-        }
-        let compatibility =
-            definition::folder_compatibility(&snapshot.definitions, &config, &projects, &workflow);
-        let folder = compatibility
-            .into_iter()
-            .find(|folder| folder.key == key)
-            .ok_or_else(|| {
-                Error::new(
-                    ErrorCode::Unsupported,
-                    "assignment has no folder compatibility entry",
-                )
-            })?;
-        if let Some(reason) = folder.blockers.first() {
-            return Err(Error::new(ErrorCode::Unsupported, reason.clone()));
-        }
-        let mut target = definition::folder_task_target(action, &projects, &workflow)?
-            .ok_or_else(|| Error::new(ErrorCode::Invalid, "folder Task assignment disappeared"))?;
-        let registration = router
-            .verify_folder_task_project(&target.project_id)
-            .await?;
-        target.project_revision = registration.revision;
-        Ok::<_, Error>(FolderTaskPlan { target })
-    }
-    .await;
-    match candidate {
-        Ok(plan) => Ok(Some(plan)),
-        Err(error) if !cutover => {
-            let detail = error.sanitized(&router.secret_policy_snapshot());
-            router
-                .sync_folder_timer_wait(
-                    &format!("assignment-{key}"),
-                    Some(&OwnerWait {
-                        reason: "folder_cutover_blocked".into(),
-                        next_step: "Swarm will recheck compatibility while this assignment uses the legacy timer.".into(),
-                        next_at_ms: None,
-                        owner_action: Some(detail.message.to_string()),
-                    }),
-                )
-                .await?;
-            Ok(None)
-        }
-        Err(error) => Err(error),
-    }
-}
-
-pub(crate) async fn prepare_task_source(
-    router: &Router,
-    plan: FolderTaskPlan,
+    folder: &eliot_core::api::TriggerFolderSource,
+    template: &TaskDefinition,
     include: Option<&str>,
 ) -> Result<eliot_store::FolderTaskInput> {
-    let target = plan.target;
-    let project_scope = target.project_scope.clone();
-    let check_name = target.check_name.clone();
     if let Some(name) = include
-        && router.folder_task_id(&target.key, name).await?.is_some()
+        && router.folder_task_id(&folder.key, name).await?.is_some()
     {
         return Ok(eliot_store::FolderTaskInput {
-            assignment_key: target.key.clone(),
+            assignment_key: folder.key.clone(),
             brief: name.to_owned(),
-            max_busy: target.max_busy,
+            max_busy: folder.max_busy,
             task: None,
-            project_id: target.project_id.clone(),
-            project_revision: target.project_revision,
-            workflow_revision: target.workflow_revision,
+            project_id: template.project_id.clone(),
+            project_revision: 0,
+            workflow_revision: 0,
         });
     }
-    let (brief, text) = select_brief(router, &target.key, &target.folder, include).await?;
-    let project_id = target.project_id.clone();
-    let task = TaskCreateRequest {
+    let (brief, text) = select_brief(router, &folder.key, &folder.path, include).await?;
+    let mut definition = template.clone();
+    definition.source_request = text;
+    let project = router
+        .verify_folder_task_project(&definition.project_id)
+        .await?;
+    let workflow_revision = router
+        .folder_task_workflow_revision(&definition.checks)
+        .await?;
+    let request = TaskCreateRequest {
         id: ulid::Ulid::generate().to_string(),
-        definition: TaskDefinition {
-            project_id: project_id.clone(),
-            source_request: text.clone(),
-            goal: target.goal.definition(&brief).text,
-            criteria: vec![format!("check: {}", check_name)],
-            scope: project_scope,
-            constraints: Vec::new(),
-            required_sources: Vec::new(),
-            checks: vec![check_name],
-            kind: TaskKind::Change,
-            mode: TaskMode::Direct,
-            review: None,
-            depends: Vec::new(),
-        },
+        definition,
     };
     Ok(eliot_store::FolderTaskInput {
-        assignment_key: target.key,
+        assignment_key: folder.key.clone(),
         brief,
-        max_busy: target.max_busy,
-        task: Some(task),
-        project_id,
-        project_revision: target.project_revision,
-        workflow_revision: target.workflow_revision,
+        max_busy: folder.max_busy,
+        task: Some(request),
+        project_id: template.project_id.clone(),
+        project_revision: project.revision,
+        workflow_revision,
     })
 }
 
@@ -216,67 +122,6 @@ impl Observations {
         observation.briefs = next;
         stable
     }
-}
-
-pub(crate) async fn prepare(
-    router: &Router,
-    mut request: SubmitCommand,
-    include: Option<&str>,
-) -> eliot_core::Result<SubmitCommand> {
-    let Some(assignment) = request.args.get("assignment").cloned() else {
-        return Ok(request);
-    };
-    if request.verb != "launch" {
-        return Err(Error::new(
-            ErrorCode::Invalid,
-            "assignment metadata is only valid for launch",
-        ));
-    }
-    let key = assignment
-        .get("key")
-        .and_then(Value::as_str)
-        .ok_or_else(|| Error::new(ErrorCode::Invalid, "assignment key is missing"))?;
-    let folder = assignment
-        .get("folder")
-        .and_then(Value::as_str)
-        .ok_or_else(|| Error::new(ErrorCode::Invalid, "assignment folder is missing"))?;
-    let max_busy = assignment
-        .get("max_busy")
-        .and_then(Value::as_u64)
-        .filter(|limit| *limit > 0)
-        .ok_or_else(|| Error::new(ErrorCode::Invalid, "assignment max_busy must be positive"))?;
-
-    router.require_assignment_slot(key, max_busy).await?;
-    let (brief, text) = select_brief(router, key, folder, include).await?;
-
-    // Goal-owned work freezes the brief's Goal into the launch, so Store
-    // installs it with the Agent before any native dispatch.
-    let goal = assignment
-        .get("goal")
-        .map(|goal| {
-            serde_json::from_value::<eliot_core::api::AssignmentGoal>(goal.clone())
-                .map_err(|_| Error::new(ErrorCode::Invalid, "assignment goal is invalid"))
-        })
-        .transpose()?;
-    request.args["text"] = Value::String(text);
-    request.args["assignment"] = serde_json::json!({
-        "key": key,
-        "brief": brief,
-        "max_busy": max_busy,
-    });
-    if let Some(name) = include {
-        request.args["assignment"]["include"] = Value::String(name.to_owned());
-    }
-    if let Some(goal) = goal {
-        goal.validate()?;
-        let text = goal.definition(&brief).text;
-        let mut fields = serde_json::to_value(goal)
-            .map_err(|_| Error::new(ErrorCode::Invalid, "assignment goal cannot be encoded"))?;
-        fields["text"] = Value::String(text);
-        request.args["assignment"]["goal"] = fields;
-    }
-    request.validate()?;
-    Ok(request)
 }
 
 async fn select_brief(

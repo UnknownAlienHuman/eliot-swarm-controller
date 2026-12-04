@@ -168,7 +168,6 @@ impl Router {
                 | "goal.get"
                 | "launch.intent.get"
                 | "launch.queue"
-                | "timer.get"
                 | "task.get"
                 | "task.gate.get"
                 | "provider.holds"
@@ -363,10 +362,6 @@ impl Router {
                 .map(RpcReply::into_value),
             "launch.queue" => self
                 .read_launch_queue(RpcParams::new(params), principal)
-                .await
-                .map(RpcReply::into_value),
-            "timer.get" => self
-                .timer_get(RpcParams::new(params), principal)
                 .await
                 .map(RpcReply::into_value),
             "task.get" => self

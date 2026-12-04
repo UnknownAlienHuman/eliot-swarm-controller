@@ -678,25 +678,6 @@ fn admit_targetless_tx(
     Ok(None)
 }
 
-/// Admit one targetless `run`: no Agent bindings, frozen run intent only.
-fn admit_run_tx(
-    tx: &Transaction<'_>,
-    principal: &str,
-    request: &SubmitCommand,
-    payload_digest: &[u8],
-    preparation: &Option<WorkspacePreparationInput>,
-    now: i64,
-    events: &mut Vec<Event>,
-) -> Result<Option<String>> {
-    require_no_agent_bindings(
-        request,
-        preparation,
-        "run is a targetless command without Agent bindings",
-    )?;
-    scripts::decode_frozen_run(&request.args)?;
-    admit_targetless_tx(tx, principal, request, payload_digest, now, events)
-}
-
 /// Admit one targetless `git.fetch`: no Agent bindings, frozen intent only.
 fn admit_git_fetch_tx(
     tx: &Transaction<'_>,
@@ -2480,15 +2461,12 @@ fn submit_tx_mode(
             observer::admit(tx, principal, &request, &payload_digest, now, &mut events)?;
             None
         }
-        Run => admit_run_tx(
-            tx,
-            principal,
-            &request,
-            &payload_digest,
-            &preparation,
-            now,
-            &mut events,
-        )?,
+        Run => {
+            return Err(Error::new(
+                ErrorCode::NotAllowed,
+                "Run execution has been retired",
+            ));
+        }
         GitFetch => admit_git_fetch_tx(
             tx,
             principal,

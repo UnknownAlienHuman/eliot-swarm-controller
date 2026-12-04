@@ -1,10 +1,10 @@
 use super::*;
 use eliot_core::ErrorCode;
+use eliot_core::api::LaunchWaitReason;
 use eliot_core::api::{
-    LaunchIntentGetRequest, LaunchQueueListRequest, LaunchQueueRequest, LaunchWaitReason,
-    ManagerBudgetRequest,
+    LaunchIntentGetRequest, LaunchQueueListRequest, LaunchQueueRequest, ManagerBudgetRequest,
 };
-use eliot_store::{DirectLaunchArbitration, PendingLaunch, TimerWait};
+use eliot_store::{DirectLaunchArbitration, PendingLaunch};
 use std::collections::VecDeque;
 use tokio::sync::oneshot;
 
@@ -209,9 +209,9 @@ impl Router {
         let attempt = match &result {
             Ok(_) => LaunchArbitrationAttempt::Admitted,
             Err(error) if error.code == ErrorCode::CapacityUnavailable => {
-                let wait = TimerWait::from_error(error, None, false);
+                let wait = launch_wait_reason(error, false);
                 LaunchArbitrationAttempt::CapacityWait(
-                    wait.map_or_else(|| "reservation".into(), |wait| wait.reason.scope),
+                    wait.map_or_else(|| "reservation".into(), |wait| wait.scope),
                 )
             }
             Err(_) => LaunchArbitrationAttempt::Other,
@@ -377,34 +377,6 @@ impl Router {
         ))
     }
 
-    pub(crate) async fn rule_has_open_actions(&self, principal: &str, rule: &str) -> Result<bool> {
-        self.inner
-            .store
-            .lock()
-            .await
-            .rule_has_open_actions(principal, rule)
-    }
-
-    pub(crate) async fn arbitration_timer_wait(
-        &self,
-        state: &TimerStateView,
-    ) -> Result<Option<(String, TimerWait)>> {
-        self.inner.store.lock().await.timer_wait(state)
-    }
-
-    pub(crate) async fn prepare_assignment_launch(
-        &self,
-        request: SubmitCommand,
-        owner_automation: bool,
-    ) -> Result<PreparedSubmission> {
-        validate_rule_launch_action(&request, None)?;
-        let prepared = self
-            .prepare_arbitrated_launch(request, &Principal::Owner, owner_automation)
-            .await?;
-        validate_rule_launch_preparation(&prepared)?;
-        Ok(prepared)
-    }
-
     async fn prepare_arbitrated_launch(
         &self,
         request: SubmitCommand,
@@ -546,20 +518,18 @@ impl Router {
             }
             Err(error)
                 if error.code == ErrorCode::DaemonUpdateInProgress
-                    || (error.code == ErrorCode::Unavailable && !self.rule_firings_open()) =>
+                    || (error.code == ErrorCode::Unavailable
+                        && self.inner.mode.load(Ordering::SeqCst) != super::MODE_OPEN) =>
             {
                 Ok(LaunchArbitrationAttempt::Other)
             }
-            Err(error)
-                if let Some(wait) =
-                    TimerWait::from_error(&error, route.clone(), intent.owner_automation) =>
-            {
+            Err(error) if let Some(wait) = launch_wait_reason(&error, intent.owner_automation) => {
                 let capacity_scope =
-                    (wait.reason.code == "capacity_unavailable").then(|| wait.reason.scope.clone());
-                if intent.view.reason.as_ref() != Some(&wait.reason) || intent.route != route {
+                    (wait.code == "capacity_unavailable").then(|| wait.scope.clone());
+                if intent.view.reason.as_ref() != Some(&wait) || intent.route != route {
                     self.inner.store.lock().await.note_launch_wait(
                         intent,
-                        wait.reason,
+                        wait.clone(),
                         route.as_deref(),
                         false,
                     )?;
@@ -709,5 +679,46 @@ fn encode<T: serde::Serialize>(value: T) -> Result<RpcReply<T>> {
             ErrorCode::Internal,
             "cannot encode launch arbitration readback",
         )
+    })
+}
+
+fn launch_wait_reason(
+    error: &eliot_core::Error,
+    owner_automation: bool,
+) -> Option<LaunchWaitReason> {
+    let scope = match error.code.as_str() {
+        "capacity_unavailable" => error
+            .message
+            .strip_prefix("configured capacity bound ")
+            .and_then(|text| {
+                text.rsplit_once(" max_live=")
+                    .or_else(|| text.rsplit_once(" max_busy="))
+            })
+            .map_or("reservation", |(scope, _)| scope),
+        "provider_held" => error
+            .message
+            .strip_prefix("provider scope ")
+            .and_then(|text| text.split_once(" is held"))
+            .map_or("profile", |(scope, _)| scope),
+        "quota_reserve" | "quota_unknown" => "profile",
+        "transfer_in_progress" => "transfer",
+        "workspace_unavailable" => "workspace",
+        _ => return None,
+    };
+    Some(LaunchWaitReason {
+        code: error.code.as_str().to_owned(),
+        scope: scope.to_owned(),
+        changed_by: if owner_automation {
+            "owner"
+        } else if scope.starts_with("manager_assignment:")
+            && error
+                .message
+                .ends_with("; current manager can change the delegated limit")
+        {
+            "owner_or_delegated_manager"
+        } else {
+            "owner"
+        }
+        .to_owned(),
     })
 }

@@ -27,8 +27,7 @@ pub(crate) mod recovery;
 pub(crate) mod settings;
 
 pub(crate) use automation::{
-    AutomationConfig, GitBaseNoticeConfig, RunGrantConfig, load_automation_config,
-    load_automation_config_snapshot, load_folder_compatibility_config,
+    AutomationConfig, GitBaseNoticeConfig, load_automation_config, load_automation_config_snapshot,
 };
 use projects::{ProjectEntry, project_registrations_in};
 pub(crate) use projects::{
@@ -623,6 +622,11 @@ pub(crate) fn capture_build_inputs(
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct FileConfig {
+    // The accepted definitions Store owns these sections after bootstrap.
+    #[serde(default, rename = "extensions")]
+    _extensions: Option<serde::de::IgnoredAny>,
+    #[serde(default, rename = "process_profiles")]
+    _process_profiles: Option<serde::de::IgnoredAny>,
     #[serde(default)]
     profiles: HashMap<String, toml::Spanned<ProfileEntry>>,
     #[serde(default)]
@@ -2361,7 +2365,18 @@ pub(crate) fn bootstrap_definitions(
     store: &mut eliot_store::Store,
     policy: &core::SecretPolicy,
 ) -> core::Result<()> {
-    use core::api::WorkflowDefinition;
+    use core::api::{ExtensionConfig, WorkflowDefinition};
+    let extension_config = if store.extension_config()?.config_rev == 0 {
+        let source = read_config_source(data_root)?.unwrap_or_default();
+        let source =
+            settings::project_source_sections(&source, core::api::EXTENSION_CONFIG_SECTIONS);
+        let definition = ExtensionConfig::from_toml(&source)?;
+        require_definition_safe(&definition, policy)?;
+        validate_extension_environment(data_root, definition.process_profiles.values())?;
+        Some(definition)
+    } else {
+        None
+    };
     let workflow = if store.workflow_definition()?.workflow_rev == 0 {
         Some(
             read_definition_source(data_root, "workflow.toml")?
@@ -2399,7 +2414,74 @@ pub(crate) fn bootstrap_definitions(
     if let Some(routes) = &routes {
         require_definition_safe(&routes.definition, policy)?;
     }
-    store.bootstrap_definitions(workflow.as_ref(), routes, seed_retained_routes)
+    store.bootstrap_definitions(
+        workflow.as_ref(),
+        routes,
+        seed_retained_routes,
+        extension_config.as_ref(),
+    )?;
+    let accepted = store.extension_config()?;
+    if let Err(error) = settings::export_extension_config(data_root, &accepted.definition) {
+        crate::logging::record(policy, "config.extension_export_failed", &[], Some(&error));
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_extension_environment<'a>(
+    data_root: &Path,
+    profiles: impl IntoIterator<Item = &'a core::api::ProcessProfile>,
+) -> core::Result<()> {
+    let mut names = profiles
+        .into_iter()
+        .flat_map(|profile| &profile.pass_env)
+        .peekable();
+    if names.peek().is_none() {
+        return Ok(());
+    }
+    let mut credential_names = Vec::new();
+    if let Some((config, _)) = read_config(data_root)? {
+        credential_names = configured_route_credential_env_names(&config.proxies);
+        credential_names.extend(config.profiles.values().filter_map(|entry| {
+            entry.get_ref().local_provider.as_ref()?["api_key_env"]
+                .as_str()
+                .map(str::trim)
+                .map(str::to_owned)
+        }));
+    }
+    if names.any(|name| protected_extension_env_name(name, &credential_names)) {
+        return Err(core::Error::new(
+            ErrorCode::NotAllowed,
+            "extension environment includes a protected name",
+        ));
+    }
+    Ok(())
+}
+
+fn protected_extension_env_name(name: &str, credential_names: &[String]) -> bool {
+    let uppercase = name.to_ascii_uppercase();
+    uppercase.starts_with("ELIOT_")
+        || uppercase.starts_with("GIT_")
+        || native_store_selector(name).is_some()
+        || credential_names
+            .iter()
+            .any(|credential| env_name_matches(name, credential))
+        || uppercase.split('_').any(|part| {
+            matches!(
+                part,
+                "ROLE" | "TOKEN" | "CREDENTIAL" | "CREDENTIALS" | "PASSWORD" | "SECRET" | "AUTH"
+            )
+        })
+        || [
+            "_API_KEY",
+            "_ACCESS_KEY",
+            "_PRIVATE_KEY",
+            "_BASE_URL",
+            "_ENDPOINT",
+            "_ROUTE",
+            "_ACCOUNT",
+        ]
+        .iter()
+        .any(|suffix| uppercase.ends_with(suffix))
 }
 
 fn plan_loaded_profile_routes(
@@ -3075,42 +3157,6 @@ pub fn review_pin_refusal(data_root: &Path, author: &str, reviewer: &str) -> Opt
         ));
     }
     None
-}
-
-/// Find a named review profile in one configuration revision. An explicit
-/// profile is a pin. A role preserves its configured candidate order.
-pub(crate) fn select_review_profile(
-    data_root: &Path,
-    pinned: Option<&str>,
-    role: Option<&str>,
-    approved: Option<&[String]>,
-    eligible: impl Fn(&str, &Value) -> bool,
-) -> core::Result<Option<String>> {
-    let Some((config, source)) = read_config(data_root)? else {
-        return Ok(None);
-    };
-    let candidates: Vec<&str> = if let Some(name) = pinned {
-        vec![name]
-    } else if let Some(role) = role {
-        config
-            .routing
-            .candidates(role)
-            .unwrap_or_default()
-            .iter()
-            .map(String::as_str)
-            .collect()
-    } else {
-        let mut names: Vec<_> = config.profiles.keys().map(String::as_str).collect();
-        names.sort_unstable();
-        names
-    };
-    Ok(candidates.into_iter().find_map(|name| {
-        if approved.is_some_and(|profiles| !profiles.iter().any(|approved| approved == name)) {
-            return None;
-        }
-        let snapshot = resolve_profile_in(&config, &source, name).ok()?;
-        eligible(name, &snapshot).then(|| name.to_owned())
-    }))
 }
 
 fn bind_route_and_capacity(

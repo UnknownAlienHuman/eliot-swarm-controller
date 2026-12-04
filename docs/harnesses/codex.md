@@ -427,35 +427,10 @@ required. Keep the model choice in the profile, outside core types and tests.
 
 ## Recipes
 
-Three copy-pasteable Codex-profile recipes live in
-[`config/recipes/`](../../config/recipes/). Each rule file or goal command is written for a
-native Codex profile; the timer example uses the local checkout and fetch endpoint from
-the example registration. CI never runs these against a fake profile.
+For scheduled Tasks and event-triggered Tasks or messages, use the
+[accepted trigger configuration](../swarm/implementation/config.md#триггеры-расписание-и-события).
 
-### 1. Hourly `git.fetch` of a registered project
-
-Copy `config/recipes/timer-git-fetch.toml` to `<data_dir>/rules/`, and register
-the project in `<data_dir>/config.toml` (the file header shows an example
-`[projects.app]` snippet). Verify, then fire immediately with the same action:
-
-```powershell
-& $swarm --data-dir $dataDir timer show refresh-origin-main
-& $swarm --data-dir $dataDir timer run refresh-origin-main
-```
-
-### 2. Resume on an exact stop
-
-Copy `config/recipes/event-resume-after-stop.toml` to `<data_dir>/rules/`,
-replace `YOUR_STOP_COMMAND_ID` with a ULID, then stop with that id:
-
-```powershell
-& $swarm --data-dir $dataDir --id YOUR_STOP_COMMAND_ID stop $agent --generation 1
-```
-
-When that exact stop is applied, the rule resumes the agent into a new
-generation. Verify with `rule show resume-after-known-stop`.
-
-### 3. Bounded Eliot-mode Goal
+### Bounded Eliot-mode Goal
 
 ```powershell
 & $swarm --data-dir $dataDir goal set $agent --text "Make the changed package build." --max-rounds 5 --check cargo build --locked -p eliot-daemon --all-targets

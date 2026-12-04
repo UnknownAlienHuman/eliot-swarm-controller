@@ -14,6 +14,7 @@ mod cleanup;
 mod coord;
 mod daemon;
 mod definitions;
+pub(crate) mod extension;
 mod git;
 mod operator;
 mod organization;
@@ -175,6 +176,9 @@ pub(crate) fn dispatch(
             Box::pin(cleanup::run_artifact(args, data_dir, json_output, id))
         }
         CliCommand::Settings(args) => Box::pin(settings::run(args, data_dir, json_output)),
+        CliCommand::Config(args) => {
+            Box::pin(definitions::run_config(args, data_dir, json_output, id))
+        }
         CliCommand::Routes(args) => {
             Box::pin(definitions::run_routes(args, data_dir, json_output, id))
         }
@@ -192,6 +196,7 @@ pub(crate) fn dispatch(
         }
         CliCommand::Mcp(args) => Box::pin(daemon::run_mcp(args, data_dir, json_output)),
         CliCommand::Completion { .. }
+        | CliCommand::Extension(_)
         | CliCommand::NativeAuthHelper { .. }
         | CliCommand::DesktopRecoveryHelper { .. } => {
             unreachable!("local commands are handled before dispatch")
@@ -210,8 +215,6 @@ pub(crate) fn dispatch(
             Box::pin(rules::run_provider(args, data_dir, json_output, id))
         }
         CliCommand::Project(args) => Box::pin(rules::run_project(args, data_dir, json_output, id)),
-        CliCommand::Rule(args) => Box::pin(rules::run_rule(args, data_dir, json_output, id)),
-        CliCommand::Timer(args) => Box::pin(rules::run_timer(args, data_dir, json_output, id)),
         CliCommand::Goal(args) => Box::pin(rules::run_goal(args, data_dir, json_output, id)),
         CliCommand::Discover(args) => Box::pin(agents::run_discover(args, data_dir, json_output)),
         CliCommand::Harnesses => Box::pin(agents::run_harnesses(data_dir, json_output)),
