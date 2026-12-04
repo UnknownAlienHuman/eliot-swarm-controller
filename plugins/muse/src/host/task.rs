@@ -291,7 +291,7 @@ impl MusePlugin {
             )
         })?;
         let text = format!(
-            "{}\n\nUse the Attempt-scoped Swarm CLI at `{}` for Task operations such as `task done`, `task note`, and `task blocked`.",
+            "{}\n\nUse the Attempt-scoped Swarm CLI at `{}` for Task operations such as `task done`, `task note`, and `task blocked`. For methods without a CLI subcommand, run the same executable as `mcp --require-attempt` and use `swarm_search` or `swarm_run` over stdio.",
             request.text,
             eliot_core::display_path(&cli.to_string_lossy())
         );

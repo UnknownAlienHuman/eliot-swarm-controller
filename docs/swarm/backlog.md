@@ -394,7 +394,7 @@ Context — [operations.md](implementation/operations.md), [config.md](implement
 Base — `74fa0bdd45970ee39cbc06d5a8a009ea9920d46c`, 2026-12-03.
 Open alongside earlier stages.
 
-- [ ] **Qualify Muse Code on the shared Runtime.** Move the existing MSP adapter onto scoped Task Attempt and ordinary Agent delivery, interrupt, stop and retained-session resume. Use the selected executable and accepted profile revision in doctor. Qualify the installed current release on a real project. Lose the reply to a native effect and reconcile by the original scope, operation and native identity before retrying. Report unavailable or unproven capabilities with the reason.
+- [x] **Qualify Muse Code on the shared Runtime.** Move the existing MSP adapter onto scoped Task Attempt and ordinary Agent delivery, interrupt, stop and retained-session resume. Use the selected executable and accepted profile revision in doctor. Qualify the installed current release on a real project. Lose the reply to a native effect and reconcile by the original scope, operation and native identity before retrying. Report unavailable or unproven capabilities with the reason.
   Needs: Stage 6 items 1–5 and 8 for Windows qualification, and item 6 for the Linux image.
 - [ ] **Qualify Antigravity on the shared Runtime.** Move the existing ACP route onto the same scoped delivery, custody and recovery path. Extract the ACP behavior used by this route and preserve only the capabilities proved by negotiation and live runs. Qualify the current release for both scopes, including interrupt, exact-session load and a lost prompt reply. Surface unsupported or unproven behavior in doctor before admission uses it.
   Needs: Stage 6 items 1–5 and 8 for Windows qualification, and item 6 for the Linux image.
