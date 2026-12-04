@@ -360,6 +360,7 @@ impl DataDir {
                 process_birth,
                 endpoint: endpoint.to_owned(),
                 diagnostic_version: diagnostic_version.to_owned(),
+                rpc_protocol: Some(eliot_core::rpc::DAEMON_RPC_PROTOCOL),
             };
             let bytes = serde_json::to_vec_pretty(&info)
                 .map_err(|error| Error::new(ErrorCode::DaemonMetadata, error.to_string()))?;
