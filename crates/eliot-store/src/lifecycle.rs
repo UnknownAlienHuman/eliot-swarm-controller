@@ -1927,6 +1927,12 @@ fn mark_lost_turn_unknown_tx(
     events: &mut Vec<Event>,
 ) -> Result<()> {
     if let Some(turn_id) = agent.active_turn.as_deref() {
+        coordination::sync_owner_wait_tx(
+            tx,
+            &turn_recovery::agent_stall_subject(agent_num, generation, turn_id),
+            None,
+            now,
+        )?;
         let exists = load_turn(tx, agent_num, generation, turn_id)?.is_some();
         if exists {
             db!(tx.execute(
@@ -2445,6 +2451,12 @@ fn mark_stop_turn_unknown_tx(
     now: i64,
     events: &mut Vec<Event>,
 ) -> Result<()> {
+    coordination::sync_owner_wait_tx(
+        tx,
+        &turn_recovery::agent_stall_subject(agent_num, generation, turn_id),
+        None,
+        now,
+    )?;
     let changed = db!(tx.execute(
         "UPDATE turns SET state = 'unknown', completed_at = COALESCE(completed_at, ?1)
          WHERE agent = ?2 AND generation = ?3 AND turn_id = ?4 AND state <> 'unknown'",

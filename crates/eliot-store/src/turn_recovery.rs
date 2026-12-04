@@ -2,7 +2,10 @@ use super::native_events::{persist_effects, verified_native_event_cause_tx};
 use super::*;
 
 mod historical;
+mod progress;
 pub use historical::{HistoricalTurn, HistoricalTurnCursor};
+pub use progress::{NativeTurnProgress, TurnStallEvidence};
+pub(super) use progress::{agent_stall_subject, task_stall_subject};
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct ActiveTurnRecovery {
@@ -24,6 +27,8 @@ pub enum RecoveredTurn {
     NativeExited,
     /// The bounded reads proved nothing.
     Inconclusive,
+    /// A bound turn with complete, unchanged native and custody observations.
+    Stalled(NativeTurnProgress, TurnStallEvidence),
 }
 
 impl Store {
@@ -64,7 +69,12 @@ impl Store {
         if agent.generation != captured.generation
             || agent.native_scope != captured.native_scope
             || agent.native_ref != captured.native_ref
-            || active_turn_recovery(&tx, &agent)?.as_ref() != Some(binding)
+            || match &outcome {
+                RecoveredTurn::Stalled(expected, _) => {
+                    progress::agent_turn_progress_on(&tx, &agent)?.as_ref() != Some(expected)
+                }
+                _ => active_turn_recovery(&tx, &agent)?.as_ref() != Some(binding),
+            }
         {
             return Ok(Vec::new());
         }
@@ -73,6 +83,10 @@ impl Store {
             &outcome,
             RecoveredTurn::Terminal(_) | RecoveredTurn::NativeExited
         );
+        let stall = match &outcome {
+            RecoveredTurn::Stalled(_, evidence) => Some(evidence.clone()),
+            _ => None,
+        };
         let (kind, mut data) = match outcome {
             RecoveredTurn::Terminal(mut terminal) => {
                 if binding.view_projection_gap {
@@ -81,6 +95,7 @@ impl Store {
                 }
                 ("turn.completed", terminal)
             }
+            RecoveredTurn::Stalled(_, evidence) => ("turn.unknown", evidence.event_data()),
             unknown => {
                 let reason = if binding.view_projection_gap {
                     core::api::HarnessCapabilities::of(&agent.harness)
@@ -145,6 +160,16 @@ impl Store {
         let terminal = insert_daemon_event_input(&tx, event)?;
         let terminal_seq = terminal.seq;
         events.push(terminal);
+        if let Some(evidence) = stall {
+            progress::record_stall_wait(
+                &tx,
+                &progress::agent_stall_subject(agent_num, agent.generation, &binding.turn_id),
+                &agent.id,
+                terminal_seq,
+                &evidence,
+                now,
+            )?;
+        }
         let (commands, provider_events) = persist_effects(
             &tx,
             &effects,
@@ -220,6 +245,7 @@ pub(super) fn resolves_recovered_turn_tx(
             "SELECT json_extract(data, '$.command_id') IS ?4 AND (
                     (NOT ?6 AND source = 'daemon' AND json_type(data, '$.source_event_seq') IS 'integer')
                     OR (source = 'stream' AND json_extract(data, '$.reason') IS ?5)
+                    OR (source = 'daemon' AND json_extract(data, '$.reason') IS ?9)
                     OR (?7 AND ?4 IS NULL AND source = 'stream'
                         AND json_extract(data, '$.reason') IS ?8))
              FROM events INDEXED BY events_agent
@@ -231,10 +257,11 @@ pub(super) fn resolves_recovered_turn_tx(
                 generation,
                 turn_id,
                 command_id,
-                core::limits::NATIVE_TERMINAL_DEADLINE_REASON,
+                core::limits::LEGACY_NATIVE_TERMINAL_DEADLINE_REASON,
                 agent.active_turn.as_deref() == Some(turn_id),
                 agent.state == AgentState::Idle && agent.active_turn.is_none(),
                 core::limits::NATIVE_TERMINAL_UNCONFIRMED_REASON,
+                core::limits::NATIVE_PROGRESS_STALLED_REASON,
             ],
             |row| row.get(0),
         )

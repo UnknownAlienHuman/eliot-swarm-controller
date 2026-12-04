@@ -292,6 +292,9 @@ where
         }
     }
     if let IntakeSource::Task(source) = &source {
+        if let Some(state) = source.state.upgrade() {
+            state.monitoring.detach_task_progress(&source.runtime);
+        }
         source
             .drained
             .send_replace(!unsettled_source && client.reader_drained());
@@ -348,6 +351,7 @@ async fn dispatch_agent_request(
         "events.put"
             | "usage.sample"
             | PUT_PREVIEW
+            | "runtime.progress"
             | "source.gap"
             | "source.handoff"
             | "source.health"
@@ -383,6 +387,12 @@ async fn dispatch_agent_request(
             Err(error)
         } else {
             match method.as_str() {
+                "runtime.progress" if observation.is_none() => {
+                    runtime_progress_turn(&params).map(|turn| {
+                        monitoring.note_agent_turn_progress(agent_id, generation, turn);
+                        Value::Bool(true)
+                    })
+                }
                 PUT_PREVIEW => {
                     let current = state
                         .upgrade()
@@ -395,6 +405,11 @@ async fn dispatch_agent_request(
                                 && chunk.generation == generation
                                 && chunk.valid() =>
                         {
+                            monitoring.note_agent_turn_progress(
+                                agent_id,
+                                generation,
+                                &chunk.turn_id,
+                            );
                             bus.previews.put(chunk, Arc::clone(source_credentials));
                             Ok(Value::Bool(true))
                         }
@@ -749,6 +764,7 @@ async fn dispatch_task_request(
         Ok(_) if method == journal::CAPACITY_REPORT => {
             report_task_journal_full(source, request_deadline).await
         }
+        Ok(params) if method == "runtime.progress" => note_task_runtime_progress(source, &params),
         Ok(_) if method != "events.put" => Err(Error::new(
             ErrorCode::Unsupported,
             "Task plugin host callback is unsupported",
@@ -765,6 +781,37 @@ async fn dispatch_task_request(
         .as_ref()
         .is_err_and(|error| error.code == ErrorCode::Unknown);
     (result, unsettled)
+}
+
+fn runtime_progress_turn(params: &Value) -> Result<&str> {
+    params["turn_id"]
+        .as_str()
+        .filter(|turn| eliot_core::api::valid_preview_id(turn))
+        .ok_or_else(|| {
+            Error::new(
+                ErrorCode::Invalid,
+                "Runtime progress requires an exact native turn",
+            )
+        })
+}
+
+fn note_task_runtime_progress(source: &TaskEventSource, params: &Value) -> Result<Value> {
+    let turn = runtime_progress_turn(params)?;
+    let scope: CommandScope = serde_json::from_value(params["scope"].clone())
+        .map_err(|_| Error::new(ErrorCode::Invalid, "Task progress has no command scope"))?;
+    scope.validate()?;
+    if scope.execution_scope() != source.runtime.execution_scope() {
+        return Err(Error::new(
+            ErrorCode::ScopeMismatch,
+            "Task progress is outside the Runtime execution scope",
+        ));
+    }
+    if let Some(state) = source.state.upgrade() {
+        state
+            .monitoring
+            .note_task_turn_progress(&source.runtime, scope, turn);
+    }
+    Ok(Value::Bool(true))
 }
 
 async fn report_task_journal_full(source: &TaskEventSource, until: Instant) -> Result<Value> {

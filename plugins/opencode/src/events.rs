@@ -23,9 +23,7 @@ use eliot_core::{
     ContextItem, ContextOutcome, Error, InjectPoint, PendingRequest, ProviderRestriction,
     ProviderRestrictionKind, Result, SecretPolicy, SessionUsage, TurnUsage,
     api::{AGENT_NOTICE_MESSAGE_CHARS, NativeNotice, NativeNoticeKind},
-    limits::{
-        MAX_NATIVE_INBOUND_FRAME_BYTES, MAX_TOOL_COMMAND_BYTES, NATIVE_TERMINAL_DEADLINE_REASON,
-    },
+    limits::{MAX_NATIVE_INBOUND_FRAME_BYTES, MAX_TOOL_COMMAND_BYTES},
 };
 use eliot_plugin::{
     CommitSink, MAX_EVENT_BYTES, PeerClient,
@@ -36,8 +34,7 @@ use eliot_plugin::{
     protocol::{HookEvent, HookResponse},
     session::{
         EVENT_DEADLINE, StreamSource, attach_final_text, attach_native_error, event_id,
-        is_blank_native_text, native_terminal_inactivity, next_input_outcomes,
-        with_claimed_context,
+        is_blank_native_text, next_input_outcomes, with_claimed_context,
     },
     turn_readback::{HistoryMessage, HistoryPage, TurnHistory, read_turn_history},
 };
@@ -435,8 +432,7 @@ struct EventProcessor {
     close_frames: bool,
     writes_blocked: bool,
     gap_reported: bool,
-    terminal_deadline: Option<Instant>,
-    terminal_inactivity: std::time::Duration,
+    progress: eliot_plugin::runtime_progress::RuntimeProgressPulse,
     pending: Option<PendingInbox>,
     compaction: Option<CompactWatch>,
     compaction_start: Option<CompactionStart>,
@@ -700,10 +696,10 @@ impl EventHandle {
         .await
     }
 
-    pub(crate) async fn await_terminal(&self, turn_id: &str, deadline: Instant) -> Result<()> {
+    pub(crate) async fn await_terminal_until(&self, turn_id: &str, until: Instant) -> Result<()> {
         let mut status = self.actor.watch().clone();
         let terminal = timeout_at(
-            deadline,
+            until,
             status.wait_for(|state| {
                 state.failure.is_some()
                     || state
@@ -716,7 +712,7 @@ impl EventHandle {
         .map_err(|_| {
             Error::new(
                 ErrorCode::Unknown,
-                "OpenCode Task terminal fact was not observed before shutdown",
+                "OpenCode Task terminal fact was not observed before the grace window ended",
             )
         })?
         .map_err(|_| {
@@ -837,8 +833,7 @@ impl EventProcessor {
             close_frames: false,
             writes_blocked: false,
             gap_reported: false,
-            terminal_deadline: None,
-            terminal_inactivity: native_terminal_inactivity(),
+            progress: eliot_plugin::runtime_progress::RuntimeProgressPulse::default(),
             pending: None,
             compaction: None,
             compaction_start: None,
@@ -1511,33 +1506,7 @@ impl EventProcessor {
             data["context_outcomes"] = json!(next_input_outcomes(&context, &command_id));
         }
         self.commit_event("turn.started", native_id, data).await?;
-        self.terminal_deadline = Some(Instant::now() + self.terminal_inactivity);
         Ok(())
-    }
-
-    async fn expire_terminal_deadline(&mut self) -> Result<()> {
-        self.terminal_deadline = None;
-        let Some(input) =
-            self.status.turn_input.clone().filter(|input| {
-                self.status.active_turn_id.as_deref() == Some(input.turn_id.as_str())
-            })
-        else {
-            return Ok(());
-        };
-        let native_id = event_id(
-            self.status.session_id.as_deref().unwrap_or_default(),
-            &input.turn_id,
-            &input.turn_id,
-            "turn.unknown",
-            "opencode",
-            "OpenCode",
-        )?;
-        let data = json!({
-            "command_id": input.command_id,
-            "turn_id": input.turn_id,
-            "reason": NATIVE_TERMINAL_DEADLINE_REASON,
-        });
-        self.commit_event("turn.unknown", native_id, data).await
     }
 
     /// Start the owned-generation context poll once readiness proved the
@@ -1836,10 +1805,16 @@ impl EventProcessor {
                 self.expected_seq == Some(durable.seq)
                     && self.status.session_id.as_deref() == Some(durable.aggregate_id.as_str())
             });
-        let active_progress = self.is_active_turn_progress(&envelope);
         self.check_sequence(&envelope).await?;
-        if active_progress {
-            self.refresh_terminal_deadline();
+        if self.is_active_turn_progress(&envelope)
+            && let Some(turn_id) = self.status.active_turn_id.as_deref()
+        {
+            if let Some(source) = &self.task_source {
+                source.pulse_progress(turn_id);
+            } else {
+                self.progress
+                    .pulse(Some(self.host.clone()), turn_id, &self.credential, None);
+            }
         }
         match envelope.event_type.as_str() {
             "server.connected" => {
@@ -1888,6 +1863,36 @@ impl EventProcessor {
             _ if is_known_streaming_detail(&envelope.event_type) => Ok(()),
             _ => self.commit_unclassified_event(&envelope).await,
         }
+    }
+
+    /// Identify native streaming or tool activity belonging to the active turn.
+    fn is_active_turn_progress(&self, envelope: &SseEnvelope) -> bool {
+        let (Some(session), Some(turn)) = (
+            self.status.session_id.as_deref(),
+            self.status.active_turn_id.as_deref(),
+        ) else {
+            return false;
+        };
+        let named_session = envelope.data.get("sessionID");
+        let durable = envelope.durable.as_ref();
+        if named_session.is_some_and(|id| id.as_str() != Some(session))
+            || durable.is_some_and(|record| {
+                record.aggregate_id != session
+                    || self.expected_seq.is_some_and(|next| record.seq < next)
+            })
+        {
+            return false;
+        }
+        let kind = envelope.event_type.as_str();
+        if let Some(id) = envelope.data.get("turnID") {
+            return id.as_str() == Some(turn) && (named_session.is_some() || durable.is_some());
+        }
+        (named_session.is_some() || durable.is_some())
+            && (kind.starts_with("session.step.")
+                || kind.starts_with("session.tool.")
+                || kind.starts_with("session.text.")
+                || kind.starts_with("session.reasoning.")
+                || kind == "session.retry.scheduled")
     }
 
     async fn observe_session_status(&mut self, envelope: &SseEnvelope) -> Result<()> {
@@ -2800,7 +2805,6 @@ impl EventProcessor {
         let Some((command_id, turn_id)) = self.resolve_terminal_turn().await? else {
             return Ok(());
         };
-        self.terminal_deadline = None;
         // Fence the captured turn the moment its terminal is observed,
         // independent of readback success: controls interleaving with
         // the readback await below must never see it active again, and
@@ -3008,7 +3012,6 @@ impl EventProcessor {
             });
         }
         self.status.stopped = true;
-        self.terminal_deadline = None;
         self.status.ready = false;
         self.status.active_command_id = None;
         self.status.active_turn_id = None;
@@ -3029,9 +3032,6 @@ impl EventProcessor {
     }
 
     async fn commit_event(&mut self, kind: &str, native_id: String, data: Value) -> Result<()> {
-        let current = data["turn_id"]
-            .as_str()
-            .is_some_and(|turn| self.status.active_turn_id.as_deref() == Some(turn));
         if let Some(source) = &self.task_source {
             source.retain(kind, native_id, data).await?;
         } else {
@@ -3039,48 +3039,7 @@ impl EventProcessor {
                 .commit_event(kind, native_id, data)
                 .await?;
         }
-        if current && kind != "turn.unknown" {
-            self.refresh_terminal_deadline();
-        }
         Ok(())
-    }
-
-    fn refresh_terminal_deadline(&mut self) {
-        if let Some(deadline) = &mut self.terminal_deadline {
-            *deadline = Instant::now() + self.terminal_inactivity;
-        }
-    }
-
-    /// OpenCode has one execution lane per session. Its ordered execution
-    /// deltas belong to the associated turn, including the deltas we do not
-    /// publish to the Store.
-    fn is_active_turn_progress(&self, envelope: &SseEnvelope) -> bool {
-        let (Some(session), Some(turn)) = (
-            self.status.session_id.as_deref(),
-            self.status.active_turn_id.as_deref(),
-        ) else {
-            return false;
-        };
-        let named_session = envelope.data.get("sessionID");
-        let durable = envelope.durable.as_ref();
-        if named_session.is_some_and(|id| id.as_str() != Some(session))
-            || durable.is_some_and(|record| {
-                record.aggregate_id != session
-                    || self.expected_seq.is_some_and(|next| record.seq < next)
-            })
-        {
-            return false;
-        }
-        let kind = envelope.event_type.as_str();
-        if let Some(id) = envelope.data.get("turnID") {
-            return id.as_str() == Some(turn) && (named_session.is_some() || durable.is_some());
-        }
-        (named_session.is_some() || durable.is_some())
-            && (kind.starts_with("session.step.")
-                || kind.starts_with("session.tool.")
-                || kind.starts_with("session.text.")
-                || kind.starts_with("session.reasoning.")
-                || kind == "session.retry.scheduled")
     }
 
     async fn commit_unclassified_native(
@@ -4268,7 +4227,6 @@ async fn run(
 ) {
     loop {
         let accept_frames = processor.accept_frames;
-        let terminal_deadline = processor.terminal_deadline;
         // Frames win over controls when both are ready: association and
         // terminal handling must observe stream order first.
         tokio::select! {
@@ -4280,12 +4238,6 @@ async fn run(
                 }
                 processor.handle_frame(frame).await;
                 processor.report_gap_if_queue_empty(frames.is_empty()).await;
-            }
-            _ = eliot_plugin::retry::wait_until(terminal_deadline) => {
-                if let Err(error) = processor.expire_terminal_deadline().await {
-                    processor.status.source_unknown = true;
-                    processor.status.failure.get_or_insert(*error.message);
-                }
             }
             changed = stream.changed(), if accept_frames => {
                 let current = match changed {

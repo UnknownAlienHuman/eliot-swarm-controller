@@ -512,7 +512,8 @@ fn task_attempt_usage_turns(
              FROM events
              WHERE task_id=?1 AND task_gen=?2 AND attempt_id=?3 AND family='turn'
                AND ((source='runtime' AND native_id IS NOT NULL)
-                    OR (source='native_readback' AND kind='turn.completed'))
+                    OR (source='native_readback' AND kind='turn.completed')
+                    OR (source='daemon' AND kind='turn.unknown' AND json_extract(data,'$.reason')=?5))
                AND kind IN ('turn.started','turn.completed','turn.unknown','turn.usage')
                AND json_type(data,'$.turn_id')='text' AND json_extract(data,'$.turn_id')<>''
          ), ranked AS (
@@ -532,7 +533,8 @@ fn task_attempt_usage_turns(
         task,
         generation,
         attempt,
-        (MAX_ATTEMPT_USAGE_TURNS + 1) as i64
+        (MAX_ATTEMPT_USAGE_TURNS + 1) as i64,
+        core::limits::NATIVE_PROGRESS_STALLED_REASON,
     ]));
     let mut turns = Vec::new();
     while let Some(row) = db!(rows.next()) {
@@ -2458,10 +2460,6 @@ mod runtime {
                 let Some(wall) = task_turn_wall_available(tx, &scope.task)? else {
                     return Ok(None);
                 };
-                let (_, workflow) = super::tasks::budget_workflow(tx)?;
-                let limit = wall
-                    .unsigned_abs()
-                    .min(workflow.limits.turn_max_min.saturating_mul(60_000));
                 let config = super::config_overlay::task_send_config(tx, scope)?;
                 let changed = tx.execute(
                     "UPDATE task_attempt_custody SET turn_start_op_id=?4,turn_start_state='sending',
@@ -2482,7 +2480,7 @@ mod runtime {
                 ));
                 corrections::pick_task_corrections_tx(tx, scope, turn_op_id, core::TaskAttemptInitialSendParams {
                     scope: scope.clone(), text: text?, next_turn_op_id: None,
-                    previous_turn_id: None, budget_ms: limit, config, corrections: None, correction_texts: Vec::new(),
+                    previous_turn_id: None, budget_ms: wall.unsigned_abs(), config, corrections: None, correction_texts: Vec::new(),
                 }).map(Some)
             })
         }
@@ -6486,6 +6484,12 @@ impl Store {
                 data: json!({"turn_id": readback.turn_id, "outcome": outcome}),
             };
             // Cold evidence settles custody after exit. It cannot drive live turn detectors.
+            coordination::sync_owner_wait_tx(
+                tx,
+                &turn_recovery::task_stall_subject(&readback.runtime.op_id, &readback.turn_id),
+                None,
+                now,
+            )?;
             insert_task_native_event(tx, event, &readback.runtime, &readback.runtime.op_id, false)
                 .map(Some)
         })

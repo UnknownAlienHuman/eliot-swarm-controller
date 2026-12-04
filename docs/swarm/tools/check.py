@@ -506,11 +506,8 @@ def check_pair_guards(name: str, pair: tuple[str, str], guard_rows: list[str], p
         ("checking", "checks_red"): {"false_done": {("<", 2), (">=", 2)}},
         ("checking", "check_infra"): {"CheckRun.error_retries": {("<", 2), (">=", 2)}},
         ("review", "review_reject"): {"review_rejects": {("<", 3), (">=", 3)}},
-        ("running", "silence"): {"silence": {("<", 2), ("=", 2), (">=", 3)}},
         ("running", "no_progress"): {"no_progress_turns": {(">=", 15), ("<=", 15), (">=", 16)}, "no_progress": {("<", 2), (">=", 2)}},
         ("running", "blocked"): {"cant": {("<", 2), (">=", 2)}},
-        ("running", "turn_deadline"): {"turn_deadlines": {("<", 2), (">=", 2)}},
-        ("running", "tool_deadline"): {"tool_deadlines": {("<", 2), (">=", 2)}},
         ("running", "runtime_died"): {"restarts_10min": {("<", 3), (">=", 3)}},
         ("claimed", "launch_failed"): {"launch_failures": {("<", 3), (">=", 3)}},
         ("claimed", "claim_ttl"): {"launch_failures": {("<", 3), (">=", 3)}},
@@ -564,6 +561,16 @@ def check_pair_guards(name: str, pair: tuple[str, str], guard_rows: list[str], p
 
 
 def contract_text_check(md: str, problems: list[str]) -> None:
+    for term in (
+        "native_progress_stalled",
+        "verified process-family CPU/IO",
+        "30 minutes",
+        "Owner Envelope",
+        "Do not interrupt, retry",
+    ):
+        if term not in clean(md):
+            problems.append(f"нет обязательного правила shared progress detector: {term}")
+
     required = {
         "Fencing и scoped outbox команд Runtime": [
             "attempt_id", "task_id", "rev", "gen", "op_id", "COMMIT", "unknown",
@@ -572,8 +579,8 @@ def contract_text_check(md: str, problems: list[str]) -> None:
         "Счётчики Task": [
             "false_done", "review_rejects", "stop_blocks", "replacements",
             "launch_failures", "aux_restarts",
-            "no_progress_turns", "no_progress", "silence", "restarts_10min",
-            "cant", "turn_deadlines", "tool_deadlines", "auto_extends",
+            "no_progress_turns", "no_progress", "restarts_10min",
+            "cant", "auto_extends",
         ],
     }
     for heading, terms in required.items():
@@ -634,11 +641,8 @@ def check_counters(
         "replacements": ("не сбрасывается",),
         "no_progress_turns": ("доказанном прогрессе", "gen+1"),
         "no_progress": ("доказанном прогрессе", "gen+1"),
-        "silence": ("новое событие runtime", "cpu activity"),
         "restarts_10min": ("скользящем 10-минутном окне",),
         "cant": ("иной тип blocked", "прогресс"),
-        "turn_deadlines": ("не сбрасывается", "task"),
-        "tool_deadlines": ("не сбрасывается", "task"),
         "auto_extends": ("не сбрасывается", "ручное продление не увеличивает"),
     }
     for row in rows:
