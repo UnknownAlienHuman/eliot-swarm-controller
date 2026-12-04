@@ -55,7 +55,7 @@ pub(super) fn hold_owner_wait(hold: &ProviderHold) -> core::api::OwnerWait {
             {
                 Some(match harness {
                     Some(harness) => format!(
-                        "Sign in to {harness} with `swarm auth login --harness {harness}`, or add another qualified route."
+                        "Sign in through {harness}, then retry the route or select another qualified route."
                     ),
                     None => "Sign in to the harness for this Hold, or add another qualified route.".to_owned(),
                 })

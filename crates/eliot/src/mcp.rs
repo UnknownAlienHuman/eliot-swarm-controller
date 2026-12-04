@@ -18,6 +18,9 @@
 //! credential, token, or raw environment value is echoed to tool output or
 //! logs. `swarm_search` reads caller-visible methods and full argument schemas;
 //! `swarm_run` maps `{ command, args }` to the existing management client.
+//! `swarm_read` accepts only registry read methods (`!mutates`) through the
+//! same dispatch path, so read-only MCP clients can use it; anything else is
+//! refused with structured `not_allowed` before dispatch.
 //! A mutation call may omit `args.id`: this frontend mints one fresh ULID
 //! for that call, forwards it, and returns it as top-level `id` on both success
 //! and structured error. A caller that needs to recover after losing the whole
@@ -41,7 +44,7 @@ pub use http::run_http;
 
 use std::path::{Path, PathBuf};
 
-use eliot_core::api::discovery::is_mutation_id_method;
+use eliot_core::api::discovery::{is_mutation_id_method, is_read_only};
 use rmcp::ErrorData as McpError;
 use rmcp::handler::server::ServerHandler;
 use rmcp::model::{
@@ -54,9 +57,11 @@ use std::sync::Arc;
 
 const SEARCH_TOOL: &str = "swarm_search";
 const RUN_TOOL: &str = "swarm_run";
+const READ_TOOL: &str = "swarm_read";
 const SEARCH_LIMIT: usize = 10;
 const SEARCH_DESCRIPTION: &str = "Find registered Swarm operations visible to your identity, with summaries and full argument schemas.";
 const RUN_DESCRIPTION: &str = "Call a registered Swarm operation with inherited authentication. Omit a mutation id to mint one; retain it for same-id readback after an uncertain outcome. Never retry a mutation automatically.";
+const READ_DESCRIPTION: &str = "Call a read-only registered Swarm operation with inherited authentication. Mutations and unknown methods are refused with not_allowed; allowed reads use the same Grant and audit path as swarm_run.";
 const REQUIRE_AGENT_INSTRUCTIONS: &str = "Use swarm_search(query) to find registered methods and their argument schemas, then swarm_run(command,args) to call one. Identity is inherited; never pass credentials. Keep caller-provided mutation ids. After an uncertain mutation outcome, read back using the same id; never automatically retry.";
 
 const INVALID_ARGS_MESSAGE: &str = "tool arguments do not match the selected Swarm tool schema";
@@ -173,6 +178,7 @@ impl ServerHandler for EliotMcpHandler {
         std::future::ready(Ok(ListToolsResult::with_all_items(vec![
             search_tool_definition(),
             run_tool_definition(),
+            read_tool_definition(),
         ])))
     }
 
@@ -209,7 +215,7 @@ impl ServerHandler for EliotMcpHandler {
             } else {
                 ToolCaller::Local
             };
-            if !matches!(request.name.as_ref(), SEARCH_TOOL | RUN_TOOL) {
+            if !matches!(request.name.as_ref(), SEARCH_TOOL | RUN_TOOL | READ_TOOL) {
                 return Err(McpError::invalid_params("tool not found", None));
             }
             let args = request
@@ -237,6 +243,18 @@ impl ServerHandler for EliotMcpHandler {
                 .map_err(|_| McpError::invalid_params(INVALID_ARGS_MESSAGE, None))?;
             if parsed.command.trim().is_empty() {
                 return Err(McpError::invalid_params(INVALID_ARGS_MESSAGE, None));
+            }
+            if request.name.as_ref() == READ_TOOL && !is_read_only(&parsed.command) {
+                let error = eliot_core::Error::new(
+                    ErrorCode::NotAllowed,
+                    "method is not a read-only Swarm operation",
+                );
+                return Ok(CallToolResult::structured_error(mcp_error_value(
+                    &error,
+                    &request_id,
+                    None,
+                ))
+                .into());
             }
             let mut params_map = parsed.args;
             let output_id = if http {
@@ -538,6 +556,27 @@ fn run_tool_definition() -> Tool {
     );
     Tool::new(RUN_TOOL, RUN_DESCRIPTION, schema)
         .with_annotations(ToolAnnotations::new().read_only(false).open_world(false))
+}
+
+fn read_tool_definition() -> Tool {
+    let schema = Arc::new(
+        serde_json::from_value(json!({
+            "type": "object",
+            "properties": {
+                "command": { "type": "string", "description": "Canonical registered read-only Eliot method." },
+                "args": { "type": "object", "description": "Method arguments; authentication is inherited and cannot be overridden." }
+            },
+            "required": ["command", "args"],
+            "additionalProperties": false
+        }))
+        .unwrap_or_default(),
+    );
+    Tool::new(READ_TOOL, READ_DESCRIPTION, schema).with_annotations(
+        ToolAnnotations::new()
+            .read_only(true)
+            .destructive(false)
+            .open_world(false),
+    )
 }
 
 fn verified_remote(

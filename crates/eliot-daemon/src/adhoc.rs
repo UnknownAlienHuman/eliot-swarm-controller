@@ -130,8 +130,7 @@ pub(crate) fn validate_adhoc_effort(harness: &str, effort: &str) -> core::Result
 /// profile-side check.
 const MAX_AUTH_SELECTOR_BYTES: usize = 128;
 
-/// Ad-hoc auth shape: only the OpenCode slice transfers a canonical auth
-/// integration, so only it accepts `--auth`. The syntax mirrors the
+/// Only OpenCode maps a native integration selector. The syntax mirrors the
 /// profile's `auth_integration` selector.
 pub(crate) fn validate_adhoc_auth(harness: &str, auth: &str) -> core::Result<String> {
     if !HarnessCapabilities::of(harness)
@@ -158,8 +157,7 @@ pub(crate) fn validate_adhoc_auth(harness: &str, auth: &str) -> core::Result<Str
 }
 
 /// Whether an ad-hoc snapshot resolves an OpenCode auth selector.
-/// Catalogue reads transfer no credential, so they resolve nothing; launches
-/// always freeze `auth_integration` (explicit, defaulted, or refused).
+/// Catalogue reads have no selector. Launches freeze an explicit selector when supplied.
 #[derive(Clone, Copy)]
 pub(crate) enum AdhocAuth<'a> {
     /// Catalogue read: skip auth entirely.
@@ -173,12 +171,9 @@ pub(crate) enum AdhocAuth<'a> {
 /// native path for harnesses that require one, or `None` for Codex (which
 /// launches `codex` by name). An omitted model/effort stays absent so the
 /// plugin applies the harness native default and reports it separately.
-/// `auth` is OpenCode-only: an explicit selector freezes verbatim, an
-/// omitted one defaults to the model provider prefix when the native auth
-/// list holds exactly that id, and anything else refuses before spawning.
+/// `auth` is OpenCode-only. An omitted selector leaves resolution to OpenCode.
 /// Catalogue snapshots (`AdhocAuth::Skip`) never touch auth.
 pub(crate) fn adhoc_snapshot(
-    data_dir: &Path,
     harness: &str,
     model: Option<&str>,
     effort: Option<&str>,
@@ -209,12 +204,10 @@ pub(crate) fn adhoc_snapshot(
     let catalogue_only = matches!(auth, AdhocAuth::Skip);
     let auth = match auth {
         AdhocAuth::Skip => None,
-        AdhocAuth::Resolve(explicit) => Some(
-            explicit
-                .filter(|value| !value.trim().is_empty())
-                .map(|value| validate_adhoc_auth(&harness, value))
-                .transpose()?,
-        ),
+        AdhocAuth::Resolve(explicit) => explicit
+            .filter(|value| !value.trim().is_empty())
+            .map(|value| validate_adhoc_auth(&harness, value))
+            .transpose()?,
     };
     if defaults.model == AdhocModel::Explicit && model.is_none() && !catalogue_only {
         return Err(core::Error::new(
@@ -249,21 +242,7 @@ pub(crate) fn adhoc_snapshot(
         crate::config::profile_snapshot(&harness, model.as_deref(), effort.as_deref());
     if let Some(cmd) = cmd {
         let validated = validate_profile_cmd(&profile_name, &harness, &cmd)?;
-        if defaults.model == AdhocModel::ProviderIntegration
-            && let Some(explicit) = auth
-        {
-            let selector = match explicit {
-                Some(selector) => selector,
-                None => {
-                    let ids = core::api::HarnessCapabilities::of(&harness).auth_inventory
-                        .and_then(|inventory| native_auth_ids(&validated, inventory, data_dir))
-                        .ok_or_else(|| core::Error::new(
-                            ErrorCode::ProfileError,
-                            format!("ad-hoc {harness} launch needs --auth <integration>; the native auth list could not be read"),
-                        ))?;
-                    resolve_default_integration(&harness, model.as_deref(), &ids)?
-                }
-            };
+        if let Some(selector) = auth {
             snapshot.insert("auth_integration".to_owned(), Value::from(selector));
         }
         snapshot.insert("cmd".to_owned(), Value::from(validated));
@@ -1201,11 +1180,6 @@ impl VersionKey {
         })
     }
 
-    pub(crate) fn modified_at_ms(&self) -> Option<i64> {
-        let since_epoch = self.modified?.duration_since(std::time::UNIX_EPOCH).ok()?;
-        i64::try_from(since_epoch.as_millis()).ok()
-    }
-
     pub(crate) fn for_reader(program: &str, harness: &str) -> Option<Self> {
         Self::read(&resolve_native_executable(program, harness).ok()?, None)
     }
@@ -1408,7 +1382,6 @@ fn probe_version_uncached(
         &["--version"],
         Some(&cwd),
         deadline.min(Instant::now() + VERSION_PROBE_TIMEOUT),
-        &[],
     )?
     .filter(|capture| capture.status.success() && capture.stdout_complete)
     .map(|capture| capture.stdout);
@@ -1451,7 +1424,6 @@ fn native_capture(
     args: &[&str],
     cwd: Option<&Path>,
     deadline: Instant,
-    environment: &[(std::ffi::OsString, std::ffi::OsString)],
 ) -> core::Result<Option<crate::scripts::process::ProcessCapture>> {
     use crate::scripts::process::{ProcessFailure, ProcessOutcome, run_owned_process};
     if !Path::new(program).is_absolute() || !is_native_executable(Path::new(program)) {
@@ -1482,8 +1454,7 @@ fn native_capture(
                     command
                         .args(args)
                         .env_clear()
-                        .envs(crate::router::minimal_plugin_environment())
-                        .envs(environment.iter().map(|(name, value)| (name, value)));
+                        .envs(crate::router::minimal_plugin_environment());
                     if let Some(cwd) = cwd {
                         command.current_dir(cwd);
                     }
@@ -1511,90 +1482,4 @@ fn native_capture(
             .ok()
     })
     .unwrap_or(Ok(None))
-}
-
-/// Bound on one `<exe> auth list` read: a hung native executable must not
-/// stall ad-hoc launch admission for every Owner.
-const AUTH_LIST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
-
-/// Largest accepted `auth list` document. List output is metadata (hundreds
-/// of bytes observed); anything larger is unreadable, never truncated.
-const MAX_AUTH_LIST_BYTES: usize = 64 * 1024;
-
-/// Read-only native integration ids from `<exe> auth list --format json
-/// --standalone`. Harness capabilities may direct the reader to an Owner
-/// login store under this daemon's data directory. Only nonsecret ids leave
-/// this function; connection bodies stay unread. `None` when the helper
-/// cannot be spawned, times out, exits non-zero, or its document is unreadable.
-pub(crate) fn native_auth_ids(
-    program: &str,
-    inventory: eliot_core::api::harness::NativeAuthInventory,
-    data_dir: &Path,
-) -> Option<Vec<String>> {
-    let environment = inventory
-        .environment
-        .map_or_else(Vec::new, |environment| environment(data_dir));
-    let capture = native_capture(
-        program,
-        inventory.arguments,
-        None,
-        Instant::now() + AUTH_LIST_TIMEOUT,
-        &environment,
-    )
-    .ok()
-    .flatten()?;
-    if !capture.status.success()
-        || !capture.stdout_complete
-        || capture.stdout.len() > MAX_AUTH_LIST_BYTES
-    {
-        return None;
-    }
-    (inventory.decode_ids)(&capture.stdout)
-}
-
-/// Human-countable integration list for refusal messages: ids only, no
-/// secrets, bounded with a remainder count.
-fn describe_integrations(ids: &[String]) -> String {
-    const SHOWN: usize = 32;
-    if ids.is_empty() {
-        return "(none)".to_owned();
-    }
-    let shown: Vec<&str> = ids.iter().take(SHOWN).map(String::as_str).collect();
-    let mut text = shown.join(", ");
-    if ids.len() > SHOWN {
-        text.push_str(&format!(" (+{} more)", ids.len() - SHOWN));
-    }
-    text
-}
-
-/// Default an omitted ad-hoc OpenCode auth selector to the model provider
-/// prefix, but only on an exact native auth-list id match. Never picks
-/// another provider's credential: a missing prefix, an absent model, or an
-/// unreadable list refuses with a typed error naming `--auth` and the
-/// available integration ids.
-fn resolve_default_integration(
-    harness: &str,
-    model: Option<&str>,
-    ids: &[String],
-) -> core::Result<String> {
-    let prefix = model
-        .and_then(split_provider_model)
-        .map(|(provider, _)| provider.to_owned());
-    match prefix {
-        Some(prefix) if ids.iter().any(|id| id == &prefix) => Ok(prefix),
-        Some(prefix) => Err(core::Error::new(
-            ErrorCode::ProfileError,
-            format!(
-                "ad-hoc {harness} launch needs --auth <integration> for provider '{prefix}'; available integrations: {}",
-                describe_integrations(ids)
-            ),
-        )),
-        None => Err(core::Error::new(
-            ErrorCode::ProfileError,
-            format!(
-                "ad-hoc {harness} launch needs --auth <integration>; available integrations: {}",
-                describe_integrations(ids)
-            ),
-        )),
-    }
 }

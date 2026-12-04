@@ -56,16 +56,6 @@ fn unknown() -> Error {
     )
 }
 
-fn missing_native_login(native_home: &Path) -> Error {
-    let quoted_home = native_home.display().to_string().replace('\'', "''");
-    Error::new(
-        ErrorCode::NotAllowed,
-        format!(
-            "private Claude login file is missing; run: $env:CLAUDE_CONFIG_DIR='{quoted_home}'; claude auth login"
-        ),
-    )
-}
-
 fn credential_file_name_is_owned(name: &str) -> bool {
     let Some(id) = name
         .strip_prefix("inference-credential-")
@@ -363,39 +353,6 @@ impl Router {
         if !executable.is_absolute() || !executable.is_file() {
             return Err(Error::new(ErrorCode::Invalid, adapter.invalid_executable));
         }
-        let native_home = self.inner.data_root.join("inference-native");
-        ensure_private_root(&native_home)?;
-        let credentials = native_home.join(adapter.credentials_file);
-        match std::fs::metadata(&credentials) {
-            Ok(metadata) if metadata.is_dir() => {
-                return Err(Error::new(
-                    ErrorCode::Invalid,
-                    "private Claude login path is a directory",
-                ));
-            }
-            Ok(metadata) if !metadata.is_file() => {
-                return Err(Error::new(
-                    ErrorCode::Invalid,
-                    "private Claude login path is not a regular file",
-                ));
-            }
-            Ok(metadata) if metadata.len() == 0 => {
-                return Err(Error::new(
-                    ErrorCode::NotAllowed,
-                    "private Claude login file is empty",
-                ));
-            }
-            Ok(_) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return Err(missing_native_login(&native_home));
-            }
-            Err(_) => {
-                return Err(Error::new(
-                    ErrorCode::Unavailable,
-                    "could not inspect private Claude login metadata",
-                ));
-            }
-        }
         let frozen_executable = serde_json::to_value(&executable)
             .map_err(|_| Error::new(ErrorCode::Internal, "inference DTO could not be encoded"))?;
         let frozen = serde_json::json!({(adapter.executable_key): frozen_executable});
@@ -552,9 +509,7 @@ impl Router {
             .args((adapter.arguments)())
             .current_dir(&cwd)
             .env_clear()
-            .envs((adapter.environment)(
-                &self.inner.data_root.join("inference-native"),
-            ));
+            .envs((adapter.environment)());
         for key in [
             "SYSTEMROOT",
             "WINDIR",

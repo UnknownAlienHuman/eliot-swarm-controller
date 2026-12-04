@@ -457,6 +457,8 @@ check.py проверяет структуру таблиц и ограниче�
 
 Сейчас: `router/inference.rs` (около строк 350–362) читает `native_home/.credentials.json` через `ensure_private_file` и `read_private_bytes`, а `credential_values` плагина Claude достаёт `claudeAiOauth.accessToken` и `refreshToken`, чтобы добавить их в набор секретов. Пункт backlog этапа 0 требует не читать содержимое файла входа. Если удалить только чтение, поле `credentials_file` и проверка ACL остаются висеть; если оставить, пункт не закрыт.
 
+Решение владельца от 04.12.2026 заменяет описанный ниже исторический допуск. Одноразовая CLI использует нативный вход владельца. [Текущий контракт](implementation/security.md#секреты-hooks-и-текстовые-данные).
+
 Сценарий отказа: владелец на Windows вошёл в `inference-native`, файл создан Claude CLI с обычными правами; `ensure_private_file` отказывает или пытается сменить ACL, и Memory API не работает у локального администратора.
 
 Решение:
