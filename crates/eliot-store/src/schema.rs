@@ -1,7 +1,7 @@
 use super::*;
 use eliot_core::ErrorCode;
 
-pub(super) const CURRENT_SCHEMA_VERSION: i64 = DEFINITION_CODEC_VERSION;
+pub(super) const CURRENT_SCHEMA_VERSION: i64 = REPAIR_STRINGIFIED_ROUTES_VERSION;
 const HARNESS_CHECK_SCHEMA_VERSION: i64 = 112;
 const WORK_TRUTH_VERSION: i64 = 113;
 const WORK_TRUTH_INTENT_VERSION: i64 = 114;
@@ -81,6 +81,7 @@ const TASK_REMOTE_RUNTIME_VERSION: i64 = 188;
 const TASK_REMOTE_FORGE_BINDING_VERSION: i64 = 189;
 const TASK_STOP_CALLBACKS_VERSION: i64 = 190;
 const DEFINITION_CODEC_VERSION: i64 = 191;
+const REPAIR_STRINGIFIED_ROUTES_VERSION: i64 = 192;
 
 fn has_restart_continuation_brief_column(connection: &Connection) -> Result<bool> {
     connection
@@ -3880,6 +3881,18 @@ impl Store {
                 "ALTER TABLE accepted_definitions ADD COLUMN codec_version INTEGER NOT NULL
                      DEFAULT 0 CHECK (codec_version >= 0);",
                 Some(DEFINITION_CODEC_VERSION),
+            )?;
+        }
+        if current < REPAIR_STRINGIFIED_ROUTES_VERSION {
+            // The original migration 185 stored the route array as JSON text.
+            self.migrate_sql(
+                "UPDATE accepted_definitions
+                    SET definition=json_set(definition,'$.route',json(json_extract(definition,'$.route')))
+                    WHERE kind='routes' AND json_type(definition,'$.route')='text'
+                      AND CASE WHEN json_valid(json_extract(definition,'$.route'))
+                          THEN json_type(json_extract(definition,'$.route'))='array'
+                          ELSE 0 END;",
+                Some(REPAIR_STRINGIFIED_ROUTES_VERSION),
             )?;
         }
         Ok(())
