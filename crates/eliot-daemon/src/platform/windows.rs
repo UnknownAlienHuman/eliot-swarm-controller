@@ -1476,19 +1476,6 @@ impl ProcessObserver {
 
     pub(crate) fn snapshot(&self, owner: &str, now: i64) -> Result<ProcessSnapshot> {
         self.query.query(|job| {
-            let (pids, mut complete) = match job {
-                Some(job) => job_members(job)?,
-                // Drop alone proves nothing. The owner must have confirmed a
-                // complete empty Job through wait_family_empty before releasing it.
-                // Known identities are still refreshed below and by CustodyObserver.
-                None => (
-                    Vec::new(),
-                    match self.query {
-                        JobQuery::Runtime(_) => self.root_exit.is_some(),
-                        JobQuery::Owned(_) => self.family_empty_confirmed.load(Ordering::Acquire),
-                    },
-                ),
-            };
             let root = ProcessSample {
                 record: ProcessRecord {
                     identity: self.root.clone(),
@@ -1501,7 +1488,21 @@ impl ProcessObserver {
                 cpu_time_ns: None,
                 rss_bytes: None,
             };
-            let mut samples = vec![self.refresh_with_job(job, &root, now)];
+            let root = self.refresh_with_job(job, &root, now);
+            let (pids, mut complete) = match job {
+                Some(job) => job_members(job)?,
+                // The detached root's exit can be proved by exact process
+                // readback even if its actor did not record the wait result.
+                // The Job lookup already proved the name is absent.
+                None => (
+                    Vec::new(),
+                    match self.query {
+                        JobQuery::Runtime(_) => root.record.state == ProcessState::Exited,
+                        JobQuery::Owned(_) => self.family_empty_confirmed.load(Ordering::Acquire),
+                    },
+                ),
+            };
+            let mut samples = vec![root];
             for pid in pids {
                 if pid == self.root.pid {
                     continue;

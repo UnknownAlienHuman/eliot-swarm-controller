@@ -573,6 +573,29 @@ impl Store {
         Ok(self.owned_exit_proof(agent, generation)?.is_complete())
     }
 
+    /// Bind recorded process exit to this Store's exact local Windows Job.
+    /// The caller still has to verify the named Job and close the OS source.
+    #[cfg(windows)]
+    pub fn exited_agent_job_namespace(
+        &self,
+        agent: &str,
+        generation: i64,
+    ) -> Result<Option<String>> {
+        let Some(namespace) = self.generation_custody_namespace(agent, generation)? else {
+            return Ok(None);
+        };
+        if namespace != self.custody_namespace()?
+            || !recorded_process_family_exited(
+                &self.connection,
+                parse_agent_id(agent)?,
+                generation,
+            )?
+        {
+            return Ok(None);
+        }
+        Ok(Some(namespace))
+    }
+
     /// One page, ordered by Agent, of lost or stopped generations that still
     /// hold their reservation (a forced stop records no `session.ended`). Call it
     /// at startup before any new generation can start.
@@ -1739,6 +1762,14 @@ fn has_process_custody_exit_tx(
             |row| row.get(0),
         )
         .map_err(sql_error)?;
+    Ok(os_closed && recorded_process_family_exited(connection, agent, generation)?)
+}
+
+fn recorded_process_family_exited(
+    connection: &Connection,
+    agent: i64,
+    generation: i64,
+) -> Result<bool> {
     let owner = format!("agent:{}#{}", format_agent_id(agent), generation);
     let (processes, exited_processes, exited_plugins): (i64, i64, i64) = connection
         .query_row(
@@ -1750,7 +1781,7 @@ fn has_process_custody_exit_tx(
         )
         .map_err(sql_error)?;
 
-    Ok(os_closed && processes > 0 && processes == exited_processes && exited_plugins > 0)
+    Ok(processes > 0 && processes == exited_processes && exited_plugins > 0)
 }
 
 fn native_sources_closed_tx(connection: &Connection, agent: i64, generation: i64) -> Result<bool> {
