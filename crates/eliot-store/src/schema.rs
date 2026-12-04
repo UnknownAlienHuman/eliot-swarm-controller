@@ -81,6 +81,44 @@ const TASK_REMOTE_RUNTIME_VERSION: i64 = 188;
 const TASK_REMOTE_FORGE_BINDING_VERSION: i64 = 189;
 const TASK_STOP_CALLBACKS_VERSION: i64 = 190;
 
+pub(super) fn validate_read_only_schema(connection: &Connection) -> Result<()> {
+    let has_versions: bool = connection
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema
+                 WHERE type='table' AND name='schema_migrations'
+                   AND EXISTS(SELECT 1 FROM pragma_table_info('schema_migrations')
+                               WHERE name='version'))",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(sql_error!())?;
+    let version: Option<i64> = if has_versions {
+        connection
+            .query_row(
+                "SELECT CASE WHEN typeof(MAX(version))='integer' THEN MAX(version) END
+                 FROM schema_migrations",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(sql_error!())?
+    } else {
+        None
+    };
+    match version {
+        Some(version) if (1..=CURRENT_SCHEMA_VERSION).contains(&version) => Ok(()),
+        Some(version) if version > CURRENT_SCHEMA_VERSION => Err(Error::new(
+            ErrorCode::Unsupported,
+            format!(
+                "Store schema {version} is newer than this release supports ({CURRENT_SCHEMA_VERSION}). Use a release that supports schema {version} or select a compatible Store backup."
+            ),
+        ).with_where("store.open_read_only.schema")),
+        _ => Err(Error::new(
+            ErrorCode::InvalidStore,
+            "Read-only Store open requires a valid recorded schema version. Select an initialized Store or run its normal migration with a compatible release before retrying."
+        ).with_where("store.open_read_only.schema")),
+    }
+}
+
 fn has_restart_continuation_brief_column(connection: &Connection) -> Result<bool> {
     connection
         .query_row(
