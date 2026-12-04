@@ -3136,6 +3136,9 @@ pub(super) mod runtime {
                  WHERE op_id=?1 AND kind='stop' AND state='sending'",
                 params![scope.op_id, now, stop_wip_json(tx, scope, proof, wip)?],
             ).map_err(sql_error!())?;
+            // The confirmed Stop proves this Attempt's process family exited;
+            // any surviving readback for it is moot, as in start recovery.
+            settle_task_readback_on(tx, scope, now)?;
             retire_unknown_task_starts(tx, scope, now)?;
             events.extend(settle_parked_executor_budget_tx(tx, &scope.task, now)?);
             super::super::coordination::sync_owner_wait_tx(tx, &task_custody_wait_thread(scope), None, now)?;
