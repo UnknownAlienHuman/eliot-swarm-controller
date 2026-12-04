@@ -2656,7 +2656,9 @@ impl Router {
     async fn flush_command_submissions(&self) {
         use eliot_store::MAX_COMMAND_SUBMIT_GROUP;
 
-        let mut store = self.inner.store.lock().await;
+        // Group acquisition on behalf of the batch: outside the leader's
+        // own timing scope, since every item reports its own wait.
+        let mut store = self.inner.store.lock_for_group().await;
         let acquired_at = std::time::Instant::now();
         let mut batch: Vec<PendingCommandSubmission> = {
             let mut pending = self.inner.command_submits.pending.lock_recover();
