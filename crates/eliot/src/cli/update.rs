@@ -29,6 +29,7 @@ use eliot_daemon::operator::{
     copy_rollback_store_for_update_check, copy_store_for_update_check, discard_update_backup,
     lock_offline, lock_transition, record_update_health_decision, replacement_data_dir,
     restore_update_backup, running_binary, update_backup_path, verify_update_backup,
+    verify_update_unpublished,
 };
 use futures_util::{StreamExt, stream};
 use serde_json::{Value, json};
@@ -352,6 +353,7 @@ async fn run_update(
         sha256: &previous_hash,
         daemon: &old,
         store_schema: previous_schema,
+        schema_advancing,
         replay,
         #[cfg(target_os = "linux")]
         supervised,
@@ -707,6 +709,7 @@ struct PreviousRelease<'a> {
     sha256: &'a str,
     daemon: &'a DaemonInfo,
     store_schema: i64,
+    schema_advancing: bool,
     replay: Option<StoreReplacementReplay>,
     #[cfg(target_os = "linux")]
     supervised: bool,
@@ -1656,18 +1659,28 @@ async fn rollback(
         // Do not race a surviving candidate or open a second writer.
         let offline = lock_offline(path).map_err(Failure::for_read)?;
         if matches!(store, RollbackStore::Unpublished) {
+            verify_update_unpublished(path, previous.daemon, &offline)
+                .map_err(Failure::for_read)?;
             let replay = require_replacement_replay(previous.replay)?;
-            preflight_store(path, previous.binary, Some(backup.id))
-                .await
-                .map_err(|error| {
-                    rollback_preflight_failure(
+            let backup_check = match verify_update_backup(path, backup.id) {
+                Ok(()) => preflight_store(path, previous.binary, Some(backup.id)).await,
+                Err(error) => Err(Failure::for_read(error)),
+            };
+            let restore_needed = if let Err(error) = backup_check {
+                // The candidate can reject the backup before touching the original Store.
+                // Prove the previous release can still open a copy before restarting it.
+                if !previous.schema_advancing
+                    || preflight_store(path, previous.binary, None).await.is_err()
+                {
+                    return Err(rollback_preflight_failure(
                         ErrorCode::InvalidStore,
-                        format!(
-                            "previous release cannot safely open the retained rollback backup: {}",
-                            error.message
-                        )
-                    )
-                })?;
+                        format!("previous release cannot safely open the retained rollback backup: {}", error.message),
+                    ));
+                }
+                false
+            } else {
+                true
+            };
             #[cfg(target_os = "linux")]
             if previous.supervised {
                 eliot_daemon::verify_container_rollback_release(path, backup.id, previous.sha256)
@@ -1682,20 +1695,22 @@ async fn rollback(
                     ErrorCode::Conflict, "The previous release binary changed during rollback preflight.",
                 ));
             }
-            restore_update_backup(
-                path, backup.id, previous.daemon, previous.sha256,
-                replay, &offline,
-            )
-                .map_err(|error| {
-                    Failure::for_read(error.with_where("update.rollback.store_replacement"))
-                })?;
-            store_restored = true;
+            if restore_needed {
+                restore_update_backup(
+                    path, backup.id, previous.daemon, previous.sha256,
+                    replay, &offline,
+                )
+                    .map_err(|error| {
+                        Failure::for_read(error.with_where("update.rollback.store_replacement"))
+                    })?;
+                store_restored = true;
+            }
         }
         drop(offline);
         #[cfg(target_os = "linux")]
         if previous.supervised {
             let since = eliot_client::startup::daemon_now_ms();
-            let verified_hash = store_restored.then_some(previous.sha256);
+            let verified_hash = matches!(store, RollbackStore::Unpublished).then_some(previous.sha256);
             let pid = eliot_daemon::rollback_container_update(path, backup.id, verified_hash)
                 .await
                 .map_err(Failure::for_read)?;

@@ -387,15 +387,22 @@ pub fn verify_update_backup(root: &Path, id: &str) -> Result<()> {
     Ok(())
 }
 
+pub fn verify_update_unpublished(
+    root: &Path,
+    previous: &DaemonInfo,
+    lock: &DaemonLock,
+) -> Result<()> {
+    DataDir::open_existing(root)?.check_lock(lock)?;
+    require_unpublished_candidate(root, previous)
+}
+
 pub fn complete_legacy_update_backup(
     root: &Path,
     id: &str,
     previous: &DaemonInfo,
     lock: &DaemonLock,
 ) -> Result<()> {
-    let data = DataDir::open_existing(root)?;
-    data.check_lock(lock)?;
-    require_unpublished_candidate(root, previous)?;
+    verify_update_unpublished(root, previous, lock)?;
     let point = RuntimeRestorePoint::open(root, id.to_owned())?;
     let config_path = root.join(config_backup_name(id));
     if !existing_store_file(&config_path)? {
@@ -1259,9 +1266,7 @@ pub fn restore_update_backup(
     replay: StoreReplacementReplay,
     lock: &DaemonLock,
 ) -> Result<()> {
-    let data = DataDir::open_existing(root)?;
-    data.check_lock(lock)?;
-    require_unpublished_candidate(root, previous)?;
+    verify_update_unpublished(root, previous, lock)?;
     if !eliot_core::is_lowercase_hex(previous_release_sha256, 64) {
         return Err(restore_gap("previous release identity cannot be verified"));
     }

@@ -28,7 +28,7 @@ pub use crate::update_backup::{
     STORE_REPLACEMENT_PROTOCOL, StoreReplacementReplay, check_update_store_copy,
     complete_legacy_update_backup, copy_rollback_store_for_update_check,
     copy_store_for_update_check, discard_update_backup, lock_update_publication,
-    restore_update_backup, update_backup_path, verify_update_backup,
+    restore_update_backup, update_backup_path, verify_update_backup, verify_update_unpublished,
 };
 use eliot_client::data_dir::{READ_ONLY_STAND_STORE, read_only_stand_exists};
 #[cfg(windows)]
