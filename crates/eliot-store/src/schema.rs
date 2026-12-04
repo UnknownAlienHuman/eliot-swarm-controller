@@ -3803,7 +3803,52 @@ impl Store {
             // launch recovery retires a parked writer only after its custody
             // settles, then ordinary claim rechecks the Task and its route.
             self.migrate_sql(
-                "UPDATE messages SET owner_wait_closed_at=unixepoch()*1000
+                "CREATE TABLE provider_holds_new (
+                     scope TEXT PRIMARY KEY CHECK(length(scope)>0),
+                     kind TEXT NOT NULL CHECK(kind IN
+                         ('rate_limit','quota','auth','model_removed','model_mismatch','breaker','outage')),
+                     retry_after INTEGER CHECK(retry_after IS NULL OR retry_after>=0),
+                     probe_command TEXT REFERENCES commands(id),
+                     state TEXT NOT NULL CHECK(state IN ('held','probing')),
+                     updated_at INTEGER NOT NULL,
+                     next_probe_at INTEGER CHECK(next_probe_at IS NULL OR next_probe_at>=0),
+                     probe_attempts INTEGER NOT NULL DEFAULT 0 CHECK(probe_attempts>=0),
+                     probe_profile TEXT CHECK(probe_profile IS NULL OR length(probe_profile)>0),
+                     held_since INTEGER NOT NULL DEFAULT 0 CHECK(held_since>=0),
+                     automatic_probes INTEGER NOT NULL DEFAULT 0 CHECK(automatic_probes BETWEEN 0 AND 6),
+                     probe_outcome_unknown INTEGER NOT NULL DEFAULT 0 CHECK(probe_outcome_unknown IN (0,1)),
+                     attention_notified INTEGER NOT NULL DEFAULT 0 CHECK(attention_notified IN (0,1)),
+                     source TEXT,
+                     mapped_scope TEXT,
+                     task_only INTEGER NOT NULL DEFAULT 0 CHECK(task_only IN (0,1)),
+                     task_probe_op TEXT REFERENCES task_runtime_intents(op_id),
+                     CHECK((state='held' AND probe_command IS NULL)
+                        OR (state='probing' AND probe_command IS NOT NULL)),
+                     CHECK(task_probe_op IS NULL OR
+                        (task_only=1 AND state='held' AND next_probe_at IS NULL))
+                 );
+                 INSERT INTO provider_holds_new (
+                     scope,kind,retry_after,probe_command,state,updated_at,next_probe_at,
+                     probe_attempts,probe_profile,held_since,automatic_probes,
+                     probe_outcome_unknown,attention_notified,source,mapped_scope,task_only,task_probe_op
+                 )
+                 SELECT scope,kind,retry_after,probe_command,state,updated_at,next_probe_at,
+                        probe_attempts,probe_profile,held_since,automatic_probes,
+                        probe_outcome_unknown,attention_notified,source,mapped_scope,task_only,task_probe_op
+                 FROM provider_holds;
+                 DROP TABLE provider_holds;
+                 ALTER TABLE provider_holds_new RENAME TO provider_holds;
+                 CREATE INDEX provider_holds_probe_due ON provider_holds(next_probe_at,scope)
+                     WHERE next_probe_at IS NOT NULL;
+                 CREATE INDEX provider_holds_reset_due ON provider_holds(retry_after,scope)
+                     WHERE retry_after IS NOT NULL AND state='held' AND kind IN ('rate_limit','quota');
+                 CREATE INDEX provider_holds_mapped_scope ON provider_holds(mapped_scope)
+                     WHERE mapped_scope IS NOT NULL;
+                 CREATE INDEX autonomy_fleet_provider_hold_age ON provider_holds(held_since,scope)
+                     WHERE state IN ('held','probing');
+                 CREATE INDEX provider_holds_task_probe ON provider_holds(task_probe_op)
+                     WHERE task_probe_op IS NOT NULL;
+                 UPDATE messages SET owner_wait_closed_at=unixepoch()*1000
                    WHERE recipient=0 AND owner_wait_closed_at IS NULL
                      AND thread IN (SELECT 'task:'||id FROM tasks
                                     WHERE status='held' AND held_reason IN ('budget','gate:budget_extend'))
