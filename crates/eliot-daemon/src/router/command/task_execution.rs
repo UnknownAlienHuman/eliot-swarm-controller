@@ -1881,7 +1881,7 @@ impl Router {
         let Some(task) = self.inner.store.lock().await.ready_direct_task(task_id)? else {
             return Ok(());
         };
-        let input = self.task_claim_input(&task).await?;
+        let input = self.task_claim_input(&task, true).await?;
         let mut store = self.inner.store.lock().await;
         store.ensure_task_control_durable()?;
         match store.claim_task(&input, now_ms()) {
@@ -1902,7 +1902,7 @@ impl Router {
         else {
             return Ok(());
         };
-        let input = self.task_claim_input(&task).await?;
+        let input = self.task_claim_input(&task, true).await?;
         let events = self
             .inner
             .store
@@ -1920,7 +1920,7 @@ impl Router {
             self.publish_locked(&events);
             store.ready_task_manager(task_id, None)?
         };
-        let Some(task) = task else {
+        let Some((task, needs_owner)) = task else {
             return Ok(());
         };
         let request = TaskManagerStartRequest {
@@ -1928,7 +1928,10 @@ impl Router {
             task_id: task.task_id.clone(),
             expected_rev: task.rev,
         };
-        match self.submit_task_manager(None, &request, &task).await {
+        match self
+            .submit_task_manager(None, &request, &task, needs_owner)
+            .await
+        {
             Ok(_) => Ok(()),
             Err(error) if transient_admission_change(&error) => Ok(()),
             Err(error) => Err(error),
@@ -1941,7 +1944,7 @@ impl Router {
         request: &TaskManagerStartRequest,
     ) -> Result<TaskManagerStartResponse> {
         request.validate()?;
-        let task = {
+        let (task, needs_owner) = {
             let store = self.inner.store.lock().await;
             store.ensure_task_control_durable()?;
             if let Some(receipt) = store.task_manager_start_receipt(principal, request)? {
@@ -1961,7 +1964,7 @@ impl Router {
                 "Task revision changed before manager admission",
             ));
         }
-        self.submit_task_manager(Some(principal), request, &task)
+        self.submit_task_manager(Some(principal), request, &task, needs_owner)
             .await
     }
 
@@ -1970,8 +1973,9 @@ impl Router {
         principal: Option<&str>,
         request: &TaskManagerStartRequest,
         task: &TaskClaimCandidate,
+        needs_owner: bool,
     ) -> Result<TaskManagerStartResponse> {
-        let input = self.task_claim_input(task).await?;
+        let input = self.task_claim_input(task, !needs_owner).await?;
         let mut store = self.inner.store.lock().await;
         store.ensure_task_control_durable()?;
         let change = store.admit_task_manager(principal, request, &input, now_ms())?;
@@ -1979,7 +1983,11 @@ impl Router {
         Ok(change.value)
     }
 
-    async fn task_claim_input(&self, task: &TaskClaimCandidate) -> Result<TaskClaimInput> {
+    async fn task_claim_input(
+        &self,
+        task: &TaskClaimCandidate,
+        prepare_route: bool,
+    ) -> Result<TaskClaimInput> {
         let mut input = TaskClaimInput {
             task_id: task.task_id.clone(),
             expected_rev: task.rev,
@@ -1989,6 +1997,9 @@ impl Router {
             qualification_binding: None,
             external_blockers: Vec::new(),
         };
+        if !prepare_route {
+            return Ok(input);
+        }
         if let Some(detail) = self.project_disk_reserve_blocker(&task.project_id).await? {
             input.external_blockers.push(ClaimBlocker {
                 reason: ClaimBlockerReason::QueuePressure,

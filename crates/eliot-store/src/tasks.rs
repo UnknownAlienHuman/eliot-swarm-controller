@@ -2308,6 +2308,11 @@ fn task_owner_wait(reason: &str) -> eliot_core::api::OwnerWait {
             "Park the executor, then assign an analyst when custody and route capacity permit.",
             None,
         ),
+        "gate:manager_claim" => (
+            reason,
+            "Wait for the Owner to assign a manager.",
+            Some("Call task.manager.start with the Task ID and current expected_rev."),
+        ),
         "gate:claim" => (
             reason,
             "Wait for the claim decision before assigning the executor.",
