@@ -756,7 +756,7 @@ macro_rules! swarm_methods {
                 "Read one approved project registration.", {"id":"project-1"};
             ProjectOverview: "project.overview", $crate::api::ProjectOverviewRequest => $crate::api::ProjectOverviewResponse,
                 false, [Owner, Agent, RemoteManager], true, 30, direct project_overview(request, principal),
-                "Read project teams with authorized workspace Git status and token usage, queue, capacity and whole-fleet totals.", {"project":"project-1"};
+                "Read project teams, authorized workspace Git status, token usage and capacity. Remote managers receive totals for the requested Project.", {"project":"project-1"};
             WorkspaceList: "workspace.list", $crate::api::WorkspaceListRequest => $crate::api::WorkspaceListResponse,
                 false, [Owner], false, 30, direct workspace_list(request, principal),
                 "Page the managed worktrees Swarm created, with total and cursor.", {"limit":100};

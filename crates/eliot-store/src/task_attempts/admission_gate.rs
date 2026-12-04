@@ -43,7 +43,8 @@ impl Store {
         }
         // A remote manager decides review, analysis and dependency Gates.
         // Claim binds an Owner route; merge publishes main; cleanup deletes.
-        let remote = self.remote_fence().is_some();
+        let fence = self.remote_fence();
+        let remote = fence.is_some();
         let admission = self.task_admission(
             principal,
             &request.id,
@@ -65,7 +66,7 @@ impl Store {
                 let cleanup = !remote && Self::decide_cleanup_task_gate_tx(tx, request, now)?;
                 if !cleanup
                     && !decide_verdict_gate_tx(tx, request, now, &mut events)?
-                    && !decide_dependency_gate_tx(tx, request, now)?
+                    && !decide_dependency_gate_tx(tx, request, fence.as_ref(), now)?
                     && (remote
                         || !Self::decide_claim_task_gate_tx(tx, request, now, &mut events)?
                             && !Self::decide_merge_task_gate_tx(tx, request, now)?)

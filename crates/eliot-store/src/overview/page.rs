@@ -86,10 +86,18 @@ impl Store {
         limits: &ScopeLimits,
         request: &ProjectOverviewRequest,
         principal: &str,
+        project_only: bool,
         as_of: i64,
     ) -> Result<ProjectOverviewResponse> {
         request.validate()?;
         let filter = request.project.as_deref();
+        let fleet_project = if project_only {
+            Some(filter.ok_or_else(|| {
+                Error::new(ErrorCode::NotAllowed, "remote overview needs a Project")
+            })?)
+        } else {
+            None
+        };
         let cursor = request
             .after
             .as_deref()
@@ -109,8 +117,12 @@ impl Store {
                 format!("project {project} was not found"),
             ));
         }
-        let (fleet, coverage) = read_fleet(&tx, limits)?;
-        let event_watermark = event_high_water(&tx)?;
+        let (fleet, coverage) = read_fleet(&tx, limits, fleet_project)?;
+        let event_watermark = if project_only {
+            0
+        } else {
+            event_high_water(&tx)?
+        };
         let mut response = ProjectOverviewResponse {
             as_of,
             event_watermark,

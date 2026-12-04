@@ -6019,6 +6019,7 @@ pub(super) fn decide_verdict_gate_tx(
 pub(super) fn decide_dependency_gate_tx(
     tx: &Transaction<'_>,
     request: &TaskGateDecisionRequest,
+    fence: Option<&super::tasks::RemoteFence>,
     now: i64,
 ) -> Result<bool> {
     let Some(gate) = super::tasks::dependency_task_gate_on(tx, &request.task_id)?
@@ -6043,7 +6044,15 @@ pub(super) fn decide_dependency_gate_tx(
             "Invalid persisted dependency Gate",
         ));
     };
-    apply_dependency_gate_tx(tx, request, &edit_id, &definition_digest, &depends, now)?;
+    apply_dependency_gate_tx(
+        tx,
+        request,
+        &edit_id,
+        &definition_digest,
+        &depends,
+        fence,
+        now,
+    )?;
     Ok(true)
 }
 
@@ -6106,6 +6115,7 @@ pub(super) fn apply_dependency_gate_tx(
     edit_id: &str,
     digest: &str,
     dependencies: &[String],
+    fence: Option<&super::tasks::RemoteFence>,
     now: i64,
 ) -> Result<()> {
     let task = &decision.task_id;
@@ -6124,6 +6134,20 @@ pub(super) fn apply_dependency_gate_tx(
         || !changes_task_dependencies_on(tx, &edit)?
     {
         return Err(stale());
+    }
+    if let Some(fence) = fence {
+        let payload = serde_json::to_value(&edit).map_err(|_| {
+            Error::new(
+                ErrorCode::Internal,
+                "Pending Task edit could not be encoded",
+            )
+        })?;
+        let verified = fence.verify_tx(
+            tx,
+            super::tasks::TASK_GATE_DECIDE,
+            super::tasks::RemoteScope::Task(&payload),
+        )?;
+        verified.require_fresh_tx(tx)?;
     }
     let receipt = if decision.reject.is_some() {
         let summary = task_summary(tx, task)?;
@@ -7674,39 +7698,56 @@ impl Store {
         let remote = self.remote_fence();
         super::tasks::RemoteFence::refuse_unfenced(principal)?;
         self.ensure_committed_reads()?;
-        if let Some(value) = super::tasks::replay::<TaskMutationResponse>(
-            &self.connection,
-            &request.id,
-            principal,
-            "task.cancel",
-            &digest,
-        )? {
+        if remote.is_none()
+            && let Some(value) = super::tasks::replay::<TaskMutationResponse>(
+                &self.connection,
+                &request.id,
+                principal,
+                "task.cancel",
+                &digest,
+            )?
+        {
             return Ok(Change {
                 value,
                 events: Vec::new(),
             });
         }
         self.task_write(|tx| {
-            if let Some(value) = super::tasks::replay::<TaskMutationResponse>(
-                tx,
-                &request.id,
-                principal,
-                "task.cancel",
-                &digest,
-            )? {
+            let remote_project = remote
+                .as_ref()
+                .map(|fence| {
+                    fence.verify_tx(
+                        tx,
+                        "task.cancel",
+                        super::tasks::RemoteScope::Task(&payload),
+                    )
+                })
+                .transpose()?;
+            let replayed = if let Some(fence) = &remote {
+                fence.replay::<TaskMutationResponse>(tx, &request.id, "task.cancel", &digest)?
+            } else {
+                super::tasks::replay::<TaskMutationResponse>(
+                    tx,
+                    &request.id,
+                    principal,
+                    "task.cancel",
+                    &digest,
+                )?
+            };
+            if let Some(value) = replayed {
                 return Ok(Change {
                     value,
                     events: Vec::new(),
                 });
             }
+            if let Some(verified) = &remote_project {
+                verified.require_fresh_tx(tx)?;
+            }
             validate_id_age(&request.id, now)?;
-            let remote = remote
-                .map(|fence| {
-                    let scope = super::tasks::RemoteScope::Task(&payload);
-                    let project = fence.admit_tx(tx, "task.cancel", scope)?;
-                    Ok::<_, Error>((fence, project))
-                })
-                .transpose()?;
+            let receipt_principal = remote
+                .as_ref()
+                .map_or_else(|| principal.to_owned(), |fence| fence.receipt_principal());
+            let remote = remote.zip(remote_project.map(|verified| verified.primary_project));
             let control = match remote {
                 Some(_) => None,
                 None => {
@@ -7755,7 +7796,7 @@ impl Store {
                 super::tasks::insert_task_admission_tx(
                     tx,
                     &request.id,
-                    principal,
+                    &receipt_principal,
                     "task.cancel",
                     &digest,
                     &request.task_id,
@@ -7821,7 +7862,7 @@ impl Store {
             super::tasks::insert_task_admission_tx(
                 tx,
                 &request.id,
-                principal,
+                &receipt_principal,
                 "task.cancel",
                 &digest,
                 &request.task_id,
@@ -7931,20 +7972,39 @@ impl Store {
     }
 
     pub fn task_manager_start_receipt(
-        &self,
+        &mut self,
         principal: &str,
         request: &TaskManagerStartRequest,
     ) -> Result<Option<TaskManagerStartResponse>> {
         self.ensure_committed_reads()?;
         request.validate()?;
-        Ok(super::tasks::replay::<TaskManagerAdmission>(
-            &self.connection,
-            &request.id,
-            principal,
+        let digest = canonical::digest_serializable(request)?;
+        let Some(fence) = self.remote_fence() else {
+            return Ok(super::tasks::replay::<TaskManagerAdmission>(
+                &self.connection,
+                &request.id,
+                principal,
+                "task.manager.start",
+                &digest,
+            )?
+            .map(|record| record.response));
+        };
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(sql_error!())?;
+        let payload = serde_json::to_value(request)
+            .map_err(|_| Error::new(ErrorCode::Internal, "Manager assignment encoding failed"))?;
+        fence.verify_tx(
+            &tx,
             "task.manager.start",
-            &canonical::digest_serializable(request)?,
-        )?
-        .map(|record| record.response))
+            super::tasks::RemoteScope::Task(&payload),
+        )?;
+        let result = fence
+            .replay::<TaskManagerAdmission>(&tx, &request.id, "task.manager.start", &digest)?
+            .map(|record| record.response);
+        tx.commit().map_err(sql_error!())?;
+        Ok(result)
     }
 
     pub fn admit_task_manager(
@@ -7962,18 +8022,45 @@ impl Store {
         super::tasks::RemoteFence::refuse_unfenced(principal)?;
         let remote = self.remote_fence();
         self.task_write(|tx| {
-            if let Some(record) = super::tasks::replay::<TaskManagerAdmission>(
-                tx, &request.id, principal, "task.manager.start", &digest,
-            )? {
+            let payload = serde_json::to_value(request)
+                .map_err(|_| Error::new(ErrorCode::Internal, "Manager assignment encoding failed"))?;
+            let remote_project = remote
+                .as_ref()
+                .map(|fence| {
+                    fence.verify_tx(
+                        tx,
+                        "task.manager.start",
+                        super::tasks::RemoteScope::Task(&payload),
+                    )
+                })
+                .transpose()?;
+            let replayed = if let Some(fence) = &remote {
+                fence.replay::<TaskManagerAdmission>(
+                    tx,
+                    &request.id,
+                    "task.manager.start",
+                    &digest,
+                )?
+            } else {
+                super::tasks::replay::<TaskManagerAdmission>(
+                    tx,
+                    &request.id,
+                    principal,
+                    "task.manager.start",
+                    &digest,
+                )?
+            };
+            if let Some(record) = replayed {
                 return Ok(Change { value: record.response, events: Vec::new() });
             }
+            if let Some(verified) = &remote_project {
+                verified.require_fresh_tx(tx)?;
+            }
             validate_id_age(&request.id, now)?;
-            let remote = remote.map(|fence| {
-                let payload = serde_json::to_value(request)
-                    .map_err(|_| Error::new(ErrorCode::Internal, "Manager assignment encoding failed"))?;
-                let project = fence.admit_tx(tx, "task.manager.start", super::tasks::RemoteScope::Task(&payload))?;
-                Ok::<_, Error>((fence, project))
-            }).transpose()?;
+            let receipt_principal = remote
+                .as_ref()
+                .map_or_else(|| principal.to_owned(), |fence| fence.receipt_principal());
+            let remote = remote.zip(remote_project.map(|verified| verified.primary_project));
             if super::command_binding(tx, &request.id)?.is_some() || super::write_exists(tx, &request.id)? {
                 return Err(Error::new(ErrorCode::IdConflict, "Manager assignment id is already bound"));
             }
@@ -8029,7 +8116,7 @@ impl Store {
             };
             if explicit || response.attempt.is_some() {
                 super::tasks::insert_task_admission_tx(
-                    tx, &request.id, principal, "task.manager.start", &digest, &response.task_id,
+                    tx, &request.id, &receipt_principal, "task.manager.start", &digest, &response.task_id,
                     &TaskManagerAdmission { response: response.clone(), authority }, now,
                 )?;
             }

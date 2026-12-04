@@ -318,10 +318,13 @@ impl Router {
         let text = |field: &str| params.get(field).and_then(Value::as_str);
         let store = self.inner.store.lock().await;
         let project = |project: Option<&str>| {
-            project
+            let project = project
                 .filter(|project| grant.allows_project(project))
-                .map(drop)
-                .ok_or_else(|| outside_remote_grant("Project"))
+                .ok_or_else(|| outside_remote_grant("Project"))?;
+            if store.get_project_registration("owner", project)?.is_none() {
+                return Err(outside_remote_grant("Project"));
+            }
+            Ok(())
         };
         let task = |task: Option<&str>| {
             let task = task.ok_or_else(|| outside_remote_grant("Task"))?;
@@ -344,15 +347,39 @@ impl Router {
                 Err(error) => Err(error),
             }
         };
+        let definition = || {
+            let definition = &params["definition"];
+            project(definition["project_id"].as_str())?;
+            for dependency in definition["depends"].as_array().into_iter().flatten() {
+                task(dependency.as_str())?;
+            }
+            Ok(())
+        };
         match method {
-            // Discovery reads only the registry. task.list filters its page
-            // and mail.send checks every recipient in its transaction.
-            "api.methods" | "api.help" | "task.list" | "mail.send" => Ok(()),
-            "task.create" => project(params["definition"]["project_id"].as_str()),
+            // Discovery reads the registry. An unfiltered task.list scopes
+            // each row in its Store query.
+            "api.methods" | "api.help" => Ok(()),
+            "task.list" => match text("project_id") {
+                Some(project_id) => project(Some(project_id)),
+                None => Ok(()),
+            },
+            "mail.send" => {
+                let request: eliot_core::api::MailSendRequest =
+                    eliot_core::api::discovery::decode_params(params.clone())?;
+                request.validate()?;
+                for recipient in &request.to {
+                    agent(Some(recipient))?;
+                }
+                Ok(())
+            }
+            "task.create" => definition(),
+            "task.edit" => {
+                task(text("task_id"))?;
+                definition()
+            }
             "task.get"
             | "task.gate.get"
             | "task.turn_control.get"
-            | "task.edit"
             | "task.cancel"
             | "task.stop"
             | "task.resume"
@@ -360,7 +387,16 @@ impl Router {
             | "task.interrupt"
             | "task.gate.decide"
             | "task.manager.start" => task(text("task_id")),
-            "project.overview" | "agent.list" => project(text("project")),
+            "project.overview" => project(text("project")),
+            "agent.list" => {
+                project(text("project"))?;
+                for field in ["parent", "root"] {
+                    if let Some(id) = text(field) {
+                        agent(Some(id))?;
+                    }
+                }
+                Ok(())
+            }
             "agent.get" | "agent.result" => agent(text("id")),
             "mail.inbox" => agent(text("agent")),
             "usage.summary" => match (text("agent"), text("project"), text("root")) {

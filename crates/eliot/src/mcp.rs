@@ -61,7 +61,8 @@ const READ_TOOL: &str = "swarm_read";
 const SEARCH_LIMIT: usize = 10;
 const SEARCH_DESCRIPTION: &str = "Find registered Swarm operations visible to your identity, with summaries and full argument schemas.";
 const RUN_DESCRIPTION: &str = "Call a registered Swarm operation with inherited authentication. Omit a mutation id to mint one; retain it for same-id readback after an uncertain outcome. Never retry a mutation automatically.";
-const READ_DESCRIPTION: &str = "Call a read-only registered Swarm operation with inherited authentication. Mutations and unknown methods are refused with not_allowed; allowed reads use the same Grant and audit path as swarm_run.";
+const REMOTE_RUN_DESCRIPTION: &str = "Call a registered Swarm operation allowed by your Grant. Supply and retain a mutation id for readback if you lose the reply. Never retry a mutation automatically.";
+const READ_DESCRIPTION: &str = "Call a registered Swarm read operation with inherited authentication and the same Project scope as swarm_run.";
 const REQUIRE_AGENT_INSTRUCTIONS: &str = "Use swarm_search(query) to find registered methods and their argument schemas, then swarm_run(command,args) to call one. Identity is inherited; never pass credentials. Keep caller-provided mutation ids. After an uncertain mutation outcome, read back using the same id; never automatically retry.";
 
 const INVALID_ARGS_MESSAGE: &str = "tool arguments do not match the selected Swarm tool schema";
@@ -177,7 +178,7 @@ impl ServerHandler for EliotMcpHandler {
     ) -> impl Future<Output = Result<ListToolsResult, McpError>> + MaybeSendFuture + '_ {
         std::future::ready(Ok(ListToolsResult::with_all_items(vec![
             search_tool_definition(),
-            run_tool_definition(),
+            run_tool_definition(self.remote_http),
             read_tool_definition(),
         ])))
     }
@@ -541,7 +542,7 @@ fn search_tool_definition() -> Tool {
         .with_annotations(ToolAnnotations::new().read_only(true).open_world(false))
 }
 
-fn run_tool_definition() -> Tool {
+fn run_tool_definition(remote: bool) -> Tool {
     let schema = Arc::new(
         serde_json::from_value(json!({
             "type": "object",
@@ -554,14 +555,18 @@ fn run_tool_definition() -> Tool {
         }))
         .unwrap_or_default(),
     );
-    // One tool reaches task.cancel and task.stop, so it is destructive. An
-    // omitted mutation id mints a fresh one, so it is not idempotent.
-    Tool::new(RUN_TOOL, RUN_DESCRIPTION, schema).with_annotations(
+    let description = if remote {
+        REMOTE_RUN_DESCRIPTION
+    } else {
+        RUN_DESCRIPTION
+    };
+    // The tool can stop Tasks, contact providers, and submit new operations.
+    Tool::new(RUN_TOOL, description, schema).with_annotations(
         ToolAnnotations::new()
             .read_only(false)
             .destructive(true)
             .idempotent(false)
-            .open_world(false),
+            .open_world(true),
     )
 }
 

@@ -268,13 +268,15 @@ fn turn_admission_on(
     task_id: &str,
     op_id: &str,
 ) -> Result<Option<TaskTurnAdmission>> {
-    let encoded: Option<String> =
-        db!(conn.query_row(
-        "SELECT receipt FROM task_admissions WHERE id=?1 AND task_id=?2 AND principal='owner'
+    let encoded: Option<String> = db!(conn
+        .query_row(
+            "SELECT receipt FROM task_admissions WHERE id=?1 AND task_id=?2
+           AND (principal='owner' OR substr(principal,1,14)='remote_access:')
            AND method IN ('task.steer','task.interrupt')",
-        params![op_id, task_id],
-        |row| row.get(0),
-    ).optional());
+            params![op_id, task_id],
+            |row| row.get(0),
+        )
+        .optional());
     encoded.as_deref().map(decode).transpose()
 }
 
@@ -322,7 +324,8 @@ pub(super) fn retained_correction_on(
 ) -> Result<(String, i64)> {
     let (receipt, digest, at): (String, Vec<u8>, i64) = db!(conn.query_row(
         "SELECT receipt,digest,created_at FROM task_admissions WHERE id=?1 AND task_id=?2
-           AND principal='owner' AND method='task.steer'",
+           AND (principal='owner' OR substr(principal,1,14)='remote_access:')
+           AND method='task.steer'",
         params![binding.envelope_id, scope.task],
         |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
     ));
