@@ -8,15 +8,125 @@ use crate::scripts::process::{
     LocalProcessEnvironment, ProcessFailure, ProcessOutcome, local_process_command,
     run_integration_process, run_owned_process,
 };
-use eliot_core::{SecretPolicy, api::ProjectGitHubCliView};
-use eliot_store::{IntegrationRebuildInput, TaskIntegrationStep};
-use std::{collections::BTreeMap, sync::Arc};
+use eliot_core::{
+    SecretPolicy,
+    api::{ProjectGitHubCliView, inference::sha256_hex},
+};
+use eliot_store::{IntegrationRebuildInput, TaskIntegrationStep, TaskPublicationText};
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, LazyLock},
+};
 
 const MAIN: &str = "refs/heads/main";
 const READBACK_REF: &str = "refs/eliot/readback/main";
 const PUBLICATION_TIMEOUT_MS: i64 = 60_000;
 pub(crate) const WORKSPACE_BASE_FAILURE: &str = "task.workspace.remote_base";
 const CHECK_CARGO_TARGET_CAP: u64 = 24 * 1024 * 1024 * 1024;
+
+fn publication_text(
+    goal: &str,
+    checks: &[String],
+    files: usize,
+    policy: &SecretPolicy,
+) -> TaskPublicationText {
+    let local_identity: Vec<String> = [
+        "COMPUTERNAME",
+        "HOSTNAME",
+        "USERDOMAIN",
+        "USERNAME",
+        "USER",
+        "LOGNAME",
+    ]
+    .iter()
+    .filter_map(|name| std::env::var(name).ok())
+    .chain(
+        std::env::var_os("USERPROFILE")
+            .and_then(|home| Path::new(&home).file_name()?.to_str().map(str::to_owned)),
+    )
+    .filter(|value| !value.trim().is_empty())
+    .collect();
+    let goal = goal
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or_default();
+    let goal = goal.trim_start_matches(['#', '-', '*', ' ']);
+    let goal = goal
+        .split_once(". ")
+        .map_or(goal, |(first, _)| first)
+        .trim_end_matches('.');
+    let goal = public_prose(goal, &local_identity, policy).filter(|value| value.len() <= 280);
+    let file_summary = if files == 1 {
+        "Changed 1 repository file.".to_owned()
+    } else {
+        format!("Changed {files} repository files.")
+    };
+    let (title, mut description) = match goal {
+        Some(goal) => {
+            let end = if goal.len() <= 72 {
+                goal.len()
+            } else {
+                goal[..72].rfind(' ').unwrap_or(72)
+            };
+            (goal[..end].to_owned(), format!("{goal}. {file_summary}"))
+        }
+        None => ("Update repository files".to_owned(), file_summary),
+    };
+    let names: Vec<String> = checks
+        .iter()
+        .filter_map(|check| {
+            public_prose(check, &local_identity, policy).filter(|value| value.len() <= 64)
+        })
+        .collect();
+    let scrubbed = checks.len() - names.len();
+    if checks.is_empty() {
+        description.push_str("\n\nNo local checks were required.");
+    } else {
+        if !names.is_empty() {
+            description.push_str(&format!("\n\nChecks passed: {}.", names.join(", ")));
+        }
+        if scrubbed != 0 {
+            description.push_str(&format!("\n\nOther local checks passed: {scrubbed}."));
+        }
+    }
+    TaskPublicationText { title, description }
+}
+
+fn public_prose(text: &str, local_identity: &[String], policy: &SecretPolicy) -> Option<String> {
+    static PRIVATE_SHAPE: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(concat!(
+            r"(?i)[a-z0-9]\.[a-z0-9]|\b(?:host|hostname|machine|desktop|laptop|workstation|",
+            r"account|username|user|tenant|customer|server)[_-][a-z0-9]|",
+            r"\b(?:host|hostname|machine|account|username|user|tenant|customer|server)\s*(?::|\bnamed\b)|",
+            r"\b(?:on|as|under|for|from)\s+(?:the\s+)?",
+            r"(?:host|machine|account|user|tenant|customer|server)\s+",
+        ))
+        .expect("fixed publication privacy pattern")
+    });
+    if !text.bytes().any(|byte| byte.is_ascii_alphabetic())
+        || !text
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b" -_,.!?()+:#'".contains(&byte))
+        || PRIVATE_SHAPE.is_match(text)
+        || policy.contains_native_secret(text)
+    {
+        return None;
+    }
+    let has_local_identity = text
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '_'))
+        .any(|word| {
+            local_identity
+                .iter()
+                .any(|identity| word.eq_ignore_ascii_case(identity))
+        });
+    (!has_local_identity).then(|| text.split_whitespace().collect::<Vec<_>>().join(" "))
+}
+
+fn publication_trailers(step: &TaskIntegrationStep) -> String {
+    let author = &step.candidate.author;
+    format!("Swarm-Task: {}\nSwarm-Gen: {}", author.task, author.r#gen)
+}
 
 pub(crate) fn check_cargo_target(root: &Path, key: &str) -> Result<PathBuf> {
     if key.len() != 64
@@ -279,13 +389,24 @@ impl PublicationGit {
         })
     }
 
-    pub(crate) async fn squash(&mut self, step: &TaskIntegrationStep) -> Result<String> {
+    pub(crate) async fn squash(
+        &mut self,
+        step: &TaskIntegrationStep,
+        goal: &str,
+        checks: &[String],
+        policy: &SecretPolicy,
+    ) -> Result<String> {
         self.verify_candidate(step).await?;
         let candidate = &step.candidate;
-        let task = &candidate.author.task;
+        let paths = self
+            .changed_paths(&candidate.base, &candidate.commit)
+            .await?;
+        let text = publication_text(goal, checks, paths.len(), policy);
         let message = format!(
-            "Integrate task {task}\n\nSwarm-Task: {task}\nSwarm-Gen: {}\n",
-            candidate.author.r#gen
+            "{}\n\n{}\n\n{}\n",
+            text.title,
+            text.description,
+            publication_trailers(step)
         );
         self.commit_tree(
             &step.id,
@@ -294,6 +415,34 @@ impl PublicationGit {
             message.as_bytes(),
         )
         .await
+    }
+
+    pub(crate) async fn frozen_publication_text(
+        &self,
+        step: &TaskIntegrationStep,
+    ) -> Result<TaskPublicationText> {
+        let invalid = || not_allowed("Frozen Task commit has invalid publication text");
+        let oid = step
+            .new_oid
+            .as_deref()
+            .filter(|oid| is_git_oid(oid))
+            .ok_or_else(invalid)?;
+        let object = self.require_success(&["cat-file", "commit", oid]).await?;
+        let object = std::str::from_utf8(&object).map_err(|_| invalid())?;
+        let (_, message) = object.split_once("\n\n").ok_or_else(invalid)?;
+        let trailers = format!("\n\n{}\n", publication_trailers(step));
+        let text = message.strip_suffix(&trailers).ok_or_else(invalid)?;
+        let (title, description) = text.split_once("\n\n").unwrap_or((text, ""));
+        // Older journal steps may already have frozen a trailer-only squash.
+        let legacy = description.is_empty()
+            && title == format!("Integrate task {}", step.candidate.author.task);
+        if !legacy && (description.is_empty() || title.is_empty() || title.contains('\n')) {
+            return Err(invalid());
+        }
+        Ok(TaskPublicationText {
+            title: title.to_owned(),
+            description: description.to_owned(),
+        })
     }
 
     pub(crate) async fn rebuild(
@@ -1395,7 +1544,7 @@ pub(crate) async fn read_task_pr(
             if !task_pr_row_has_refs(row, intent) {
                 continue;
             }
-            let receipt = match task_pr_receipt(row, intent.repository_id) {
+            let mut receipt = match task_pr_receipt(row, intent.repository_id) {
                 Ok(Some(receipt)) => receipt,
                 Err(_) => {
                     conflict = true;
@@ -1416,19 +1565,48 @@ pub(crate) async fn read_task_pr(
             }
             let current = receipt.operation_marker == intent.operation_marker
                 && receipt.candidate_digest == intent.candidate_digest;
+            let title = row.get("title").and_then(Value::as_str);
+            let body = row.get("body").and_then(Value::as_str);
             let prior = intent.previous.as_ref().is_some_and(|previous| {
                 receipt.operation_marker == previous.operation_marker
                     && receipt.candidate_digest == previous.candidate_digest
-                    && row.get("body").and_then(Value::as_str)
-                        == Some(
-                            task_pr_body(&previous.operation_marker, &previous.candidate_digest)
+                    && match &previous.text_digest {
+                        Some(digest) => title.zip(body).is_some_and(|(title, body)| {
+                            task_pr_text_digest(title, body) == *digest
+                        }),
+                        None => {
+                            body == Some(
+                                task_pr_body(
+                                    &previous.operation_marker,
+                                    &previous.candidate_digest,
+                                    "Managed by Swarm.",
+                                )
                                 .as_str(),
-                        )
+                            )
+                        }
+                    }
             });
             if current {
-                if match_receipt.is_some() {
+                let exact_text = intent.text.as_ref().is_none_or(|text| {
+                    title == Some(text.title.as_str())
+                        && body
+                            == Some(
+                                task_pr_body(
+                                    &intent.operation_marker,
+                                    &intent.candidate_digest,
+                                    &text.description,
+                                )
+                                .as_str(),
+                            )
+                });
+                if match_receipt.is_some() || !exact_text {
                     conflict = true;
                 } else {
+                    if intent.text.is_some() {
+                        receipt.text_digest = title
+                            .zip(body)
+                            .map(|(title, body)| task_pr_text_digest(title, body));
+                    }
                     match_receipt = Some(receipt);
                 }
                 continue;
@@ -1476,11 +1654,21 @@ pub(crate) async fn send_task_pr(
 ) -> Result<()> {
     gh.validate()?;
     validate_github_paths(gh)?;
-    let body = task_pr_body(&intent.operation_marker, &intent.candidate_digest);
+    let text = intent.text.as_ref().ok_or_else(|| {
+        Error::new(
+            ErrorCode::SourceIntegrity,
+            "PR intent is missing frozen publication text",
+        )
+    })?;
+    let body = task_pr_body(
+        &intent.operation_marker,
+        &intent.candidate_digest,
+        &text.description,
+    );
     let payload = if intent.previous.is_some() {
-        json!({"body": body})
+        json!({"title": text.title, "body": body})
     } else {
-        json!({"title": "Swarm task publication", "body": body, "head": intent.head_ref, "base": intent.base_ref})
+        json!({"title": text.title, "body": body, "head": intent.head_ref, "base": intent.base_ref})
     };
     let path = match &intent.previous {
         Some(previous) => format!("repos/{}/pulls/{}", gh.repository, previous.number),
@@ -1527,8 +1715,17 @@ pub(crate) async fn send_task_pr(
     }
 }
 
-fn task_pr_body(marker: &str, digest: &str) -> String {
-    format!("<!-- swarm-pr:{marker}:{digest} -->\n\nManaged by Swarm.")
+fn task_pr_body(marker: &str, digest: &str, description: &str) -> String {
+    let marker = format!("<!-- swarm-pr:{marker}:{digest} -->");
+    if description.is_empty() {
+        marker
+    } else {
+        format!("{marker}\n\n{description}")
+    }
+}
+
+fn task_pr_text_digest(title: &str, body: &str) -> String {
+    sha256_hex(format!("{title}\n\n{body}").as_bytes())
 }
 
 fn task_pr_receipt(row: &Value, repository_id: u64) -> Result<Option<eliot_store::TaskPrReceipt>> {
@@ -1573,6 +1770,7 @@ fn task_pr_receipt(row: &Value, repository_id: u64) -> Result<Option<eliot_store
         base_ref: base_ref.to_owned(),
         operation_marker: operation_marker.to_owned(),
         candidate_digest: candidate_digest.to_owned(),
+        text_digest: None,
     }))
 }
 

@@ -117,7 +117,15 @@ pub struct TaskPrIntent {
     pub base_ref: String,
     pub operation_marker: String,
     pub candidate_digest: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<TaskPublicationText>,
     pub previous: Option<TaskPrReceipt>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskPublicationText {
+    pub title: String,
+    pub description: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -130,6 +138,8 @@ pub struct TaskPrReceipt {
     pub base_ref: String,
     pub operation_marker: String,
     pub candidate_digest: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_digest: Option<String>,
 }
 
 #[derive(Debug)]
@@ -901,11 +911,42 @@ impl Store {
         pr_config(&self.connection, &read_step(&self.connection, id)?)
     }
 
-    pub fn integration_pr_plan(&self, id: &str, repository_id: u64) -> Result<TaskPrIntent> {
+    pub fn integration_pr_plan(
+        &self,
+        id: &str,
+        repository_id: u64,
+        text: TaskPublicationText,
+    ) -> Result<TaskPrIntent> {
         self.ensure_committed_reads()?;
         let step = read_step(&self.connection, id)?;
         let github = pr_config(&self.connection, &step)?;
-        pr_plan(&self.connection, &step, &github, repository_id)
+        pr_plan(&self.connection, &step, &github, repository_id, text)
+    }
+
+    pub fn integration_squash_text_inputs(&self, id: &str) -> Result<(String, Vec<String>)> {
+        self.ensure_committed_reads()?;
+        let step = read_step(&self.connection, id)?;
+        if !matches!(
+            step.phase,
+            IntegrationPhase::SquashPlanned | IntegrationPhase::SquashSending
+        ) {
+            return Err(stale(
+                "Task publication text requires the exact squash phase",
+            ));
+        }
+        verify_admission(&self.connection, &step.candidate, &step.transport)?;
+        let scope = &step.candidate.author;
+        let required = self.required_task_checks_for_workflow(step.candidate.workflow_rev)?;
+        let check_names = required.into_iter().map(|(name, _)| name).collect();
+        // Keep this read tied to the same current definition/revision whose
+        // publication admission was just verified.
+        let definition: String = db!(self.connection.query_row(
+            "SELECT definition FROM export_pending WHERE task_id=?1 AND rev=?2",
+            params![scope.task, scope.rev],
+            |row| row.get(0),
+        ));
+        let definition: eliot_core::api::TaskDefinition = decode_step(&definition)?;
+        Ok((definition.goal, check_names))
     }
 
     pub fn begin_integration_forge(
@@ -933,10 +974,17 @@ impl Store {
                     }
                 }
                 TaskForgeIntent::PullRequest { github, intent } => {
+                    let Some(text) = intent.text.clone() else {
+                        return Err(stale(
+                            "New PR publication requires frozen title and description",
+                        ));
+                    };
                     if pr_config(tx, &step)? != *github
-                        || pr_plan(tx, &step, github, intent.repository_id)? != **intent
+                        || pr_plan(tx, &step, github, intent.repository_id, text)? != **intent
                     {
-                        return Err(stale("The recorded GitHub repository or PR changed before sending"));
+                        return Err(stale(
+                            "The recorded GitHub repository or PR changed before sending",
+                        ));
                     }
                 }
             }
@@ -1304,6 +1352,7 @@ fn pr_plan(
     step: &TaskIntegrationStep,
     github: &ProjectGitHubCliView,
     repository_id: u64,
+    text: TaskPublicationText,
 ) -> Result<TaskPrIntent> {
     let head = owned_head(step)?;
     let outgoing = outgoing_on(step)?;
@@ -1342,6 +1391,7 @@ fn pr_plan(
         base_ref: github.base_ref.clone(),
         operation_marker: step.id.clone(),
         candidate_digest: candidate_digest(&step.candidate)?,
+        text: Some(text),
         previous: previous.as_deref().map(decode_step).transpose()?,
     })
 }
@@ -1478,10 +1528,23 @@ fn pr_receipt_matches(receipt: &TaskPrReceipt, intent: &TaskPrIntent) -> bool {
         && receipt.base_ref == intent.base_ref
         && receipt.operation_marker == intent.operation_marker
         && receipt.candidate_digest == intent.candidate_digest
+        && intent.text.as_ref().is_none_or(|_| {
+            receipt
+                .text_digest
+                .as_deref()
+                .is_some_and(valid_text_digest)
+        })
         && intent
             .previous
             .as_ref()
             .is_none_or(|previous| receipt.id == previous.id && receipt.number == previous.number)
+}
+
+fn valid_text_digest(digest: &str) -> bool {
+    digest.len() == 64
+        && digest
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
 }
 
 fn settle_forge(
