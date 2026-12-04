@@ -4,8 +4,7 @@ use crate::{
     native::{
         HttpOutcome, OpenCodeHttp, OwnedServer, SWARM_MCP_SERVER_NAME, ServerLaunch,
         login::{
-            IntegrationSelector, database_for_store_root, has_environment_references,
-            prepare_login_database, select_store,
+            IntegrationSelector, database_for_store_root, prepare_login_database, select_store,
         },
         models::{
             MAX_MODEL_ID_BYTES, ReaderContext, run_canonical_models, run_model_metadata, run_models,
@@ -1065,7 +1064,7 @@ impl OpenCodePlugin {
                 context,
                 &login_database,
                 None,
-                has_environment_references(profile.get("pass_env")),
+                profile.get("pass_env"),
                 until,
             )
             .await?;

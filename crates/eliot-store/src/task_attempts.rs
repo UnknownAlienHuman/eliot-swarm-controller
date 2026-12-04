@@ -3168,7 +3168,7 @@ pub(super) mod runtime {
                 let message = if gate_superseded.is_some() {
                     "The approved executor basis changed before launch. Swarm will recheck admission before trying another start."
                 } else if auth_required {
-                    "The selected native integration requires Owner sign-in. Sign in before resuming the Task."
+                    "Restore the selected profile's authentication before resuming the Task. Sign in for a native-login profile or set its approved provider variable in the daemon environment."
                 } else if route_failure {
                     "The selected route refused launch. Review its qualification and availability."
                 } else if transition.state.status == TaskStatus::Held {
