@@ -213,6 +213,8 @@ async fn wait_for_stop_exit_proof(
 /// Settle a reader whose owning actor task ended without settling it. A live
 /// actor owns the drain even after it fences routing, so a missing route is
 /// no evidence; only a finished owner task lets this path abort or settle.
+/// The orphan gets the actor's bounded drain before any abort, and the
+/// recorded reason says whether it ran to completion.
 #[cfg(windows)]
 async fn settle_orphaned_source_reader(
     state: &Arc<HostState>,
@@ -223,7 +225,7 @@ async fn settle_orphaned_source_reader(
         id: agent.id.clone(),
         generation: agent.generation,
     };
-    let Some(reader) = state
+    let Some((reader, completed)) = state
         .source_readers
         .lock_recover()
         .get(&key)
@@ -233,30 +235,38 @@ async fn settle_orphaned_source_reader(
                 .as_ref()
                 .is_some_and(tokio::task::AbortHandle::is_finished)
         })
-        .map(|reader| reader.reader.clone())
+        .map(|reader| (reader.reader.clone(), Arc::clone(&reader.completed)))
     else {
         return false;
     };
-    if Instant::now() > until {
-        return false;
+    // Process custody is already proven empty, so the reader reaches EOF
+    // once it has committed its buffered frames. Abort only after the drain
+    // bound, leaving the cancellation its grace within the caller's deadline.
+    let drain_until =
+        (Instant::now() + STOP_GRACE).min(until.checked_sub(RPC_GRACE).unwrap_or(until));
+    let mut aborted = false;
+    while !reader.is_finished() {
+        let now = Instant::now();
+        if now >= until {
+            return false;
+        }
+        if !aborted && now >= drain_until {
+            reader.abort();
+            aborted = true;
+        }
+        tokio::time::sleep_until((now + Duration::from_millis(10)).min(until)).await;
     }
-    if !reader.is_finished() {
-        // Process custody is already proven empty and no actor remains to
-        // drain this reader. Abort only this generation's orphan; the caller
-        // retries until Tokio confirms its future has been dropped.
-        reader.abort();
-        return false;
-    }
+    let reason = if completed.load(Ordering::Acquire) {
+        "owned_source_reader_completed_after_process_exit"
+    } else if aborted {
+        "owned_exit_drain_timeout"
+    } else {
+        "owned_exit_source_failed"
+    };
     matches!(
         timeout_at(
             until,
-            settle_drained_source_exit(
-                &Arc::downgrade(state),
-                &key,
-                true,
-                true,
-                "owned_source_reader_completed_after_process_exit",
-            ),
+            settle_drained_source_exit(&Arc::downgrade(state), &key, true, true, reason),
         )
         .await,
         Ok(Ok(()))
@@ -772,12 +782,20 @@ fn spawn_tracked_source_reader(
     connection: PluginConnection,
     source: EventSource,
 ) -> tokio::task::JoinHandle<()> {
-    let reader = tokio::spawn(serve_plugin_requests(connection, source));
+    let completed = Arc::new(AtomicBool::new(false));
+    let reader = tokio::spawn({
+        let completed = Arc::clone(&completed);
+        async move {
+            serve_plugin_requests(connection, source).await;
+            completed.store(true, Ordering::Release);
+        }
+    });
     state.source_readers.lock_recover().insert(
         key.clone(),
         SourceReader {
             reader: reader.abort_handle(),
             owner: None,
+            completed,
         },
     );
     reader
@@ -802,6 +820,8 @@ fn adopt_source_reader(state: &HostState, key: &AgentKey, owner: tokio::task::Ab
 struct SourceReader {
     reader: tokio::task::AbortHandle,
     owner: Option<tokio::task::AbortHandle>,
+    /// Set only when the reader future returns, never on abort or panic.
+    completed: Arc<AtomicBool>,
 }
 
 struct AgentActorConfig {
