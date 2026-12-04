@@ -8063,6 +8063,24 @@ fn has_pending_send_input(
 
 /// Unknown command or turn fencing notice presentation; shared by the
 /// notice claim gate and mail admission revalidation.
+fn agent_has_active_stop_tx(
+    connection: &Connection,
+    agent_num: i64,
+    generation: i64,
+) -> Result<bool> {
+    connection
+        .query_row(
+            "SELECT EXISTS(
+                 SELECT 1 FROM commands INDEXED BY commands_target
+                 WHERE target = ?1 AND generation = ?2 AND verb = 'stop'
+                   AND state IN ('accepted', 'queued', 'dispatched', 'applied', 'unknown')
+             )",
+            params![agent_num, generation],
+            |row| row.get(0),
+        )
+        .map_err(sql_error!())
+}
+
 fn has_unknown_gate(connection: &Connection, agent_num: i64) -> Result<bool> {
     let unknown_command: bool = connection
         .query_row(

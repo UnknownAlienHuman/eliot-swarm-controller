@@ -710,8 +710,8 @@ macro_rules! swarm_methods {
                 true, [Agent], false, 30, direct child_run(request, principal),
                 "Launch one child with its first input. A new call returns immediately by default and sends a durable completion wake when the result is pending. Set wait_ms to wait for the result now.", {"id":$crate::api::discovery::EXAMPLE_ID,"text":"Review the requested source and summarize the result."};
             AgentWake: "agent.wake", $crate::api::AgentWakeRequest => $crate::api::AgentWakeResponse,
-                true, [Owner, Agent], false, 30, direct agent_wake(request, principal),
-                "Arm one self-scoped wake; the exact caller turn settles before one fact is sent. argv_exit0 names an already authorized Run receipt.", {"id":$crate::api::discovery::EXAMPLE_ID,"condition":{"kind":"seconds","seconds":5},"timeout_secs":60};
+                true, [Agent], false, 30, direct agent_wake(request, principal),
+                "Arm one wake for your own active turn and return immediately. Use file_appears for a completion file in your managed worktree or process_exit for an exact owned process. After the turn settles, Swarm sends one completion fact.", {"id":$crate::api::discovery::EXAMPLE_ID,"condition":{"kind":"file_appears","path":"out/build.done"},"timeout_secs":7200};
             SwarmWait: "swarm.wait", $crate::api::SwarmWaitRequest => $crate::api::SwarmWaitResponse,
                 false, [Owner, Agent], false, 30, direct swarm_wait(request, principal),
                 "Wait up to 30 s for frozen child commands/turns (all/any); completed turns return final_text.", {"commands":[$crate::api::discovery::EXAMPLE_ID],"turns":[],"mode":"all","wait_ms":30000};

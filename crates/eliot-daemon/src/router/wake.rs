@@ -371,7 +371,7 @@ impl Router {
             "target": wake.agent,
             "verb": "send",
             "expected_generation": wake.generation,
-            "args": { "text": wake_delivery_text(fact) },
+            "args": { "text": wake_delivery_text(fact), "notice_kind": "agent_wake" },
         });
         let submitted = self
             .submit(&params, &Principal::Owner, "command.submit")
