@@ -482,7 +482,7 @@ impl Store {
                         "Task Attempt usage has a negative wall charge",
                     )
                 })?;
-            let (turns, turns_truncated) = task_attempt_usage_turns(
+            let (totals, turns, turns_truncated) = task_attempt_usage_turns(
                 conn,
                 task_id,
                 generation,
@@ -497,6 +497,7 @@ impl Store {
                 generation,
                 wall_ms,
                 reservation_unresolved,
+                totals: Some(totals),
                 turns,
                 turns_truncated,
                 native_child_turns,
@@ -726,8 +727,15 @@ fn task_attempt_usage_turns(
     attempt: &str,
     route: &AcceptedRouteBinding,
     active_turn: Option<&str>,
-) -> Result<(Vec<core::api::UsageTurn>, bool)> {
-    use eliot_core::api::{MAX_ATTEMPT_USAGE_TURNS, TurnCounterTotals, UsageCost, UsageTurn};
+) -> Result<(
+    core::api::AttemptUsageTotals,
+    Vec<core::api::UsageTurn>,
+    bool,
+)> {
+    use super::usage::{TURN_COUNTERS, counter_totals, turn_counter};
+    use eliot_core::api::{
+        AttemptUsageTotals, MAX_ATTEMPT_USAGE_TURNS, TurnCounterTotals, UsageCost, UsageTurn,
+    };
     use eliot_core::{TurnOutcome, TurnState, TurnUsage};
 
     let mut query = db!(conn.prepare_cached(
@@ -738,7 +746,7 @@ fn task_attempt_usage_turns(
              WHERE task_id=?1 AND task_gen=?2 AND attempt_id=?3 AND family='turn'
                AND ((source='runtime' AND native_id IS NOT NULL)
                     OR (source IN ('native_readback','runtime_exit') AND kind='turn.completed')
-                    OR (source='daemon' AND kind='turn.unknown' AND json_extract(data,'$.reason')=?5))
+                    OR (source='daemon' AND kind='turn.unknown' AND json_extract(data,'$.reason')=?4))
                AND kind IN ('turn.started','turn.completed','turn.unknown','turn.usage')
                AND json_type(data,'$.turn_id')='text' AND json_extract(data,'$.turn_id')<>''
          ), ranked AS (
@@ -752,20 +760,21 @@ fn task_attempt_usage_turns(
                 EXISTS(SELECT 1 FROM receipts u WHERE u.kind='turn.usage'
                    AND u.runtime_id=r.runtime_id AND u.task_rev=r.task_rev AND u.op_id=r.op_id
                    AND u.turn_id=r.turn_id AND u.seq>r.seq)
-         FROM ranked r WHERE r.rank=1 ORDER BY r.seq DESC LIMIT ?4"
+         FROM ranked r WHERE r.rank=1 ORDER BY r.seq DESC"
     ));
     let mut rows = db!(query.query(params![
         task,
         generation,
         attempt,
-        (MAX_ATTEMPT_USAGE_TURNS + 1) as i64,
         core::limits::NATIVE_PROGRESS_STALLED_REASON,
     ]));
+    let mut totals = AttemptUsageTotals::default();
+    let mut sums = [0; TURN_COUNTERS];
+    let mut supplied = [0; TURN_COUNTERS];
+    let mut usd = 0.0;
     let mut turns = Vec::new();
+    let mut turns_truncated = false;
     while let Some(row) = db!(rows.next()) {
-        if turns.len() == MAX_ATTEMPT_USAGE_TURNS {
-            return Ok((turns, true));
-        }
         let kind: String = db!(row.get(0));
         let turn_id: String = db!(row.get(1));
         let data: Value = runtime::decode_runtime_json(&db!(row.get::<_, String>(2)))?;
@@ -812,6 +821,30 @@ fn task_attempt_usage_turns(
         {
             cost = UsageCost::Estimate { usd };
         }
+        if state == TurnState::Completed {
+            totals.terminal_turns += 1;
+            if let Some(usage) = &usage {
+                for index in 0..TURN_COUNTERS {
+                    if let Some(value) = turn_counter(usage, index).filter(|value| *value >= 0) {
+                        sums[index] += i128::from(value);
+                        supplied[index] += 1;
+                    }
+                }
+            }
+            match &cost {
+                UsageCost::Estimate { usd: amount } => usd += amount,
+                UsageCost::Provider { amount, unit } if unit.eq_ignore_ascii_case("usd") => {
+                    usd += amount;
+                }
+                _ => totals.unpriced_turns += 1,
+            }
+        } else if state == TurnState::Unknown {
+            totals.unresolved_turns += 1;
+        }
+        if turns.len() == MAX_ATTEMPT_USAGE_TURNS {
+            turns_truncated = true;
+            continue;
+        }
         let outcome = (state == TurnState::Completed).then(|| {
             data["outcome"]
                 .as_str()
@@ -836,7 +869,13 @@ fn task_attempt_usage_turns(
             cost,
         });
     }
-    Ok((turns, false))
+    totals.tokens = counter_totals(&sums, &supplied);
+    totals.usd = (totals.terminal_turns != 0
+        && totals.unpriced_turns == 0
+        && totals.unresolved_turns == 0
+        && usd.is_finite())
+    .then_some(usd);
+    Ok((totals, turns, turns_truncated))
 }
 
 fn task_native_child_turns(
@@ -3097,6 +3136,9 @@ pub(super) mod runtime {
                  WHERE op_id=?1 AND kind='stop' AND state='sending'",
                 params![scope.op_id, now, stop_wip_json(tx, scope, proof, wip)?],
             ).map_err(sql_error!())?;
+            // The confirmed Stop proves this Attempt's process family exited;
+            // any surviving readback for it is moot, as in start recovery.
+            settle_task_readback_on(tx, scope, now)?;
             retire_unknown_task_starts(tx, scope, now)?;
             events.extend(settle_parked_executor_budget_tx(tx, &scope.task, now)?);
             super::super::coordination::sync_owner_wait_tx(tx, &task_custody_wait_thread(scope), None, now)?;
@@ -3886,6 +3928,8 @@ pub(super) mod runtime {
                      UNION SELECT t.id FROM tasks t WHERE t.status='held'
                        AND ({LEGACY_LOCAL_INFRA_KIND}) IS NOT NULL
                        AND json_extract(t.counters,'$.infra_retry.rev') IS NOT t.rev
+                     UNION SELECT t.id FROM tasks t
+                          WHERE t.status='held' AND t.held_reason='children' AND t.plan_pending_id IS NOT NULL
                      UNION SELECT t.id FROM tasks t JOIN task_attempts a ON a.attempt_id=t.current_attempt_id
                           WHERE t.held_reason='children' AND a.role='manager' AND a.status='running'
                      UNION SELECT t.id FROM tasks t JOIN task_attempts a ON a.attempt_id=t.current_attempt_id
@@ -7764,12 +7808,13 @@ impl Store {
         validate_ulid(&input.attempt_id)?;
         let digest = canonical::digest_serializable(input)?;
         self.ensure_committed_reads()?;
-        if let Some(value) = super::tasks::replay::<TaskClaimOutcome>(
+        if let Some(value) = super::tasks::replay_with(
             &self.connection,
             &input.op_id,
             "task-scheduler",
             "task.claim",
             &digest,
+            decode_legacy_task_claim_value,
         )? {
             return Ok(Change {
                 value,
@@ -8162,12 +8207,13 @@ impl Store {
         now: i64,
         digest: &[u8],
     ) -> Result<Change<TaskClaimOutcome>> {
-        if let Some(value) = super::tasks::replay::<TaskClaimOutcome>(
+        if let Some(value) = super::tasks::replay_with(
             tx,
             &input.op_id,
             "task-scheduler",
             "task.claim",
             digest,
+            decode_legacy_task_claim_value,
         )? {
             return Ok(Change {
                 value,
@@ -8839,7 +8885,15 @@ impl Store {
                  ORDER BY created_at DESC,id DESC LIMIT 1", [task_id], |row| row.get(0)
             ).optional().map_err(sql_error!())?;
                 receipt
-                    .and_then(|raw| serde_json::from_str::<TaskClaimOutcome>(&raw).ok())
+                    .as_deref()
+                    .map(decode_legacy_task_claim_outcome)
+                    .transpose()
+                    .map_err(|_| {
+                        Error::new(
+                            ErrorCode::SourceIntegrity,
+                            "stored Task claim receipt is invalid",
+                        )
+                    })?
                     .filter(|outcome| {
                         outcome.task.rev == rev && outcome.task.status == TaskStatus::Ready
                     })
@@ -8857,8 +8911,7 @@ const TASK_MANAGER_ELIGIBLE: &str = "
     t.status='held' AND t.held_reason='children' AND t.mode='aggregate'
     AND t.plan_pending_id IS NULL AND COALESCE(json_extract(t.counters,'$.aux_restarts'),0)<3
     AND NOT EXISTS(SELECT 1 FROM task_attempts a WHERE a.attempt_id=t.current_attempt_id
-        AND (a.budget_charge='reserved' OR (a.status<>'stopped'
-          AND (a.status<>'lost' OR a.native_work<>'confirmed_absent'))))
+        AND a.status<>'stopped' AND (a.status<>'lost' OR a.native_work<>'confirmed_absent'))
     AND NOT EXISTS(SELECT 1 FROM task_runtime_intents i WHERE i.task_id=t.id
         AND i.kind IN ('start','stop') AND i.state IN ('sending','unknown'))";
 
@@ -9453,23 +9506,66 @@ fn latest_claim_blocker(
 fn decode_legacy_task_claim_outcome(
     raw: &str,
 ) -> std::result::Result<TaskClaimOutcome, serde_json::Error> {
-    let mut value: Value = serde_json::from_str(raw)?;
-    let retired_budget =
-        |blocker: &Value| blocker.get("reason").and_then(Value::as_str) == Some("budget");
-    if let Some(object) = value.as_object_mut() {
-        for key in ["claim_blocker", "blocker_transition", "new_blocker_notice"] {
-            if object.get(key).is_some_and(&retired_budget) {
-                object.insert(key.to_owned(), Value::Null);
-            }
-        }
-        if let Some(blockers) = object
-            .get_mut("claim_blockers")
-            .and_then(Value::as_array_mut)
+    serde_json::from_str(raw).and_then(decode_legacy_task_claim_value)
+}
+
+fn decode_legacy_task_claim_value(
+    mut value: Value,
+) -> std::result::Result<TaskClaimOutcome, serde_json::Error> {
+    let Some(receipt) = value.as_object_mut() else {
+        return serde_json::from_value(value);
+    };
+    // Pre-migration-193 receipts retain the old Attempt charge. Other values
+    // still fail the strict TaskAttempt decode.
+    if let Some(attempt) = receipt.get_mut("attempt").and_then(Value::as_object_mut)
+        && matches!(
+            attempt.get("budget_charge").and_then(Value::as_str),
+            Some("reserved" | "spent" | "released")
+        )
+    {
+        attempt.remove("budget_charge");
+    }
+    if receipt
+        .get("claim_blocker")
+        .is_some_and(retired_budget::<ClaimBlocker>)
+    {
+        receipt.insert("claim_blocker".to_owned(), Value::Null);
+    }
+    for key in ["blocker_transition", "new_blocker_notice"] {
+        if receipt
+            .get(key)
+            .is_some_and(retired_budget::<TaskClaimBlockerTransition>)
         {
-            blockers.retain(|blocker| !retired_budget(blocker));
+            receipt.insert(key.to_owned(), Value::Null);
+        }
+    }
+    if let Some(blockers) = receipt
+        .get_mut("claim_blockers")
+        .and_then(Value::as_array_mut)
+    {
+        blockers.retain(|blocker| !retired_budget::<ClaimBlocker>(blocker));
+    }
+    if let Some(facts) = receipt.get_mut("facts").and_then(Value::as_array_mut) {
+        for fact in facts {
+            if fact["kind"] == "claim_refused"
+                && let Some(blockers) = fact.get_mut("blockers").and_then(Value::as_array_mut)
+            {
+                blockers.retain(|blocker| !retired_budget::<ClaimBlocker>(blocker));
+            }
         }
     }
     serde_json::from_value(value)
+}
+
+fn retired_budget<T: serde::de::DeserializeOwned>(value: &Value) -> bool {
+    if value.get("reason").and_then(Value::as_str) != Some("budget") {
+        return false;
+    }
+    // Validate the old blocker shape using a current reason, then drop only
+    // the retired blocker. A malformed receipt still fails the typed read.
+    let mut probe = value.clone();
+    probe["reason"] = json!("definition");
+    serde_json::from_value::<T>(probe).is_ok()
 }
 
 fn same_blocker(previous: Option<&TaskClaimBlockerTransition>, next: &ClaimBlocker) -> bool {
@@ -9851,7 +9947,7 @@ fn task_plan_author_drained_on(
             WHERE stop.op_id=?1 AND stop.task_id=?2 AND stop.rev=?3
               AND stop.gen=?4 AND stop.attempt_id=?5 AND stop.kind='stop'
               AND stop.state='confirmed_absent' AND a.role=?6
-              AND a.authorized_rev=stop.rev AND a.status='stopped' AND a.budget_charge<>'reserved'
+              AND a.authorized_rev=stop.rev AND a.status='stopped'
               AND a.native_work IN ('observed','confirmed_absent')
               AND (a.native_work='confirmed_absent' OR EXISTS (
                 SELECT 1 FROM task_runtime_intents settled
@@ -9863,8 +9959,7 @@ fn task_plan_author_drained_on(
                 SELECT 1 FROM task_runtime_intents turn
                 WHERE turn.task_id=stop.task_id AND turn.attempt_id=stop.attempt_id
                   AND turn.gen=stop.gen AND turn.kind IN ('start','resume')
-                  AND (turn.state IN ('sending','unknown')
-                       OR turn.budget_wall_ms IS NOT NULL OR turn.budget_unknown_usd<>0)
+                  AND turn.state IN ('sending','unknown')
               )
         )",
         params![

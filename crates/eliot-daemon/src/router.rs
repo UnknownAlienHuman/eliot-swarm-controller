@@ -1249,7 +1249,11 @@ impl Router {
         mutation_id: Option<&str>,
         process: &OwnerProcess,
     ) -> Result<()> {
-        let mut store = self.inner.store.lock().await;
+        let mut store = if method == "task.gate.decide" {
+            self.inner.store.lock_owner_gate().await?
+        } else {
+            self.inner.store.lock().await
+        };
         self.commit_owner_submission_locked(&mut store, method, mutation_id, process)
     }
 
