@@ -150,7 +150,23 @@ async fn force_stop_stand(
             check_same_daemon(data_dir, daemon)?;
             let request = DaemonShutdownRequest::new(mutation_id(None)?, ShutdownMode::Force);
             let outcome = bounded_stand_shutdown(data_dir, &request).await;
-            if let Err(exit_error) = wait_for_exit(daemon, STARTUP_WAIT).await {
+            if let Err(exit_error) = wait_for_exit(daemon, STARTUP_WAIT).await
+                && daemon_alive(daemon).map_err(Failure::for_read)?
+            {
+                #[cfg(windows)]
+                {
+                    // Shutdown finished and IPC may already be closed, but Windows
+                    // still holds the process alive. Preserve the clean-stop gate.
+                    if eliot_client::last_daemon_phase(data_dir).as_deref()
+                        != Some("daemon.stopped")
+                    {
+                        return Err(outcome.err().unwrap_or(exit_error));
+                    }
+                    check_same_daemon(data_dir, daemon)?;
+                    eliot_daemon::operator::stop_published_candidate(daemon)
+                        .map_err(Failure::for_read)?;
+                }
+                #[cfg(not(windows))]
                 return Err(outcome.err().unwrap_or(exit_error));
             }
         }
