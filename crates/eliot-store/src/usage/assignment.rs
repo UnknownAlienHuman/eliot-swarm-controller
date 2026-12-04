@@ -26,7 +26,7 @@ pub(crate) fn send_assignment_usage(conn: &Connection, agent: &Agent) -> Result<
         |row| row.get(0),
     )
     .optional()
-    .map_err(sql_error)
+    .map_err(sql_error!())
 }
 
 impl Store {
@@ -36,10 +36,13 @@ impl Store {
     ) -> Result<ProjectAssignmentUsageResponse> {
         request.validate()?;
         self.ensure_committed_reads()?;
-        let tx = self.connection.unchecked_transaction().map_err(sql_error)?;
+        let tx = self
+            .connection
+            .unchecked_transaction()
+            .map_err(sql_error!())?;
         let (turns, manager, next_after) = assignment_usage_page(&tx, request)?;
         let pruned_through = retention::coverage_pruned_through(&tx)?;
-        tx.commit().map_err(sql_error)?;
+        tx.commit().map_err(sql_error!(@ "COMMIT"))?;
         Ok(ProjectAssignmentUsageResponse {
             project: request.project.clone(),
             epoch: request.epoch,
@@ -70,7 +73,7 @@ fn assignment_usage_page(
     let limit = MAX_ASSIGNMENT_USAGE_PAGE as i64 + 1;
     let page: Vec<UsagePageRow> = match request.epoch {
         Some(epoch) => {
-            let mut statement = conn.prepare_cached(EPOCH).map_err(sql_error)?;
+            let mut statement = conn.prepare_cached(EPOCH).map_err(sql_error!())?;
             statement
                 .query_map(params![request.project, epoch, after, limit], |row| {
                     Ok((
@@ -81,9 +84,9 @@ fn assignment_usage_page(
                         row.get(4)?,
                     ))
                 })
-                .map_err(sql_error)?
+                .map_err(sql_error!())?
                 .collect::<rusqlite::Result<Vec<_>>>()
-                .map_err(sql_error)?
+                .map_err(sql_error!())?
         }
         None => unattributed_usage_page(conn, &request.project, after, limit)?,
     };
@@ -139,13 +142,13 @@ fn unattributed_usage_page(
         ORDER BY insertion_seq LIMIT ?4";
     let mut agents = conn
         .prepare_cached(AGENTS)
-        .map_err(sql_error)?
+        .map_err(sql_error!())?
         .query_map(params![project], |row| {
             Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
         })
-        .map_err(sql_error)?
+        .map_err(sql_error!())?
         .collect::<rusqlite::Result<Vec<_>>>()
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     agents.sort();
     agents.dedup();
     // (insertion_seq, agent) keeps the merge order deterministic; the
@@ -164,19 +167,19 @@ fn unattributed_usage_page(
         };
         let rows = if merged.len() < page_len {
             conn.prepare_cached(TURNS)
-                .map_err(sql_error)?
+                .map_err(sql_error!())?
                 .query_map(params![agent, after, limit], decode)
-                .map_err(sql_error)?
+                .map_err(sql_error!())?
                 .collect::<rusqlite::Result<Vec<_>>>()
-                .map_err(sql_error)?
+                .map_err(sql_error!())?
         } else {
             let ceiling = merged.iter().map(|row| row.0).max().unwrap_or(after);
             conn.prepare_cached(TURNS_BOUNDED)
-                .map_err(sql_error)?
+                .map_err(sql_error!())?
                 .query_map(params![agent, after, ceiling, limit], decode)
-                .map_err(sql_error)?
+                .map_err(sql_error!())?
                 .collect::<rusqlite::Result<Vec<_>>>()
-                .map_err(sql_error)?
+                .map_err(sql_error!())?
         };
         merged.extend(
             rows.into_iter()

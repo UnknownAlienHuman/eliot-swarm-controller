@@ -277,7 +277,8 @@ fn retain_goal_result<T: Serialize>(
             format!("{method} result exceeds the frame bound"),
         ));
     }
-    insert_write_tx(tx, id, principal, method, payload_digest, &result_json, now).map_err(sql_error)
+    insert_write_tx(tx, id, principal, method, payload_digest, &result_json, now)
+        .map_err(sql_error!())
 }
 
 #[derive(Clone, Debug)]
@@ -901,12 +902,12 @@ pub(super) fn pause_terminal_active_goals_tx(
                      OR (a.state='failed' AND a.generation=0 AND g.generation=1))
                    AND json_extract(g.state, '$.status') = 'active'",
             )
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         statement
             .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
-            .map_err(sql_error)?
+            .map_err(sql_error!())?
             .collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(sql_error)?
+            .map_err(sql_error!())?
     };
     for (agent_num, generation, failed) in paused {
         let state = if failed {
@@ -968,7 +969,7 @@ fn has_unresolved_goal_round(tx: &Transaction<'_>, agent_num: i64, mode: &str) -
         params![agent_num, mode],
         |record| record.get(0),
     )
-    .map_err(sql_error)
+    .map_err(sql_error!())
 }
 
 const RESTART_GOAL_WORK_UNRESOLVED: &str = "prior Agent work is unresolved after restart";
@@ -1097,7 +1098,7 @@ fn require_handoff_round(tx: &Transaction<'_>, source: &Agent, continuation: boo
             [agent],
             |row| row.get(0),
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     if running {
         return Err(Error::new(
             ErrorCode::Busy,
@@ -1111,7 +1112,7 @@ fn require_settled_handoff_round(tx: &Transaction<'_>, agent: i64) -> Result<()>
     let unsettled: bool = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM goal_markers WHERE agent=?1 AND state IN ('running','unknown'))",
         [agent], |row| row.get(0),
-    ).map_err(sql_error)?;
+    ).map_err(sql_error!())?;
     if unsettled {
         return Err(Error::new(
             ErrorCode::Busy,
@@ -1306,7 +1307,7 @@ fn transfer_goal_inner_tx(
     cleared.last_continuation_command_id = None;
     cleared.audit_cycle = None;
     tx.execute("UPDATE goals SET revision=?1,state=?2,last_round_key=NULL,updated_at=?3 WHERE agent=?4 AND mode='eliot'",
-        params![source.revision.checked_add(1).ok_or_else(||Error::new(ErrorCode::BadState,"Goal revision overflow"))?,encode_json(&cleared)?,now,from_num]).map_err(sql_error)?;
+        params![source.revision.checked_add(1).ok_or_else(||Error::new(ErrorCode::BadState,"Goal revision overflow"))?,encode_json(&cleared)?,now,from_num]).map_err(sql_error!())?;
     let revision = if audit_cycle.is_some() {
         destination
             .as_ref()
@@ -1382,7 +1383,7 @@ fn transfer_goal_inner_tx(
     tx.execute("INSERT INTO goals(agent,mode,generation,revision,definition,state,last_round_key,updated_at)
         VALUES (?1,'eliot',?2,?3,?4,?5,NULL,?6) ON CONFLICT(agent,mode) DO UPDATE SET
         generation=excluded.generation,revision=excluded.revision,definition=excluded.definition,state=excluded.state,last_round_key=NULL,updated_at=excluded.updated_at",
-        params![to_num,to.generation,revision,encode_json(&source.definition)?,encode_json(&source.state)?,now]).map_err(sql_error)?;
+        params![to_num,to.generation,revision,encode_json(&source.definition)?,encode_json(&source.state)?,now]).map_err(sql_error!())?;
     for (num, generation, status) in [
         (from_num, from.generation, "cleared"),
         (
@@ -1443,7 +1444,7 @@ impl Store {
         definition: &GoalDefinition,
     ) -> Result<Option<GoalView>> {
         let payload_digest = goal_set_digest(agent, mode, definition)?;
-        let tx = self.connection.transaction().map_err(sql_error)?;
+        let tx = self.connection.transaction().map_err(sql_error!())?;
         replay_goal_write(&tx, id, principal, "goal.set", &payload_digest)
     }
 
@@ -1470,7 +1471,7 @@ impl Store {
                  WHERE g.mode = 'eliot' AND json_extract(g.state, '$.status') = 'active'
                  ORDER BY a.project, a.id LIMIT ?1",
             )
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let rows = statement
             .query_map(params![limit as i64], |row| {
                 Ok((
@@ -1479,10 +1480,10 @@ impl Store {
                     row.get::<_, String>(2)?,
                 ))
             })
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let mut targets = Vec::new();
         for row in rows {
-            let (agent, project_id, encoded) = row.map_err(sql_error)?;
+            let (agent, project_id, encoded) = row.map_err(sql_error!())?;
             let definition: GoalDefinition = serde_json::from_str(&encoded).map_err(|error| {
                 Error::new(
                     ErrorCode::SourceIntegrity,
@@ -1517,7 +1518,7 @@ impl Store {
                  WHERE project_id = ?1 AND check_digest = ?2
                  ORDER BY id DESC LIMIT ?3",
             )
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let rows = statement
             .query_map(
                 params![
@@ -1527,9 +1528,9 @@ impl Store {
                 ],
                 |row| row.get(0),
             )
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         rows.collect::<std::result::Result<Vec<i64>, _>>()
-            .map_err(sql_error)
+            .map_err(sql_error!())
     }
 
     /// Read the Goal attached to an ordinary launch before native dispatch.
@@ -1658,7 +1659,7 @@ impl Store {
                 [now.saturating_sub(NATIVE_FOLLOWUP_WINDOW_MS)],
             )
             .map(|changed| changed > 0)
-            .map_err(sql_error);
+            .map_err(sql_error!());
         self.fault_on_persistence_error(&result);
         result
     }
@@ -1680,12 +1681,12 @@ impl Store {
                        AND a.observe_only = 0
                      ORDER BY g.agent",
                 )
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             statement
                 .query_map([], |row| row.get(0))
-                .map_err(sql_error)?
+                .map_err(sql_error!())?
                 .collect::<rusqlite::Result<Vec<i64>>>()
-                .map_err(sql_error)?
+                .map_err(sql_error!())?
         };
         let mut candidates = Vec::with_capacity(agents.len());
         for agent_num in agents {
@@ -1749,7 +1750,7 @@ impl Store {
                 [seq],
                 |row| row.get(0),
             )
-            .map_err(sql_error)
+            .map_err(sql_error!())
     }
 
     /// Read round facts, pausing a generation-drifted Goal. Fails before any
@@ -1909,7 +1910,7 @@ impl Store {
                 },
             )
             .optional()
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let Some((state, status, stored_outcome, resolution_source, harness)) = latest else {
             return Ok(false);
         };
@@ -1974,7 +1975,7 @@ impl Store {
             let tx = self
                 .connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             let replay = replay_goal_round_tx(&tx, principal, request, &self.goal_holder, now)?;
             commit_transaction(tx, &self.write_faulted)?;
             Ok(replay)
@@ -2005,7 +2006,7 @@ impl Store {
             let tx = self
                 .connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             if let Some(value) = replay_goal_write(&tx, &request.id, OWNER, METHOD, &digest)? {
                 commit_transaction(tx, &self.write_faulted)?;
                 return Ok(Change {
@@ -2024,7 +2025,7 @@ impl Store {
                        AND (?4 IS NULL OR g.generation=?4) AND (?5 IS NULL OR g.revision=?5)
                      LIMIT 2",
                     )
-                    .map_err(sql_error)?;
+                    .map_err(sql_error!())?;
                 statement
                     .query_map(
                         params![agent, kind, key, request.generation, request.revision],
@@ -2036,9 +2037,9 @@ impl Store {
                             ))
                         },
                     )
-                    .map_err(sql_error)?
+                    .map_err(sql_error!())?
                     .collect::<rusqlite::Result<Vec<_>>>()
-                    .map_err(sql_error)?
+                    .map_err(sql_error!())?
             };
             let [(generation, revision, custody_closed)] = matches.as_slice() else {
                 return Err(if matches.is_empty() {
@@ -2068,7 +2069,7 @@ impl Store {
                     |row| Ok((row.get::<_, i64>(0)?, row.get::<_, Option<String>>(1)?)),
                 )
                 .optional()
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             if let Some((event_seq, id)) = prior {
                 let id = id.ok_or_else(|| {
                     Error::new(
@@ -2110,7 +2111,7 @@ impl Store {
                     ],
                     |row| row.get::<_, bool>(0),
                 )
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             if live {
                 return Err(Error::new(
                     ErrorCode::Busy,
@@ -2173,7 +2174,7 @@ impl Store {
             let tx = self
                 .connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             let mut record = replay_goal_write::<GoalRoundRecord>(
                 &tx,
                 &request.id,
@@ -2274,7 +2275,7 @@ impl Store {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         if let Some(view) = replay_goal_write(&tx, id, principal, "goal.set", &payload_digest)? {
             commit_transaction(tx, &self.write_faulted)?;
             return Ok(view);
@@ -2468,7 +2469,7 @@ impl Store {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let current = load_command(&tx, launch)?;
         let current_agent = load_agent_by_num(&tx, agent_num)?;
         if current.is_none_or(|command| {
@@ -2568,7 +2569,7 @@ impl Store {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         if let Some(view) = replay_goal_write(&tx, id, principal, method, &payload_digest)? {
             commit_transaction(tx, &self.write_faulted)?;
             return Ok((view, None));
@@ -2717,7 +2718,7 @@ impl Store {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let state = GoalStatePersist {
             transferred_turns: row.state.transferred_turns,
             unverified_completion_rounds: row.state.unverified_completion_rounds,
@@ -2765,7 +2766,7 @@ impl Store {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         if let Some(replay) = replay_goal_round_tx(&tx, principal, request, &self.goal_holder, now)?
         {
             commit_transaction(tx, &self.write_faulted)?;
@@ -3070,7 +3071,7 @@ impl Store {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let mut record = replay_goal_write::<GoalRoundRecord>(
             &tx,
             &request.id,
@@ -3649,7 +3650,7 @@ fn goal_continuation_spent_budget(
             },
         )
         .optional()
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     let Some(command) = command else {
         return Ok(false);
     };
@@ -3670,7 +3671,7 @@ fn goal_continuation_spent_budget(
             |row| row.get(0),
         )
         .optional()
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     Ok(turn_state.as_deref() == Some("completed"))
 }
 
@@ -3726,7 +3727,7 @@ fn pending_cost_base_reason(connection: &Connection, row: &GoalRow) -> Result<Op
             |record| record.get(0),
         )
         .optional()
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     let reason = match state.as_deref() {
         Some("running") => COST_BASE_PENDING.to_owned(),
         Some("completed") => {
@@ -3774,7 +3775,7 @@ fn latest_session_usage(
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     row.map(|(snapshot, observed_at)| {
         serde_json::from_value(decode_json(&snapshot)?)
             .map(|usage| (usage, observed_at))
@@ -3793,7 +3794,7 @@ fn latest_completed_turn_at(
         params![agent_num, generation],
         |row| row.get(0),
     )
-    .map_err(sql_error)
+    .map_err(sql_error!())
 }
 
 /// The verbatim cumulative cost of a snapshot, when it has amount and unit.
@@ -3835,7 +3836,7 @@ fn goal_cost_base_tx(
                 params![agent_num, generation, active_turn],
                 |row| row.get(0),
             )
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         if !active_turn_is_open {
             return Err(Error::new(
                 ErrorCode::Unsupported,
@@ -3946,7 +3947,7 @@ pub(super) fn resolve_pending_goal_cost_base_tx(
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .optional()
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     let Some((state, Some(started_at), completed_at)) = boundary else {
         return Ok(());
     };
@@ -3962,7 +3963,7 @@ pub(super) fn resolve_pending_goal_cost_base_tx(
                 "UPDATE goals SET state = ?1 WHERE agent = ?2 AND mode = ?3 AND generation = ?4 AND revision = ?5",
                 params![encode_json(&row.state)?, agent_num, row.mode, row.generation, row.revision],
             )
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
             return Ok(());
         }
         ("completed", Some(completed_at)) => {
@@ -4028,7 +4029,7 @@ fn goal_cost_reading_tx(
             |row| row.get(0),
         )
         .optional()
-        .map_err(sql_error)?
+        .map_err(sql_error!())?
         .unwrap_or(false)
     } else {
         false
@@ -4317,7 +4318,7 @@ fn display_goal_marker(
             },
         )
         .optional()
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     if let Some((round_key, kind, generation, revision, updated_at)) = live {
         return Ok(Some(GoalRoundMarker {
             round_key: format!("{kind}:{round_key}"),
@@ -4337,7 +4338,7 @@ fn display_goal_marker(
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         )
         .optional()
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     Ok(
         burned.map(|(round_key, kind, revision, updated_at)| GoalRoundMarker {
             round_key: format!("{kind}:{round_key}"),
@@ -4359,7 +4360,7 @@ fn load_goal_markers(
             "SELECT generation, round_key, round_key_kind, holder, state
              FROM goal_markers WHERE agent = ?1 AND mode = ?2",
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     statement
         .query_map(params![agent_num, mode], |row| {
             Ok(GoalMarkerRow {
@@ -4370,9 +4371,9 @@ fn load_goal_markers(
                 state: row.get(4)?,
             })
         })
-        .map_err(sql_error)?
+        .map_err(sql_error!())?
         .collect::<rusqlite::Result<Vec<GoalMarkerRow>>>()
-        .map_err(sql_error)
+        .map_err(sql_error!())
 }
 
 fn load_goal_marker_tx(
@@ -4407,7 +4408,7 @@ fn load_goal_marker_tx(
         },
     )
     .optional()
-    .map_err(sql_error)
+    .map_err(sql_error!())
 }
 
 /// The Goal's latest automatic idle key and whether it is already spent, the
@@ -4496,7 +4497,7 @@ fn idle_round_refusal(
             ],
             |row| row.get(0),
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     if native_followup_pending {
         return Ok(Some(Error::new(
             ErrorCode::Busy,
@@ -4573,7 +4574,7 @@ fn round_key_names_idle_event_with(
             },
         )
         .optional()
-        .map_err(sql_error)
+        .map_err(sql_error!())
         .map(|found| {
             found.is_some_and(|(agent, row_generation, subject)| {
                 agent == Some(goal.agent_num)
@@ -4621,7 +4622,7 @@ fn goal_fingerprint_tx(
             params![agent_num, generation],
             |row| row.get(0),
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     if owners == 0 {
         return Ok(GoalFingerprint::None);
     }
@@ -4652,7 +4653,7 @@ fn load_goal_row(connection: &Connection, agent_num: i64, mode: &str) -> Result<
             },
         )
         .optional()
-        .map_err(sql_error)?
+        .map_err(sql_error!())?
         .map(
             |(agent, mode, generation, revision, definition, state, last_round_key, updated_at)| {
                 let definition: GoalDefinition =
@@ -4687,7 +4688,7 @@ fn count_turns(connection: &Connection, agent_num: i64, generation: i64) -> Resu
             params![agent_num, generation],
             |row| row.get(0),
         )
-        .map_err(sql_error)
+        .map_err(sql_error!())
 }
 
 fn max_agent_seq(connection: &Connection, goal: &GoalRow) -> Result<i64> {
@@ -4734,7 +4735,7 @@ fn max_agent_seq(connection: &Connection, goal: &GoalRow) -> Result<i64> {
             ],
             |row| row.get(0),
         )
-        .map_err(sql_error)
+        .map_err(sql_error!())
 }
 
 fn first_unhealthy_open_source(
@@ -4752,7 +4753,7 @@ fn first_unhealthy_open_source(
             |row| row.get(0),
         )
         .optional()
-        .map_err(sql_error)
+        .map_err(sql_error!())
 }
 
 fn count_agent_commands(
@@ -4779,7 +4780,7 @@ fn count_agent_commands(
     );
     connection
         .query_row(&sql, params![agent_num, generation], |row| row.get(0))
-        .map_err(sql_error)
+        .map_err(sql_error!())
 }
 
 /// Build ready `goal.round` arguments for a stuck active Goal when its Agent

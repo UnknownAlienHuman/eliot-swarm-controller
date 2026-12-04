@@ -8,6 +8,7 @@ use crate::io_error;
 use eliot_core::ErrorCode;
 use eliot_core::{Error, Result, api::auth_login::AuthConsoleIdentity};
 use std::ffi::OsString;
+use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::Path;
 use std::ptr::{null, null_mut};
@@ -18,10 +19,11 @@ use windows_sys::Win32::System::JobObjects::{
     SetInformationJobObject,
 };
 use windows_sys::Win32::System::Threading::{
-    CREATE_NEW_CONSOLE, CREATE_SUSPENDED, CreateProcessW, DeleteProcThreadAttributeList,
-    EXTENDED_STARTUPINFO_PRESENT, GetProcessTimes, InitializeProcThreadAttributeList,
-    LPPROC_THREAD_ATTRIBUTE_LIST, PROC_THREAD_ATTRIBUTE_JOB_LIST, PROCESS_INFORMATION,
-    ResumeThread, STARTUPINFOEXW, STARTUPINFOW, UpdateProcThreadAttribute, WaitForSingleObject,
+    CREATE_NEW_CONSOLE, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessW,
+    DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetProcessTimes,
+    InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST,
+    PROC_THREAD_ATTRIBUTE_JOB_LIST, PROCESS_INFORMATION, ResumeThread, STARTUPINFOEXW,
+    STARTUPINFOW, UpdateProcThreadAttribute, WaitForSingleObject,
 };
 
 /// The exact process returned when the prepared console starts.
@@ -153,6 +155,7 @@ impl Drop for ConsoleAttributes {
 pub fn prepare_console(
     executable: &Path,
     args: &[OsString],
+    environment: &[(OsString, OsString)],
     revision: &str,
     start_by_ms: i64,
 ) -> Result<PreparedConsole> {
@@ -173,6 +176,11 @@ pub fn prepare_console(
         .collect();
     let command_line = windows_command_line(&argv)?;
     let application = wide_path(executable);
+    let environment_block = environment_block(environment)?;
+    let (environment_flags, environment_pointer) =
+        environment_block.as_ref().map_or((0, null()), |block| {
+            (CREATE_UNICODE_ENVIRONMENT, block.as_ptr().cast())
+        });
     let revision = ulid::Ulid::from_string(revision)
         .map_err(|_| Error::new(ErrorCode::Invalid, "invalid console preparation revision"))?;
     // A reissued grant for this incident cannot concurrently create a second
@@ -224,8 +232,12 @@ pub fn prepare_console(
                 null(),
                 null(),
                 0,
-                CREATE_NEW_CONSOLE | CREATE_SUSPENDED | EXTENDED_STARTUPINFO_PRESENT | job_flags,
-                null(),
+                CREATE_NEW_CONSOLE
+                    | CREATE_SUSPENDED
+                    | environment_flags
+                    | EXTENDED_STARTUPINFO_PRESENT
+                    | job_flags,
+                environment_pointer,
                 null(),
                 &startup.StartupInfo,
                 &mut process,
@@ -277,4 +289,39 @@ pub fn prepare_console(
         _preparation_fence: preparation_fence,
         identity,
     })
+}
+
+fn environment_block(overrides: &[(OsString, OsString)]) -> Result<Option<Vec<u16>>> {
+    if overrides.is_empty() {
+        return Ok(None);
+    }
+    let mut values: Vec<_> = std::env::vars_os().collect();
+    for (key, value) in overrides {
+        if key.is_empty()
+            || key.to_string_lossy().contains('=')
+            || key.encode_wide().any(|unit| unit == 0)
+            || value.encode_wide().any(|unit| unit == 0)
+        {
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "console environment contains an invalid entry",
+            ));
+        }
+        values.retain(|(existing, _)| !existing.eq_ignore_ascii_case(key));
+        values.push((key.clone(), value.clone()));
+    }
+    values.sort_by(|(left, _), (right, _)| {
+        left.to_string_lossy()
+            .to_ascii_uppercase()
+            .cmp(&right.to_string_lossy().to_ascii_uppercase())
+    });
+    let mut block = Vec::new();
+    for (key, value) in values {
+        block.extend(key.encode_wide());
+        block.push(u16::from(b'='));
+        block.extend(value.encode_wide());
+        block.push(0);
+    }
+    block.push(0);
+    Ok(Some(block))
 }

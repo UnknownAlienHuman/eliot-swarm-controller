@@ -110,7 +110,7 @@ impl Store {
                     turn_id,
                 ],
             )
-            .map_err(sql_error);
+            .map_err(sql_error!());
         self.fault_on_persistence_error(&result);
         result.map(|_| ())
     }
@@ -135,7 +135,7 @@ impl Store {
             let tx = self
                 .connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             let custody = super::agent_lifecycle::default_list_custody_agents(&tx)?;
             let pinned = policy
                 .pinned_agents
@@ -203,9 +203,9 @@ impl Store {
             let page_end: (i64, Option<i64>) = tx.query_row(
                 "SELECT COUNT(*),MAX(id) FROM (SELECT id FROM agents WHERE id>?1 AND archived=0 ORDER BY id LIMIT ?2)",
                 params![after.unwrap_or(0), PAGE], |r| Ok((r.get(0)?,r.get(1)?)),
-            ).map_err(sql_error)?;
+            ).map_err(sql_error!())?;
             let rows = {
-                let mut statement = tx.prepare_cached(&sql).map_err(sql_error)?;
+                let mut statement = tx.prepare_cached(&sql).map_err(sql_error!())?;
                 statement
                     .query_map(
                         params![
@@ -223,9 +223,9 @@ impl Store {
                             ))
                         },
                     )
-                    .map_err(sql_error)?
+                    .map_err(sql_error!())?
                     .collect::<rusqlite::Result<Vec<_>>>()
-                    .map_err(sql_error)?
+                    .map_err(sql_error!())?
             };
             let mut events = Vec::with_capacity(rows.len());
             for (id, generation, reason) in rows {

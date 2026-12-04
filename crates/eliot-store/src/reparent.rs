@@ -37,7 +37,7 @@ impl Store {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         // Retained admission precedes generation, topology and fanout checks.
         if command_binding(&tx, &request.id)?.is_some() || digest_id_bound(&tx, &request.id)? {
             return Err(Error::new(
@@ -127,7 +127,7 @@ pub(super) fn reparent_tx(
                 "SELECT id FROM agents WHERE parent = ?1 AND (NOT ?3 OR observe_only = 0)
                  ORDER BY id LIMIT ?2",
             )
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         stmt.query_map(
             params![
                 parse_agent_id(&source.id)?,
@@ -136,9 +136,9 @@ pub(super) fn reparent_tx(
             ],
             |row| row.get::<_, i64>(0),
         )
-        .map_err(sql_error)?
+        .map_err(sql_error!())?
         .collect::<rusqlite::Result<Vec<_>>>()
-        .map_err(sql_error)?
+        .map_err(sql_error!())?
     } else {
         vec![parse_agent_id(&source.id)?]
     };
@@ -223,7 +223,7 @@ pub(super) fn reparent_tx(
                 moved.depth
             ],
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     }
     if hierarchy::count_children_tx(tx, parent_num)? > limits.max_children_per_agent
         || hierarchy::count_tree_tx(tx, parse_agent_id(&parent.root)?)? > limits.max_tree_agents

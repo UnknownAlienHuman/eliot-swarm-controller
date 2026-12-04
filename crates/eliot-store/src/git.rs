@@ -16,16 +16,16 @@ pub(super) fn recover_ended_git_sources_tx(
                AND (s.agent,s.generation)>(?1,?2)
              ORDER BY s.agent,s.generation LIMIT ?3",
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     let mut after = (0, 0);
     loop {
         let page = statement
             .query_map(params![after.0, after.1, MAX_PAGE_ENTRIES as i64], |row| {
                 Ok((row.get(0)?, row.get(1)?))
             })
-            .map_err(sql_error)?
+            .map_err(sql_error!())?
             .collect::<rusqlite::Result<Vec<(i64, i64)>>>()
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let Some(last) = page.last() else {
             return Ok(());
         };
@@ -149,7 +149,7 @@ impl Store {
                 [thread],
                 |row| row.get(0),
             )
-            .map_err(sql_error)
+            .map_err(sql_error!())
     }
 
     /// Require a retained branch observation preceding the queued input's
@@ -175,7 +175,7 @@ impl Store {
                    ORDER BY e.seq DESC LIMIT 1)
                ORDER BY g.seq DESC LIMIT 1))",
             params![parse_agent_id(agent)?, generation, workspace, branch], |row| row.get(0),
-        ).map_err(sql_error)
+        ).map_err(sql_error!())
     }
 
     /// The latest visible completed turn and the same native edit-path facts
@@ -197,7 +197,7 @@ impl Store {
                 |row| row.get(0),
             )
             .optional()
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let Some(turn) = turn else { return Ok(None) };
         let mut statement = self
             .connection
@@ -211,7 +211,7 @@ impl Store {
                  AND json_extract(data,'$.turn_id')=?3
              ORDER BY seq LIMIT ?4",
             )
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let rows = statement
             .query_map(
                 params![num, generation, &turn, MAX_TOOL_ROWS as i64 + 1],
@@ -223,7 +223,7 @@ impl Store {
                     ))
                 },
             )
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let mut paths = BTreeSet::new();
         let mut partial = false;
         for (index, row) in rows.enumerate() {
@@ -231,7 +231,7 @@ impl Store {
                 partial = true;
                 break;
             }
-            let (tool, entries, truncated) = row.map_err(sql_error)?;
+            let (tool, entries, truncated) = row.map_err(sql_error!())?;
             if !tool.as_deref().is_some_and(|tool| {
                 matches!(
                     tool.to_ascii_lowercase().as_str(),
@@ -280,7 +280,7 @@ impl Store {
                 "SELECT oid FROM git_committed_oids
                  WHERE agent = ?1 AND generation = ?2 ORDER BY oid LIMIT ?3",
             )
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         statement
             .query_map(
                 params![
@@ -290,9 +290,9 @@ impl Store {
                 ],
                 |row| row.get(0),
             )
-            .map_err(sql_error)?
+            .map_err(sql_error!())?
             .collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(sql_error)
+            .map_err(sql_error!())
     }
 
     pub(super) fn record_git_observation_inner(
@@ -314,7 +314,7 @@ impl Store {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         if retained_git_workspace(&tx, agent, generation)? != snapshot.workspace {
             return Err(Error::new(
                 ErrorCode::SourceIntegrity,
@@ -398,7 +398,7 @@ impl Store {
                         params![snapshot.workspace, clean_paths, snapshot.observed_at],
                         |row| row.get(0),
                     )
-                    .map_err(sql_error)?;
+                    .map_err(sql_error!())?;
                 if stale {
                     db!(tx.execute(
                         "DELETE FROM agent_edits WHERE workspace = ?1
@@ -636,7 +636,7 @@ fn load_git_work_state(
             git_work_state_from_row,
         )
         .optional()
-        .map_err(sql_error)
+        .map_err(sql_error!())
 }
 
 pub(super) fn git_work_state_from_row(
@@ -831,7 +831,7 @@ fn turn_activity_counts(
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     Ok(counts.map(normalized_turn_counts))
 }
 
@@ -878,7 +878,7 @@ impl Store {
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let work = match source.as_ref() {
             Some((health, Some(_))) if !matches!(health.as_str(), "error" | "stale") => {
                 load_git_work_state(&self.connection, workspace)?
@@ -970,7 +970,7 @@ impl Store {
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
             .optional()
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let Some((state, health, last_store_seq)) = source else {
             return Ok(CodeProgressState {
                 available: false,
@@ -1096,7 +1096,7 @@ fn compute_git_view(
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     if previous
         .as_ref()
         .is_some_and(|(_, at)| *at > snapshot.observed_at)
@@ -1124,7 +1124,7 @@ fn compute_git_view(
             |row| row.get::<_, String>(0),
         )
         .optional()
-        .map_err(sql_error)?
+        .map_err(sql_error!())?
         .as_deref()
         .map(decode_json)
         .transpose()?
@@ -1233,7 +1233,7 @@ fn compute_git_view(
                      VALUES (?1, ?2, ?3)",
                     params![agent_num, generation, commit.oid],
                 )
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             if inserted == 1 {
                 undelivered.push(commit.clone());
             }

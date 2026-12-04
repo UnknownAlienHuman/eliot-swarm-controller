@@ -173,7 +173,7 @@ pub(super) fn agent_turn_progress_on(
         }),
     )
     .optional()
-    .map_err(sql_error)
+    .map_err(sql_error!())
 }
 
 fn task_turn_progress_on(
@@ -209,7 +209,7 @@ fn task_turn_progress_on(
          )",
         params![runtime.task, runtime.r#gen, runtime.attempt_id, runtime.op_id],
         |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-    ).optional().map_err(sql_error)?;
+    ).optional().map_err(sql_error!())?;
     let Some((turn_id, scope, native_seq)) = open else {
         return Ok(None);
     };

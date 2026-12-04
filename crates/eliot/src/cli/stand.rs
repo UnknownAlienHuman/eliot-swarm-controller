@@ -927,11 +927,17 @@ async fn prepare(root: &Path, workspace: &Path, profile: Option<Vec<u8>>) -> Res
     git(workspace, &["init", "--quiet", "--template="]).await?;
     git(
         workspace,
+        &["config", "--local", "user.name", "Swarm Stand"],
+    )
+    .await?;
+    git(
+        workspace,
+        &["config", "--local", "user.email", "stand@eliot.invalid"],
+    )
+    .await?;
+    git(
+        workspace,
         &[
-            "-c",
-            "user.name=Swarm Stand",
-            "-c",
-            "user.email=stand@eliot.invalid",
             "-c",
             "commit.gpgSign=false",
             "commit",

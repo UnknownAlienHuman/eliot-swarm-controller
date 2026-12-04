@@ -60,7 +60,7 @@ impl Store {
             .connection
             .query_row(children_pruned, [&parent.id], |row| row.get(0))
             .optional()
-            .map_err(sql_error)?
+            .map_err(sql_error!())?
             .ok_or_else(|| {
                 Error::new(
                     ErrorCode::NotFound,
@@ -79,12 +79,12 @@ impl Store {
                 let mut statement = self
                     .connection
                     .prepare(LIST_COMMAND_CHILDREN_FIRST_SQL)
-                    .map_err(sql_error)?;
+                    .map_err(sql_error!())?;
                 let rows = statement
                     .query_map(params![parent.id, limit as i64], command_record_from_row)
-                    .map_err(sql_error)?;
+                    .map_err(sql_error!())?;
                 for row in rows {
-                    children.push(command_from_raw(row.map_err(sql_error)?)?.command);
+                    children.push(command_from_raw(row.map_err(sql_error!())?)?.command);
                 }
             }
             Some(cursor) => {
@@ -92,15 +92,15 @@ impl Store {
                 let mut statement = self
                     .connection
                     .prepare(LIST_COMMAND_CHILDREN_CURSOR_SQL)
-                    .map_err(sql_error)?;
+                    .map_err(sql_error!())?;
                 let rows = statement
                     .query_map(
                         params![parent.id, floor, limit as i64],
                         command_record_from_row,
                     )
-                    .map_err(sql_error)?;
+                    .map_err(sql_error!())?;
                 for row in rows {
-                    children.push(command_from_raw(row.map_err(sql_error)?)?.command);
+                    children.push(command_from_raw(row.map_err(sql_error!())?)?.command);
                 }
             }
         }
@@ -124,7 +124,7 @@ fn child_ordinal(connection: &Connection, parent_id: &str, cursor: &str) -> Resu
             |row| row.get(0),
         )
         .optional()
-        .map_err(sql_error)?
+        .map_err(sql_error!())?
         .ok_or_else(|| {
             Error::new(
                 ErrorCode::Invalid,

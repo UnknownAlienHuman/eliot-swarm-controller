@@ -1,4 +1,5 @@
 mod provider;
+pub(crate) mod task;
 #[path = "../workflow_child.rs"]
 mod workflow_child;
 
@@ -305,11 +306,13 @@ pub(crate) struct EventConfig {
     pub generation: i64,
     pub secrets: Vec<String>,
     pub model_hold_settings_path: Option<PathBuf>,
+    pub task: Option<task::TaskSource>,
 }
 
 #[derive(Clone)]
 pub(crate) struct EventHandle {
     actor: EventActor<Control, EventStatus>,
+    task: Option<task::TaskSource>,
 }
 
 enum Control {
@@ -567,6 +570,7 @@ struct EventProcessor {
     host: PeerClient,
     progress: eliot_plugin::runtime_progress::RuntimeProgressPulse,
     sink: CommitSink,
+    task: Option<task::TaskSource>,
     credential: String,
     agent_id: String,
     generation: i64,
@@ -658,9 +662,11 @@ pub(crate) fn spawn(
     stream: watch::Receiver<StreamState>,
     native: NativeClient,
     host: PeerClient,
+    sink: CommitSink,
     config: EventConfig,
 ) -> EventHandle {
-    let processor = EventProcessor::new(native, host, config);
+    let task = config.task.clone();
+    let processor = EventProcessor::new(native, host, sink, config);
     let actor = EventActor::spawn(
         CONTROL_QUEUE,
         EventStatus::default(),
@@ -668,10 +674,60 @@ pub(crate) fn spawn(
             run(frames, stream, processor, control_rx, status_tx).await;
         },
     );
-    EventHandle { actor }
+    EventHandle { actor, task }
 }
 
 impl EventHandle {
+    pub(crate) fn start_task_turn_clock(&self) -> Result<()> {
+        self.task
+            .as_ref()
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorCode::ScopeMismatch,
+                    "Muse events do not belong to a Task Attempt",
+                )
+            })?
+            .start_turn_clock()
+    }
+
+    pub(crate) async fn wait_for_terminal(&self, turn: &str, deadline: Instant) -> bool {
+        let mut status = self.actor.watch().clone();
+        tokio::time::timeout_at(
+            deadline,
+            status.wait_for(|status| {
+                status.native_drained
+                    || status
+                        .last_turn
+                        .as_ref()
+                        .is_some_and(|fact| fact.turn_id == turn && fact.terminal)
+            }),
+        )
+        .await
+        .is_ok_and(|result| {
+            result.is_ok_and(|status| {
+                status
+                    .last_turn
+                    .as_ref()
+                    .is_some_and(|fact| fact.turn_id == turn && fact.terminal)
+            })
+        })
+    }
+
+    pub(crate) async fn retain_task_event(
+        &self,
+        kind: &str,
+        native_id: String,
+        data: Value,
+    ) -> Result<()> {
+        let source = self.task.as_ref().ok_or_else(|| {
+            Error::new(
+                ErrorCode::ScopeMismatch,
+                "Muse events do not belong to a Task Attempt",
+            )
+        })?;
+        source.retain(kind, native_id, data).await
+    }
+
     pub async fn wait_for_model_stop(&self) {
         wait_for_containment_stop(self.actor.watch().clone(), |status| status.model_stop_at).await;
     }
@@ -919,13 +975,13 @@ impl EventHandle {
 }
 
 impl EventProcessor {
-    fn new(native: NativeClient, host: PeerClient, config: EventConfig) -> Self {
-        let sink = CommitSink::new(host.clone(), config.credential.clone());
+    fn new(native: NativeClient, host: PeerClient, sink: CommitSink, config: EventConfig) -> Self {
         Self {
             native,
             host,
             progress: eliot_plugin::runtime_progress::RuntimeProgressPulse::default(),
             sink,
+            task: config.task,
             credential: config.credential,
             agent_id: config.agent_id,
             generation: config.generation,
@@ -1342,7 +1398,7 @@ impl EventProcessor {
             && !self.writes_blocked
             && let Some(reason) = self.loss_reason.clone()
         {
-            let _ = self.stream_source().record_gap(&reason).await;
+            let _ = self.record_gap(&reason).await;
         }
         if queue_empty && self.transport_loss {
             self.report_view_stale().await;
@@ -1708,6 +1764,15 @@ impl EventProcessor {
         self.turn_completion_usage = None;
         self.reset_turn_model();
         let native_id = event_id(&session_id, &turn_id, &turn_id, "turn.started")?;
+        if self.task.is_some() {
+            // A native wake has no authorized Task input binding.
+            let deadline = cancellation_deadline();
+            let proof = provider::cancel(&self.native, &session_id, &turn_id, deadline).await;
+            self.status.model_stop_at = Some(stop_after_cancel(deadline, proof));
+            return self
+                .record_gap("Muse started a native turn without Task input authority")
+                .await;
+        }
         let cancellation = self
             .stream_source()
             .commit_native_wake(native_id, &turn_id, trigger)
@@ -2794,8 +2859,9 @@ impl EventProcessor {
             && params.get("sessionId").and_then(Value::as_str) == Some(session_id)
             && native_notification_turn_id(&params) == Some(turn_id)
         {
+            let scope = self.task.as_ref().map(|source| json!(source.scope()));
             self.progress
-                .pulse(Some(self.host.clone()), turn_id, &self.credential, None);
+                .pulse(Some(self.host.clone()), turn_id, &self.credential, scope);
         }
         self.apply_notification(method, params).await?;
         if let Some(key) = applied_key {
@@ -3200,6 +3266,11 @@ impl EventProcessor {
                         )
                     })?;
                 if self.status.session_id.as_deref() == Some(notification.session_id.as_str()) {
+                    if self.task.is_some() {
+                        return self
+                            .record_gap("Muse Task view stream reported a delivery gap")
+                            .await;
+                    }
                     return self
                         .stream_source()
                         .record_gap_range_until(
@@ -3379,6 +3450,24 @@ impl EventProcessor {
             item_id,
             "message.completed",
         )?;
+        if let Some(source) = &self.task {
+            // Preserve the same final text and exact item identity used by the
+            // ordinary stream, with the Task journal as its source of record.
+            if self.messages.acknowledged.contains(&native_id) || text.trim().is_empty() {
+                return Ok(());
+            }
+            if serde_json::to_vec(&data).map_or(true, |bytes| bytes.len() > MAX_EVENT_BYTES) {
+                return self
+                    .record_coverage_gap("Muse Task message exceeds the event bound", &["message"])
+                    .await;
+            }
+            source
+                .retain("message.completed", native_id.clone(), data)
+                .await?;
+            self.messages.acknowledged.insert(native_id);
+            self.messages.final_text = Some(text);
+            return Ok(());
+        }
         let (mut source, messages) = self.stream_source_and_messages();
         messages.complete(&mut source, native_id, text, data).await
     }
@@ -3588,6 +3677,9 @@ impl EventProcessor {
         }
         self.session_usage = Some(usage.clone());
         self.session_usage_turn = turn.clone();
+        if self.task.is_some() {
+            return;
+        }
         let _ = self
             .stream_source()
             .report_session_usage_sample(usage, turn.as_deref())
@@ -4415,9 +4507,13 @@ impl EventProcessor {
             return Ok(());
         }
         let session = self.status.session_id.clone();
-        self.stream_source()
-            .commit_session_end(session.as_deref())
-            .await?;
+        if let Some(source) = &self.task {
+            source.require_settled().await?;
+        } else {
+            self.stream_source()
+                .commit_session_end(session.as_deref())
+                .await?;
+        }
         if let Some(turn_id) = self.status.active_turn_id.clone() {
             self.status.last_turn = Some(TurnFacts {
                 command_id: self.status.active_command_id.clone(),
@@ -4895,6 +4991,15 @@ impl EventProcessor {
     }
 
     async fn commit_event(&mut self, kind: &str, native_id: String, data: Value) -> Result<()> {
+        if let Some(source) = &self.task {
+            if self.writes_blocked {
+                return Err(Error::new(
+                    ErrorCode::SourceIntegrity,
+                    "Muse Task source coverage is unresolved",
+                ));
+            }
+            return source.retain(kind, native_id, data).await;
+        }
         self.stream_source()
             .commit_event(kind, native_id, data)
             .await
@@ -4950,6 +5055,9 @@ impl EventProcessor {
     }
 
     async fn report_view_stale(&mut self) {
+        if self.task.is_some() {
+            return;
+        }
         if !std::mem::replace(&mut self.view_stale_reported, true) {
             self.set_source_health("stale", Instant::now() + EVENT_DEADLINE)
                 .await;
@@ -4981,10 +5089,33 @@ impl EventProcessor {
     }
 
     async fn record_gap(&mut self, reason: &str) -> Result<()> {
+        if let Some(source) = &self.task {
+            if !self.gap_reported
+                && let Some(turn) = self.status.active_turn_id.as_deref()
+            {
+                let session = self.status.session_id.as_deref().unwrap_or_default();
+                let id = event_id(session, turn, turn, "turn.unknown")?;
+                source
+                    .retain(
+                        "turn.unknown",
+                        id,
+                        json!({"turn_id": turn, "reason": reason}),
+                    )
+                    .await?;
+            }
+            self.gap_reported = true;
+            self.writes_blocked = true;
+            self.status.source_unknown = true;
+            self.status.failure = Some(reason.to_owned());
+            return Err(Error::new(ErrorCode::SourceIntegrity, reason));
+        }
         self.stream_source().record_gap(reason).await
     }
 
     async fn record_coverage_gap(&mut self, reason: &str, families: &[&str]) -> Result<()> {
+        if self.task.is_some() {
+            return self.record_gap(reason).await;
+        }
         self.stream_source()
             .record_coverage_gap(reason, families)
             .await

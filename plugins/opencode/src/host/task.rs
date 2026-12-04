@@ -804,21 +804,6 @@ impl OpenCodePlugin {
                     "OpenCode Task journal is missing",
                 )
             })?;
-        let native_store = crate::native::server::stable_store_dir(
-            Path::new(&initialized.store_root),
-            &params.scope.attempt_id,
-        )?;
-        let native_scope = opencode_scope(&native_store);
-        if params
-            .native_session
-            .as_ref()
-            .is_some_and(|retained| retained.native_scope != native_scope || !native_store.is_dir())
-        {
-            return Err(Error::new(
-                ErrorCode::NativeScopeUnverified,
-                "OpenCode retained Task session belongs to a different native store",
-            ));
-        }
         let until = Instant::now() + START_ENVELOPE;
         let server = OwnedServer::spawn(
             ServerLaunch {
@@ -827,6 +812,10 @@ impl OpenCodePlugin {
                 instance_dir: initialized.instance_dir.clone().into(),
                 store_root: initialized.store_root.clone().into(),
                 agent_id: params.scope.attempt_id.clone(),
+                retained_scope: params
+                    .native_session
+                    .as_ref()
+                    .map(|session| session.native_scope.clone()),
                 environment,
                 model: requested_model,
                 auth,
@@ -846,6 +835,7 @@ impl OpenCodePlugin {
             &mut None,
         )
         .await?;
+        let native_scope = server.native_scope().to_owned();
         let http = server.http().clone();
         let (frames, stream) = http.subscribe(phase_deadline(until, RPC_TIMEOUT)).await?;
         let (_, connected, inventory) =

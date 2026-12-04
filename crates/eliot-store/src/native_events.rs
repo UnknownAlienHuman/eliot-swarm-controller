@@ -68,7 +68,7 @@ pub(super) fn agent_native_notices(
     let encoded = encode_json(&request_rows)?;
     let mut statement = connection
         .prepare_cached(AGENT_NOTICE_BATCH_SQL)
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     let rows = statement
         .query_map(params![encoded], |row| {
             Ok((
@@ -84,7 +84,7 @@ pub(super) fn agent_native_notices(
                 row.get::<_, Option<String>>(9)?,
             ))
         })
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
 
     let mut notices = HashMap::with_capacity(lookups.len());
     for row in rows {
@@ -99,7 +99,7 @@ pub(super) fn agent_native_notices(
             latest_data,
             notice_ts,
             notice_data,
-        ) = row.map_err(sql_error)?;
+        ) = row.map_err(sql_error!())?;
         let completed = active_turn.is_none() && latest_kind.as_deref() == Some("turn.completed");
         if completed && latest_data.is_none() {
             notices.insert((agent_num, generation), None);
@@ -437,12 +437,15 @@ pub(super) fn persist_effects(
             .and_then(Value::as_str)
             .or(next_agent.active_turn.as_deref())
     {
-        db!(tx.execute(
-            "UPDATE turns SET tool_calls = tool_calls + 1
+        db!(
+            tx.execute(
+                "UPDATE turns SET tool_calls = tool_calls + 1
              WHERE agent = ?1 AND generation = ?2 AND turn_id = ?3
                AND state IN ('running', 'unknown')",
-            params![agent_num, generation, turn_id],
-        ));
+                params![agent_num, generation, turn_id],
+            ),
+            "increment turns.tool_calls"
+        );
     }
     if matches!(
         native_event.kind.as_str(),
@@ -539,7 +542,7 @@ fn persist_turn_associated(
                    AND native_wake_cancel_reason IS NULL",
                 params![command_id, agent_num, generation, turn_id],
             )
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         if changed != 1 {
             return Err(Error::new(
                 ErrorCode::SourceIntegrity,
@@ -711,7 +714,7 @@ pub(super) fn native_wake_cancellation(
                     params![agent.generation, agent_num],
                     |row| row.get(0),
                 )
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             if !suppressed {
                 return Ok(None);
             }
@@ -1061,7 +1064,7 @@ fn settle_pending_request_tx(
                AND turn_id = ?4 AND state = 'pending'",
             params![agent_num, generation, request_id, turn_id],
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     if changed != 1 {
         return Err(Error::new(
             ErrorCode::SourceIntegrity,
@@ -1123,10 +1126,10 @@ fn persist_message_completed(
         ..
     } = scope;
     if text.len() > MAX_EVENT_BYTES {
-        return Err(Error::new(
-            ErrorCode::FrameTooLarge,
-            "final message exceeds 64 KiB",
-        ));
+        return Err(
+            Error::new(ErrorCode::FrameTooLarge, "final message exceeds 64 KiB")
+                .with_where("store.source_batch.message"),
+        );
     }
     if let Some(command_id) = command_id {
         let command = load_command_record(tx, command_id)?.ok_or_else(|| {
@@ -1134,6 +1137,7 @@ fn persist_message_completed(
                 ErrorCode::SourceIntegrity,
                 "message.completed references an unknown command",
             )
+            .with_where("store.source_batch.message")
         })?;
         require_effect_command(&command, agent_num, generation, "send", command_id)?;
         if command.command.turn_id.as_deref() != Some(turn_id)
@@ -1142,7 +1146,8 @@ fn persist_message_completed(
             return Err(Error::new(
                 ErrorCode::SourceIntegrity,
                 "message.completed is not bound to the command's exact active turn",
-            ));
+            )
+            .with_where("store.source_batch.message"));
         }
     } else {
         require_unbound_native_turn(scope, turn_id)?;
@@ -1154,12 +1159,13 @@ fn persist_message_completed(
                AND state IN ('running', 'unknown')",
             params![text, agent_num, generation, turn_id],
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!(@ "set turns.final_text"))?;
     if changed != 1 {
         return Err(Error::new(
             ErrorCode::SourceIntegrity,
             "message.completed does not target the exact running turn",
-        ));
+        )
+        .with_where("store.source_batch.message"));
     }
     if scope.native_event.data["model_output"].as_bool() != Some(false) {
         confirm_inline_mail_tx(
@@ -1270,14 +1276,14 @@ pub(super) fn settle_unfinished_tools_tx(
            )
          GROUP BY json_extract(s.data, '$.item_id')",
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     let tools = statement
         .query_map(params![agent_num, agent.generation, turn], |row| {
             Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
         })
-        .map_err(sql_error)?
+        .map_err(sql_error!())?
         .collect::<rusqlite::Result<Vec<_>>>()
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     for (item_id, tool) in tools {
         events.push(insert_daemon_event(
             tx,
@@ -1420,7 +1426,7 @@ fn persist_turn_terminal(
                 turn_id,
             ],
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     if changed != 1 {
         return Err(Error::new(
             ErrorCode::SourceIntegrity,
@@ -1488,7 +1494,7 @@ fn native_terminal_for_unbound_turn(scope: EffectScope<'_, '_>, turn_id: &str) -
             params![scope.agent_num, scope.generation, turn_id],
             |row| row.get(0),
         )
-        .map_err(sql_error)
+        .map_err(sql_error!())
 }
 
 /// Persist one `session.usage` snapshot as the latest for its Agent
@@ -1553,7 +1559,7 @@ pub(super) fn persist_session_usage_snapshot(
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     match stored {
         None => {
             db!(tx.execute(

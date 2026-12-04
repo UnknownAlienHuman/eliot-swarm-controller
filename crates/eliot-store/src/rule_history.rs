@@ -178,7 +178,7 @@ impl Store {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         if let Some(admission) = replay_rule_catch_up_tx(&tx, principal, request)? {
             commit_transaction(tx, &self.write_faulted)?;
             return Ok(admission);
@@ -261,7 +261,7 @@ impl Store {
                 |row| row.get(0),
             )
             .optional()
-            .map_err(sql_error)?
+            .map_err(sql_error!())?
             .ok_or_else(|| {
                 Error::new(
                     ErrorCode::SourceIntegrity,
@@ -510,7 +510,7 @@ impl Store {
             };
             let preparation = super::rules::rule_launch_preparation(&child_request)?;
             tx.execute_batch("SAVEPOINT rule_catch_up_action")
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             let limits = self.hierarchy_limits;
             let policy = self.capacity_policy.as_deref();
             let mut admission = match admission::submit_tx(
@@ -536,7 +536,7 @@ impl Store {
                     tx.execute_batch(
                         "ROLLBACK TO rule_catch_up_action; RELEASE rule_catch_up_action",
                     )
-                    .map_err(sql_error)?;
+                    .map_err(sql_error!())?;
                     rejected.push((action.event_seq, error));
                     continue;
                 }
@@ -557,7 +557,7 @@ impl Store {
                 )?;
             }
             tx.execute_batch("RELEASE rule_catch_up_action")
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             let action_events = std::mem::take(&mut admission.events);
             planned.push(PlannedAction {
                 event_seq: action.event_seq,
@@ -618,7 +618,7 @@ impl Store {
                        AND link_kind IS NULL AND ordinal IS NULL",
                     params![parent.id, children.len() as i64, child_id],
                 )
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             if linked != 1 {
                 return Err(Error::new(
                     ErrorCode::SourceIntegrity,
@@ -869,13 +869,13 @@ fn load_catch_up_children(connection: &Connection, parent_id: &str) -> Result<Ve
             " WHERE parent_command = ?1 AND link_kind = 'rule_action' AND ordinal IS NOT NULL
              ORDER BY ordinal",
         ))
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     let rows = statement
         .query_map([parent_id], command_record_from_row)
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     let mut children = Vec::new();
     for row in rows {
-        let command = command_from_raw(row.map_err(sql_error)?)?.command;
+        let command = command_from_raw(row.map_err(sql_error!())?)?.command;
         children.push(super::retained_action_admission(connection, command)?);
     }
     super::ensure_admission_page(&children)?;
@@ -972,7 +972,7 @@ pub(crate) fn gate_rule_action_dispatch_tx(
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .optional()
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     let Some((parent_id, link_kind, ordinal)) = link else {
         return Err(Error::new(
             ErrorCode::NotFound,
@@ -1023,7 +1023,7 @@ pub(crate) fn gate_rule_action_dispatch_tx(
              WHERE parent_command = ?1 AND link_kind = 'rule_action' AND ordinal IS NOT NULL
              ORDER BY ordinal",
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     let rows = statement
         .query_map([&parent_id], |row| {
             Ok((
@@ -1036,10 +1036,10 @@ pub(crate) fn gate_rule_action_dispatch_tx(
                 row.get::<_, Option<i64>>(6)?,
             ))
         })
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     let sibling_rows = rows
         .collect::<rusqlite::Result<Vec<_>>>()
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     drop(statement);
     if !sibling_rows
         .iter()

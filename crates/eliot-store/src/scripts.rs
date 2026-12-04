@@ -54,7 +54,7 @@ impl Store {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let run = load_command_record(&tx, run_id)?
             .ok_or_else(|| Error::new(ErrorCode::NotFound, "script Run command was not found"))?;
         if run.command.verb != "run" {
@@ -176,7 +176,7 @@ impl Store {
                        AND link_kind IS NULL AND ordinal IS NULL",
                     params![run_id, ordinal, child_id],
                 )
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             if linked != 1 {
                 return Err(Error::new(
                     ErrorCode::SourceIntegrity,
@@ -327,7 +327,7 @@ pub(super) fn load_event_tx(tx: &Transaction<'_>, seq: i64) -> Result<Event> {
         event_record_from_row,
     )
     .optional()
-    .map_err(sql_error)?
+    .map_err(sql_error!())?
     .ok_or_else(|| Error::new(ErrorCode::NotFound, "frozen script event was not found"))
     .and_then(event_from_record)
 }
@@ -353,7 +353,7 @@ fn fixed_script_children(tx: &Transaction<'_>, run: &Command) -> Result<Vec<Comm
              WHERE parent_command = ?1 AND link_kind = 'rule_action' AND ordinal IS NOT NULL
              ORDER BY ordinal",
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     let rows = statement
         .query_map([&run.id], |row| {
             Ok((
@@ -362,10 +362,10 @@ fn fixed_script_children(tx: &Transaction<'_>, run: &Command) -> Result<Vec<Comm
                 row.get::<_, i64>(2)?,
             ))
         })
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     let stored = rows
         .collect::<rusqlite::Result<Vec<_>>>()
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     if stored.len() != expected.len()
         || stored
             .iter()

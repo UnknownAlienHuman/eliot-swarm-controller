@@ -197,6 +197,69 @@ fn resume_tx(
     if pending.len() != count {
         update_task_pending_tx(tx, task, &pending, now)?;
     }
+    if state.held_reason.as_deref() == Some("auth_required") {
+        if task_infra_custody_open_on(tx, task)? {
+            return Err(Error::new(
+                ErrorCode::Busy,
+                "Task Runtime custody is unresolved. Swarm will keep reconciling it before resume.",
+            ));
+        }
+        let operation = format!("owner-resume-{}", request.id);
+        let text = "The Owner resumed this Task after signing in to its selected provider.";
+        let definition = current_definition(tx, task, state.rev)?;
+        let resume = task_held_resume_on(tx, &state, &definition, operation, text)?
+            .filter(|(attempt, _)| {
+                attempt.authorized_rev == state.rev
+                    && state
+                        .current_attempt
+                        .as_ref()
+                        .is_some_and(|current| current.id == attempt.id)
+            })
+            .map(|(attempt, continuation)| {
+                (
+                    CommandScope {
+                        op_id: continuation.op_id.clone(),
+                        task: task.clone(),
+                        rev: state.rev,
+                        r#gen: attempt.r#gen,
+                        attempt_id: attempt.id,
+                    },
+                    continuation,
+                )
+            });
+        if state
+            .current_attempt
+            .as_ref()
+            .is_some_and(|attempt| attempt.native_work == NativeWorkEvidence::Observed)
+            && resume.is_none()
+        {
+            return Err(Error::new(
+                ErrorCode::Busy,
+                "The retained native session cannot resume until its exact evidence is available.",
+            ));
+        }
+        let transition = reduce_task_execution(
+            &state,
+            &TaskExecutionEvent::OwnerResume {
+                expected_rev: request.expected_rev,
+                target: if resume.is_some() {
+                    TaskStatus::Running
+                } else {
+                    TaskStatus::Ready
+                },
+                held_reason: None,
+                resume,
+            },
+        )?;
+        let events = persist_task_execution_transition_tx(tx, &transition, None, now)?;
+        return outcome(
+            transition.state,
+            &request.id,
+            "task.owner_resumed",
+            false,
+            events,
+        );
+    }
     if state.held_reason.as_deref() != Some(OWNER_PAUSE) {
         return outcome(
             state,

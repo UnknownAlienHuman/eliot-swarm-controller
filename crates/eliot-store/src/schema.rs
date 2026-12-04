@@ -84,7 +84,7 @@ fn has_restart_continuation_brief_column(connection: &Connection) -> Result<bool
             [],
             |row| row.get(0),
         )
-        .map_err(sql_error)
+        .map_err(sql_error!())
 }
 
 impl Store {
@@ -99,7 +99,7 @@ impl Store {
                      version INTEGER PRIMARY KEY
                  );",
             )
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let current: i64 = self
             .connection
             .query_row(
@@ -107,7 +107,7 @@ impl Store {
                 [],
                 |row| row.get(0),
             )
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         if current > CURRENT_SCHEMA_VERSION {
             return Err(Error::new(
                 ErrorCode::Unsupported,
@@ -253,7 +253,7 @@ impl Store {
                 [RESTART_DEFERRED_SENDS_VERSION],
                 |row| row.get(0),
             )
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         if !has_restart_deferred_sends {
             self.migrate_sql(
                 "CREATE TABLE IF NOT EXISTS restart_deferred_sends (
@@ -270,23 +270,23 @@ impl Store {
         if !self.connection.query_row(
             "SELECT EXISTS(SELECT 1 FROM pragma_table_info('restart_deferred_sends') WHERE name='sealed')",
             [], |row| row.get::<_, bool>(0),
-        ).map_err(sql_error)? {
+        ).map_err(sql_error!())? {
             self.connection.execute_batch(
                 "ALTER TABLE restart_deferred_sends ADD COLUMN sealed INTEGER NOT NULL
                     DEFAULT 0 CHECK (sealed IN (0, 1));",
-            ).map_err(sql_error)?;
+            ).map_err(sql_error!())?;
         }
         if current < RESTART_CONTINUATION_BRIEF_VERSION {
             let tx = self
                 .connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             if !has_restart_continuation_brief_column(&tx)? {
                 tx.execute_batch(
                     "ALTER TABLE restart_resume_intents ADD COLUMN continuation_brief INTEGER NOT NULL
                          DEFAULT 0 CHECK (continuation_brief IN (0, 1));",
                 )
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             }
             tx.execute_batch(
                 "UPDATE restart_resume_intents AS r SET continuation_brief=1
@@ -299,13 +299,13 @@ impl Store {
                           OR json_extract(e.data,'$.previous_state') IN ('busy','waiting'))
                  );",
             )
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
             tx.execute(
                 "INSERT INTO schema_migrations(version) VALUES (?1)",
                 [RESTART_CONTINUATION_BRIEF_VERSION],
             )
-            .map_err(sql_error)?;
-            tx.commit().map_err(sql_error)?;
+            .map_err(sql_error!())?;
+            tx.commit().map_err(sql_error!(@ "COMMIT"))?;
         }
         if current < NEXT_INPUT_CONTEXT_EXPIRY_VERSION {
             self.migrate_sql(
@@ -363,7 +363,7 @@ impl Store {
             let tx = self
                 .connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             tx.execute_batch(
                 "CREATE INDEX usage_daemon_tool_pairs ON events(
                       agent, generation, json_extract(data, '$.turn_id'),
@@ -373,15 +373,15 @@ impl Store {
                    AND json_extract(data, '$.tool') = 'swarm'
                    AND json_type(data, '$.turn_id') = 'text';",
             )
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
             tx.execute_batch(autonomy::SHELL_COVERING_INDEX)
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             usage::context::backfill(&tx)?;
             tx.execute(
                 "INSERT INTO schema_migrations(version) VALUES (?1)",
                 [DESKTOP_USAGE_LOOKUP_VERSION],
             )
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
             commit_transaction(tx, &self.write_faulted)?;
         }
         Ok(())
@@ -393,28 +393,28 @@ impl Store {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql_error)?;
-        tx.execute_batch(sql).map_err(sql_error)?;
+            .map_err(sql_error!())?;
+        tx.execute_batch(sql).map_err(sql_error!())?;
         if let Some(version) = version {
             tx.execute(
                 "INSERT INTO schema_migrations(version) VALUES (?1)",
                 [version],
             )
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         }
-        tx.commit().map_err(sql_error)
+        tx.commit().map_err(sql_error!(@ "COMMIT"))
     }
 
     fn migrate_task_auxiliary_generation(&mut self) -> Result<()> {
         self.connection
             .execute_batch("PRAGMA foreign_keys=OFF;")
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
 
         let migration = (|| {
             let tx = self
                 .connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             tx.execute_batch(
                 "CREATE TABLE task_attempts_new (
                      task_id TEXT NOT NULL REFERENCES tasks(id),
@@ -549,12 +549,14 @@ impl Store {
                      ON task_runtime_intents(task_id, gen, attempt_id)
                    WHERE credential_digest IS NOT NULL;",
             )
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
 
             let has_fk_violation = {
-                let mut check = tx.prepare("PRAGMA foreign_key_check").map_err(sql_error)?;
-                let mut rows = check.query([]).map_err(sql_error)?;
-                rows.next().map_err(sql_error)?.is_some()
+                let mut check = tx
+                    .prepare("PRAGMA foreign_key_check")
+                    .map_err(sql_error!())?;
+                let mut rows = check.query([]).map_err(sql_error!())?;
+                rows.next().map_err(sql_error!())?.is_some()
             };
             if has_fk_violation {
                 return Err(Error::new(
@@ -566,14 +568,14 @@ impl Store {
                 "INSERT INTO schema_migrations(version) VALUES (?1)",
                 [TASK_AUXILIARY_GENERATION_VERSION],
             )
-            .map_err(sql_error)?;
-            tx.commit().map_err(sql_error)
+            .map_err(sql_error!())?;
+            tx.commit().map_err(sql_error!(@ "COMMIT"))
         })();
 
         let restore_foreign_keys = self
             .connection
             .execute_batch("PRAGMA foreign_keys=ON;")
-            .map_err(sql_error);
+            .map_err(sql_error!());
         match (migration, restore_foreign_keys) {
             (Err(error), _) => Err(error),
             (Ok(()), Err(error)) => Err(error),
@@ -880,18 +882,18 @@ impl Store {
             let tx = self
                 .connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             tx.execute_batch(
                 "ALTER TABLE agents ADD COLUMN capacity_generation INTEGER
                      CHECK(capacity_generation IS NULL OR capacity_generation > 0);
                  CREATE INDEX agents_capacity_reserved ON agents(capacity_generation)
                      WHERE capacity_generation IS NOT NULL;",
             )
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
             capacity::migrate_reservations_tx(&tx)?;
             tx.execute("INSERT INTO schema_migrations(version) VALUES (9)", [])
-                .map_err(sql_error)?;
-            tx.commit().map_err(sql_error)?;
+                .map_err(sql_error!())?;
+            tx.commit().map_err(sql_error!(@ "COMMIT"))?;
         }
         if current < 10 {
             self.migrate_sql(
@@ -1016,10 +1018,10 @@ impl Store {
             let tx = self
                 .connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             capacity::create_store_identity_tx(&tx)?;
             db!(tx.execute("INSERT INTO schema_migrations(version) VALUES (17)", []));
-            tx.commit().map_err(sql_error)?;
+            tx.commit().map_err(sql_error!(@ "COMMIT"))?;
         }
         if current < 18 {
             self.migrate_sql(
@@ -1383,10 +1385,10 @@ impl Store {
             let tx = self
                 .connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             tx.execute_batch(
                 "ALTER TABLE inference_clients ADD COLUMN expired_id_through_ms INTEGER NOT NULL DEFAULT -1 CHECK(expired_id_through_ms>=-1);"
-            ).map_err(sql_error)?;
+            ).map_err(sql_error!())?;
             // A v39 retention receipt records the clock used for its pruning.
             // Preserve the greatest surviving observation across an upgrade,
             // including when the wall clock has already moved backward.
@@ -1396,9 +1398,9 @@ impl Store {
                     WHERE principal='memory_inference:'||client_id AND method='inference.retention.advance'
                  ),0)-?1-1)",
                 [RETRY_WINDOW_MS],
-            ).map_err(sql_error)?;
+            ).map_err(sql_error!())?;
             db!(tx.execute("INSERT INTO schema_migrations(version) VALUES (40)", []));
-            tx.commit().map_err(sql_error)?;
+            tx.commit().map_err(sql_error!(@ "COMMIT"))?;
         }
         if current < 41 {
             self.migrate_sql(
@@ -1667,7 +1669,7 @@ impl Store {
                     [],
                     |row| row.get(0),
                 )
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             if !has_assignments {
                 self.migrate_sql(
                     "CREATE TABLE project_assignments (
@@ -1707,12 +1709,12 @@ impl Store {
                 [],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         if !has_56 {
             let tx = self
                 .connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             tx.execute_batch(
                 // Events and write receipts can both expire while a turn survives.
                 // Only exact retained evidence can classify a pre-56 completion.
@@ -1745,8 +1747,8 @@ impl Store {
                     AND turns.state = 'completed';
                  INSERT INTO schema_migrations(version) VALUES (56);",
             )
-            .map_err(sql_error)?;
-            tx.commit().map_err(sql_error)?;
+            .map_err(sql_error!())?;
+            tx.commit().map_err(sql_error!(@ "COMMIT"))?;
         }
         if !has_57 {
             self.migrate_sql(
@@ -1888,7 +1890,7 @@ impl Store {
             let tx = self
                 .connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             // The continue-in-project overlay pointer: which switch source an
             // Agent continues. Plain display text, never a foreign key, so a
             // deleted source leaves it dangling without faulting the writer.
@@ -1896,8 +1898,8 @@ impl Store {
                 "ALTER TABLE chat_organization ADD COLUMN continued_from TEXT;
                  INSERT INTO schema_migrations(version) VALUES (66);",
             )
-            .map_err(sql_error)?;
-            tx.commit().map_err(sql_error)?;
+            .map_err(sql_error!())?;
+            tx.commit().map_err(sql_error!(@ "COMMIT"))?;
         }
         if current < 67 {
             self.migrate_sql(
@@ -1926,7 +1928,7 @@ impl Store {
             let tx = self
                 .connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             // Exited child pruning seeks the oldest rows first; the partial
             // index holds only that set, not live, plugin or harness rows.
             tx.execute_batch(
@@ -1934,36 +1936,36 @@ impl Store {
                      WHERE state = 'exited' AND role = 'child';
                  INSERT INTO schema_migrations(version) VALUES (68);",
             )
-            .map_err(sql_error)?;
-            tx.commit().map_err(sql_error)?;
+            .map_err(sql_error!())?;
+            tx.commit().map_err(sql_error!(@ "COMMIT"))?;
         }
         if current < 69 {
             let tx = self
                 .connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             // A manager's strict pause of new admissions, bound to its epoch
             // through the same row as its delegated limit.
             tx.execute_batch(
                 "ALTER TABLE manager_budgets ADD COLUMN paused INTEGER NOT NULL DEFAULT 0;
                  INSERT INTO schema_migrations(version) VALUES (69);",
             )
-            .map_err(sql_error)?;
-            tx.commit().map_err(sql_error)?;
+            .map_err(sql_error!())?;
+            tx.commit().map_err(sql_error!(@ "COMMIT"))?;
         }
         if current < 70 {
             let tx = self
                 .connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             // The code that skipped or rejected a timer's last scheduled
             // slot; NULL once a slot admits its action.
             tx.execute_batch(
                 "ALTER TABLE timers ADD COLUMN last_outcome TEXT;
                  INSERT INTO schema_migrations(version) VALUES (70);",
             )
-            .map_err(sql_error)?;
-            tx.commit().map_err(sql_error)?;
+            .map_err(sql_error!())?;
+            tx.commit().map_err(sql_error!(@ "COMMIT"))?;
         }
         if current < 71 {
             self.migrate_sql(
@@ -2011,7 +2013,7 @@ impl Store {
             let tx = self
                 .connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             let limit = core::MAX_AUTOMATIC_PROVIDER_PROBES;
             // Old retry counters include pre-admission deferrals. Charge them
             // conservatively rather than grant a fresh budget on upgrade.
@@ -2024,8 +2026,8 @@ impl Store {
                  SET automatic_probes = MIN({limit}, probe_attempts + CASE WHEN state='probing' THEN 1 ELSE 0 END),
                      next_probe_at = CASE WHEN probe_attempts >= {limit} THEN NULL ELSE next_probe_at END;
                  INSERT INTO schema_migrations(version) VALUES (73);"
-            )).map_err(sql_error)?;
-            tx.commit().map_err(sql_error)?;
+            )).map_err(sql_error!())?;
+            tx.commit().map_err(sql_error!(@ "COMMIT"))?;
         }
         if current < 74 {
             self.migrate_sql(
@@ -2231,7 +2233,7 @@ impl Store {
             let tx = self
                 .connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             // A legacy cursor preserves only the latest name. Recover older
             // names from surviving launches before command retention runs.
             tx.execute_batch(
@@ -2256,8 +2258,8 @@ impl Store {
                    AND json_type(value,'$.cursor')='text';
                  INSERT INTO schema_migrations(version) VALUES (80);",
             )
-            .map_err(sql_error)?;
-            tx.commit().map_err(sql_error)?;
+            .map_err(sql_error!())?;
+            tx.commit().map_err(sql_error!(@ "COMMIT"))?;
         }
         if current < 81 {
             self.migrate_sql(
@@ -2336,19 +2338,19 @@ impl Store {
             let tx = self
                 .connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             for indexes in autonomy::INDEXES {
-                tx.execute_batch(indexes).map_err(sql_error)?;
+                tx.execute_batch(indexes).map_err(sql_error!())?;
             }
             tx.execute("INSERT INTO schema_migrations(version) VALUES (86)", [])
-                .map_err(sql_error)?;
-            tx.commit().map_err(sql_error)?;
+                .map_err(sql_error!())?;
+            tx.commit().map_err(sql_error!(@ "COMMIT"))?;
         }
         if current < 87 {
             let tx = self
                 .connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             tx.execute_batch(
                 "ALTER TABLE rule_state ADD COLUMN rate_limited_firings INTEGER NOT NULL DEFAULT 0
                      CHECK(rate_limited_firings >= 0);
@@ -2356,13 +2358,13 @@ impl Store {
                      WHERE verb = 'inject' AND principal GLOB 'swarm_note:*';
                  INSERT INTO schema_migrations(version) VALUES (87);",
             )
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
             tx.execute_batch(&format!(
                 "CREATE INDEX events_context_moves ON events(ts, seq) WHERE ({});",
                 context::notes::MOVE_EVENTS,
             ))
-            .map_err(sql_error)?;
-            tx.commit().map_err(sql_error)?;
+            .map_err(sql_error!())?;
+            tx.commit().map_err(sql_error!(@ "COMMIT"))?;
         }
         if current < 88 {
             self.migrate_sql(
@@ -2465,7 +2467,7 @@ impl Store {
             let tx = self
                 .connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             // Grandfather reservations already duplicated by older daemons.
             // Preserve every custody record. Admission still checks all rows.
             tx.execute_batch(
@@ -2483,8 +2485,8 @@ impl Store {
                      WHERE phase <> 'removed' AND branch_reservation = 1;
                  INSERT INTO schema_migrations(version) VALUES (95);",
             )
-            .map_err(sql_error)?;
-            tx.commit().map_err(sql_error)?;
+            .map_err(sql_error!())?;
+            tx.commit().map_err(sql_error!(@ "COMMIT"))?;
         }
         if current < 96 {
             self.migrate_sql(
@@ -2663,13 +2665,13 @@ impl Store {
             let tx = self
                 .connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             tx.execute_batch("ALTER TABLE provider_holds ADD COLUMN source TEXT;")
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             provider_holds::migrate_legacy_holds(&tx)?;
             tx.execute_batch("INSERT INTO schema_migrations(version) VALUES (106);")
-                .map_err(sql_error)?;
-            tx.commit().map_err(sql_error)?;
+                .map_err(sql_error!())?;
+            tx.commit().map_err(sql_error!(@ "COMMIT"))?;
         }
         if current < 107 {
             self.migrate_sql(
@@ -2724,7 +2726,7 @@ impl Store {
             let tx = self
                 .connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             tx.execute_batch(&format!(
                 "CREATE INDEX messages_prune_legacy_advisory_unread
                      ON messages(admitted_at, id)
@@ -2732,8 +2734,8 @@ impl Store {
                        AND {LEGACY_ATTENTION_ADVISORY_MAIL_PREDICATE};
                  INSERT INTO schema_migrations(version) VALUES (111);",
             ))
-            .map_err(sql_error)?;
-            tx.commit().map_err(sql_error)?;
+            .map_err(sql_error!())?;
+            tx.commit().map_err(sql_error!(@ "COMMIT"))?;
         }
         if current < HARNESS_CHECK_SCHEMA_VERSION {
             self.migrate_sql(
@@ -2862,14 +2864,14 @@ impl Store {
                 let tx = self
                     .connection
                     .transaction_with_behavior(TransactionBehavior::Immediate)
-                    .map_err(sql_error)?;
-                tx.execute_batch(sql).map_err(sql_error)?;
+                    .map_err(sql_error!())?;
+                tx.execute_batch(sql).map_err(sql_error!())?;
                 tx.execute(
                     "INSERT INTO schema_migrations(version) VALUES (?1)",
                     [version],
                 )
-                .map_err(sql_error)?;
-                tx.commit().map_err(sql_error)?;
+                .map_err(sql_error!())?;
+                tx.commit().map_err(sql_error!(@ "COMMIT"))?;
             }
         }
         Ok(())
@@ -2880,7 +2882,7 @@ impl Store {
             let tx = self
                 .connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             tx.execute_batch(&format!(
                 "CREATE TABLE provider_holds_new (
                      scope TEXT PRIMARY KEY CHECK(length(scope) > 0),
@@ -2913,15 +2915,15 @@ impl Store {
                      WHERE retry_after IS NOT NULL AND state = 'held'
                        AND kind IN ('rate_limit','quota');",
                 core::MAX_AUTOMATIC_PROVIDER_PROBES,
-            )).map_err(sql_error)?;
+            )).map_err(sql_error!())?;
             tx.execute_batch(autonomy::PROVIDER_HOLD_AGE_INDEX)
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             tx.execute(
                 "INSERT INTO schema_migrations(version) VALUES (?1)",
                 [MODEL_MISMATCH_HOLD_VERSION],
             )
-            .map_err(sql_error)?;
-            tx.commit().map_err(sql_error)?;
+            .map_err(sql_error!())?;
+            tx.commit().map_err(sql_error!(@ "COMMIT"))?;
         }
         Ok(())
     }
@@ -3373,7 +3375,7 @@ impl Store {
                 [TASK_PROVIDER_RECOVERY_VERSION],
                 |row| row.get(0),
             )
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         if !has_provider_recovery {
             self.migrate_sql(
                 "ALTER TABLE messages ADD COLUMN owner_wait_closed_at INTEGER;

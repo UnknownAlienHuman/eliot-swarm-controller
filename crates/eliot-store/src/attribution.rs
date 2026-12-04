@@ -14,8 +14,8 @@
 use super::coordination::{Sender, parse_sender, retain_write_tx};
 use super::{
     Change, Error, Result, Store, canonical, command_binding, commit_transaction, decode_json,
-    enforce_page_bytes, insert_daemon_event, load_agent_by_num, parse_enum, sql_error,
-    validate_id_age, write_binding,
+    enforce_page_bytes, insert_daemon_event, load_agent_by_num, parse_enum, validate_id_age,
+    write_binding,
 };
 use eliot_core::ErrorCode;
 use eliot_core::{
@@ -143,7 +143,7 @@ impl Store {
                    AND (?1 IS NULL OR COALESCE(project_scope, project) = ?1)
                  ORDER BY id ASC LIMIT ?2",
             )
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let limit = i64::try_from(MAX_WHO_WORKERS + 1).unwrap_or(i64::MAX);
         let rows = statement
             .query_map(params![scope, limit], |row| {
@@ -158,9 +158,9 @@ impl Store {
                     row.get(5)?,
                 ))
             })
-            .map_err(sql_error)?
+            .map_err(sql_error!())?
             .collect::<rusqlite::Result<Vec<(i64, i64, String, String, Option<String>, bool)>>>()
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let truncated = rows.len() > MAX_WHO_WORKERS;
         let mut workers = Vec::with_capacity(rows.len().min(MAX_WHO_WORKERS));
         for (num, generation, state, project, workspace, chat) in
@@ -197,7 +197,7 @@ impl Store {
              WHERE (?1 IS NULL OR t.project_id=?1)
              ORDER BY t.updated_at DESC,t.id ASC LIMIT ?2",
             )
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let tasks = statement
             .query_map(params![project, limit], |row| {
                 Ok((
@@ -208,9 +208,9 @@ impl Store {
                     row.get::<_, String>(4)?,
                 ))
             })
-            .map_err(sql_error)?
+            .map_err(sql_error!())?
             .collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let truncated = tasks.len() > MAX_WHO_TASKS;
         let mut rows = Vec::with_capacity(tasks.len().min(MAX_WHO_TASKS));
         for (task, task_project, scope, checkout, repo_common_dir) in
@@ -241,7 +241,7 @@ impl Store {
                    AND i.wip_json IS NOT NULL AND c.workspace_json IS NOT NULL
                  ORDER BY i.gen DESC,i.updated_at DESC,i.op_id DESC LIMIT 1",
             )
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let mut merged = self
             .connection
             .prepare_cached(
@@ -251,7 +251,7 @@ impl Store {
                  WHERE t.id=?1 AND t.merged_oid IS NOT NULL
                  ORDER BY s.gen DESC,s.updated_at DESC,s.id DESC LIMIT 1",
             )
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         for row in &mut rows {
             let registered = eliot_core::workspace_path_key(&row.repo_common_dir);
             for query in [&mut wip, &mut merged] {
@@ -264,7 +264,7 @@ impl Store {
                         ))
                     })
                     .optional()
-                    .map_err(sql_error)?;
+                    .map_err(sql_error!())?;
                 if let Some((generation, oid, common_dir)) = candidate
                     && eliot_core::workspace_path_key(&common_dir) == registered
                 {
@@ -288,14 +288,14 @@ impl Store {
                    AND state NOT IN ('stopped','failed','lost')
                  GROUP BY workspace",
             )
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let rows = statement
             .query_map([], |row| {
                 Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
             })
-            .map_err(sql_error)?
+            .map_err(sql_error!())?
             .collect::<rusqlite::Result<Vec<(String, i64)>>>()
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         Ok(rows.into_iter().collect())
     }
 
@@ -311,7 +311,7 @@ impl Store {
                 [workspace],
                 |row| row.get(0),
             )
-            .map_err(sql_error)
+            .map_err(sql_error!())
     }
 
     fn resolve_claim_agent(
@@ -444,7 +444,7 @@ impl Store {
                    AND (?3 IS NULL OR c.agent = ?3)
                  ORDER BY c.agent ASC, c.glob ASC LIMIT ?4",
             )
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let rows = statement
             .query_map(
                 params![now, project, agent, limit, include_terminal],
@@ -460,9 +460,9 @@ impl Store {
                     })
                 },
             )
-            .map_err(sql_error)?
+            .map_err(sql_error!())?
             .collect::<rusqlite::Result<Vec<ClaimView>>>()
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         for claim in &rows {
             claim.validate()?;
         }
@@ -495,7 +495,7 @@ impl Store {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         if let Some(stored) = replay_claim_write(
             &tx,
             &request.id,
@@ -589,7 +589,7 @@ impl Store {
                 params![target_num, target.generation, now, glob],
                 |row| row.get(0),
             )
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         if live >= i64::try_from(MAX_CLAIMS_PER_AGENT).unwrap_or(i64::MAX) {
             return Err(Error::new(
                 ErrorCode::ClaimLimit,
@@ -667,7 +667,7 @@ impl Store {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         if let Some(stored) = replay_claim_write(
             &tx,
             &request.id,
@@ -791,15 +791,15 @@ pub(super) fn transfer_claims_tx(
             "DELETE FROM claims WHERE agent=?1 AND generation=?2 AND glob=?3",
             params![from_num, from.generation, claim.glob],
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
         // Expired destination rows with this primary key do not own a live claim.
         tx.execute(
             "DELETE FROM claims WHERE agent=?1 AND generation=?2 AND glob=?3 AND expires_at<=?4",
             params![to_num, to.generation, claim.glob, now],
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
         tx.execute("INSERT INTO claims(agent,generation,glob,note,expires_at,created_at) VALUES (?1,?2,?3,?4,?5,?6)",
-            params![to_num,to.generation,claim.glob,claim.note.as_deref().map(|s|policy.redact_text(s)),claim.expires_at,claim.created_at]).map_err(sql_error)?;
+            params![to_num,to.generation,claim.glob,claim.note.as_deref().map(|s|policy.redact_text(s)),claim.expires_at,claim.created_at]).map_err(sql_error!())?;
         for (num, generation, live) in [
             (from_num, from.generation, false),
             (to_num, to.generation, true),

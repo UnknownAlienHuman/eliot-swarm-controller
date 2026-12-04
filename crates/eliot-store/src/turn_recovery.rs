@@ -62,7 +62,7 @@ impl Store {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let Some(agent) = load_agent_by_num(&tx, agent_num)? else {
             return Ok(Vec::new());
         };
@@ -266,7 +266,7 @@ pub(super) fn resolves_recovered_turn_tx(
             |row| row.get(0),
         )
         .optional()
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     Ok(recovered == Some(true))
 }
 
@@ -341,7 +341,7 @@ fn active_turn_recovery(
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .optional()
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     let Some((command_id, start_seq, self_started)) = command else {
         return Ok(None);
     };
@@ -381,7 +381,7 @@ fn active_turn_recovery(
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     Ok(
         trigger.map(|(source_event_seq, reason)| ActiveTurnRecovery {
             command_id,

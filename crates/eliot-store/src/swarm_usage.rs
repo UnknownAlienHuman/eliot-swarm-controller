@@ -34,7 +34,7 @@ fn read_swarm_mcp_event(
             |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
         )
         .optional()
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     let Some((kind, raw)) = row else {
         return Ok(None);
     };
@@ -132,7 +132,7 @@ impl Store {
             let tx = self
                 .connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             if let (Some(agent_num), Some(generation)) = (agent_num, generation) {
                 let current = load_agent_by_num(&tx, agent_num)?.ok_or_else(|| {
                     Error::new(ErrorCode::NotFound, "Swarm MCP Agent was not found")
@@ -177,7 +177,7 @@ impl Store {
                         |row| row.get(0),
                     )
                     .optional()
-                    .map_err(sql_error)?;
+                    .map_err(sql_error!())?;
                 if state.as_deref() != Some("running") {
                     return Ok((false, None, Vec::new()));
                 }
@@ -223,7 +223,7 @@ impl Store {
             let tx = self
                 .connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             if let (Some(agent_num), Some(generation)) = (agent_num, generation) {
                 let current = load_agent_by_num(&tx, agent_num)?.ok_or_else(|| {
                     Error::new(ErrorCode::NotFound, "Swarm MCP Agent was not found")
@@ -282,7 +282,7 @@ impl Store {
                         params![agent_num, generation, turn_id],
                         |row| row.get(0),
                     )
-                    .map_err(sql_error)?;
+                    .map_err(sql_error!())?;
                 if !retained {
                     return Ok(Vec::new());
                 }
@@ -348,7 +348,7 @@ impl Store {
             origin = eliot_core::api::SWARM_MCP_EVENT_ORIGIN,
             tool = eliot_core::api::SWARM_MCP_EVENT_TOOL,
         );
-        let mut statement = self.connection.prepare_cached(&sql).map_err(sql_error)?;
+        let mut statement = self.connection.prepare_cached(&sql).map_err(sql_error!())?;
         let rows = statement
             .query_map(
                 rusqlite::params![pair_json, (MAX_SWARM_MCP_TURNS + 1) as i64],
@@ -362,11 +362,11 @@ impl Store {
                     ))
                 },
             )
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let mut usage = Vec::with_capacity(MAX_SWARM_MCP_TURNS);
         let mut truncated = false;
         for row in rows {
-            let (agent, generation, turn_id, calls, refusals) = row.map_err(sql_error)?;
+            let (agent, generation, turn_id, calls, refusals) = row.map_err(sql_error!())?;
             if usage.len() == MAX_SWARM_MCP_TURNS {
                 truncated = true;
                 break;

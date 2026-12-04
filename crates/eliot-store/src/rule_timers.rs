@@ -180,25 +180,25 @@ impl Store {
             let tx = self
                 .connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             let existing = {
                 let mut query = tx
                     .prepare("SELECT rule FROM paused_assignment_timers ORDER BY rule")
-                    .map_err(sql_error)?;
+                    .map_err(sql_error!())?;
                 query
                     .query_map([], |row| row.get::<_, String>(0))
-                    .map_err(sql_error)?
+                    .map_err(sql_error!())?
                     .collect::<rusqlite::Result<Vec<_>>>()
-                    .map_err(sql_error)?
+                    .map_err(sql_error!())?
             };
             if existing == rules {
                 return Ok(false);
             }
             tx.execute("DELETE FROM paused_assignment_timers", [])
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             for rule in rules {
                 tx.execute("INSERT INTO paused_assignment_timers VALUES (?1)", [rule])
-                    .map_err(sql_error)?;
+                    .map_err(sql_error!())?;
             }
             commit_transaction(tx, &self.write_faulted)?;
             Ok(true)
@@ -229,7 +229,7 @@ impl Store {
                  ORDER BY t.status NOT IN ('done','cancelled') DESC,t.created_at DESC,t.id DESC LIMIT 1",
                 [key],
                 |row| row.get(0),
-            ).optional().map_err(sql_error)?;
+            ).optional().map_err(sql_error!())?;
             if let Some(status) = current {
                 state.last_outcome = Some(format!("task_{status}"));
             }
@@ -278,16 +278,16 @@ impl Store {
                    AND r.enabled = 1 AND r.paused_reason IS NULL
                  ORDER BY t.rule LIMIT ?4",
             )
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let rows = statement
             .query_map(
                 params![principal, after_id, due_by_ms, limit as i64],
                 timer_record_from_row,
             )
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let mut timers = Vec::new();
         for row in rows {
-            timers.push(timer_view_from_record(row.map_err(sql_error)?)?);
+            timers.push(timer_view_from_record(row.map_err(sql_error!())?)?);
         }
         enforce_page_bytes(&mut timers)?;
         Ok(timers)
@@ -436,7 +436,7 @@ impl Store {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let rule = load_rule_state(&tx, principal, &state.id)?
             .ok_or_else(|| Error::new(ErrorCode::NotFound, "timer rule was not found"))?;
         let stored = load_timer_state(&tx, principal, &state.id)?
@@ -601,18 +601,18 @@ impl Store {
                 ));
             }
             tx.execute_batch("SAVEPOINT folder_timer_admission")
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             match admit_folder_timer_action_tx(&tx, &mut key, task, None, now) {
                 Ok(FolderTimerAdmission::Admitted(receipt, facts)) => {
                     tx.execute_batch("RELEASE folder_timer_admission")
-                        .map_err(sql_error)?;
+                        .map_err(sql_error!())?;
                     parent = Some(*receipt);
                     events.extend(facts);
                     outcome = Some("task_admitted".to_owned());
                 }
                 Ok(FolderTimerAdmission::AtCapacity { max_busy, .. }) => {
                     tx.execute_batch("RELEASE folder_timer_admission")
-                        .map_err(sql_error)?;
+                        .map_err(sql_error!())?;
                     let wait = core::api::OwnerWait {
                         reason: format!("Folder assignment max_busy {max_busy} reached"),
                         next_step:
@@ -639,7 +639,7 @@ impl Store {
                     tx.execute_batch(
                         "ROLLBACK TO folder_timer_admission; RELEASE folder_timer_admission",
                     )
-                    .map_err(sql_error)?;
+                    .map_err(sql_error!())?;
                     if let Some(args) = key.args.as_object_mut() {
                         args.remove("task_create");
                     }
@@ -813,7 +813,7 @@ impl Store {
 
         if arbitration.is_some() {
             tx.execute("DELETE FROM assignment_waits WHERE timer=?1", [&state.id])
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
         }
         let next_state = update_timer_slot_tx(
             &tx,
@@ -910,7 +910,7 @@ impl Store {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         if let Some((parent, child)) = replay_timer_run_tx(&tx, principal, request)? {
             commit_transaction(tx, &self.write_faulted)?;
             return Ok(TimerSlotAdmission {
@@ -1244,7 +1244,7 @@ fn admit_folder_timer_action_tx(
         "DELETE FROM assignment_waits WHERE timer=?1",
         [&key.state.id],
     )
-    .map_err(sql_error)?;
+    .map_err(sql_error!())?;
     Ok(FolderTimerAdmission::Admitted(Box::new(parent), events))
 }
 
@@ -1319,7 +1319,7 @@ pub(super) fn ensure_timer_state_tx(
                     existing.view.schedule_revision,
                 ],
             )
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         if changed != 1 {
             return Err(Error::new(
                 ErrorCode::BadState,
@@ -1364,7 +1364,7 @@ pub(super) fn ensure_timer_state_tx(
             catch_up_name(catch_up),
         ],
     )
-    .map_err(sql_error)?;
+    .map_err(sql_error!())?;
     Ok(core::api::TimerStateView {
         id: input.id.clone(),
         project: rule_project_id(principal)?,
@@ -1456,7 +1456,7 @@ fn load_timer_state(
             timer_record_from_row,
         )
         .optional()
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     let Some(record) = record else {
         return Ok(None);
     };
@@ -1626,7 +1626,7 @@ pub(super) fn validate_timer_script_run_admitted_origin_tx(
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .optional()
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     let (Some(parent_id), Some(link_kind), Some(ordinal)) = link.ok_or_else(|| {
         Error::new(
             ErrorCode::SourceIntegrity,
@@ -2091,7 +2091,7 @@ fn update_timer_slot_tx(
                 outcome,
             ],
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     if changed != 1 {
         return Err(Error::new(
             ErrorCode::BadState,

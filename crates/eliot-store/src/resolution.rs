@@ -26,7 +26,7 @@ use super::{
     Change, CommandRecord, Error, MAX_EVENT_BYTES, Result, Store, canonical, command_binding,
     command_state_name, commit_transaction, decode_json, encode_json, insert_daemon_command_event,
     insert_daemon_event, insert_write_tx, load_agent_by_num, load_command_record, load_turn,
-    sql_error, turn_state_name, update_command_state, validate_id_age, write_binding,
+    turn_state_name, update_command_state, validate_id_age, write_binding,
 };
 use eliot_core::is_start_verb;
 use eliot_core::{
@@ -78,7 +78,7 @@ impl Store {
             let tx = self
                 .connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             let record = load_command_record(&tx, &proof.operation_id)?
                 .filter(|record| {
                     record.state == CommandState::Unknown && record.command.verb == "configure"
@@ -204,7 +204,7 @@ impl Store {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         ensure_resolution_write_id(&tx, &request.id)?;
         if let Some((principal, method, digest, result)) = write_binding(&tx, &request.id)? {
             if principal != OWNER_ASSERTION || method != SETTLE_STOPPED_METHOD || digest != payload
@@ -546,7 +546,7 @@ impl Store {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
 
         ensure_resolution_write_id(&tx, &request.id)?;
         if let Some(value) = stored_command_resolution(&tx, principal, request, &payload_digest)? {
@@ -812,7 +812,7 @@ impl Store {
                     format!("workspace:{}#1", super::format_agent_id(agent_num))
                 ],
             )
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
             super::close_drained_workspace_process_source(&tx, agent_num, 1, now, &mut events)?;
         }
         if let Some(agent_num) = record.target {
@@ -872,7 +872,7 @@ impl Store {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
 
         ensure_resolution_write_id(&tx, &request.id)?;
         if let Some((old_principal, old_method, old_digest, old_result)) =
@@ -1038,7 +1038,7 @@ impl Store {
                 |row| row.get(0),
             )
             .optional()
-            .map_err(sql_error)
+            .map_err(sql_error!())
     }
 }
 
@@ -1070,7 +1070,7 @@ fn historical_settlement_page(
                 (a.generation = c.generation AND a.state IN ('stopped', 'failed', 'lost')))
          ORDER BY c.id LIMIT ?2",
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     let stop_rows = statement
         .query_map(
             params![request.after, HISTORICAL_SETTLEMENT_PAGE as i64 + 1],
@@ -1086,9 +1086,9 @@ fn historical_settlement_page(
                 ))
             },
         )
-        .map_err(sql_error)?
+        .map_err(sql_error!())?
         .collect::<rusqlite::Result<Vec<_>>>()
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     let mut candidates = Vec::new();
     for (command_id, agent, generation, is_lost, interrupt_id, interrupt_turn, interrupt_reason) in
         stop_rows
@@ -1142,7 +1142,7 @@ fn historical_settlement_page(
                )
              ORDER BY c.id LIMIT ?2",
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     let reply_rows = statement
         .query_map(
             params![request.after, HISTORICAL_SETTLEMENT_PAGE as i64 + 1],
@@ -1158,9 +1158,9 @@ fn historical_settlement_page(
                 ))
             },
         )
-        .map_err(sql_error)?
+        .map_err(sql_error!())?
         .collect::<rusqlite::Result<Vec<_>>>()
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     candidates.extend(reply_rows.into_iter().map(
         |(command_id, agent, generation, verb, request_id, turn_id, receipt_seq)| {
             (
@@ -1423,7 +1423,7 @@ fn resolve_turn_tx(
                 request.turn_id,
             ],
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     if changed != 1 {
         return Err(Error::new(
             ErrorCode::SourceIntegrity,
@@ -1469,5 +1469,6 @@ fn insert_resolution_write(
             "resolution result exceeds 64 KiB",
         ));
     }
-    insert_write_tx(tx, id, principal, method, payload_digest, &result_json, now).map_err(sql_error)
+    insert_write_tx(tx, id, principal, method, payload_digest, &result_json, now)
+        .map_err(sql_error!())
 }

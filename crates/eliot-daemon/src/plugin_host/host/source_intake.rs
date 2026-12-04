@@ -1447,6 +1447,19 @@ async fn put_events(
             batch_ack(ack, digest)
         }
         Err(error) => {
+            let cause = safe_cause_code(error.code.as_str());
+            record_store_batch_rejection(
+                credentials,
+                &AgentKey {
+                    id: gap.agent_id.clone(),
+                    generation: gap.generation,
+                },
+                &gap.source,
+                &batch_id,
+                &event_kinds,
+                &cause,
+                &error,
+            );
             if let Some((journal, frame)) = journaled
                 && matches!(
                     error.code,
@@ -1464,19 +1477,6 @@ async fn put_events(
                     .await
                     .map_err(|error| error.with_code(ErrorCode::Unknown))?;
             }
-            let cause = safe_cause_code(error.code.as_str());
-            record_store_batch_rejection(
-                credentials,
-                &AgentKey {
-                    id: gap.agent_id.clone(),
-                    generation: gap.generation,
-                },
-                &gap.source,
-                &batch_id,
-                &event_kinds,
-                &cause,
-                &error,
-            );
             if !matches!(
                 error.code.as_str(),
                 "not_allowed" | "stale_generation" | "not_found" | "unknown"

@@ -19,16 +19,20 @@
 
 The detached Runtime keeps the original start binding for `AgentGeneration`
 and `TaskAttempt`. Its owned OpenCode server uses the existing bounded HTTP,
-SSE and message history readers. A Task Attempt uses its own native store and
-Attempt-scoped Swarm MCP transport. Task readiness proves the session identity,
+SSE and message history readers. A Task Attempt uses Attempt-scoped Swarm
+MCP transport and a retained native scope. Task readiness proves the session identity,
 Workspace, frozen model and native subagent denial before business input.
 
-Named native integration profiles use one connection reported by OpenCode in
-the exact catalogue or launch store and environment. For a new isolated
-store, configure the provider's native credential environment name in the
-profile's `pass_env`. OpenCode resolves it in the child process. A retained
-session uses its original store and can keep its existing native login.
-An absent or ambiguous selected integration refuses readiness. The Console
+Native integration profiles use one connection reported by OpenCode in the
+exact catalogue or launch database and environment. `swarm auth login opencode`
+opens a standalone login for the selected daemon. OpenCode saves that login in
+`native-login/opencode/opencode.db` under the daemon data directory. Native-login
+launches use that database with separate config, processes and exact session
+bindings. The adapter uses foreground `serve`. A fresh launch checks approved
+`pass_env` credentials in its isolated store before trying the native login.
+A retained session uses its original database. A missing connection before
+`serve` holds the Task for Owner sign-in and explicit resume once process exit
+is proven. An ambiguous selected integration refuses readiness. The Console
 uses the native auth-list metadata, and typed local-provider launches use
 their own approved environment reference.
 

@@ -8,7 +8,7 @@ mod shell;
 pub(super) use activity::SHELL_COVERING_INDEX;
 pub(super) use outcomes::INDEXES as OUTCOME_INDEXES;
 
-use super::{Result, Store, sql_error};
+use super::{Result, Store};
 use eliot_core::api::AutonomyResponse;
 use rusqlite::{Connection, OptionalExtension};
 
@@ -44,7 +44,7 @@ fn window_changes(
 pub(super) fn revision(connection: &Connection) -> Result<(i64, u64)> {
     let version = connection
         .query_row("PRAGMA data_version", [], |row| row.get(0))
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     Ok((version, connection.total_changes()))
 }
 
@@ -154,6 +154,6 @@ fn event_window_pruned(connection: &Connection, since: i64) -> Result<bool> {
             row.get(0)
         })
         .optional()
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     Ok(first.is_none_or(|ts| ts >= since))
 }

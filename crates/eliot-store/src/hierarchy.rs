@@ -139,16 +139,16 @@ fn subtree_member_nums_inner(
              )
              SELECT id FROM subtree ORDER BY id LIMIT ?2",
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     let rows = statement
         .query_map(
             params![root_num, limit.saturating_add(1), controlled_only],
             |row| row.get(0),
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     let mut members = Vec::new();
     for row in rows {
-        members.push(row.map_err(sql_error)?);
+        members.push(row.map_err(sql_error!())?);
     }
     Ok(members)
 }
@@ -162,7 +162,7 @@ pub(super) fn count_children_tx(tx: &Transaction<'_>, parent_num: i64) -> Result
         [parent_num],
         |row| row.get(0),
     )
-    .map_err(sql_error)
+    .map_err(sql_error!())
 }
 
 /// Live Agents of one tree: terminal members no longer occupy fanout.
@@ -174,7 +174,7 @@ pub(super) fn count_tree_tx(tx: &Transaction<'_>, root_num: i64) -> Result<i64> 
         [root_num],
         |row| row.get(0),
     )
-    .map_err(sql_error)
+    .map_err(sql_error!())
 }
 
 /// Whether `member_num` is `ancestor_num` or descends from it, walking parent
@@ -192,7 +192,7 @@ fn is_in_subtree_of(connection: &Connection, member_num: i64, ancestor_num: i64)
                 |row| row.get(0),
             )
             .optional()
-            .map_err(sql_error)?
+            .map_err(sql_error!())?
             .flatten();
         match parent {
             Some(num) => current = num,
@@ -656,7 +656,7 @@ pub(super) fn admit_selector_expansion(
                    AND link_kind IS NULL AND ordinal IS NULL",
                 params![request.id, SELECTOR_LINK_KIND, ordinal, child_id],
             )
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         if linked != 1 {
             return Err(Error::new(
                 ErrorCode::SourceIntegrity,
