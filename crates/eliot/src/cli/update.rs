@@ -1730,7 +1730,7 @@ async fn rollback(
             Some(error.message),
         ),
     };
-    let cleanup = if pid.is_some() && !matches!(store, RollbackStore::Unpublished) {
+    let cleanup = if pid.is_some() {
         discard_update_backup(path, backup.id)
             .err()
             .map(|error| error.to_string())
