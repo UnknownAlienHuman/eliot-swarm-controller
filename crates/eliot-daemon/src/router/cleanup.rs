@@ -3191,19 +3191,18 @@ impl Router {
                     "owned artifact contains a private daemon.lock marker",
                 ));
             }
-            if artifact.state == "ownership_root" || artifact.is_owned_cleanup_child() {
-                if self
+            if (artifact.state == "ownership_root" || artifact.is_owned_cleanup_child())
+                && self
                     .inner
                     .store
                     .lock()
                     .await
                     .cleanup_root_has_descendants(artifact)?
-                {
-                    return Err(Error::new(
-                        ErrorCode::ArtifactRootHasDescendants,
-                        "owned artifact root still has retained descendants",
-                    ));
-                }
+            {
+                return Err(Error::new(
+                    ErrorCode::ArtifactRootHasDescendants,
+                    "owned artifact root still has retained descendants",
+                ));
             }
             Ok((tree.bytes, false))
         }
