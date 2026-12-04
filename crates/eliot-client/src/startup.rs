@@ -9,6 +9,7 @@ use eliot_core::{Error, FailureOrigin, Result};
 
 use crate::DataDir;
 pub use crate::data_dir::{check_acl_repair_target, repairable_data_dir_acl};
+pub use crate::platform::daemon_now_ms;
 
 /// Failure location for the daemon's validation of its startup config.
 pub const CONFIG_STARTUP_LOCATION: &str = "daemon.start.config";
@@ -217,12 +218,6 @@ async fn daemon_ready(data_dir: &Path) -> bool {
 pub const STARTUP_WAIT: Duration = Duration::from_secs(30);
 const STARTUP_POLL: Duration = Duration::from_millis(200);
 pub const STARTUP_RPC_TIMEOUT: Duration = Duration::from_secs(2);
-
-pub fn daemon_now_ms() -> u128 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |time| time.as_millis())
-}
 
 pub async fn probe_status(
     data_dir: &Path,

@@ -21,3 +21,9 @@ pub fn is_reparse_point(metadata: &std::fs::Metadata) -> bool {
         false
     }
 }
+
+pub fn daemon_now_ms() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |time| time.as_millis())
+}

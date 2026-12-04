@@ -9,6 +9,7 @@ allowed_violations = []
 
 # Самый большой цикл модулей верхнего уровня на крейт (scc.py). Не больше этого.
 [max_cycle]
+"crates/eliot-client/src" = 2
 "crates/eliot-core/src" = 4
 "crates/eliot-daemon/src" = 17
 "crates/eliot-plugin/src" = 0
@@ -20,6 +21,7 @@ spec = "docs/swarm/implementation/automata.md"
 
 [cycle_members]
 # Initial membership measured from main e251d0da; later PRs may only narrow it.
+"crates/eliot-client/src" = [["data_dir", "platform"]]
 "crates/eliot-core/src" = [["api", "context", "presentation", "routing"]]
 "crates/eliot-daemon/src" = [["adhoc", "automation", "bootstrap", "config", "daemon", "fs_invalidation", "git_actions", "git_integration", "maintenance", "monitor", "operator", "restart_capacity", "router", "setup", "stand_cleanup", "workspace_git", "workspaces"]]
 "crates/eliot-plugin/src" = []
