@@ -350,6 +350,7 @@ fn record_task_hold_tx(
         code: auth.and_then(|restriction| restriction.code.clone()),
         http_status: auth.and_then(|restriction| restriction.http_status),
         model_mismatch: None,
+        quota_model: None,
     };
     let until = auth
         .and_then(|restriction| restriction.retry_after)
@@ -2399,9 +2400,20 @@ pub(super) fn terminal_tx(
         .as_ref()
         .filter(|(_, record)| record.command.probe)
         .map(|(id, _)| *id);
+    let quota_model = native_event
+        .data
+        .get("provider_quota_model")
+        .and_then(Value::as_str);
     if let Some(restriction) = &restriction
-        && let Some(event) =
-            record_restriction_tx(tx, agent, turn_id, restriction, None, probe_command, now)?
+        && let Some(event) = record_restriction_tx(
+            tx,
+            agent,
+            turn_id,
+            restriction,
+            RestrictionEvidence::QuotaModel(quota_model),
+            probe_command,
+            now,
+        )?
     {
         let reaction = core::AttentionStep {
             incident_id: format!("provider-refusal-{}", event.seq),
@@ -2615,7 +2627,20 @@ pub(super) fn model_mismatch_tx(
         code: Some("model_mismatch".to_owned()),
         http_status: None,
     };
-    record_restriction_tx(tx, agent, turn_id, &restriction, Some(mismatch), None, now)
+    record_restriction_tx(
+        tx,
+        agent,
+        turn_id,
+        &restriction,
+        RestrictionEvidence::ModelMismatch(mismatch),
+        None,
+        now,
+    )
+}
+
+enum RestrictionEvidence<'a> {
+    ModelMismatch(core::ProviderModelMismatch),
+    QuotaModel(Option<&'a str>),
 }
 
 fn record_restriction_tx(
@@ -2623,10 +2648,24 @@ fn record_restriction_tx(
     agent: &Agent,
     turn_id: &str,
     restriction: &ProviderRestriction,
-    model_mismatch: Option<core::ProviderModelMismatch>,
+    evidence: RestrictionEvidence<'_>,
     probe_command: Option<&str>,
     now: i64,
 ) -> Result<Option<core::Event>> {
+    let (model_mismatch, quota_model) = match evidence {
+        RestrictionEvidence::ModelMismatch(mismatch) => (Some(mismatch), None),
+        RestrictionEvidence::QuotaModel(model) => (
+            None,
+            model
+                .filter(|model| {
+                    restriction.kind == ProviderRestrictionKind::Quota
+                        && !model.trim().is_empty()
+                        && model.len() <= 256
+                        && !model.chars().any(char::is_control)
+                })
+                .map(str::to_owned),
+        ),
+    };
     let mut scope = if model_mismatch.is_some() {
         model_scope(tx, agent)?
     } else if let Some(binding) = route_binding(tx, agent)? {
@@ -2729,6 +2768,7 @@ fn record_restriction_tx(
             code: restriction.code.clone(),
             http_status: restriction.http_status,
             model_mismatch,
+            quota_model,
         }),
         retry_after,
         next_probe_at,

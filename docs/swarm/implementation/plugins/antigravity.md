@@ -34,7 +34,7 @@
 - ACP receives the scoped Swarm MCP entry for the AgentGeneration or TaskAttempt. The readiness field `swarm_mcp_offered` records that offer. ACP v1 supplies no connected-server inventory. In the Agent view, a completed authenticated Swarm tool call on an exact generation and turn records the observed `eliot-swarm` connection. `mcp_servers_verified` stays false because the full inventory is unknown. Agent approvals keep their existing path. The adapter refuses interactive Task permission requests without Task approval.
 - The Stop hook supplies terminal observation. Task Stop-hook continuation decisions are unavailable on this route until callbacks can be bound to a distinct invocation as required by [hooks.md](../hooks.md).
 - Документация не описывает onFailure для hooks. До проверки конкретной версии адаптер не рассчитывает на fail-closed реакцию; все обязательные запреты выполняются действиями демона и интегратора.
-- The native CLI route reads structured quota windows from bounded `agy usage --json` output. The response includes supported Gemini and Claude windows. Command text and invocation telemetry are discarded. Exact text-only individual and third-party quota warnings fail the turn and retain a diagnostic provider hint. Only structured provider evidence enters routing and hold policy.
+- An exact individual or third-party quota warning on the bound native terminal keeps the failure and triggers a bounded `agy usage --json` read. An exhausted window for the session's verified model becomes a typed quota restriction on the same terminal receipt. The latest applicable exhausted-window reset controls release. With no confirmed reset, an ordinary Agent Hold uses the existing passive quota check for that same model. Unknown or mismatched evidence leaves only the diagnostic hint. The native CLI owns sign-in. The metadata process receives neither Swarm credentials nor tool output.
 - Failure не запускает общий повтор исходного SEND или provider-switch. Сохраняются явные event rules с self/depth/rate ограничениями и фоновое уведомление о завершившемся процессе: не более одного wake на turn, новый wake требует собственного tool.started и отсутствия более нового хода/stop/interrupt. Это отдельные действия существующих владельцев, не квотный cooldown или гарантия отсутствия любых пользовательских повторов.
 
 ## Инварианты, пределы и отказы
@@ -54,7 +54,7 @@
 
 - Doctor сверяет закреплённую версию и успешный запуск agy acp до первого claim.
 - На настоящем CLI проверены create/prompt/cancel/resume, hook response, таймаут и общий результат error mapping.
-- Both text-only quota paths produce Failure with the same diagnostic provider hint. Quota readback identifies the current native credential route and reads a bounded, structured window response.
+- Verify quota Hold creation on a real native terminal and the reset against its matching structured window. The existing Agent handoff and Task continuation policies retain responsibility for subsequent work and its exact custody.
 - При ошибке hook mandatory stop всё равно обеспечен revoke/interrupt/Store, а не hook-ответом.
 
 **Зависит от.** [README.md](README.md), [acp.md](acp.md), [runtime.md](../runtime.md), [hooks.md](../hooks.md), [routing.md](../routing.md), [security.md](../security.md).

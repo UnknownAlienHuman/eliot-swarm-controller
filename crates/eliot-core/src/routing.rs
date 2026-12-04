@@ -527,6 +527,9 @@ pub struct ProviderHoldSource {
     pub http_status: Option<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_mismatch: Option<ProviderModelMismatch>,
+    /// Exact model on a terminal turn confirmed by native quota readback.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quota_model: Option<String>,
 }
 
 pub const PROVIDER_MODEL_UNNAMED: &str = "provider did not name a model";
@@ -630,9 +633,9 @@ impl ProviderHold {
     pub fn uses_passive_quota_readback(&self) -> bool {
         self.kind == ProviderRestrictionKind::Quota
             && self.source.as_ref().is_some_and(|source| {
-                crate::api::HarnessCapabilities::of(&source.harness)
-                    .retained_quota
-                    .is_some()
+                let capabilities = crate::api::HarnessCapabilities::of(&source.harness);
+                capabilities.retained_quota.is_some()
+                    || (source.quota_model.is_some() && capabilities.quota_readback.is_some())
             })
     }
 
