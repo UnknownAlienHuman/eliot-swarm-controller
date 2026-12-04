@@ -554,7 +554,6 @@ impl Router {
         }
         // Capture the source only after Store and native custody prove the
         // exact process family is gone, and before any successor launch.
-        self.checkpoint_handoff_source(&source).await;
         let source_clean = match source.workspace.as_deref() {
             None => Some(true),
             Some(workspace) => match crate::git_monitor::GitProbe::new() {

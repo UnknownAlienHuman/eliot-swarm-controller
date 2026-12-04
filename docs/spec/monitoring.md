@@ -875,95 +875,18 @@ never counts as no progress. No temporary index, `git add`, `write-tree` or obje
 
 ## Work recorded in Git
 
-Issue #922 applies [Work truth lives in Git and the file system](../architecture.md#work-truth-lives-in-git-and-the-file-system)
-without relying on the model. The daemon's work-truth worker follows committed events
-through its own durable cursor.
+The daemon's work-truth worker follows committed events through its durable
+cursor. Task work history is read from `task.get` with `section=detail`.
+The bounded response identifies each retained Attempt and its exact native
+scope, source receipt, Task revision, Runtime, operation, turn and Event
+sequence. Truncation is explicit. A missing receipt remains unknown.
 
-**Checkpoint.** At each turn end and session end, and before a switch, handoff or
-worktree removal, the daemon captures changed and new files, except ignored ones, under
-`refs/eliot/checkpoints/<agent>/g<generation>/<time>` in the daemon-owned bare repository
-at `<data_root>/work-truth.git`, outside the project checkout and Git common directory.
-Project branch pushes and mirror pushes cannot export these refs. The snapshot commit
-contains a manifest and the exact safe blobs. Its manifest binds the project Git common
-directory and captured HEAD, then records separate staged-index and worktree layers.
-Capture constructs the commit and returns its proposed ref and OID; the Router publishes
-the ref after it reserves and stores the checkpoint intent. Restart reconciles that
-intent against the exact ref and OID. The generation keeps its newest 20 refs and any
-older refs the Store still offers for restore. Each task keeps its latest snapshot
-in every generation where it captured work, including after a handoff. Unchanged,
-clean and failed captures preserve the last snapshot. A clean checkout alone gives
-no evidence of merge. Owner deletion of the Agent drops its restore entries.
-Retention sweeps old refs of terminal Agents using the event-retention window and
-collects unreachable objects in the private Git write lane. Unsettled checkpoint intents
-defer collection. The capture and its wait for the write lane have a 90-second budget.
-
-`checkpoint.list` pages the retained ref inventory for one exact Agent
-generation, newest first. Its cursor binds the inventory revision and the
-last ref on the previous page. A changed inventory requires a fresh list.
-The read excludes unpublished or unsettled checkpoint intents and refuses
-an inventory beyond its fixed read bound instead of showing a partial history.
-`checkpoint.get` uses the exact ref and object ID from the list to page its
-staged and worktree manifest metadata. It returns no captured file bodies.
-Both methods use the scoped [Agent result read](api.md#command-turn-and-result-reads) authority: Owner, self
-in the authenticated generation, or a manager for an Agent in controlled
-scope. A retained ref alone does not make a checkpoint eligible for restore.
-See the [checkpoint DTOs](../../crates/eliot-core/src/api/checkpoint.rs).
-
-Before writing an object, the daemon scans every candidate path and the exact bytes for
-both layers. It writes those bytes with Git filters and encoding conversion disabled.
-Credential paths (including `.env`, private-key files and authentication directories),
-known secret values and recognized credential shapes, nested repositories, unmerged index paths,
-and anything it cannot safely read are withheld. A checkpoint does not copy a file over
-`daemon.checkpoint_max_file_bytes` (default 16 MiB), past
-`daemon.checkpoint_max_total_bytes` per checkpoint (default 64 MiB), past 512 changed
-files, or past a generation budget of eight checkpoint totals of newly written bytes.
-Each withheld file is recorded with its path, size and reason in the checkpoint,
-`swarm show` and the handoff brief. It exists only in the worktree, and the turn counts
-as not fully in Git. A checkpoint that could capture nothing is a failed one.
-If the turn-end attempt fails before reserving its Git writer, the worker
-records the failure against the exact committed completion before advancing
-its cursor. The failure accounts for zero captured bytes. The Owner inbox
-shows the reason when the attempt still owns the latest checkpoint view.
-A newer checkpoint or an active intent keeps its own state, and any previous
-restore point remains available.
-An Agent explicitly staging or committing `.env` on its own branch uses ordinary Git
-behavior. The checkpoint filter applies to daemon-owned capture.
-
-An Owner restores a retained checkpoint with `swarm checkpoint restore` after recreating
-the worktree. Restore requires a clean target at the captured HEAD and in the same Git
-common directory. The Store checks Agent ownership and owned exit proof on overlapping
-paths in the transaction that binds the Owner receipt and reserves the target.
-Launch and Resume check the reservation at admission and dispatch. The reservation
-also participates in the common directory's Git write ordering. Restores of
-different, non-overlapping worktrees in that repository can run concurrently.
-
-Restore revalidates paths and blobs, imports staged blobs into the project object
-store, writes the captured disk bytes and updates the index. The checkpoint ref
-remains in the daemon-owned repository. The Store marks application before the
-first worktree or index write. After interruption, the daemon retains an unknown
-outcome on the original receipt. The daemon rechecks Git writer custody at
-startup, in bounded liveness batches, and on exact retry. It releases a
-reservation automatically once custody is closed if application never began.
-If application began, the Owner inspects the worktree and index and chooses
-`release_after_inspection` in the inbox. Release requires closed writer custody
-and preserves the unknown outcome. Recovery never repeats the restore.
-If a writer persists, `stop_writer` terminates its exact Windows Job after
-verifying the retained process identity and confirms family exit. If closure
-cannot be verified, the Owner can explicitly confirm `abandon_reservation`
-and record a reason. This releases the reservation even if an external writer
-can still run. Both the original restore receipt and the inbox decision result
-record the writer observed at abandonment, with its PID and start time when
-recorded. Swarm independently checks that process identity and reports its state
-as running, exited or unknown. Windows records the Job member identity before
-starting the writer. Abandonment records an interrupted outcome if the original
-receipt has no result. Custody probe failures are logged and shown in the inbox.
-
-The final checkpoint of a session waits for the
-[owned exit proof](#process-identity-and-custody): the process family has exited and the
-native source has drained. A lost state alone does not prove that, because an orphaned
-harness child could still be writing. A lost or failed source qualifies for a successor
-in its worktree under the same proof. On Windows the Job proves the whole family. Unix
-custody is degraded and proves what its process-group drain can.
+Stop-time WIP evidence is retained on the original Task Attempt. Its receipt
+binds the full stop command scope, custody proof, parent and commit OIDs, and
+secret-scan identity. The `task.get` detail readback shows that evidence
+without applying file contents or resetting a worktree. Registered refs needed
+to read retained Task history remain available until their readback evidence
+is no longer required.
 
 **Task record.** `refs/eliot/tasks/<input digest>` in the daemon-owned repository
 holds the exact original text in `task.md`, its origin and ordered Owner
@@ -998,8 +921,8 @@ resolves the exact command through that binding and reads one allowlisted
 text section of the current pinned Git snapshot. Continue with the returned
 Git revision, redacted-section digest and next UTF-8 offset. A changed
 revision or digest requires restarting the read. Neither method accepts an
-arbitrary Git ref or filesystem path. They use the same read authority as
-`checkpoint.list`. See the [task DTOs](../../crates/eliot-core/src/api/task_record.rs).
+arbitrary Git ref or filesystem path. They require the caller's authorized
+Store binding. See the [task DTOs](../../crates/eliot-core/src/api/task_record.rs).
 
 The `manifest` section names the original provenance, saved task and instruction
 presence, retained correction count, lower bound on omissions, and incomplete or
@@ -1010,34 +933,18 @@ exact `revision` to page the saved blob. The daemon resolves `N` in the pinned
 Git tree. These reads require the caller's authorized Store binding, including
 after handoff. A lineage link alone never grants access.
 
-**Signals.** A turn-end note, or a note during a turn older than ten minutes, reminds the
-Agent to commit. That long turn also takes a checkpoint, at most once per ten minutes.
-`owner.inbox` shows `work_not_in_git` for a failed checkpoint, an Agent
-that ended with uncommitted work and no successor, or a managed worktree that
-[missing-folder reconciliation](coordination.md#registered-artifacts-and-cleanup-k69) settled while its last
-checkpoint or Git observation held uncommitted work. When a checkpoint is retained,
-the item carries the restore commands `git worktree prune`, `git worktree add <dir> <branch>`, and
-`swarm --data-dir <daemon-data> checkpoint restore --agent <agent> --generation <N>
---checkpoint-ref <ref> --workspace <dir>`. Restore preserves staged and unstaged layers.
-A failed capture keeps the reference to the last good checkpoint.
+**Signals.** The Task detail read shows retained turn receipts and stop-time
+WIP commit evidence. WIP commits are recorded by the confirmed stop path; a
+turn ending alone does not produce a commit or change the worktree.
 
-For a missing worktree without a checkpoint, the Owner can supply a retained
-branch ref and a commit reachable from it. Swarm can settle the item when the
+For a missing worktree, the Owner can supply a retained branch ref and a
+commit reachable from it. Swarm can settle the item when the
 exact removal-bound observation retains the complete path list and dirty-content
 digest, and the commit reproduces that digest from regular file bytes and
 recorded deletions. To prove a recorded deletion, the candidate commit must be a
 strict descendant of the observed HEAD and the deleted path must be absent from
 its tree. Observations with staged changes, renames or missing content
 evidence remain Owner decisions. Commit ancestry alone cannot settle dirty work.
-
-Checkpoint capture and accounting share the repository write lane with managed Git
-operations. The unique repository intent serializes checkpoints, and Store reserves
-the lane and a bounded byte allowance before capture,
-then records the candidate ref, OID and exact byte charge before ref publication.
-On restart, exact Git readback determines whether the ref was published. Swarm
-settles the Store projection and releases the lane together. An interrupted capture
-with no exact byte count charges the reserved allowance. An unreadable or mismatched
-ref keeps the intent unresolved.
 
 ## Provider holds
 
@@ -1754,7 +1661,7 @@ the ordinary revision-bound actions and cursor.
 | Swarm fact notes | Deliveries, moves and cancellations of retained fact notes, with counts and confirmed corrections by kind. |
 | Owner backlog | All current decision subjects, including snoozed revisions, with per-kind counts and ages from each source row's recorded transition time. |
 | Usage | Retained normalized turn input and measured first-call context. The role is evaluated at turn completion. |
-| Work in Git | Retained `git.checkpoint` turn-end facts: turns whose whole state is in Git by commit or snapshot, snapshots and unrecorded turns. Applied `handoff.settled` facts, with the automatic ones counted. |
+| Work in Git | Retained stop-time WIP commit evidence and applied `handoff.settled` facts, with automatic handoffs counted. |
 | Unknown turns | `work_in_git.counts.unknown_turns` counts retained `turn.unknown` settlements in the window. Later resolution leaves the historical settlement in the count. |
 | Accepted-change cost | `work_in_git.counts.accepted_change_cost` reports observed normalized input, cached input and output tokens on completed managed turns, divided by the number of applied `git.integrate` commands that changed their pinned fast-forward target in the same window. This is fleet-level token usage per observed acceptance. It has no per-change attribution, billing amounts or evidence for changes accepted outside Swarm. With no observed tokens, no acceptance, or a capped acceptance scan, the ratio is unavailable. |
 | Executors calling Swarm | Retained turn starts and authenticated Swarm MCP starts attributed to executor activity, grouped by profile. |

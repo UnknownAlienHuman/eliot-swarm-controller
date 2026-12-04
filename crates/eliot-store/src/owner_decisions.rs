@@ -762,7 +762,6 @@ fn complete_action(action: &mut OwnerAction, supplied: Option<&Map<String, Value
             "task.gate.decide" => (&mut action.args, supplied, &["reject"]),
             "task.cancel" => (&mut action.args, supplied, &["reason"]),
             "task.edit" => (&mut action.args, supplied, &["goal"]),
-            "checkpoint.restore.abandon" => (&mut action.args, supplied, &["confirm", "reason"]),
             "workspace.verify_work_commit" => {
                 (&mut action.args, supplied, &["retained_ref", "commit"])
             }

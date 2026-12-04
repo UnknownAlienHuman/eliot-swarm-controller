@@ -553,6 +553,7 @@ fn task_sections(snapshot: &TaskGetResponse) -> Vec<KeyedView> {
         page_ui::panel(tokens::spacing::SM, lines),
     ));
     items.push(task_usage_panel(&detail.usage));
+    items.push(task_history_panel(&detail.history));
     if let Some(gate) = &detail.gate {
         items.push(KeyedView::new("gate", gate_panel(gate)));
     }
@@ -573,6 +574,150 @@ fn task_sections(snapshot: &TaskGetResponse) -> Vec<KeyedView> {
         ));
     }
     items
+}
+
+fn task_history_panel(history: &eliot_core::api::TaskAttemptHistoryView) -> KeyedView {
+    let mut lines = vec![KeyedView::new(
+        "head",
+        page_ui::heading("Retained Attempt history"),
+    )];
+    if history.attempts.is_empty() {
+        lines.push(KeyedView::new(
+            "empty",
+            page_ui::quiet("No retained Attempt history."),
+        ));
+    }
+    for attempt in &history.attempts {
+        lines.push(kv(
+            &format!("attempt-{}", attempt.attempt_id),
+            "Attempt",
+            &format!(
+                "{} · generation {} · revision {} · {:?} · {:?}",
+                attempt.attempt_id,
+                attempt.generation,
+                attempt.authorized_rev,
+                attempt.role,
+                attempt.status,
+            ),
+        ));
+        if let Some(scope) = &attempt.native_scope {
+            lines.push(kv(
+                &format!("native-scope-{}", attempt.attempt_id),
+                "Native scope",
+                scope,
+            ));
+        }
+        if let Some(reference) = &attempt.native_ref {
+            lines.push(kv(
+                &format!("native-ref-{}", attempt.attempt_id),
+                "Registered native ref",
+                reference,
+            ));
+        }
+        for receipt in &attempt.source_receipts {
+            lines.push(kv(
+                &format!(
+                    "source-receipt-{}-{}",
+                    attempt.attempt_id, receipt.scope.op_id
+                ),
+                "Runtime source receipt",
+                &format!(
+                    "Task {} · revision {} · generation {} · Attempt {} · operation {} · cursor {} · batch {} · digest {} · Events {}–{}",
+                    receipt.scope.task,
+                    receipt.scope.rev,
+                    receipt.scope.r#gen,
+                    receipt.scope.attempt_id,
+                    receipt.scope.op_id,
+                    receipt.cursor.as_deref().unwrap_or("unknown"),
+                    receipt.batch_id.as_deref().unwrap_or("unknown"),
+                    receipt.digest_hex.as_deref().unwrap_or("unknown"),
+                    receipt.first_seq.map_or_else(|| "unknown".to_owned(), |seq| seq.to_string()),
+                    receipt.last_seq.map_or_else(|| "unknown".to_owned(), |seq| seq.to_string()),
+                ),
+            ));
+        }
+        if attempt.source_receipts_truncated {
+            lines.push(KeyedView::new(
+                format!("source-receipts-truncated-{}", attempt.attempt_id),
+                page_ui::quiet("Earlier Runtime source receipts are omitted."),
+            ));
+        }
+        for turn in &attempt.turns {
+            lines.push(kv(
+                &format!("turn-{}", turn.event_seq),
+                "Turn receipt",
+                &format!(
+                    "{} · revision {} · Runtime {} · operation {} · Event {} · {} / {}",
+                    turn.turn_id,
+                    turn.task_rev,
+                    turn.runtime_id,
+                    turn.op_id,
+                    turn.event_seq,
+                    turn.source,
+                    turn.kind,
+                ),
+            ));
+        }
+        if attempt.turns_truncated {
+            lines.push(KeyedView::new(
+                format!("turns-truncated-{}", attempt.attempt_id),
+                page_ui::quiet("Earlier turn receipts are omitted."),
+            ));
+        }
+        for wip in &attempt.stop_wips {
+            lines.push(kv(
+                &format!("stop-wip-{}-{}", attempt.attempt_id, wip.scope.op_id),
+                "Stop-time WIP",
+                &format!(
+                    "{:?} · {:?} · {} · parent {} · commit {} · {}",
+                    wip.status,
+                    wip.proof_kind,
+                    crate::config_view::local_time(wip.settled_at_ms),
+                    wip.parent_oid,
+                    wip.commit_oid,
+                    wip.reference,
+                ),
+            ));
+            lines.push(kv(
+                &format!("stop-wip-scope-{}-{}", attempt.attempt_id, wip.scope.op_id),
+                "Stop operation scope",
+                &format!(
+                    "Task {} · revision {} · generation {} · Attempt {} · operation {}",
+                    wip.scope.task,
+                    wip.scope.rev,
+                    wip.scope.r#gen,
+                    wip.scope.attempt_id,
+                    wip.scope.op_id,
+                ),
+            ));
+            lines.push(kv(
+                &format!("stop-wip-scan-{}-{}", attempt.attempt_id, wip.scope.op_id),
+                "Secret scan range",
+                &format!(
+                    "{}..{} · tree {} · command {} · environment {} · rules {}",
+                    wip.scan.base,
+                    wip.scan.tip,
+                    wip.scan.tree,
+                    wip.scan.command_digest,
+                    wip.scan.environment_digest,
+                    wip.scan.rules_digest,
+                ),
+            ));
+        }
+        if attempt.stop_wips_truncated {
+            lines.push(KeyedView::new(
+                format!("stop-wips-truncated-{}", attempt.attempt_id),
+                page_ui::quiet("Earlier stop-time WIP receipts are omitted."),
+            ));
+        }
+    }
+    if history.truncated {
+        lines.push(KeyedView::new(
+            "attempts-truncated",
+            page_ui::quiet("Earlier Attempt history is omitted."),
+        ));
+    }
+    KeyedView::new("history", page_ui::panel(tokens::spacing::SM, lines))
 }
 
 fn task_usage_panel(usage: &eliot_core::api::TaskUsageView) -> KeyedView {

@@ -2608,7 +2608,7 @@ mod cleanup {
             .ok_or_else(cleanup_integrity)?
             .worktree_path;
         crate::work_truth::require_no_checkpoint_restore(tx, workspace)?;
-        crate::work_truth::require_restore_workspace_idle(tx, workspace)?;
+        crate::work_truth::require_workspace_agents_idle(tx, workspace)?;
         if Store::has_open_git_sources_within_on(tx, workspace)? {
             return Err(Error::new(
                 ErrorCode::AgentNotQuiescent,

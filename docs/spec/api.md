@@ -513,7 +513,6 @@ command id frozen at claim. The settled event's persisted `kind` is exactly
 | `agent.list/get/result` | scoped, paginated Agent state and exact results; `agent.get` includes metadata-only owner-rules revision/digest/delivery evidence |
 | `agent.processes/stats` | scoped process records and ephemeral OS samples |
 | `agent.git/edits` | current Git snapshot with complete work line counts when available, and paginated native-attributed edits |
-| `checkpoint.restore` | Owner-only restoration of a retained checkpoint's separate staged and worktree layers into a clean worktree at its captured HEAD and repository |
 | `agent.patch_digest` | review digest of the Agent's patch against its worktree base (else HEAD): changed files and packages, new dependencies, public-interface lines, checker/lint configuration changes, suppressions and paths outside active claim globs, each list bounded; an attention filter, not a quality score |
 | `agent.diff` | one bounded unified patch for an Agent's current workspace and generation, optionally limited to one literal path |
 | `workspace.list` | owner-only page of the managed worktrees Swarm created |
@@ -557,7 +556,7 @@ command id frozen at claim. The settled event's persisted `kind` is exactly
 | `agent.discover` | owner-only native metadata discovery, without creating Agents |
 | `agent.history` | owner-only bounded history of an exact observed subject |
 | `mail.send/inbox/read/ack`, `var.set/get/list` | addressed queued mail with separate acknowledgement, shared variables with CAS and one-scope key paging |
-| `binding.list/get`, `checkpoint.list/get` | scoped, revision-bound reads of retained Git work records |
+| `binding.list/get` | scoped, revision-bound reads of retained Git work records |
 | `swarm.reparent` | Owner-only atomic subtree or all-children manager change; generation-bound, no native effect |
 | `who`, `claim.set/list/release` | current-worker file areas plus advisory claims with deferred conflict details |
 
@@ -976,13 +975,10 @@ subject or cause identity break ties. `after` is an exclusive opaque cursor
 from `next`. The server restarts at the first page for an old kind/subject cursor. The reader bounds the page to `limit + 1` rows while folding
 routing groups and counts in the same read snapshot. No Owner key is required.
 
-For a missing worktree with a retained checkpoint, the inbox instructions include
-`git worktree prune`, `git worktree add`, and the exact
-`swarm --data-dir <daemon-data> checkpoint restore --agent A --generation N
---checkpoint-ref REF --workspace PATH` command. The
-[restore contract](monitoring.md#work-recorded-in-git) defines target validation,
-workspace exclusion and restart reconciliation. An exact retry reads the retained
-receipt.
+Task turn history is read from `task.get` with `section=detail`. The response
+includes exact Attempt and native turn receipts, retained source receipt
+metadata and stop-time WIP commit evidence. These records identify committed
+Task work and do not apply Git changes to a Workspace.
 
 A missing-worktree item with a complete, replayable dirty-content observation
 offers `verify_commit`. Pass `--arg retained_ref=refs/remotes/origin/main`
@@ -991,19 +987,11 @@ offers `verify_commit`. Pass `--arg retained_ref=refs/remotes/origin/main`
 settles that observation only after read-only Git verification. The receipt
 records the observation event, digest, ref, ref tip and matching commit.
 
-An uncertain restore with a retained reservation appears in the Owner inbox as
-`unknown_command`, with subject `checkpoint_restore:<restore id>`. After
-inspecting the worktree and index, the Owner can choose
-`release_after_inspection`. Swarm checks the writer's custody again before
-releasing the reservation. The original receipt remains available for exact retry.
-For an armed writer, the inbox can also offer `stop_writer` to stop the
-verified family or `abandon_reservation` with `confirm=true` and a recorded
-`reason` when the Owner accepts the risk of an unproven exit. The decision
-result includes `writer_at_abandonment` with the observed process state and
-recorded identity when available. The original restore receipt retains that
-observation, and an exact restore retry reports it alongside the original
-failure. In the CLI, use
-`swarm inbox decide <item-ref> abandon_reservation --arg confirm=true --arg "reason=<reason>"`.
+An uncertain legacy reset intent remains fenced by its original Workspace and
+Git common directory until its retained writer custody is reconciled. It does
+not authorize a new Git effect. Recovery retains the original intent and
+registered refs until the writer's recorded custody is settled under that
+Workspace fence.
 
 Each stuck command has its own `command:<id>` subject, revision, snooze and
 decision receipt. It offers `command.get` (`inspect`). The available corrections
@@ -3935,8 +3923,8 @@ Daemon RPC commands accept `--json` and `--data-dir`, and RPC mutations accept
 `--id`. The local update and stand commands use individual IDs for their
 internal writes. Stand commands take the stand path directly. CLI Agent targets
 are positional; `--to` remains the named-recipient selector for `msg send` and
-`digest`. Pagination uses `--after` and `--limit`; `task list`, `var list`
-and checkpoint pages use `--cursor`. `--data-dir`, `--json`,
+`digest`. Pagination uses `--after` and `--limit`; cursor-based pages use
+`--cursor`. `--data-dir`, `--json`,
 `--generation`, and `--project` keep one spelling across command families.
 For one compatibility release, the former pagination flags remain aliases:
 `events --since`, `discover --cursor`, `history --cursor`,
@@ -3982,9 +3970,6 @@ swarm settings read
 swarm settings save FILE [--dry-run]
 swarm settings claude-cmd PROFILE (--cmd PATH|--latest)
 swarm worktree remove AGENT [--generation N]
-swarm checkpoint restore --agent A --generation N --checkpoint-ref REF --workspace PATH
-swarm checkpoint list --agent A --generation N [--limit N] [--cursor JSON]
-swarm checkpoint get --agent A --generation N --checkpoint-ref REF --oid OID [--limit N] [--cursor JSON]
 swarm binding list --agent A --generation N [--limit N] [--cursor CURSOR]
 swarm binding get --agent A --generation N --task-command ID [--section NAME] [--revision OID --content-digest SHA256 --offset N]
 swarm ls | show A | watch [A|SELECTOR] [--after SEQ] | top

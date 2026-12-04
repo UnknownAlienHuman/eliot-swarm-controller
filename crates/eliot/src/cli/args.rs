@@ -182,8 +182,6 @@ pub(crate) enum CliCommand {
     Usage(UsageArgs),
     /// Run local Git operations through the daemon.
     Git(GitArgs),
-    /// Restore a retained private work-truth checkpoint.
-    Checkpoint(CheckpointArgs),
     /// Read Git task records bound to an Agent generation.
     Binding(BindingArgs),
     /// Create, edit or read durable Task definitions.
@@ -959,12 +957,6 @@ pub(crate) struct GitArgs {
 }
 
 #[derive(Args)]
-pub(crate) struct CheckpointArgs {
-    #[command(subcommand)]
-    pub(crate) command: CheckpointCommand,
-}
-
-#[derive(Args)]
 pub(crate) struct BindingArgs {
     #[command(subcommand)]
     pub(crate) command: BindingCommand,
@@ -1163,7 +1155,7 @@ pub(crate) enum TaskCommand {
         #[arg(long)]
         after: Option<String>,
     },
-    /// Read one Task section at an optional revision and byte offset.
+    /// Read one Task section, or `detail` for retained Attempt, turn and Stop WIP receipts.
     Get {
         #[arg(long)]
         task_id: String,
@@ -1207,49 +1199,6 @@ pub(crate) enum BindingCommand {
         content_digest: Option<String>,
         #[arg(long)]
         offset: Option<usize>,
-    },
-}
-
-#[derive(Subcommand)]
-pub(crate) enum CheckpointCommand {
-    /// Page the retained Git checkpoints for an Agent generation.
-    List {
-        #[arg(long)]
-        agent: String,
-        #[arg(long)]
-        generation: i64,
-        #[arg(long, default_value_t = 50)]
-        limit: usize,
-        /// JSON cursor returned as next by the preceding page.
-        #[arg(long)]
-        cursor: Option<String>,
-    },
-    /// Read metadata for one retained checkpoint at its exact Git object ID.
-    Get {
-        #[arg(long)]
-        agent: String,
-        #[arg(long)]
-        generation: i64,
-        #[arg(long)]
-        checkpoint_ref: String,
-        #[arg(long)]
-        oid: String,
-        #[arg(long, default_value_t = 50)]
-        limit: usize,
-        /// JSON cursor returned as next by the preceding page.
-        #[arg(long)]
-        cursor: Option<String>,
-    },
-    /// Restore staged and unstaged layers into a clean worktree at the captured HEAD.
-    Restore {
-        #[arg(long, value_name = "AGENT")]
-        agent: String,
-        #[arg(long, value_name = "GENERATION", value_parser = clap::value_parser!(i64).range(0..))]
-        generation: i64,
-        #[arg(long = "checkpoint-ref", value_name = "REF")]
-        checkpoint_ref: String,
-        #[arg(long, value_name = "PATH")]
-        workspace: String,
     },
 }
 

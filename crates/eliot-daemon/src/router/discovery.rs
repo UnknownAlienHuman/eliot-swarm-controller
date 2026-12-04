@@ -218,9 +218,6 @@ impl Router {
             "owner.inbox" => &["swarm inbox"],
             "owner.inbox.aged" => &["swarm inbox --aged"],
             "auth.login" => &["swarm auth login"],
-            "checkpoint.restore" => &["swarm checkpoint restore"],
-            "checkpoint.list" => &["swarm checkpoint list"],
-            "checkpoint.get" => &["swarm checkpoint get"],
             "binding.list" => &["swarm binding list"],
             "binding.get" => &["swarm binding get"],
             "task.done" => &["swarm task done"],
@@ -624,9 +621,6 @@ fn method_limits(name: &str) -> &'static str {
     match name {
         "owner.inbox" | "owner.inbox.aged" => {
             "Owner only. Page at most 100 current items. Continue with next, when present."
-        }
-        "checkpoint.restore" => {
-            "Owner only. Restore only the exact retained Agent-generation checkpoint into a clean worktree at the checkpoint's original HEAD and Git common directory. Refuses an active Agent workspace, dirty target, secret path/content, changed HEAD or repository mismatch."
         }
         "owner.decide" => {
             "Owner only. Use the displayed kind, subject and revision with an offered choice, recommended, or snooze. Arguments fill only the chosen action's input fields."

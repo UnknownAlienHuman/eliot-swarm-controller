@@ -430,7 +430,7 @@ Summary work log собирается из уже полученных данн�
 
 Command показывает имя/команду, рабочую папку, состояние и exit code, если он известен. Output — раскрываемый, selectable, с Copy. Длинный вывод ограничен текущим контрактом: `Output truncated`, а не незаметно пропавший конец.
 
-Tool step показывает понятное имя, затем аргументы и результат по раскрытию; raw JSON не занимает основную ленту. File edit ведёт в diff. Worker step ведёт к конкретному worker. Mail, Goal, checkpoint и handoff представлены короткими событиями со ссылкой на соответствующий раздел Details.
+Tool step показывает понятное имя, затем аргументы и результат по раскрытию; raw JSON не занимает основную ленту. File edit ведёт в diff. Worker step ведёт к конкретному worker. Mail, Goal и handoff представлены короткими событиями со ссылкой на соответствующий раздел Details.
 
 Streaming меняет существующий блок по стабильному ключу. Появление нового token не пересоздаёт всё дерево ответа, не сбрасывает выделение и не закрывает раскрытые шаги. При копировании результатом является текст выбранного блока, а не обрезанная визуальная строка.
 
@@ -550,7 +550,7 @@ Scoped tree показывает manager, children и наблюдаемые nat
 | Summary | Project, workspace, branch, profile/model, state, started/last activity; Copy paths/IDs отдельно. |
 | Task | Доступный prompt/brief preview и связанные данные: newest task record прогона через `binding.list`, затем его `manifest` и первая страница `task.md` на той же Git revision; coverage из manifest. Browser всех records и `source:N` не построен; не подменять Task record реконструкцией из transcript. [C31], [C32], [C41] |
 | Goal | Текущие Goal get/set/status UI; шапка и диалог Goal показывают default objective (A11, `default_goal_objective`), шапка, Resolve card и Inbox — audit cycles (A10, `audit_history`); task card after compaction (A12) остаётся требованием roadmap. [C36], [C37] |
-| Work | Git base/head, worktree ownership, claims и интеграция. Последний checkpoint прогона и их число — `checkpoint.list`, затем `checkpoint.get` по его exact ref/OID; claims — `claim.list`. [C33], [C34] |
+| Work | Git base/head, worktree ownership, claims и интеграция. Claims — `claim.list`. |
 | Mail | Read-only просмотр адресованной агенту координации и доставки; явная Send note/Broadcast action. Просмотр владельцем не подтверждает чтение от имени агента. |
 | What went wrong | Последние релевантные failure/refusal/unknown facts, recovery action и Copy details. Один и тот же сбой не размножается в три красных карточки. |
 | Activity & resources | Native process/CPU/RAM/counters с timestamp и coverage; раскрываются и обновляются только когда нужны. |
@@ -558,7 +558,7 @@ Scoped tree показывает manager, children и наблюдаемые nat
 | Heavy work / coordination | Только существующие применимые grants/limits/claims. Инфраструктурная переменная не превращается в editable настройку без owning API. |
 | Technical | Agent ID, generation, session/profile/correlation identifiers, источники и timestamps; Copy diagnostic details без секретов. |
 
-Backend и CLI поддерживают `checkpoint.list`, `checkpoint.get` и guarded `checkpoint.restore`. Details › Work читает list/get по exact Agent/generation и pinned checkpoint reference/OID из этих API; desktop restore flow пока не подключён, restore выполняет `swarm checkpoint restore`. `var.list` пагинирует ключи и версии одной читаемой области; общий браузер всех shared variables в Details не строится. [R5], [R6], [C11], [C33], [C34]
+Task detail читает историю Attempt, квитанции источника и ходов, а также свидетельство WIP-коммита при остановке из того же committed `task.get`. `var.list` пагинирует ключи и версии одной читаемой области. [R5], [R6]
 
 ### 11.4. Terminal
 
@@ -779,7 +779,6 @@ Native ContentDialog используется для короткого реше
 | Hand off / Switch | Source, destination model/profile, transfer brief/message choices, workspace; затем progress/readback. |
 | Reparent | Действительный parent, кандидат и последствия иерархии; отказ при неподходящем состоянии/цикле. |
 | Goal | Текст цели, реальный check, budget/round limits в исходных единицах; Save/Pause/Resume/Clear по allowed actions. |
-| Restore checkpoint | Полученный checkpoint, exact target head/workspace и backend preconditions; не произвольный Git reset. |
 | Stop/Delete/Cleanup | Конкретный объект/scope и действительные последствия; primary action не default Enter. |
 | Config conflict | Что изменилось, сохранить локальный draft/Copy, Reload current; не молчаливый overwrite. |
 
@@ -940,7 +939,6 @@ Display names, favorites/recent и имеющиеся preferences использ
 | Native subagents | Observe-only evidence для поддерживаемых harness | Отдельный тип строки, без недоступных Agent controls. |
 | Goals | Backend, Goal dialog/status, Goal новой задачи, default objective и audit history (A10, A11); task card after compaction (A12) — roadmap work | Не считать A12 реализованным по наличию Goal UI; сохранять актуальные actions/status без выдуманной истории. [C36], [C37] |
 | Task record browser | Backend `binding.list`/`binding.get`; Details › Task читает newest record прогона (manifest и первая страница `task.md` на одной revision); browser всех records не построен | Подключать только pinned, bounded reader с manifest/source coverage; не восстанавливать записи из ленты. [C31], [C32], [C41] |
-| Checkpoints | Backend/CLI `checkpoint.list/get/restore` реализованы; Details › Work читает list и get последнего checkpoint по exact ref/OID; desktop restore не подключён | Подключить guarded restore в desktop; до этого не обещать restore в UI. [C33], [C34], [C41] |
 | Mail | Backend queue/read/delivery/ack и client helpers | Details/team communication; owner просмотр не agent ack. Отдельный mail client не требуется. |
 | Claims | `claim.set/list/release` есть; Details › Work показывает claims Agent через `claim.list` | Read-only coordination view по API при необходимости; Git attribution и claims подписывать отдельно. |
 | Shared variables | `var.get/set`; `var.list` — ключи и версии одной области | По известному key в technical/automation context; общий browser не обещать. |
@@ -993,7 +991,7 @@ WinUI Gallery snapshot использует `2.6.6-experimental` в `standalone.
 
 ### 22.4. Текущая база и оставшиеся UI gaps
 
-Текущий Fluent desktop уже использует `TextBlock::font_family`, ScrollView metrics/requests и native Flyout/MenuFlyout bridge в `views.rs`, `flyout.rs` и `menu_ui.rs`; предмет оставшейся проверки — реальные Windows focus, scroll, accessibility и deployment scenarios. §21 остаётся единственной картой продуктовых UI gaps: различать готовый backend contract и отсутствующий desktop caller, например для task/checkpoint reads и `agent.diff`. Не создавать задачи на миграцию отсутствующих Material modules/resources и не объявлять roadmap Goal increment A12 реализованным по наличию Goal UI. [C29], [C35], [C39]
+Текущий Fluent desktop уже использует `TextBlock::font_family`, ScrollView metrics/requests и native Flyout/MenuFlyout bridge в `views.rs`, `flyout.rs` и `menu_ui.rs`; предмет оставшейся проверки — реальные Windows focus, scroll, accessibility и deployment scenarios. §21 остаётся единственной картой продуктовых UI gaps: различать готовый backend contract и отсутствующий desktop caller, например для `agent.diff`. Не создавать задачи на миграцию отсутствующих Material modules/resources и не объявлять roadmap Goal increment A12 реализованным по наличию Goal UI. [C29], [C35], [C39]
 
 ### 22.5. Legacy theme values
 

@@ -14,8 +14,8 @@
 //! Agents and Details ride the Monitor's refresh chain, which follows
 //! `events.wait` on their Agents' fleet events as the Agents page does and
 //! waits while the window is minimized; Details › Task reads the run's Git
-//! task record (`binding.list`, `binding.get`) and Details › Work its checkpoints
-//! and claims (`checkpoint.list`, `checkpoint.get`, `claim.list`) while
+//! task record (`binding.list`, `binding.get`) and Details › Work its claims
+//! (`claim.list`) while
 //! their section is open, once per Agent run and on Refresh.
 
 use std::collections::HashSet;
@@ -24,9 +24,9 @@ use std::sync::Arc;
 use eliot_core::api::{
     AgentDiffRequest, AgentDiffResponse, AgentGitResponse, AgentPatchDigestResponse,
     AgentProcessesResponse, AgentStatsResponse, BindingGetRequest, BindingListItem,
-    CheckpointGetResponse, CheckpointListResponse, ClaimListResponse, GitDiffFile, GitDiffSource,
-    GitIntegrateOutcome, GitIntegrateStatus, GitView, MAX_DIFF_TEXT_BYTES, MAX_DIFF_TEXT_FILES,
-    MAX_DIFF_TEXT_HUNKS, ObservationView, TaskSnapshotManifest,
+    ClaimListResponse, GitDiffFile, GitDiffSource, GitIntegrateOutcome, GitIntegrateStatus,
+    GitView, MAX_DIFF_TEXT_BYTES, MAX_DIFF_TEXT_FILES, MAX_DIFF_TEXT_HUNKS, ObservationView,
+    TaskSnapshotManifest,
 };
 
 use super::*;
@@ -284,18 +284,11 @@ pub(super) struct TaskRecordRead {
     pub(super) text: Option<Result<(String, bool), String>>,
 }
 
-/// Details › Work's reads of one Agent run (§11.3): its newest retained
-/// checkpoints, the newest one's manifest metadata at its exact ref and
-/// object ID, and its claims.
+/// Details › Work's read of one Agent's active claims.
 #[derive(Clone, Debug)]
 pub(super) struct WorkRecord {
-    pub(super) checkpoints: Result<CheckpointListResponse, String>,
-    pub(super) newest: Option<Result<CheckpointGetResponse, String>>,
     pub(super) claims: Result<ClaimListResponse, String>,
 }
-
-/// The checkpoints one Work read lists: the generation keeps its newest 20.
-pub(super) const CHECKPOINT_ROWS: usize = 20;
 
 /// One Details section's own read, bound to the Agent run (Agent and
 /// generation) it is of. It reads while its section is open and Details
@@ -834,7 +827,7 @@ impl DesktopApp {
                 if cancel.is_cancelled() {
                     return Message::Pane(PaneMsg::WorkRecordLoaded(epoch, None));
                 }
-                let read = client::block_on(work_record(&data_dir, &run.0, run.1));
+                let read = client::block_on(work_record(&data_dir, &run.0));
                 Message::Pane(PaneMsg::WorkRecordLoaded(epoch, Some(Box::new(read))))
             }));
         }
@@ -2546,28 +2539,12 @@ async fn task_record(data_dir: &Path, agent: &str, generation: i64) -> Result<Ta
     })
 }
 
-/// Read one Agent run's Git work records (§11.3 Work): its newest retained
-/// checkpoints, the newest one's manifest metadata at its exact ref and
-/// object ID, and its claims, each with its own failure.
-async fn work_record(data_dir: &Path, agent: &str, generation: i64) -> Result<WorkRecord, String> {
-    let (checkpoints, claims) = futures_util::future::join(
-        client::checkpoint_list(data_dir, agent, generation, CHECKPOINT_ROWS),
-        client::claim_list(data_dir, agent),
-    )
-    .await;
-    let checkpoints = checkpoints.map_err(|error| error.user_message());
-    let newest = match checkpoints.as_ref().map(|list| list.entries.first()) {
-        Ok(Some(entry)) => Some(
-            client::checkpoint_get(data_dir, agent, generation, entry)
-                .await
-                .map_err(|error| error.user_message()),
-        ),
-        _ => None,
-    };
+/// Read one Agent's active claims for Details › Work.
+async fn work_record(data_dir: &Path, agent: &str) -> Result<WorkRecord, String> {
     Ok(WorkRecord {
-        checkpoints,
-        newest,
-        claims: claims.map_err(|error| error.user_message()),
+        claims: client::claim_list(data_dir, agent)
+            .await
+            .map_err(|error| error.user_message()),
     })
 }
 

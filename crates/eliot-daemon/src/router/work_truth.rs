@@ -2,13 +2,10 @@
 //! moves work to a successor when its session can no longer continue it.
 use super::routing::HandoffRoute;
 use super::*;
-use crate::work_truth::{self, CheckpointRequest, TaskRecord, TaskSource};
+use crate::work_truth::{self, TaskRecord, TaskSource};
 use eliot_core::ErrorCode;
-use eliot_core::api::{GitCheckpointState, HandoffReason};
-use eliot_store::{
-    AutomaticHandoff, BriefFacts, GitCheckpointInput, GitCheckpointIntent,
-    GitCheckpointReservation, JournalTurn, TaskInputs, TaskInstruction,
-};
+use eliot_core::api::HandoffReason;
+use eliot_store::{AutomaticHandoff, BriefFacts, JournalTurn, TaskInputs, TaskInstruction};
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
@@ -22,9 +19,6 @@ const MAX_TASK_SOURCE_BYTES: u64 = 256 * 1024;
 /// A task text this short is a pointer: the file it names is the task.
 const MAX_POINTER_TASK_BYTES: usize = 512;
 const HANDOFF_BATCH: usize = 16;
-const DEFERRED_CHECKPOINT_BATCH: usize = 256;
-/// A turn this old with uncommitted files gets a reminder while it still runs.
-const UNCOMMITTED_REMINDER_MS: i64 = 10 * 60 * 1_000;
 
 pub(crate) async fn run_work_truth(
     router: Router,
@@ -57,9 +51,7 @@ pub(crate) async fn run_work_truth(
                     return Ok(());
                 }
                 if let Err(error) = router.record_work_fact(&event).await {
-                    if error.code == ErrorCode::CheckpointOutcomeUnrecorded {
-                        // Keep the already handled prefix without crossing
-                        // the turn whose checkpoint outcome could not commit.
+                    if event.kind == "turn.completed" && event.source == "stream" {
                         router
                             .inner
                             .store
@@ -371,413 +363,48 @@ impl Router {
                 self.ensure_work_task(agent, generation, task_command.as_deref())
                     .await
             }
-            ("turn.completed", "stream") => {
-                let turn = event.data["turn_id"].as_str().map(str::to_owned);
-                let checkpoint = self
-                    .checkpoint_work_inner(agent, generation, "turn_end", turn, None, Some(event))
-                    .await?;
-                if let Some(input) =
-                    checkpoint.filter(|input| input.state == GitCheckpointState::Snapshot)
-                {
-                    self.remind_uncommitted(event, input.paths.len()).await?;
-                }
-                Ok(())
-            }
-            ("git.changed", "git") => {
-                let dirty = event.data["dirty"].as_array().map_or(0, Vec::len);
-                if dirty == 0 {
-                    return Ok(());
-                }
-                let turn = {
-                    let store = self.inner.store.lock().await;
-                    let active = store
-                        .get_agent(agent)?
-                        .filter(|row| row.generation == generation && records_work(row))
-                        .and_then(|row| row.active_turn);
-                    match active {
-                        Some(turn) => store
-                            .get_turn(agent, generation, &turn)?
-                            .filter(|record| {
-                                record.started_at.is_some_and(|started| {
-                                    started + UNCOMMITTED_REMINDER_MS <= event.ts
-                                })
-                            })
-                            .map(|_| turn),
-                        None => None,
-                    }
-                };
-                let Some(turn) = turn else {
-                    return Ok(());
-                };
-                let due = self
-                    .inner
-                    .store
-                    .lock()
-                    .await
-                    .git_checkpoint_basis(agent, generation)?
-                    .updated_at
-                    .is_none_or(|at| at + UNCOMMITTED_REMINDER_MS <= event.ts);
-                if due {
-                    self.checkpoint_work(agent, generation, "long_turn", Some(turn.clone()))
-                        .await?;
-                }
-                let mut captured = event.clone();
-                captured.data["turn_id"] = json!(turn);
-                self.remind_uncommitted(&captured, dirty).await
-            }
-            ("session.ended", "stream") | ("agent.lost", _) => {
-                self.checkpoint_ended_session(agent, generation).await
-            }
+            ("turn.completed", "stream") => self.record_completed_turn(agent, generation).await,
             _ => Ok(()),
         }
     }
 
-    /// The final checkpoint of a session runs only after its whole process
-    /// tree is proven gone. Until then a harness child may still be writing.
-    async fn checkpoint_ended_session(&self, agent: &str, generation: i64) -> Result<()> {
-        let proven = self
-            .inner
-            .store
-            .lock()
-            .await
-            .session_exit_proven(agent, generation)?;
-        self.inner
-            .store
-            .lock()
-            .await
-            .defer_session_checkpoint(agent, generation, now_ms())?;
-        if proven
-            && self
-                .checkpoint_work(agent, generation, "session_end", None)
-                .await?
-                .is_none()
-        {
-            self.inner
-                .store
-                .lock()
-                .await
-                .clear_session_checkpoint(agent, generation)?;
-        }
-        Ok(())
-    }
-
-    /// Take each deferred final checkpoint whose exit proof has arrived.
-    pub(crate) async fn finish_session_checkpoints(&self) -> Result<()> {
-        let pending = self
-            .inner
-            .store
-            .lock()
-            .await
-            .deferred_session_checkpoints(DEFERRED_CHECKPOINT_BATCH)?;
-        for (agent, generation) in pending {
-            let (current, proven) = {
-                let store = self.inner.store.lock().await;
-                (
-                    store.get_agent(&agent)?.map(|row| row.generation),
-                    store.session_exit_proven(&agent, generation)?,
-                )
-            };
-            if current != Some(generation) {
-                // A newer generation owns the worktree and its checkpoints.
-                self.inner
-                    .store
-                    .lock()
-                    .await
-                    .clear_session_checkpoint(&agent, generation)?;
-            } else if proven
-                && self
-                    .checkpoint_work(&agent, generation, "session_end", None)
-                    .await?
-                    .is_none()
-            {
-                self.inner
-                    .store
-                    .lock()
-                    .await
-                    .clear_session_checkpoint(&agent, generation)?;
-            }
-        }
-        Ok(())
-    }
-
-    /// One reminder per turn. The daemon's checkpoint protects the files; only
-    /// the Agent's own commits carry them to review and merge.
-    async fn remind_uncommitted(&self, event: &Event, files: usize) -> Result<()> {
-        let text = format!(
-            "{files} uncommitted file(s) in this worktree. Swarm saved a private checkpoint, but only your commits reach review and merge. Commit on this branch at your next meaningful checkpoint."
-        );
-        self.queue_fact_note_with_id(event, "uncommitted_work", &text, None)
-            .await
-    }
-
-    /// Record the worktree now. Unchanged work writes no Git object.
-    pub(super) async fn checkpoint_work(
-        &self,
-        agent: &str,
-        generation: i64,
-        trigger: &'static str,
-        turn_id: Option<String>,
-    ) -> Result<Option<GitCheckpointInput>> {
-        self.checkpoint_work_in_lane(agent, generation, trigger, turn_id, None)
-            .await
-    }
-
-    pub(super) async fn checkpoint_work_in_lane(
-        &self,
-        agent: &str,
-        generation: i64,
-        trigger: &'static str,
-        turn_id: Option<String>,
-        removal_command: Option<&str>,
-    ) -> Result<Option<GitCheckpointInput>> {
-        self.checkpoint_work_inner(agent, generation, trigger, turn_id, removal_command, None)
-            .await
-    }
-
-    async fn checkpoint_work_inner(
-        &self,
-        agent: &str,
-        generation: i64,
-        trigger: &'static str,
-        turn_id: Option<String>,
-        removal_command: Option<&str>,
-        completion: Option<&Event>,
-    ) -> Result<Option<GitCheckpointInput>> {
-        let (row, initial_basis) = {
+    async fn record_completed_turn(&self, agent: &str, generation: i64) -> Result<()> {
+        let (row, task_ref, turns) = {
             let store = self.inner.store.lock().await;
-            let row = store.get_agent(agent).map_err(|error| {
-                if completion.is_some() {
-                    error.with_code(ErrorCode::CheckpointOutcomeUnrecorded)
-                } else {
-                    error
-                }
-            })?;
-            let Some(row) = row.filter(|row| row.generation == generation && records_work(row))
+            let Some(row) = store
+                .get_agent(agent)?
+                .filter(|row| row.generation == generation && records_work(row))
             else {
-                return Ok(None);
+                return Ok(());
             };
-            let basis = completion
-                .map(|_| store.git_checkpoint_basis(agent, generation))
-                .transpose()
-                .map_err(|error| error.with_code(ErrorCode::CheckpointOutcomeUnrecorded))?;
-            (row, basis)
-        };
-        let workspace = row.workspace.clone().unwrap_or_default();
-        if row.branch.is_none() && work_truth::current_branch(&workspace).await.is_none() {
-            return Ok(None);
-        }
-        let limits = crate::config::load_daemon_config(&self.inner.data_root)
-            .unwrap_or_default()
-            .checkpoint_limits();
-        let preparation = async {
-            let (_, common_dir) = crate::workspace_git::WorkspaceGit::new()?
-                .repository_identity(&workspace)
-                .await?;
-            let mut intent = GitCheckpointIntent {
-                common_dir,
-                agent: agent.to_owned(),
-                generation,
-                workspace: workspace.clone(),
-                input: GitCheckpointInput::failed(
-                    trigger,
-                    turn_id.clone(),
-                    "checkpoint capture was interrupted before the exact byte count was recorded"
-                        .to_owned(),
-                ),
+            let Some(task_ref) = store.work_task_ref(agent, generation)? else {
+                return Ok(());
             };
-            let mut progress = self.inner.progress.subscribe();
-            let basis = tokio::time::timeout(Duration::from_secs(10), async {
-                loop {
-                    {
-                        let mut store = self.inner.store.lock().await;
-                        if store.get_agent(agent)?.is_none_or(|current| {
-                            current.generation != generation
-                                || current.workspace.as_deref() != Some(workspace.as_str())
-                        }) {
-                            return Ok::<_, Error>(None);
-                        }
-                        let basis = store.git_checkpoint_basis(agent, generation)?;
-                        intent.input.task_ref = store.work_task_ref(agent, generation)?;
-                        intent.input.captured_bytes = limits
-                            .generation_bytes
-                            .saturating_sub(basis.captured_bytes)
-                            .min(limits.total_bytes);
-                        match store.reserve_git_checkpoint(&intent, removal_command)? {
-                            GitCheckpointReservation::Reserved => return Ok(Some(basis)),
-                            GitCheckpointReservation::Skipped => return Ok(None),
-                            GitCheckpointReservation::Deferred => {}
-                        }
-                    }
-                    progress.changed().await.map_err(|_| {
-                        Error::new(
-                            ErrorCode::Unavailable,
-                            "checkpoint repository write lane closed",
-                        )
-                    })?;
-                }
-            })
-            .await
-            .map_err(|_| {
-                Error::new(
-                    ErrorCode::RepositoryBusy,
-                    "checkpoint repository write lane is busy",
-                )
-            })??;
-            Ok::<_, Error>(basis.map(|basis| (basis, intent)))
-        }
-        .await;
-        let (basis, intent) = match preparation {
-            Ok(Some(prepared)) => prepared,
-            Ok(None) => return Ok(None),
-            Err(error) => {
-                let (Some(completion), Some(initial_basis)) = (completion, initial_basis) else {
-                    return Err(error);
-                };
-                let mut failure = error.sanitized(&self.secret_policy_snapshot());
-                failure.message = eliot_core::bound_chars(&failure.message, 1024).into();
-                let mut store = self.inner.store.lock().await;
-                let events = store
-                    .record_unreserved_turn_checkpoint_failure(
-                        completion,
-                        &workspace,
-                        &initial_basis,
-                        &failure,
-                        now_ms(),
-                    )
-                    .map_err(|error| error.with_code(ErrorCode::CheckpointOutcomeUnrecorded))?;
-                self.publish_locked(&events);
-                return Ok(None);
-            }
+            let turns = store.journal_turns(agent, generation, JOURNAL_BATCH)?;
+            (row, task_ref, turns)
         };
-        let first = basis.fingerprint.is_none();
-        let mut input = work_truth::checkpoint(CheckpointRequest {
-            data_root: &self.inner.data_root,
-            workspace: &workspace,
-            agent,
-            generation,
-            label: now_ms(),
-            trigger,
-            turn_id,
-            previous: basis.fingerprint,
-            previous_snapshot: basis.snapshot,
-            generation_used: basis.captured_bytes,
-            limits,
-            policy: self.secret_policy_snapshot(),
-        })
-        .await;
-        input.task_ref = intent.input.task_ref;
-        self.inner
-            .store
-            .lock()
-            .await
-            .stage_git_checkpoint(agent, generation, &input)?;
-        if let (Some(reference), Some(oid)) = (&input.checkpoint_ref, &input.oid) {
-            let root = crate::work_truth_repo::existing(&self.inner.data_root).await?;
-            work_truth::publish_checkpoint(&root, reference, oid).await?;
-            self.reconcile_checkpoint_ref(agent, generation, &mut input)
-                .await?;
-        }
-        // A turn that changed nothing adds nothing to Git. Its report joins
-        // the journal with the next change or when the session ends.
-        let changed = match input.state {
-            GitCheckpointState::Snapshot => true,
-            GitCheckpointState::Clean => !first || input.head != row.base_oid,
-            GitCheckpointState::Unchanged | GitCheckpointState::Failed => false,
-        };
-        if changed || trigger != "turn_end" {
-            let (task, turns) = {
-                let store = self.inner.store.lock().await;
-                (
-                    store.work_task_ref(agent, generation)?,
-                    store.journal_turns(agent, generation, JOURNAL_BATCH)?,
-                )
-            };
-            if let (Some(task), false) = (task, turns.is_empty()) {
-                let policy = self.secret_policy_snapshot();
-                let entries = journal_entries(&row, &turns, &policy);
-                if work_truth::append_journal(&self.inner.data_root, &workspace, &task, &entries)
-                    .await
-                    .is_ok()
-                {
-                    input.journaled_through = turns.last().map(|turn| turn.completed_at);
-                }
-            }
-        }
-        let mut store = self.inner.store.lock().await;
-        let events = store.record_git_checkpoint(agent, generation, &input, now_ms())?;
-        self.publish_locked(&events);
-        self.signal_progress();
-        Ok(Some(input))
-    }
-
-    async fn reconcile_checkpoint_ref(
-        &self,
-        agent: &str,
-        generation: i64,
-        input: &mut GitCheckpointInput,
-    ) -> Result<()> {
-        if input.state != GitCheckpointState::Snapshot {
+        let Some(last) = turns.last() else {
             return Ok(());
-        }
-        let (Some(reference), Some(expected)) = (&input.checkpoint_ref, &input.oid) else {
-            return Err(Error::new(
-                ErrorCode::SourceIntegrity,
-                "checkpoint intent has no ref or OID",
-            ));
         };
-        let root = crate::work_truth_repo::existing(&self.inner.data_root).await?;
-        match work_truth::checkpoint_reference(&root, reference).await? {
-            Some(actual) if &actual == expected => {
-                let protected = self
-                    .inner
-                    .store
-                    .lock()
-                    .await
-                    .checkpoint_restore_refs(eliot_core::parse_agent_id(agent)?, generation)?;
-                if let Err(error) =
-                    work_truth::prune_checkpoints(&root, reference, &protected).await
-                {
-                    self.log_work_truth_error("daemon.checkpoint_prune_failed", &error);
-                }
-            }
-            Some(_) => {
-                return Err(Error::new(
-                    ErrorCode::SourceIntegrity,
-                    "checkpoint ref differs from its intent",
-                ));
-            }
-            None => {
-                input.state = GitCheckpointState::Failed;
-                input.fingerprint = None;
-                input.error = Some("checkpoint ref was not published".to_owned());
-                input.checkpoint_ref = None;
-                input.oid = None;
-            }
-        }
-        Ok(())
-    }
-
-    /// Run before accepting work. Reconcile the exact local ref, without
-    /// repeating a capture or ref publication from a previous daemon.
-    pub(crate) async fn recover_git_checkpoints(&self) -> Result<()> {
-        let intents = self.inner.store.lock().await.git_checkpoint_intents()?;
-        for GitCheckpointIntent {
+        let entries = journal_entries(&row, &turns, &self.secret_policy_snapshot());
+        work_truth::append_journal(
+            &self.inner.data_root,
+            row.workspace.as_deref().unwrap_or_default(),
+            &task_ref,
+            &entries,
+        )
+        .await?;
+        let advanced = self.inner.store.lock().await.advance_journaled_through(
             agent,
             generation,
-            mut input,
-            ..
-        } in intents
-        {
-            if let Err(error) = self
-                .reconcile_checkpoint_ref(&agent, generation, &mut input)
-                .await
-            {
-                self.log_work_truth_error("daemon.checkpoint_recovery_failed", &error);
-                continue;
-            }
-            let mut store = self.inner.store.lock().await;
-            let events = store.record_git_checkpoint(&agent, generation, &input, now_ms())?;
-            self.publish_locked(&events);
+            &task_ref,
+            last.completed_at,
+        )?;
+        if !advanced {
+            return Err(Error::new(
+                ErrorCode::StaleGeneration,
+                "Agent work-truth journal binding moved",
+            ));
         }
         Ok(())
     }
@@ -1029,29 +656,20 @@ impl Router {
             )
             .await?;
         }
-        // The post-STOP checkpoint can advance this retained reference. It
-        // cannot change or invalidate the frozen input.
-        let (recorded, base) = {
-            let store = self.inner.store.lock().await;
-            (
-                store
-                    .agent_work_truth(agent, source.generation)
-                    .ok()
-                    .flatten(),
-                store
-                    .worktree_branch_base(workspace)
-                    .ok()
-                    .flatten()
-                    .map(|(_, base)| base)
-                    .or_else(|| source.base_oid.clone()),
-            )
-        };
-        let checkpoint = recorded.and_then(|view| view.checkpoint);
+        let base = self
+            .inner
+            .store
+            .lock()
+            .await
+            .worktree_branch_base(workspace)
+            .ok()
+            .flatten()
+            .map(|(_, base)| base)
+            .or_else(|| source.base_oid.clone());
         match work_truth::handoff_facts(
             workspace,
             base.as_deref(),
             facts.task_ref.as_deref(),
-            checkpoint.as_ref(),
             &policy,
         )
         .await
@@ -1096,16 +714,6 @@ impl Router {
             &self.secret_policy_snapshot(),
             now_ms(),
         )
-    }
-
-    pub(super) async fn checkpoint_handoff_source(&self, source: &Agent) {
-        if records_work(source)
-            && let Err(error) = self
-                .checkpoint_work(&source.id, source.generation, "handoff", None)
-                .await
-        {
-            self.log_work_truth_error("daemon.handoff_checkpoint_failed", &error);
-        }
     }
 
     fn log_work_truth_error(&self, name: &str, error: &Error) {

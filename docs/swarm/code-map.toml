@@ -265,6 +265,7 @@ target = "task-controller.md"
 why = "The task_record pane loader consumes the desktop client list and section requests."
 src = "checked"
 edits = [
+  { stage = 12, what = "Retire checkpoint list and get loads when Task detail reads committed history. Preserve Agent claims and retained binding reads." },
   { stage = 2, what = "Read retained Agent work summaries via binding.list and binding.get with revision-coherent paging. Read durable Task sections separately using Task identity.", refs = ["apps/swarm-desktop/src/ui/pane_ui.rs:2499", "apps/swarm-desktop/src/ui/pane_ui.rs:2500", "apps/swarm-desktop/src/ui/pane_ui.rs:2521", "apps/swarm-desktop/src/ui/pane_ui.rs:2529"], symbols = ["task_record"] },
   { stage = 7, what = "Keep exact ref/OID checkpoint reads and guarded restore available until the Stage 12 turn-history replacement. Keep the current wire types with their API.", refs = ["apps/swarm-desktop/src/ui/pane_ui.rs:24", "apps/swarm-desktop/src/ui/pane_ui.rs:27", "apps/swarm-desktop/src/ui/pane_ui.rs:292"], symbols = ["eliot_core::api::CheckpointGetResponse", "eliot_core::api::CheckpointListResponse"] },
 ]
@@ -302,6 +303,7 @@ take = "client_call, client_call_typed, wait_command, wait_terminal, data_dir, C
 why = "макрос на 55 методов заменяется генерацией из реестра; desktop capability vocabulary и local native auth должны работать без регистрации/линковки plugin root"
 src = "checked"
 edits = [
+  { stage = 12, what = "Retire the legacy checkpoint client calls. Project notes and ordinary Agent binding reads retain their original API." },
   { stage = 1, what = "Read the compatible harness UI snapshot through eliot-client. Use pure Core reply validation and the shared bounded sibling transport for native auth.", symbols = ["harness_ui", "native_auth_helper"] },
   { stage = 2, what = "Keep binding.list and binding.get for retained Agent work over eliot-client. Add separate durable Task reads, admission and wait readback while retaining interactive launch and queue.", refs = ["apps/swarm-desktop/src/client.rs:1831", "apps/swarm-desktop/src/client.rs:1847", "apps/swarm-desktop/src/client.rs:1224", "apps/swarm-desktop/src/client.rs:1115"], symbols = ["binding_list", "binding_get", "launch_queue", "enqueue_launch"] },
   { stage = 7, what = "Wire the Fluent 24h/7d autonomy read to committed outcomes, holds and coverage through the existing bounded report.", refs = ["apps/swarm-desktop/src/client.rs:886-887"], symbols = ["eliot_core::api::AutonomyRequest", "eliot_core::api::AutonomyResponse"] },
@@ -825,12 +827,10 @@ src = "checked"
 
 [[entry]]
 path = "crates/eliot-core/src/api/checkpoint.rs"
-fate = "keep"
-stage = 7
-why = "The guarded restore and exact ref/OID readers share these wire types. Replace them with their callers when the Stage 12 turn history is available."
+fate = "delete"
+stage = 12
+why = "Retire the checkpoint list, exact get and guarded restore wire types with their callers after Task detail supplies the retained history."
 src = "checked"
-take = "Checkpoint list, exact get and guarded restore."
-target = "cli-mcp.md"
 
 [[entry]]
 path = "crates/eliot-core/src/api/handoff.rs"
@@ -2427,6 +2427,15 @@ edits = [
 ]
 
 [[entry]]
+path = "crates/eliot-daemon/src/router/legacy_reset_settlement.rs"
+fate = "keep"
+stage = 12
+target = "operations.md"
+take = "Settle prior-version reset intents under their original Workspace fence using the retained writer identity."
+why = "Upgrade and rollback can expose outstanding reset rows. Keep custody readback and the fenced Owner Inbox release for those rows."
+src = "checked"
+
+[[entry]]
 path = "crates/eliot-daemon/src/router/child_run.rs"
 fate = "rewrite"
 stage = 7
@@ -3160,6 +3169,7 @@ take = "Separate durable task.list/task.get from legacy binding.list/binding.get
 why = "Binding handlers authorize retained Agent work and read the Store work-record index or pinned Git sections."
 src = "checked"
 edits = [
+  { stage = 12, what = "Extend committed Task detail with retained Attempt history and exact Stop WIP receipts." },
   { stage = 11, what = "Feed the verified provider OID and original import outcome into the same Candidate and secret scan path as local work. Keep the existing checking and review gates.", refs = ["crates/eliot-daemon/src/router/task_records.rs:728", "crates/eliot-daemon/src/router/task_records.rs:942"], symbols = ["drive_task_result", "ensure_task_secret_scan"] },
   { stage = 4, what = "Verify and run required checks on the frozen base for no-change submissions. Route authenticated Verdicts through the shared Store settlement.", symbols = ["observe_task_done", "drive_task_check", "task_verdict"] },
   { stage = 3, what = "Read the current budget and publish an Owner approval after its control journal is durable.", symbols = ["task_budget_get", "task_budget_approve"] },
@@ -4814,6 +4824,7 @@ target = "store.md"
 why = "Router work_truth currently selects and records Agent work_task_bindings. The work_truth/task_records submodule reads those bindings."
 src = "checked"
 edits = [
+  { stage = 12, what = "Retire checkpoint capture APIs. Preserve registered refs and the original Workspace fence and settlement receipt for prior-version resets." },
   { stage = 4, what = "Use the Task Store owner for folder definition admission. Retain ordinary Agent bindings and exact handoff/checkpoint custody. The router work-truth path and its handoff callers still use the Agent binding.", refs = ["crates/eliot-store/src/work_truth.rs:1355", "crates/eliot-store/src/work_truth.rs:1386", "crates/eliot-store/src/work_truth.rs:1399", "crates/eliot-store/src/work_truth.rs:1467"], symbols = ["HandoffTaskBinding"] },
   { stage = 7, what = "Keep exact ref/OID checkpoint reads and guarded restore available until the Stage 12 turn-history replacement. Keep the current wire types with their API.", refs = ["crates/eliot-store/src/work_truth.rs:12"], symbols = ["eliot_core::api::CheckpointRestoreRequest", "eliot_core::api::CheckpointRestoreResponse"] },
 ]
@@ -4883,7 +4894,17 @@ target = "cli-mcp.md"
 take = "ручные Request-литералы заменяются вызовом реестра METHODS; CLI-грамматика, обработчики и рендеры остаются ручными (backlog, этап 1; S1-03)"
 why = "операция описана 4-5 раз вручную (reuse-map)"
 src = "checked"
-edits = [{ stage = 1, what = "Add the hidden native-auth-helper subcommand with required --stdio.", symbols = ["CliCommand::NativeAuthHelper"] }, { stage = 2, what = "Keep Agent-generation selectors under swarm binding. Add a separate grammar for durable Task reads and route Task mutations through their authorized registry entries.", refs = ["crates/eliot/src/cli/args.rs:891", "crates/eliot/src/cli/args.rs:182"], symbols = ["BindingCommand"] }, { stage = 2, what = "Add the Owner qualification read and mutation to the routes command.", symbols = ["RoutesCommand"] }]
+edits = [
+  { stage = 1, what = "Add the hidden native-auth-helper subcommand with required --stdio.", symbols = ["CliCommand::NativeAuthHelper"] }, { stage = 2, what = "Keep Agent-generation selectors under swarm binding. Add a separate grammar for durable Task reads and route Task mutations through their authorized registry entries.", refs = ["crates/eliot/src/cli/args.rs:891", "crates/eliot/src/cli/args.rs:182"], symbols = ["BindingCommand"] }, { stage = 2, what = "Add the Owner qualification read and mutation to the routes command.", symbols = ["RoutesCommand"] },
+  { stage = 12, what = "Retire the checkpoint command grammar after Task detail supplies retained history." },
+]
+
+[[entry]]
+path = "crates/eliot/src/cli/checkpoint.rs"
+fate = "delete"
+stage = 12
+why = "Replace the CLI checkpoint reads and restore command with Task detail history and existing recovery."
+src = "checked"
 
 [[entry]]
 path = "crates/eliot/src/cli/render.rs"
@@ -5779,6 +5800,7 @@ take = "UI и вид остаются; импорты eliot_daemon и eliot за
 why = "десктоп линкует демон и крейт eliot; импорты остаются исключениями ratchet.toml до этапа 1 (backlog.md, строка 30)"
 src = "migration"
 edits = [
+  { stage = 12, what = "Retire checkpoint display and preserve independent Agent Git and claim readback." },
   { stage = 7, what = "Wire the Fluent 24h/7d autonomy read to committed outcomes, holds and coverage through the existing bounded report.", refs = ["apps/swarm-desktop/src/ui/monitor_ui.rs:48"], symbols = ["eliot_core::api::AutonomyResponse"] },
   { stage = 7, what = "Read Task blockers from committed Stop, Hold and Gate evidence and preserve ordinary Agent diagnostics independently.", refs = ["apps/swarm-desktop/src/ui/monitor_ui.rs:40", "apps/swarm-desktop/src/ui/monitor_ui.rs:89"], symbols = ["eliot_core::api::SwarmLiveness"] },
   { stage = 7, what = "Remove growth-only readback and retain independent process and version facts.", refs = ["apps/swarm-desktop/src/ui/monitor_ui.rs:1848"] },
@@ -5795,6 +5817,7 @@ take = "типы и чистые функции ядра без изменени
 why = "чистое ядро без tokio, fs и процессов; отдельный крейт swarm-core не нужен"
 src = "reuse-map"
 edits = [
+  { stage = 12, what = "Retire the legacy timer module with its own cutover.", refs = ["crates/eliot-core/src/api.rs:72", "crates/eliot-core/src/api.rs:298"] },
   { stage = 12, what = "mod rule_edit (api.rs:56), mod rules (api.rs:57), mod script_edit (api.rs:58), mod scripts (api.rs:59), mod timers (api.rs:67) и pub use timers (api.rs:286) убираются на этапе 12 вместе с файлами" },
   { stage = 4, what = "Wire the folder Task timer receipt through the public typed registry/re-exports. Retain AssignmentGoal and Agent launch DTOs for the existing Agent drain path.", refs = ["crates/eliot-core/src/api.rs:169", "crates/eliot-core/src/api/discovery.rs:794", "crates/eliot-core/src/api/discovery.rs:970"], symbols = ["AssignmentGoal"] },
   { stage = 12, what = "mod rule_edit (api.rs:56), mod rules (api.rs:57), mod script_edit (api.rs:58), mod scripts (api.rs:59), mod timers (api.rs:67) и pub use timers (api.rs:286) убираются на этапе 12 вместе с файлами" },
@@ -6650,7 +6673,10 @@ src = "checked"
 target = "cli-mcp.md"
 take = "Open and refresh the exact Task through the committed detail read."
 why = "Read the committed Task in one Fluent detail route shared by the Project and Owner Inbox."
-edits = [{ stage = 7, what = "Render the committed Task-wide Gate with its subject evidence and decision state.", refs = ["apps/swarm-desktop/src/ui/task_ui.rs:328"], symbols = ["gate_panel"] }]
+edits = [
+  { stage = 7, what = "Render the committed Task-wide Gate with its subject evidence and decision state.", refs = ["apps/swarm-desktop/src/ui/task_ui.rs:328"], symbols = ["gate_panel"] },
+  { stage = 12, what = "Render the retained Attempt history, source and turn receipts, and exact stop-time WIP in Fluent Task detail." },
+]
 
 [[entry]]
 path = "crates/eliot-store/src/task_integration/merge_gate.rs"

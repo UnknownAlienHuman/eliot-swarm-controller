@@ -1589,7 +1589,7 @@ impl GitProbe {
         Ok(())
     }
 
-    /// Read exactly the already-sized blob, under the caller's checkpoint
+    /// Read exactly the already-sized blob, under the caller's byte
     /// limit rather than the status command's smaller output limit.
     pub(crate) async fn workspace_blob(
         &self,
@@ -1644,44 +1644,6 @@ impl GitProbe {
     ) -> Result<Captured> {
         let overrides = self.safe_overrides(root, deadline).await?;
         self.run(root, args, &overrides, input, deadline).await
-    }
-
-    /// Run a restore mutation and retain custody until the Git leaf has exited.
-    pub(crate) async fn checkpoint_restore_write(
-        &self,
-        root: &Path,
-        args: &[&str],
-        overrides: &[(String, String)],
-        input: &[u8],
-        deadline: Instant,
-        writer: &crate::work_truth::CheckpointRestoreWriter<'_>,
-    ) -> Result<Captured> {
-        let command = self.build_command(root, args, overrides, None)?;
-        if Instant::now() >= deadline {
-            return Err(unavailable("checkpoint restore Git deadline elapsed"));
-        }
-        let child = writer.spawn(command).await?;
-        let result = Self::capture_git_child(child, input, deadline, |stdout| {
-            bounded_read(stdout, OUTPUT_BYTES)
-        })
-        .await
-        .and_then(|(status, stdout)| Ok((git_exit_code(status)?, stdout)));
-        if !result
-            .as_ref()
-            .is_err_and(|error| error.code == ErrorCode::GitCleanupUnconfirmed)
-        {
-            writer.close().await?;
-        }
-        let (code, stdout) = result.map_err(|error| {
-            Error::new(
-                ErrorCode::Unknown,
-                format!(
-                    "checkpoint restore Git write did not settle: {}",
-                    error.message
-                ),
-            )
-        })?;
-        Ok(Captured { code, stdout })
     }
 
     /// The sanitized configuration for a batch of plumbing commands.

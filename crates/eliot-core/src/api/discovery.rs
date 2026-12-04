@@ -404,12 +404,6 @@ macro_rules! swarm_methods {
             OwnerInboxAged: "owner.inbox.aged", $crate::api::OwnerInboxRequest => $crate::api::OwnerInboxResponse,
                 false, [Owner], false, 30, direct owner_inbox(request, principal, aged),
                 "Page Owner decisions waiting more than 24 hours.", {"limit":20};
-            CheckpointList: "checkpoint.list", $crate::api::CheckpointListRequest => $crate::api::CheckpointListResponse,
-                false, [Owner, Agent], false, 30, direct checkpoint_list(request, principal),
-                "Page retained Git checkpoints for one Agent generation.", {"agent":"a1","generation":1,"limit":10};
-            CheckpointGet: "checkpoint.get", $crate::api::CheckpointGetRequest => $crate::api::CheckpointGetResponse,
-                false, [Owner, Agent], false, 30, direct checkpoint_get(request, principal),
-                "Read bounded metadata for one retained checkpoint at its exact Git object ID.", {"agent":"a1","generation":1,"checkpoint_ref":"refs/eliot/checkpoints/a1/g1/0000000000000001-01ARZ3NDEKTSV4RRFFQ69G5FAV","oid":"0000000000000000000000000000000000000001"};
             BindingList: "binding.list", $crate::api::BindingListRequest => $crate::api::BindingListResponse,
                 false, [Owner, Agent], false, 30, direct binding_list(request, principal),
                 "Page retained Store task bindings for one Agent generation.", {"agent":"a1","generation":1,"limit":10};
@@ -482,9 +476,6 @@ macro_rules! swarm_methods {
             OwnerInbox: "owner.inbox", $crate::api::OwnerInboxRequest => $crate::api::OwnerInboxResponse,
                 false, [Owner], false, 30, direct owner_inbox(request, principal, current),
                 "Read the Owner decision queue and offered actions.", {};
-            CheckpointRestore: "checkpoint.restore", $crate::api::CheckpointRestoreRequest => $crate::api::CheckpointRestoreResponse,
-                true, [Owner], false, 30, direct checkpoint_restore(request, principal),
-                "Restore both staged and worktree checkpoint layers into a clean worktree at the captured HEAD.", {"id":$crate::api::discovery::EXAMPLE_ID,"agent":"a1","generation":1,"checkpoint_ref":"refs/eliot/checkpoints/a1/g1/0000000000000001-01ARZ3NDEKTSV4RRFFQ69G5FAV","workspace":"C:/work"};
             OwnerDecide: "owner.decide", $crate::api::OwnerDecideRequest => $crate::api::OwnerDecideResponse,
                 true, [Owner], false, 30, direct owner_decide(request, principal, context),
                 "Execute a revision-bound choice or snooze the item until its subject changes.", {"id":$crate::api::discovery::EXAMPLE_ID,"item":{"kind":"agent","subject":"a1","revision":"example"},"choice":"snooze"};
@@ -1051,8 +1042,6 @@ checked_requests! {
     super::TaskManagerStartRequest => super::TaskManagerStartResponse, TaskManagerStart;
     super::TaskPlanRequest => super::TaskPlanResponse, TaskPlan;
     super::TaskBudgetGetRequest => super::TaskBudgetView, TaskBudgetGet;
-    super::CheckpointListRequest => super::CheckpointListResponse, CheckpointList;
-    super::CheckpointGetRequest => super::CheckpointGetResponse, CheckpointGet;
     super::ClaimListRequest => super::ClaimListResponse, ClaimList;
     super::MailInboxRequest => super::MailInboxResponse, MailInbox;
     super::GoalSetRequest => super::GoalView, GoalSet;

@@ -1,4 +1,6 @@
 use super::*;
+use serde::Serialize;
+use std::collections::BTreeMap;
 
 use eliot_core::api::{
     TASK_RECORD_TEXT_PAGE_BYTES, TaskDefinition, TaskKind, TaskMode, TaskReportScope, TaskResult,
