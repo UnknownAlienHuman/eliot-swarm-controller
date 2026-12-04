@@ -43,7 +43,9 @@ pub(super) const RUNTIME_JOURNAL_WAIT_REASON: &str =
     "The Runtime journal is full of unacknowledged source batches";
 
 pub(super) fn is_daemon_incident_subject(subject: &str) -> bool {
-    subject.starts_with("daemon-restart:") || subject.starts_with("daemon-panic:")
+    subject.starts_with("daemon-restart:")
+        || subject.starts_with("daemon-panic:")
+        || subject.starts_with("store-writer:")
 }
 
 pub(super) fn owner_wait_delivery_on(
@@ -427,6 +429,38 @@ const DELIVERY_COLUMNS: &str = "m.delivery_id,
     m.admitted_at, m.presented_at, m.presentation_command, m.read_at";
 
 impl Store {
+    /// Try one durable recovery write. An uncertain probe is reconciled by
+    /// the original incident id, so it cannot produce duplicate notices.
+    pub fn recover_writer(&mut self, now: i64) -> Result<bool> {
+        let Some(mut recovery) = self.write_faulted.recovery.get() else {
+            return Ok(false);
+        };
+        if self.write_faulted.corrupt.get() || std::time::Instant::now() < recovery.probe_at {
+            return Ok(false);
+        }
+        recovery.probe_at = std::time::Instant::now() + super::WRITER_PROBE_INTERVAL;
+        self.write_faulted.recovery.set(Some(recovery));
+        let result = (|| {
+            if !self.connection.is_autocommit() {
+                db!(self.connection.execute_batch("ROLLBACK"), "ROLLBACK");
+            }
+            if recovery.undo_failed_seal {
+                db!(self.connection.pragma_update(None, "query_only", false));
+            }
+            let wait = eliot_core::api::OwnerWait {
+                reason: "The Store writer recovered after a persistence failure".to_owned(),
+                next_step: "Swarm resumed writes. Retained operations can be checked by their original IDs.".to_owned(),
+                next_at_ms: None,
+                owner_action: Some("Check available disk space, database permissions, and storage health.".to_owned()),
+            };
+            self.record_daemon_incident(&format!("store-writer:{}", recovery.incident), &wait, now)
+        })();
+        self.fault_on_persistence_error(&result);
+        result?;
+        self.write_faulted.recovery.set(None);
+        Ok(true)
+    }
+
     pub fn record_daemon_restart_failure(
         &mut self,
         incident: ulid::Ulid,

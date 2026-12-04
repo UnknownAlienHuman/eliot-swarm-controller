@@ -4074,7 +4074,7 @@ fn record_store_batch_rejection(
     let safe_store_detail = matches!(
         error.failure_where.as_deref(),
         Some(
-            "store.sqlite.persistence"
+            "store.sqlite.corruption"
                 | "store.sqlite.constraint"
                 | "store.sqlite.statement"
                 | "store.sqlite.mapping"
