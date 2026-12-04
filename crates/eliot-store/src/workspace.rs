@@ -2371,6 +2371,9 @@ pub struct StandWorkspaceRecord {
     pub task_custody: Option<TaskWorkspaceCustody>,
     pub task_attempt_status: Option<eliot_core::AttemptStatus>,
     pub task_cleanup_pending: bool,
+    /// Recorded runtime process of the dispatching start intent, if any.
+    /// Stand cleanup uses it to prove no live writer survives the dead daemon.
+    pub task_process_identity: Option<core::ProcessIdentity>,
 }
 
 fn ensure_stand_workspace_capacity(current: usize) -> Result<()> {
@@ -2440,6 +2443,7 @@ impl Store {
                     task_custody: None,
                     task_attempt_status: None,
                     task_cleanup_pending: false,
+                    task_process_identity: None,
                 });
             }
         }
@@ -2586,6 +2590,7 @@ impl Store {
                         task_custody: Some(custody),
                         task_attempt_status: Some(attempt_status),
                         task_cleanup_pending,
+                        task_process_identity: row.process_identity.clone(),
                     });
                 }
             }
