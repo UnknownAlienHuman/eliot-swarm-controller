@@ -4,7 +4,13 @@
 name = "accepted_definitions"
 owner = "src/definitions.rs"
 legacy_writers = []
-callers = ["src/config.rs", "src/router/config_ops.rs"]
+callers = ["src/config.rs", "src/router/config_ops.rs", "src/router/triggers.rs"]
+
+[[table]]
+name = "trigger_checkpoints"
+owner = "src/trigger_checkpoints.rs"
+legacy_writers = []
+callers = ["src/router/config_ops.rs", "src/router/triggers.rs"]
 
 [[table]]
 name = "route_qualifications"

@@ -390,6 +390,7 @@ pub(super) struct TaskAdmission<'a> {
     now: i64,
     payload: Value,
     digest: Vec<u8>,
+    trigger: Option<crate::TriggerAdmission<'a>>,
 }
 
 pub(super) struct TaskAdmissionOutcome<T> {
@@ -423,6 +424,7 @@ impl<'a> TaskAdmission<'a> {
             now,
             payload,
             digest,
+            trigger: None,
         })
     }
 
@@ -469,6 +471,7 @@ impl<'a> TaskAdmission<'a> {
             now,
             payload,
             digest,
+            trigger,
         } = self;
         if let Some(value) = replay(tx, id, principal, method, &digest)? {
             return Ok(Change {
@@ -483,7 +486,11 @@ impl<'a> TaskAdmission<'a> {
             ));
         }
         ensure_no_digest_id(tx, id, "Task operation id is bound to a completion digest")?;
-        validate_id_age(id, now)?;
+        if let Some(trigger) = trigger {
+            trigger.require_current_tx(tx, id)?;
+        } else {
+            validate_id_age(id, now)?;
+        }
         if secrets.contains_native_value(&payload) {
             return Err(Error::new(
                 ErrorCode::SecretInPayload,
@@ -526,6 +533,9 @@ impl<'a> TaskAdmission<'a> {
         record_task_control_tx(
             tx, control, principal, method, &digest, payload, secrets, &value, &events, now,
         )?;
+        if let Some(trigger) = trigger {
+            trigger.complete_tx(tx)?;
+        }
         Ok(Change { value, events })
     }
 }
@@ -860,6 +870,25 @@ impl Store {
             now,
             |tx| create_task_definition_tx(tx, request, policy, scope_admission, now),
         )
+    }
+
+    pub fn create_task_from_trigger(
+        &mut self,
+        trigger: crate::TriggerAdmission<'_>,
+        request: &TaskCreateRequest,
+        scope_admission: Result<()>,
+        secrets: &core::SecretPolicy,
+        now: i64,
+    ) -> Result<Change<TaskMutationResponse>> {
+        let mut admission =
+            TaskAdmission::prepare("trigger", &request.id, "task.create", request, secrets, now)?;
+        admission.trigger = Some(trigger);
+        let policy = self.current_workflow_policy();
+        self.task_write(|tx| {
+            admission.commit(tx, |tx| {
+                create_task_definition_tx(tx, request, policy, scope_admission, now)
+            })
+        })
     }
 
     #[expect(

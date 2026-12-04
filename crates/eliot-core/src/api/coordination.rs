@@ -932,7 +932,7 @@ pub struct VarListResponse {
     pub next: Option<VarListCursor>,
 }
 
-fn validate_mail_text(text: &str) -> Result<()> {
+pub(super) fn validate_mail_text(text: &str) -> Result<()> {
     if text.len() > MAX_MAIL_TEXT_BYTES {
         return Err(Error::new(
             ErrorCode::Invalid,

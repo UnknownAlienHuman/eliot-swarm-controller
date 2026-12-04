@@ -2235,7 +2235,7 @@ edits = [
   { stage = 12, what = "Retire the turn checkpoint read RPCs. Use Task and Attempt readback with the retained runtime journal and stop-time WIP evidence.", refs = ["crates/eliot-daemon/src/router.rs:10"], symbols = ["checkpoint_reads"] },
   { stage = 12, what = "Retire turn-checkpoint restore. Recover through fenced Task and Attempt state and the Store, runtime journal and Git recovery path.", refs = ["crates/eliot-daemon/src/router.rs:11"], symbols = ["checkpoint_restore"] },
   { stage = 12, what = "Remove the legacy Run credential registry and principal only with the last executor. Use ordinary admission authority for the replacement trigger effects.", refs = ["crates/eliot-daemon/src/router.rs:83", "crates/eliot-daemon/src/router.rs:777", "crates/eliot-daemon/src/router.rs:3014", "crates/eliot-daemon/src/router.rs:3018", "crates/eliot-daemon/src/router.rs:8450"], symbols = ["crate::scripts::auth::RunCredentialGuard", "crate::scripts::auth::RunCredentialRegistry", "crate::scripts::auth::SavedRunPrincipal", "crate::scripts::auth::RunCredentialRegistry::default", "crate::scripts::auth::SavedRunPrincipal::ProjectRule", "crate::scripts::auth::SavedRunPrincipal::Owner"] },
-  { stage = 12, what = "Replace timer-slot arbitration and receipts with the scheduler checkpoint and ordinary admission for a stable cron firing id.", refs = ["crates/eliot-daemon/src/router.rs:123", "crates/eliot-daemon/src/router.rs:5190", "crates/eliot-daemon/src/router.rs:5214"], symbols = ["eliot_store::TimerDefinitionInput", "eliot_store::TimerSlotAdmission", "eliot_store::TimerSlotCommit", "Store::replay_timer_slot", "Store::commit_timer_slot_arbitrated"] },
+  { stage = 12, what = "Replace timer-slot arbitration and receipts with the scheduler checkpoint and ordinary admission for a stable cron firing id.", refs = ["crates/eliot-daemon/src/router.rs:123", "crates/eliot-daemon/src/router.rs:5190", "crates/eliot-daemon/src/router.rs:5214"], symbols = ["eliot_store::TimerDefinitionInput", "eliot_store::TimerSlotAdmission", "eliot_store::TimerSlotCommit", "Store::replay_timer_slot", "Store::commit_timer_slot_arbitrated", "eliot_store::FolderTaskInput", "Store::commit_folder_timer_slot", "crate::automation::FolderTaskChecks"] },
   { stage = 12, what = "Preserve native child and result grouping during the ACP cutover. The scanner matches entry by name against the Antigravity profile.", refs = ["crates/eliot-daemon/src/router.rs:5508", "crates/eliot-daemon/src/router.rs:7417"], symbols = ["HashMap::entry"] },
   { stage = 5, what = "Relocate Agent launch validation, Goal freeze and Workspace check locks with the retained worker.", refs = ["crates/eliot-daemon/src/router.rs:47", "crates/eliot-daemon/src/router.rs:81", "crates/eliot-daemon/src/router.rs:308", "crates/eliot-daemon/src/router.rs:868", "crates/eliot-daemon/src/router.rs:3800", "crates/eliot-daemon/src/router.rs:8842", "crates/eliot-daemon/src/router.rs:9569"], symbols = ["project_checks", "run_project_checks", "freeze_launch_goal", "validate_launch_inputs", "workspace_check_locks"] },
   { stage = 7, what = "Retire growth-only advisory projections in Agent reads.", refs = ["crates/eliot-daemon/src/router.rs:6157", "crates/eliot-daemon/src/router.rs:6208", "crates/eliot-daemon/src/router.rs:6259", "crates/eliot-daemon/src/router.rs:6461", "crates/eliot-daemon/src/router.rs:6468"] },
@@ -4163,7 +4163,7 @@ take = "Connection setup, SQLite pragmas and commit handling. Consolidate the wr
 why = "соединение и commit остаются, меняется путь ошибки записи"
 src = "checked"
 edits = [
-  { stage = 12, what = "Retire the FolderTaskInput re-export after folder triggers and manual intake use ordinary Task admission.", refs = ["crates/eliot-store/src/lib.rs:82"] },
+  { stage = 12, what = "Retire the FolderTaskInput re-export after folder triggers and manual intake use ordinary Task admission.", symbols = ["rules::FolderTaskInput"] },
   { stage = 9, what = "Use the existing single writable connection and IMMEDIATE admission as the baseline. Preserve commit classification, dispatch fences and per-ID readback in any measured transaction change.", refs = ["crates/eliot-store/src/lib.rs:495", "crates/eliot-store/src/lib.rs:736", "crates/eliot-store/src/lib.rs:761", "crates/eliot-store/src/lib.rs:802", "crates/eliot-store/src/lib.rs:836", "crates/eliot-store/src/lib.rs:905", "crates/eliot-store/src/lib.rs:929", "crates/eliot-store/src/lib.rs:1002", "crates/eliot-store/src/lib.rs:2538"], symbols = ["eliot_store::Store", "open_with_observer", "sql_error", "commit_transaction", "ensure_writer_healthy", "fault_on_persistence_error", "is_write_faulted", "submit_with_context", "record_write", "record_write_inner"] },
   { stage = 1, what = "создать store-owners.toml из production DML writers и callers всех Store API; назвать точные legacy_writers, не переписывая весь Store и не считая migration DDL/test fixtures production owners", refs = ["crates/eliot-store/src/lib.rs:1-48", "crates/eliot-store/src/lib.rs:686-720"], symbols = ["eliot_store::Store", "commit_transaction", "schema::migrate"] },
   { stage = 12, what = "mod agent_retirement (lib.rs:342) и pub use rules::{...} (lib.rs:75) убираются на этапе 12 вместе с файлами; вызов bound_script_outcome_stderr из scripts (lib.rs:6189) переписывается на этапе 12" },
@@ -6620,3 +6620,21 @@ take = "Bind executor claim and replacement Gates to the selected route, proposa
 why = "The Task controller uses the existing claim transaction and original Start intent for effects and recovery."
 src = "checked"
 edits = [{ stage = 7, what = "Open typed claim and replacement Gates, and revalidate their original Start authority at dispatch.", refs = ["crates/eliot-store/src/task_attempts/admission_gate.rs:129", "crates/eliot-store/src/task_attempts/admission_gate.rs:816", "crates/eliot-store/src/task_attempts/admission_gate.rs:1136"], symbols = ["claim_sender_admitted_on", "reconcile_task_replacement", "open_claim_gate_tx"] }]
+
+[[entry]]
+path = "crates/eliot-store/src/trigger_checkpoints.rs"
+fate = "keep"
+stage = 12
+target = "config.md"
+take = "Keep one cursor and at most one pending firing per trigger. Fence and settle the ordinary admission in its Store transaction."
+why = "The legacy timers table requires a Rule and cannot represent a standalone event or cron trigger."
+src = "checked"
+
+[[entry]]
+path = "crates/eliot-daemon/src/router/triggers.rs"
+fate = "keep"
+stage = 12
+target = "config.md"
+take = "Reconcile accepted triggers in the existing automation worker and dispatch them through ordinary Task or mail admission."
+why = "The automation worker handles scheduling. Task and mail admission retain their normal Store writers."
+src = "checked"

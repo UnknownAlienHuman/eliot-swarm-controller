@@ -807,6 +807,12 @@ macro_rules! swarm_methods {
             WorkflowEdit: "workflow.edit", $crate::api::WorkflowEditRequest => $crate::api::WorkflowEditResponse,
                 true, [Owner], false, 30, direct workflow_edit(request, principal),
                 "Validate and accept a complete workflow definition guarded by revision.", {"id":$crate::api::discovery::EXAMPLE_ID,"expected_rev":0,"definition":{}};
+            TriggersGet: "triggers.get", $crate::api::TriggersGetRequest => $crate::api::TriggersGetResponse,
+                false, [Owner], false, 30, direct triggers_get(request, principal),
+                "Read the accepted trigger definitions and bounded firing checkpoints.", {};
+            TriggersEdit: "triggers.edit", $crate::api::TriggersEditRequest => $crate::api::TriggersEditResponse,
+                true, [Owner], false, 30, direct triggers_edit(request, principal),
+                "Validate and accept complete trigger definitions guarded by revision.", {"id":$crate::api::discovery::EXAMPLE_ID,"expected_rev":0,"definition":{"trigger":[]}};
             RoutingPreview: "routing.preview", $crate::api::RoutingPreviewRequest => $crate::api::RoutingPreviewResponse,
                 false, [Owner], false, 30, direct routing_preview(request, principal),
                 "Preview the routing decision for a role; advisory only.", {"role":"worker"};

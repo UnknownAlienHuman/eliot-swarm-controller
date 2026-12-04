@@ -1,10 +1,11 @@
 //! Typed Owner definitions for the accepted workflow and route policies.
 
-use super::{Error, ErrorCode, Result};
+use super::{Error, ErrorCode, MAX_TASK_DEFINITION_BYTES, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
 const MAX_DEFINITION_ENTRIES: usize = 256;
+pub const MAX_TRIGGERS: usize = 256;
 const MAX_ROUTING_ENTRIES: usize = 512;
 const MAX_ID_BYTES: usize = 128;
 const MAX_TEXT_BYTES: usize = 4096;
@@ -333,6 +334,109 @@ pub struct WorkflowEditRequest {
 }
 
 pub type WorkflowEditResponse = WorkflowGetResponse;
+
+/// Accepted owner-authored schedules and event subscriptions.
+#[derive(schemars::JsonSchema, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TriggersDefinition {
+    #[serde(default, rename = "trigger")]
+    pub triggers: Vec<TriggerDefinition>,
+}
+
+#[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TriggerDefinition {
+    pub id: String,
+    #[serde(default = "trigger_enabled")]
+    pub enabled: bool,
+    #[serde(default = "default_workflow")]
+    pub workflow: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cron: Option<TriggerCron>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_event: Option<TriggerOnEvent>,
+    pub action: TriggerAction,
+}
+
+fn trigger_enabled() -> bool {
+    true
+}
+fn default_workflow() -> String {
+    "default".to_owned()
+}
+
+#[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TriggerCron {
+    pub expression: String,
+    pub timezone: String,
+}
+
+#[derive(schemars::JsonSchema, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TriggerOnEvent {
+    pub kind: String,
+    #[serde(default)]
+    pub filter: BTreeMap<String, serde_json::Value>,
+}
+
+#[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum TriggerAction {
+    Task {
+        definition: Box<super::TaskDefinition>,
+    },
+    Message {
+        to: String,
+        text: String,
+    },
+}
+
+#[derive(schemars::JsonSchema, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TriggersGetRequest {}
+
+#[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TriggersGetResponse {
+    pub triggers_rev: i64,
+    pub definition: Option<TriggersDefinition>,
+    #[serde(default)]
+    pub checkpoints: Vec<TriggerCheckpointView>,
+}
+
+#[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TriggerCheckpointView {
+    pub trigger_id: String,
+    pub revision: i64,
+    pub cursor: i64,
+    pub pending: Option<TriggerFiringView>,
+    pub disabled_reason: Option<String>,
+}
+
+#[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TriggerFiringView {
+    pub id: String,
+    pub revision: i64,
+    pub cursor: i64,
+}
+
+#[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TriggersEditRequest {
+    pub id: String,
+    pub expected_rev: i64,
+    pub definition: TriggersDefinition,
+}
+
+#[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TriggersEditResponse {
+    pub triggers_rev: i64,
+    pub definition: TriggersDefinition,
+}
 
 #[derive(schemars::JsonSchema, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1319,6 +1423,238 @@ impl WorkflowEditRequest {
     }
 }
 
+impl TriggersDefinition {
+    pub fn from_toml(
+        source: &str,
+        mut read_template: impl FnMut(&str) -> Result<super::TaskDefinition>,
+    ) -> Result<Self> {
+        if source.len() > MAX_TASK_DEFINITION_BYTES {
+            return Err(Error::new(
+                ErrorCode::FrameTooLarge,
+                "trigger definition exceeds the byte limit",
+            ));
+        }
+        let invalid_toml = |_| Error::new(ErrorCode::Invalid, "triggers.toml is invalid");
+        let mut document: toml::Value = toml::from_str(source).map_err(invalid_toml)?;
+        if let Some(triggers) = document
+            .get_mut("trigger")
+            .and_then(toml::Value::as_array_mut)
+        {
+            if triggers.len() > MAX_TRIGGERS {
+                return Err(Error::new(ErrorCode::Invalid, "too many triggers"));
+            }
+            for trigger in triggers {
+                let Some(action) = trigger
+                    .get_mut("action")
+                    .and_then(toml::Value::as_table_mut)
+                else {
+                    continue;
+                };
+                if action.get("kind").and_then(toml::Value::as_str) != Some("task") {
+                    continue;
+                }
+                if let Some(template) = action.remove("template") {
+                    let path = template
+                        .as_str()
+                        .filter(|path| !path.trim().is_empty())
+                        .ok_or_else(|| {
+                            Error::invalid_field("action.template", "nonblank Task definition path")
+                        })?;
+                    if action.contains_key("definition") {
+                        return Err(Error::new(
+                            ErrorCode::Invalid,
+                            "task action accepts one of template or definition",
+                        ));
+                    }
+                    let definition = read_template(path)?;
+                    definition.validate()?;
+                    let frozen = toml::Value::try_from(definition).map_err(|_| {
+                        Error::new(ErrorCode::Invalid, "trigger template could not be encoded")
+                    })?;
+                    action.insert("definition".into(), frozen);
+                }
+            }
+        }
+        let definition: Self = document.try_into().map_err(invalid_toml)?;
+        definition.validate()?;
+        Ok(definition)
+    }
+
+    pub fn to_toml(&self) -> Result<String> {
+        definition_to_toml(self)
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        if self.triggers.len() > MAX_TRIGGERS {
+            return Err(Error::new(ErrorCode::Invalid, "too many triggers"));
+        }
+        let mut ids = BTreeSet::new();
+        for trigger in &self.triggers {
+            require_id(&trigger.id, "trigger id")?;
+            if !ids.insert(&trigger.id) {
+                return Err(Error::new(ErrorCode::Invalid, "duplicate trigger id"));
+            }
+            if trigger.workflow != "default" {
+                return Err(Error::new(
+                    ErrorCode::Invalid,
+                    "only the default workflow is supported",
+                ));
+            }
+            if trigger.cron.is_some() == trigger.on_event.is_some() {
+                return Err(Error::new(
+                    ErrorCode::Invalid,
+                    "trigger requires exactly one of cron or on_event",
+                ));
+            }
+            if let Some(cron) = &trigger.cron
+                && (cron.expression.trim().is_empty()
+                    || cron.expression.len() > 256
+                    || cron.expression.contains('\0')
+                    || cron.timezone.trim().is_empty()
+                    || cron.timezone.len() > 128
+                    || cron.timezone.contains('\0'))
+            {
+                return Err(Error::new(
+                    ErrorCode::Invalid,
+                    "trigger cron fields are invalid or overlong",
+                ));
+            }
+            if let Some(event) = &trigger.on_event {
+                if event.kind.trim().is_empty()
+                    || event.kind.len() > 128
+                    || event.kind.contains('\0')
+                    || event.filter.len() > 64
+                {
+                    return Err(Error::new(
+                        ErrorCode::Invalid,
+                        "trigger event filter is invalid or overlong",
+                    ));
+                }
+                for (key, value) in &event.filter {
+                    let allowed = matches!(
+                        key.as_str(),
+                        "source"
+                            | "agent"
+                            | "generation"
+                            | "subject.project"
+                            | "subject.harness"
+                            | "subject.profile"
+                            | "subject.state"
+                            | "subject.workspace"
+                            | "cause.command_id"
+                            | "cause.rule"
+                            | "cause.depth"
+                    ) || key.strip_prefix("data.").is_some_and(|name| {
+                        name.split('.')
+                            .all(|part| !part.is_empty() && part.chars().all(|c| !c.is_control()))
+                    });
+                    if !allowed
+                        || key.len() > 256
+                        || !(value.is_string() || value.is_number() || value.is_boolean())
+                        || serde_json::to_vec(value)
+                            .map_or(true, |bytes| bytes.len() > MAX_TEXT_BYTES)
+                    {
+                        return Err(Error::new(
+                            ErrorCode::Invalid,
+                            "trigger filter must use bounded equality keys and scalar values",
+                        ));
+                    }
+                }
+            }
+            match &trigger.action {
+                TriggerAction::Task { definition } => definition.validate()?,
+                TriggerAction::Message { to, text } => {
+                    if trigger.cron.is_some() {
+                        return Err(Error::new(ErrorCode::Invalid, "cron triggers create Tasks"));
+                    }
+                    require_text(to, "trigger message recipient")?;
+                    require_text(text, "trigger message text")?;
+                    crate::parse_agent_id(to)?;
+                    super::coordination::validate_mail_text(text)?;
+                }
+            }
+        }
+        let encoded = serde_json::to_vec(self)
+            .map_err(|_| Error::new(ErrorCode::Internal, "trigger definition encoding failed"))?;
+        if encoded.len() > MAX_TASK_DEFINITION_BYTES {
+            return Err(Error::new(
+                ErrorCode::FrameTooLarge,
+                "trigger definition exceeds the byte limit",
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl TriggersGetRequest {
+    pub fn validate_response(&self, response: &TriggersGetResponse) -> Result<()> {
+        if response.triggers_rev < 0
+            || (response.triggers_rev == 0) != response.definition.is_none()
+            || response.checkpoints.len() > MAX_TRIGGERS
+        {
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "trigger revision or checkpoint list is invalid",
+            ));
+        }
+        if let Some(definition) = &response.definition {
+            definition.validate()?;
+        }
+        let mut ids = BTreeSet::new();
+        for checkpoint in &response.checkpoints {
+            require_id(&checkpoint.trigger_id, "trigger id")?;
+            if !ids.insert(&checkpoint.trigger_id)
+                || checkpoint.revision <= 0
+                || checkpoint.revision > response.triggers_rev
+                || checkpoint.cursor < 0
+                || checkpoint.pending.as_ref().is_some_and(|pending| {
+                    pending.revision <= 0
+                        || pending.revision > checkpoint.revision
+                        || pending.cursor < 0
+                })
+                || checkpoint
+                    .disabled_reason
+                    .as_ref()
+                    .is_some_and(|reason| reason.len() > MAX_TEXT_BYTES || reason.contains('\0'))
+            {
+                return Err(Error::new(
+                    ErrorCode::Invalid,
+                    "trigger checkpoint is invalid",
+                ));
+            }
+            if let Some(pending) = &checkpoint.pending {
+                super::agent_lifecycle::validate_ulid(&pending.id)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl TriggersEditRequest {
+    pub fn validate(&self) -> Result<()> {
+        super::agent_lifecycle::validate_ulid(&self.id)?;
+        if self.expected_rev < 0 {
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "expected revision is negative",
+            ));
+        }
+        self.definition.validate()
+    }
+    pub fn validate_response(&self, response: &TriggersEditResponse) -> Result<()> {
+        response.definition.validate()?;
+        if self.expected_rev.checked_add(1) != Some(response.triggers_rev)
+            || self.definition != response.definition
+        {
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "trigger edit receipt differs from the submitted revision",
+            ));
+        }
+        Ok(())
+    }
+}
+
 impl super::discovery::Checked for RoutesGetRequest {
     type Reply = RoutesGetResponse;
     const METHOD: &'static str =
@@ -1404,6 +1740,30 @@ impl super::discovery::Checked for WorkflowEditRequest {
     type Reply = WorkflowEditResponse;
     const METHOD: &'static str =
         super::discovery::METHODS[super::discovery::MethodHandler::WorkflowEdit as usize].name;
+    fn check(&self) -> Result<()> {
+        self.validate()
+    }
+    fn check_reply(&self, reply: &Self::Reply) -> Result<()> {
+        self.validate_response(reply)
+    }
+}
+
+impl super::discovery::Checked for TriggersGetRequest {
+    type Reply = TriggersGetResponse;
+    const METHOD: &'static str =
+        super::discovery::METHODS[super::discovery::MethodHandler::TriggersGet as usize].name;
+    fn check(&self) -> Result<()> {
+        Ok(())
+    }
+    fn check_reply(&self, reply: &Self::Reply) -> Result<()> {
+        self.validate_response(reply)
+    }
+}
+
+impl super::discovery::Checked for TriggersEditRequest {
+    type Reply = TriggersEditResponse;
+    const METHOD: &'static str =
+        super::discovery::METHODS[super::discovery::MethodHandler::TriggersEdit as usize].name;
     fn check(&self) -> Result<()> {
         self.validate()
     }
