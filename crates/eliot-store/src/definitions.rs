@@ -777,7 +777,8 @@ fn insert_definition(
     // Codec-1 rows decode straight into definition structs: a stored string
     // or other scalar would fence the kind, so fail the write, not later
     // reads. Codec-0 rows keep their legacy encodings for decode_accepted.
-    // The table CHECK is the backstop; this names the writer-side fault.
+    // The insert trigger is the backstop for out-of-band writes; this names
+    // the writer-side fault.
     if !is_json_object(&encoded) {
         return Err(Error::new(
             ErrorCode::Invalid,
