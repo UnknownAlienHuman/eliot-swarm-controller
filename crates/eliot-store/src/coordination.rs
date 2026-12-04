@@ -860,7 +860,8 @@ impl Store {
                 "completion digest registration is required",
             ));
         }
-        if !allow_digest_id
+        if self.remote_fence.is_none()
+            && !allow_digest_id
             && let Some(retained) = retained_write_binding(
                 &self.connection,
                 principal,
