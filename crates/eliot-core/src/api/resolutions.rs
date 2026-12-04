@@ -194,6 +194,9 @@ pub struct StoppedCommandSettlement {
     pub command_id: String,
     pub mark_stopped: bool,
     pub interrupted_turn: Option<String>,
+    /// Exact daemon restart custody receipt for a Stop whose turn may be unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restart_custody_seq: Option<i64>,
     /// Exact Owner interrupt completed through this linked force-stop.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub interrupt_fallback: Option<InterruptFallbackSettlement>,

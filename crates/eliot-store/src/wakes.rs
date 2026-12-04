@@ -4,7 +4,7 @@ use super::{
     Error, Result, Store, canonical, command_binding, commit_transaction, digest_id_bound,
     encode_json, format_agent_id, insert_write_tx, load_agent_by_num, load_command_record,
     load_turn, parse_agent_id, process_record_from_row, validate_id_age, validate_limit,
-    validate_ulid, workspace, write_binding, write_exists,
+    validate_ulid, write_binding, write_exists,
 };
 use eliot_core::ErrorCode;
 use eliot_core::{
@@ -162,6 +162,12 @@ impl Store {
             return Err(Error::new(
                 ErrorCode::StaleGeneration,
                 "wake caller is not the current live Agent generation",
+            ));
+        }
+        if super::agent_has_active_stop_tx(&tx, agent_num, generation)? {
+            return Err(Error::new(
+                ErrorCode::BadState,
+                "Agent Stop is already admitted",
             ));
         }
         let turn_id = agent.active_turn.clone().ok_or_else(|| {
@@ -671,6 +677,53 @@ fn parse_agent_principal(principal: &str) -> Result<(i64, String, i64)> {
     Ok((agent_num, format_agent_id(agent_num), generation))
 }
 
+pub(super) fn cancel_unsubmitted_wakes_on_stop(
+    tx: &Transaction<'_>,
+    agent: i64,
+    generation: i64,
+    now: i64,
+) -> Result<()> {
+    db!(tx.execute(
+        "UPDATE agent_wakes SET state = 'stale', settled_at = ?1
+         WHERE agent = ?2 AND generation = ?3 AND state IN ('waiting', 'satisfied')
+           AND NOT EXISTS (SELECT 1 FROM commands WHERE id = agent_wakes.delivery_command_id)",
+        params![now, agent, generation],
+    ));
+    Ok(())
+}
+
+pub(super) fn require_wake_send_scope(
+    tx: &Transaction<'_>,
+    id: &str,
+    principal: &str,
+    agent: i64,
+    generation: i64,
+) -> Result<()> {
+    let wake: Option<(i64, i64, String)> = tx
+        .query_row(
+            "SELECT agent, generation, state FROM agent_wakes WHERE delivery_command_id = ?1",
+            [id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()
+        .map_err(sql_error!())?;
+    if let Some((wake_agent, wake_generation, state)) = wake {
+        if principal != "owner" || (wake_agent, wake_generation) != (agent, generation) {
+            return Err(Error::new(
+                ErrorCode::NotAllowed,
+                "Agent wake delivery scope differs",
+            ));
+        }
+        if state != "satisfied" {
+            return Err(Error::new(
+                ErrorCode::BadState,
+                "Agent wake is no longer ready to send",
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn validate_condition_scope(
     tx: &Transaction<'_>,
     agent: &Agent,
@@ -679,7 +732,7 @@ fn validate_condition_scope(
 ) -> Result<()> {
     match condition {
         AgentWakeCondition::FileAppears { .. } => {
-            require_agent_wake_workspace(tx, agent, generation).map(|_| ())
+            require_agent_wake_workspace(tx, agent, generation)
         }
         AgentWakeCondition::ProcessExit { identity } => {
             let start_time = i64::try_from(identity.start_time).map_err(|_| {
@@ -840,26 +893,25 @@ fn require_agent_wake_workspace(
     tx: &Transaction<'_>,
     agent: &Agent,
     generation: i64,
-) -> Result<eliot_core::WorkspacePreparation> {
-    let preparation =
-        workspace::load_workspace(tx, parse_agent_id(&agent.id)?)?.ok_or_else(|| {
-            Error::new(
-                ErrorCode::NotAllowed,
-                "wake requires a managed Agent worktree",
-            )
-        })?;
-    if preparation.agent != agent.id
-        || preparation.target_generation != generation
-        || preparation.phase != WorkspacePhase::Ready
-        || agent.workspace.as_deref() != Some(preparation.worktree_path.as_str())
-        || agent.workspace_phase != Some(WorkspacePhase::Ready)
-    {
+) -> Result<()> {
+    let ready: bool = tx
+        .query_row(
+            "SELECT EXISTS(
+                 SELECT 1 FROM workspaces
+                 WHERE agent = ?1 AND target_generation = ?2
+                   AND phase = 'ready' AND worktree_path = ?3
+             )",
+            params![parse_agent_id(&agent.id)?, generation, agent.workspace],
+            |row| row.get(0),
+        )
+        .map_err(sql_error!())?;
+    if !ready || agent.workspace_phase != Some(WorkspacePhase::Ready) {
         return Err(Error::new(
             ErrorCode::NotAllowed,
             "wake worktree does not match the current Agent generation",
         ));
     }
-    Ok(preparation)
+    Ok(())
 }
 
 fn failed_run_wake_receipt(outcome: Option<serde_json::Value>) -> AgentWakeRunReceipt {

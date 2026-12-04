@@ -1781,7 +1781,13 @@ fn project_handoffs(
                           AND json_extract(withheld.data,'$.turn_id') <> ''
                           AND json_type(withheld.data,'$.task_command') = 'text'
                           AND json_extract(withheld.data,'$.task_command') <> ''
-                          AND withheld.seq < e.seq)))
+                          AND withheld.seq < e.seq))
+                OR (json_extract(e.data,'$.reason') = 'cyber_policy'
+                    AND a.state IN ('idle','lost','failed')
+                    AND EXISTS(SELECT 1 FROM events refused INDEXED BY events_agent
+                        WHERE refused.agent = e.agent AND refused.generation = e.generation
+                          AND refused.kind = 'provider.cyber_policy_refused'
+                          AND refused.seq < e.seq)))
            AND NOT EXISTS(SELECT 1 FROM events newer INDEXED BY events_agent
                WHERE newer.agent = a.id AND newer.generation = a.generation AND newer.seq > e.seq
                  AND newer.kind IN ('handoff.waiting','handoff.queued','handoff.settled'))
@@ -1810,7 +1816,7 @@ fn project_handoffs(
              AND NOT EXISTS(SELECT 1 FROM goals g WHERE g.agent=a.id AND g.generation=a.generation
                AND json_extract(g.state,'$.status') IN ('active','blocked'))
            )
-           AND (json_extract(e.data,'$.reason') <> 'provider_response_withheld'
+           AND (json_extract(e.data,'$.reason') NOT IN ('provider_response_withheld','cyber_policy')
                 OR (NOT EXISTS(SELECT 1 FROM events newer_success INDEXED BY events_agent
                         WHERE newer_success.agent = a.id AND newer_success.generation = a.generation
                           AND newer_success.seq > e.seq

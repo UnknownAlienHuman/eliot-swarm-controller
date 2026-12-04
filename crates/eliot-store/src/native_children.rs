@@ -52,9 +52,10 @@ const CHILDREN_ATTENTION_PAGE_SQL: &str = "SELECT r.child, c.generation, c.origi
     c.state IN ('stopped', 'failed', 'lost')
     FROM native_child_registrations r JOIN agents c ON c.id = r.child
     WHERE r.producer = ?1 AND r.producer_generation = ?2 AND r.child > ?3 AND r.child <= ?4
+          AND r.parent = ?1 AND r.parent_generation = ?2 AND c.parent = r.parent
     ORDER BY r.child LIMIT ?5";
 
-/// A bounded sample plus complete counts; no transcript text or native identity.
+/// Complete direct-child counts and a bounded sample of stalled or lost children.
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct NativeChildrenAttention {
     pub unfinished: usize,
@@ -72,7 +73,7 @@ impl NativeChildrenAttention {
         let remaining = 16usize.saturating_sub(self.children.len());
         self.children
             .extend(page.children.into_iter().take(remaining));
-        self.children_truncated = self.unfinished > self.children.len();
+        self.children_truncated = self.lost + self.stalled > self.children.len();
     }
 }
 
@@ -252,6 +253,32 @@ pub(super) fn native_progress_for_page(
 }
 
 impl Store {
+    /// Direct registered child of the authenticated parent generation.
+    pub fn native_child_generation(
+        &self,
+        parent: &str,
+        parent_generation: i64,
+        child: &str,
+    ) -> Result<Option<i64>> {
+        self.ensure_committed_reads()?;
+        self.connection
+            .query_row(
+                "SELECT c.generation FROM native_child_registrations r
+                 JOIN agents p ON p.id=r.parent AND p.generation=r.parent_generation
+                 JOIN agents c ON c.id=r.child
+                 WHERE r.child=?1 AND r.parent=?2 AND r.parent_generation=?3
+                       AND c.parent=p.id AND c.origin='native' AND c.observe_only=1",
+                params![
+                    parse_agent_id(child)?,
+                    parse_agent_id(parent)?,
+                    parent_generation
+                ],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(sql_error!())
+    }
+
     pub fn native_child_archive_blocker(&self, agent: &Agent) -> Result<Option<String>> {
         archive_blocker(&self.connection, agent)
     }
@@ -271,14 +298,15 @@ impl Store {
         generation: i64,
     ) -> Result<Option<String>> {
         let end: Option<i64> = self.connection.query_row(
-            "SELECT MAX(child) FROM native_child_registrations WHERE producer = ?1 AND producer_generation = ?2",
+            "SELECT MAX(child) FROM native_child_registrations
+             WHERE producer = ?1 AND producer_generation = ?2 AND parent = ?1 AND parent_generation = ?2",
             params![parse_agent_id(manager)?, generation], |row| row.get(0),
         ).map_err(sql_error!())?;
         Ok(end.map(format_agent_id))
     }
 
-    /// One bounded page for the exact controlled producer, including nested
-    /// children. The caller releases Store and rechecks its binding between pages.
+    /// One bounded page of direct children of this controlled producer.
+    /// The caller releases Store and rechecks its binding between pages.
     pub fn native_children_attention_page(
         &self,
         manager: &str,
@@ -333,14 +361,11 @@ impl Store {
                 continue;
             }
             summary.unfinished += 1;
+            if !activity.needs_attention(now, suspicion_ms) {
+                continue;
+            }
             summary.lost += usize::from(activity.state == NativeChildActivityState::Lost);
-            summary.stalled += usize::from(
-                activity.state == NativeChildActivityState::Running
-                    && activity
-                        .last_progress_at
-                        .and_then(|at| now.checked_sub(at))
-                        .is_some_and(|age| age >= suspicion_ms),
-            );
+            summary.stalled += usize::from(activity.state == NativeChildActivityState::Running);
             if summary.children.len() < 16 {
                 summary.children.push((format_agent_id(child), activity));
             } else {

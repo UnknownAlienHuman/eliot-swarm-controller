@@ -291,6 +291,7 @@ pub(crate) fn dispatch(
         CliCommand::Why(args) => Box::pin(reads::run_why(args, data_dir, json_output)),
         CliCommand::Events(args) => Box::pin(reads::run_events(args, data_dir, json_output)),
         CliCommand::Wait(args) => Box::pin(agents::run_wait(args, data_dir, json_output)),
+        CliCommand::Wake(args) => Box::pin(agents::run_wake(args, data_dir, json_output, id)),
         CliCommand::Digest(args) => Box::pin(agents::run_digest(args, data_dir, json_output, id)),
         CliCommand::Reparent(args) => {
             Box::pin(agents::run_reparent(args, data_dir, json_output, id))

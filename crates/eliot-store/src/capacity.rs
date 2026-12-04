@@ -1997,17 +1997,25 @@ pub(super) fn has_exact_restart_custody_tx(
     agent: i64,
     generation: i64,
 ) -> Result<bool> {
+    Ok(exact_restart_custody_receipt_on(connection, agent, generation)?.is_some())
+}
+
+pub(super) fn exact_restart_custody_receipt_on(
+    connection: &Connection,
+    agent: i64,
+    generation: i64,
+) -> Result<Option<i64>> {
     connection
         .query_row(
-            "SELECT EXISTS(
-                SELECT 1 FROM events INDEXED BY events_generation_custody
-                WHERE agent=?1 AND generation=?2 AND kind='capacity.released'
-                  AND json_extract(data,'$.reason')='restart_custody_closed'
-                  AND json_extract(data,'$.orphan_possible')=0
-            )",
+            "SELECT seq FROM events INDEXED BY events_generation_custody
+             WHERE agent=?1 AND generation=?2 AND kind='capacity.released' AND source='daemon'
+               AND json_extract(data,'$.reason')='restart_custody_closed'
+               AND json_extract(data,'$.orphan_possible')=0
+             ORDER BY seq DESC LIMIT 1",
             params![agent, generation],
             |row| row.get(0),
         )
+        .optional()
         .map_err(sql_error!())
 }
 

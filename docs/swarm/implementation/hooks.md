@@ -15,17 +15,28 @@
 
 ## Correction delivery and compaction
 
-1. Use the existing Envelope and Delivery owners. Commit the immutable recipient, original revision, Attempt and exact Delivery before native input. Pick pending corrections in Store order on the next eligible input. Recheck current authority and use the existing sending record. The Stage 7 exact-turn steer path owns immediate steering.
+1. Use the existing Envelope and Delivery owners. Commit the immutable recipient, original revision, Attempt and exact Delivery before native input. Pick pending corrections in committed Owner control-journal sequence on the next eligible input. Recheck current authority and use the existing sending record. The Stage 7 exact-turn steer path owns immediate steering.
 2. Authenticate the native acceptance before settling its original Delivery. After a lost reply read the original operation. Fallback is available before dispatch or after authoritative proof of absence under the unchanged fence. A hook reply alone leaves Delivery unconfirmed. A late receipt after edit or revoke changes only its original Delivery. Ephemeral observations can be discarded when their buffer is full.
 3. A qualified post-compaction context event rereads the current committed Task packet for the authorized revision. Use one context path per route. If the event or bounded response is unavailable, include that packet in the next eligible input before freezing the Store input digest. Journal the same frozen input under its original operation ID. Recheck its revision before release and reread after revision acknowledgement. Preserve native compaction and history. Codex currently prepares Task instructions at start and resume and fences revision changes on a terminal turn. Explicit ordinary Agent compaction retains its own readback.
 
-Codex `PostCompact` supplies no model context reply on the installed Task
-surface. OpenCode's Task Runtime also lacks a qualified context callback.
-Both use the next admitted continuation input, including the first new turn
-after resuming the exact native session. The daemon renders
-the packet from the committed definition and current Attempt evidence, journals
-it with the existing input operation, and rechecks the revision before dispatch.
-Codex `PostCompact` remains an observation. [Codex 0.172.0 runtime](https://github.com/openai/codex/blob/rust-v0.172.0/codex-rs/core/src/hook_runtime.rs)
+Codex `PostCompact` reports lifecycle observations on the Task surface. Codex,
+OpenCode and Muse use the next admitted continuation input for context. The
+first new turn in an exact resumed or adopted session uses the same path. The
+daemon renders the packet from the committed definition and current Attempt
+evidence, journals it under the original input operation, and rechecks that the
+open Runtime source owns the frozen start or acknowledged revision before
+dispatch.
+[Codex 0.174.0 runtime](https://github.com/openai/codex/blob/rust-v0.174.0/codex-rs/core/src/hook_runtime.rs#L583-L611)
+
+The installed Muse Code 1.4.25-R9361.1 MSP schema reports context pressure
+through `session/contextUsage` and completed compaction through
+`item/completed` with `kind=compaction`, `outcome=compacted`, an item ID, and
+an `auto` or `manual` trigger. A `session/compact` acknowledgement records
+admission. Swarm commits the terminal compaction item on the existing native
+source. On the Windows Task stand, a long turn crossed the configured hard
+threshold and Muse compacted during the next turn on the same native session.
+The following input carried the newly committed revision's packet in that
+session. Muse recorded another automatic compaction after that turn completed.
 
 ## Bounded Task Stop decision
 
@@ -62,7 +73,7 @@ Walk [scenarios 4, 12, 24 and 26](scenarios.md). On the selected Task Runtime qu
 **Донор:** проверить текущую доставку/хуки и сопоставления событий до переноса: plugins/{claude,codex,opencode,antigravity}/src/{host.rs,events.rs}; upstream Codex hook schema; текущий Claude StopBlock counter и runtime socket entrypoints. Пути старых файлов не являются target modules.
 Stage 8 Scope and existing owners — [source_intake.rs:650](../../../crates/eliot-daemon/src/plugin_host/host/source_intake.rs#L650).
 Stage 8 Callback binding — [source_intake.rs:735](../../../crates/eliot-daemon/src/plugin_host/host/source_intake.rs#L735), [host.rs:3107](../../../plugins/codex/src/host.rs#L3107), [detector.rs:192](../../../crates/eliot-store/src/task_attempts/detector.rs#L192), [context.rs:1163](../../../crates/eliot-store/src/context.rs#L1163).
-Stage 8 Correction delivery and compaction — [journal.rs:220](../../../crates/eliot-plugin/src/peer/journal.rs#L220), [turn_control.rs:55](../../../crates/eliot-store/src/task_attempts/turn_control.rs#L55), [source_intake.rs:814](../../../crates/eliot-daemon/src/plugin_host/host/source_intake.rs#L814), [turn_control.rs:176](../../../crates/eliot-store/src/task_attempts/turn_control.rs#L176), [host.rs:2653](../../../plugins/codex/src/host.rs#L2653), [host.rs:2946](../../../plugins/codex/src/host.rs#L2946), [host.rs:4856](../../../plugins/codex/src/host.rs#L4856).
+Stage 8 Correction delivery and compaction — [task_runtime.rs:460](../../../crates/eliot-daemon/src/plugin_host/host/task_runtime.rs#L460), [Muse compaction receipt](../../../plugins/muse/src/events/mod.rs#L3416), [journal.rs:220](../../../crates/eliot-plugin/src/peer/journal.rs#L220), [turn_control.rs:55](../../../crates/eliot-store/src/task_attempts/turn_control.rs#L55), [source_intake.rs:814](../../../crates/eliot-daemon/src/plugin_host/host/source_intake.rs#L814), [turn_control.rs:176](../../../crates/eliot-store/src/task_attempts/turn_control.rs#L176), [host.rs:2653](../../../plugins/codex/src/host.rs#L2653), [host.rs:2946](../../../plugins/codex/src/host.rs#L2946), [host.rs:4856](../../../plugins/codex/src/host.rs#L4856).
 Stage 8 Bounded Task Stop decision — [detector.rs:211](../../../crates/eliot-store/src/task_attempts/detector.rs#L211), [detector.rs:361](../../../crates/eliot-store/src/task_attempts/detector.rs#L361), [task_attempts.rs:2398](../../../crates/eliot-store/src/task_attempts.rs#L2398), [task_execution.rs:268](../../../crates/eliot-core/src/task_execution.rs#L268), [tasks.rs:4367](../../../crates/eliot-store/src/tasks.rs#L4367), [task_records.rs:381](../../../crates/eliot-daemon/src/router/task_records.rs#L381), [task_attempts.rs:2415](../../../crates/eliot-store/src/task_attempts.rs#L2415).
 Stage 8 Deadlines and recovery — [journal.rs:292](../../../crates/eliot-plugin/src/peer/journal.rs#L292), [host.rs:858](../../../plugins/codex/src/host.rs#L858), [host.rs:1418](../../../plugins/codex/src/host.rs#L1418), [task_execution.rs:1814](../../../crates/eliot-daemon/src/router/command/task_execution.rs#L1814), [host.rs:2905](../../../plugins/codex/src/host.rs#L2905), [provider_holds.rs:199](../../../crates/eliot-store/src/provider_holds.rs#L199), [events.rs:1412](../../../plugins/claude/src/events.rs#L1412), [events/mod.rs:1851](../../../plugins/codex/src/events/mod.rs#L1851), [provider_holds.rs:481](../../../crates/eliot-store/src/provider_holds.rs#L481).
 Stage 8 Vendor qualification — [host.rs:931](../../../plugins/claude/src/host.rs#L931), [tagged events](https://github.com/openai/codex/blob/rust-v0.172.0/codex-rs/hooks/src/lib.rs#L26-L42), [Stop input](https://github.com/openai/codex/blob/rust-v0.172.0/codex-rs/hooks/src/schema.rs#L547-L563), [insertion_facts.rs:16](../../../crates/eliot-daemon/src/router/insertion_facts.rs#L16), [context_notes.rs:242](../../../crates/eliot-daemon/src/router/context_notes.rs#L242), [wake.rs:304](../../../crates/eliot-daemon/src/router/wake.rs#L304).

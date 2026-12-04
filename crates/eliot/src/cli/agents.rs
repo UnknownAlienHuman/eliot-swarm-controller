@@ -3,9 +3,8 @@ use super::args::{
     AnswerArgs, ApproveArgs, AttachArgs, CompactArgs, ConfigureArgs, DenyArgs, DetachArgs,
     DigestArgs, DiscoverArgs, GenerationArgs, InjectCliArgs, InterruptArgs, LaunchArgs,
     LaunchQueueArgs, ModelsArgs, PageArgs, QuotaArgs, ReadGenerationArgs, ResumeArgs, SendArgs,
-    SteerArgs, StopArgs, WaitArgs, WorktreeArgs, WorktreeCommand, WorktreeRemoveArgs,
+    SteerArgs, StopArgs, WaitArgs, WakeArgs, WorktreeArgs, WorktreeCommand, WorktreeRemoveArgs,
 };
-use super::support::read_and_print;
 use super::support::{
     DEFAULT_WAIT_SECONDS, Failure, INTERRUPTED_EXIT_CODE, MAX_ANSWERS_FILE_BYTES, command_value,
     mutation_id, parse_goal_json, print_value, response_exit_code, submit_and_print,
@@ -13,15 +12,16 @@ use super::support::{
     validate_limit, validate_no_policy, wait_deadline, wait_for_command, wait_for_linked_turn,
     wait_for_turn,
 };
+use super::support::{mutate_and_print, read_and_print};
 use super::waits::{WaitClient, unsettled};
 use eliot_core::ErrorCode;
 use eliot_core::api::harness::{QuotaUsageOrigin, RECOMMENDED_QUOTA_RESERVE_PERCENT};
 use eliot_core::api::{
-    AgentDiscoverRequest, AgentGetRequest, AgentGetResponse, CommandGetRequest, DiscoverPage,
-    ExternalSessionAdoptionPreflight, HarnessListRequest, HarnessListResponse,
-    HarnessModelsRequest, HarnessModelsResponse, HarnessQuotaRequest, HarnessQuotaResponse,
-    MAX_SWARM_WAIT_TARGETS, SwarmDigestRequest, SwarmDigestResponse, SwarmWaitRequest,
-    SwarmWaitResponse, WaitTurnRef,
+    AgentDiscoverRequest, AgentGetRequest, AgentGetResponse, AgentWakeCondition, AgentWakeRequest,
+    AgentWakeResponse, CommandGetRequest, DiscoverPage, ExternalSessionAdoptionPreflight,
+    HarnessListRequest, HarnessListResponse, HarnessModelsRequest, HarnessModelsResponse,
+    HarnessQuotaRequest, HarnessQuotaResponse, MAX_SWARM_WAIT_TARGETS, SwarmDigestRequest,
+    SwarmDigestResponse, SwarmWaitRequest, SwarmWaitResponse, WaitTurnRef,
 };
 use eliot_core::{
     CommandText, ConfigureCommandArgs, InjectArgs, InjectPoint, ResumeCommandArgs, StopCommandArgs,
@@ -962,6 +962,26 @@ pub(crate) async fn run_worktree(
     }
 }
 
+pub(crate) async fn run_wake(
+    args: WakeArgs,
+    data_dir: PathBuf,
+    json_output: bool,
+    id: Option<String>,
+) -> Result<u8, Failure> {
+    let request = AgentWakeRequest {
+        id: mutation_id(id)?,
+        condition: AgentWakeCondition::FileAppears { path: args.file },
+        timeout_secs: args.timeout_seconds,
+    };
+    mutate_and_print!(
+        &data_dir,
+        json_output,
+        "agent.wake",
+        request,
+        AgentWakeResponse
+    )
+}
+
 pub(crate) async fn run_wait(
     WaitArgs {
         all,
@@ -1464,7 +1484,7 @@ pub(crate) async fn swarm_digest(
     if to.trim().is_empty() {
         return Err(Failure::new(2, "swarm digest requires --to AGENT"));
     }
-    if ids.is_empty() || ids.len() > MAX_SWARM_WAIT_TARGETS {
+    if ids.len() > MAX_SWARM_WAIT_TARGETS {
         return Err(Failure::new(
             2,
             "swarm digest requires 1..=256 captured ids",

@@ -705,7 +705,7 @@ pub(super) fn child_attention_activity(
     captured: &CapturedAgent,
     suspicion_window: Duration,
 ) -> Option<&'static str> {
-    if captured.children.unfinished == 0 {
+    if captured.children.lost == 0 && captured.children.stalled == 0 {
         return None;
     }
     let threshold = i64::try_from(suspicion_window.as_millis()).unwrap_or(i64::MAX);
@@ -715,9 +715,7 @@ pub(super) fn child_attention_activity(
         .is_some_and(|age| age >= threshold);
     if matches!(captured.agent.state, AgentState::Idle | AgentState::Stopped) || manager_silent {
         Some("manager_inactive_with_unfinished_children")
-    } else if captured.agent.state == AgentState::Busy
-        && (captured.children.lost > 0 || captured.children.stalled > 0)
-    {
+    } else if matches!(captured.agent.state, AgentState::Busy | AgentState::Waiting) {
         Some("child_progress_needs_manager")
     } else {
         None

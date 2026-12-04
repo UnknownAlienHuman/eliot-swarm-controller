@@ -71,6 +71,20 @@ impl NativeStdioConfig for MuseStdioConfig {
         "userInput/request",
     ];
 
+    /// Installed 1.4.25 streaming notifications outside the normalized
+    /// event projection, skipped before the bounded queue. `item/delta`
+    /// (per-token appends; the authoritative terminal `item/completed`
+    /// carries every committed fact) and `turn/toolBatchSubmitted`
+    /// (scheduling signal; the submitted calls arrive as `item/started`)
+    /// are explicitly ignored by the event task, so a token burst must not
+    /// fence exact lifecycle facts (`turn/completed`, approvals) behind
+    /// the lossy latch. Neither feeds progress pulses on its own: deltas
+    /// carry no turn binding, and every batch is followed by pulsing
+    /// `item/started` frames.
+    fn consumes_notification(method: &str) -> bool {
+        !matches!(method, "item/delta" | "turn/toolBatchSubmitted")
+    }
+
     fn map_response_error(error: SharedErrorBody) -> Result<Value> {
         // Schema errors table: only pre-admission/validation errors prove the
         // command was not admitted. Anything else — `interrupted`/`cancelled`,

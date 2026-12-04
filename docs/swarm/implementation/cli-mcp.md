@@ -35,6 +35,8 @@
 
 Признак «метод является мутацией с caller-retained id» выводится в core из METHODS: mutation flag плюс наличие `id` в JSON Schema DTO. MCP/CLI используют этот общий query; отдельного вручную поддерживаемого списка методов с id нет.
 
+`swarm wake --file out/build.done --timeout-seconds 7200` registers a wake for the calling Agent's current turn. Use a fresh path relative to the Agent's managed worktree and have the background command write that file when its work finishes. The Agent can end the turn as soon as registration returns. The daemon waits for the registered turn to settle and sends one bounded completion fact with the retained delivery command ID. Retry an uncertain registration with the original `--id` and the same arguments. Use `swarm cmd show` with the delivery ID to read its outcome. Stop retires an unsent wake in the same transaction that admits Stop.
+
 Поле handler в core — типизированная связь/идентификатор, не указатель на функцию из daemon: обратного crate dependency нет. Из объявления выводится интерфейс обработчиков; daemon реализует его, а сборка проверяет наличие и request/response типы каждого метода. Реализации handler остаются в daemon, второй вручную поддерживаемый каталог metadata там не создаётся.
 
 ErrorCode имеет стабильные строки на проводе. Миграция не переименовывает существующие ошибки молча. Новое поле входа описывается в схеме и передаётся всеми нужными мостами; неизвестные поля и методы дают явный отказ. Удалённому клиенту не показываются скрытые методы через help/search.
@@ -201,6 +203,8 @@ Stop отличается от cancel: held(blocked:owner_stop) сохраняе
 ### Управление Task и вердикты ролей
 
 Все мутации несут устойчивый `id` и ожидаемую ревизию изменяемого объекта. Команды Task добавляют `task_id`; owner-команды Task — `expected_rev`, команды роли также `gen`, `attempt_id` и subject. Config/routes/workflow edit используют expected_rev своего определения и не требуют фиктивной Task. Principal и назначенная роль берутся из соединения. CLI лишь отображает эти поля; MCP не получает расширенный путь.
+
+A remote manager calls the Task rows marked remote in METHODS for Tasks of its granted Projects, with delegated Owner authority narrowed by the Grant. For it, `task.gate.decide` covers review, analysis and dependency Gates only. The set and the Owner decision behind it are in [remote-mcp.md](remote-mcp.md#набор-менеджера).
 
 | Метод | Допуск и аргументы | Результат |
 | --- | --- | --- |

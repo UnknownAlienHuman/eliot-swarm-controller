@@ -19,7 +19,7 @@ impl Router {
         let previews = &self.inner.bus.previews;
         let principal_key = match principal {
             Principal::Agent { id, .. } => format!("agent:{id}"),
-            Principal::RemoteAccess(grant) => format!("remote_access:{}", grant.revision),
+            Principal::RemoteAccess(_, call) => call.identity.principal(),
             other => principal_name(other),
         };
         let (mut watch, mut snapshot) = {

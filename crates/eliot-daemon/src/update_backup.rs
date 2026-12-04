@@ -31,6 +31,33 @@ pub enum StoreReplacementReplay {
     WithConfig,
 }
 const RUNTIME_RESTORE: &str = "runtime-restore";
+
+/// Every Task Runtime opens the journal for its original start before spawn.
+/// Restore and journal retirement preserve that evidence until a backup can
+/// account for the start, so an orphaned segment or marker also fences it.
+pub(crate) fn restored_task_start_has_journal(
+    root: &Path,
+    start: &eliot_core::CommandScope,
+) -> Result<bool> {
+    let plugins = root.join("plugins");
+    let journal = Binding::from(start).path(&plugins)?;
+    let name = journal
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| restore_gap("Restored Task start has no Runtime journal filename"))?;
+    for path in [
+        journal.clone(),
+        plugins.join(format!("{name}.1")),
+        plugins.join(format!("{name}{}", retention::RETIREMENT_SUFFIX)),
+        plugins.join(format!("{name}.quarantine")),
+        plugins.join(eliot_core::task_source_pending_name(&start.op_id)),
+    ] {
+        if existing_store_file(&path)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
 const BACKUP_MANIFEST_VERSION: u8 = 2;
 const MAX_BACKUP_MANIFEST_BYTES: u64 = 64 * 1024 * 1024;
 const CONFIG_FILE: &str = "config.toml";

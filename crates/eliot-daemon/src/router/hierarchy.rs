@@ -579,6 +579,33 @@ pub(super) fn authorize_agent_read(
     }
 }
 
+/// `agent.get` and `agent.result` also permit a direct native-child read.
+/// Return the bound generation so a result page cannot include earlier turns.
+pub(super) fn authorize_agent_status_read(
+    store: &Store,
+    principal: &Principal,
+    id: &str,
+    generation: Option<i64>,
+) -> Result<Option<i64>> {
+    match authorize_agent_read(store, principal, id, generation) {
+        Ok(()) => Ok(None),
+        Err(error) if error.code == ErrorCode::NotAllowed => {
+            if let Principal::Agent {
+                id: parent,
+                generation: parent_generation,
+            } = principal
+                && let Some(child_generation) =
+                    store.native_child_generation(parent, *parent_generation, id)?
+                && generation.is_none_or(|expected| expected == child_generation)
+            {
+                return Ok(Some(child_generation));
+            }
+            Err(error)
+        }
+        Err(error) => Err(error),
+    }
+}
+
 pub(super) fn authorize_retained_work_read(
     store: &Store,
     principal: &Principal,

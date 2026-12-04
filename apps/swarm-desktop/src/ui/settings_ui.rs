@@ -940,6 +940,7 @@ impl DesktopApp {
                         scope: eliot_core::api::CleanupScope::All,
                         project: None,
                         older_than: None,
+                        retire_native_store: None,
                         continuation,
                     };
                     let result = client::block_on(async {

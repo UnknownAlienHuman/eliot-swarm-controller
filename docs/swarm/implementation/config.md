@@ -119,14 +119,14 @@ actions = ["launch", "send"]
 issuer = "https://<Access team name>.cloudflareaccess.com"
 subject = "<стабильный sub пользователя>"
 projects = ["<registered test project ID>"]
-methods = ["api.methods", "api.help", "task.get", "task.list", "task.create"]
+methods = ["api.methods", "api.help", "task.list", "task.get", "task.create"]  # любое подмножество набора менеджера
 rev = 1
 expires_utc = "2027-01-01T00:00:00Z"
 ```
 
 По умолчанию `tunnel_config_source = "local"`. Swarm пишет локальный ingress для защищённого Access hostname на `127.0.0.1` и возвращает 404 для остальных hostname. Порт по умолчанию — 3617. Нулевой порт позволяет выбрать свободный порт и передать его в ingress после запуска origin. Супервизор передаёт cloudflared путь к файлу credentials и явно включает нормализацию ingress. Значения Access остаются в локальной конфигурации владельца.
 
-Смена или отзыв Grant требует новой ревизии. Для отзыва можно очистить `methods` и увеличить `rev`; полный отзыв также удаляет запись. Discovery использует явно разрешённые `api.methods` и `api.help`. Доступные методы Task ограничивает реестр METHODS. Включение и настройки ingress требуют перезапуска процесса; правки Grant действуют со следующего вызова.
+Смена или отзыв Grant требует новой ревизии. Для отзыва можно очистить `methods` и увеличить `rev`; полный отзыв также удаляет запись. Discovery использует явно разрешённые `api.methods` и `api.help`. Grant may list any subset of the [manager set](remote-mcp.md#набор-менеджера); the registry refuses other methods. Включение и настройки ingress требуют перезапуска процесса; правки Grant действуют со следующего вызова.
 
 Проверки — просто команды в workflow.toml, без Rust-кода на каждый линтер. Там же гейты ручного режима и сроки (значения стартовые). workflow.toml настраивает поддерживаемый конвейер (проверки, роли, gates); произвольно программировать любой граф работы он не умеет, и это отдельная функция со своей ценой.
 
@@ -257,7 +257,10 @@ an expected revision and a mutation ID.
 The config revision guards replacement of the full definition. A trigger
 keeps its definition revision, cursor and pending ID when an edit leaves that
 trigger unchanged. Before preparing a pending action again, the scheduler
-reads the firing's ordinary admission receipt by ID.
+reads the firing's ordinary admission receipt by ID. Sequences removed by a
+recorded non-destructive compaction are proven-removed history rather than a
+source gap: the scheduler skips them while scanning and holds the revision
+only on an unproven hole.
 
 Идентичность срабатывания — (trigger id, ревизия, плановое время UTC) для cron или (trigger id, ревизия, Event.seq) для события; из неё получается устойчивый admission id. Scheduler хранит в Store курсор и не больше одного pending firing на trigger id. Правка сохраняет прежний pending с исходной ревизией и источником. До отправки pending сохраняется. Обычный Task или Envelope, его admission receipt и продвижение курсора фиксируются одной транзакцией Store. Окончательный отказ продвигает курсор при закрытии pending. После принятия действие принадлежит обычной Task/Delivery. Её последующая предметная неудача не отключает trigger.
 
