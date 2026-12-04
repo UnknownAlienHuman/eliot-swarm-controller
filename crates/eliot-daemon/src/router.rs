@@ -23,19 +23,14 @@ mod goals;
 mod handoff;
 mod harness_check;
 pub(crate) use harness_check::HarnessCheckCleanupScan;
+mod folder_intake;
 mod hierarchy;
 mod inference;
 mod insertion_facts;
 mod instructions;
 pub(crate) mod launch_queue;
 mod launch_refusal;
-mod launch_result;
 mod legacy_reset_settlement;
-mod task_checks;
-mod task_publication;
-mod task_records;
-mod triggers;
-pub(crate) use launch_result::RULE_WORKTREE_GUARD_ARG;
 mod loss_recovery;
 mod organization;
 mod overview;
@@ -49,12 +44,15 @@ mod provider_resilience;
 mod quota;
 mod resolution;
 mod routing;
-mod rules;
 mod sources;
 mod status;
 mod swarm_usage;
 mod switch;
 mod task_card;
+mod task_checks;
+mod task_publication;
+mod task_records;
+mod triggers;
 mod turn_preview;
 mod update_health;
 mod update_probe;
@@ -75,24 +73,22 @@ pub(crate) use coordination::run_mail_reoffer;
 pub(crate) use digests::run_completion_digest;
 use eliot_core::{is_attachment_verb, is_start_verb, is_user_event_verb};
 pub(crate) use goals::{real_goal_check, run_goal_driver, run_project_checks};
+pub(crate) use triggers::run_trigger_scheduler;
 pub(crate) use wake::run_agent_wakes;
 pub(crate) use work_truth::{run_task_exports, run_work_truth};
 
 use self::plugin_host::{AgentCredentials, PluginHost, PluginHostOptions, UnknownCommands};
 use crate::{
-    automation::RuleDefinition,
     bus::Bus,
     common::{now_ms, valid_environment_name},
     config::OnRestart,
     monitor::{Monitoring, ObservationFacts},
-    scripts::auth::{RunCredentialGuard, RunCredentialRegistry, SavedRunPrincipal},
     workspaces::WorkspaceManager,
 };
 use eliot_core::{
-    Agent, AgentOrigin, AgentState, Command, CommandState, Error, Event, FrozenScriptContext,
-    FrozenScriptRun, NativeStoreBinding, Result, RunDefinitionArgs, ScriptProcessResult,
-    SecretPolicy, SessionUsage, SubmitCommand, Turn, TurnOutcome, TurnState, WorkspacePhase,
-    WorkspacePreparationInput,
+    Agent, AgentOrigin, AgentState, Command, CommandState, Error, Event, NativeStoreBinding,
+    Result, SecretPolicy, SessionUsage, SubmitCommand, Turn, TurnOutcome, TurnState,
+    WorkspacePhase, WorkspacePreparationInput,
     api::{
         AgentConfigView, AgentDiscoverRequest, AgentEditsRequest, AgentEditsResponse,
         AgentGetRequest, AgentGetResponse, AgentGitRequest, AgentGitResponse, AgentHistoryRequest,
@@ -110,19 +106,17 @@ use eliot_core::{
         MaintenanceRunRequest, MaintenanceRunResponse, ObservationPage, ObservationQuery,
         ObservationView, ObserveHeavyRequest, ObserveHeavyResponse, ProcessPageCursor,
         ProjectCheckConfiguration, ProjectDiscoverRequest, ProjectRegistrationView,
-        ProviderClearHoldRequest, ProviderHoldsRequest, RuleGetRequest, RuleStateView,
-        SWITCH_BLANK_SCOPE_ARG, SWITCH_PROJECT_REVISION_ARG, ShutdownMode, SourceState,
-        SwarmWaitRequest, SwarmWaitResponse, TimerGetRequest, TimerStateView, TurnGetRequest,
-        UsageScopeView, UsageSummaryRequest, UsageSummaryResponse, WaitEntryResult,
-        WorkSummaryView, WorkerTaskHealth, WorkerTaskStatus, fair_excerpt_cap,
-        is_supported_harness,
+        ProviderClearHoldRequest, ProviderHoldsRequest, SWITCH_BLANK_SCOPE_ARG,
+        SWITCH_PROJECT_REVISION_ARG, ShutdownMode, SourceState, SwarmWaitRequest,
+        SwarmWaitResponse, TurnGetRequest, UsageScopeView, UsageSummaryRequest,
+        UsageSummaryResponse, WaitEntryResult, WorkSummaryView, WorkerTaskHealth, WorkerTaskStatus,
+        fair_excerpt_cap, is_supported_harness,
     },
 };
 use eliot_plugin::{MAX_EVENT_BYTES, sync::LockExt};
 use eliot_store::{
     Admission, AgentListFilter, CommandSubmission, OwnerProcess, ProjectRegistrationInput,
-    RestartResumeCandidate, RuleProcessingState, SubmissionContext, TimerDefinitionInput,
-    TimerSlotAdmission, TimerSlotCommit,
+    RestartResumeCandidate, SubmissionContext,
 };
 use serde_json::{Value, json};
 use std::{
@@ -147,7 +141,6 @@ const EVENT_RESPONSE_ENTRIES_MAX_BYTES: usize =
     EVENT_RESPONSE_MAX_BYTES - EVENT_RESPONSE_WRAPPER_RESERVE_BYTES;
 const LIVE_WAIT_MAX_MS: u64 = 30_000;
 const STATUS_BLOCKER_MAX: usize = 64;
-const RUN_WORKER_FORCE_GRACE: Duration = Duration::from_secs(15);
 /// Keep startup recovery bounded by actual resume-command settlement rather
 /// than admitting the entire retained fleet at once.
 const RESTART_RESUME_BATCH_SIZE: usize = 4;
@@ -269,13 +262,9 @@ struct RouterInner {
     owner_token: String,
     secrets: SecretSet,
     agent_credentials: AgentCredentials,
-    run_credentials: RunCredentialRegistry,
     unknown_commands: UnknownCommands,
     unknown_causes: Mutex<HashMap<String, String>>,
-    rule_definitions: Mutex<HashMap<(String, String), (i64, RuleDefinition)>>,
-    rule_inventory_ready: AtomicBool,
     assignment_observations: Mutex<crate::automation::assignment::Observations>,
-    rule_source_files: Mutex<HashMap<String, HashMap<String, String>>>,
     catalog_cache: Mutex<catalog::CatalogCache>,
     allowance_reads: Mutex<quota::AllowanceReads>,
     profile_cache: Mutex<crate::config::ProfileCache>,
@@ -301,9 +290,8 @@ struct RouterInner {
     restart_writes: RwLock<()>,
     shutdown_ready: AtomicBool,
     progress: watch::Sender<u64>,
-    run_cancellation: watch::Sender<bool>,
+    operation_cancellation: watch::Sender<bool>,
     workspace_check_locks: Mutex<HashMap<PathBuf, std::sync::Weak<AsyncMutex<()>>>>,
-    run_workers: Mutex<HashMap<String, RunWorkerHandle>>,
     inference_ops: AsyncMutex<()>,
     inference_runner: AsyncMutex<()>,
     inference_workers: Mutex<HashMap<String, tokio::task::JoinHandle<()>>>,
@@ -441,11 +429,6 @@ struct PluginCrashStatus {
     truncated: bool,
 }
 
-struct RunWorkerHandle {
-    task: tokio::task::JoinHandle<()>,
-    completed: watch::Receiver<bool>,
-}
-
 #[derive(Clone)]
 enum Principal {
     Owner,
@@ -460,12 +443,6 @@ enum Principal {
         generation: i64,
     },
     Attempt(eliot_core::CommandScope, String),
-    ProjectRule {
-        registration: Box<ProjectRegistrationView>,
-    },
-    Run {
-        run_command_id: String,
-    },
 }
 
 pub(crate) struct RpcLogContext {
@@ -773,10 +750,9 @@ impl Router {
         let stand_store_root = crate::config::stand_store_root(&data_root)?;
         let secrets: SecretSet = Arc::new(Mutex::new(HashSet::from([owner_token.clone()])));
         let agent_credentials: AgentCredentials = Arc::new(Mutex::new(Default::default()));
-        let run_credentials = RunCredentialRegistry::default();
         let unknown_commands: UnknownCommands = Arc::new(Mutex::new(Default::default()));
         let (progress, _) = watch::channel(0_u64);
-        let (run_cancellation, _) = watch::channel(false);
+        let (operation_cancellation, _) = watch::channel(false);
         let (goal_reconcile, _) = watch::channel(0_u64);
         let (launch_arbitration, _) = watch::channel(0_u64);
         let monitoring = Monitoring::new(Arc::clone(&store), bus.clone(), Arc::clone(&secrets));
@@ -832,13 +808,9 @@ impl Router {
                 owner_token,
                 secrets,
                 agent_credentials,
-                run_credentials,
                 unknown_commands,
                 unknown_causes: Mutex::new(HashMap::new()),
-                rule_definitions: Mutex::new(HashMap::new()),
-                rule_inventory_ready: AtomicBool::new(false),
                 assignment_observations: Mutex::default(),
-                rule_source_files: Mutex::new(HashMap::new()),
                 catalog_cache,
                 allowance_reads: Mutex::new(quota::AllowanceReads::default()),
                 profile_cache: Mutex::new(crate::config::ProfileCache::default()),
@@ -874,8 +846,7 @@ impl Router {
                 restart_writes: RwLock::new(()),
                 shutdown_ready: AtomicBool::new(false),
                 progress,
-                run_cancellation,
-                run_workers: Mutex::new(HashMap::new()),
+                operation_cancellation,
                 workspace_check_locks: Mutex::new(HashMap::new()),
                 inference_ops: AsyncMutex::new(()),
                 inference_runner: AsyncMutex::new(()),
@@ -1325,11 +1296,10 @@ impl Router {
     pub(crate) async fn request_force(&self) {
         self.inner.plugin_host.close_discovery_admission();
         let _store = self.inner.store.lock().await;
-        let _run_workers = self.inner.run_workers.lock_recover();
         self.inner.mode.store(MODE_FORCE, Ordering::SeqCst);
         self.inner.workspaces.close_startup_admission();
         self.inner.plugin_host.close_startup_admission();
-        self.inner.run_cancellation.send_replace(true);
+        self.inner.operation_cancellation.send_replace(true);
         self.inner.shutdown_ready.store(true, Ordering::SeqCst);
         drop(_store);
         self.signal_progress();
@@ -1397,12 +1367,10 @@ impl Router {
         match self.inner.mode.load(Ordering::SeqCst) {
             MODE_FORCE | MODE_RESTART => Ok(self.inner.shutdown_ready.load(Ordering::SeqCst)),
             MODE_DRAIN if self.inner.shutdown_ready.load(Ordering::SeqCst) => {
-                // The blocker list already names live Run workers, but the
-                // exit gate repeats the cheap registry check explicitly so a
-                // worker the bounded receipt omits can never end the drain.
+                // The exit gate repeats the bounded status checks so a
+                // blocker omitted from the response cannot end the drain.
                 Ok(self.status_blockers().await?.is_empty()
                     && !self.inference_workers_active()
-                    && !self.run_workers_active()
                     && self.inner.cleanup_worker.lock_recover().is_none())
             }
             _ => Ok(false),
@@ -1411,38 +1379,11 @@ impl Router {
 
     pub(crate) async fn force_owned_processes(&self) {
         self.stop_inference_workers().await;
-        let workers = {
-            let _store = self.inner.store.lock().await;
-            let mut workers = self.inner.run_workers.lock_recover();
-            self.inner.mode.fetch_max(MODE_FORCE, Ordering::SeqCst);
-            self.inner.workspaces.close_startup_admission();
-            self.inner.plugin_host.close_startup_admission();
-            self.inner.run_cancellation.send_replace(true);
-            workers.drain().collect::<Vec<_>>()
-        };
-        let deadline = Instant::now() + RUN_WORKER_FORCE_GRACE;
-        for (run_id, mut worker) in workers {
-            match timeout_at(deadline, &mut worker.task).await {
-                Ok(Ok(())) => {}
-                Ok(Err(_)) => {
-                    self.settle_run_worker_unknown(&run_id, "script_worker_failed")
-                        .await;
-                }
-                Err(_) => {
-                    self.settle_run_worker_unknown(&run_id, "script_force_shutdown_unsettled")
-                        .await;
-                    let mut active = self.inner.run_workers.lock_recover();
-                    if worker.task.is_finished() {
-                        drop(active);
-                        let _ = worker.task.await;
-                    } else {
-                        active.insert(run_id, worker);
-                    }
-                }
-            }
-        }
+        self.inner.mode.fetch_max(MODE_FORCE, Ordering::SeqCst);
+        self.inner.operation_cancellation.send_replace(true);
         self.inner.workspaces.stop_all(true).await;
         self.inner.plugin_host.force_all(false).await;
+        let deadline = Instant::now() + Duration::from_secs(15);
         let mut progress = self.progress_receiver();
         let _ = timeout_at(deadline, async {
             while self.inner.cleanup_worker.lock_recover().is_some() {
@@ -1927,6 +1868,18 @@ impl Router {
     pub(crate) fn note_events(&self, events: &[Event]) {
         self.note_unknown(events);
         self.signal_progress();
+    }
+
+    pub(crate) fn subscribe_events(&self) -> broadcast::Receiver<Event> {
+        self.inner.bus.subscribe()
+    }
+
+    pub(crate) async fn event_high_water(&self) -> Result<i64> {
+        self.inner.store.lock().await.high_water()
+    }
+
+    pub(crate) fn operation_cancellation_receiver(&self) -> watch::Receiver<bool> {
+        self.inner.operation_cancellation.subscribe()
     }
 
     pub(crate) async fn report_acl_repairs(
@@ -2675,34 +2628,6 @@ impl Router {
             crate::automation::git_integrate_timeout_ms(definition.timeout.as_deref())?;
         let caller = match principal {
             Principal::Owner => None,
-            Principal::ProjectRule {
-                registration: saved,
-            } => {
-                if definition.repository != saved.id
-                    || expected_registration.is_some_and(|expected| expected != saved.as_ref())
-                {
-                    return Err(Error::new(
-                        ErrorCode::NotAllowed,
-                        "project git.integrate repository differs from its saved principal",
-                    ));
-                }
-                let registration = self
-                    .inner
-                    .store
-                    .lock()
-                    .await
-                    .get_project_registration("owner", &saved.id)?
-                    .ok_or_else(|| {
-                        Error::new(ErrorCode::NotAllowed, "project registration was removed")
-                    })?;
-                if registration != **saved {
-                    return Err(Error::new(
-                        ErrorCode::NotAllowed,
-                        "project git.integrate registration changed before preparation",
-                    ));
-                }
-                None
-            }
             Principal::Agent { id, generation } => {
                 let (agent, registration) = {
                     let store = self.inner.store.lock().await;
@@ -2768,7 +2693,7 @@ impl Router {
             _ => {
                 return Err(Error::new(
                     ErrorCode::NotAllowed,
-                    "git.integrate requires Owner, project-rule, or manager authority",
+                    "git.integrate requires Owner or manager authority",
                 ));
             }
         };
@@ -2786,7 +2711,6 @@ impl Router {
                         "Git integration repository is not registered",
                     )
                 })?,
-            Principal::ProjectRule { registration } => registration.as_ref().clone(),
             Principal::Agent { .. } => self
                 .inner
                 .store
@@ -2985,62 +2909,6 @@ impl Router {
         })
     }
 
-    pub(crate) async fn issue_run_credential(
-        &self,
-        command: &Command,
-    ) -> Result<(RunCredentialGuard, SavedRunPrincipal)> {
-        if command.verb != "run"
-            || command.state != CommandState::Dispatched
-            || command.target.is_some()
-            || command.generation.is_some()
-            || command.request_id.is_some()
-        {
-            return Err(Error::new(
-                ErrorCode::BadState,
-                "Run credentials require a dispatched targetless run command",
-            ));
-        }
-        let saved_principal = if let Some(project_id) = command.principal.strip_prefix("project:") {
-            if project_id.trim().is_empty() {
-                return Err(Error::new(
-                    ErrorCode::NotAllowed,
-                    "stored Run principal is invalid",
-                ));
-            }
-            let registration = self
-                .inner
-                .store
-                .lock()
-                .await
-                .get_project_registration("owner", project_id)?
-                .ok_or_else(|| {
-                    Error::new(ErrorCode::NotAllowed, "Run project registration is absent")
-                })?;
-            if registration.id != project_id {
-                return Err(Error::new(
-                    ErrorCode::SourceIntegrity,
-                    "Run project scope changed",
-                ));
-            }
-            registration.validate()?;
-            SavedRunPrincipal::ProjectRule {
-                registration: Box::new(registration),
-            }
-        } else if command.principal == "owner" {
-            SavedRunPrincipal::Owner
-        } else {
-            return Err(Error::new(
-                ErrorCode::NotAllowed,
-                "stored Run principal is unsupported",
-            ));
-        };
-        let guard = self
-            .inner
-            .run_credentials
-            .issue(command.id.clone(), saved_principal.clone())?;
-        Ok((guard, saved_principal))
-    }
-
     async fn prepare_git_fetch_submission(
         &self,
         mut request: SubmitCommand,
@@ -3082,43 +2950,10 @@ impl Router {
                         "Git fetch repository is not registered",
                     )
                 })?,
-            Principal::ProjectRule {
-                registration: saved,
-            } => {
-                let saved = saved.as_ref();
-                if definition.repository != saved.id {
-                    return Err(Error::new(
-                        ErrorCode::NotAllowed,
-                        "project git.fetch repository differs from its saved principal",
-                    ));
-                }
-                if expected_registration.is_some_and(|expected| expected != saved) {
-                    return Err(Error::new(
-                        ErrorCode::NotAllowed,
-                        "project git.fetch registration differs from its saved principal",
-                    ));
-                }
-                let current = self
-                    .inner
-                    .store
-                    .lock()
-                    .await
-                    .get_project_registration("owner", &saved.id)?
-                    .ok_or_else(|| {
-                        Error::new(ErrorCode::NotAllowed, "project registration was removed")
-                    })?;
-                if current != *saved {
-                    return Err(Error::new(
-                        ErrorCode::NotAllowed,
-                        "project registration changed before git.fetch preparation",
-                    ));
-                }
-                saved.clone()
-            }
             _ => {
                 return Err(Error::new(
                     ErrorCode::NotAllowed,
-                    "git.fetch requires the Owner or saved project principal",
+                    "git.fetch requires the Owner principal",
                 ));
             }
         };
@@ -3139,437 +2974,6 @@ impl Router {
         })?;
         self.prepare_submission_after_authorization(request, principal, true, false)
             .await
-    }
-
-    pub(crate) async fn prepare_owner_submission(
-        &self,
-        mut request: SubmitCommand,
-    ) -> Result<PreparedSubmission> {
-        if request.verb == "git.integrate" {
-            return self
-                .prepare_git_integrate_submission(request, &Principal::Owner, None)
-                .await;
-        }
-        if request.verb == "git.fetch" {
-            return self
-                .prepare_git_fetch_submission(request, &Principal::Owner, None)
-                .await;
-        }
-        validate_rule_launch_action(&request, None)?;
-        validate_rule_resume_action(&request, None)?;
-        authorize_command(&Principal::Owner, &mut request)?;
-        let prepared = self
-            .prepare_submission_with_routing(
-                request,
-                &Principal::Owner,
-                false,
-                SubmissionScope::Verify,
-                routing::LaunchRouting {
-                    owner_automation: true,
-                    ..Default::default()
-                },
-                false,
-            )
-            .await?;
-        validate_rule_launch_preparation(&prepared)?;
-        validate_rule_resume_preparation(&prepared, None)?;
-        Ok(prepared)
-    }
-
-    /// Prepare a targetless global rule Run under the current Owner Run grant.
-    /// Ordinary Owner command submission still rejects Run in `authorize_command`.
-    pub(crate) async fn prepare_owner_rule_run_submission(
-        &self,
-        mut request: SubmitCommand,
-        context: FrozenScriptContext,
-    ) -> Result<PreparedSubmission> {
-        if request.verb != "run" || !request.id.is_empty() || request.has_agent_bindings() {
-            return Err(Error::new(
-                ErrorCode::Invalid,
-                "Owner event Run must be targetless and unbound",
-            ));
-        }
-        let definition: RunDefinitionArgs =
-            eliot_core::api::discovery::decode_params_at(request.args.clone(), "params.args")?;
-        let automation = crate::config::load_automation_config(&self.inner.data_root)?;
-        let policy = self.secret_policy_snapshot();
-        let frozen = crate::scripts::freeze::freeze_global_run(
-            definition,
-            &automation.run,
-            &self.inner.data_root,
-            context,
-            policy.as_ref(),
-        )?;
-        request.args = serde_json::to_value(frozen).map_err(|_| {
-            Error::new(ErrorCode::Internal, "frozen Owner Run could not be encoded")
-        })?;
-        self.prepare_submission_after_authorization(request, &Principal::Owner, false, false)
-            .await
-    }
-
-    /// Freeze a timer Run under its live Owner or project grant before admission.
-    pub(crate) async fn prepare_timer_rule_run_submission(
-        &self,
-        mut request: SubmitCommand,
-        project: Option<&eliot_core::api::ProjectRegistrationView>,
-        context: FrozenScriptContext,
-    ) -> Result<PreparedSubmission> {
-        if request.verb != "run"
-            || !request.id.is_empty()
-            || request.has_agent_bindings()
-            || context.timer().is_none()
-        {
-            return Err(Error::new(
-                ErrorCode::Invalid,
-                "timer Run must be targetless, unbound, and carry timer context",
-            ));
-        }
-        context.validate()?;
-        match project {
-            Some(registration) => {
-                let definition: RunDefinitionArgs = eliot_core::api::discovery::decode_params_at(
-                    request.args.clone(),
-                    "params.args",
-                )?;
-                let policy = self.secret_policy_snapshot();
-                let frozen = crate::scripts::freeze_project_run(
-                    definition,
-                    registration,
-                    context,
-                    policy.as_ref(),
-                )?;
-                request.args = serde_json::to_value(frozen).map_err(|_| {
-                    Error::new(
-                        ErrorCode::Internal,
-                        "frozen project Run could not be encoded",
-                    )
-                })?;
-                self.prepare_project_rule_submission(request, registration)
-                    .await
-            }
-            None => {
-                self.prepare_owner_rule_run_submission(request, context)
-                    .await
-            }
-        }
-    }
-
-    pub(crate) async fn prepare_project_rule_submission(
-        &self,
-        request: SubmitCommand,
-        registration: &ProjectRegistrationView,
-    ) -> Result<PreparedSubmission> {
-        self.prepare_project_rule_submissions(vec![request], registration)
-            .await?
-            .pop()
-            .ok_or_else(|| {
-                Error::new(
-                    ErrorCode::Internal,
-                    "project preparation omitted its command",
-                )
-            })
-    }
-
-    pub(crate) async fn prepare_project_rule_submissions(
-        &self,
-        requests: Vec<SubmitCommand>,
-        registration: &ProjectRegistrationView,
-    ) -> Result<Vec<PreparedSubmission>> {
-        registration.validate()?;
-        crate::automation::verify_project_registration(&self.inner.data_root, registration).await?;
-        let principal = Principal::ProjectRule {
-            registration: Box::new(registration.clone()),
-        };
-        let mut prepared = Vec::with_capacity(requests.len());
-        for request in requests {
-            let prepared_request = if request.verb == "git.integrate" {
-                self.prepare_git_integrate_submission(request, &principal, Some(registration))
-                    .await?
-            } else if request.verb == "git.fetch" {
-                self.prepare_git_fetch_submission(request, &principal, Some(registration))
-                    .await?
-            } else {
-                self.prepare_submission(request, &principal).await?
-            };
-            validate_rule_launch_preparation(&prepared_request)?;
-            validate_rule_resume_preparation(&prepared_request, Some(registration))?;
-            if let (Some(target), Some(generation)) = (
-                prepared_request.request.target.as_deref(),
-                prepared_request.request.expected_generation,
-            ) {
-                if prepared_request.request.verb == "resume" {
-                    self.verify_project_rule_resume_target(registration, target, generation)
-                        .await?;
-                } else {
-                    self.verify_project_rule_target(registration, target, generation)
-                        .await?;
-                }
-            }
-            prepared.push(prepared_request);
-        }
-        Ok(prepared)
-    }
-
-    pub(crate) async fn verify_project_rule_submission_authority(
-        &self,
-        requests: &[SubmitCommand],
-        registration: &ProjectRegistrationView,
-    ) -> Result<()> {
-        registration.validate()?;
-        crate::automation::verify_project_registration(&self.inner.data_root, registration).await?;
-        let principal = Principal::ProjectRule {
-            registration: Box::new(registration.clone()),
-        };
-        for request in requests {
-            let mut authorized = request.clone();
-            authorize_command(&principal, &mut authorized)?;
-        }
-        Ok(())
-    }
-
-    /// Prepare ordinary action payload after catch-up has already preflighted every
-    /// project authority and frozen workspace binding in the request.
-    pub(crate) async fn prepare_project_rule_submission_after_authority(
-        &self,
-        request: SubmitCommand,
-        registration: &ProjectRegistrationView,
-    ) -> Result<PreparedSubmission> {
-        if request.verb == "git.integrate" {
-            let principal = Principal::ProjectRule {
-                registration: Box::new(registration.clone()),
-            };
-            return self
-                .prepare_git_integrate_submission(request, &principal, Some(registration))
-                .await;
-        }
-        if request.verb == "git.fetch" {
-            let principal = Principal::ProjectRule {
-                registration: Box::new(registration.clone()),
-            };
-            return self
-                .prepare_git_fetch_submission(request, &principal, Some(registration))
-                .await;
-        }
-        validate_rule_launch_action(&request, Some(registration))?;
-        validate_rule_resume_action(&request, Some(registration))?;
-        let principal = Principal::ProjectRule {
-            registration: Box::new(registration.clone()),
-        };
-        let prepared = self
-            .prepare_submission_after_authorization(request, &principal, true, false)
-            .await?;
-        validate_rule_launch_preparation(&prepared)?;
-        validate_rule_resume_preparation(&prepared, Some(registration))?;
-        if prepared.request.verb == "resume"
-            && let (Some(target), Some(generation)) = (
-                prepared.request.target.as_deref(),
-                prepared.request.expected_generation,
-            )
-        {
-            self.verify_project_rule_resume_target(registration, target, generation)
-                .await?;
-        }
-        Ok(prepared)
-    }
-
-    async fn verify_project_rule_target(
-        &self,
-        registration: &ProjectRegistrationView,
-        target: &str,
-        generation: i64,
-    ) -> Result<()> {
-        let Some((agent, workspace)) = self
-            .project_rule_target_snapshot(target, generation)
-            .await?
-        else {
-            return Err(Error::new(
-                ErrorCode::StaleGeneration,
-                "project action generation is stale",
-            ));
-        };
-        self.verify_project_rule_target_workspace(
-            registration,
-            &agent,
-            workspace.as_ref(),
-            generation,
-        )
-        .await
-    }
-
-    async fn verify_project_rule_resume_target(
-        &self,
-        registration: &ProjectRegistrationView,
-        target: &str,
-        generation: i64,
-    ) -> Result<()> {
-        let Some((agent, workspace)) = self
-            .project_rule_target_snapshot(target, generation)
-            .await?
-        else {
-            return Err(Error::new(
-                ErrorCode::StaleGeneration,
-                "project resume generation is stale",
-            ));
-        };
-        self.verify_project_rule_target_workspace(
-            registration,
-            &agent,
-            workspace.as_ref(),
-            generation,
-        )
-        .await?;
-        validate_project_rule_resume_profile(registration, &agent)
-    }
-
-    async fn verify_project_rule_resume_after_admission(
-        &self,
-        registration: &ProjectRegistrationView,
-        command: &Command,
-    ) -> Result<()> {
-        registration.validate()?;
-        let target = command
-            .target
-            .as_deref()
-            .ok_or_else(|| Error::new(ErrorCode::Invalid, "project resume has no Agent target"))?;
-        let retained_generation = command.generation.ok_or_else(|| {
-            Error::new(
-                ErrorCode::Invalid,
-                "project resume has no retained generation",
-            )
-        })?;
-        let Some((agent, workspace)) = self
-            .project_rule_target_snapshot(target, retained_generation)
-            .await?
-        else {
-            return Err(Error::new(
-                ErrorCode::StaleGeneration,
-                "project resume no longer targets its retained Agent generation",
-            ));
-        };
-        validate_project_rule_resume_profile(registration, &agent)?;
-        match workspace {
-            Some(workspace) => {
-                crate::automation::verify_managed_project_resume_workspace(
-                    registration,
-                    &workspace,
-                    &agent,
-                    command,
-                )
-                .await
-            }
-            None => {
-                self.verify_project_rule_target_workspace(
-                    registration,
-                    &agent,
-                    None,
-                    retained_generation,
-                )
-                .await
-            }
-        }
-    }
-
-    pub(crate) async fn verify_project_rule_target_scope(
-        &self,
-        registration: &ProjectRegistrationView,
-        target: &str,
-        generation: i64,
-    ) -> Result<bool> {
-        let Some((agent, workspace)) = self
-            .project_rule_target_snapshot(target, generation)
-            .await?
-        else {
-            return Ok(false);
-        };
-        self.verify_project_rule_target_workspace(
-            registration,
-            &agent,
-            workspace.as_ref(),
-            generation,
-        )
-        .await?;
-        Ok(true)
-    }
-
-    async fn project_rule_target_snapshot(
-        &self,
-        target: &str,
-        expected_generation: i64,
-    ) -> Result<Option<(eliot_core::Agent, Option<eliot_core::WorkspacePreparation>)>> {
-        let store = self.inner.store.lock().await;
-        let agent = store
-            .get_agent(target)?
-            .ok_or_else(|| Error::new(ErrorCode::NotFound, "project action Agent was not found"))?;
-        if expected_generation != agent.generation {
-            return Ok(None);
-        }
-        let workspace = store.get_workspace(target)?;
-        Ok(Some((agent, workspace)))
-    }
-
-    async fn verify_project_rule_target_workspace(
-        &self,
-        registration: &ProjectRegistrationView,
-        agent: &eliot_core::Agent,
-        workspace: Option<&eliot_core::WorkspacePreparation>,
-        generation: i64,
-    ) -> Result<()> {
-        let target_workspace = agent.workspace.as_deref().ok_or_else(|| {
-            Error::new(
-                ErrorCode::NotAllowed,
-                "project action Agent has no workspace",
-            )
-        })?;
-        if let Some(workspace) = workspace {
-            crate::automation::verify_managed_project_workspace(
-                registration,
-                workspace,
-                target_workspace,
-                generation,
-            )
-            .await
-        } else if target_workspace == registration.checkout {
-            crate::automation::verify_project_registration(&self.inner.data_root, registration)
-                .await
-        } else {
-            Err(Error::new(
-                ErrorCode::NotAllowed,
-                "project action workspace is not the registered checkout",
-            ))
-        }
-    }
-
-    pub(crate) async fn verify_project_rule_submission_target_generation(
-        &self,
-        request: &SubmitCommand,
-    ) -> Result<()> {
-        let target = request
-            .target
-            .as_deref()
-            .ok_or_else(|| Error::new(ErrorCode::Invalid, "project action has no Agent target"))?;
-        let expected_generation = request.expected_generation.ok_or_else(|| {
-            Error::new(
-                ErrorCode::Invalid,
-                "project action has no expected generation",
-            )
-        })?;
-        let store = self.inner.store.lock().await;
-        let agent = store
-            .get_agent(target)?
-            .ok_or_else(|| Error::new(ErrorCode::NotFound, "project action Agent was not found"))?;
-        if agent.generation != expected_generation {
-            return Err(Error::new(
-                ErrorCode::StaleGeneration,
-                "project action generation is stale",
-            ));
-        }
-        if agent.observe_only {
-            return Err(Error::new(
-                ErrorCode::NotAllowed,
-                "native control is unavailable for an observe-only Agent",
-            ));
-        }
-        Ok(())
     }
 
     async fn prepare_submission(
@@ -4880,207 +4284,6 @@ impl Router {
         })
     }
 
-    async fn rule_get(
-        &self,
-        params: RpcParams<'_, eliot_core::api::RuleGetRequest>,
-        principal: &Principal,
-    ) -> Result<RpcReply<eliot_core::api::RuleShowView>> {
-        require_owner(principal)?;
-        let request: RuleGetRequest = params.decode()?;
-        request.validate()?;
-        let rule_principal = rule_principal(request.project.as_deref());
-        let show = {
-            let store = self.inner.store.lock().await;
-            match store.get_rule_show(&rule_principal, &request.id)? {
-                Some(show) => show,
-                None if request.project.is_none() && store.rule_project_exists(&request.id)? => {
-                    return Err(Error::new(
-                        ErrorCode::NotFound,
-                        "rule is defined in a project. Use --project PROJECT",
-                    ));
-                }
-                None => return Err(Error::new(ErrorCode::NotFound, "rule was not found")),
-            }
-        };
-        let state = &show.state;
-        if state.validate().is_err() || state.id != request.id || state.project != request.project {
-            return Err(Error::new(
-                ErrorCode::SourceIntegrity,
-                "stored rule namespace differs from the request",
-            ));
-        }
-        let mut result = RpcReply::encode(show)
-            .map_err(|_| Error::new(ErrorCode::Internal, "rule state could not be encoded"))?;
-        self.redact_native_value(result.as_value_mut());
-        Ok(result)
-    }
-
-    async fn timer_get(
-        &self,
-        params: RpcParams<'_, eliot_core::api::TimerGetRequest>,
-        principal: &Principal,
-    ) -> Result<RpcReply<eliot_core::api::TimerStateView>> {
-        require_owner(principal)?;
-        let request: TimerGetRequest = params.decode()?;
-        request.validate()?;
-        let rule_principal = rule_principal(request.project.as_deref());
-        let store = self.inner.store.lock().await;
-        let state = rules::timer_readback(&store, &rule_principal, &request.id)?
-            .ok_or_else(|| Error::new(ErrorCode::NotFound, "timer was not found"))?;
-        request.validate_response(&state)?;
-        RpcReply::encode(state)
-            .map_err(|_| Error::new(ErrorCode::Internal, "timer state could not be encoded"))
-    }
-
-    pub(crate) fn install_rule_definitions(
-        &self,
-        principal: &str,
-        definitions: &[(i64, RuleDefinition)],
-        completion_interests: Vec<crate::automation::CompletionRuleInterest>,
-    ) {
-        if principal == "owner" {
-            let active = definitions
-                .iter()
-                .filter_map(|(_, definition)| definition.id.strip_prefix("assignment-"))
-                .collect();
-            self.inner
-                .assignment_observations
-                .lock_recover()
-                .retain_queues(&active);
-        }
-        let mut stored = self.inner.rule_definitions.lock_recover();
-        stored.retain(|(stored_principal, _), _| stored_principal != principal);
-        stored.extend(definitions.iter().map(|(revision, definition)| {
-            (
-                (principal.to_owned(), definition.id.clone()),
-                (*revision, definition.clone()),
-            )
-        }));
-        self.inner
-            .plugin_host
-            .install_completion_interests(principal, completion_interests);
-    }
-
-    pub(crate) fn mark_rule_inventory_ready(&self) {
-        self.set_rule_inventory_ready(true);
-    }
-
-    pub(crate) fn set_rule_inventory_ready(&self, ready: bool) {
-        self.inner
-            .rule_inventory_ready
-            .store(ready, Ordering::Release);
-    }
-
-    pub(crate) fn rule_inventory_ready(&self) -> bool {
-        self.inner.rule_inventory_ready.load(Ordering::Acquire)
-    }
-
-    pub(crate) fn remove_completion_interest(&self, principal: &str, id: &str) {
-        self.inner
-            .plugin_host
-            .remove_completion_interest(principal, id);
-    }
-
-    fn rule_definition(&self, principal: &str, id: &str) -> Option<(i64, RuleDefinition)> {
-        self.inner
-            .rule_definitions
-            .lock_recover()
-            .get(&(principal.to_owned(), id.to_owned()))
-            .cloned()
-    }
-
-    pub(crate) fn install_rule_source_files(
-        &self,
-        principal: &str,
-        files: &HashMap<String, String>,
-    ) {
-        let mut stored = self.inner.rule_source_files.lock_recover();
-        if files.is_empty() {
-            stored.remove(principal);
-        } else if stored.get(principal) != Some(files) {
-            stored.insert(principal.to_owned(), files.clone());
-        }
-    }
-
-    fn rule_source_file(&self, principal: &str, id: &str) -> Option<String> {
-        self.inner
-            .rule_source_files
-            .lock_recover()
-            .get(principal)?
-            .get(id)
-            .cloned()
-    }
-
-    pub(crate) async fn initialize_rules(
-        &self,
-        principal: &str,
-        definitions: &[eliot_store::RuleDefinitionInput],
-        timers: &[TimerDefinitionInput],
-        registration_now: i64,
-        absent_from_source: &[&str],
-        source_files: &HashMap<String, String>,
-    ) -> Result<Vec<RuleProcessingState>> {
-        self.validate_rule_definitions(principal, definitions)
-            .await?;
-
-        let change = {
-            let mut store = self.inner.store.lock().await;
-            let change = store.reconcile_rule_definitions(
-                principal,
-                definitions,
-                timers,
-                registration_now,
-                absent_from_source,
-            )?;
-            // rule.list holds this Store lock while reading the source map.
-            self.install_rule_source_files(principal, source_files);
-            self.publish_locked(&change.events);
-            change
-        };
-        if !change.events.is_empty() {
-            self.signal_progress();
-        }
-        self.rule_processing(principal).await
-    }
-
-    pub(crate) async fn validate_rule_definitions(
-        &self,
-        principal: &str,
-        definitions: &[eliot_store::RuleDefinitionInput],
-    ) -> Result<()> {
-        // Check every canonical definition before the first durable seed. Rule
-        // text is persisted by Store and must use the same known-secret policy
-        // as command semantic data.
-        for definition in definitions {
-            let value = definition.validated_value()?;
-            if contains_known_secret_including_keys(&value, &self.inner.secrets) {
-                return Err(Error::new(
-                    ErrorCode::SecretInPayload,
-                    "rule definition contains a known credential",
-                ));
-            }
-        }
-        for state in self.rule_processing(principal).await? {
-            for canonical in
-                std::iter::once(&state.current_definition).chain(state.retiring_definition.iter())
-            {
-                let value: Value = serde_json::from_str(canonical).map_err(|_| {
-                    Error::new(
-                        ErrorCode::SourceIntegrity,
-                        "stored rule definition is invalid",
-                    )
-                })?;
-                if contains_known_secret_including_keys(&value, &self.inner.secrets) {
-                    return Err(Error::new(
-                        ErrorCode::SecretInPayload,
-                        "stored rule definition contains a known credential",
-                    ));
-                }
-            }
-        }
-        Ok(())
-    }
-
     pub(crate) async fn reconcile_configured_projects(
         &self,
         inputs: &[ProjectRegistrationInput],
@@ -5106,239 +4309,8 @@ impl Router {
         Ok(change.value)
     }
 
-    pub(crate) async fn rule_processing(
-        &self,
-        principal: &str,
-    ) -> Result<Vec<RuleProcessingState>> {
-        let mut after_id = None;
-        let mut states = Vec::new();
-        loop {
-            let page = self.inner.store.lock().await.list_rule_processing_states(
-                principal,
-                after_id.as_deref(),
-                PAGE_MAX,
-            )?;
-            let page_len = page.len();
-            if page_len == 0 {
-                break;
-            }
-            for state in page {
-                after_id = Some(state.view.id.clone());
-                states.push(state);
-            }
-            if page_len < PAGE_MAX {
-                break;
-            }
-        }
-        Ok(states)
-    }
-
-    pub(crate) async fn settle_rule_backlog(
-        &self,
-        principal: &str,
-        state: &RuleStateView,
-        through: i64,
-        max_events: i64,
-        now: i64,
-    ) -> Result<RuleProcessingState> {
-        let change = {
-            let mut store = self.inner.store.lock().await;
-            let change = store.settle_rule_backlog(principal, state, through, max_events, now)?;
-            self.publish_locked(&change.events);
-            change
-        };
-        if !change.events.is_empty() {
-            self.signal_progress();
-        }
-        Ok(change.value)
-    }
-
-    pub(crate) async fn get_rule_timer(
-        &self,
-        principal: &str,
-        id: &str,
-    ) -> Result<Option<TimerStateView>> {
-        self.inner.store.lock().await.get_timer_state(principal, id)
-    }
-
-    pub(crate) async fn list_due_rule_timers(
-        &self,
-        principal: &str,
-        after_id: Option<&str>,
-        due_by_ms: i64,
-        limit: usize,
-    ) -> Result<Vec<TimerStateView>> {
-        self.inner
-            .store
-            .lock()
-            .await
-            .list_due_timer_states(principal, after_id, due_by_ms, limit)
-    }
-
-    pub(crate) async fn replay_rule_timer_slot(
-        &self,
-        principal: &str,
-        state: &TimerStateView,
-        scheduled_at_ms: i64,
-    ) -> Result<Option<TimerSlotAdmission>> {
-        self.inner
-            .store
-            .lock()
-            .await
-            .replay_timer_slot(principal, state, scheduled_at_ms)
-    }
-
-    pub(crate) async fn commit_rule_timer_slot(
-        &self,
-        principal: &str,
-        project: Option<&ProjectRegistrationView>,
-        state: &TimerStateView,
-        slot: TimerSlotCommit,
-        arbitration: Option<eliot_store::ArbitratedTimer>,
-        now: i64,
-    ) -> Result<Option<TimerSlotAdmission>> {
-        let scheduled_at_ms = slot.scheduled_at_ms;
-        let was_arbitrated = arbitration.is_some();
-        let admission = {
-            let mut store = self.inner.store.lock().await;
-            if let Some(admission) = store.replay_timer_slot(principal, state, scheduled_at_ms)? {
-                admission
-            } else {
-                if let Some(action) = slot.action.as_ref() {
-                    validate_prepared_rule_launch_command(action)?;
-                    validate_rule_resume_action(action, project)?;
-                }
-                if self.inner.mode.load(Ordering::SeqCst) != MODE_OPEN {
-                    return Ok(None);
-                }
-                if let Some(expected) = project {
-                    let current = store
-                        .get_project_registration("owner", &expected.id)?
-                        .ok_or_else(|| {
-                            Error::new(ErrorCode::NotAllowed, "project registration was removed")
-                        })?;
-                    if &current != expected {
-                        return Err(Error::new(
-                            ErrorCode::NotAllowed,
-                            "project registration changed before timer admission",
-                        ));
-                    }
-                }
-                let admission =
-                    store.commit_timer_slot_arbitrated(principal, state, slot, arbitration, now)?;
-                self.publish_locked(&admission.events);
-                admission
-            }
-        };
-        if admission.is_new
-            && let Some(child) = &admission.child
-        {
-            self.schedule_rule_admission(child);
-        }
-        if admission.is_new {
-            self.signal_progress();
-            if was_arbitrated {
-                self.signal_launch_arbitration();
-            }
-        }
-        Ok(Some(admission))
-    }
-
-    pub(crate) async fn commit_folder_timer_slot(
-        &self,
-        state: &TimerStateView,
-        slot: TimerSlotCommit,
-        rule_revision: i64,
-        input: eliot_store::FolderTaskInput,
-        now: i64,
-    ) -> Result<Option<TimerSlotAdmission>> {
-        let secrets = self.secret_policy_snapshot();
-        let mut store = self.inner.store.lock().await;
-        if !self.rule_firings_open() {
-            return Ok(None);
-        }
-        self.flush_task_controls(&mut store)?;
-        let admission =
-            store.commit_folder_timer_slot(state, slot, rule_revision, input, &secrets, now)?;
-        self.publish_locked(&admission.events);
-        if admission.is_new {
-            self.signal_progress();
-        }
-        Ok(Some(admission))
-    }
-
-    pub(crate) fn subscribe_rule_events(&self) -> broadcast::Receiver<Event> {
-        self.inner.bus.subscribe()
-    }
-
-    pub(crate) async fn rule_high_water(&self) -> Result<i64> {
-        self.inner.store.lock().await.high_water()
-    }
-
-    pub(crate) async fn read_rule_events(
-        &self,
-        after: i64,
-        through: i64,
-        limit: usize,
-    ) -> Result<Vec<Event>> {
-        self.inner
-            .store
-            .lock()
-            .await
-            .read_events(after, limit, Some(through))
-    }
-
-    pub(crate) async fn replay_rule_event_action(
-        &self,
-        principal: &str,
-        state: &RuleStateView,
-        revision: i64,
-        event_seq: i64,
-    ) -> Result<Option<eliot_store::RuleEventAdmission>> {
-        self.inner
-            .store
-            .lock()
-            .await
-            .replay_rule_event_action(principal, state, revision, event_seq)
-    }
-
-    pub(crate) fn rule_firings_open(&self) -> bool {
+    pub(crate) fn background_admission_open(&self) -> bool {
         self.inner.mode.load(Ordering::SeqCst) == MODE_OPEN
-    }
-
-    pub(crate) async fn advance_rule_cursor(
-        &self,
-        principal: &str,
-        state: &RuleStateView,
-        through: i64,
-        outcome: eliot_store::RuleCursorOutcome,
-    ) -> Result<RuleStateView> {
-        let change = {
-            let mut store = self.inner.store.lock().await;
-            let change = store.advance_rule_cursor(principal, state, through, outcome, now_ms())?;
-            self.publish_locked(&change.events);
-            change
-        };
-        self.signal_progress();
-        Ok(change.value)
-    }
-
-    pub(crate) async fn recover_rule_children(&self, limit: usize) -> Result<()> {
-        let mut after = None;
-        loop {
-            let children = {
-                let store = self.inner.store.lock().await;
-                store.recover_rule_children(after.as_deref(), limit)?
-            };
-            if children.is_empty() {
-                break;
-            }
-            for admission in children {
-                after = Some(admission.command.id.clone());
-                self.schedule_rule_admission(&admission);
-            }
-        }
-        Ok(())
     }
 
     async fn command_get(
@@ -5348,14 +4320,6 @@ impl Router {
     ) -> Result<RpcReply<eliot_core::Command>> {
         let request: CommandGetRequest = params.decode()?;
         request.validate()?;
-        if let Principal::Run { run_command_id, .. } = principal
-            && request.id.as_str() != run_command_id.as_str()
-        {
-            return Err(Error::new(
-                ErrorCode::NotAllowed,
-                "Run credentials are scoped to their own command",
-            ));
-        }
         let id = request.id.as_str();
         let mut command = {
             let store = self.inner.store.lock().await;
@@ -5492,9 +4456,7 @@ impl Router {
                     Some(vec![id.clone()])
                 }
             }
-            Principal::Run { .. }
-            | Principal::ProjectRule { .. }
-            | Principal::RemoteManager(_)
+            Principal::RemoteManager(_)
             | Principal::MemoryInference { .. }
             | Principal::Attempt(..)
             | Principal::Swarm(_) => {
@@ -5659,66 +4621,45 @@ impl Router {
             profile_native_child_usage,
             profile_native_child_usage_truncated,
         ) = store.doctor_usage_summaries()?;
-        let workflow = store.current_workflow_policy().and_then(|policy| {
-            let revision = policy.workflow_rev;
-            let required = store.required_task_checks_for_workflow(revision)?;
-            Ok(crate::automation::FolderTaskChecks { revision, required })
-        });
         drop(store);
         let data_root = self.inner.data_root.clone();
-        let secret_policy = self.secret_policy_snapshot();
-        let (
-            (owner_rules_drift, owner_rules_check_unavailable),
-            project_checks,
-            folder_compatibility,
-        ) = tokio::task::spawn_blocking(move || {
-            let owner_rules = match owner_rules_doctor::check(&data_root) {
-                Ok(files) => (files, false),
-                Err(_) => (Vec::new(), true),
-            };
-            let project_checks = match crate::config::load_project_registration_config(&data_root) {
-                Ok(projects) => {
-                    let registered = projects.len();
-                    let mut unconfigured_projects: Vec<_> = projects
-                        .into_iter()
-                        .filter(|project| {
-                            project
-                                .policy
-                                .as_ref()
-                                .and_then(|policy| policy.check.as_ref())
-                                .is_none()
-                        })
-                        .map(|project| project.id)
-                        .collect();
-                    let configured = registered - unconfigured_projects.len();
-                    unconfigured_projects.sort_unstable();
-                    unconfigured_projects
-                        .truncate(eliot_core::api::MAX_UNCONFIGURED_PROJECT_CHECKS);
-                    ProjectCheckConfiguration::Available {
-                        registered,
-                        configured,
-                        unconfigured_projects,
-                    }
-                }
-                Err(_) => ProjectCheckConfiguration::Unavailable,
-            };
-            let workflow = workflow.map_err(|error| error.sanitized(&secret_policy));
-            let folders = crate::automation::folder_compatibility(&data_root, &workflow)
-                .unwrap_or_else(|error| eliot_core::api::FolderCompatibility::Unavailable {
-                    reason: *error.sanitized(&secret_policy).message,
-                });
-            (owner_rules, project_checks, folders)
-        })
-        .await
-        .unwrap_or_else(|_| {
-            (
-                (Vec::new(), true),
-                ProjectCheckConfiguration::Unavailable,
-                eliot_core::api::FolderCompatibility::Unavailable {
-                    reason: "The configuration inspection did not finish".to_owned(),
-                },
-            )
-        });
+        let ((owner_rules_drift, owner_rules_check_unavailable), project_checks) =
+            tokio::task::spawn_blocking(move || {
+                let owner_rules = match owner_rules_doctor::check(&data_root) {
+                    Ok(files) => (files, false),
+                    Err(_) => (Vec::new(), true),
+                };
+                let project_checks =
+                    match crate::config::load_project_registration_config(&data_root) {
+                        Ok(projects) => {
+                            let registered = projects.len();
+                            let mut unconfigured_projects: Vec<_> = projects
+                                .into_iter()
+                                .filter(|project| {
+                                    project
+                                        .policy
+                                        .as_ref()
+                                        .and_then(|policy| policy.check.as_ref())
+                                        .is_none()
+                                })
+                                .map(|project| project.id)
+                                .collect();
+                            let configured = registered - unconfigured_projects.len();
+                            unconfigured_projects.sort_unstable();
+                            unconfigured_projects
+                                .truncate(eliot_core::api::MAX_UNCONFIGURED_PROJECT_CHECKS);
+                            ProjectCheckConfiguration::Available {
+                                registered,
+                                configured,
+                                unconfigured_projects,
+                            }
+                        }
+                        Err(_) => ProjectCheckConfiguration::Unavailable,
+                    };
+                (owner_rules, project_checks)
+            })
+            .await
+            .unwrap_or(((Vec::new(), true), ProjectCheckConfiguration::Unavailable));
         let response = HarnessDoctorResponse {
             rpc_latency: Some(self.inner.rpc_latencies.report()),
             harnesses,
@@ -5732,7 +4673,6 @@ impl Router {
             owner_rules_drift,
             owner_rules_check_unavailable,
             project_checks: Some(project_checks),
-            folder_compatibility: Some(folder_compatibility),
         };
         request
             .validate_response(&response)
@@ -6406,9 +5346,7 @@ impl Router {
                     }
                     (pairs, agents.len())
                 }
-                Principal::Run { .. }
-                | Principal::ProjectRule { .. }
-                | Principal::RemoteManager(_)
+                Principal::RemoteManager(_)
                 | Principal::MemoryInference { .. }
                 | Principal::Attempt(..)
                 | Principal::Swarm(_) => {
@@ -6497,20 +5435,13 @@ impl Router {
         let agent_caller = match principal {
             Principal::Owner => None,
             Principal::Agent { id, .. } => Some(id.clone()),
-            Principal::Run { .. }
-            | Principal::MemoryInference { .. }
+            Principal::MemoryInference { .. }
             | Principal::RemoteManager(_)
             | Principal::Attempt(..)
             | Principal::Swarm(_) => {
                 return Err(Error::new(
                     ErrorCode::NotAllowed,
                     "this principal cannot list Agents",
-                ));
-            }
-            Principal::ProjectRule { .. } => {
-                return Err(Error::new(
-                    ErrorCode::NotAllowed,
-                    "project rule authority cannot list Agents",
                 ));
             }
         };
@@ -7049,20 +5980,13 @@ impl Router {
         request.validate()?;
         match principal {
             Principal::Owner | Principal::Agent { .. } => {}
-            Principal::Run { .. }
-            | Principal::MemoryInference { .. }
+            Principal::MemoryInference { .. }
             | Principal::RemoteManager(_)
             | Principal::Attempt(..)
             | Principal::Swarm(_) => {
                 return Err(Error::new(
                     ErrorCode::NotAllowed,
                     "this principal cannot wait on tasks",
-                ));
-            }
-            Principal::ProjectRule { .. } => {
-                return Err(Error::new(
-                    ErrorCode::NotAllowed,
-                    "project rule authority cannot wait on tasks",
                 ));
             }
         }
@@ -7796,9 +6720,8 @@ impl Router {
                 Err(_error) if mode == ShutdownMode::Force && store.is_write_faulted() => None,
                 Err(error) => return Err(error),
             };
-            // Command and rule admissions serialize their final mode check
+            // Command and trigger admissions serialize their final mode check
             // under this same writer guard.
-            let _run_workers = self.inner.run_workers.lock_recover();
             self.inner.mode.fetch_max(
                 if mode == ShutdownMode::Force {
                     MODE_FORCE
@@ -7824,7 +6747,7 @@ impl Router {
             if mode == ShutdownMode::Force {
                 self.inner.workspaces.close_startup_admission();
                 self.inner.plugin_host.close_startup_admission();
-                self.inner.run_cancellation.send_replace(true);
+                self.inner.operation_cancellation.send_replace(true);
             }
             write
         };
@@ -7899,7 +6822,6 @@ impl Router {
         if !store.has_restart_work(lossless)?
             && !self.inner.workspaces.has_owned_processes()
             && !self.inference_workers_active()
-            && !self.run_workers_active()
         {
             return Ok(None);
         }
@@ -8347,145 +7269,15 @@ impl Router {
         Ok(Some(agent.to_owned()))
     }
 
-    async fn settle_run_worker_unknown(&self, run_id: &str, cause: &str) {
-        let process = crate::scripts::unobserved_process_result(false);
-        let outcome = json!({"code":"unknown", "cause":cause, "process":process});
-        if self
-            .settle(run_id, CommandState::Unknown, Some(outcome))
-            .await
-            .is_none()
-        {
-            self.note_unknown_if_uncertain(run_id, cause).await;
-        }
-    }
     pub(crate) fn schedule_command(&self, id: String, linked_id: Option<String>) {
         tokio::spawn(self.clone().process_command(id, linked_id));
-    }
-
-    fn schedule_rule_admission(&self, admission: &eliot_store::Admission) {
-        if let Some((id, linked_id)) = rule_admission_dispatch_plan(admission) {
-            self.schedule_command(id, linked_id);
-        }
-    }
-
-    pub(crate) fn run_cancellation_receiver(&self) -> watch::Receiver<bool> {
-        self.inner.run_cancellation.subscribe()
     }
 
     pub(crate) fn secret_policy_snapshot(&self) -> Arc<SecretPolicy> {
         let secrets = self.inner.secrets.lock_recover();
         Arc::new(SecretPolicy::new(secrets.iter()))
     }
-    pub(crate) fn script_secret_policy(&self, token: &str) -> Arc<SecretPolicy> {
-        let mut secrets = self.inner.secrets.lock_recover().clone();
-        secrets.insert(token.to_owned());
-        Arc::new(SecretPolicy::new(secrets.iter()))
-    }
 
-    pub(crate) async fn verify_run_registration(
-        &self,
-        registration: &ProjectRegistrationView,
-    ) -> Result<()> {
-        crate::automation::verify_project_registration(&self.inner.data_root, registration).await
-    }
-
-    #[expect(
-        clippy::disallowed_types,
-        reason = "This Router method verifies and returns the frozen owner script command."
-    )]
-    pub(crate) async fn verify_global_run(
-        &self,
-        frozen: &FrozenScriptRun,
-    ) -> Result<tokio::process::Command> {
-        let grant = crate::config::load_automation_config(&self.inner.data_root)?.run;
-        let policy = self.secret_policy_snapshot();
-        crate::scripts::freeze::verify_global_run(
-            frozen,
-            &grant,
-            &self.inner.data_root,
-            policy.as_ref(),
-        )
-    }
-
-    pub(crate) async fn admit_script_output(
-        &self,
-        run_id: &str,
-        actions: Vec<SubmitCommand>,
-        process: ScriptProcessResult,
-    ) -> Result<eliot_store::ScriptRunAdmission> {
-        let (result, write_faulted) = {
-            let mut store = self.inner.store.lock().await;
-            let result = if self.inner.mode.load(Ordering::SeqCst) == MODE_FORCE {
-                Err(Error::new(
-                    ErrorCode::NotAllowed,
-                    "force shutdown prevents script output admission",
-                ))
-            } else {
-                store.admit_script_output(run_id, actions, process, now_ms())
-            };
-            (result, store.is_write_faulted())
-        };
-        match result {
-            Ok(admission) => {
-                self.publish_locked(&admission.events);
-                if admission.is_new {
-                    for child in &admission.children {
-                        if matches!(child.state, CommandState::Accepted | CommandState::Queued) {
-                            self.schedule_command(child.id.clone(), None);
-                        }
-                    }
-                }
-                self.signal_progress();
-                Ok(admission)
-            }
-            Err(error) if write_faulted || error.code == ErrorCode::Unknown => {
-                self.note_unknown_if_uncertain(run_id, "script_output_commit_unknown")
-                    .await;
-                Err(Error::new(
-                    ErrorCode::Unknown,
-                    "script output admission outcome is unknown",
-                ))
-            }
-            Err(error) => Err(error),
-        }
-    }
-    pub(crate) async fn prepare_script_output(
-        &self,
-        actions: Vec<SubmitCommand>,
-        saved_principal: &SavedRunPrincipal,
-        frozen: &FrozenScriptRun,
-    ) -> Result<Vec<SubmitCommand>> {
-        let SavedRunPrincipal::ProjectRule { registration } = saved_principal else {
-            let _ = self.verify_global_run(frozen).await?;
-            let mut prepared = Vec::with_capacity(actions.len());
-            for action in actions {
-                prepared.push(self.prepare_owner_submission(action).await?.request);
-            }
-            return Ok(prepared);
-        };
-        let current = self
-            .inner
-            .store
-            .lock()
-            .await
-            .get_project_registration("owner", &registration.id)?
-            .ok_or_else(|| {
-                Error::new(ErrorCode::NotAllowed, "Run project registration is absent")
-            })?;
-        if &current != registration.as_ref() {
-            return Err(Error::new(
-                ErrorCode::NotAllowed,
-                "project registration changed during script execution",
-            ));
-        }
-        let prepared = self
-            .prepare_project_rule_submissions(actions, registration)
-            .await?;
-        Ok(prepared
-            .into_iter()
-            .map(|submission| submission.request)
-            .collect())
-    }
     fn redact_native_value(&self, value: &mut Value) {
         let secrets = self
             .inner
@@ -8518,7 +7310,6 @@ impl Router {
                 .map_or(usize::MAX, |bytes| bytes.len().saturating_sub(4));
             let outcome_budget = MAX_EVENT_BYTES.saturating_sub(overhead);
             crate::redaction::bound_outcome_diagnostics(outcome, outcome_budget);
-            eliot_core::bound_script_outcome_stderr(outcome, outcome_budget);
         }
         let persistence_cause = outcome
             .as_ref()
@@ -8569,7 +7360,6 @@ impl Router {
             serde_json::to_vec(&envelope).map_or(usize::MAX, |bytes| bytes.len().saturating_sub(4));
         let outcome_budget = MAX_EVENT_BYTES.saturating_sub(overhead);
         crate::redaction::bound_outcome_diagnostics(&mut outcome, outcome_budget);
-        eliot_core::bound_script_outcome_stderr(&mut outcome, outcome_budget);
         let (result, write_faulted) = {
             let mut store = self.inner.store.lock().await;
             let result = store.settle_stop_after_proven_exit(id, outcome, now_ms());
@@ -8919,28 +7709,6 @@ fn attention_inject_point(agent: &Agent) -> Option<eliot_core::InjectPoint> {
     .find_map(|(name, point)| points.iter().any(|value| value == name).then_some(point))
 }
 
-fn rule_admission_dispatch_plan(
-    admission: &eliot_store::Admission,
-) -> Option<(String, Option<String>)> {
-    let command = &admission.command;
-    if matches!(command.state, CommandState::Accepted | CommandState::Queued) {
-        let linked_id = admission
-            .linked_command
-            .as_ref()
-            .filter(|linked| matches!(linked.state, CommandState::Accepted | CommandState::Queued))
-            .map(|linked| linked.id.clone());
-        return Some((command.id.clone(), linked_id));
-    }
-    if is_start_verb(command.verb.as_str())
-        && command.state == CommandState::Applied
-        && let Some(linked) = &admission.linked_command
-        && matches!(linked.state, CommandState::Accepted | CommandState::Queued)
-    {
-        return Some((linked.id.clone(), None));
-    }
-    None
-}
-
 fn encoded_event_cost(event: &Event) -> Result<usize> {
     let encoded = serde_json::to_vec(event).map_err(|error| {
         Error::new(
@@ -8949,390 +7717,6 @@ fn encoded_event_cost(event: &Event) -> Result<usize> {
         )
     })?;
     Ok(encoded.len().saturating_add(1))
-}
-
-/// Project-rule verbs that address a live Agent: authorization and
-/// catch-up preparation both require their frozen target and generation.
-/// Every other project verb (`run`, `launch`, `git.fetch`, `notify`,
-/// `emit`, `mail.send`, `var.set`) is targetless on both paths. A newly
-/// authorized Agent-bound verb must extend this one list, never a second
-/// copy.
-pub(crate) fn project_rule_action_binds_agent_target(verb: &str) -> bool {
-    matches!(
-        verb,
-        "resume"
-            | "stop"
-            | "send"
-            | "steer"
-            | "inject"
-            | "interrupt"
-            | "approve"
-            | "deny"
-            | "answer"
-    )
-}
-
-fn validate_rule_launch_action(
-    request: &SubmitCommand,
-    project: Option<&ProjectRegistrationView>,
-) -> Result<()> {
-    if request.verb != "launch" {
-        return Ok(());
-    }
-    if !request.id.is_empty()
-        || request.target.is_some()
-        || request.expected_generation != Some(0)
-        || request.expected_turn_id.is_some()
-        || request.request_id.is_some()
-        || request.probe
-    {
-        return Err(Error::new(
-            ErrorCode::Invalid,
-            "rule launch must be targetless, generation 0, and unbound",
-        ));
-    }
-    let args = request
-        .args
-        .as_object()
-        .ok_or_else(|| Error::new(ErrorCode::Invalid, "rule launch args must be an object"))?;
-    if args.keys().any(|key| {
-        !matches!(
-            key.as_str(),
-            "profile" | "role" | "workspace" | "text" | "assignment" | "goal" | "no_policy"
-        )
-    }) {
-        return Err(Error::new(
-            ErrorCode::Invalid,
-            "rule launch accepts profile or role, workspace, text, assignment, goal and no_policy",
-        ));
-    }
-    goals::launch::validate_launch_inputs(&request.args, project.is_none())?;
-    let profile = args
-        .get("profile")
-        .map(|value| {
-            value
-                .as_str()
-                .filter(|name| {
-                    !name.trim().is_empty()
-                        && name.trim() == *name
-                        && !name.contains(concat!("$", "{"))
-                })
-                .ok_or_else(|| {
-                    Error::new(
-                        ErrorCode::Invalid,
-                        "rule launch profile must be a literal name",
-                    )
-                })
-        })
-        .transpose()?;
-    if let Some(role) = args.get("role") {
-        crate::config::validate_routing_role(role.as_str().ok_or_else(|| {
-            Error::new(
-                ErrorCode::Invalid,
-                "rule launch role must be a literal name",
-            )
-        })?)?;
-        if profile.is_some() {
-            return Err(Error::new(
-                ErrorCode::Invalid,
-                "rule launch uses profile or role",
-            ));
-        }
-    }
-    if args.contains_key("assignment") && project.is_some() {
-        return Err(Error::new(
-            ErrorCode::NotAllowed,
-            "folder assignment requires Owner automation",
-        ));
-    }
-    let workspace = args
-        .get("workspace")
-        .and_then(Value::as_str)
-        .filter(|workspace| {
-            !workspace.trim().is_empty()
-                && workspace.trim() == *workspace
-                && !workspace.contains(concat!("$", "{"))
-        })
-        .ok_or_else(|| {
-            Error::new(
-                ErrorCode::Invalid,
-                "rule launch workspace must be a literal path",
-            )
-        })?;
-    let text = match args.get("text") {
-        None => None,
-        Some(value) => Some(
-            value
-                .as_str()
-                .filter(|text| !text.trim().is_empty())
-                .ok_or_else(|| {
-                    Error::new(ErrorCode::Invalid, "rule launch text must be nonempty")
-                })?,
-        ),
-    };
-    if let Some(registration) = project {
-        registration.validate()?;
-        if !registration.actions.iter().any(|action| action == "launch") {
-            return Err(Error::new(
-                ErrorCode::NotAllowed,
-                "project rule is not approved for launch",
-            ));
-        }
-        if profile.is_some_and(|profile| {
-            !registration
-                .profiles
-                .iter()
-                .any(|approved| approved == profile)
-        }) {
-            return Err(Error::new(
-                ErrorCode::NotAllowed,
-                "project registration does not approve the launch profile",
-            ));
-        }
-        // The project API displays Windows paths without the verbatim prefix.
-        // Compare the same canonical checkout that Store will fence at admission.
-        let canonical = crate::setup::canonical_directory(std::path::Path::new(workspace))
-            .map_err(|_| {
-                Error::new(
-                    ErrorCode::NotAllowed,
-                    "project launch workspace is unavailable or unsafe",
-                )
-            })?;
-        if canonical != std::path::Path::new(&registration.checkout) {
-            return Err(Error::new(
-                ErrorCode::NotAllowed,
-                "project launch must use the registered checkout",
-            ));
-        }
-        if text.is_some() && !registration.actions.iter().any(|action| action == "send") {
-            return Err(Error::new(
-                ErrorCode::NotAllowed,
-                "project launch text requires the send action grant",
-            ));
-        }
-    }
-    Ok(())
-}
-
-/// A prepared rule launch: the daemon may have frozen the standard managed
-/// worktree of a worktree-mode project (an Owner rule cannot name one), and
-/// Store prepares it exactly as for an interactive launch.
-fn validate_rule_launch_preparation(prepared: &PreparedSubmission) -> Result<()> {
-    if prepared.request.verb != "launch" {
-        return Ok(());
-    }
-    validate_prepared_rule_launch_command(&prepared.request)
-}
-
-fn validate_prepared_rule_launch_command(request: &SubmitCommand) -> Result<()> {
-    if request.verb != "launch" {
-        return Ok(());
-    }
-    if !request.id.is_empty()
-        || request.target.is_some()
-        || request.expected_generation != Some(0)
-        || request.expected_turn_id.is_some()
-        || request.request_id.is_some()
-        || request.probe
-    {
-        return Err(Error::new(
-            ErrorCode::Invalid,
-            "rule launch must be targetless, generation 0, and unbound",
-        ));
-    }
-    let args = request.args.as_object().ok_or_else(|| {
-        Error::new(
-            ErrorCode::Invalid,
-            "prepared rule launch args must be an object",
-        )
-    })?;
-    if args.contains_key("worktree")
-        || args.contains_key("base")
-        || args
-            .get("profile_snapshot")
-            .and_then(|snapshot| snapshot.get("setup"))
-            .and_then(Value::as_array)
-            .is_some_and(|setup| !setup.is_empty())
-    {
-        return Err(Error::new(
-            ErrorCode::Unsupported,
-            "rule launch cannot name a worktree or base or run profile setup",
-        ));
-    }
-    let workspace = args
-        .get("workspace")
-        .and_then(Value::as_str)
-        .ok_or_else(|| Error::new(ErrorCode::Invalid, "prepared rule launch has no workspace"))?;
-    if args.get("project").and_then(Value::as_str) != Some(workspace) {
-        return Err(Error::new(
-            ErrorCode::SourceIntegrity,
-            "prepared rule launch project and workspace differ",
-        ));
-    }
-    Ok(())
-}
-
-fn validate_project_rule_launch_command(
-    registration: &ProjectRegistrationView,
-    command: &Command,
-) -> Result<()> {
-    if command.verb != "launch" {
-        return Ok(());
-    }
-    registration.validate()?;
-    if !registration.actions.iter().any(|action| action == "launch") {
-        return Err(Error::new(
-            ErrorCode::NotAllowed,
-            "project registration no longer approves launch",
-        ));
-    }
-    let profile = command
-        .args
-        .get("profile")
-        .and_then(Value::as_str)
-        .ok_or_else(|| {
-            Error::new(
-                ErrorCode::SourceIntegrity,
-                "project launch has no frozen profile",
-            )
-        })?;
-    if !registration
-        .profiles
-        .iter()
-        .any(|approved| approved == profile)
-    {
-        return Err(Error::new(
-            ErrorCode::NotAllowed,
-            "project registration no longer approves the launch profile",
-        ));
-    }
-    let workspace = command
-        .args
-        .get("workspace")
-        .and_then(Value::as_str)
-        .ok_or_else(|| {
-            Error::new(
-                ErrorCode::SourceIntegrity,
-                "project launch has no workspace",
-            )
-        })?;
-    if workspace != registration.checkout.as_str()
-        || command.args.get("project").and_then(Value::as_str) != Some(workspace)
-    {
-        return Err(Error::new(
-            ErrorCode::NotAllowed,
-            "project launch workspace differs from the registered checkout",
-        ));
-    }
-    if command.args.get("workspace_preparation").is_some()
-        || command.args.get("worktree").is_some()
-        || command.args.get("base").is_some()
-        || command
-            .args
-            .get("profile_snapshot")
-            .and_then(|snapshot| snapshot.get("setup"))
-            .and_then(Value::as_array)
-            .is_some_and(|setup| !setup.is_empty())
-    {
-        return Err(Error::new(
-            ErrorCode::Unsupported,
-            "project rule launch cannot prepare a worktree or run profile setup",
-        ));
-    }
-    if command.args.get("text").is_some()
-        && !registration.actions.iter().any(|action| action == "send")
-    {
-        return Err(Error::new(
-            ErrorCode::NotAllowed,
-            "project launch text requires the send action grant",
-        ));
-    }
-    Ok(())
-}
-
-fn validate_rule_resume_action(
-    request: &SubmitCommand,
-    project: Option<&ProjectRegistrationView>,
-) -> Result<()> {
-    if request.verb != "resume" {
-        return Ok(());
-    }
-    if !request.id.is_empty()
-        || !request
-            .target
-            .as_deref()
-            .is_some_and(|target| eliot_core::parse_agent_id(target).is_ok())
-        || request
-            .expected_generation
-            .is_none_or(|generation| generation < 0)
-        || request.expected_turn_id.is_some()
-        || request.request_id.is_some()
-        || request.probe
-    {
-        return Err(Error::new(
-            ErrorCode::Invalid,
-            "rule resume must bind the captured Agent and generation without turn or request fields",
-        ));
-    }
-    let args = request
-        .args
-        .as_object()
-        .ok_or_else(|| Error::new(ErrorCode::Invalid, "rule resume args must be an object"))?;
-    if args.keys().any(|key| key != "text") {
-        return Err(Error::new(
-            ErrorCode::Unsupported,
-            "rule resume accepts only optional new text; profile, subject and workspace are retained",
-        ));
-    }
-    let text = match args.get("text") {
-        None => None,
-        Some(Value::String(text)) if !text.trim().is_empty() => Some(text),
-        Some(_) => {
-            return Err(Error::new(
-                ErrorCode::Invalid,
-                "rule resume text must be a nonempty string when supplied",
-            ));
-        }
-    };
-    if text.is_some_and(|text| text.len() > MAX_EVENT_BYTES) {
-        return Err(Error::new(
-            ErrorCode::FrameTooLarge,
-            "rule resume text exceeds the 64 KiB persisted-text limit",
-        ));
-    }
-    if let Some(registration) = project {
-        registration.validate()?;
-        if !registration.actions.iter().any(|action| action == "resume") {
-            return Err(Error::new(
-                ErrorCode::NotAllowed,
-                "project rule is not approved for resume",
-            ));
-        }
-        if text.is_some() && !registration.actions.iter().any(|action| action == "send") {
-            return Err(Error::new(
-                ErrorCode::NotAllowed,
-                "project resume text requires the send action grant",
-            ));
-        }
-    }
-    Ok(())
-}
-
-fn validate_rule_resume_preparation(
-    prepared: &PreparedSubmission,
-    project: Option<&ProjectRegistrationView>,
-) -> Result<()> {
-    if prepared.request.verb != "resume" {
-        return Ok(());
-    }
-    validate_rule_resume_action(&prepared.request, project)?;
-    if prepared.workspace.is_some() {
-        return Err(Error::new(
-            ErrorCode::Unsupported,
-            "rule resume cannot create or prepare a workspace",
-        ));
-    }
-    Ok(())
 }
 
 fn validate_retained_resume_agent(agent: &Agent, command: &Command) -> Result<i64> {
@@ -9449,53 +7833,6 @@ fn validate_retained_resume_subject(agent: &Agent) -> Result<()> {
         return Err(Error::new(
             ErrorCode::SourceIntegrity,
             "non-Codex resume cannot use a Codex native store binding",
-        ));
-    }
-    Ok(())
-}
-
-fn validate_project_rule_resume_profile(
-    registration: &ProjectRegistrationView,
-    agent: &Agent,
-) -> Result<()> {
-    if !registration
-        .profiles
-        .iter()
-        .any(|approved| approved == &agent.profile)
-    {
-        return Err(Error::new(
-            ErrorCode::NotAllowed,
-            "project registration does not approve the retained Agent profile",
-        ));
-    }
-    Ok(())
-}
-
-fn validate_project_rule_resume_command(
-    registration: &ProjectRegistrationView,
-    command: &Command,
-    linked_input_pending: bool,
-) -> Result<()> {
-    if command.verb != "resume" {
-        return Ok(());
-    }
-    registration.validate()?;
-    if !registration.actions.iter().any(|action| action == "resume") {
-        return Err(Error::new(
-            ErrorCode::NotAllowed,
-            "project registration no longer approves resume",
-        ));
-    }
-    if linked_input_pending && !registration.actions.iter().any(|action| action == "send") {
-        return Err(Error::new(
-            ErrorCode::NotAllowed,
-            "project registration no longer approves the linked resume input",
-        ));
-    }
-    if !command.args.as_object().is_some_and(|args| args.is_empty()) {
-        return Err(Error::new(
-            ErrorCode::SourceIntegrity,
-            "project resume command must retain its input in the linked send",
         ));
     }
     Ok(())
@@ -10457,7 +8794,6 @@ fn reject_launch_derived_keys(args: &Value) -> Result<()> {
     }
     for reserved in [
         "registered_project",
-        RULE_WORKTREE_GUARD_ARG,
         eliot_core::PROJECT_CHECK_GOAL_ARG,
         eliot_core::PROJECT_POLICY_APPLIED_ARG,
         "admission_mode",
@@ -10572,8 +8908,6 @@ fn diagnostic_principal(principal: &Principal) -> String {
         Principal::MemoryInference { client_id, .. } => format!("memory_inference:{client_id}"),
         Principal::Agent { id, generation } => format!("{id}#{generation}"),
         Principal::Attempt(scope, _) => format!("attempt:{}:{}", scope.attempt_id, scope.rev),
-        Principal::ProjectRule { registration } => format!("project:{}", registration.id),
-        Principal::Run { run_command_id } => format!("run:{run_command_id}"),
     }
 }
 fn principal_name(principal: &Principal) -> String {
@@ -10584,16 +8918,7 @@ fn principal_name(principal: &Principal) -> String {
         Principal::MemoryInference { client_id, .. } => format!("memory_inference:{client_id}"),
         Principal::Agent { id, generation } => format!("agent:{id}:{generation}"),
         Principal::Attempt(scope, _) => format!("attempt:{}:{}", scope.attempt_id, scope.rev),
-        Principal::ProjectRule { registration } => format!("project:{}", registration.id),
-        Principal::Run { run_command_id, .. } => format!("run:{run_command_id}"),
     }
-}
-
-fn rule_principal(project: Option<&str>) -> String {
-    project.map_or_else(
-        || "owner".to_owned(),
-        |project| format!("project:{project}"),
-    )
 }
 
 fn task_launch_submit_result(receipt: eliot_core::api::TaskMutationResponse) -> Value {

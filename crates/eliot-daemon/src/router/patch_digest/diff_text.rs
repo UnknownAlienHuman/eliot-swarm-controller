@@ -23,8 +23,7 @@ impl Router {
         request.validate()?;
         let (agent, workspace, prepared, turn) = {
             let store = self.inner.store.lock().await;
-            let agent =
-                load_patch_agent(&store, principal, &request.id, request.generation, false)?;
+            let agent = load_patch_agent(&store, principal, &request.id, request.generation)?;
             if request
                 .generation
                 .is_some_and(|generation| generation != agent.generation)
@@ -160,8 +159,7 @@ impl Router {
         }
         {
             let store = self.inner.store.lock().await;
-            let current =
-                load_patch_agent(&store, principal, &agent.id, Some(agent.generation), false)?;
+            let current = load_patch_agent(&store, principal, &agent.id, Some(agent.generation))?;
             if current.generation != agent.generation
                 || current.workspace != agent.workspace
                 || store.get_workspace_by_path(&workspace)? != prepared

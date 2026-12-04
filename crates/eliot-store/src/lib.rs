@@ -54,8 +54,10 @@ mod canonical;
 mod capacity;
 mod control_failures;
 mod definitions;
+mod folder_intake;
 mod trigger_checkpoints;
 pub use definitions::AcceptedWorkflowPolicy;
+pub use folder_intake::FolderTaskInput;
 pub use trigger_checkpoints::{TriggerAdmission, TriggerSettlement};
 mod failed_custody;
 mod launch_queue;
@@ -63,7 +65,7 @@ mod launch_refusal;
 mod launch_result;
 mod online_backup;
 use eliot_core::ErrorCode;
-pub use launch_queue::{ArbitratedTimer, LAUNCH_SOURCE_SNAPSHOT_ARG, PendingLaunch, TimerWait};
+pub use launch_queue::{LAUNCH_SOURCE_SNAPSHOT_ARG, PendingLaunch};
 pub use online_backup::{BackupBoundary, RuntimeSourceWatermark};
 mod cleanup;
 pub use cleanup::{CleanupInventoryPage, CleanupJobReceipt, cleanup_worktree_command_id};
@@ -75,8 +77,6 @@ mod provider_holds;
 pub use projection_readers::ProjectionReaders;
 mod restart_queue;
 mod result_page;
-mod rules;
-mod scripts;
 mod settings;
 pub use settings::SettingsRouteUpdate;
 mod status_views;
@@ -110,18 +110,22 @@ pub use resolution::{
     ConfigureReadback, RemovalEvidence, TurnInactiveProof, WorkspaceLaunchCleanup,
 };
 pub use retention::{RetentionReport, RetentionSpaceStatus, StoreCompactionReport};
-pub use rules::{
-    FolderTaskInput, RuleCatchUpAction, RuleCatchUpActionOutcome, RuleCatchUpAdmission,
-    RuleCursorOutcome, RuleDefinitionInput, RuleEventAdmission, RuleEventInput,
-    RuleProcessingState, TimerDefinitionInput, TimerSlotAdmission, TimerSlotCommit,
-};
-pub use scripts::ScriptRunAdmission;
 pub use turn_recovery::{
     ActiveTurnRecovery, HistoricalTurn, HistoricalTurnCursor, NativeTurnProgress, RecoveredTurn,
     TurnStallEvidence,
 };
 pub use usage::ResolvedUsageScope;
 pub use workspace::StandWorkspaceRecord;
+
+/// A retained command whose legacy automation effect still needs reconciliation.
+/// The command ID is the original admission ID used for readback and settlement.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LegacyAutomationBlocker {
+    pub command_id: String,
+    pub verb: String,
+    pub state: CommandState,
+    pub subject_state: Option<String>,
+}
 
 /// Server-derived immutable input metadata carried by a prepared launch or send.
 pub const LAUNCH_SOURCE_RULES_ARG: &str = "_launch_source_owner_rules";
@@ -780,6 +784,86 @@ pub enum StoreOpenPhase {
 enum ReceiptWrite<'a> {
     Ordinary(&'a str),
     SealedRestart(&'a [(String, i64)]),
+}
+
+impl Store {
+    /// Return legacy Rule, timer, and Run commands whose effects are still
+    /// unresolved. Callers must reconcile each result by `command_id` before
+    /// removing the legacy admission authority.
+    pub fn pending_legacy_automation(&self) -> Result<Vec<LegacyAutomationBlocker>> {
+        self.ensure_committed_reads()?;
+        let mut statement = self
+            .connection
+            .prepare(
+                "SELECT id, verb, state FROM commands
+                 WHERE state IN ('accepted','queued','dispatched','unknown')
+                   AND (verb IN ('rule','rule.catch_up','timer.run','run')
+                        OR link_kind IN ('rule_action','run_output')
+                        OR (verb='launch' AND json_extract(args,'$.assignment.key') IS NOT NULL))
+                 ORDER BY created_at, id",
+            )
+            .map_err(sql_error!())?;
+        let rows = statement
+            .query_map([], |row| {
+                let state: String = row.get(2)?;
+                Ok(LegacyAutomationBlocker {
+                    command_id: row.get(0)?,
+                    verb: row.get(1)?,
+                    state: parse_command_state(&state),
+                    subject_state: None,
+                })
+            })
+            .map_err(sql_error!())?;
+        let mut blockers = rows
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(sql_error!())?;
+        drop(statement);
+
+        let mut statement = self
+            .connection
+            .prepare(
+                "SELECT l.id, l.target, l.generation, a.state FROM commands l
+             JOIN agents a ON a.id=l.target
+             WHERE l.verb='launch' AND l.state='applied'
+               AND json_extract(l.args,'$.assignment.key') IS NOT NULL
+               AND l.target IS NOT NULL AND l.generation IS NOT NULL
+             ORDER BY l.created_at, l.id",
+            )
+            .map_err(sql_error!())?;
+        let launches = statement
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, String>(3)?,
+                ))
+            })
+            .map_err(sql_error!())?;
+        for launch in launches {
+            let (command_id, agent, generation, subject_state) = launch.map_err(sql_error!())?;
+            if !assignment::assignment_generation_drained(&self.connection, agent, generation)? {
+                blockers.push(LegacyAutomationBlocker {
+                    command_id,
+                    verb: "launch".to_owned(),
+                    state: CommandState::Applied,
+                    subject_state: Some(subject_state),
+                });
+            }
+        }
+        blockers.sort_by(|left, right| left.command_id.cmp(&right.command_id));
+        Ok(blockers)
+    }
+}
+
+fn parse_command_state(state: &str) -> CommandState {
+    match state {
+        "accepted" => CommandState::Accepted,
+        "queued" => CommandState::Queued,
+        "dispatched" => CommandState::Dispatched,
+        "unknown" => CommandState::Unknown,
+        _ => unreachable!("legacy automation query filters unresolved states"),
+    }
 }
 
 impl Store {
@@ -5979,53 +6063,6 @@ fn ordinary_command_cause(command_id: &str) -> core::EventCause {
     }
 }
 
-fn annotate_new_command_cause_tx(
-    tx: &Transaction<'_>,
-    command_id: &str,
-    command_event: &mut Event,
-    cause: core::EventCause,
-) -> Result<()> {
-    validate_event_cause_shape(&cause, Some(command_id))?;
-    if cause.depth > 5 {
-        return Err(Error::new(
-            ErrorCode::BadState,
-            "rule cause depth exceeds the firing limit",
-        ));
-    }
-    if command_event.source != "daemon"
-        || !command_event.kind.starts_with("command.")
-        || command_event.data.get("command_id").and_then(Value::as_str) != Some(command_id)
-    {
-        return Err(Error::new(
-            ErrorCode::SourceIntegrity,
-            "command cause annotation does not match its new command event",
-        ));
-    }
-
-    let default_cause = core::EventCause {
-        command_id: command_id.to_owned(),
-        rule: None,
-        remote_call: None,
-        depth: 0,
-    };
-    let default_json = encode_json(&default_cause)?;
-    let cause_json = encode_json(&cause)?;
-    let changed = tx
-        .execute(
-            "UPDATE commands SET cause = ?1 WHERE id = ?2 AND cause = ?3",
-            params![cause_json, command_id, default_json],
-        )
-        .map_err(sql_error!())?;
-    if changed != 1 && command_cause_tx(tx, command_id)?.as_ref() != Some(&cause) {
-        return Err(Error::new(
-            ErrorCode::SourceIntegrity,
-            "new command cause could not be bound to its exact command",
-        ));
-    }
-
-    annotate_admission_event_cause_tx(tx, command_event, &cause)
-}
-
 /// Common direct/rule/script admission event boundary. The caller first binds
 /// the new command row; every returned event associated with that command uses
 /// this same compare-and-swap, including events without data.command_id.
@@ -6072,39 +6109,6 @@ fn annotate_admission_event_cause_tx(
         }
     }
     event.cause = Some(cause.clone());
-    Ok(())
-}
-
-fn annotate_admission_command_cause_tx(
-    tx: &Transaction<'_>,
-    command_id: &str,
-    events: &mut [Event],
-    cause: core::EventCause,
-) -> Result<()> {
-    let index = events
-        .iter()
-        .position(|event| {
-            event.kind.starts_with("command.")
-                && event.data.get("command_id").and_then(Value::as_str) == Some(command_id)
-        })
-        .ok_or_else(|| {
-            Error::new(
-                ErrorCode::SourceIntegrity,
-                "new admission has no matching command event",
-            )
-        })?;
-    annotate_new_command_cause_tx(tx, command_id, &mut events[index], cause.clone())?;
-    for (i, event) in events.iter_mut().enumerate() {
-        if i != index
-            && (event
-                .cause
-                .as_ref()
-                .is_some_and(|old| old.command_id == command_id)
-                || event.data.get("command_id").and_then(Value::as_str) == Some(command_id))
-        {
-            annotate_admission_event_cause_tx(tx, event, &cause)?;
-        }
-    }
     Ok(())
 }
 
@@ -6710,40 +6714,11 @@ fn insert_daemon_event_for_command(
             .generation
             .is_some_and(|generation| command.command.generation != Some(generation));
     event.cause = if bound {
-        if command.command.verb == "run"
-            && let Some(state @ ("applied" | "failed" | "unknown")) =
-                event.kind.strip_prefix("command.")
-        {
-            bind_run_settlement(&mut event.data, state, &command.command.principal)?;
-        }
         command_cause_tx(tx, command_id)?
     } else {
         None
     };
     insert_daemon_event_input(tx, event)
-}
-
-fn bind_run_settlement(data: &mut Value, state: &str, principal: &str) -> Result<()> {
-    let fields = data.as_object_mut().ok_or_else(|| {
-        Error::new(
-            ErrorCode::SourceIntegrity,
-            "Run settlement event must be an object",
-        )
-    })?;
-    fields.insert("verb".to_owned(), json!("run"));
-    fields.insert("state".to_owned(), json!(state));
-    if let Some(project) = principal.strip_prefix("project:") {
-        fields.insert("rule_project".to_owned(), json!(project));
-    }
-    // Reserve room for the event fields while keeping the exact process exit.
-    if encode_json(data)?.len() > MAX_EVENT_BYTES
-        && let Some(mut outcome) = data.get_mut("outcome").map(std::mem::take)
-    {
-        let overhead = encode_json(data)?.len().saturating_sub(4); // null
-        core::bound_script_outcome_stderr(&mut outcome, MAX_EVENT_BYTES.saturating_sub(overhead));
-        data["outcome"] = outcome;
-    }
-    Ok(())
 }
 
 fn event_subject_for_generation(

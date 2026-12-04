@@ -27,6 +27,12 @@
 
 Два вида — cron и on_event — создают Task либо сообщение через обычный admission. Канонические identity, checkpoint и обработка отказов — [config.md](config.md#триггеры-расписание-и-события). Backpressure и потеря ACK не отключают trigger и не теряют pending firing; повтор использует прежний id. Постоянный отказ отключает только затронутую ревизию с уведомлением. Scheduler владеет operational checkpoint, config API — принятым определением.
 
+The legacy cutover checks configured owner and project automation and retained
+Rule, timer and Run outcomes before starting trigger dispatch. Resolve a
+reported legacy command with its original ID on the previous release.
+The accepted scheduler and manual folder intake share the retained folder source
+dedupe. [Trigger configuration and migration](config.md#триггеры-расписание-и-события)
+
 ### Наблюдение и атрибуция
 
 - Наблюдение нативных сессий (вторая волна): discover читает каталоги сессий харнессов на машине и показывает их в desktop только для чтения. Взять сессию под управление — swarm adopt: создаётся Task и Attempt с gen 1, дальше обычный цикл. Процессы, которые Swarm не запускал, он не сигналит никогда.

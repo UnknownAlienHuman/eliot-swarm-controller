@@ -1,5 +1,4 @@
-//! Owner configuration reads and the profile-section save, plus the
-//! automation rule list.
+//! Owner configuration reads and the profile-section save.
 //!
 //! `profile.list` is a sanitized summary for launch pickers: names, harness,
 //! model/effort, authority and route names, never values of secrets or
@@ -7,15 +6,12 @@
 //! carry `[profiles.*]` source, alongside the other settings sections; a save
 //! is accepted only after the daemon's own parser and launch resolution accept
 //! the result, guarded by the file revision the editor started from.
-//! `rule.list` pages the
-//! stored rule states with their canonical definitions and timer states.
 
 use crate::ErrorCode;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map as JsonMap, Value};
 use std::path::Path;
 
-use super::{RuleStateView, TimerStateView};
 use crate::{Error, Result, is_lowercase_hex};
 
 /// `[desktop] window` bounds: the client size in DIPs and the outer
@@ -1156,129 +1152,4 @@ impl RoutingPreviewRequest {
 #[serde(deny_unknown_fields)]
 pub struct RoutingPreviewResponse {
     pub decision: crate::RoutingDecision,
-}
-
-/// Request for `rule.list`: one page of a rule namespace.
-#[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct RuleListRequest {
-    /// Registered project id; absent lists global rules.
-    #[serde(default)]
-    pub project: Option<String>,
-    /// Last rule id of the previous page.
-    #[serde(default)]
-    pub after: Option<String>,
-    #[serde(default = "super::default_limit")]
-    pub limit: usize,
-}
-
-impl Default for RuleListRequest {
-    fn default() -> Self {
-        Self {
-            project: None,
-            after: None,
-            limit: super::default_limit(),
-        }
-    }
-}
-
-impl RuleListRequest {
-    pub fn validate(&self) -> Result<()> {
-        if self.limit == 0 || self.limit > super::MAX_LIMIT {
-            return Err(Error::new(
-                ErrorCode::Invalid,
-                "limit must be 1 through 1000",
-            ));
-        }
-        for value in [&self.project, &self.after].into_iter().flatten() {
-            if value.trim().is_empty() {
-                return Err(Error::new(
-                    ErrorCode::Invalid,
-                    "project and after must not be blank",
-                ));
-            }
-        }
-        Ok(())
-    }
-
-    pub fn validate_response(&self, reply: &RuleListResponse) -> Result<()> {
-        if reply.rules.len() > self.limit {
-            return Err(Error::new(
-                ErrorCode::Invalid,
-                "rule page exceeds its limit",
-            ));
-        }
-        let mut previous: Option<&str> = self.after.as_deref();
-        for entry in &reply.rules {
-            entry.state.validate()?;
-            if entry.state.project != self.project {
-                return Err(Error::new(ErrorCode::Invalid, "rule page mixes namespaces"));
-            }
-            if previous.is_some_and(|previous| entry.state.id.as_str() <= previous) {
-                return Err(Error::new(
-                    ErrorCode::Invalid,
-                    "rule page is not ordered by id",
-                ));
-            }
-            if let Some(timer) = &entry.timer
-                && (timer.id != entry.state.id || timer.project != entry.state.project)
-            {
-                return Err(Error::new(
-                    ErrorCode::Invalid,
-                    "timer state names another rule",
-                ));
-            }
-            if let Some(source_file) = &entry.source_file {
-                super::RuleReadRequest {
-                    project: self.project.clone(),
-                    path: source_file.clone(),
-                }
-                .validate()?;
-            }
-            if !entry.definition.is_object() {
-                return Err(Error::new(
-                    ErrorCode::Invalid,
-                    "rule definition must be an object",
-                ));
-            }
-            previous = Some(entry.state.id.as_str());
-        }
-        match (&reply.next, reply.rules.last()) {
-            (Some(next), Some(last)) if *next == last.state.id => Ok(()),
-            (None, _) => Ok(()),
-            _ => Err(Error::new(
-                ErrorCode::Invalid,
-                "rule page cursor must be its last id",
-            )),
-        }
-    }
-}
-
-/// One stored rule: state, its timer state when it is a timer, and the
-/// canonical definition (`on`, `do`, `limit`, `catch_up`).
-#[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct RuleListEntry {
-    pub state: RuleStateView,
-    /// Whether the rule belongs to the reconciled source snapshot.
-    #[serde(default = "rule_source_present")]
-    pub source_present: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub timer: Option<TimerStateView>,
-    pub definition: Value,
-    /// Top-level TOML filename from the last accepted source snapshot, when file-backed.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub source_file: Option<String>,
-}
-
-fn rule_source_present() -> bool {
-    true
-}
-
-/// Response for `rule.list`.
-#[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct RuleListResponse {
-    pub rules: Vec<RuleListEntry>,
-    /// Last id of every nonempty page; continue until an empty page.
-    #[serde(default)]
-    pub next: Option<String>,
 }

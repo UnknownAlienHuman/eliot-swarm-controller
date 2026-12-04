@@ -179,12 +179,6 @@ async fn run_command(
     json_output: bool,
     supplied_id: Option<String>,
 ) -> Result<u8, Failure> {
-    let required_id = || {
-        supplied_id
-            .clone()
-            .ok_or_else(|| Failure::new(2, "task mutations require --id"))
-            .and_then(|id| mutation_id(Some(id)))
-    };
     match args.command {
         TaskCommand::Done(TaskDoneArgs {
             text,
@@ -222,7 +216,7 @@ async fn run_command(
             definition_json,
         } => {
             let request = TaskCreateRequest {
-                id: required_id()?,
+                id: mutation_id(supplied_id)?,
                 definition: definition_for_project(path, definition_json, &project)?,
             };
             mutate_and_print!(
@@ -241,7 +235,7 @@ async fn run_command(
         } => {
             let definition = edit_definition(path, definition_json, &data_dir, &task_id).await?;
             let request = TaskEditRequest {
-                id: required_id()?,
+                id: mutation_id(supplied_id)?,
                 task_id,
                 expected_rev,
                 definition,
@@ -260,7 +254,7 @@ async fn run_command(
             reason,
         } => {
             let request = TaskCancelRequest {
-                id: required_id()?,
+                id: mutation_id(supplied_id)?,
                 task_id,
                 expected_rev,
                 reason,
@@ -279,7 +273,7 @@ async fn run_command(
             reason,
         } => {
             let request = TaskStopRequest {
-                id: required_id()?,
+                id: mutation_id(supplied_id)?,
                 task_id,
                 expected_rev,
                 reason,
@@ -297,7 +291,7 @@ async fn run_command(
             expected_rev,
         } => {
             let request = TaskResumeRequest {
-                id: required_id()?,
+                id: mutation_id(supplied_id)?,
                 task_id,
                 expected_rev,
             };
@@ -317,7 +311,7 @@ async fn run_command(
             attempt_id,
         } => {
             let request = TaskSteerRequest {
-                id: required_id()?,
+                id: mutation_id(supplied_id)?,
                 task_id,
                 expected_rev,
                 r#gen: generation,
@@ -333,7 +327,7 @@ async fn run_command(
             attempt_id,
         } => {
             let request = TaskInterruptRequest {
-                id: required_id()?,
+                id: mutation_id(supplied_id)?,
                 task_id,
                 expected_rev,
                 r#gen: generation,
@@ -356,7 +350,7 @@ async fn run_command(
             expected_rev,
         } => {
             let request = TaskInfraFixedRequest {
-                id: required_id()?,
+                id: mutation_id(supplied_id)?,
                 task_id,
                 expected_rev,
             };
@@ -384,7 +378,7 @@ async fn run_command(
             gate_id,
         } => {
             let request = TaskBudgetApproveRequest {
-                id: required_id()?,
+                id: mutation_id(supplied_id)?,
                 task_id,
                 expected_rev,
                 gate_id,
@@ -420,7 +414,7 @@ async fn run_command(
             reject,
         } => {
             let request = TaskGateDecisionRequest {
-                id: required_id()?,
+                id: mutation_id(supplied_id)?,
                 task_id,
                 expected_rev,
                 gate_id,

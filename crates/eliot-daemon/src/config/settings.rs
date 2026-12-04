@@ -229,6 +229,54 @@ pub(super) fn project_source_sections(source: &str, sections: &[&str]) -> String
     project_source_blocks(&split_blocks(source), sections)
 }
 
+/// Publish only the Store-owned sections using the existing settings file lock
+/// and replacement path. Repeating this after a lost reply exports the head.
+pub(crate) fn export_extension_config(
+    data_root: &Path,
+    definition: &core::api::ExtensionConfig,
+) -> core::Result<()> {
+    use eliot_core::api::EXTENSION_CONFIG_SECTIONS;
+    let _guard = SETTINGS_SAVE_LOCK
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let original = read_config_source(data_root)?;
+    let source = original.as_deref().unwrap_or_default();
+    let blocks = split_blocks(source);
+    let exported = definition.to_toml()?;
+    let replacements = EXTENSION_CONFIG_SECTIONS
+        .iter()
+        .map(|section| {
+            (
+                (*section).to_owned(),
+                project_source_sections(&exported, &[*section]),
+            )
+        })
+        .collect();
+    let candidate = splice_sections(source, &blocks, &replacements);
+    if candidate == source {
+        return Ok(());
+    }
+    if candidate.len() > MAX_CONFIG_BYTES {
+        return Err(core::Error::new(
+            ErrorCode::Invalid,
+            "config.toml export would exceed 128 KiB",
+        ));
+    }
+    if source.parse::<toml::Table>().is_ok() && candidate.parse::<toml::Table>().is_err() {
+        return Err(core::Error::new(
+            ErrorCode::Invalid,
+            "config.toml extension export requires table headers for the managed sections",
+        ));
+    }
+    if read_config_source(data_root)? != original {
+        return Err(core::Error::new(
+            ErrorCode::Conflict,
+            "config.toml changed during extension export",
+        ));
+    }
+    crate::platform::data_dir::replace_private_file(data_root, "config.toml", candidate.as_bytes())
+}
+
 fn project_source_blocks(blocks: &[Block<'_>], sections: &[&str]) -> String {
     let mut projected = String::new();
     for block in blocks {
@@ -997,11 +1045,7 @@ pub(crate) fn automation_config_snapshot_for_settings(
     let projected = project_source_sections(source, &["automation", "proxies"]);
     let config = parse_config(&projected)?;
     validate_parsed(&config, &projected)?;
-    let credentials = super::configured_route_credential_env_names(&config.proxies);
-    let automation = config
-        .automation
-        .clone()
-        .validate(&projected, &credentials)?;
+    let automation = config.automation.clone().validate(&projected)?;
     Ok((revision, automation))
 }
 
@@ -1487,11 +1531,7 @@ fn validate_parsed(config: &FileConfig, source: &str) -> core::Result<()> {
         resolve_profile_in(config, source, name)?;
     }
     project_registrations_in(config, source)?;
-    let route_credentials = configured_route_credential_env_names(&config.proxies);
-    config
-        .automation
-        .clone()
-        .validate(source, &route_credentials)?;
+    config.automation.clone().validate(source)?;
     config.daemon.clone().validate()?;
     config.mail.clone().validate()?;
     if let Some(cloud) = &config.cloud_mcp {

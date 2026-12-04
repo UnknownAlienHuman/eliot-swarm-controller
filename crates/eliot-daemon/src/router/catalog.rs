@@ -2547,8 +2547,23 @@ async fn check_selected_route(
             minimum: format!("{major}.{minor}.{patch}"),
         });
     }
+    let observed_capabilities = match capabilities.task_route_capability_probe {
+        Some(probe) => {
+            let executable = target
+                .executable
+                .as_ref()
+                .ok_or(Refusal::ExecutableMissing)?
+                .clone();
+            probe(executable, deadline)
+                .await
+                .map_err(|_| Refusal::TaskRouteProbeUnverified)?
+        }
+        None => capabilities.task_route_capabilities.to_vec(),
+    };
     for capability in TaskRouteCapability::REQUIRED {
-        if !capabilities.task_route_capabilities.contains(&capability) {
+        if !capabilities.task_route_capabilities.contains(&capability)
+            || !observed_capabilities.contains(&capability)
+        {
             return Err(Refusal::CapabilityMissing { capability });
         }
     }
@@ -2640,6 +2655,12 @@ fn qualification_credential_selector(
             json!(["external", profile["route_binding"], environment]),
             applicable,
         )
+    } else if let eliot_core::api::harness::NativeRoute::FixedCredential(label) =
+        capabilities.native_route
+    {
+        // The adapter declares an OS-owned native login. Bind this selector
+        // to its fixed route label without inspecting credential files.
+        (json!(["native_login", "fixed", label, environment]), true)
     } else {
         let login = NativeLoginRevision::read(harness, &environment);
         let (paths, applicable) = match login {

@@ -15,113 +15,9 @@
 
 use eliot_core::{SessionCost, SessionUsage, TurnUsage};
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::Value;
 
-/// `initialize` result. Only the negotiated version and the advertised
-/// capability object are consumed; `authMethods` and `_meta` are never
-/// decoded into owned state.
-#[derive(Debug, Deserialize)]
-pub(crate) struct InitializeResult {
-    #[serde(rename = "protocolVersion")]
-    pub protocol_version: u64,
-    #[serde(default, rename = "agentCapabilities")]
-    pub agent_capabilities: Value,
-}
-
-/// `session/new` / `session/load` result.
-#[derive(Debug, Deserialize)]
-pub(crate) struct SessionResult {
-    #[serde(rename = "sessionId")]
-    pub session_id: String,
-    #[serde(default)]
-    pub modes: Option<ModeState>,
-    #[serde(default)]
-    #[serde(rename = "configOptions")]
-    pub config_options: Option<Vec<ConfigOption>>,
-}
-
-#[derive(Debug, Deserialize)]
-pub(crate) struct ModeState {
-    #[serde(rename = "currentModeId")]
-    pub current_mode_id: String,
-    #[serde(default, rename = "availableModes")]
-    pub available_modes: Vec<SessionMode>,
-}
-
-/// `session/load` result. The pinned schema deliberately returns no
-/// session id here: the caller retains the exact id from its correlated
-/// request and validates it against the resume subject.
-#[derive(Debug, Deserialize)]
-pub(crate) struct LoadSessionResult {
-    #[serde(default)]
-    pub modes: Option<ModeState>,
-    #[serde(default, rename = "configOptions")]
-    pub config_options: Option<Vec<ConfigOption>>,
-}
-
-#[derive(Debug, Deserialize)]
-pub(crate) struct SessionMode {
-    pub id: String,
-}
-
-/// One `configOptions` entry. `options` stays a raw value because the schema
-/// permits both a flat option array and grouped arrays; flattening happens
-/// in [`ConfigOption::option_values`].
-#[derive(Debug, Deserialize)]
-pub(crate) struct ConfigOption {
-    pub id: String,
-    #[serde(default)]
-    pub category: Option<String>,
-    #[serde(rename = "type", default)]
-    pub kind: String,
-    #[serde(default, rename = "currentValue")]
-    pub current_value: Value,
-    #[serde(default)]
-    pub options: Option<Value>,
-}
-
-impl ConfigOption {
-    /// Flattened `(value, name)` pairs for a select option, in wire order.
-    /// Grouped entries contribute their members with the group name folded
-    /// into the label; structural surprises yield no pairs, never defaults.
-    pub fn option_values(&self) -> Vec<(String, String)> {
-        let mut out = Vec::new();
-        let Some(options) = self.options.as_ref().and_then(Value::as_array) else {
-            return out;
-        };
-        for entry in options {
-            if let (Some(value), Some(name)) = (
-                entry.get("value").and_then(Value::as_str),
-                entry.get("name").and_then(Value::as_str),
-            ) {
-                out.push((value.to_owned(), name.to_owned()));
-            } else if let Some(members) = entry.get("options").and_then(Value::as_array) {
-                let group = entry.get("name").and_then(Value::as_str).unwrap_or("");
-                for member in members {
-                    if let (Some(value), Some(name)) = (
-                        member.get("value").and_then(Value::as_str),
-                        member.get("name").and_then(Value::as_str),
-                    ) {
-                        out.push((
-                            value.to_owned(),
-                            if group.is_empty() {
-                                name.to_owned()
-                            } else {
-                                format!("{group}: {name}")
-                            },
-                        ));
-                    }
-                }
-            }
-        }
-        out
-    }
-
-    /// The current value as a plain string, when the option is a select.
-    pub fn current_value_str(&self) -> Option<&str> {
-        self.current_value.as_str()
-    }
-}
+use eliot_plugin::acp::ConfigOption;
 
 /// `session/set_config_option` result: the full echoed option set.
 #[derive(Debug, Deserialize)]
@@ -586,14 +482,6 @@ pub(crate) fn classify_update(params: &Value) -> Option<(String, AcpUpdate)> {
             other => AcpUpdate::Other(other.to_owned()),
         },
     ))
-}
-
-/// Build the exact `session/prompt` params for one text input.
-pub(crate) fn prompt_params(session_id: &str, text: &str) -> Value {
-    json!({
-        "sessionId": session_id,
-        "prompt": [{"type": "text", "text": text}],
-    })
 }
 
 /// Merge one `usage_update` body into the retained session snapshot:

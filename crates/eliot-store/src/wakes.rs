@@ -726,16 +726,16 @@ fn validate_condition_scope(
                     "argv exit-zero wake requires an existing Run command",
                 ));
             }
-            let frozen = super::scripts::decode_frozen_run(&run.command.args)?;
-            super::rules::validate_script_run_admitted_origin_tx(tx, &run.command, &frozen)?;
-            let eliot_core::api::FrozenScriptContext::Event { event, subject, .. } =
-                &frozen.context
-            else {
-                return Err(Error::new(
-                    ErrorCode::NotAllowed,
-                    "argv exit-zero wake requires an Agent-bound event Run",
-                ));
-            };
+            validate_legacy_run_wake_origin_tx(tx, &run.command)?;
+            let context = &run.command.args["context"];
+            let event: eliot_core::Event = serde_json::from_value(context["event"].clone())
+                .map_err(|_| {
+                    Error::new(ErrorCode::SourceIntegrity, "stored Run event is invalid")
+                })?;
+            let subject: Option<eliot_core::EventSubject> =
+                serde_json::from_value(context["subject"].clone()).map_err(|_| {
+                    Error::new(ErrorCode::SourceIntegrity, "stored Run subject is invalid")
+                })?;
             let workspace = agent.workspace.as_deref().ok_or_else(|| {
                 Error::new(
                     ErrorCode::NotAllowed,
@@ -789,6 +789,51 @@ fn validate_condition_scope(
         }
         AgentWakeCondition::Seconds { .. } => Ok(()),
     }
+}
+
+/// Read the original frozen event scope for a retained Run-backed wake.
+/// New Run admissions are retired, while old wake receipts remain readable.
+fn validate_legacy_run_wake_origin_tx(
+    tx: &Transaction<'_>,
+    run: &eliot_core::Command,
+) -> Result<()> {
+    let context = &run.args["context"];
+    let revision = context["rule"]["revision"].as_i64();
+    if context["rule"]["id"]
+        .as_str()
+        .is_none_or(|id| id.trim().is_empty())
+    {
+        return Err(Error::new(
+            ErrorCode::SourceIntegrity,
+            "stored Run has no rule identity",
+        ));
+    }
+    if revision.is_none_or(|revision| revision < 0) {
+        return Err(Error::new(
+            ErrorCode::SourceIntegrity,
+            "stored Run rule revision is invalid",
+        ));
+    }
+    let parent: Option<(String, String)> = tx
+        .query_row(
+            "SELECT parent.verb, parent.principal FROM commands child
+             JOIN commands parent ON parent.id=child.parent_command
+             WHERE child.id=?1 AND child.link_kind='rule_action'",
+            [&run.id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .map_err(sql_error!())?;
+    if parent.as_ref().is_none_or(|(verb, principal)| {
+        !matches!(verb.as_str(), "rule" | "rule.catch_up" | "timer.run")
+            || principal != &run.principal
+    }) {
+        return Err(Error::new(
+            ErrorCode::SourceIntegrity,
+            "stored Run is not linked to its original automation admission",
+        ));
+    }
+    Ok(())
 }
 
 fn require_agent_wake_workspace(

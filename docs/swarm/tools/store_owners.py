@@ -32,6 +32,13 @@ MIGRATION_HELPERS = {
 WITHOUT_DIRECT_WRITER = {
     "git_checkpoint_intents": "src/schema.rs",  # Retained for compatible rollback.
     "agent_result_reads": "src/schema.rs",
+    # Pre-cutover automation tables remain available for historical readback.
+    "assignment_waits": "src/schema.rs",
+    "paused_assignment_timers": "src/schema.rs",
+    "rule_key_usage": "src/schema.rs",
+    "rule_once_keys": "src/schema.rs",
+    "rule_state": "src/schema.rs",
+    "timers": "src/schema.rs",
     "assignment_legacy_floors": "src/assignment.rs",
     "repeat_failure_alerts": "src/schema.rs",
     "schema_migrations": "src/schema.rs",

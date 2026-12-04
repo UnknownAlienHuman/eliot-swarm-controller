@@ -74,16 +74,11 @@ opened Git checkout as a project automatically (see [native
 profiles](docs/spec/configuration.md#native-profiles-all-five-adapters) and [project
 registration](docs/spec/configuration.md#project-registration-and-rule-authority)).
 
-All human and machine edits live in one place: `<data_dir>/config.toml` is the single
-settings source, read and written through the revision-guarded `settings.read`/`settings.save`
-API covering profiles, routing, projects, daemon, automation, mail, cloud MCP and desktop
-sections (see [unified settings](docs/spec/configuration.md#unified-settings)).
-
-Queue assignment keeps a configured number of Agents busy on a brief queue: each timer
-firing emits one routing-aware launch for the next `.md` brief. A one-turn assignment
-retires after its terminal turn; Goal-owned work retires when its Goal completes or
-blocks, not after the first turn. It runs on the existing rules and timers,
-not a task engine (see [queue assignment](docs/spec/automation.md#targetless-launch)).
+The revision-guarded `settings.read` and `settings.save` APIs manage local settings.
+The owner accepts cron and event triggers with `swarm triggers edit` or in Fluent
+Settings. Scheduled folder intake creates one Task per assignment key and brief.
+The owner can also admit a brief with `swarm triggers folder-intake`.
+[Trigger configuration and migration](docs/swarm/implementation/config.md#триггеры-расписание-и-события)
 
 The optional Windows desktop uses native Fluent controls through WinUI 3 and Reactor.
 [The Fluent design contract](docs/design/fluent-design-system.md) owns its UI;

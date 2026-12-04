@@ -118,7 +118,7 @@ pub struct NativeAccountState {
 /// handle (UUIDv7); the server never mints one. `sessionId` is normally omitted
 /// so the server mints the session identity, but a scoped Runtime may retain a
 /// caller-minted session identity before dispatch to read back an uncertain
-/// start. MCP configuration is an optional set supplied only to that session.
+/// start. The adapter inherits the host's MCP configuration.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NativeSessionStartParams {
@@ -130,34 +130,6 @@ pub struct NativeSessionStartParams {
     /// Starting approval mode; the server default rules when omitted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approval_mode: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub config: Option<NativeSessionConfig>,
-}
-
-/// Session-local MCP servers. The stable 1.4.25 wire schema exposes
-/// `mcpServers` as a map keyed by the server name.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct NativeSessionConfig {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub mcp_servers: Option<std::collections::BTreeMap<String, NativeSessionMcpStdioServer>>,
-}
-
-/// Stdio arm of Muse's closed session MCP transport union. Optional fields
-/// retain the native defaults when omitted.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct NativeSessionMcpStdioServer {
-    pub transport: String,
-    pub command: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub args: Option<Vec<String>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub env: Option<std::collections::BTreeMap<String, String>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub framing: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub mode: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -431,8 +403,6 @@ pub struct NativeSessionResumeParams {
     pub model_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exclude_items: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub config: Option<NativeSessionConfig>,
 }
 
 /// The served-history envelope shared by `session/resume`, `session/fork`

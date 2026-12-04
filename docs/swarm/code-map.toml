@@ -1478,11 +1478,11 @@ edits = [
 
 [[entry]]
 path = "crates/eliot-daemon/src/automation/reload.rs"
-fate = "rewrite"
+fate = "donor"
 stage = 4
 target = "task-controller.md"
-take = "Preserve the global rule snapshot, wake coalescing and schedule while changing the generated folder source."
-why = "Settings-backed folder rules currently emit Agent launch and Goal payloads. Change the generated folder rule only and retain file-defined non-folder rules and CRUD."
+take = "Preserve the original folder source key in the accepted cron definition."
+why = "Accepted configuration and scheduler checkpoints replace the live Rule snapshot and generated folder rules."
 src = "checked"
 edits = [
   { stage = 12, what = "Read accepted trigger definitions and retain the folder compatibility check when the legacy Rule snapshot is retired.", refs = ["crates/eliot-daemon/src/automation/reload.rs:86"] },
@@ -2842,11 +2842,11 @@ edits = [{ stage = 0, what = "retain concrete start refusal/cleanup; provider_hi
 
 [[entry]]
 path = "crates/eliot-daemon/src/router/launch_result.rs"
-fate = "rewrite"
+fate = "donor"
 stage = 12
-target = "operations.md"
-take = "правила действий как триггеры; охрана рабочего дерева правила"
-why = "правила переходят на триггеры"
+target = "task-controller.md"
+take = "Use independent Task review and committed Candidate evidence for review and delivery."
+why = "The module's worktree guard and linked results served only legacy rule launches."
 src = "checked"
 edits = [
   { stage = 9, what = "Read committed launch result, reviewer and workspace evidence.", refs = ["crates/eliot-daemon/src/router/launch_result.rs:53", "crates/eliot-daemon/src/router/launch_result.rs:124-125", "crates/eliot-daemon/src/router/launch_result.rs:165", "crates/eliot-daemon/src/router/launch_result.rs:194-195"], symbols = ["prepare_independent_review", "check_rule_worktree_guard", "rule_worktree_is_current", "rule_launch_result_insertion"] },
@@ -2891,7 +2891,7 @@ why = "Replace superseded Task waits and actions in the single Inbox. Retain nat
 src = "checked"
 target = "cli-mcp.md"
 edits = [
-  { stage = 12, what = "Retire the checkpoint restore stop action after outstanding reset intents are settled under their original Workspace fence.", refs = ["crates/eliot-daemon/src/router/owner_inbox.rs:238"] },
+  { stage = 12, what = "Retire the checkpoint restore stop action after outstanding reset intents are settled under their original Workspace fence.", symbols = ["stop_checkpoint_restore"] },
   { stage = 3, what = "Read Task wait and Hold Envelopes under current Owner authorization. Route budget approval through the Task Gate admission path. Keep legacy paging, read binding and other Owner operations.", refs = ["crates/eliot-daemon/src/router/owner_inbox.rs:45", "crates/eliot-daemon/src/router/owner_inbox.rs:60", "crates/eliot-daemon/src/router/owner_inbox.rs:77", "crates/eliot-daemon/src/router/owner_inbox.rs:122", "crates/eliot-daemon/src/router/owner_inbox.rs:310"], symbols = ["read_owner_projection", "owner_inbox_inspect"] },
   { stage = 4, what = "Move the WorkCommitProof/WorkCommitRequest caller of the donor with its exact same-ID receipt, missing-work lookup and Git verification. Preserve the retained Owner resolution until its replacement is wired.", refs = ["crates/eliot-daemon/src/router/owner_inbox.rs:13", "crates/eliot-daemon/src/router/owner_inbox.rs:287-290", "crates/eliot-daemon/src/router/owner_inbox.rs:293"], symbols = ["WorkCommitProof", "WorkCommitRequest", "Store::work_commit_receipt", "Store::missing_work"] },
   { stage = 7, what = "Use the shared Inbox and exact current owner action binding.", refs = ["crates/eliot-daemon/src/router/owner_inbox.rs:77", "crates/eliot-daemon/src/router/owner_inbox.rs:122"] },
@@ -3057,11 +3057,11 @@ edits = [
 
 [[entry]]
 path = "crates/eliot-daemon/src/router/rules.rs"
-fate = "rewrite"
+fate = "donor"
 stage = 12
 target = "operations.md"
-take = "правила таймера и событий переписать как триггеры cron и on_event"
-why = "migration: этап 12, триггеры"
+take = "Preserve brief source selection and original receipt replay in accepted folder triggers."
+why = "Accepted trigger admission replaces rule and timer RPCs."
 src = "checked"
 edits = [
   { stage = 12, what = "Replace legacy schedule evaluation and manual folder timer execution with the accepted trigger and ordinary admission. Preserve frozen folder checks and existing brief receipts.", refs = ["crates/eliot-daemon/src/router/rules.rs:57", "crates/eliot-daemon/src/router/rules.rs:63", "crates/eliot-daemon/src/router/rules.rs:221", "crates/eliot-daemon/src/router/rules.rs:430", "crates/eliot-daemon/src/router/rules.rs:473", "crates/eliot-daemon/src/router/rules.rs:624"] },
@@ -3297,11 +3297,9 @@ edits = [{ stage = 12, what = "удалить специализированны
 
 [[entry]]
 path = "crates/eliot-daemon/src/scripts/freeze.rs"
-fate = "rewrite"
+fate = "delete"
 stage = 12
-target = "config.md"
-take = "owner-approved Run snapshot: resolve interpreter/path, capture bounded source receipts, freeze event context and allow-listed env/cwd, reject known secrets, reverify source/grant before spawn"
-why = "freezing implementation is the authority and source-integrity boundary for event Runs. Trigger rewrite must preserve a bounded action contract and source/secret checks; arbitrary script engine remains deferred"
+why = "The arbitrary Run executor was the only consumer of these frozen interpreter and event inputs."
 src = "checked"
 edits = [
   { stage = 12, what = "Replace arbitrary script freeze and context with immutable validated trigger actions. Preserve definition, source and secret boundaries for supported workflow setup.", refs = ["crates/eliot-daemon/src/scripts/freeze.rs:8", "crates/eliot-daemon/src/scripts/freeze.rs:468", "crates/eliot-daemon/src/scripts/freeze.rs:472", "crates/eliot-daemon/src/scripts/freeze.rs:65-155", "crates/eliot-daemon/src/scripts/freeze.rs:158-285", "crates/eliot-daemon/src/scripts/freeze.rs:313-360", "crates/eliot-daemon/src/scripts/freeze.rs:547-562"], symbols = ["eliot_core::FrozenScriptContext", "eliot_core::FrozenScriptInterpreter", "eliot_core::FrozenScriptRun", "eliot_core::RunDefinitionArgs", "eliot_core::api::ScriptInterpreter", "FrozenScriptContext::subject", "FrozenScriptContext::event", "freeze_project_run", "freeze_global_run", "verify_project_run", "verify_global_run", "validate_run_environment", "capture_file"] },
@@ -4569,11 +4567,10 @@ edits = [
 
 [[entry]]
 path = "crates/eliot-store/src/rules.rs"
-fate = "rewrite"
+fate = "delete"
 stage = 12
-target = "operations.md"
-why = "курсор правил переписывается в триггеры cron и on_event (triggers.toml)"
-src = "inventory"
+why = "Accepted definitions and trigger checkpoints replace the Rule writer. Legacy Store rows remain available for historical recovery."
+src = "checked"
 edits = [
   { stage = 12, what = "Replace legacy rule state and catch-up with the accepted trigger definition and scheduler checkpoint, then retire the rule API.", refs = ["crates/eliot-store/src/rules.rs:84", "crates/eliot-store/src/rules.rs:2213", "crates/eliot-store/src/rules.rs:3152"], symbols = ["RuleLimit::validate"] },
   { stage = 12, what = "Remove legacy rule dispatch and catch-up bookkeeping after the trigger producer moves to the single checkpoint and ordinary admission with a stable firing id.", refs = ["crates/eliot-store/src/rules.rs:15", "crates/eliot-store/src/rules.rs:16", "crates/eliot-store/src/rules.rs:17"], symbols = ["rule_history::gate_rule_action_dispatch_tx", "rule_history::RuleCatchUpAction", "rule_history::RuleCatchUpActionOutcome", "rule_history::RuleCatchUpAdmission", "rule_history"] },
@@ -4655,10 +4652,9 @@ edits = [
 
 [[entry]]
 path = "crates/eliot-store/src/scripts.rs"
-fate = "rewrite"
+fate = "delete"
 stage = 12
-target = "operations.md"
-why = "«Скриптового движка нет» и «Произвольный движок правил и скриптов не возвращается» (archive/spec-v2.6.md, раздел «Триггеры», ~строка 762, и таблица «Учёт, хранение и диск», ~строка 916): admit_script_output уходит вместе с правилами на этапе 12; fate rewrite сохраняется, потому что scripts::load_event_tx нужен launch_result.rs (этап 5) и dispatch/targetless.rs:58"
+why = "The Run executor and its Store admission path are retired with the last consumer. Historical Run outcomes remain readable through the retained outcome DTOs."
 src = "checked"
 edits = [
   { stage = 12, what = "Remove the arbitrary Run/JSONL executor, event input and exit/custody mapping after consumers use ordinary trigger admission or supported workflow actions.", refs = ["crates/eliot-store/src/scripts.rs:203", "crates/eliot-store/src/scripts.rs:220", "crates/eliot-store/src/scripts.rs:409"], symbols = ["ScriptRunApplied::validate"] },
@@ -5110,90 +5106,107 @@ src = "checked"
 
 [[entry]]
 path = "plugins/antigravity/src/capabilities.rs"
-fate = "delete"
+fate = "rewrite"
 stage = 12
-why = "reuse-map: Antigravity заменяется общим ACP (настоящий ACP v1 agy acp); ACP реализуется как второй харнесс (migration, этап 6); plugins/README.md относит Antigravity ко второй волне, конфликт отмечен; этап 12 — плагин Antigravity второй волны (migration.md)"
+target = "plugins/antigravity.md"
+why = "Declare Antigravity-specific launch policy and Runtime capabilities, with protocol support verified through the common ACP client."
 src = "checked"
 edits = [{ stage = 0, what = "удалить quota_readback и ModelLoginSource::Keyring; объявить retired_text_quota_holds только этому адаптеру; передать внешние GEMINI_API_KEY/GOOGLE_API_KEY/GOOGLE_APPLICATION_CREDENTIALS в отдельную HarnessCapabilities.external_route", refs = ["plugins/antigravity/src/capabilities.rs:30-33", "plugins/antigravity/src/capabilities.rs:57-69"], symbols = ["ModelLoginSource::Keyring", "NativeQuotaReadback::route_refusal"] }, { stage = 1, what = "Declare profile choices alongside the native subagent policy, provider strategy and native-auth availability used by the daemon projection. The sibling swarm helper uses the same resolve and classify callbacks where supplied.", symbols = ["capabilities::declaration"] }, { stage = 12, what = "при подключении структурной ACP-квоты убрать временную retired_text_quota_holds capability вместе с Store cleanup и вызывающими" }]
 
 [[entry]]
 path = "plugins/antigravity/src/catalog_presentation.rs"
-fate = "delete"
+fate = "keep"
 stage = 12
-why = "reuse-map: Antigravity заменяется общим ACP (настоящий ACP v1 agy acp); ACP реализуется как второй харнесс (migration, этап 6); plugins/README.md относит Antigravity ко второй волне, конфликт отмечен; этап 12 — плагин Antigravity второй волны (migration.md)"
+target = "plugins/antigravity.md"
+take = "Project native Antigravity model selectors into the shared catalogue."
+why = "Project native Antigravity model selectors into the shared catalogue."
 src = "checked"
 
 [[entry]]
 path = "plugins/antigravity/src/events.rs"
-fate = "delete"
+fate = "rewrite"
 stage = 12
-why = "reuse-map: Antigravity заменяется общим ACP (настоящий ACP v1 agy acp); ACP реализуется как второй харнесс (migration, этап 6); plugins/README.md относит Antigravity ко второй волне, конфликт отмечен; этап 12 — плагин Antigravity второй волны (migration.md)"
+target = "plugins/antigravity.md"
+why = "Translate Antigravity-specific updates, hooks, permission offers and provider evidence into scoped Runtime facts."
 src = "checked"
-edits = [{ stage = 0, what = "оба completion paths: текстовая квота даёт Failure и data.provider_hint {kind,retry_after_ms?,source}; не создавать ProviderRestriction/Hold; hint не запускает provider switch или retry", refs = ["plugins/antigravity/src/events.rs:968-1044", "plugins/antigravity/src/events.rs:2650-2784", "plugins/antigravity/src/quota.rs:16-41"], symbols = ["turn_restriction", "settle_native_stop"] }]
+edits = [{ stage = 0, what = "оба completion paths: текстовая квота даёт Failure и data.provider_hint {kind,retry_after_ms?,source}; не создавать ProviderRestriction/Hold; hint не запускает provider switch или retry", refs = ["plugins/antigravity/src/events.rs:968-1044", "plugins/antigravity/src/events.rs:2650-2784", "plugins/antigravity/src/quota.rs:16-41"], symbols = ["turn_restriction", "settle_native_stop"] }, { stage = 12, what = "Keep exact ordered Stop readback and the native transcript cursor until the retained Runtime source is the checkpoint read path.", symbols = ["eliot_plugin::stop_readback::OrderedStop", "eliot_plugin::stop_readback::OrderedStop::default", "StopCandidate", "eliot_plugin::stop_readback::StopProvenance", "eliot_plugin::stop_readback::StopProvenance::Active", "eliot_plugin::stop_readback::bind_stop", "checkpoints", "checkpoints::Checkpoints", "read_new", "take_identity_gap"] }]
 
 [[entry]]
 path = "plugins/antigravity/src/host.rs"
-fate = "delete"
+fate = "rewrite"
 stage = 12
-why = "reuse-map: Antigravity заменяется общим ACP (настоящий ACP v1 agy acp); ACP реализуется как второй харнесс (migration, этап 6); plugins/README.md относит Antigravity ко второй волне, конфликт отмечен; этап 12 — плагин Antigravity второй волны (migration.md)"
+target = "plugins/antigravity.md"
+why = "Dispatch both Antigravity execution scopes through the shared Runtime and translate commands to the ACP session."
 src = "checked"
 edits = [{ stage = 0, what = "quota.read (host.rs:239) отвечает unsupported вместо crate::quota::read", refs = ["plugins/antigravity/src/host.rs:239"] }]
 
 [[entry]]
 path = "plugins/antigravity/src/install.rs"
-fate = "delete"
+fate = "rewrite"
 stage = 12
-why = "reuse-map: Antigravity заменяется общим ACP (настоящий ACP v1 agy acp); ACP реализуется как второй харнесс (migration, этап 6); plugins/README.md относит Antigravity ко второй волне, конфликт отмечен; этап 12 — плагин Antigravity второй волны (migration.md)"
+target = "plugins/antigravity.md"
+why = "Verify the selected Antigravity executable and its negotiated ACP capability before launch."
 src = "checked"
 
 [[entry]]
 path = "plugins/antigravity/src/instructions.rs"
-fate = "delete"
+fate = "keep"
 stage = 12
-why = "reuse-map: Antigravity заменяется общим ACP (настоящий ACP v1 agy acp); ACP реализуется как второй харнесс (migration, этап 6); plugins/README.md относит Antigravity ко второй волне, конфликт отмечен; этап 12 — плагин Antigravity второй волны (migration.md)"
+target = "plugins/antigravity.md"
+take = "Describe the Antigravity instruction file vocabulary and project instruction paths."
+why = "Describe the Antigravity instruction file vocabulary and project instruction paths."
 src = "checked"
 
 [[entry]]
 path = "plugins/antigravity/src/lib.rs"
-fate = "delete"
+fate = "rewrite"
 stage = 12
-why = "reuse-map: Antigravity заменяется общим ACP (настоящий ACP v1 agy acp); ACP реализуется как второй харнесс (migration, этап 6); plugins/README.md относит Antigravity ко второй волне, конфликт отмечен; этап 12 — плагин Antigravity второй волны (migration.md)"
+target = "plugins/antigravity.md"
+why = "Export the Antigravity entry point and register it with the shared Runtime."
 src = "checked"
 edits = [{ stage = 0, what = "mod quota; (lib.rs:14) убирается вместе с quota.rs", refs = ["plugins/antigravity/src/lib.rs:14"] }]
 
 [[entry]]
 path = "plugins/antigravity/src/mcp.rs"
-fate = "delete"
+fate = "keep"
 stage = 12
-why = "reuse-map: Antigravity заменяется общим ACP (настоящий ACP v1 agy acp); ACP реализуется как второй харнесс (migration, этап 6); plugins/README.md относит Antigravity ко второй волне, конфликт отмечен; этап 12 — плагин Antigravity второй волны (migration.md)"
+target = "plugins/antigravity.md"
+take = "Prepare qualified per-profile Antigravity MCP configuration and own its cleanup."
+why = "Prepare qualified per-profile Antigravity MCP configuration and own its cleanup."
 src = "checked"
 
 [[entry]]
 path = "plugins/antigravity/src/native/mod.rs"
-fate = "delete"
+fate = "rewrite"
 stage = 12
-why = "reuse-map: Antigravity заменяется общим ACP (настоящий ACP v1 agy acp); ACP реализуется как второй харнесс (migration, этап 6); plugins/README.md относит Antigravity ко второй волне, конфликт отмечен; этап 12 — плагин Antigravity второй волны (migration.md)"
+target = "plugins/antigravity.md"
+why = "Expose common ACP wire types and the Antigravity-specific native translations."
 src = "checked"
 
 [[entry]]
 path = "plugins/antigravity/src/native/models.rs"
-fate = "delete"
+fate = "keep"
 stage = 12
-why = "reuse-map: Antigravity заменяется общим ACP (настоящий ACP v1 agy acp); ACP реализуется как второй харнесс (migration, этап 6); plugins/README.md относит Antigravity ко второй волне, конфликт отмечен; этап 12 — плагин Antigravity второй волны (migration.md)"
+target = "plugins/antigravity.md"
+take = "Read the Antigravity model catalogue without starting an ACP session."
+why = "Read the Antigravity model catalogue without starting an ACP session."
 src = "checked"
 
 [[entry]]
 path = "plugins/antigravity/src/profile.rs"
-fate = "delete"
+fate = "rewrite"
 stage = 12
-why = "reuse-map: Antigravity заменяется общим ACP (настоящий ACP v1 agy acp); ACP реализуется как второй харнесс (migration, этап 6); plugins/README.md относит Antigravity ко второй волне, конфликт отмечен; этап 12 — плагин Antigravity второй волны (migration.md)"
+target = "plugins/antigravity.md"
+why = "Freeze Antigravity-specific launch settings and pass the correct scoped Swarm MCP identity."
 src = "checked"
 
 [[entry]]
 path = "plugins/antigravity/src/profile_config.rs"
-fate = "delete"
+fate = "keep"
 stage = 12
-why = "reuse-map: Antigravity заменяется общим ACP (настоящий ACP v1 agy acp); ACP реализуется как второй харнесс (migration, этап 6); plugins/README.md относит Antigravity ко второй волне, конфликт отмечен; этап 12 — плагин Antigravity второй волны (migration.md)"
+target = "plugins/antigravity.md"
+take = "Parse the Antigravity-specific profile options that the shared launcher freezes."
+why = "Parse the Antigravity-specific profile options that the shared launcher freezes."
 src = "checked"
 
 [[entry]]
@@ -5212,9 +5225,11 @@ src = "checked"
 
 [[entry]]
 path = "plugins/antigravity/src/hooks.rs"
-fate = "delete"
+fate = "keep"
 stage = 12
-why = "reuse-map: hooks.rs правит .agents/hooks.json вендора, удаляется; этап 12 — плагин Antigravity второй волны (migration.md)"
+target = "plugins/antigravity.md"
+take = "Translate Antigravity hook callbacks through authenticated Runtime-owned IPC."
+why = "Translate Antigravity hook callbacks through authenticated Runtime-owned IPC."
 src = "checked"
 
 [[entry]]
@@ -5222,7 +5237,7 @@ path = "plugins/antigravity/src/native/client.rs"
 fate = "donor"
 stage = 12
 target = "plugins/acp.md"
-take = "клиент AGY ACP поверх общего child transport как основа общего ACP-плагина"
+take = "Generic ACP request correlation and bounded IO moved to eliot-plugin; Antigravity ordered frame classification moved to native/frames.rs."
 why = "reuse-map: взять native/client.rs как основу общего ACP-плагина; этап 12 — плагин Antigravity второй волны (migration.md)"
 src = "reuse-map"
 
@@ -5231,17 +5246,16 @@ path = "plugins/antigravity/src/native/types.rs"
 fate = "donor"
 stage = 12
 target = "plugins/acp.md"
-take = "ACP v1 wire-типы (agy 1.5.2)"
+take = "Common ACP v1 wire types moved to eliot-plugin; Antigravity update, permission and usage interpretation moved to native/updates.rs."
 why = "reuse-map: взять native/types.rs как основу общего ACP-плагина; этап 12 — плагин Antigravity второй волны (migration.md)"
 src = "reuse-map"
 
 [[entry]]
 path = "plugins/antigravity/src/session.rs"
-fate = "donor"
+fate = "rewrite"
 stage = 12
 target = "plugins/acp.md"
-take = "дедлайн graceful close на terminate, если совпадает с session/close ACP"
-why = "не названо в reuse-map; часть логики сессии может пригодиться ACP-плагину; не проверено; этап 12 — плагин Antigravity второй волны (migration.md)"
+why = "Use the shared ACP wire types and client under Runtime custody. Keep vendor settings, permission and hook policy in the Antigravity profile."
 src = "checked"
 edits = [
   { stage = 12, what = "Replace the Antigravity cancel refusal with qualified ACP capability gating and runtime confirmation of interruption.", refs = ["plugins/antigravity/src/session.rs:53"], symbols = ["crate::capabilities::CANCEL_TURN_REFUSAL"] },
@@ -6711,6 +6725,87 @@ path = "crates/eliot-daemon/src/router/triggers.rs"
 fate = "keep"
 stage = 12
 target = "config.md"
-take = "Reconcile accepted triggers in the existing automation worker and dispatch them through ordinary Task or mail admission."
-why = "The automation worker handles scheduling. Task and mail admission retain their normal Store writers."
+take = "Reconcile accepted triggers in the supervised scheduler and dispatch them through ordinary Task or mail admission."
+why = "The scheduler selects committed event and cron sources. Task and mail admission retain their normal Store writers."
+src = "checked"
+
+[[entry]]
+path = "crates/eliot-daemon/src/router/folder_intake.rs"
+fate = "keep"
+stage = 12
+target = "task-controller.md"
+take = "Use the accepted trigger revision for scheduled and explicit owner folder intake."
+why = "Both callers prepare the same stable brief source and commit it through the Store."
+src = "checked"
+
+[[entry]]
+path = "crates/eliot-store/src/folder_intake.rs"
+fate = "keep"
+stage = 12
+target = "task-controller.md"
+take = "Commit folder source bindings and manual or cron receipts with ordinary Task admission."
+why = "Shared source identity preserves admitted names and supports receipt replay after a lost response."
+src = "checked"
+
+[[entry]]
+path = "apps/swarm-desktop/src/ui/triggers_ui.rs"
+fate = "keep"
+stage = 12
+target = "config.md"
+take = "Display scheduler checkpoints and edit the accepted trigger definition through eliot-client."
+why = "The Fluent settings route is the owner-facing trigger authoring and readback surface."
+src = "checked"
+
+[[entry]]
+path = "crates/eliot-plugin/src/acp.rs"
+fate = "keep"
+stage = 12
+target = "plugins/acp.md"
+take = "Shared ACP v1 wire types, bounded requests and response correlation for local Runtime adapters."
+why = "Shared ACP v1 wire types, bounded requests and response correlation for local Runtime adapters."
+src = "checked"
+
+[[entry]]
+path = "plugins/antigravity/src/native/frames.rs"
+fate = "keep"
+stage = 12
+target = "plugins/antigravity.md"
+take = "Order terminal responses after session updates on the Antigravity stream."
+why = "Order terminal responses after session updates on the Antigravity stream."
+src = "checked"
+
+[[entry]]
+path = "plugins/antigravity/src/native/updates.rs"
+fate = "keep"
+stage = 12
+target = "plugins/antigravity.md"
+take = "Interpret Antigravity native updates, requests and provider usage."
+why = "Interpret Antigravity native updates, requests and provider usage."
+src = "checked"
+
+[[entry]]
+path = "plugins/antigravity/src/task.rs"
+fate = "keep"
+stage = 12
+target = "runtime.md"
+take = "Bind Task Attempt receipts to the original Runtime journal and publish them over the current authenticated attachment."
+why = "Bind Task Attempt receipts to the original Runtime journal and publish them over the current authenticated attachment."
+src = "checked"
+
+[[entry]]
+path = "crates/eliot-core/src/api/extension.rs"
+fate = "keep"
+stage = 12
+target = "config.md"
+take = "Validate the accepted extension settings and define the revision-bound launch projection."
+why = "The owner config API and local client use the same typed settings and launch fields."
+src = "checked"
+
+[[entry]]
+path = "crates/eliot/src/cli/extension.rs"
+fate = "keep"
+stage = 12
+target = "cli-mcp.md"
+take = "Execute the authorized foreground profile with native arguments, inherited stdio and the platform exit status."
+why = "The explicit shell command owns the foreground process after the client exchange closes."
 src = "checked"

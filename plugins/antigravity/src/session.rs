@@ -6,10 +6,11 @@ use std::{
     time::Duration,
 };
 
-use eliot_core::{Error, FailureOrigin, InjectPoint, Result};
+use eliot_core::{Error, FailureOrigin, InjectPoint, Result, TaskAttemptStartParams};
 use eliot_plugin::{
     AgentCommandParams, AgentCommandVerb, AgentSnapshotParams, AgentStartParams, AgentStopParams,
     MAX_FRAME_BYTES, MAX_TEXT_BYTES, PeerClient,
+    acp::{ClientInfo, InitializeParams as AcpInitialize, SessionLoadParams, SessionNewParams},
     event_actor::wait_for_status,
     session::{
         ModelSelection, interrupt_settlement_outcome, native_no_write, register_native_process,
@@ -268,18 +269,21 @@ impl Session {
         peer: &PeerClient,
         credential: &str,
     ) -> Result<Value> {
-        register_native_process(
-            peer,
-            credential,
-            &self.agent,
-            self.generation,
-            self.native.pid(),
-            "Antigravity",
-            "ACP",
-            "conversation",
-            TIMEOUT,
-        )
-        .await?;
+        let task = self.state.lock().await.is_task();
+        if !task {
+            register_native_process(
+                peer,
+                credential,
+                &self.agent,
+                self.generation,
+                self.native.pid(),
+                "Antigravity",
+                "ACP",
+                "conversation",
+                TIMEOUT,
+            )
+            .await?;
+        }
         // The continuous ordered event processor must own the frame
         // channel before any fenced dispatch: the load reply (and its
         // preceding history) is consumed here, in wire order. For a
@@ -304,14 +308,17 @@ impl Session {
             .client
             .call(
                 "initialize",
-                json!({
-                    "protocolVersion": 1,
-                    "clientCapabilities": {
+                json!(AcpInitialize {
+                    protocol_version: 1,
+                    client_capabilities: json!({
                         "fs": {"readTextFile": false, "writeTextFile": false},
                         "terminal": false,
                         "auth": {"terminal": false},
+                    }),
+                    client_info: ClientInfo {
+                        name: "eliot-antigravity",
+                        version: env!("CARGO_PKG_VERSION")
                     },
-                    "clientInfo": {"name": "eliot-antigravity", "version": env!("CARGO_PKG_VERSION")},
                 }),
                 deadline,
             )
@@ -322,6 +329,18 @@ impl Session {
                 "Antigravity ACP initialize response did not match its envelope",
             )
         })?;
+        if init.protocol_version != 1 {
+            return Err(Error::new(
+                ErrorCode::Unsupported,
+                "Antigravity did not negotiate ACP v1",
+            ));
+        }
+        if (task || plan.resume().is_some()) && !init.supports_load() {
+            return Err(Error::new(
+                ErrorCode::Unsupported,
+                "Antigravity ACP agent does not advertise exact session loading",
+            ));
+        }
         let session = if let Some(resume) = plan.resume() {
             // The load reply is fenced in wire order behind the history
             // replay it precedes: the event task discards validated
@@ -330,7 +349,11 @@ impl Session {
             // bare RPC return, which can overtake queued history.
             let prepared: PreparedFencedCall = self.client.prepare_fenced(
                 "session/load",
-                json!({"cwd": plan.launch.cwd, "mcpServers": [plan.mcp_server_entry()?], "sessionId": resume}),
+                json!(SessionLoadParams {
+                    cwd: json!(plan.launch.cwd),
+                    mcp_servers: vec![plan.mcp_server_entry()?],
+                    session_id: resume.to_owned(),
+                }),
                 FencedKind::Load,
             )?;
             let request_id = prepared.request_id().to_owned();
@@ -414,7 +437,10 @@ impl Session {
                 .client
                 .call(
                     "session/new",
-                    json!({"cwd": plan.launch.cwd, "mcpServers": [plan.mcp_server_entry()?]}),
+                    json!(SessionNewParams {
+                        cwd: json!(plan.launch.cwd),
+                        mcp_servers: vec![plan.mcp_server_entry()?],
+                    }),
                     deadline,
                 )
                 .await?;
@@ -527,6 +553,82 @@ impl Session {
             "command_id": self.start_command, "state": "ready", "native_scope": self.scope,
             "native_ref": self.conversation, "requested": plan.requested(), "effective": effective}),
         )
+    }
+
+    pub(crate) async fn spawn_task(
+        params: &TaskAttemptStartParams,
+        agent_params: &AgentStartParams,
+        plan: &Plan,
+        peer: &PeerClient,
+        hook: (HookConfigGuard, HookServer),
+        mcp_config: Option<crate::mcp::OwnedConfig>,
+        source: crate::task::TaskSource,
+    ) -> Result<Self> {
+        let (config, hooks) = hook;
+        let session = Self::spawn(
+            agent_params,
+            plan,
+            peer,
+            &params.task_credential,
+            config,
+            hooks,
+            mcp_config,
+        )
+        .await?;
+        session.state.lock().await.bind_task_source(source);
+        Ok(session)
+    }
+
+    pub(crate) async fn bind_agent_journal(
+        &mut self,
+        journal: eliot_plugin::peer::journal::Journal,
+        daemon: watch::Receiver<Option<PeerClient>>,
+    ) {
+        self.state.lock().await.bind_agent_journal(journal, daemon);
+    }
+
+    pub(crate) async fn task_send(&mut self, op_id: &str, text: &str) -> Result<Value> {
+        if self.state.lock().await.contains_secret(text) {
+            return Err(Error::new(
+                ErrorCode::SecretInPayload,
+                "Antigravity Task input contains a Runtime credential",
+            ));
+        }
+        self.send_text(op_id, text, &[]).await
+    }
+
+    pub(crate) async fn task_read_turn(&self, op_id: &str) -> Option<String> {
+        let state = self.state.lock().await;
+        state.task_turn_for_command(op_id).map(str::to_owned)
+    }
+
+    pub(crate) async fn task_is_idle(&self) -> bool {
+        let state = self.state.lock().await;
+        self.ready
+            && state.active_turn().is_none()
+            && !state.source_unknown
+            && !state.batch_unknown
+            && !self.native.transport.process_exit_observed()
+    }
+
+    pub(crate) async fn task_interrupt(&mut self, op_id: &str, turn_id: &str) -> Result<Value> {
+        self.interrupt_turn(op_id, Some(turn_id), false).await
+    }
+
+    pub(crate) async fn task_stop(&mut self, op_id: &str) -> Result<Value> {
+        let active = self.state.lock().await.active_turn().map(str::to_owned);
+        if let Some(turn) = active {
+            let outcome = self.task_interrupt(op_id, &turn).await;
+            if !self.task_is_idle().await {
+                return Err(outcome.err().unwrap_or_else(|| {
+                    Error::new(
+                        ErrorCode::Unknown,
+                        "Antigravity Task turn has no terminal receipt",
+                    )
+                }));
+            }
+        }
+        self.stop_operation(op_id.to_owned()).await
     }
 
     pub async fn command(&mut self, params: AgentCommandParams) -> Result<Value> {
@@ -769,14 +871,24 @@ impl Session {
         let text = params
             .input_text()
             .ok_or_else(|| Error::new(ErrorCode::Invalid, "Antigravity send requires args.text"))?;
+        self.send_text(&params.command_id, text, &params.context)
+            .await
+    }
+
+    async fn send_text(
+        &mut self,
+        op_id: &str,
+        text: &str,
+        context: &[eliot_core::ContextItem],
+    ) -> Result<Value> {
         if text.len() > MAX_TEXT_BYTES {
             return Err(Error::new(
                 ErrorCode::FrameTooLarge,
                 "Antigravity input exceeds the text bound",
             ));
         }
-        if params.command_id == self.start_command
-            || self.stop.as_ref().is_some_and(|s| s.0 == params.command_id)
+        if op_id == self.start_command && !self.state.lock().await.is_task()
+            || self.stop.as_ref().is_some_and(|s| s.0 == op_id)
         {
             return Err(Error::new(
                 ErrorCode::SourceIntegrity,
@@ -798,8 +910,8 @@ impl Session {
             .with_where("plugin.antigravity.send.prepare"));
         }
         let manual_compaction_requested = text.split_whitespace().next() == Some("/compact");
-        let combined = with_claimed_context(text, &params.context, "Antigravity")
-            .map_err(send_preparation_error)?;
+        let combined =
+            with_claimed_context(text, context, "Antigravity").map_err(send_preparation_error)?;
         let turn = format!("agy-{}", ulid::Ulid::generate());
         let deadline = Instant::now() + SEND_TIMEOUT;
         let prepared = self
@@ -820,13 +932,9 @@ impl Session {
                 .with_where("plugin.antigravity.send.prepare")
             })?;
             let association = state
-                .prepare(
-                    params.command_id.clone(),
-                    turn.clone(),
-                    manual_compaction_requested,
-                )
+                .prepare(op_id.to_owned(), turn.clone(), manual_compaction_requested)
                 .map_err(send_preparation_error)?;
-            state.attach_context(&params.command_id, params.context.clone())?;
+            state.attach_context(op_id, context.to_vec())?;
             // Transfer the fence before I/O. A slow event commit must not
             // hold the send RPC open or drop a still-live native call.
             state.arm_fenced(registration, &turn);
@@ -843,7 +951,7 @@ impl Session {
             Ok(_) => wait_for_association(association, deadline, &turn).await,
             Err(error) if native_no_write(error.code.as_str()) => {
                 match timeout_at(deadline, self.state.lock()).await {
-                    Ok(mut state) => match state.withdraw_unwritten(&params.command_id) {
+                    Ok(mut state) => match state.withdraw_unwritten(op_id) {
                         Ok(()) => Err(error.with_where("plugin.antigravity.send.dispatch")),
                         Err(_) => unknown,
                     },
@@ -981,7 +1089,21 @@ impl Session {
                 "Antigravity interrupt accepts no request target or args",
             ));
         }
-        let bound_turn = params.turn_id.as_deref().filter(|id| !id.is_empty());
+        self.interrupt_turn(
+            &params.command_id,
+            params.turn_id.as_deref(),
+            params.owner_control,
+        )
+        .await
+    }
+
+    async fn interrupt_turn(
+        &mut self,
+        op_id: &str,
+        bound_turn: Option<&str>,
+        owner_control: bool,
+    ) -> Result<Value> {
+        let bound_turn = bound_turn.filter(|id| !id.is_empty());
         let (turn_id, mut settlement) = {
             let state = self.state.lock().await;
             if state.stopped || self.native.transport.process_exit_observed() {
@@ -992,8 +1114,8 @@ impl Session {
             }
             let Some(turn_id) = bound_turn else {
                 return eliot_plugin::session::idle_interrupt_result(
-                    &params.command_id,
-                    params.owner_control
+                    op_id,
+                    owner_control
                         && self.ready
                         && state.active_turn().is_none()
                         && !state.source_unknown
@@ -1002,7 +1124,7 @@ impl Session {
             };
             if state
                 .active_turn()
-                .map_or(!params.owner_control, |active| active != turn_id)
+                .map_or(!owner_control, |active| active != turn_id)
             {
                 return Err(Error::new(
                     ErrorCode::NativeNotDispatched,
@@ -1011,9 +1133,7 @@ impl Session {
             }
             (turn_id, state.subscribe_settlement())
         };
-        if params.command_id == self.start_command
-            || self.stop.as_ref().is_some_and(|s| s.0 == params.command_id)
-        {
+        if op_id == self.start_command || self.stop.as_ref().is_some_and(|s| s.0 == op_id) {
             return Err(Error::new(
                 ErrorCode::SourceIntegrity,
                 "Antigravity command id belongs to another operation",
@@ -1022,12 +1142,7 @@ impl Session {
         // Re-check the exact turn under the same lock discipline as send:
         // a turn that ended since the first check was never interrupted.
         let dispatched = self
-            .cancel_turn(
-                &params.command_id,
-                turn_id,
-                params.owner_control,
-                Instant::now() + TIMEOUT,
-            )
+            .cancel_turn(op_id, turn_id, owner_control, Instant::now() + TIMEOUT)
             .await;
         match dispatched {
             Ok(()) => {
@@ -1054,13 +1169,9 @@ impl Session {
                         state.lose(&error.message).await;
                     }
                 }
-                let mut outcome = interrupt_settlement_outcome(
-                    "Antigravity",
-                    &params.command_id,
-                    turn_id,
-                    cancelled,
-                )?;
-                if params.owner_control {
+                let mut outcome =
+                    interrupt_settlement_outcome("Antigravity", op_id, turn_id, cancelled)?;
+                if owner_control {
                     outcome["interrupt_confirmed"] = json!(cancelled == Some(true));
                 }
                 Ok(outcome)
@@ -1228,8 +1339,12 @@ impl Session {
     }
 
     pub async fn stop(&mut self, params: AgentStopParams) -> Result<Value> {
+        self.stop_operation(params.command_id).await
+    }
+
+    async fn stop_operation(&mut self, command_id: String) -> Result<Value> {
         if let Some((previous, result)) = &self.stop {
-            if previous != &params.command_id {
+            if previous != &command_id {
                 return Err(Error::new(
                     ErrorCode::SourceIntegrity,
                     "Antigravity stop inputs changed after dispatch",
@@ -1237,14 +1352,14 @@ impl Session {
             }
             return result.clone();
         }
-        if params.command_id == self.start_command {
+        if command_id == self.start_command {
             return Err(Error::new(
                 ErrorCode::SourceIntegrity,
                 "Antigravity command id belongs to another operation",
             ));
         }
         self.stop = Some((
-            params.command_id.clone(),
+            command_id.clone(),
             Err(Error::new(
                 ErrorCode::Unknown,
                 "Antigravity stop is unresolved",
@@ -1260,14 +1375,14 @@ impl Session {
         };
         if let Err(error) = closure {
             let error = self.client.diagnostic_error(error);
-            self.stop = Some((params.command_id.clone(), Err(error.clone())));
+            self.stop = Some((command_id, Err(error.clone())));
             return Err(error);
         }
         let result = self
             .close_gracefully()
             .await
             .map(|()| json!({"state": "applied"}));
-        self.stop = Some((params.command_id, result.clone()));
+        self.stop = Some((command_id, result.clone()));
         result
     }
 

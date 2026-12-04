@@ -181,7 +181,7 @@ impl Router {
                 controller_id: controller.clone(),
                 client_id: request.client_id.clone(),
                 token_version: request.expected_version + 1,
-                credential: crate::scripts::auth::random_256_bit_token(),
+                credential: crate::common::random_256_bit_token(),
                 operation_id: request.id.clone(),
             };
             replace_private_file(
@@ -513,7 +513,7 @@ impl Router {
         adapter: text_inference::TextInferenceAdapter,
         deadline: tokio::time::Instant,
     ) -> Result<bool> {
-        let cancellation = self.inner.run_cancellation.subscribe();
+        let cancellation = self.operation_cancellation_receiver();
         {
             let _operation = self.inner.inference_ops.lock().await;
             if *cancellation.borrow() || tokio::time::Instant::now() >= deadline {
@@ -845,15 +845,8 @@ impl Router {
             .values()
             .any(|w| !w.is_finished())
     }
-    pub(super) fn run_workers_active(&self) -> bool {
-        self.inner
-            .run_workers
-            .lock_recover()
-            .values()
-            .any(|worker| !worker.task.is_finished())
-    }
     pub(super) async fn stop_inference_workers(&self) {
-        self.inner.run_cancellation.send_replace(true);
+        self.inner.operation_cancellation.send_replace(true);
         let workers = std::mem::take(&mut *self.inner.inference_workers.lock_recover());
         for (_, worker) in workers {
             let _ = worker.await;

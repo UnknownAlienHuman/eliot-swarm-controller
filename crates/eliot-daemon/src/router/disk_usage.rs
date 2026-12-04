@@ -60,14 +60,12 @@ fn sample_reserve(location: &'static str, path: &Path) -> EliotResult<ReserveSam
         #[cfg(unix)]
         let volume = std::os::unix::fs::MetadataExt::dev(&metadata);
         #[cfg(windows)]
-        let volume = crate::platform::windows::directory_identity(directory)
-            .map(|(volume, _)| volume)
-            .ok_or_else(|| {
-                Error::new(
-                    ErrorCode::PlatformIo,
-                    format!("The {location} volume identity is unavailable"),
-                )
-            })?;
+        let volume = crate::platform::windows::disk_volume_serial(directory).map_err(|error| {
+            Error::new(
+                ErrorCode::PlatformIo,
+                format!("Inspect the {location} volume identity for disk reserve: {error}"),
+            )
+        })?;
         #[cfg(not(any(unix, windows)))]
         let volume = 0;
         let _ = metadata;
