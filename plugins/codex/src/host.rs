@@ -25,7 +25,9 @@ use crate::{
 };
 use eliot_core::ErrorCode;
 use eliot_core::TaskSourceBatch;
-use eliot_core::api::TaskHookSurface::{CodexAppServer0172, CodexAppServer0173};
+use eliot_core::api::TaskHookSurface::{
+    CodexAppServer0172, CodexAppServer0173, CodexAppServer0174,
+};
 use eliot_core::api::native_profile::{CollaborationMode, SandboxPermissions};
 use eliot_core::api::{
     TaskTurnAction, TaskTurnCommand, TaskTurnControlReceipt, TaskTurnControlState,
@@ -56,6 +58,7 @@ use eliot_plugin::{
     },
     skill,
 };
+use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, HashSet, VecDeque},
@@ -130,6 +133,13 @@ struct TaskSession {
     deadline_dispatch_closed: watch::Receiver<bool>,
     event_actor: Option<JoinHandle<Result<()>>>,
     fact_sink: std::sync::Arc<TaskFactSink>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TaskHookQualificationRequest {
+    profile: Value,
+    target_environment: Value,
 }
 
 impl TaskSession {
@@ -2187,6 +2197,7 @@ impl CodexPlugin {
             "native.unarchive" => self.native_unarchive(&request.params).await,
             "native.turn_evidence" => crate::history::read(&request.params).await,
             "task.turn_evidence" => self.task_turn_evidence(&request.params).await,
+            "task.hooks.qualify" => self.task_hooks_qualify(&request.params).await,
             "agent.attach" => self.attach(&request.params).await,
             "agent.detach" => self.detach(&request.params).await,
             "agent.validate_start" => self.validate_start(&request.params),
@@ -2237,6 +2248,78 @@ impl CodexPlugin {
         let (launch, secrets, metadata_secrets) =
             self.reader_launch(&request.profile, &request.target_environment)?;
         crate::history::task_read(request, launch, metadata_secrets, secrets).await
+    }
+
+    async fn task_hooks_qualify(&self, raw: &Value) -> Result<Value> {
+        ensure_dedicated_reader(
+            self.session.is_some()
+                || self.task_session.is_some()
+                || self.failed_start.is_some()
+                || self.failed_attach.is_some()
+                || self.observer.is_some(),
+            "Codex",
+            "task.hooks.qualify",
+        )?;
+        let request: TaskHookQualificationRequest =
+            decode(raw, "Codex task.hooks.qualify params are invalid")?;
+        let (launch, secrets, metadata_secrets) =
+            self.reader_launch(&request.profile, &request.target_environment)?;
+        let cwd = launch.cwd.to_string_lossy().into_owned();
+        let deadline = Instant::now() + crate::discovery::READ_TIMEOUT;
+        let (mut native, drainer, _) =
+            crate::discovery::start_initialized_reader_with_experimental_api(
+                launch,
+                &metadata_secrets,
+                &secrets,
+                deadline,
+                true,
+            )
+            .await?;
+        let client = native.client();
+        let readback = async {
+            let route = CodexRoute::from_profile(&request.profile)?;
+            let fields: ProfileFields =
+                serde_json::from_value(request.profile.clone()).map_err(|error| {
+                    Error::new(
+                        ErrorCode::ProfileError,
+                        format!("Codex hook qualification profile is invalid: {error}"),
+                    )
+                })?;
+            let mut params = json!({
+                "cwd": cwd,
+                "modelProvider": route.provider(),
+                "sandbox": "read-only",
+                "approvalPolicy": "never",
+                "ephemeral": true,
+                "config": {}
+            });
+            if let Some(model) = fields.model.filter(|model| !model.trim().is_empty()) {
+                params["model"] = json!(model);
+            }
+            task_hooks::configure(&mut params);
+            let response = client
+                .call("thread/start", params, deadline)
+                .await
+                .map_err(|error| client.diagnostic_error(error))?;
+            let thread_id = response
+                .pointer("/thread/id")
+                .and_then(Value::as_str)
+                .filter(|thread_id| !thread_id.trim().is_empty())
+                .ok_or_else(|| {
+                    Error::new(
+                        ErrorCode::NativeReadback,
+                        "Codex Task hook qualification omitted its native thread identity",
+                    )
+                })?;
+            let hooks = TaskHooks::read(&client, thread_id).await;
+            Ok::<_, Error>(json!({
+                "configuration_digest": hooks.configuration_digest()
+            }))
+        }
+        .await;
+        let cleanup = crate::discovery::finish_reader(&mut native, Some(drainer)).await;
+        cleanup?;
+        readback
     }
 
     fn initialize(&mut self, raw: &Value) -> Result<Value> {
@@ -2963,7 +3046,8 @@ impl CodexPlugin {
         let task_hooks_enabled = matches!(
             params.task_hook_surface,
             Some(CodexAppServer0172 | CodexAppServer0173)
-        );
+        ) || (params.task_hook_surface == Some(CodexAppServer0174)
+            && params.task_hook_config.is_some());
         let (selected, native_scope, codex_home, principal) = Self::initialize_native(
             &client,
             &workspace,
@@ -3115,7 +3199,13 @@ impl CodexPlugin {
             ));
         }
         let hooks = if task_hooks_enabled {
-            Some(TaskHooks::read(&client, &native_ref).await)
+            let mut hooks = TaskHooks::read(&client, &native_ref).await;
+            if params.task_hook_surface == Some(CodexAppServer0174)
+                && let Some(expected) = params.task_hook_config
+            {
+                hooks.restrict_to_config(expected);
+            }
+            Some(hooks)
         } else {
             None
         };

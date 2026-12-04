@@ -24,6 +24,8 @@ pub struct TaskAttemptStartParams {
     pub external_adoption: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task_hook_surface: Option<crate::api::definitions::TaskHookSurface>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_hook_config: Option<[u8; 32]>,
 }
 
 impl TaskAttemptStartParams {

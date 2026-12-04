@@ -21,7 +21,7 @@ use eliot_core::api::{
     RouteQualification, RouteQualificationBinding, RouteQualificationRefusal,
     RouteQualificationStatus, RouteQualificationTarget, RouteQualificationView,
     RouteQualifyRequest, RoutesQualificationRequest, RoutesQualificationResponse,
-    SUPPORTED_HARNESSES, TaskRouteCapability,
+    SUPPORTED_HARNESSES, TaskHookSurface, TaskRouteCapability,
 };
 use eliot_core::{AcceptedRouteBinding, Agent, Error, Result};
 use eliot_plugin::protocol::ModelCatalogue;
@@ -87,6 +87,7 @@ impl Router {
                                     deadline,
                                 )?,
                                 version: record.binding.version.clone(),
+                                task_hook_config: record.binding.task_hook_config,
                             })
                         })
                         .transpose()?;
@@ -247,27 +248,44 @@ impl Router {
                 }
             }
         }
+        let mut binding = RouteQualificationBinding {
+            target,
+            version,
+            task_hook_config: None,
+        };
+        if refusal.is_none()
+            && binding.task_hook_surface() == Some(TaskHookSurface::CodexAppServer0174)
+        {
+            binding.task_hook_config = self
+                .check_task_hook_config(&binding.target, deadline)
+                .await
+                .unwrap_or(None);
+        }
         let router = self.clone();
         let readback_deadline = Instant::now() + crate::adhoc::DISCOVERY_BUDGET;
-        let executable = target.executable.clone();
+        let executable = binding.target.executable.clone();
         let current = crate::adhoc::blocking_discovery(readback_deadline, move || {
             router.route_qualification_target(&route, executable.as_ref(), readback_deadline)
         })
         .await??;
-        if current != target {
+        if current != binding.target {
             return Err(Error::new(
                 ErrorCode::Conflict,
                 "route qualification inputs changed during inspection; qualify the current route with a new id",
             ));
         }
-        let launch_capabilities = version
+        let launch_capabilities = binding
+            .version
             .as_ref()
-            .and(HarnessCapabilities::of(&target.harness).launch_capabilities);
-        let binding = RouteQualificationBinding { target, version };
+            .and(HarnessCapabilities::of(&binding.target.harness).launch_capabilities);
         let task_hook_surface = refusal
             .is_none()
             .then(|| binding.task_hook_surface())
-            .flatten();
+            .flatten()
+            .filter(|surface| {
+                *surface != TaskHookSurface::CodexAppServer0174
+                    || binding.task_hook_config.is_some()
+            });
         let record = RouteQualification {
             binding,
             checked_at_ms: now_ms(),
@@ -318,6 +336,46 @@ impl Router {
         self.inner
             .plugin_host
             .qualify_cyber_access_program(profile, route.environment, deadline.into())
+            .await
+    }
+
+    async fn check_task_hook_config(
+        &self,
+        target: &RouteQualificationTarget,
+        deadline: Instant,
+    ) -> Result<Option<[u8; 32]>> {
+        let mut profile =
+            if target.process_profile_id == crate::adhoc::adhoc_profile_name(&target.harness) {
+                crate::adhoc::adhoc_snapshot(
+                    &self.inner.data_root,
+                    &target.harness,
+                    None,
+                    None,
+                    None,
+                    crate::adhoc::AdhocAuth::Skip,
+                    None,
+                )?
+            } else {
+                self.resolve_profile_cached(&target.process_profile_id)?
+            };
+        if Some(qualification_metadata_digest(&profile)?) != target.process_profile_rev {
+            return Err(Error::new(
+                ErrorCode::Conflict,
+                "Task hook profile changed during qualification",
+            ));
+        }
+        if let Some(executable) = &target.executable {
+            profile["cmd"] = json!(executable.path);
+        }
+        profile["model"] = json!(target.model);
+        crate::config::capture_native_store_inputs(
+            &mut profile,
+            self.inner.stand_store_root.as_deref(),
+        )?;
+        let route = crate::router::plugin_host::metadata_route(&profile)?;
+        self.inner
+            .plugin_host
+            .qualify_task_hook_config(profile, route.environment, deadline.into())
             .await
     }
 

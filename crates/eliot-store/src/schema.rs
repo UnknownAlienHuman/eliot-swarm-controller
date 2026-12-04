@@ -1,7 +1,7 @@
 use super::*;
 use eliot_core::ErrorCode;
 
-pub(super) const CURRENT_SCHEMA_VERSION: i64 = TASK_ADOPTION_RECEIPT_VERSION;
+pub(super) const CURRENT_SCHEMA_VERSION: i64 = SUPERSEDED_READBACK_SETTLE_VERSION;
 const HARNESS_CHECK_SCHEMA_VERSION: i64 = 112;
 const WORK_TRUTH_VERSION: i64 = 113;
 const WORK_TRUTH_INTENT_VERSION: i64 = 114;
@@ -88,6 +88,7 @@ const DAEMON_PANIC_EVIDENCE_VERSION: i64 = 195;
 const DEFINITIONS_OBJECT_CHECK_VERSION: i64 = 196;
 const FIRST_OWNER_MESSAGE_REPIN_VERSION: i64 = 197;
 const TASK_ADOPTION_RECEIPT_VERSION: i64 = 198;
+const SUPERSEDED_READBACK_SETTLE_VERSION: i64 = 199;
 
 pub(super) fn validate_read_only_schema(connection: &Connection) -> Result<()> {
     let has_versions: bool = connection
@@ -4153,6 +4154,34 @@ impl Store {
                  CREATE INDEX task_adoption_receipts_task_state
                      ON task_adoption_receipts(task_id, state);",
                 Some(TASK_ADOPTION_RECEIPT_VERSION),
+            )?;
+        }
+        if current < SUPERSEDED_READBACK_SETTLE_VERSION {
+            // Readbacks orphaned by the pre-fix Owner-stop path: a readback
+            // left sending/unknown whose Attempt later confirmed a Stop is
+            // moot, because the Stop proves that process family exited. Only
+            // readbacks older than the confirming Stop are settled, so a
+            // readback from a newer start cycle is never touched. The Stop's
+            // confirmation time becomes the settlement time.
+            self.migrate_sql(
+                "UPDATE task_runtime_intents
+                 SET state='confirmed_absent',
+                     updated_at=(SELECT MAX(s.updated_at) FROM task_runtime_intents s
+                                 WHERE s.task_id=task_runtime_intents.task_id
+                                   AND s.gen=task_runtime_intents.gen
+                                   AND s.attempt_id=task_runtime_intents.attempt_id
+                                   AND s.kind='stop' AND s.state='confirmed_absent'
+                                   AND (s.created_at, s.op_id) >
+                                       (task_runtime_intents.created_at, task_runtime_intents.op_id))
+                 WHERE kind='readback' AND state IN ('sending','unknown')
+                   AND EXISTS (SELECT 1 FROM task_runtime_intents s
+                               WHERE s.task_id=task_runtime_intents.task_id
+                                 AND s.gen=task_runtime_intents.gen
+                                 AND s.attempt_id=task_runtime_intents.attempt_id
+                                 AND s.kind='stop' AND s.state='confirmed_absent'
+                                 AND (s.created_at, s.op_id) >
+                                     (task_runtime_intents.created_at, task_runtime_intents.op_id));",
+                Some(SUPERSEDED_READBACK_SETTLE_VERSION),
             )?;
         }
         Ok(())
