@@ -2114,13 +2114,62 @@ impl Router {
         }
     }
 
+    /// Enforce the adapter's Task-only shell prerequisites against the resolved
+    /// profile snapshot, mirroring the start-time refusal before a Task is
+    /// admitted: Task operations run through the native shell, so an explicit
+    /// `pass_agent_identity_to_shell = false` cannot serve Tasks on adapters
+    /// that require shell identity, and only declared Task-qualified
+    /// `permissions` values qualify where the adapter scopes them. A profile
+    /// the snapshot cannot resolve is left to the route doctor.
+    fn task_shell_prerequisite(
+        capabilities: &eliot_core::api::HarnessCapabilities,
+        snapshot: &Value,
+    ) -> Result<()> {
+        if capabilities.task_route_requires_shell_identity
+            && snapshot
+                .get("pass_agent_identity_to_shell")
+                .and_then(Value::as_bool)
+                == Some(false)
+        {
+            return Err(Error::new(
+                ErrorCode::ProfileError,
+                "Task routes require Attempt-scoped Swarm CLI access in the native shell",
+            ));
+        }
+        if let Some(allowed) = capabilities.task_route_qualified_permissions
+            && snapshot
+                .get("permissions")
+                .and_then(Value::as_str)
+                .is_none_or(|value| !allowed.contains(&value))
+        {
+            return Err(Error::new(
+                ErrorCode::ProfileError,
+                format!(
+                    "Task routes are qualified only for {} profiles",
+                    allowed.join(", ")
+                ),
+            ));
+        }
+        Ok(())
+    }
+
     /// Reinspect file and profile identity through the selected route doctor.
     /// Store rechecks the same binding again inside the admission transaction.
+    /// Adapters with Task shell prerequisites enforce them up front; ordinary
+    /// chat never flows through this Task-only path, and no permission
+    /// broadening is suggested here.
     pub(in crate::router) async fn task_route_qualification(
         &self,
         route: &RouteDefinition,
         requalify_stale: bool,
     ) -> Result<RouteQualificationBinding> {
+        let capabilities = eliot_core::api::HarnessCapabilities::of(&route.harness);
+        if (capabilities.task_route_requires_shell_identity
+            || capabilities.task_route_qualified_permissions.is_some())
+            && let Ok(snapshot) = self.resolve_profile_cached(route.qualification_profile())
+        {
+            Self::task_shell_prerequisite(&capabilities, &snapshot)?;
+        }
         let route_id = route.id.clone();
         let saved = self
             .inner

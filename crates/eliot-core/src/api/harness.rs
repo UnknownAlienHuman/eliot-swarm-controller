@@ -548,6 +548,12 @@ pub struct HarnessCapabilities {
     pub task_route_capabilities: &'static [super::TaskRouteCapability],
     /// Runs a bounded, read-only native negotiation for Task route support.
     pub task_route_capability_probe: Option<TaskRouteCapabilityProbe>,
+    /// Task routes require Attempt-scoped shell identity: a profile with
+    /// `pass_agent_identity_to_shell = false` cannot serve Tasks.
+    pub task_route_requires_shell_identity: bool,
+    /// Task-qualified profile `permissions` values. `None` leaves any
+    /// declared value Task-eligible; otherwise only listed values qualify.
+    pub task_route_qualified_permissions: Option<&'static [&'static str]>,
     /// Recognize a stable vendor build suffix after the dash in a normalized version.
     pub release_build_suffix: Option<fn(&str) -> bool>,
     pub launch_capabilities: Option<super::HarnessLaunchCapabilities>,
