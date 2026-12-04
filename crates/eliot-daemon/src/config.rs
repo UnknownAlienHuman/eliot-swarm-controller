@@ -50,12 +50,7 @@ const MAX_ENV_NAME_LEN: usize = 256;
 const MAX_PASS_ENV_ENTRIES: usize = 64;
 const MAX_CHILD_PROFILES: usize = 64;
 
-pub(crate) fn profile_environments() -> impl Iterator<Item = core::api::harness::ProfileEnvironment>
-{
-    core::api::HarnessCapabilities::declarations()
-        .iter()
-        .map(|(_, caps)| caps.profile.environment)
-}
+pub(crate) use crate::harness_capabilities::profile_environments;
 
 pub(crate) fn frozen_store_environments()
 -> impl Iterator<Item = core::api::harness::FrozenStoreEnvironment> {
@@ -1124,16 +1119,7 @@ struct RemoteManagerGrantSettings {
     revision: i64,
 }
 
-pub(crate) const NEW_STORE_RETENTION_CONFIG: &str = "
-[daemon.retention]
-events_days = 30
-processes_seconds = 86400
-commands_days = 90
-mail_days = 90
-
-[automation]
-auto_cleanup = true
-";
+pub(crate) use crate::platform::data_dir::NEW_STORE_RETENTION_CONFIG;
 pub(crate) const DEFAULT_EVENT_RETENTION_DAYS: i64 = 30;
 const SECONDS_PER_DAY: i64 = 24 * 60 * 60;
 const DEFAULT_RETENTION_INTERVAL_SECONDS: i64 = 5 * 60;

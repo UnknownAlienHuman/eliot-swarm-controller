@@ -14,11 +14,11 @@ pub(crate) fn current() -> &'static DaemonBuildIdentity {
             .map(|path| eliot_core::display_path(&path.to_string_lossy()));
         // Read the running image even if an operator has replaced its path.
         #[cfg(target_os = "linux")]
-        let executable_sha256 = crate::operator::binary_sha256(Path::new("/proc/self/exe")).ok();
+        let executable_sha256 = crate::platform::binary_sha256(Path::new("/proc/self/exe")).ok();
         #[cfg(not(target_os = "linux"))]
         let executable_sha256 = executable
             .as_deref()
-            .and_then(|path| crate::operator::binary_sha256(path).ok());
+            .and_then(|path| crate::platform::binary_sha256(path).ok());
         DaemonBuildIdentity {
             version: env!("ELIOT_BUILD_VERSION").to_owned(),
             executable_directory,

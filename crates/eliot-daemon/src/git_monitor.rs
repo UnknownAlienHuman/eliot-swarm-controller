@@ -1203,7 +1203,8 @@ impl GitProbe {
 
     pub(crate) async fn diff_output(
         &self,
-        checkout: &crate::workspace_git::DiffCheckout,
+        root: &Path,
+        binding: GitBinding<'_>,
         base: &str,
         paths: &[&str],
     ) -> Result<(Vec<u8>, bool)> {
@@ -1230,10 +1231,10 @@ impl GitProbe {
         // The command cannot spawn even when repository config changes between
         // binding and execution. The leaf capture refuses Git diagnostics.
         let command = self.build_command(
-            &checkout.root.path,
+            root,
             &args,
             &[("core.quotepath".to_owned(), "false".to_owned())],
-            Some(checkout.binding()),
+            Some(binding),
         )?;
         let (status, bytes) =
             Self::capture_git_status(command, &[], deadline, false, |stdout| async move {

@@ -22,7 +22,7 @@ pub use analysis::{TaskAnalysisAdmission, TaskAnalysisRoute};
 pub use corrections::TaskCorrectionReadback;
 pub(super) use corrections::settle_task_input_corrections;
 pub(super) use detector::record_task_turn_observation_tx;
-pub use detector::{TaskDetectorSteer, TaskTurnCapture};
+pub use detector::{TaskDetectorSteer, TaskStopCallback, TaskStopDecision, TaskTurnCapture};
 use eliot_core::{
     AcceptedRouteBinding, AttemptRole, AttemptStatus, ClaimBlocker, ClaimBlockerReason, ClaimFacts,
     CommandScope, NativeWorkEvidence, ProcessIdentity, TaskAttempt, TaskEditRuntime,

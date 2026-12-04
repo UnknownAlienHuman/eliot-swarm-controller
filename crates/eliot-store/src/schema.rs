@@ -79,7 +79,8 @@ const EXTENSION_CONFIG_VERSION: i64 = 186;
 const EXTERNAL_CALL_ID_RETENTION_VERSION: i64 = 187;
 const TASK_REMOTE_RUNTIME_VERSION: i64 = 188;
 const TASK_REMOTE_FORGE_BINDING_VERSION: i64 = 189;
-const TASK_COUNTER_BUDGET_REMOVAL_VERSION: i64 = 190;
+const TASK_STOP_CALLBACKS_VERSION: i64 = 190;
+const TASK_COUNTER_BUDGET_REMOVAL_VERSION: i64 = 191;
 
 fn has_restart_continuation_brief_column(connection: &Connection) -> Result<bool> {
     connection
@@ -3847,6 +3848,29 @@ impl Store {
                  UPDATE task_remote_runtimes
                  SET forge_binding = 'legacy-credential-ref:' || forge_binding;",
                 Some(TASK_REMOTE_FORGE_BINDING_VERSION),
+            )?;
+        }
+        if current < TASK_STOP_CALLBACKS_VERSION {
+            self.migrate_sql(
+                "CREATE TABLE task_stop_callbacks (
+                     runtime_id TEXT NOT NULL,
+                     callback_id TEXT NOT NULL,
+                     task_id TEXT NOT NULL REFERENCES tasks(id),
+                     attempt_id TEXT NOT NULL REFERENCES task_attempts(attempt_id),
+                     rev INTEGER NOT NULL,
+                     gen INTEGER NOT NULL,
+                     turn_id TEXT NOT NULL,
+                     deadline_ms INTEGER NOT NULL,
+                     digest BLOB NOT NULL,
+                     snapshot TEXT CHECK (snapshot IS NULL OR json_valid(snapshot)),
+                     decision TEXT NOT NULL CHECK (json_valid(decision)),
+                     event_seq INTEGER NOT NULL UNIQUE,
+                     PRIMARY KEY (runtime_id, callback_id)
+                 ) WITHOUT ROWID;
+                 CREATE INDEX task_stop_callbacks_baseline
+                     ON task_stop_callbacks(task_id,rev,gen,event_seq DESC)
+                     WHERE snapshot IS NOT NULL;",
+                Some(TASK_STOP_CALLBACKS_VERSION),
             )?;
         }
         if current < TASK_COUNTER_BUDGET_REMOVAL_VERSION {

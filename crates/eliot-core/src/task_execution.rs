@@ -276,6 +276,26 @@ pub enum TaskDetectorAction {
 }
 
 impl TaskDetectorCounters {
+    pub fn observe_stop_progress(
+        &mut self,
+        previous: Option<&TaskTurnSnapshot>,
+        current: &TaskTurnSnapshot,
+    ) {
+        if previous.is_some_and(|previous| {
+            previous.fingerprint != current.fingerprint && previous.check_key != current.check_key
+        }) {
+            self.stop_blocks = 0;
+        }
+    }
+
+    pub fn commit_stop_block(&mut self) -> bool {
+        if self.stop_blocks >= 3 {
+            return false;
+        }
+        self.stop_blocks += 1;
+        true
+    }
+
     pub fn observe_turn(
         &mut self,
         previous: Option<&TaskTurnSnapshot>,
@@ -287,10 +307,6 @@ impl TaskDetectorCounters {
             self.no_progress = 0;
         }
         let (previous, snapshot) = previous.zip(snapshot)?;
-        if previous.fingerprint != snapshot.fingerprint && previous.check_key != snapshot.check_key
-        {
-            self.stop_blocks = 0;
-        }
         if previous != snapshot {
             self.no_progress_turns = 0;
             self.no_progress = 0;

@@ -33,7 +33,7 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
 use tokio::time::{Instant, timeout_at};
 
-pub const STAND_MARKER: &str = ".eliot-stand.json";
+pub use crate::platform::script_file::STAND_MARKER;
 const MAX_RECORD_BYTES: u64 = 32 * 1024;
 const MAX_STAND_ENTRIES: usize = 200_000;
 const MAX_STAND_DEPTH: usize = 64;

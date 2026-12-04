@@ -944,7 +944,14 @@ async fn put_task_events(
             ErrorCode::Busy,
             "Store lock deadline elapsed for Task events.put",
         )),
-    }?;
+    }
+    .map_err(|error| {
+        if error.failure_where.as_deref() == Some(eliot_core::STORE_WRITER_RECOVERING) {
+            error.with_code(ErrorCode::Unavailable)
+        } else {
+            error
+        }
+    })?;
     source.bus.publish(&change.events);
     batch_ack(change.value, digest)
 }
@@ -1419,6 +1426,16 @@ async fn put_events(
             batch_ack(ack, digest)
         }
         Err(error) => {
+            if error.failure_where.as_deref() == Some(eliot_core::STORE_WRITER_RECOVERING) {
+                // The detached producer owns this exact journal frame and can
+                // retry it without recording a gap or retiring the peer.
+                let code = if runtime_source_frame.is_some() {
+                    ErrorCode::Unavailable
+                } else {
+                    ErrorCode::Unknown
+                };
+                return Err(error.with_code(code));
+            }
             let cause = safe_cause_code(error.code.as_str());
             record_store_batch_rejection(
                 credentials,

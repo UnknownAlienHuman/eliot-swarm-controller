@@ -869,6 +869,12 @@ legacy_writers = []
 callers = ["src/router/command/task_execution.rs"]
 
 [[table]]
+name = "task_stop_callbacks"
+owner = "src/task_attempts/detector.rs"
+legacy_writers = []
+callers = []
+
+[[table]]
 name = "task_detector_steers"
 owner = "src/task_attempts/detector.rs"
 legacy_writers = []

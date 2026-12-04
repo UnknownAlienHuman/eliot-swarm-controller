@@ -5,8 +5,8 @@ use eliot_core::api::{
     TaskTurnAction, TaskTurnCommand, TaskTurnControlReceipt, TaskTurnControlState,
 };
 use eliot_core::{
-    CommandScope, TaskAttemptInitialSendParams, TaskRevisionAck, TaskRevisionChangedParams,
-    task_revision_digest,
+    CommandScope, TaskAttemptInitialSendParams, TaskInputCorrections, TaskRevisionAck,
+    TaskRevisionChangedParams, task_revision_digest,
 };
 use std::{io::Read as _, path::PathBuf};
 
@@ -17,6 +17,7 @@ pub(super) struct TaskSession {
     pub(super) native_scope: Option<String>,
     pub(super) native_ref: Option<String>,
     pub(super) initial: Option<InitialTurn>,
+    continuation: Option<InitialTurn>,
     pub(super) control: Option<TaskTurnControlReceipt>,
     pub(super) revision: Option<TaskRevisionAck>,
 }
@@ -26,6 +27,14 @@ pub(super) struct InitialTurn {
     pub(super) operation_id: String,
     pub(super) digest: [u8; 32],
     pub(super) turn_id: Option<String>,
+    pub(super) native_command_id: String,
+    previous_turn_id: Option<String>,
+    pub(super) corrections: Option<TaskInputCorrections>,
+}
+
+pub(super) struct TaskInputSend<'a> {
+    pub(super) input: &'a InitialTurn,
+    pub(super) correction_texts: Vec<String>,
 }
 
 impl TaskSession {
@@ -36,8 +45,17 @@ impl TaskSession {
             native_scope: None,
             native_ref: None,
             initial: None,
+            continuation: None,
             control: None,
             revision: None,
+        }
+    }
+
+    fn input_slot(&mut self, continuation: bool) -> &mut Option<InitialTurn> {
+        if continuation {
+            &mut self.continuation
+        } else {
+            &mut self.initial
         }
     }
 
@@ -209,7 +227,7 @@ impl MusePlugin {
                 })
             }
             "task.initial_send" => self.send_task_initial(raw, deadline).await,
-            "task.initial_readback" => self.read_task_initial(raw),
+            "task.initial_readback" => self.read_task_initial(raw, deadline).await,
             "task.turn_control" => self.control_task_turn(raw, deadline).await,
             _ => Err(Error::new(
                 ErrorCode::Unsupported,
@@ -228,12 +246,6 @@ impl MusePlugin {
             )
         })?;
         task.require_scope(&request.scope)?;
-        if request.next_turn_op_id.is_some() || request.corrections.is_some() {
-            return Err(Error::new(
-                ErrorCode::Unsupported,
-                "Muse Task continuation and correction inputs are unsupported",
-            ));
-        }
         if request.config.effort_override.is_some() {
             return Err(Error::new(
                 ErrorCode::Unsupported,
@@ -241,23 +253,50 @@ impl MusePlugin {
             ));
         }
         let digest = journal::digest(raw)?;
-        if let Some(previous) = &task.initial {
-            if previous.operation_id != request.scope.op_id || previous.digest != digest {
+        let continuing = request.next_turn_op_id.is_some();
+        let operation_id = request
+            .next_turn_op_id
+            .as_deref()
+            .or_else(|| {
+                request
+                    .corrections
+                    .as_ref()
+                    .map(|input| input.operation_id.as_str())
+            })
+            .unwrap_or(&request.scope.op_id);
+        let previous = if continuing {
+            &task.continuation
+        } else {
+            &task.initial
+        };
+        if let Some(previous) = previous {
+            if previous.operation_id == operation_id {
+                if previous.digest != digest {
+                    return Err(Error::new(
+                        ErrorCode::IdConflict,
+                        "Muse Task input differs from its retained original operation",
+                    ));
+                }
+                return self
+                    .read_retained_task_input(previous.clone(), deadline)
+                    .await?
+                    .map(|turn_id| json!({"turn_id":turn_id}))
+                    .ok_or_else(|| {
+                        Error::new(
+                            ErrorCode::Unknown,
+                            "Muse Task input outcome remains unresolved",
+                        )
+                    });
+            }
+            if !continuing
+                || previous.turn_id.is_none()
+                || previous.turn_id != request.previous_turn_id
+            {
                 return Err(Error::new(
                     ErrorCode::IdConflict,
-                    "Muse Task input differs from its retained original operation",
+                    "Muse Task input does not follow its retained native turn",
                 ));
             }
-            return previous
-                .turn_id
-                .as_ref()
-                .map(|turn_id| json!({"turn_id": turn_id}))
-                .ok_or_else(|| {
-                    Error::new(
-                        ErrorCode::Unknown,
-                        "Muse Task input was dispatched and its native turn is unresolved",
-                    )
-                });
         }
         let (agent_id, generation, events) = {
             let session = self.session.as_ref().ok_or_else(|| {
@@ -272,6 +311,12 @@ impl MusePlugin {
                 || status.source_unknown
                 || status.batch_unknown
                 || status.view_unavailable
+                || request.previous_turn_id.as_deref().is_some_and(|expected| {
+                    session
+                        .current_turn
+                        .as_ref()
+                        .is_none_or(|(_, turn_id)| turn_id != expected)
+                })
             {
                 return Err(Error::new(
                     ErrorCode::NativeReadback,
@@ -296,15 +341,23 @@ impl MusePlugin {
             eliot_core::display_path(&cli.to_string_lossy())
         );
         events.start_task_turn_clock()?;
-        self.task.as_mut().expect("Task was checked").initial = Some(InitialTurn {
-            operation_id: request.scope.op_id.clone(),
+        let input = InitialTurn {
+            operation_id: operation_id.to_owned(),
             digest,
             turn_id: None,
-        });
+            native_command_id: new_command_id(),
+            previous_turn_id: request.previous_turn_id,
+            corrections: request.corrections,
+        };
+        *self
+            .task
+            .as_mut()
+            .expect("Task was checked")
+            .input_slot(continuing) = Some(input.clone());
         let command = AgentCommandParams {
             agent_id,
             generation,
-            command_id: request.scope.op_id.clone(),
+            command_id: input.operation_id.clone(),
             verb: AgentCommandVerb::Send,
             owner_control: false,
             args: json!({"text": text}),
@@ -315,7 +368,28 @@ impl MusePlugin {
             effort_override: None,
             config_revision: None,
         };
-        let result = self.send_command(command, deadline).await?;
+        let result = self
+            .send_command(
+                command,
+                Some(TaskInputSend {
+                    input: &input,
+                    correction_texts: request.correction_texts,
+                }),
+                deadline,
+            )
+            .await?;
+        if result["state"] == "rejected" {
+            return Err(Error::new(
+                ErrorCode::NativeNotDispatched,
+                "Muse rejected the Task input before starting a turn",
+            ));
+        }
+        if result["state"] != "applied" {
+            return Err(Error::new(
+                ErrorCode::Unknown,
+                "Muse Task input has no confirmed turn start",
+            ));
+        }
         let turn_id = result
             .get("turn_id")
             .and_then(Value::as_str)
@@ -330,14 +404,14 @@ impl MusePlugin {
         self.task
             .as_mut()
             .expect("Task was checked")
-            .initial
+            .input_slot(continuing)
             .as_mut()
             .expect("initial intent was retained")
             .turn_id = Some(turn_id.clone());
         Ok(json!({"turn_id": turn_id}))
     }
 
-    fn read_task_initial(&self, raw: &Value) -> Result<Value> {
+    async fn read_task_initial(&mut self, raw: &Value, deadline: Instant) -> Result<Value> {
         let request: InitialReadback = decode(raw, "invalid Muse Task input readback")?;
         let Some(task) = &self.task else {
             return Ok(Value::Null);
@@ -350,7 +424,77 @@ impl MusePlugin {
                 "Muse Task readback requires a previous turn ID",
             ));
         }
-        Ok(Value::Null)
+        let Some(input) = task
+            .continuation
+            .as_ref()
+            .filter(|input| {
+                input.operation_id == request.op_id
+                    && input.previous_turn_id.as_deref() == Some(request.previous_turn_id.as_str())
+            })
+            .cloned()
+        else {
+            return Ok(Value::Null);
+        };
+        Ok(self
+            .read_retained_task_input(input, deadline)
+            .await?
+            .map_or(Value::Null, |turn_id| json!({"turn_id":turn_id})))
+    }
+
+    async fn read_retained_task_input(
+        &mut self,
+        input: InitialTurn,
+        deadline: Instant,
+    ) -> Result<Option<String>> {
+        if input.turn_id.is_some() {
+            return Ok(input.turn_id);
+        }
+        let session = self.session.as_ref().ok_or_else(|| {
+            Error::new(
+                ErrorCode::NativeReadback,
+                "Muse Task session is not retained",
+            )
+        })?;
+        let Some(session_id) = session.session_id.as_deref().filter(|id| {
+            self.task
+                .as_ref()
+                .and_then(|task| task.native_ref.as_deref())
+                == Some(*id)
+        }) else {
+            return Ok(None);
+        };
+        let Some(turn_id) = read_start_by_command(
+            &session.native_client,
+            session_id,
+            &input.native_command_id,
+            deadline,
+        )
+        .await
+        else {
+            return Ok(None);
+        };
+        if let Some(corrections) = &input.corrections {
+            let next = session.events.retain_task_turn_correction(
+                session_id,
+                &input.operation_id,
+                &turn_id,
+                corrections,
+            );
+            tokio::time::timeout_at(deadline, next)
+                .await
+                .map_err(|_| {
+                    Error::new(ErrorCode::Unknown, "Muse Task correction readback expired")
+                })??;
+        }
+        let continuing = input.previous_turn_id.is_some();
+        self.task
+            .as_mut()
+            .expect("Task was checked")
+            .input_slot(continuing)
+            .as_mut()
+            .expect("Task input was retained")
+            .turn_id = Some(turn_id.clone());
+        Ok(Some(turn_id))
     }
 
     async fn control_task_turn(&mut self, raw: &Value, _deadline: Instant) -> Result<Value> {
