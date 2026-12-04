@@ -20,7 +20,7 @@ mod remote;
 pub(crate) use remote::load_remote_runtime_on;
 mod turn_control;
 pub(crate) use analysis::enter_task_analysis_tx;
-pub use analysis::{TaskAnalysisAdmission, TaskAnalysisRoute};
+pub use analysis::{TaskAnalysisAdmission, TaskAnalysisRoute, verdict_assignment_unavailable};
 pub use corrections::TaskCorrectionReadback;
 pub(super) use corrections::settle_task_input_corrections;
 pub(super) use detector::record_task_turn_observation_tx;

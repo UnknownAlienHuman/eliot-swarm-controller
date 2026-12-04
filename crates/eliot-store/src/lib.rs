@@ -447,6 +447,7 @@ pub use task_attempts::{
     TaskIntentWork, TaskRemoteImportBinding, TaskRemoteRuntime, TaskRuntimeIntent,
     TaskStopCallback, TaskStopDecision, TaskStopProof, TaskTerminalReadback, TaskTurnAdmission,
     TaskTurnCapture, TaskWip, TaskWorkspaceCustody, TaskWorkspaceCustodyRow, TaskWorkspaceHandoff,
+    verdict_assignment_unavailable,
 };
 pub use task_integration::{
     IntegrationOutcome, IntegrationPhase, IntegrationRebuildInput, TaskCleanupEffect,

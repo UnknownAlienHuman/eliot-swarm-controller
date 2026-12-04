@@ -81,39 +81,44 @@ impl Router {
                 } else {
                     None
                 };
-                let current = self
-                    .inner
-                    .store
-                    .lock()
-                    .await
-                    .task_credential_scope(&digest)
-                    .and_then(|scope| {
-                        if self.inner.plugin_host.controls_task_attempt(&scope) {
-                            Ok(scope)
-                        } else {
-                            Err(Error::new(
-                                ErrorCode::StaleGeneration,
-                                "Task Attempt has no live Runtime",
-                            ))
-                        }
-                    });
                 let scope = match verdict_replay {
                     Some(scope) => scope,
-                    None => match current {
-                        Ok(scope) => scope,
-                        Err(error) if method == "task.plan" => {
-                            let request =
-                                serde_json::from_value::<TaskPlanRequest>(payload.clone())
-                                    .map_err(|_| error.clone())?;
-                            self.inner
-                                .store
-                                .lock()
-                                .await
-                                .task_plan_replay_scope(&digest, &request)?
-                                .ok_or(error)?
+                    None => {
+                        let current = {
+                            let store = self.inner.store.lock().await;
+                            if method == "task.verdict" {
+                                store.task_verdict_scope(&digest)
+                            } else {
+                                store.task_credential_scope(&digest)
+                            }
+                        };
+                        match current.and_then(|scope| {
+                            if self.inner.plugin_host.controls_task_attempt(&scope) {
+                                Ok(scope)
+                            } else if method == "task.verdict" {
+                                Err(eliot_store::verdict_assignment_unavailable())
+                            } else {
+                                Err(Error::new(
+                                    ErrorCode::StaleGeneration,
+                                    "Task Attempt has no live Runtime",
+                                ))
+                            }
+                        }) {
+                            Ok(scope) => scope,
+                            Err(error) if method == "task.plan" => {
+                                let request =
+                                    serde_json::from_value::<TaskPlanRequest>(payload.clone())
+                                        .map_err(|_| error.clone())?;
+                                self.inner
+                                    .store
+                                    .lock()
+                                    .await
+                                    .task_plan_replay_scope(&digest, &request)?
+                                    .ok_or(error)?
+                            }
+                            Err(error) => return Err(error),
                         }
-                        Err(error) => return Err(error),
-                    },
+                    }
                 };
                 self.inner
                     .secrets

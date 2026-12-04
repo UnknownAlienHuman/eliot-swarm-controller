@@ -478,6 +478,7 @@ async fn initialize_runtime(
         return Err(Error::new(error.code, message));
     }
     store.require_legacy_publication_drained()?;
+    store.retire_completed_review_assignments()?;
     crate::automation::check_legacy_automation_cutover(data_dir.path(), &store).await?;
     store.interrupt_bulk_cleanup_jobs(now_ms())?;
     crate::config::bootstrap_definitions(data_dir.path(), &mut store, &policy)
