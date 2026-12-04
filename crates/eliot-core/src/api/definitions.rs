@@ -205,6 +205,8 @@ pub struct CredentialRouteSelector {
 pub struct RouteQualificationBinding {
     pub target: RouteQualificationTarget,
     pub version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_hook_config: Option<[u8; 32]>,
 }
 
 impl RouteQualificationBinding {
@@ -224,6 +226,7 @@ impl RouteQualificationBinding {
 pub enum TaskHookSurface {
     CodexAppServer0172,
     CodexAppServer0173,
+    CodexAppServer0174,
 }
 
 #[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

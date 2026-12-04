@@ -2425,7 +2425,10 @@ impl Router {
         .await??;
         let binding = RouteQualificationBinding {
             target,
-            version: saved.and_then(|record| record.binding.version),
+            version: saved
+                .as_ref()
+                .and_then(|record| record.binding.version.clone()),
+            task_hook_config: saved.and_then(|record| record.binding.task_hook_config),
         };
         let status = self
             .inner
