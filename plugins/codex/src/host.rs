@@ -7017,6 +7017,8 @@ async fn read_owned_turn(
     } else {
         None
     };
+    let failed_origin = (status == "failed")
+        .then(|| events::failed_turn_origin(turn_error.as_ref(), withheld_evidence.is_some()));
     Ok(Some(TurnFacts {
         command_id: command_id.to_owned(),
         turn_id: turn_id.to_owned(),
@@ -7024,6 +7026,8 @@ async fn read_owned_turn(
         final_text,
         terminal,
         native_error: diagnostics.get("native_error").cloned(),
+        origin: failed_origin.map(|(origin, _)| origin),
+        origin_evidence: failed_origin.map(|(_, evidence)| evidence),
         provider_response_withheld_evidence: withheld_evidence
             .as_ref()
             .map(|_| crate::native::types::WITHHELD_LEGACY_EVIDENCE),

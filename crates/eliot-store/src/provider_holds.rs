@@ -292,6 +292,14 @@ impl TaskTurnOutcome {
                 && error.code.as_deref() == Some(core::CYBER_POLICY_REFUSAL)
         })
     }
+
+    /// A provider policy refusal classifies the request, not the route. A
+    /// cyber code recorded under the earlier `provider` origin is the same fact.
+    fn provider_policy_refusal(&self) -> bool {
+        self.outcome == core::TurnOutcome::Failure
+            && (self.origin.as_deref() == Some(core::FailureOrigin::ProviderPolicy.as_str())
+                || self.cyber_policy_refusal().is_some())
+    }
 }
 
 pub(super) enum TaskProviderTransition {
@@ -643,12 +651,15 @@ pub(super) fn apply_task_turn_outcome_tx(
             events: Vec::new(),
         });
     }
-    if outcome.cyber_policy_refusal().is_some() {
-        // Other Tasks on this route stay unaffected. Auxiliary roles keep their
-        // ordinary failed-turn path; only the executor continues on a fallback.
+    if outcome.provider_policy_refusal() {
+        // Never an outage, Hold or breaker failure: other Tasks on this route
+        // stay unaffected. Auxiliary roles keep their ordinary failed-turn
+        // path; only an executor cyber refusal continues on a fallback.
         return Ok(Change {
-            value: current.then(|| TaskProviderTransition::CyberRefused {
-                scope: scope.clone(),
+            value: (current && outcome.cyber_policy_refusal().is_some()).then(|| {
+                TaskProviderTransition::CyberRefused {
+                    scope: scope.clone(),
+                }
             }),
             events: Vec::new(),
         });

@@ -1977,6 +1977,10 @@ pub enum FailureOrigin {
     Harness,
     HarnessContractMismatch,
     Provider,
+    /// The provider refused the request under a usage policy named by a
+    /// structured code. This classifies the request, not the route: it is
+    /// never an outage, a Hold or a breaker failure.
+    ProviderPolicy,
     Environment,
     Unknown,
 }
@@ -1988,6 +1992,7 @@ impl FailureOrigin {
             Self::Harness => "harness",
             Self::HarnessContractMismatch => "harness_contract_mismatch",
             Self::Provider => "provider",
+            Self::ProviderPolicy => "provider_policy",
             Self::Environment => "environment",
             Self::Unknown => "unknown",
         }
@@ -1999,6 +2004,7 @@ impl FailureOrigin {
             "harness" => Some(Self::Harness),
             "harness_contract_mismatch" => Some(Self::HarnessContractMismatch),
             "provider" => Some(Self::Provider),
+            "provider_policy" => Some(Self::ProviderPolicy),
             "environment" => Some(Self::Environment),
             "unknown" => Some(Self::Unknown),
             _ => None,
