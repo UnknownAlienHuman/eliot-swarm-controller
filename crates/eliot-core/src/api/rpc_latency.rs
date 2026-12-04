@@ -21,6 +21,10 @@ pub struct RpcLatencyReport {
 pub struct RpcStoreAdmissionLatency {
     pub method: String,
     pub writer_wait_us: RpcAdmissionPercentiles,
+    /// Wait for the single writer acquisition that precedes the measured
+    /// COMMIT (for grouped writes, the group worker boundary). Unlike
+    /// `writer_wait_us`, this excludes earlier reads in the same request.
+    pub admission_writer_wait_us: RpcAdmissionPercentiles,
     pub ingress_to_commit_us: RpcAdmissionPercentiles,
     pub sqlite_commit_us: RpcAdmissionPercentiles,
     pub response_encode_us: RpcAdmissionPercentiles,

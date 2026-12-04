@@ -353,7 +353,13 @@ impl Router {
             )
         })??;
         if let Some(commit) = response.commit {
-            crate::rpc_latency::record_admission(commit, response.writer_wait);
+            // The group worker boundary is this admission's writer wait:
+            // queueing until the worker acquires the writer for the group.
+            crate::rpc_latency::record_admission(
+                commit,
+                response.writer_wait,
+                response.writer_wait,
+            );
         }
         request.validate_response(&response.value)?;
         RpcReply::encode(response.value)
