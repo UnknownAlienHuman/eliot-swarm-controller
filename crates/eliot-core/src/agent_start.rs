@@ -22,11 +22,20 @@ pub struct TaskAttemptStartParams {
     pub native_session: Option<TaskNativeSession>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub external_adoption: bool,
+    /// A continuation still needs native proof of the adopted Workspace.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub retained_adopted_workspace: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task_hook_surface: Option<crate::api::definitions::TaskHookSurface>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_hook_config: Option<[u8; 32]>,
 }
 
 impl TaskAttemptStartParams {
+    pub fn verifies_adopted_workspace(&self) -> bool {
+        self.external_adoption || self.retained_adopted_workspace
+    }
+
     pub fn validate(&self) -> crate::Result<()> {
         self.scope.validate()?;
         if self.deadlines.daemon_loss_ms == 0
@@ -44,7 +53,7 @@ impl TaskAttemptStartParams {
                 .native_session
                 .as_ref()
                 .is_some_and(|session| session.validate().is_err())
-            || (self.external_adoption && self.native_session.is_none())
+            || (self.verifies_adopted_workspace() && self.native_session.is_none())
         {
             return Err(crate::Error::new(
                 crate::ErrorCode::Invalid,

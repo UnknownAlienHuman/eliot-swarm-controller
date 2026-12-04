@@ -93,6 +93,7 @@ pub enum HttpOutcome {
 pub struct ArchiveSessionInventory {
     pub target_present: bool,
     pub has_children: bool,
+    pub session_count: usize,
 }
 
 impl HttpOutcome {
@@ -475,11 +476,13 @@ impl OpenCodeHttp {
         let mut inventory = ArchiveSessionInventory {
             target_present: false,
             has_children: false,
+            session_count: 0,
         };
 
         loop {
             let page = self.list_sessions(cursor.as_deref(), deadline).await?;
             for session in page.data {
+                inventory.session_count = inventory.session_count.saturating_add(1);
                 if verified_segment(&session.id).is_err() || !seen_ids.insert(session.id.clone()) {
                     return Err(Error::new(
                         ErrorCode::NativeReadback,

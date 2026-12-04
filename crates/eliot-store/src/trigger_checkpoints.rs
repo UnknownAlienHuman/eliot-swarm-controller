@@ -67,8 +67,7 @@ pub(super) fn accept_revision_tx(
         .into_iter()
         .map(|checkpoint| (checkpoint.trigger_id.clone(), checkpoint))
         .collect();
-    // Removed triggers retire; an in-flight firing still completes under its
-    // original revision, then the row deletes once pending drains below.
+    // A removed trigger keeps its pending firing for receipt readback.
     for (id, checkpoint) in &checkpoints {
         if definition.triggers.iter().any(|trigger| &trigger.id == id) {
             continue;
@@ -88,24 +87,11 @@ pub(super) fn accept_revision_tx(
             .is_some_and(|prior| *prior == trigger)
             && checkpoints.contains_key(&trigger.id);
         if unchanged {
-            // The trigger definition is identical: preserve its cursor,
-            // refusal and exact pending identity, reconciling only the
-            // revision forward so the scheduler keeps matching this row.
-            // A pending firing keeps its id and cursor; bumping
-            // pending_revision with the row keeps its admission binding
-            // intact instead of stranding it as superseded.
-            tx.execute(
-                "UPDATE trigger_checkpoints SET revision=?2, enabled=?3, retired=0,
-                     pending_revision=CASE WHEN pending_id IS NOT NULL THEN ?2 END
-                 WHERE trigger_id=?1",
-                params![trigger.id, rev, trigger.enabled],
-            )
-            .map_err(sql_error!())?;
+            // Leave the definition revision and its firing identity intact.
             continue;
         }
-        // New or changed definitions start fresh: reset the cursor, clear any
-        // refusal with its owner notice, and drop a pending firing selected
-        // under different trigger semantics.
+        // A new definition starts at the edit boundary. An earlier firing
+        // stays pending under its own revision until readback settles it.
         if checkpoints
             .get(&trigger.id)
             .is_some_and(|checkpoint| checkpoint.disabled_reason.is_some())
@@ -122,8 +108,7 @@ pub(super) fn accept_revision_tx(
              VALUES (?1, ?2, ?3, ?4)
              ON CONFLICT(trigger_id) DO UPDATE SET revision=excluded.revision,
                  enabled=excluded.enabled, cursor=excluded.cursor, retired=0,
-                 disabled_reason=NULL, pending_id=NULL, pending_revision=NULL,
-                 pending_cursor=NULL, pending_event_seq=NULL",
+                 disabled_reason=NULL",
             params![trigger.id, rev, cursor, trigger.enabled],
         )
         .map_err(sql_error!())?;
@@ -212,6 +197,41 @@ pub enum TriggerSettlement {
 }
 
 impl Store {
+    /// Read the ordinary admission receipt before preparing an action again.
+    /// Once fenced, the old firing cannot create a receipt after this transaction.
+    pub fn trigger_firing_needs_dispatch(&mut self, trigger: TriggerAdmission<'_>) -> Result<bool> {
+        self.write_trigger_checkpoint(|tx| {
+            let TriggerAdmission { trigger_id, firing } = trigger;
+            let active: Option<bool> = tx
+                .query_row(
+                    "SELECT revision=pending_revision AND enabled=1 AND retired=0
+                            AND disabled_reason IS NULL
+                     FROM trigger_checkpoints WHERE trigger_id=?1 AND pending_id=?2
+                       AND pending_revision=?3 AND pending_cursor=?4",
+                    params![trigger_id, firing.id, firing.revision, firing.cursor],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(sql_error!())?;
+            let Some(active) = active else { return Ok(false) };
+            let admitted: bool = tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM task_admissions WHERE id=?1
+                             AND principal='trigger' AND method IN ('task.create','triggers.folder_intake'))
+                         OR EXISTS(SELECT 1 FROM writes WHERE id=?1
+                             AND principal='trigger' AND method='mail.send')",
+                    [&firing.id],
+                    |row| row.get(0),
+                )
+                .map_err(sql_error!())?;
+            if active && !admitted {
+                return Ok(true);
+            }
+            clear_pending_tx(tx, trigger_id, firing)?;
+            Ok(false)
+        })
+    }
+
     /// Advance a nonmatching Event page or reserve one matching Event/cron
     /// slot. A concurrent config edit wins the revision/cursor comparison.
     pub fn select_trigger_slot(

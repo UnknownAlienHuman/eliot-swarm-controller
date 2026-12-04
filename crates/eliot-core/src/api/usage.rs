@@ -447,8 +447,8 @@ pub struct AttemptUsage {
     pub native_child_turns_truncated: bool,
 }
 
-/// Accounting across the retained terminal turns of one Attempt. Each token
-/// counter sums its supplied values. Unpriced or unresolved turns make USD unknown.
+/// Subtotals for the turns in this Attempt's usage view. Each token counter
+/// sums its supplied values. `recent_only` indicates earlier turns were omitted.
 #[derive(schemars::JsonSchema, Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AttemptUsageTotals {
@@ -456,7 +456,11 @@ pub struct AttemptUsageTotals {
     pub unpriced_turns: usize,
     pub unresolved_turns: usize,
     pub tokens: TurnCounterTotals,
-    pub usd: Option<f64>,
+    pub recent_only: bool,
+    pub billed_usd: Option<f64>,
+    pub estimated_usd: Option<f64>,
+    /// Whether every terminal turn in the view has USD evidence and no turn is unresolved.
+    pub usd_complete: bool,
 }
 
 #[derive(schemars::JsonSchema, Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -483,13 +487,16 @@ impl TaskUsageView {
             }
             if let Some(totals) = &attempt.totals
                 && (totals.unpriced_turns > totals.terminal_turns
-                    || totals.usd.is_some_and(|usd| {
-                        !usd.is_finite()
-                            || usd < 0.0
-                            || totals.terminal_turns == 0
+                    || totals.recent_only != attempt.turns_truncated
+                    || [totals.billed_usd, totals.estimated_usd]
+                        .into_iter()
+                        .flatten()
+                        .any(|usd| !usd.is_finite() || usd < 0.0)
+                    || (totals.usd_complete
+                        && (totals.terminal_turns == 0
                             || totals.unpriced_turns != 0
                             || totals.unresolved_turns != 0
-                    }))
+                            || (totals.billed_usd.is_none() && totals.estimated_usd.is_none()))))
             {
                 return Err(invalid_response());
             }

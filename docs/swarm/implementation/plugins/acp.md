@@ -17,6 +17,7 @@
 - send в ACP v1 добавляет сообщение следующим prompt. ACP v1 не имеет подтверждённого пути для ввода в уже работающий ход.
 - cancel отправляет session/cancel. В ACP v1 это уведомление; отмена хода подтверждена только результатом исходного prompt с stopReason = cancelled. Это turn_end(interrupted), а не смерть Runtime. При mode=stop дополнительно нужны завершение принадлежащего Swarm процесса/custody и дочитанный stream; только тогда выдаётся stopped и можно освобождать Workspace.
 - resume разрешён лишь при sessionCapabilities.resume. session/load разрешён лишь при loadSession. Отсутствие capability — явный unsupported и повод для doctor, если route требует продолжение.
+- ACP initialization and model discovery are capability/selector reads, not sign-in prechecks. A local adapter must not reject start or resume based on a separate login-status probe; native authentication errors remain native operation outcomes.
 - ACP v2 может дать текущий ход, но его статус Preview, дата/метка Preview и поведение resume с replayFrom не подтверждены по доступной проверке 2026-12-01. До повторной сверки адаптер не объявляет эти возможности.
 
 ## Инварианты

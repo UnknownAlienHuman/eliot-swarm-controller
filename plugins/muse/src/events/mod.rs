@@ -3286,6 +3286,24 @@ impl EventProcessor {
             "session/started" => {
                 self.observe_session_started(&params).await?;
             }
+            "session/todoListChanged" => {
+                // Full todo-list snapshot (SessionTodoListChangedParams).
+                // This processor tracks no todo state; ignored deliberately
+                // instead of recorded as unclassified noise.
+            }
+            "session/branchChanged" => {
+                // Durable workspace-branch observation
+                // (SessionBranchChangedParams). Branch tracking lives with
+                // Git custody outside this processor; ignored deliberately
+                // instead of recorded as unclassified noise.
+            }
+            "turn/foregroundCompleted" => {
+                // Foreground work done while background reminder checks hold
+                // the turn open (TurnForegroundCompletedParams). Explicitly
+                // non-terminal: the turn ends only at turn/completed, which
+                // this processor already tracks. Ignored deliberately
+                // instead of recorded as unclassified noise.
+            }
             "session/closed" => {
                 let notification: NativeSessionClosedNotification = serde_json::from_value(params)
                     .map_err(|_| {
@@ -3301,6 +3319,12 @@ impl EventProcessor {
                         .record_gap("Muse session closed outside a planned stop")
                         .await;
                 }
+            }
+            "session/statusChanged" => {
+                // Load-state broadcast (SessionStatusChangedParams): the same
+                // (status, attention) facts live on the Session object and the
+                // turn lifecycle, which this processor already tracks. Ignored
+                // deliberately instead of recorded as unclassified noise.
             }
             "view/gap" => {
                 let notification: crate::native::types::NativeViewGapNotification =

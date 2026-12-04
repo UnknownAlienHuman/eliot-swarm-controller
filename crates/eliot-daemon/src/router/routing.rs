@@ -1,8 +1,9 @@
 //! Admission-only policy selection. Retained commands bypass this module.
 use super::*;
+use eliot_core::CyberAccessProgram;
 use eliot_core::ErrorCode;
 use eliot_core::api::HandoffReason;
-use eliot_core::api::{RouteDefinition, RouteQualificationBinding};
+use eliot_core::api::{RouteDefinition, RouteQualificationBinding, RouteQualificationStatus};
 use eliot_core::{RouteQuotaStatus, RouteSkip, RouteSkipReason, RoutingDecision};
 
 /// A qualified route candidate for an auxiliary Task role.  Capacity, Holds,
@@ -104,10 +105,14 @@ pub(super) fn handoff_waiting_message(
     } else {
         return None;
     };
-    let message = if reason == HandoffReason::ProviderResponseWithheld {
-        format!("Provider withheld the response. {message}")
-    } else {
-        message
+    let message = match reason {
+        HandoffReason::ProviderResponseWithheld => {
+            format!("Provider withheld the response. {message}")
+        }
+        HandoffReason::CyberPolicy => {
+            format!("The provider refused the turn under its cyber policy. {message}")
+        }
+        _ => message,
     };
     Some((message, blocked))
 }
@@ -569,13 +574,164 @@ impl Router {
         Ok(list)
     }
 
+    /// The source route ID an Agent's cyber-policy refusal was recorded on.
+    fn agent_route_id(source: &Agent) -> &str {
+        source
+            .profile_snapshot
+            .pointer(&format!(
+                "/{}/route_id",
+                eliot_core::AcceptedRouteBinding::SNAPSHOT_FIELD
+            ))
+            .and_then(Value::as_str)
+            .unwrap_or(&source.profile)
+    }
+
+    fn profile_cyber_access_program(&self, profile: &str) -> Option<CyberAccessProgram> {
+        let snapshot = self.resolve_profile_cached(profile).ok()?;
+        serde_json::from_value(snapshot.get("cyber_access_program")?.clone()).ok()
+    }
+
+    /// The refused route's owner-allowed fallbacks, in order, whose current
+    /// qualification is `Qualified` for a profile with a non-standard cyber
+    /// access program other than the refused route's. Route qualification
+    /// runs Codex `model/list` for any profile with that field and binds the
+    /// profile digest, so `Qualified` means the program was verified.
+    pub(super) async fn cyber_policy_fallbacks(
+        &self,
+        refused_route: &str,
+    ) -> Result<Vec<(RouteDefinition, CyberAccessProgram)>> {
+        let accepted = self.inner.store.lock().await.routes_definition()?;
+        let Some(routes) = accepted.definition else {
+            return Ok(Vec::new());
+        };
+        let Some(source) = routes.route.iter().find(|route| route.id == refused_route) else {
+            return Ok(Vec::new());
+        };
+        let refused_program = self.profile_cyber_access_program(source.qualification_profile());
+        let mut eligible = Vec::new();
+        for id in &source.fallback {
+            let Some(route) = routes.route.iter().find(|route| &route.id == id) else {
+                continue;
+            };
+            let Some(program) = self
+                .profile_cyber_access_program(route.qualification_profile())
+                .filter(|program| {
+                    *program != CyberAccessProgram::Standard && Some(*program) != refused_program
+                })
+            else {
+                continue;
+            };
+            let Ok(binding) = self.task_route_qualification(route, false).await else {
+                continue;
+            };
+            if self
+                .inner
+                .store
+                .lock()
+                .await
+                .check_route_qualification(&binding)?
+                == RouteQualificationStatus::Qualified
+            {
+                eligible.push((route.clone(), program));
+            }
+        }
+        Ok(eligible)
+    }
+
+    /// Tell the Owner about one cyber-policy reroute through the ordinary
+    /// notify Envelope. The ID derives from the refusal, so a retry is a no-op.
+    pub(super) async fn notify_cyber_policy_reroute(
+        &self,
+        key: &Value,
+        refused_at_ms: i64,
+        message: &str,
+    ) -> Result<()> {
+        let digest = eliot_core::canonical_json_sha256(&json!(["cyber_policy_reroute", key]))
+            .map_err(|_| {
+                Error::new(
+                    ErrorCode::Internal,
+                    "cyber policy reroute notice could not be encoded",
+                )
+            })?;
+        let mut random = [0; 16];
+        random[6..].copy_from_slice(&digest[..10]);
+        let id = ulid::Ulid::from_parts(
+            u64::try_from(refused_at_ms).unwrap_or_default(),
+            u128::from_be_bytes(random),
+        )
+        .to_string();
+        if self.inner.store.lock().await.get_command(&id)?.is_some() {
+            return Ok(());
+        }
+        // A provider message can carry line breaks; notify text admits none.
+        let message: String = message
+            .chars()
+            .map(|c| if c.is_control() { ' ' } else { c })
+            .collect();
+        let message = self.secret_policy_snapshot().redact_text(&message);
+        Box::pin(self.submit(
+            &json!({"id": id, "verb": "notify", "args": {
+                "title": "Cyber policy reroute",
+                "message": message,
+            }}),
+            &Principal::Owner,
+            "provider.cyber_policy",
+        ))
+        .await?;
+        Ok(())
+    }
+
+    /// One automatic hop for an ordinary Agent: the refused route's eligible
+    /// fallbacks, unless this Agent already is that hop.
+    async fn cyber_policy_handoff_candidates(&self, source: &Agent) -> Result<Vec<String>> {
+        let unavailable = |message: String| Error::new(ErrorCode::HandoffUnavailable, message);
+        if !self.inner.attention.provider_refusal.enabled {
+            return Err(unavailable(
+                "Automatic provider reactions are disabled".to_owned(),
+            ));
+        }
+        if !crate::config::load_routing_config(&self.inner.data_root)?.auto_handoff() {
+            return Err(unavailable("Automatic handoff is disabled".to_owned()));
+        }
+        if source.profile_choice.as_ref().is_some_and(|choice| {
+            choice
+                .skipped
+                .iter()
+                .any(|skip| skip.reason == RouteSkipReason::CyberPolicy)
+        }) {
+            return Err(unavailable(format!(
+                "{} already continues a cyber-policy reroute, so this refusal is final.",
+                source.id
+            )));
+        }
+        let refused_route = Self::agent_route_id(source);
+        let candidates: Vec<String> = self
+            .cyber_policy_fallbacks(refused_route)
+            .await?
+            .into_iter()
+            .map(|(route, _)| route.qualification_profile().to_owned())
+            .filter(|profile| profile != &source.profile)
+            .collect();
+        if candidates.is_empty() {
+            return Err(unavailable(format!(
+                "Route {refused_route} has no fallback route whose qualified profile has a model/list-verified cyber access program."
+            )));
+        }
+        Ok(candidates)
+    }
+
     pub(super) async fn route_handoff(
         &self,
         request: &mut SubmitCommand,
         source: &Agent,
         route: &HandoffRoute,
     ) -> Result<(String, Value)> {
-        let candidates = self.handoff_candidates(source, route)?;
+        let cyber_policy = route.reason == HandoffReason::CyberPolicy;
+        let candidates = if cyber_policy {
+            self.cyber_policy_handoff_candidates(source).await?
+        } else {
+            self.handoff_candidates(source, route)?
+        };
         let role = if route.reason == HandoffReason::ProviderResponseWithheld {
             withheld_role(source)
         } else {
@@ -595,10 +751,10 @@ impl Router {
         {
             skipped.push(RouteSkip {
                 profile: source.profile.clone(),
-                reason: if route.reason == HandoffReason::ProviderResponseWithheld {
-                    RouteSkipReason::ProviderWithheld
-                } else {
-                    RouteSkipReason::ProviderFailure
+                reason: match route.reason {
+                    HandoffReason::ProviderResponseWithheld => RouteSkipReason::ProviderWithheld,
+                    HandoffReason::CyberPolicy => RouteSkipReason::CyberPolicy,
+                    _ => RouteSkipReason::ProviderFailure,
                 },
                 quota_status: RouteQuotaStatus::Unknown,
             });
@@ -610,6 +766,10 @@ impl Router {
                 route.kind.map_or("quota", |kind| kind.as_str())
             ),
             HandoffReason::ProviderResponseWithheld => "Provider withheld the response".to_owned(),
+            HandoffReason::CyberPolicy => format!(
+                "the provider refused the {} turn under its cyber policy",
+                source.profile
+            ),
             HandoffReason::SessionLost => format!("the {} session ended", source.profile),
             HandoffReason::SessionBroken => {
                 format!("the {} session reported broken history", source.profile)
@@ -619,7 +779,11 @@ impl Router {
             }
         };
         let decision = RoutingDecision {
-            source: format!("settings.routing.{role}"),
+            source: if cyber_policy {
+                format!("routes.{}.fallback", Self::agent_route_id(source))
+            } else {
+                format!("settings.routing.{role}")
+            },
             role,
             profile: None,
             reason,

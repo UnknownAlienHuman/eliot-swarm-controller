@@ -224,9 +224,8 @@ impl Router {
             if let Some(hold) = holds.get(&candidate.scope)
                 && hold.uses_passive_quota_readback()
             {
-                // This path is capability-gated to retained quota readers.
-                // Codex declares only stream projection; its hold stays on the
-                // native SEND probe path.
+                // Match retained account evidence or the model that actually
+                // exhausted quota. Other Holds use the native SEND probe.
                 match self.recheck_quota_hold(hold).await {
                     Ok(true) => continue,
                     Ok(false) => {}
@@ -290,7 +289,11 @@ impl Router {
             )
             .await?;
         let now = now_ms();
-        let Some(projection) = super::catalog::projected_quota(&quota, None, now)
+        let model = hold
+            .source
+            .as_ref()
+            .and_then(|source| source.quota_model.as_deref());
+        let Some(projection) = super::catalog::projected_quota(&quota, model, now)
             .filter(|projection| projection.available)
         else {
             return Ok(false);

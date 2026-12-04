@@ -447,6 +447,7 @@ fn plan_missing_project(
             scope: CleanupScope::Project,
             project: Some(project.to_owned()),
             older_than: None,
+            retire_native_store: None,
             continuation: None,
         };
         let matches = |item: &eliot_core::api::CleanupCandidate| {

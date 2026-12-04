@@ -454,16 +454,15 @@ impl OriginAuth {
         {
             let mut keys = self.keys.lock().await;
             keys.retry_after = Instant::now() + self.refresh_backoff;
+            // The outer timeout can cancel this future before fetching returns.
+            // Only a completed fetch can establish that a missing key is unknown.
+            keys.last_refresh_failed = true;
         }
-        let (set, cache_ttl) = match self.fetch_keys().await {
-            Ok(keys) => keys,
-            Err(error) => {
-                self.keys.lock().await.last_refresh_failed = true;
-                return Err(error);
-            }
-        };
-        let key = set.find(kid).map(Self::decoding_key).transpose()?;
+        let (set, cache_ttl) = self.fetch_keys().await?;
+        let key = set.find(kid).map(Self::decoding_key).transpose();
         let mut keys = self.keys.lock().await;
+        keys.last_refresh_failed = false;
+        let key = key?;
         if cache_ttl.is_zero() {
             keys.set = JwkSet { keys: Vec::new() };
             keys.valid_until = Instant::now();
@@ -471,7 +470,6 @@ impl OriginAuth {
             keys.set = set;
             keys.valid_until = Instant::now() + cache_ttl;
         }
-        keys.last_refresh_failed = false;
         key.ok_or(Rejection::KeyUnknown)
     }
 

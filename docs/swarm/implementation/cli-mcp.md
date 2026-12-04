@@ -35,6 +35,8 @@
 
 Признак «метод является мутацией с caller-retained id» выводится в core из METHODS: mutation flag плюс наличие `id` в JSON Schema DTO. MCP/CLI используют этот общий query; отдельного вручную поддерживаемого списка методов с id нет.
 
+`swarm wake --file out/build.done --timeout-seconds 7200` registers a wake for the calling Agent's current turn. Use a fresh path relative to the Agent's managed worktree and have the background command write that file when its work finishes. The Agent can end the turn as soon as registration returns. The daemon waits for the registered turn to settle and sends one bounded completion fact with the retained delivery command ID. Retry an uncertain registration with the original `--id` and the same arguments. Use `swarm cmd show` with the delivery ID to read its outcome. Stop retires an unsent wake in the same transaction that admits Stop.
+
 Поле handler в core — типизированная связь/идентификатор, не указатель на функцию из daemon: обратного crate dependency нет. Из объявления выводится интерфейс обработчиков; daemon реализует его, а сборка проверяет наличие и request/response типы каждого метода. Реализации handler остаются в daemon, второй вручную поддерживаемый каталог metadata там не создаётся.
 
 ErrorCode имеет стабильные строки на проводе. Миграция не переименовывает существующие ошибки молча. Новое поле входа описывается в схеме и передаётся всеми нужными мостами; неизвестные поля и методы дают явный отказ. Удалённому клиенту не показываются скрытые методы через help/search.
@@ -172,10 +174,13 @@ Launcher передаёт argv prefix и хвост после `--` отдель
 
 ## CLI и MCP
 
-Грамматика CLI описывается вручную и разбирается clap; команда вызывает запись METHODS. MCP предоставляет ровно два инструмента:
+Грамматика CLI описывается вручную и разбирается clap; команда вызывает запись METHODS. MCP предоставляет три инструмента:
 
 - `swarm_search(query)` — разрешённые методы, краткое описание и схема аргументов;
-- `swarm_run(command, args)` — проверка схемы/полномочий и вызов того же диспетчера.
+- `swarm_run(command, args)` — проверка схемы/полномочий и вызов того же диспетчера;
+- `swarm_read(command, args)` — только чтение через тот же диспетчер; мутация или неизвестный метод отклоняется структурированным `not_allowed` до вызова.
+
+Признак чтения выводится из реестра, отдельного списка нет: чтение — это запись METHODS с `mutates=false`. `task.list` и `task.get` объявлены чтением, как и `api.methods`/`api.help`, поэтому обнаружение работает и через `swarm_read`. Дескриптор `swarm_read` в списке инструментов несёт `readOnlyHint=true, destructiveHint=false, openWorldHint=false`; дескриптор `swarm_run` не менялся (`readOnlyHint=false`). Разрешённые чтения идут через тот же вызов диспетчера, что и `swarm_run`, поэтому principal, Grant, область проекта и аудит одинаковы для обоих инструментов.
 
 Это вызов зарегистрированных методов, не исполнение присланного JavaScript/Rust. Для remote_manager одновременно нужны principals, remote=true и действующий Grant для метода/проекта. SWARM_TASK, SWARM_GEN и SWARM_RUNTIME_SOCK — метки/адреса; полномочия выводятся из handshake с credential данного Attempt по [runtime.md](runtime.md), включая attempt_id. Одного peer UID или знания адреса недостаточно; агентский клиент не читает owner token.
 
@@ -198,6 +203,8 @@ Stop отличается от cancel: held(blocked:owner_stop) сохраняе
 ### Управление Task и вердикты ролей
 
 Все мутации несут устойчивый `id` и ожидаемую ревизию изменяемого объекта. Команды Task добавляют `task_id`; owner-команды Task — `expected_rev`, команды роли также `gen`, `attempt_id` и subject. Config/routes/workflow edit используют expected_rev своего определения и не требуют фиктивной Task. Principal и назначенная роль берутся из соединения. CLI лишь отображает эти поля; MCP не получает расширенный путь.
+
+A remote manager calls the Task rows marked remote in METHODS for Tasks of its granted Projects, with delegated Owner authority narrowed by the Grant. For it, `task.gate.decide` covers review, analysis and dependency Gates only. The set and the Owner decision behind it are in [remote-mcp.md](remote-mcp.md#набор-менеджера).
 
 | Метод | Допуск и аргументы | Результат |
 | --- | --- | --- |
@@ -228,7 +235,7 @@ Use `swarm task gate --task-id <ID>` to read the active Gate. Add `--workspace-i
 
 `task.create` requires `definition.project_id` to name a registered Project. The Project binding is part of the definition digest and exported `task.md`, is visible in `task.get`, and stays immutable through `task.edit`. The CLI takes the registered Project ID from `swarm task create --project`.
 
-Use `swarm task get --task-id <TASK_ID> --section plan --json` to list retained proposals. Its JSON section text contains the current reply for each proposal. Use `plan:after:<next_after>` to continue the list. With `--section plan:<PROPOSAL_ID>`, the section contains the initial `accepted_pending` reply, the current reply and each recorded replay reply with its Event sequence, timestamp and returned child IDs. Continue with `plan:<PROPOSAL_ID>:<next_after>` when the response supplies a replay cursor. Standard revision and digest paging still applies to the section text. Each exact authenticated retry commits a replay receipt before returning. Earlier retries that left no receipt cannot be reconstructed.
+Use `swarm task get --task-id <TASK_ID> --section plan --json` to list retained proposals. Its JSON section text contains the current reply for each proposal. Use `plan:after:<next_after>` to continue the list. With `--section plan:<PROPOSAL_ID>`, the section contains the initial `accepted_pending` reply, the current reply, and the first observed exact authenticated replay of each distinct reply. Replay evidence includes the Event sequence, timestamp and returned child IDs. A proposal retains at most one pending replay and one terminal replay. Further identical retries return the committed reply through a read-only path and are visible in bounded debug RPC diagnostics. If the Store cannot record a first observation, it still returns the committed reply. The Owner readback can only prove replays whose evidence committed.
 
 `ProjectAssignment` остаётся отдельной project-manager lease/claim; он не является folder assignment и не превращается в Task manager Attempt. Обычный чат без Task сохраняет свои Agent команды, handoff/switch, project transfer и configure API; Task/Gate привилегии применяются только к Task scope.
 
@@ -246,4 +253,4 @@ Owner cancel/stop/resume/unblock используют резерв admission и�
 
 ## Приёмка
 
-Одна новая запись видна в RPC и обоих MCP-инструментах; запрещённый principal не вызывает handler; скрытый remote-метод недоступен через поиск и вызов. CLI/MCP/desktop используют один клиент; desktop не зависит от eliot-daemon/бинарного крейта. Любой desktop `Checked` reply validator работает без регистрации plugin declarations; проверка adapter-specific inventory остаётся daemon-side. `harness.list` отдаёт UI projection из тех же зарегистрированных declarations, кеш ограничен data-dir/daemon boot/protocol, а local native-auth helper не содержит callback и сохраняет Owner session и receipt-before-start. Явный и автоматический запуск демона, операторские команды и CLI startup diagnostics используют клиентские helpers. Два первых запуска дают один демон, перезапуск и закрытие UI проверяются на реальном desktop. Порядок появления команд — [backlog.md](../backlog.md), сценарии [12, 17, 21](scenarios.md).
+Одна новая запись видна в RPC, поиске и вызывающих MCP-инструментах (`swarm_run`; метод чтения — также в `swarm_read`); запрещённый principal не вызывает handler; скрытый remote-метод недоступен через поиск и вызов. Мутация через `swarm_read` даёт `not_allowed` без вызова handler. CLI/MCP/desktop используют один клиент; desktop не зависит от eliot-daemon/бинарного крейта. Любой desktop `Checked` reply validator работает без регистрации plugin declarations; проверка adapter-specific inventory остаётся daemon-side. `harness.list` отдаёт UI projection из тех же зарегистрированных declarations, кеш ограничен data-dir/daemon boot/protocol, а local native-auth helper не содержит callback и сохраняет Owner session и receipt-before-start. Явный и автоматический запуск демона, операторские команды и CLI startup diagnostics используют клиентские helpers. Два первых запуска дают один демон, перезапуск и закрытие UI проверяются на реальном desktop. Порядок появления команд — [backlog.md](../backlog.md), сценарии [12, 17, 21](scenarios.md).

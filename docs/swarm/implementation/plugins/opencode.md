@@ -8,6 +8,14 @@
 
 **Статус проверки.** OpenCode v2.4.3 completed an ordinary chat and a Task report on a private Windows stand. Each Runtime was adopted after its daemon was forcibly terminated. The original chat command had one native turn and one terminal receipt after its caller lost the reply. The stand also observed an interrupt of an exact active chat turn.
 
+On 2026-12-04, Swarm `0a062d81` qualified the native-login Task path on a private
+Windows stand with OpenCode v2.4.4. The `oc-ernie-openrouter` profile selected
+`openrouter/baidu/ernie-5.5-flash-preview:free` without an auth selector or
+provider environment references. For Task `01M912YY2WKM5TK3AJZEGHSST9`, the
+owned Runtime PID 88648 ran `serve` as child PID 53076. The Attempt recorded
+session `ses_dbdd06879ffeZOfGlfEy97hsQc` in the native default store and read
+back the report `A981_STAGE10_TASK_OK`. Stand teardown reaped the process family.
+
 ## Контракт API
 
 - describe объявляет start, send, interrupt, status и resume только если закреплённая версия server API их поддерживает.
@@ -23,22 +31,42 @@ SSE and message history readers. A Task Attempt uses Attempt-scoped Swarm
 MCP transport and a retained native scope. Task readiness proves the session identity,
 Workspace, frozen model and native subagent denial before business input.
 
-Native integration profiles use one connection reported by OpenCode in the
-exact catalogue or launch database and environment. `swarm auth login opencode`
-opens a standalone login for the selected daemon. OpenCode saves that login in
-`native-login/opencode/opencode.db` under the daemon data directory. Native-login
-launches use that database with separate config, processes and exact session
-bindings. The adapter uses foreground `serve`. A fresh launch with a nonempty
-frozen `pass_env` requires an environment connection for the selected integration
-and an approved name in its isolated store. The resulting native scope requires
-an approved environment connection again on resume. A fresh native-login profile
-omits `pass_env` and requires a saved connection in the login database.
-Retained sessions use their original database. Existing isolated scopes keep
-their original compatibility rules. A missing connection
-before `serve` holds the Task for credential recovery and explicit resume once
-process exit is proven. An ambiguous selected integration refuses readiness.
-The Console uses the native auth-list metadata, and typed local-provider
-launches use their own approved environment reference.
+OpenCode resolves authentication through its CLI and desktop native login and
+reports provider failures through its native interfaces. Profiles can omit
+`auth_integration`; existing values are label metadata. The adapter uses
+foreground `serve`, per-Agent configuration and exact session bindings.
+Approved provider `pass_env` routes and the separate local-provider route use
+their scoped environments. Retained sessions keep the original database and
+native scope, including `opencode-login-store` sessions. The Console uses
+native auth-list metadata. Qualification of the Owner login path covers model
+discovery, both Runtime scopes and resume from the original database.
+
+Legacy OpenCode login stores live at `plugins/opencode-<agent>/data` or
+`native-login/opencode`. Archive the exact retained native sessions through
+the ordinary cleanup plan and apply. The Owner can then nominate the Agent
+whose session was archived with
+`swarm cleanup plan --scope all --retire-native-store <agent>`.
+Swarm derives the directory from its local custody and the retained login
+route. OpenCode must resolve that database, confirm the exact session is
+absent and report an empty inventory. Other retained sessions in the shared
+store block nomination. The Owner applies the returned plan with the specific
+artifact ID. Apply repeats native verification and uses the existing
+filesystem custody checks. A junction or a path containing the Owner's
+current native database blocks reclamation.
+
+On Swarm `79a1b84c` with OpenCode v2.4.4, cleanup
+`01M915MRJ8NWBNYJ34XB73ZD0X` archived exactly
+`ses_dbda62864ffe2Mk6Kiborpfadw`. Native readback confirmed the archive and
+found the sibling session in the same database.
+[Cleanup and custody map](../../code-map.toml)
+
+On Swarm `cb7c3c25` with OpenCode v2.4.4, Windows cleanup reclaimed a
+per-Agent transfer store created by Swarm `9c722403` and a shared login store
+created by Swarm `335b1a24`. Cleanup receipts `01M917FVJW6ME6MQQ51G58JV9A`
+and `01M917GHKVNGM92QC9Z629J2TZ` confirmed directory removal. The shared
+store stayed in place after the first session was archived and the second
+session was still present. Both layouts refused a junction substituted after
+planning, preserved the private native default, and were torn down.
 
 Task turn steering, in-place Task revision and credential rotation, per-send
 effort overrides and interactive Task-native approval and form handling are

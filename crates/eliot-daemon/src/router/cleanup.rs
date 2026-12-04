@@ -1256,6 +1256,10 @@ impl Router {
         {
             return self.checked_plugin_instance_path(agent, artifact);
         }
+        if ownership::is_retired_opencode_store(artifact) {
+            // require_cleanup_ownership pins and checks this exact path.
+            return Ok(PathBuf::from(&artifact.path));
+        }
         self.checked_artifact_path(agent, &artifact.path).await
     }
 
@@ -1614,6 +1618,15 @@ impl Router {
                 CleanupPlanRequest::validate,
             )
         })?;
+        if let Some(agent) = &request.retire_native_store {
+            if !matches!(principal, Principal::Owner) {
+                return Err(Error::new(
+                    ErrorCode::NotAllowed,
+                    "only the Owner can nominate a retired native store",
+                ));
+            }
+            self.register_retired_opencode_store(agent).await?;
+        }
         cleanup_reply(
             self.cleanup_plan_page(request, principal, None, false, None)
                 .await?,
@@ -3110,8 +3123,12 @@ impl Router {
             .checked_cleanup_artifact_path(&agent, artifact, false)
             .await?;
         let owned_path = require_same_cleanup_path(owned_path, &path)?;
-        self.cleanup_check_git(&agent, &path, artifact.is_owned_cleanup_child())
-            .await?;
+        self.cleanup_check_git(
+            &agent,
+            &path,
+            ownership::is_retired_opencode_store(artifact) || artifact.is_owned_cleanup_child(),
+        )
+        .await?;
         if is_stand_artifact(artifact) {
             if !cfg!(windows) {
                 return Err(Error::new(
@@ -3164,25 +3181,28 @@ impl Router {
                     "artifact directory was substituted",
                 ));
             }
-            if artifact.state == "ownership_root" || artifact.is_owned_cleanup_child() {
-                if tree.contains_daemon_lock {
-                    return Err(Error::new(
-                        ErrorCode::NestedDaemonLock,
-                        "owned artifact root contains a private daemon.lock marker",
-                    ));
-                }
-                if self
+            if (ownership::is_retired_opencode_store(artifact)
+                || artifact.state == "ownership_root"
+                || artifact.is_owned_cleanup_child())
+                && tree.contains_daemon_lock
+            {
+                return Err(Error::new(
+                    ErrorCode::NestedDaemonLock,
+                    "owned artifact contains a private daemon.lock marker",
+                ));
+            }
+            if (artifact.state == "ownership_root" || artifact.is_owned_cleanup_child())
+                && self
                     .inner
                     .store
                     .lock()
                     .await
                     .cleanup_root_has_descendants(artifact)?
-                {
-                    return Err(Error::new(
-                        ErrorCode::ArtifactRootHasDescendants,
-                        "owned artifact root still has retained descendants",
-                    ));
-                }
+            {
+                return Err(Error::new(
+                    ErrorCode::ArtifactRootHasDescendants,
+                    "owned artifact root still has retained descendants",
+                ));
             }
             Ok((tree.bytes, false))
         }
@@ -3391,6 +3411,20 @@ impl Router {
         automatic: bool,
     ) -> Result<CleanupRemoval> {
         let artifact = &item.artifact;
+        let retired_store = ownership::is_retired_opencode_store(artifact);
+        if retired_store
+            && (automatic
+                || principal != "owner"
+                || !request
+                    .artifacts
+                    .as_ref()
+                    .is_some_and(|ids| ids.contains(&artifact.id)))
+        {
+            return Err(Error::new(
+                ErrorCode::NotAllowed,
+                "retired native store removal requires explicit Owner selection",
+            ));
+        }
         let owned_path = self.require_cleanup_ownership(artifact).await?;
         if artifact.kind == ArtifactKind::Branch {
             let git = artifact
@@ -3575,6 +3609,11 @@ impl Router {
                 "artifact directory reappeared after planning",
             ));
         }
+        let retired_anchor = if retired_store {
+            Some(self.recheck_retired_opencode_store(artifact).await?)
+        } else {
+            None
+        };
         if is_stand_artifact(artifact) {
             if !cfg!(windows) {
                 return Err(Error::new(
@@ -3603,8 +3642,12 @@ impl Router {
             .checked_cleanup_artifact_path(&agent, artifact, true)
             .await?;
         let owned_path = require_same_cleanup_path(owned_path, &path)?;
-        self.cleanup_check_git(&agent, &path, artifact.is_owned_cleanup_child())
-            .await?;
+        self.cleanup_check_git(
+            &agent,
+            &path,
+            retired_store || artifact.is_owned_cleanup_child(),
+        )
+        .await?;
         if is_stand_artifact(artifact) {
             Self::cleanup_check_daemon_lock(Path::new(&artifact.path))?;
             {
@@ -3649,9 +3692,21 @@ impl Router {
             }
             let store = self.inner.store.lock().await;
             self.check_cleanup_worker_shutdown()?;
+            if let Some(anchor) = &retired_anchor {
+                let current = store.retired_native_store_anchor(&artifact.agent)?;
+                if current.generation != artifact.generation
+                    || current.native_scope != anchor.native_scope
+                    || current.native_ref != anchor.native_ref
+                {
+                    return Err(Error::new(
+                        ErrorCode::NativeScopeUnverified,
+                        "retired store binding changed after verification",
+                    ));
+                }
+            }
             let owned_tree =
                 artifact.state == "ownership_root" || artifact.is_owned_cleanup_child();
-            if owned_tree && tree.contains_daemon_lock {
+            if (owned_tree || retired_store) && tree.contains_daemon_lock {
                 return Err(Error::new(
                     ErrorCode::NestedDaemonLock,
                     "owned artifact root contains a private daemon.lock marker",
@@ -3688,6 +3743,7 @@ impl Router {
         #[cfg(not(windows))]
         {
             let _ = owned_path;
+            let _ = retired_anchor;
             Err(Error::new(
                 ErrorCode::Unsupported,
                 "handle deletion is unavailable on this platform",

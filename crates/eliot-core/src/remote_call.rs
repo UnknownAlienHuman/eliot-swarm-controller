@@ -48,6 +48,23 @@ pub struct RemoteIdentity {
     pub subject: String,
 }
 
+impl RemoteIdentity {
+    /// SHA-256 of the exact issuer and subject pair. Receipts and audit
+    /// Events correlate one Access identity without retaining its values.
+    pub fn digest(&self) -> String {
+        let key = serde_json::to_string(&(&self.issuer, &self.subject)).unwrap_or_default();
+        crate::api::inference::sha256_hex(key.as_bytes())
+    }
+
+    /// The principal recorded on this identity's mutation receipts.
+    pub fn principal(&self) -> String {
+        format!("{REMOTE_ACCESS_PRINCIPAL_PREFIX}{}", self.digest())
+    }
+}
+
+/// Receipt principal prefix of an Access-authenticated remote manager.
+pub const REMOTE_ACCESS_PRINCIPAL_PREFIX: &str = "remote_access:";
+
 #[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RemoteCallContext {

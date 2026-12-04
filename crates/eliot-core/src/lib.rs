@@ -118,7 +118,10 @@ pub use presentation::{
     origin_words, parse_elapsed_duration, parse_rfc3339_epoch_nanos, parse_rfc3339_timestamp_ms,
     reason_message, reason_words, swarm_note, swarm_note_with_trusted_review_labels,
 };
-pub use remote_call::{RemoteAccessGrant, RemoteCallContext, RemoteIdentity, RemoteManagerGrant};
+pub use remote_call::{
+    REMOTE_ACCESS_PRINCIPAL_PREFIX, RemoteAccessGrant, RemoteCallContext, RemoteIdentity,
+    RemoteManagerGrant,
+};
 pub use restart::{
     CONTINUE_FROM_STOP_ARG, RESTART_PRINCIPAL, UPDATE_STOP_PREPARATION_ARG, UPDATE_STOP_RESUME_ARG,
     format_restart_interrupted_turn_note_body,
@@ -254,11 +257,11 @@ fn invalid_capacity_scope() -> Error {
     Error::new(ErrorCode::Invalid, "invalid capacity scope")
 }
 pub use routing::{
-    AcceptedRouteBinding, MAX_AUTOMATIC_PROVIDER_PROBES, MAX_PROVIDER_RESET_HORIZON_MS,
-    PROVIDER_LAUNCH_OVERRIDE_FIELDS, PROVIDER_MODEL_UNNAMED, PROVIDER_PROBE_LAUNCH_ARG,
-    PROVIDER_PROBE_PROMPT, ProviderHold, ProviderHoldSource, ProviderHoldState,
-    ProviderModelMismatch, ProviderRestriction, ProviderRestrictionKind, RouteBinding,
-    RouteQuotaStatus, RouteSkip, RouteSkipReason, RoutingDecision,
+    AcceptedRouteBinding, CYBER_POLICY_REFUSAL, MAX_AUTOMATIC_PROVIDER_PROBES,
+    MAX_PROVIDER_RESET_HORIZON_MS, PROVIDER_LAUNCH_OVERRIDE_FIELDS, PROVIDER_MODEL_UNNAMED,
+    PROVIDER_PROBE_LAUNCH_ARG, PROVIDER_PROBE_PROMPT, ProviderHold, ProviderHoldSource,
+    ProviderHoldState, ProviderModelMismatch, ProviderRestriction, ProviderRestrictionKind,
+    RouteBinding, RouteQuotaStatus, RouteSkip, RouteSkipReason, RoutingDecision,
     UNATTRIBUTED_PROVIDER_HOLD_REASON, frozen_provider_scope, frozen_provider_scope_for,
     growth_switch_authority_matches, handoff_authority_refusal, is_unattributed_provider_hold,
     model_hold_scope, provider_profile_refusal_marker, provider_response_route_key,
@@ -1977,6 +1980,10 @@ pub enum FailureOrigin {
     Harness,
     HarnessContractMismatch,
     Provider,
+    /// The provider refused the request under a usage policy named by a
+    /// structured code. This classifies the request, not the route: it is
+    /// never an outage, a Hold or a breaker failure.
+    ProviderPolicy,
     Environment,
     Unknown,
 }
@@ -1988,6 +1995,7 @@ impl FailureOrigin {
             Self::Harness => "harness",
             Self::HarnessContractMismatch => "harness_contract_mismatch",
             Self::Provider => "provider",
+            Self::ProviderPolicy => "provider_policy",
             Self::Environment => "environment",
             Self::Unknown => "unknown",
         }
@@ -1999,6 +2007,7 @@ impl FailureOrigin {
             "harness" => Some(Self::Harness),
             "harness_contract_mismatch" => Some(Self::HarnessContractMismatch),
             "provider" => Some(Self::Provider),
+            "provider_policy" => Some(Self::ProviderPolicy),
             "environment" => Some(Self::Environment),
             "unknown" => Some(Self::Unknown),
             _ => None,

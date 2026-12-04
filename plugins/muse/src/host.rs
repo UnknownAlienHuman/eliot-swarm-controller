@@ -1097,7 +1097,7 @@ impl MusePlugin {
         }
         let workspace_proof = task
             .as_ref()
-            .is_some_and(|task| task.params.external_adoption);
+            .is_some_and(|task| task.params.verifies_adopted_workspace());
         let initialize = native_initialize_params(true, workspace_proof.then_some("userShell"));
         let mut host = match catalogue::CatalogueHost::from_started_native(native, initialize).await
         {
@@ -1262,7 +1262,7 @@ impl MusePlugin {
             .unwrap_or_else(new_command_id);
         let adoption_workspace_root = task
             .as_ref()
-            .filter(|task| task.params.external_adoption && resume_subject.is_some())
+            .filter(|_| workspace_proof && resume_subject.is_some())
             .map(|task| {
                 Path::new(&task.params.workspace)
                     .canonicalize()
@@ -1424,7 +1424,7 @@ impl MusePlugin {
             }
             if let Some(task) = task
                 .as_ref()
-                .filter(|task| task.params.external_adoption)
+                .filter(|_| workspace_proof)
             {
                 let target = Path::new(&task.params.workspace).canonicalize().map_err(|_| {
                     Error::new(
@@ -1553,7 +1553,7 @@ impl MusePlugin {
             .as_deref()
             .is_some_and(|approval| effective_approval.as_deref() == Some(approval));
         let workspace_text = workspace.to_string_lossy();
-        let effective_root = if task.as_ref().is_some_and(|task| task.params.external_adoption) {
+        let effective_root = if workspace_proof {
             // The native working-directory proof has already settled this resume.
             Some(workspace_text.as_ref())
         } else {
@@ -4208,9 +4208,18 @@ async fn verify_task_resume_preflight(client: &NativeClient, session_id: &str) -
     }
     if session.turn_count != Some(0) {
         let page = read_backward_page(client, session_id, None).await?;
-        if !latest_native_turn_status_in_events(&page.events, session_id)?.is_some_and(
-            |(_, status)| matches!(status.as_str(), "completed" | "failed" | "cancelled"),
-        ) {
+        let latest = latest_native_turn_status_in_events(&page.events, session_id)?;
+        let terminal = latest.is_some_and(|(turn_id, status)| {
+            matches!(status.as_str(), "completed" | "failed" | "cancelled")
+                    // Muse 1.4.25 can omit a cancelled completion from the
+                    // backward page while retaining it in session/read.
+                    || (status == "inProgress"
+                        && !turn_id.trim().is_empty()
+                        && retained.last_turn.as_ref().is_some_and(|last| {
+                            last.turn_id == turn_id && last.terminal != NativeTurnTerminal::Other
+                        }))
+        });
+        if !terminal {
             return Err(Error::new(
                 ErrorCode::NativeReadback,
                 "Muse Task retained session has no proven terminal turn",

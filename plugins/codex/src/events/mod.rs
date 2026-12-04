@@ -268,6 +268,12 @@ pub(crate) struct TurnFacts {
     pub terminal: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub native_error: Option<Value>,
+    /// The failed terminal's classification, identical on live completion
+    /// and on readback.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub origin: Option<eliot_core::FailureOrigin>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub origin_evidence: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub provider_response_withheld_evidence: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -2656,33 +2662,10 @@ impl EventProcessor {
             "native_status": turn_status(&notification.turn.status),
         });
         // Provider facts get first claim on the bounded terminal data.
-        if notification.turn.status == NativeTurnStatus::Failed {
-            let origin = if provider_response_withheld {
-                eliot_core::FailureOrigin::Provider
-            } else {
-                notification
-                    .turn
-                    .error
-                    .as_ref()
-                    .map(|error| error.failure_origin())
-                    .unwrap_or(eliot_core::FailureOrigin::Unknown)
-            };
-            let evidence = if notification
-                .turn
-                .error
-                .as_ref()
-                .is_some_and(NativeTurnError::is_cyber_policy_refusal)
-            {
-                "CodexErrorInfo reports cyberPolicy"
-            } else if provider_response_withheld {
-                "Codex final failed turn error matches the provider hardware-key response-withheld message"
-            } else if origin == eliot_core::FailureOrigin::Provider {
-                "CodexErrorInfo reports structured upstream rate, quota, auth, model or HTTP failure"
-            } else if origin == eliot_core::FailureOrigin::Harness {
-                "native turn error without a structured upstream signal"
-            } else {
-                "native failed terminal omitted its error classification"
-            };
+        let failed_origin = (notification.turn.status == NativeTurnStatus::Failed).then(|| {
+            failed_turn_origin(notification.turn.error.as_ref(), provider_response_withheld)
+        });
+        if let Some((origin, evidence)) = failed_origin {
             eliot_plugin::session::attach_failure_origin(
                 &mut data, "codex", origin, evidence, &secrets,
             );
@@ -2777,6 +2760,8 @@ impl EventProcessor {
             final_text: self.final_text.take(),
             terminal: true,
             native_error,
+            origin: failed_origin.map(|(origin, _)| origin),
+            origin_evidence: failed_origin.map(|(_, evidence)| evidence),
             provider_response_withheld_evidence: withheld_fact
                 .as_ref()
                 .map(|_| crate::native::types::WITHHELD_LEGACY_EVIDENCE),
@@ -2890,6 +2875,8 @@ impl EventProcessor {
                 provider_response_withheld_evidence: None,
                 provider_response_withheld_fact: None,
                 native_error: None,
+                origin: None,
+                origin_evidence: None,
             });
         }
         self.status.stopped = true;
@@ -3068,8 +3055,9 @@ pub(crate) fn task_native_fact(
             {
                 let withheld = error.response_withheld_fact();
                 if error.is_cyber_policy_refusal() {
-                    data["origin"] = json!("provider");
-                    data["origin_evidence"] = json!("CodexErrorInfo reports cyberPolicy");
+                    let (origin, evidence) = failed_turn_origin(Some(error), false);
+                    data["origin"] = json!(origin.as_str());
+                    data["origin_evidence"] = json!(evidence);
                     attach_native_error(&mut data, Some(error), secrets);
                 } else if let Some(fact) = &withheld {
                     crate::native::types::attach_response_withheld_fact(&mut data, fact);
@@ -3386,6 +3374,31 @@ async fn run(
     }
 }
 
+/// One classification of a failed native terminal for live completion, the
+/// Task fact and readback. A policy refusal is its own origin, never an outage.
+pub(crate) fn failed_turn_origin(
+    error: Option<&NativeTurnError>,
+    provider_response_withheld: bool,
+) -> (eliot_core::FailureOrigin, &'static str) {
+    use eliot_core::FailureOrigin;
+    if provider_response_withheld {
+        return (
+            FailureOrigin::Provider,
+            "Codex final failed turn error matches the provider hardware-key response-withheld message",
+        );
+    }
+    let origin = error.map_or(FailureOrigin::Unknown, NativeTurnError::failure_origin);
+    let evidence = match origin {
+        FailureOrigin::ProviderPolicy => "CodexErrorInfo reports cyberPolicy",
+        FailureOrigin::Provider => {
+            "CodexErrorInfo reports structured upstream rate, quota, auth, model or HTTP failure"
+        }
+        FailureOrigin::Harness => "native turn error without a structured upstream signal",
+        _ => "native failed terminal omitted its error classification",
+    };
+    (origin, evidence)
+}
+
 /// Retain the native refusal reason as a diagnostic, separate from route restrictions.
 pub(crate) fn attach_native_error(
     data: &mut Value,
@@ -3396,7 +3409,9 @@ pub(crate) fn attach_native_error(
     eliot_plugin::session::attach_native_error_with_code(
         data,
         Some(&error.message),
-        error.is_cyber_policy_refusal().then_some("cyber_policy"),
+        error
+            .is_cyber_policy_refusal()
+            .then_some(eliot_core::CYBER_POLICY_REFUSAL),
         policy,
     );
 }

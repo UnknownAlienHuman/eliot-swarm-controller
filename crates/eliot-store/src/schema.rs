@@ -1,7 +1,7 @@
 use super::*;
 use eliot_core::ErrorCode;
 
-pub(super) const CURRENT_SCHEMA_VERSION: i64 = TASK_ADOPTION_RECEIPT_VERSION;
+pub(super) const CURRENT_SCHEMA_VERSION: i64 = EVENT_COMPACTION_COVERAGE_VERSION;
 const HARNESS_CHECK_SCHEMA_VERSION: i64 = 112;
 const WORK_TRUTH_VERSION: i64 = 113;
 const WORK_TRUTH_INTENT_VERSION: i64 = 114;
@@ -88,6 +88,10 @@ const DAEMON_PANIC_EVIDENCE_VERSION: i64 = 195;
 const DEFINITIONS_OBJECT_CHECK_VERSION: i64 = 196;
 const FIRST_OWNER_MESSAGE_REPIN_VERSION: i64 = 197;
 const TASK_ADOPTION_RECEIPT_VERSION: i64 = 198;
+const SUPERSEDED_READBACK_SETTLE_VERSION: i64 = 199;
+const TASK_PLAN_REPLAY_PROOF_VERSION: i64 = 200;
+const TASK_ADOPTION_PENDING_VERSION: i64 = 201;
+const EVENT_COMPACTION_COVERAGE_VERSION: i64 = 202;
 
 pub(super) fn validate_read_only_schema(connection: &Connection) -> Result<()> {
     let has_versions: bool = connection
@@ -478,6 +482,50 @@ impl Store {
             )
             .map_err(sql_error!())?;
         }
+        tx.commit().map_err(sql_error!(@ "COMMIT"))
+    }
+
+    fn migrate_task_plan_replay_proof(&mut self) -> Result<()> {
+        // Keep the first observed reply of each kind and its original sequence.
+        // The removed duplicates are non-destructive compaction: each shares its
+        // identity with the surviving first reply, so tombstone every removed
+        // sequence in the same transaction. The trigger scan skips proven
+        // compaction holes instead of mistaking them for a restore gap.
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(sql_error!())?;
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS event_compaction_coverage (
+                 seq INTEGER PRIMARY KEY
+             );",
+        )
+        .map_err(sql_error!())?;
+        crate::event_coverage::record_event_compaction_tx(
+            &tx,
+            "kind='task.plan_replayed' AND seq NOT IN (
+                 SELECT MIN(seq) FROM events WHERE kind='task.plan_replayed'
+                 GROUP BY json_extract(data,'$.receipt.plan_pending_id'),
+                          json_extract(data,'$.receipt.status'))",
+            [],
+        )
+        .map_err(sql_error!())?;
+        tx.execute_batch(
+            "DELETE FROM events WHERE kind='task.plan_replayed' AND seq NOT IN (
+                 SELECT MIN(seq) FROM events WHERE kind='task.plan_replayed'
+                 GROUP BY json_extract(data,'$.receipt.plan_pending_id'),
+                          json_extract(data,'$.receipt.status'));
+             CREATE UNIQUE INDEX events_task_plan_replay_reply ON events(
+                 json_extract(data,'$.receipt.plan_pending_id'),
+                 json_extract(data,'$.receipt.status'))
+             WHERE kind='task.plan_replayed';",
+        )
+        .map_err(sql_error!())?;
+        tx.execute(
+            "INSERT INTO schema_migrations(version) VALUES (?1)",
+            [TASK_PLAN_REPLAY_PROOF_VERSION],
+        )
+        .map_err(sql_error!())?;
         tx.commit().map_err(sql_error!(@ "COMMIT"))
     }
 
@@ -4153,6 +4201,75 @@ impl Store {
                  CREATE INDEX task_adoption_receipts_task_state
                      ON task_adoption_receipts(task_id, state);",
                 Some(TASK_ADOPTION_RECEIPT_VERSION),
+            )?;
+        }
+        if current < SUPERSEDED_READBACK_SETTLE_VERSION {
+            // Readbacks orphaned by the pre-fix Owner-stop path: a readback
+            // left sending/unknown whose Attempt later confirmed a Stop is
+            // moot, because the Stop proves that process family exited. Only
+            // readbacks older than the confirming Stop are settled, so a
+            // readback from a newer start cycle is never touched. The Stop's
+            // confirmation time becomes the settlement time.
+            self.migrate_sql(
+                "UPDATE task_runtime_intents
+                 SET state='confirmed_absent',
+                     updated_at=(SELECT MAX(s.updated_at) FROM task_runtime_intents s
+                                 WHERE s.task_id=task_runtime_intents.task_id
+                                   AND s.gen=task_runtime_intents.gen
+                                   AND s.attempt_id=task_runtime_intents.attempt_id
+                                   AND s.kind='stop' AND s.state='confirmed_absent'
+                                   AND (s.created_at, s.op_id) >
+                                       (task_runtime_intents.created_at, task_runtime_intents.op_id))
+                 WHERE kind='readback' AND state IN ('sending','unknown')
+                   AND EXISTS (SELECT 1 FROM task_runtime_intents s
+                               WHERE s.task_id=task_runtime_intents.task_id
+                                 AND s.gen=task_runtime_intents.gen
+                                 AND s.attempt_id=task_runtime_intents.attempt_id
+                                 AND s.kind='stop' AND s.state='confirmed_absent'
+                                 AND (s.created_at, s.op_id) >
+                                     (task_runtime_intents.created_at, task_runtime_intents.op_id));",
+                Some(SUPERSEDED_READBACK_SETTLE_VERSION),
+            )?;
+        }
+        if current < TASK_PLAN_REPLAY_PROOF_VERSION {
+            self.migrate_task_plan_replay_proof()?;
+        }
+        if current < TASK_ADOPTION_PENDING_VERSION {
+            // Adoptions that wait for an Owner claim gate keep their Task,
+            // gate and session binding without an Attempt yet. The admitted
+            // receipt table requires a bound attempt, so pending adoptions
+            // live here until the approval-time claim binds them.
+            self.migrate_sql(
+                "CREATE TABLE task_adoption_pending (
+                     adoption_id TEXT NOT NULL PRIMARY KEY,
+                     task_id TEXT NOT NULL,
+                     request_digest BLOB NOT NULL,
+                     native_scope TEXT NOT NULL,
+                     native_ref TEXT NOT NULL,
+                     project_id TEXT NOT NULL,
+                     project_revision INTEGER NOT NULL CHECK (project_revision > 0),
+                     project_checkout TEXT NOT NULL,
+                     project_common_dir TEXT NOT NULL,
+                     claim_input_json TEXT NOT NULL CHECK (json_valid(claim_input_json)),
+                     created_at INTEGER NOT NULL,
+                     updated_at INTEGER NOT NULL,
+                     UNIQUE(native_scope, native_ref),
+                     FOREIGN KEY(task_id) REFERENCES tasks(id) ON DELETE CASCADE
+                 ) WITHOUT ROWID;
+                 CREATE INDEX task_adoption_pending_task
+                     ON task_adoption_pending(task_id);",
+                Some(TASK_ADOPTION_PENDING_VERSION),
+            )?;
+        }
+        if current < EVENT_COMPACTION_COVERAGE_VERSION {
+            // Stores that applied the original migration 200 keep their
+            // unrecorded holes: the scheduler holds on those until the Owner
+            // accepts a fresh trigger revision past them.
+            self.migrate_sql(
+                "CREATE TABLE IF NOT EXISTS event_compaction_coverage (
+                     seq INTEGER PRIMARY KEY
+                 );",
+                Some(EVENT_COMPACTION_COVERAGE_VERSION),
             )?;
         }
         Ok(())

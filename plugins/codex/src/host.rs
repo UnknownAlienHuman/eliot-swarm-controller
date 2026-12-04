@@ -25,7 +25,9 @@ use crate::{
 };
 use eliot_core::ErrorCode;
 use eliot_core::TaskSourceBatch;
-use eliot_core::api::TaskHookSurface::{CodexAppServer0172, CodexAppServer0173};
+use eliot_core::api::TaskHookSurface::{
+    CodexAppServer0172, CodexAppServer0173, CodexAppServer0174,
+};
 use eliot_core::api::native_profile::{CollaborationMode, SandboxPermissions};
 use eliot_core::api::{
     TaskTurnAction, TaskTurnCommand, TaskTurnControlReceipt, TaskTurnControlState,
@@ -45,6 +47,7 @@ use eliot_plugin::{
         ProfileStoreParams, stream_sources,
     },
     resume::ResumePreflight,
+    retry::{Readiness, settle_readiness},
     session::{
         ModelSelection, attach_reply_diagnostics, begin_stop, decode, ensure_dedicated_reader,
         ensure_reader_harness, initialize_fields_valid, is_passed_env, is_secret_name,
@@ -56,6 +59,7 @@ use eliot_plugin::{
     },
     skill,
 };
+use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, HashSet, VecDeque},
@@ -118,7 +122,7 @@ struct TaskSession {
     cyber_access_program: Option<CyberAccessProgram>,
     native: NativeProcess,
     client: NativeClient,
-    auth: CodexAuth,
+    principal: Option<CodexPrincipal>,
     network_permission_revoked: watch::Receiver<bool>,
     resumed: bool,
     last_turn: Option<TaskInitialTurn>,
@@ -132,6 +136,13 @@ struct TaskSession {
     fact_sink: std::sync::Arc<TaskFactSink>,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TaskHookQualificationRequest {
+    profile: Value,
+    target_environment: Value,
+}
+
 impl TaskSession {
     fn require_deadline_turn_authority(&self) -> Result<()> {
         if self.event_actor.is_none() || *self.deadline_dispatch_closed.borrow() {
@@ -143,8 +154,8 @@ impl TaskSession {
         Ok(())
     }
 
-    fn auth_changed(&self) -> bool {
-        self.auth.changed() || *self.network_permission_revoked.borrow()
+    fn restart_required(&self) -> bool {
+        *self.network_permission_revoked.borrow()
     }
 
     async fn settle_turn_for_shutdown(&mut self, stop: &CommandScope) -> Result<()> {
@@ -354,7 +365,7 @@ struct AgentSession {
     native: NativeProcess,
     native_client: NativeClient,
     launch: NativeLaunch,
-    auth: CodexAuth,
+    principal: Option<CodexPrincipal>,
     restart: Option<Box<AgentRestart>>,
     events: EventHandle,
     deadlines: Option<AgentDeadlineGuard>,
@@ -377,59 +388,15 @@ fn restart_deadline_error() -> Error {
     )
 }
 
-/// Detect a native CLI login replacement without opening its credential file.
-/// Metadata changes can also be token renewals, which invalidate permits on
-/// affected Codex versions. Keyring-only changes can surface as a native error.
-struct CodexAuth {
-    path: PathBuf,
-    stamp: Option<(std::time::SystemTime, u64)>,
-    principal: Option<CodexPrincipal>,
-}
-
+/// Non-secret native identity retained for automatic-resume comparison. A
+/// ChatGPT login proves its user and workspace; an adopted Responses route
+/// carries only its frozen credential selector. Raw identities are never
+/// retained: only an in-memory digest or a marker. The native CLI owns
+/// sign-in; Swarm never inspects its credential files or starts a login.
 #[derive(PartialEq, Eq)]
 enum CodexPrincipal {
     ChatGpt(String),
     FrozenProxyKey,
-}
-
-impl CodexAuth {
-    fn at_launch(store: &NativeStoreBinding) -> Self {
-        let path = Path::new(&store.home).join("auth.json");
-        let stamp = Self::stamp(&path).ok().flatten();
-        Self {
-            path,
-            stamp,
-            principal: None,
-        }
-    }
-
-    fn changed(&self) -> bool {
-        Self::stamp(&self.path).is_ok_and(|stamp| stamp != self.stamp)
-    }
-
-    fn stamp(path: &Path) -> std::io::Result<Option<(std::time::SystemTime, u64)>> {
-        match std::fs::metadata(path) {
-            Ok(metadata) => Ok(Some((metadata.modified()?, metadata.len()))),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(error) => Err(error),
-        }
-    }
-
-    fn verify_replacement(&self, replacement: &Self) -> Result<()> {
-        if self.principal.is_some() && self.principal == replacement.principal {
-            return replacement.verify_current();
-        }
-        Err(account_fence_error())
-    }
-
-    fn verify_current(&self) -> Result<()> {
-        if matches!(self.principal, Some(CodexPrincipal::FrozenProxyKey))
-            || Self::stamp(&self.path).is_ok_and(|stamp| stamp == self.stamp)
-        {
-            return Ok(());
-        }
-        Err(account_fence_error())
-    }
 }
 
 fn account_fence_error() -> Error {
@@ -452,6 +419,58 @@ fn chatgpt_principal(account: &Value) -> Option<CodexPrincipal> {
     Some(CodexPrincipal::ChatGpt(
         eliot_core::api::inference::sha256_hex(json!([user, workspace]).to_string().as_bytes()),
     ))
+}
+
+/// Prove the live native identity for automatic-resume comparison. A ChatGPT
+/// route reads its non-secret digest via `account/read`; an adopted proxy
+/// route carries its frozen selector marker. Any failure yields `None` and
+/// the replacement comparison fails closed. This gates only automatic
+/// replacement: launches are never refused here, and no thread or input is
+/// dispatched by this read.
+async fn prove_current_principal(
+    client: &NativeClient,
+    route: &CodexRoute,
+) -> Option<CodexPrincipal> {
+    if !route.requires_chatgpt() {
+        return match route {
+            CodexRoute::Responses(binding) if binding.client_key_env_name.is_some() => {
+                Some(CodexPrincipal::FrozenProxyKey)
+            }
+            _ => None,
+        };
+    }
+    let account = client
+        .call(
+            "account/read",
+            json!({"refreshToken": false}),
+            Instant::now() + RPC_TIMEOUT,
+        )
+        .await
+        .ok()?;
+    if account
+        .get("account")
+        .and_then(|value| value.get("type"))
+        .and_then(Value::as_str)
+        != Some("chatgpt")
+    {
+        return None;
+    }
+    chatgpt_principal(&account)
+}
+
+/// Compare the retained provider Account against the replacement's proof
+/// before an automatic resume. A store path stays the same when its
+/// signed-in user or workspace changes, so scope and thread checks alone
+/// cannot prove the Account. A missing or changed principal refuses before
+/// dispatch and needs an explicit route/admission decision.
+fn verify_principal_replacement(
+    retained: Option<&CodexPrincipal>,
+    current: Option<&CodexPrincipal>,
+) -> Result<()> {
+    match (retained, current) {
+        (Some(retained), Some(current)) if retained == current => Ok(()),
+        _ => Err(account_fence_error()),
+    }
 }
 
 struct AgentDeadlineGuard {
@@ -2187,6 +2206,7 @@ impl CodexPlugin {
             "native.unarchive" => self.native_unarchive(&request.params).await,
             "native.turn_evidence" => crate::history::read(&request.params).await,
             "task.turn_evidence" => self.task_turn_evidence(&request.params).await,
+            "task.hooks.qualify" => self.task_hooks_qualify(&request.params).await,
             "agent.attach" => self.attach(&request.params).await,
             "agent.detach" => self.detach(&request.params).await,
             "agent.validate_start" => self.validate_start(&request.params),
@@ -2237,6 +2257,78 @@ impl CodexPlugin {
         let (launch, secrets, metadata_secrets) =
             self.reader_launch(&request.profile, &request.target_environment)?;
         crate::history::task_read(request, launch, metadata_secrets, secrets).await
+    }
+
+    async fn task_hooks_qualify(&self, raw: &Value) -> Result<Value> {
+        ensure_dedicated_reader(
+            self.session.is_some()
+                || self.task_session.is_some()
+                || self.failed_start.is_some()
+                || self.failed_attach.is_some()
+                || self.observer.is_some(),
+            "Codex",
+            "task.hooks.qualify",
+        )?;
+        let request: TaskHookQualificationRequest =
+            decode(raw, "Codex task.hooks.qualify params are invalid")?;
+        let (launch, secrets, metadata_secrets) =
+            self.reader_launch(&request.profile, &request.target_environment)?;
+        let cwd = launch.cwd.to_string_lossy().into_owned();
+        let deadline = Instant::now() + crate::discovery::READ_TIMEOUT;
+        let (mut native, drainer, _) =
+            crate::discovery::start_initialized_reader_with_experimental_api(
+                launch,
+                &metadata_secrets,
+                &secrets,
+                deadline,
+                true,
+            )
+            .await?;
+        let client = native.client();
+        let readback = async {
+            let route = CodexRoute::from_profile(&request.profile)?;
+            let fields: ProfileFields =
+                serde_json::from_value(request.profile.clone()).map_err(|error| {
+                    Error::new(
+                        ErrorCode::ProfileError,
+                        format!("Codex hook qualification profile is invalid: {error}"),
+                    )
+                })?;
+            let mut params = json!({
+                "cwd": cwd,
+                "modelProvider": route.provider(),
+                "sandbox": "read-only",
+                "approvalPolicy": "never",
+                "ephemeral": true,
+                "config": {}
+            });
+            if let Some(model) = fields.model.filter(|model| !model.trim().is_empty()) {
+                params["model"] = json!(model);
+            }
+            task_hooks::configure(&mut params);
+            let response = client
+                .call("thread/start", params, deadline)
+                .await
+                .map_err(|error| client.diagnostic_error(error))?;
+            let thread_id = response
+                .pointer("/thread/id")
+                .and_then(Value::as_str)
+                .filter(|thread_id| !thread_id.trim().is_empty())
+                .ok_or_else(|| {
+                    Error::new(
+                        ErrorCode::NativeReadback,
+                        "Codex Task hook qualification omitted its native thread identity",
+                    )
+                })?;
+            let hooks = TaskHooks::read(&client, thread_id).await;
+            Ok::<_, Error>(json!({
+                "configuration_digest": hooks.configuration_digest()
+            }))
+        }
+        .await;
+        let cleanup = crate::discovery::finish_reader(&mut native, Some(drainer)).await;
+        cleanup?;
+        readback
     }
 
     fn initialize(&mut self, raw: &Value) -> Result<Value> {
@@ -2955,7 +3047,6 @@ impl CodexPlugin {
             environment: target.variables,
         };
         let launch = crate::discovery::pinned_launch_for_binding(&launch, &frozen_store)?;
-        let mut auth = CodexAuth::at_launch(&frozen_store);
         let mut native =
             NativeProcess::spawn(launch, SecretPolicy::new(secrets.iter().cloned())).await?;
         let frames = native.take_frames()?;
@@ -2963,8 +3054,9 @@ impl CodexPlugin {
         let task_hooks_enabled = matches!(
             params.task_hook_surface,
             Some(CodexAppServer0172 | CodexAppServer0173)
-        );
-        let (selected, native_scope, codex_home, principal) = Self::initialize_native(
+        ) || (params.task_hook_surface == Some(CodexAppServer0174)
+            && params.task_hook_config.is_some());
+        let (selected, native_scope, codex_home) = Self::initialize_native(
             &client,
             &workspace,
             requested_model.as_deref(),
@@ -2983,21 +3075,11 @@ impl CodexPlugin {
                 cyber_access_program,
             },
         )
-        .await
-        .map_err(|error| {
-            if previous.is_some()
-                && error.failure_where.as_deref()
-                    == Some(eliot_core::api::harness::CODEX_ACCOUNT_FENCE_LOCATION)
-            {
-                error.with_code(ErrorCode::NativeNotDispatched)
-            } else {
-                error
-            }
-        })?;
-        auth.principal = principal;
+        .await?;
+        let principal = prove_current_principal(&client, &route).await;
         if let Some(previous) = previous {
-            if (previous.auth_changed() || previous.auth.principal.is_some())
-                && let Err(error) = previous.auth.verify_replacement(&auth)
+            if let Err(error) =
+                verify_principal_replacement(previous.principal.as_ref(), principal.as_ref())
             {
                 native.terminate(true, Instant::now() + RPC_TIMEOUT).await?;
                 return Err(error);
@@ -3010,7 +3092,6 @@ impl CodexPlugin {
                 .map_err(|_| Error::new(ErrorCode::Unknown, "Task fact source did not drain"))?;
             previous.event_actor = None;
             drained?;
-            auth.verify_current()?;
         }
         let developer_instructions = format!(
             "Use this Attempt's MCP server `{server}`. In Code Mode the tool is `mcp__{server}__swarm_run`.\n\n{TASK_REPORTING_INSTRUCTIONS}"
@@ -3115,21 +3196,37 @@ impl CodexPlugin {
             ));
         }
         let hooks = if task_hooks_enabled {
-            Some(TaskHooks::read(&client, &native_ref).await)
+            let mut hooks = TaskHooks::read(&client, &native_ref).await;
+            if params.task_hook_surface == Some(CodexAppServer0174)
+                && let Some(expected) = params.task_hook_config
+            {
+                hooks.restrict_to_config(expected);
+            }
+            Some(hooks)
         } else {
             None
         };
         // The native shell sandbox can deny local IPC. Verify that the
         // separate managed reporting path is usable before sending Task input.
-        Self::read_mcp_status(
-            &client,
-            &native_ref,
-            (mcp_policy == McpPolicy::Minimal).then_some(mcp_allow.as_slice()),
-            Some(&server),
-            &["swarm_search", "swarm_run"],
-            &metadata_secrets,
-        )
+        settle_readiness(Instant::now() + Duration::from_secs(5), async |deadline| {
+            let status = Self::read_mcp_status(
+                &client,
+                &native_ref,
+                (mcp_policy == McpPolicy::Minimal).then_some(mcp_allow.as_slice()),
+                Some(&server),
+                &["swarm_search", "swarm_run"],
+                &metadata_secrets,
+                Some(deadline),
+            )
+            .await;
+            if status.as_ref().is_err_and(|error| error.code == ErrorCode::Busy) {
+                Readiness::Pending(status)
+            } else {
+                Readiness::Settled(status)
+            }
+        })
         .await
+        .ok_or_else(|| Error::new(ErrorCode::NativeReadback, "Codex omitted the managed reporting inventory"))?
         .map_err(|error| {
             let message = format!(
                 "Codex Task reporting could not be qualified: {}. Check the managed Swarm MCP configuration for this route",
@@ -3187,7 +3284,7 @@ impl CodexPlugin {
             cyber_access_program,
             native,
             client,
-            auth,
+            principal,
             network_permission_revoked,
             resumed: params.native_session.is_some(),
             last_turn: None,
@@ -3471,7 +3568,7 @@ impl CodexPlugin {
                 "Codex Task has no retained Runtime",
             )
         })?;
-        if session.auth.principal.is_none() {
+        if session.principal.is_none() {
             return Err(account_fence_error());
         }
         let mut launch = session.launch.clone();
@@ -3480,7 +3577,6 @@ impl CodexPlugin {
             .await
             .map_err(|_| restart_deadline_error())?
             .map_err(|error| error.with_code(ErrorCode::NativeNotDispatched))?;
-        session.auth.verify_current()?;
         Ok(session)
     }
 
@@ -3769,7 +3865,7 @@ impl CodexPlugin {
             ));
         }
         session.require_deadline_turn_authority()?;
-        let session = if session.auth_changed() {
+        let session = if session.restart_required() {
             self.restart_task_for_input(peer, restart_by).await?
         } else {
             session
@@ -3976,7 +4072,7 @@ impl CodexPlugin {
             )
         })?;
         session.require_deadline_turn_authority()?;
-        let session = if session.auth_changed() {
+        let session = if session.restart_required() {
             self.restart_task_for_input(peer, restart_by).await?
         } else {
             session
@@ -4389,7 +4485,6 @@ impl CodexPlugin {
             environment: plan.environment.clone(),
         };
         let launch = crate::discovery::pinned_launch_for_binding(&launch, &plan.frozen_store)?;
-        let auth = CodexAuth::at_launch(&plan.frozen_store);
         let mut native = NativeProcess::spawn_backpressured(
             launch.clone(),
             SecretPolicy::new(plan.secrets.iter().cloned()),
@@ -4439,7 +4534,7 @@ impl CodexPlugin {
             native,
             native_client,
             launch,
-            auth,
+            principal: None,
             restart: None,
             events,
             deadlines,
@@ -4491,7 +4586,7 @@ impl CodexPlugin {
         params: AgentStartParams,
         plan: ValidatedStartPlan,
     ) -> Result<Value> {
-        let (selected, native_scope, codex_home, principal) = match Self::initialize_native(
+        let (selected, native_scope, codex_home) = match Self::initialize_native(
             &session.native_client,
             &plan.workspace,
             plan.requested_model.as_deref(),
@@ -4520,7 +4615,6 @@ impl CodexPlugin {
                 );
             }
         };
-        session.auth.principal = principal;
         if let Err(error) = session.events.set_codex_home(codex_home).await {
             let error = discard_failed_start(&mut session, error).await;
             return self.settle_pre_dispatch_outcome(
@@ -4533,6 +4627,7 @@ impl CodexPlugin {
         session.selected_model = selected.id.clone();
         session.selected_effort = selected.effort.clone();
         session.native_scope = native_scope;
+        session.principal = prove_current_principal(&session.native_client, &plan.route).await;
 
         #[cfg(windows)]
         if plan.sandbox_mode == NativeSandboxMode::WorkspaceWrite
@@ -4841,6 +4936,7 @@ impl CodexPlugin {
                 (!plan.provider_probe).then_some(plan.mcp_server_name.as_str()),
                 &[],
                 &plan.metadata_secrets,
+                None,
             )
             .await
             {
@@ -5005,7 +5101,7 @@ impl CodexPlugin {
         requested_effort: Option<&str>,
         experimental_api: bool,
         context: NativeStartContext<'_>,
-    ) -> Result<(SelectedModel, String, PathBuf, Option<CodexPrincipal>)> {
+    ) -> Result<(SelectedModel, String, PathBuf)> {
         let init_params = NativeInitializeParams {
             client_info: NativeClientInfo {
                 name: "eliot".to_owned(),
@@ -5095,45 +5191,6 @@ impl CodexPlugin {
         let native_scope = context.store.native_scope.clone();
         let codex_home = PathBuf::from(&initialized.codex_home);
 
-        let principal = if context.route.requires_chatgpt() {
-            let account = client
-                .call(
-                    "account/read",
-                    json!({"refreshToken": false}),
-                    Instant::now() + RPC_TIMEOUT,
-                )
-                .await
-                .map_err(|error| {
-                    // Only prerequisite reads ran; no thread or input was dispatched.
-                    pre_dispatch_read_error(
-                        error,
-                        ErrorCode::ProfileError,
-                        "Codex account/read failed",
-                    )
-                    .with_where(eliot_core::api::harness::CODEX_ACCOUNT_FENCE_LOCATION)
-                })?;
-            if account
-                .get("account")
-                .and_then(|value| value.get("type"))
-                .and_then(Value::as_str)
-                != Some("chatgpt")
-            {
-                return Err(Error::new(
-                    ErrorCode::ProfileError,
-                    "Codex profile requires an authenticated ChatGPT account",
-                )
-                .with_where(eliot_core::api::harness::CODEX_ACCOUNT_FENCE_LOCATION));
-            }
-            chatgpt_principal(&account)
-        } else {
-            match context.route {
-                CodexRoute::Responses(binding) if binding.client_key_env_name.is_some() => {
-                    Some(CodexPrincipal::FrozenProxyKey)
-                }
-                _ => None,
-            }
-        };
-
         let catalogue_changed = context
             .route
             .verify_effective_config(
@@ -5189,7 +5246,6 @@ impl CodexPlugin {
                 },
                 native_scope,
                 codex_home,
-                principal,
             ));
         }
 
@@ -5242,7 +5298,6 @@ impl CodexPlugin {
             },
             native_scope,
             codex_home,
-            principal,
         ))
     }
 
@@ -5264,12 +5319,14 @@ impl CodexPlugin {
         own_mcp_server: Option<&str>,
         required_own_tools: &[&str],
         metadata_secrets: &[String],
+        deadline: Option<Instant>,
     ) -> Result<McpReadback> {
         let mut accumulated: Vec<String> = Vec::new();
         let mut seen: HashSet<String> = HashSet::new();
         let mut cursor: Option<String> = None;
         let mut incomplete = true;
         let mut own_tools_ready = required_own_tools.is_empty();
+        let mut own_tools_starting = false;
         for _ in 0..crate::mcp::MAX_MCP_STATUS_PAGES {
             let mut params = json!({
                 "detail": "toolsAndAuthOnly",
@@ -5280,7 +5337,11 @@ impl CodexPlugin {
                 params["cursor"] = Value::String(cursor.to_owned());
             }
             let response = client
-                .call("mcpServerStatus/list", params, Instant::now() + RPC_TIMEOUT)
+                .call(
+                    "mcpServerStatus/list",
+                    params,
+                    deadline.unwrap_or_else(|| Instant::now() + RPC_TIMEOUT),
+                )
                 .await
                 .map_err(|error| {
                     // The inventory is a read: no input was dispatched, so a
@@ -5297,16 +5358,22 @@ impl CodexPlugin {
                 own_mcp_server.unwrap_or_default(),
             )?;
             if !own_tools_ready && let Some(entries) = response["data"].as_array() {
-                own_tools_ready = entries.iter().any(|entry| {
-                    entry["name"].as_str() == own_mcp_server
-                        && entry["runtimeStatus"].as_str() == Some("connected")
-                        && entry["toolsError"].is_null()
-                        && entry["tools"].as_object().is_some_and(|tools| {
-                            required_own_tools
-                                .iter()
-                                .all(|tool| tools.contains_key(*tool))
-                        })
-                });
+                for entry in entries
+                    .iter()
+                    .filter(|entry| entry["name"].as_str() == own_mcp_server)
+                {
+                    match entry["runtimeStatus"].as_str() {
+                        Some("notStarted" | "starting") => own_tools_starting = true,
+                        Some("connected") if entry["toolsError"].is_null() => {
+                            own_tools_ready |= entry["tools"].as_object().is_some_and(|tools| {
+                                required_own_tools
+                                    .iter()
+                                    .all(|tool| tools.contains_key(*tool))
+                            });
+                        }
+                        _ => {}
+                    }
+                }
             }
             let names = Value::Array(page.effective.iter().cloned().map(Value::String).collect());
             if SecretPolicy::new(metadata_secrets.iter().cloned()).contains_value(&names) {
@@ -5328,6 +5395,12 @@ impl CodexPlugin {
             ));
         }
         if !own_tools_ready {
+            if own_tools_starting {
+                return Err(Error::new(
+                    ErrorCode::Busy,
+                    "Codex managed reporting tools are still starting",
+                ));
+            }
             return Err(Error::new(
                 ErrorCode::ProfileError,
                 "Codex did not connect the managed Swarm MCP server with its reporting tools",
@@ -5801,7 +5874,7 @@ impl CodexPlugin {
     }
 
     async fn restart_agent(session: &mut AgentSession, peer: &PeerClient) -> Result<()> {
-        if session.auth.principal.is_none() {
+        if session.principal.is_none() {
             return Err(account_fence_error());
         }
         let restart = session.restart.as_ref().ok_or_else(|| {
@@ -5822,14 +5895,13 @@ impl CodexPlugin {
         let latest = read_latest_native_turn_status(client, thread_id).await?;
         let retained_turn = latest.as_ref().map(|(id, _)| id.as_str());
         verify_resume_preflight(client, thread_id, retained_turn, false).await?;
-        let mut auth = CodexAuth::at_launch(&plan.frozen_store);
         let mut replacement = NativeProcess::spawn_backpressured(
             session.launch.clone(),
             SecretPolicy::new(session.secrets.iter().cloned()),
         )
         .await?;
         let client = replacement.client();
-        let (selected, scope, _, principal) = Self::initialize_native(
+        let (selected, scope, _) = Self::initialize_native(
             &client,
             &plan.workspace,
             Some(&session.selected_model),
@@ -5846,8 +5918,10 @@ impl CodexPlugin {
             },
         )
         .await?;
-        auth.principal = principal;
-        if let Err(error) = session.auth.verify_replacement(&auth) {
+        let principal = prove_current_principal(&client, &plan.route).await;
+        if let Err(error) =
+            verify_principal_replacement(session.principal.as_ref(), principal.as_ref())
+        {
             replacement
                 .terminate(true, Instant::now() + RPC_TIMEOUT)
                 .await?;
@@ -5896,7 +5970,6 @@ impl CodexPlugin {
             verify_windows_sandbox_ready(&client).await?;
         }
         verify_resume_preflight(&client, thread_id, retained_turn, false).await?;
-        auth.verify_current()?;
         let config = NativeThreadConfigOverrides::from_profile(
             selected.effort.clone(),
             plan.native_subagents.as_deref(),
@@ -5941,12 +6014,12 @@ impl CodexPlugin {
                 (!plan.provider_probe).then_some(plan.mcp_server_name.as_str()),
                 &[],
                 &plan.metadata_secrets,
+                None,
             )
             .await?;
         }
         session.native_client = client;
         session.native_effort = readback.reasoning_effort;
-        session.auth = auth;
         session.phase = SessionPhase::Ready;
         Ok(())
     }
@@ -6018,7 +6091,7 @@ impl CodexPlugin {
             );
         }
         let combined = with_claimed_context(text, &params.context, "Codex")?;
-        let restarted = session.auth.changed() || event_status.network_permission_revoked;
+        let restarted = event_status.network_permission_revoked;
         if restarted {
             let restart_by = request_received + AGENT_RESTART_BUDGET;
             match timeout_at(restart_by, Self::restart_agent(session, peer)).await {
@@ -6030,7 +6103,6 @@ impl CodexPlugin {
                     return Err(restart_deadline_error());
                 }
             }
-            session.auth.verify_current()?;
         }
         let command_id = params.command_id.clone();
         // A retained `configure` overlay rides the per-turn fields the
@@ -7088,6 +7160,8 @@ async fn read_owned_turn(
     } else {
         None
     };
+    let failed_origin = (status == "failed")
+        .then(|| events::failed_turn_origin(turn_error.as_ref(), withheld_evidence.is_some()));
     Ok(Some(TurnFacts {
         command_id: command_id.to_owned(),
         turn_id: turn_id.to_owned(),
@@ -7095,6 +7169,8 @@ async fn read_owned_turn(
         final_text,
         terminal,
         native_error: diagnostics.get("native_error").cloned(),
+        origin: failed_origin.map(|(origin, _)| origin),
+        origin_evidence: failed_origin.map(|(_, evidence)| evidence),
         provider_response_withheld_evidence: withheld_evidence
             .as_ref()
             .map(|_| crate::native::types::WITHHELD_LEGACY_EVIDENCE),

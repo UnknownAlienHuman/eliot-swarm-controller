@@ -10,7 +10,7 @@ use eliot_core::api::{
     discovery::{Method, MethodHandler, MethodPrincipal},
 };
 use eliot_core::rpc::{DAEMON_RPC_PROTOCOL, DAEMON_RPC_PROTOCOL_FIELD, LEGACY_DAEMON_RPC_PROTOCOL};
-use eliot_core::{Command, Error, Result, SubmitCommand};
+use eliot_core::{Command, Error, RemoteAccessGrant, Result, SubmitCommand};
 use eliot_plugin::sync::LockExt;
 use serde_json::Value;
 
@@ -228,7 +228,7 @@ impl Router {
                     &self.inner.data_root,
                     &remote.identity,
                 )?;
-                Ok((Principal::RemoteAccess(grant), payload))
+                Ok((Principal::RemoteAccess(grant, Box::new(remote)), payload))
             }
             "agent" => {
                 let id = auth
@@ -304,6 +304,98 @@ impl Router {
         };
         authenticated.map(|(principal, payload)| (principal, payload, owner_peer))
     }
+
+    /// Check the Project scope of a remote manager call before its handler.
+    /// Each remote method names where its Project comes from; a method
+    /// without a rule is refused. Store admissions recheck mutations in
+    /// their transaction.
+    pub(super) async fn authorize_remote_scope(
+        &self,
+        grant: &RemoteAccessGrant,
+        method: &str,
+        params: &Value,
+    ) -> Result<()> {
+        let text = |field: &str| params.get(field).and_then(Value::as_str);
+        let store = self.inner.store.lock().await;
+        let project = |project: Option<&str>| {
+            project
+                .filter(|project| grant.allows_project(project))
+                .map(drop)
+                .ok_or_else(|| outside_remote_grant("Project"))
+        };
+        let task = |task: Option<&str>| {
+            let task = task.ok_or_else(|| outside_remote_grant("Task"))?;
+            match store.task_definition(task) {
+                Ok((task, _)) => project(Some(&task.project_id)),
+                Err(error) if error.code == ErrorCode::NotFound => {
+                    Err(outside_remote_grant("Task"))
+                }
+                Err(error) => Err(error),
+            }
+        };
+        let agent = |agent: Option<&str>| {
+            let agent = agent.ok_or_else(|| outside_remote_grant("Agent"))?;
+            match store.get_agent(agent) {
+                Ok(Some(agent)) => project(Some(&agent.project)),
+                Ok(None) => Err(outside_remote_grant("Agent")),
+                Err(error) if error.code == ErrorCode::Invalid => {
+                    Err(outside_remote_grant("Agent"))
+                }
+                Err(error) => Err(error),
+            }
+        };
+        match method {
+            // Discovery reads only the registry. task.list filters its page
+            // and mail.send checks every recipient in its transaction.
+            "api.methods" | "api.help" | "task.list" | "mail.send" => Ok(()),
+            "task.create" => project(params["definition"]["project_id"].as_str()),
+            "task.get"
+            | "task.gate.get"
+            | "task.turn_control.get"
+            | "task.edit"
+            | "task.cancel"
+            | "task.stop"
+            | "task.resume"
+            | "task.steer"
+            | "task.interrupt"
+            | "task.gate.decide"
+            | "task.manager.start" => task(text("task_id")),
+            "project.overview" | "agent.list" => project(text("project")),
+            "agent.get" | "agent.result" => agent(text("id")),
+            "mail.inbox" => agent(text("agent")),
+            "usage.summary" => match (text("agent"), text("project"), text("root")) {
+                (Some(id), None, None) | (None, None, Some(id)) => agent(Some(id)),
+                (None, Some(_), None) => project(text("project")),
+                _ => Err(outside_remote_grant("usage scope")),
+            },
+            _ => Err(Error::new(
+                ErrorCode::NotAllowed,
+                "method has no remote Project scope",
+            )),
+        }
+    }
+}
+
+fn outside_remote_grant(what: &str) -> Error {
+    Error::new(
+        ErrorCode::NotAllowed,
+        format!("{what} is outside the remote project Grant"),
+    )
+}
+
+/// Run one synchronous Store mutation as the caller. A remote manager's runs
+/// with delegated Owner authority inside its Access Grant fence.
+pub(super) fn store_as<T>(
+    store: &mut eliot_store::Store,
+    principal: &Principal,
+    mutate: impl FnOnce(&mut eliot_store::Store, &str) -> Result<T>,
+) -> Result<T> {
+    match principal {
+        Principal::RemoteAccess(grant, call) => {
+            store.as_remote_manager(call, grant.revision, mutate)
+        }
+        _ => mutate(store, &super::principal_name(principal)),
+    }
 }
 
 pub(super) fn authorize_rpc_method(
@@ -315,7 +407,7 @@ pub(super) fn authorize_rpc_method(
 
     let role = match principal {
         Principal::Owner => Role::Owner,
-        Principal::RemoteAccess(_) => Role::RemoteManager,
+        Principal::RemoteAccess(..) => Role::RemoteManager,
         Principal::Swarm(_) => Role::Swarm,
         Principal::MemoryInference { .. } => Role::MemoryInference,
         Principal::Agent { .. } => Role::Agent,
@@ -324,7 +416,7 @@ pub(super) fn authorize_rpc_method(
     if operation.is_some_and(|op| {
         op.principals.contains(&role)
             && match principal {
-                Principal::RemoteAccess(grant) => {
+                Principal::RemoteAccess(grant, _) => {
                     op.remote && grant.allows(op.name, crate::common::now_ms())
                 }
                 _ => true,
