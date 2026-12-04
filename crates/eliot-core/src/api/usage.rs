@@ -437,12 +437,26 @@ pub struct AttemptUsage {
     pub generation: i64,
     pub wall_ms: Option<u64>,
     pub reservation_unresolved: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub totals: Option<AttemptUsageTotals>,
     pub turns: Vec<UsageTurn>,
     pub turns_truncated: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub native_child_turns: Vec<NativeChildUsageTurn>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub native_child_turns_truncated: bool,
+}
+
+/// Accounting across the retained terminal turns of one Attempt. Each token
+/// counter sums its supplied values. Unpriced or unresolved turns make USD unknown.
+#[derive(schemars::JsonSchema, Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AttemptUsageTotals {
+    pub terminal_turns: usize,
+    pub unpriced_turns: usize,
+    pub unresolved_turns: usize,
+    pub tokens: TurnCounterTotals,
+    pub usd: Option<f64>,
 }
 
 #[derive(schemars::JsonSchema, Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -464,6 +478,18 @@ impl TaskUsageView {
                 || !attempts.insert(&attempt.attempt_id)
                 || attempt.turns.len() > MAX_ATTEMPT_USAGE_TURNS
                 || attempt.native_child_turns.len() > MAX_ATTEMPT_USAGE_TURNS
+            {
+                return Err(invalid_response());
+            }
+            if let Some(totals) = &attempt.totals
+                && (totals.unpriced_turns > totals.terminal_turns
+                    || totals.usd.is_some_and(|usd| {
+                        !usd.is_finite()
+                            || usd < 0.0
+                            || totals.terminal_turns == 0
+                            || totals.unpriced_turns != 0
+                            || totals.unresolved_turns != 0
+                    }))
             {
                 return Err(invalid_response());
             }

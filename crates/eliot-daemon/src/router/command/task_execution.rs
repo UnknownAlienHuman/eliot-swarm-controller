@@ -2534,8 +2534,11 @@ fn task_provider_launch_failure(error: &Error) -> Option<ProviderRestrictionKind
         ErrorCode::ModelUnavailable | ErrorCode::NativeModelUnavailable => {
             ProviderRestrictionKind::ModelRemoved
         }
+        ErrorCode::ModelNotFound if error.origin == Some(FailureOrigin::Provider) => {
+            ProviderRestrictionKind::ModelRemoved
+        }
         ErrorCode::ModelMismatch => ProviderRestrictionKind::ModelMismatch,
-        ErrorCode::ProviderHeld => return None,
+        ErrorCode::ProviderHeld if error.origin != Some(FailureOrigin::Provider) => return None,
         _ if error.origin == Some(FailureOrigin::Provider) => ProviderRestrictionKind::Outage,
         _ => return None,
     })

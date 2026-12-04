@@ -482,7 +482,7 @@ impl Store {
                         "Task Attempt usage has a negative wall charge",
                     )
                 })?;
-            let (turns, turns_truncated) = task_attempt_usage_turns(
+            let (totals, turns, turns_truncated) = task_attempt_usage_turns(
                 conn,
                 task_id,
                 generation,
@@ -497,6 +497,7 @@ impl Store {
                 generation,
                 wall_ms,
                 reservation_unresolved,
+                totals: Some(totals),
                 turns,
                 turns_truncated,
                 native_child_turns,
@@ -726,8 +727,15 @@ fn task_attempt_usage_turns(
     attempt: &str,
     route: &AcceptedRouteBinding,
     active_turn: Option<&str>,
-) -> Result<(Vec<core::api::UsageTurn>, bool)> {
-    use eliot_core::api::{MAX_ATTEMPT_USAGE_TURNS, TurnCounterTotals, UsageCost, UsageTurn};
+) -> Result<(
+    core::api::AttemptUsageTotals,
+    Vec<core::api::UsageTurn>,
+    bool,
+)> {
+    use super::usage::{TURN_COUNTERS, counter_totals, turn_counter};
+    use eliot_core::api::{
+        AttemptUsageTotals, MAX_ATTEMPT_USAGE_TURNS, TurnCounterTotals, UsageCost, UsageTurn,
+    };
     use eliot_core::{TurnOutcome, TurnState, TurnUsage};
 
     let mut query = db!(conn.prepare_cached(
@@ -738,7 +746,7 @@ fn task_attempt_usage_turns(
              WHERE task_id=?1 AND task_gen=?2 AND attempt_id=?3 AND family='turn'
                AND ((source='runtime' AND native_id IS NOT NULL)
                     OR (source IN ('native_readback','runtime_exit') AND kind='turn.completed')
-                    OR (source='daemon' AND kind='turn.unknown' AND json_extract(data,'$.reason')=?5))
+                    OR (source='daemon' AND kind='turn.unknown' AND json_extract(data,'$.reason')=?4))
                AND kind IN ('turn.started','turn.completed','turn.unknown','turn.usage')
                AND json_type(data,'$.turn_id')='text' AND json_extract(data,'$.turn_id')<>''
          ), ranked AS (
@@ -752,20 +760,21 @@ fn task_attempt_usage_turns(
                 EXISTS(SELECT 1 FROM receipts u WHERE u.kind='turn.usage'
                    AND u.runtime_id=r.runtime_id AND u.task_rev=r.task_rev AND u.op_id=r.op_id
                    AND u.turn_id=r.turn_id AND u.seq>r.seq)
-         FROM ranked r WHERE r.rank=1 ORDER BY r.seq DESC LIMIT ?4"
+         FROM ranked r WHERE r.rank=1 ORDER BY r.seq DESC"
     ));
     let mut rows = db!(query.query(params![
         task,
         generation,
         attempt,
-        (MAX_ATTEMPT_USAGE_TURNS + 1) as i64,
         core::limits::NATIVE_PROGRESS_STALLED_REASON,
     ]));
+    let mut totals = AttemptUsageTotals::default();
+    let mut sums = [0; TURN_COUNTERS];
+    let mut supplied = [0; TURN_COUNTERS];
+    let mut usd = 0.0;
     let mut turns = Vec::new();
+    let mut turns_truncated = false;
     while let Some(row) = db!(rows.next()) {
-        if turns.len() == MAX_ATTEMPT_USAGE_TURNS {
-            return Ok((turns, true));
-        }
         let kind: String = db!(row.get(0));
         let turn_id: String = db!(row.get(1));
         let data: Value = runtime::decode_runtime_json(&db!(row.get::<_, String>(2)))?;
@@ -812,6 +821,30 @@ fn task_attempt_usage_turns(
         {
             cost = UsageCost::Estimate { usd };
         }
+        if state == TurnState::Completed {
+            totals.terminal_turns += 1;
+            if let Some(usage) = &usage {
+                for index in 0..TURN_COUNTERS {
+                    if let Some(value) = turn_counter(usage, index).filter(|value| *value >= 0) {
+                        sums[index] += i128::from(value);
+                        supplied[index] += 1;
+                    }
+                }
+            }
+            match &cost {
+                UsageCost::Estimate { usd: amount } => usd += amount,
+                UsageCost::Provider { amount, unit } if unit.eq_ignore_ascii_case("usd") => {
+                    usd += amount;
+                }
+                _ => totals.unpriced_turns += 1,
+            }
+        } else if state == TurnState::Unknown {
+            totals.unresolved_turns += 1;
+        }
+        if turns.len() == MAX_ATTEMPT_USAGE_TURNS {
+            turns_truncated = true;
+            continue;
+        }
         let outcome = (state == TurnState::Completed).then(|| {
             data["outcome"]
                 .as_str()
@@ -836,7 +869,13 @@ fn task_attempt_usage_turns(
             cost,
         });
     }
-    Ok((turns, false))
+    totals.tokens = counter_totals(&sums, &supplied);
+    totals.usd = (totals.terminal_turns != 0
+        && totals.unpriced_turns == 0
+        && totals.unresolved_turns == 0
+        && usd.is_finite())
+    .then_some(usd);
+    Ok((totals, turns, turns_truncated))
 }
 
 fn task_native_child_turns(
@@ -3886,6 +3925,8 @@ pub(super) mod runtime {
                      UNION SELECT t.id FROM tasks t WHERE t.status='held'
                        AND ({LEGACY_LOCAL_INFRA_KIND}) IS NOT NULL
                        AND json_extract(t.counters,'$.infra_retry.rev') IS NOT t.rev
+                     UNION SELECT t.id FROM tasks t
+                          WHERE t.status='held' AND t.held_reason='children' AND t.plan_pending_id IS NOT NULL
                      UNION SELECT t.id FROM tasks t JOIN task_attempts a ON a.attempt_id=t.current_attempt_id
                           WHERE t.held_reason='children' AND a.role='manager' AND a.status='running'
                      UNION SELECT t.id FROM tasks t JOIN task_attempts a ON a.attempt_id=t.current_attempt_id
@@ -8857,8 +8898,7 @@ const TASK_MANAGER_ELIGIBLE: &str = "
     t.status='held' AND t.held_reason='children' AND t.mode='aggregate'
     AND t.plan_pending_id IS NULL AND COALESCE(json_extract(t.counters,'$.aux_restarts'),0)<3
     AND NOT EXISTS(SELECT 1 FROM task_attempts a WHERE a.attempt_id=t.current_attempt_id
-        AND (a.budget_charge='reserved' OR (a.status<>'stopped'
-          AND (a.status<>'lost' OR a.native_work<>'confirmed_absent'))))
+        AND a.status<>'stopped' AND (a.status<>'lost' OR a.native_work<>'confirmed_absent'))
     AND NOT EXISTS(SELECT 1 FROM task_runtime_intents i WHERE i.task_id=t.id
         AND i.kind IN ('start','stop') AND i.state IN ('sending','unknown'))";
 
@@ -9851,7 +9891,7 @@ fn task_plan_author_drained_on(
             WHERE stop.op_id=?1 AND stop.task_id=?2 AND stop.rev=?3
               AND stop.gen=?4 AND stop.attempt_id=?5 AND stop.kind='stop'
               AND stop.state='confirmed_absent' AND a.role=?6
-              AND a.authorized_rev=stop.rev AND a.status='stopped' AND a.budget_charge<>'reserved'
+              AND a.authorized_rev=stop.rev AND a.status='stopped'
               AND a.native_work IN ('observed','confirmed_absent')
               AND (a.native_work='confirmed_absent' OR EXISTS (
                 SELECT 1 FROM task_runtime_intents settled
@@ -9863,8 +9903,7 @@ fn task_plan_author_drained_on(
                 SELECT 1 FROM task_runtime_intents turn
                 WHERE turn.task_id=stop.task_id AND turn.attempt_id=stop.attempt_id
                   AND turn.gen=stop.gen AND turn.kind IN ('start','resume')
-                  AND (turn.state IN ('sending','unknown')
-                       OR turn.budget_wall_ms IS NOT NULL OR turn.budget_unknown_usd<>0)
+                  AND turn.state IN ('sending','unknown')
               )
         )",
         params![
