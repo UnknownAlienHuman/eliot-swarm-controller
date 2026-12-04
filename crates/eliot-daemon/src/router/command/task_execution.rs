@@ -160,7 +160,7 @@ impl Router {
                         if let Some(task) = task_event_key(&event) {
                             deferred.remove(task);
                             queue.push(task.to_owned());
-                            if terminal_task_event(&event)
+                            if (terminal_task_event(&event) || event.kind == "task.stop_confirmed")
                                 && let Some(parent) = self.inner.store.lock().await
                                     .task_aggregate_parent_for_child(task)?
                             {
@@ -1703,7 +1703,6 @@ impl Router {
         let mut profile =
             if binding.process_profile_id == crate::adhoc::adhoc_profile_name(&binding.harness) {
                 crate::adhoc::adhoc_snapshot(
-                    &self.inner.data_root,
                     &binding.harness,
                     None,
                     None,
@@ -2425,7 +2424,10 @@ impl Router {
         .await??;
         let binding = RouteQualificationBinding {
             target,
-            version: saved.and_then(|record| record.binding.version),
+            version: saved
+                .as_ref()
+                .and_then(|record| record.binding.version.clone()),
+            task_hook_config: saved.and_then(|record| record.binding.task_hook_config),
         };
         let status = self
             .inner
@@ -2534,8 +2536,11 @@ fn task_provider_launch_failure(error: &Error) -> Option<ProviderRestrictionKind
         ErrorCode::ModelUnavailable | ErrorCode::NativeModelUnavailable => {
             ProviderRestrictionKind::ModelRemoved
         }
+        ErrorCode::ModelNotFound if error.origin == Some(FailureOrigin::Provider) => {
+            ProviderRestrictionKind::ModelRemoved
+        }
         ErrorCode::ModelMismatch => ProviderRestrictionKind::ModelMismatch,
-        ErrorCode::ProviderHeld => return None,
+        ErrorCode::ProviderHeld if error.origin != Some(FailureOrigin::Provider) => return None,
         _ if error.origin == Some(FailureOrigin::Provider) => ProviderRestrictionKind::Outage,
         _ => return None,
     })

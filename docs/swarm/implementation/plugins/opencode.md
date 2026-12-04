@@ -23,22 +23,15 @@ SSE and message history readers. A Task Attempt uses Attempt-scoped Swarm
 MCP transport and a retained native scope. Task readiness proves the session identity,
 Workspace, frozen model and native subagent denial before business input.
 
-Native integration profiles use one connection reported by OpenCode in the
-exact catalogue or launch database and environment. `swarm auth login opencode`
-opens a standalone login for the selected daemon. OpenCode saves that login in
-`native-login/opencode/opencode.db` under the daemon data directory. Native-login
-launches use that database with separate config, processes and exact session
-bindings. The adapter uses foreground `serve`. A fresh launch with a nonempty
-frozen `pass_env` requires an environment connection for the selected integration
-and an approved name in its isolated store. The resulting native scope requires
-an approved environment connection again on resume. A fresh native-login profile
-omits `pass_env` and requires a saved connection in the login database.
-Retained sessions use their original database. Existing isolated scopes keep
-their original compatibility rules. A missing connection
-before `serve` holds the Task for credential recovery and explicit resume once
-process exit is proven. An ambiguous selected integration refuses readiness.
-The Console uses the native auth-list metadata, and typed local-provider
-launches use their own approved environment reference.
+OpenCode resolves authentication through its CLI and desktop native login and
+reports provider failures through its native interfaces. Profiles can omit
+`auth_integration`; existing values are label metadata. The adapter uses
+foreground `serve`, per-Agent configuration and exact session bindings.
+Approved provider `pass_env` routes and the separate local-provider route use
+their scoped environments. Retained sessions keep the original database and
+native scope, including `opencode-login-store` sessions. The Console uses
+native auth-list metadata. Qualification of the Owner login path covers model
+discovery, both Runtime scopes and resume from the original database.
 
 Task turn steering, in-place Task revision and credential rotation, per-send
 effort overrides and interactive Task-native approval and form handling are

@@ -3972,9 +3972,18 @@ async fn verify_task_resume_preflight(client: &NativeClient, session_id: &str) -
     }
     if session.turn_count != Some(0) {
         let page = read_backward_page(client, session_id, None).await?;
-        if !latest_native_turn_status_in_events(&page.events, session_id)?.is_some_and(
-            |(_, status)| matches!(status.as_str(), "completed" | "failed" | "cancelled"),
-        ) {
+        let latest = latest_native_turn_status_in_events(&page.events, session_id)?;
+        let terminal = latest.is_some_and(|(turn_id, status)| {
+            matches!(status.as_str(), "completed" | "failed" | "cancelled")
+                    // Muse 1.4.25 can omit a cancelled completion from the
+                    // backward page while retaining it in session/read.
+                    || (status == "inProgress"
+                        && !turn_id.trim().is_empty()
+                        && retained.last_turn.as_ref().is_some_and(|last| {
+                            last.turn_id == turn_id && last.terminal != NativeTurnTerminal::Other
+                        }))
+        });
+        if !terminal {
             return Err(Error::new(
                 ErrorCode::NativeReadback,
                 "Muse Task retained session has no proven terminal turn",

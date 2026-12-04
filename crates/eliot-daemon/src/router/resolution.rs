@@ -23,10 +23,7 @@ use eliot_store::{HistoricalTurn, HistoricalTurnCursor, TurnInactiveProof};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
-/// Stand login refusal that stays unsupported for the whole agent
-/// generation: a copied store has no adopted proxy, so every retained
-/// history read for the generation fails the same stand verification
-/// (Codex `direct_login_refusal`).
+/// Historical refusal preserved for retained observations from older stands.
 const STAND_LOGIN_UNSUPPORTED: &str = "stand_codex_login_unsupported";
 
 /// Authorize, secret-scan, parse, and validate one resolution request: the

@@ -3,9 +3,7 @@ use crate::{
     events::{self, EventConfig, EventHandle, EventStatus, InboxRecord, SteerVerdict, TurnFacts},
     native::{
         HttpOutcome, OpenCodeHttp, OwnedServer, SWARM_MCP_SERVER_NAME, ServerLaunch,
-        login::{
-            IntegrationSelector, database_for_store_root, prepare_login_database, select_store,
-        },
+        login::SessionStore,
         models::{
             MAX_MODEL_ID_BYTES, ReaderContext, run_canonical_models, run_model_metadata, run_models,
         },
@@ -310,10 +308,8 @@ struct AgentSession {
 }
 
 /// A start request that passed admission: decoded params plus the validated
-/// frozen profile, workspace, child environment, selected native auth
-/// integration (cloud path) or typed local provider, and
-/// redaction secrets. Exactly one of `auth_selector` and `local_provider`
-/// is set: local providers use environment-backed authentication.
+/// frozen profile, workspace, child environment, optional local provider,
+/// and redaction secrets.
 struct ParsedStart {
     /// Frozen per-launch native permission policy for a Goal auditor.
     goal_audit_read_only: bool,
@@ -355,7 +351,6 @@ struct ParsedStart {
     workspace: PathBuf,
     program: OsString,
     environment: Vec<(OsString, OsString)>,
-    auth_selector: Option<IntegrationSelector>,
     local_provider: Option<LocalProvider>,
     secrets: Vec<String>,
     credential: String,
@@ -1024,14 +1019,16 @@ impl OpenCodePlugin {
         let until = Instant::now() + RPC_TIMEOUT;
         let config_home = base.join("config");
         let data_home = base.join("data");
-        let auth = if fragment.is_some() || profile.get("auth_integration").is_some() {
-            start_auth_selector(profile, fragment.is_some())?
+        let store = if fragment.is_some() {
+            SessionStore::Isolated
         } else {
-            None
+            SessionStore::fresh(profile.get("pass_env"))
         };
-        let xdg = if auth.is_some() || fragment.is_some() {
+        let scoped = fragment.is_some() || model.is_some() || store == SessionStore::Environment;
+        let data_home = store.data_home(&data_home);
+        if scoped {
             let config_dir = config_home.join("opencode");
-            for dir in [&config_dir, &data_home] {
+            for dir in std::iter::once(config_dir.as_path()).chain(data_home) {
                 std::fs::create_dir_all(dir).map_err(|_| {
                     Error::new(
                         ErrorCode::NativeSpawn,
@@ -1049,40 +1046,23 @@ impl OpenCodePlugin {
                     "OpenCode model reader could not write its provider config",
                 )
             })?;
-            Some((config_home.as_path(), data_home.as_path()))
-        } else {
-            None
-        };
-        let login_database = database_for_store_root(Path::new(&initialized.store_root))?;
-        let mut context = ReaderContext {
+        }
+        let context = ReaderContext {
             workspace,
             environment: &environment,
-            xdg,
+            config_home: scoped.then_some(config_home.as_path()),
+            data_home,
             database: None,
             local_provider: fragment.is_some(),
         };
-        if let Some(selector) = auth.as_ref() {
-            let store = select_store(
-                program,
-                selector,
-                context,
-                &login_database,
-                None,
-                profile.get("pass_env"),
-                until,
-            )
-            .await?;
-            context.database = store.database(&login_database);
-        } else if fragment.is_none() {
-            prepare_login_database(&login_database)?;
-            context.database = Some(&login_database);
-        }
         let models: Vec<Value> = match params.part {
             ModelListPart::Models => {
-                let ids = if xdg.is_some() {
-                    run_models(program, until, &context).await?
-                } else {
+                // OpenCode's `models` waits for native providers to load. The
+                // standalone model.list API may answer with a cold snapshot.
+                let ids = if store == SessionStore::Native {
                     run_canonical_models(program, until, &context).await?
+                } else {
+                    run_models(program, until, &context).await?
                 };
                 ids.into_iter()
                     .map(|id| json!({"id": id, "default": false}))
@@ -1096,11 +1076,7 @@ impl OpenCodePlugin {
                 })
                 .collect(),
         };
-        let provenance = if xdg.is_some() {
-            "preview"
-        } else {
-            "canonical"
-        };
+        let provenance = if scoped { "preview" } else { "canonical" };
         Ok(json!({"models": models, "default": Value::Null, "provenance": provenance}))
     }
 
@@ -1282,7 +1258,6 @@ impl OpenCodePlugin {
         // without a model fails closed instead of falling back to the native
         // default.
         let local_provider = start_local_provider(profile)?;
-        let auth_selector = start_auth_selector(profile, local_provider.is_some())?;
         let (workspace, program) = start_paths(profile, params)?;
         let TargetEnvironment {
             variables: environment,
@@ -1351,7 +1326,6 @@ impl OpenCodePlugin {
             workspace,
             program,
             environment,
-            auth_selector,
             local_provider,
             secrets,
             credential: initialized.credential.clone(),
@@ -1444,7 +1418,6 @@ impl OpenCodePlugin {
                     .map(|resume| resume.native_scope.clone()),
                 environment: parsed.environment.clone(),
                 model: parsed.requested_model.clone(),
-                auth: parsed.auth_selector.clone(),
                 local_provider: parsed.local_provider.clone(),
                 owner_rules: if parsed.goal_audit_read_only {
                     None
@@ -4137,37 +4110,6 @@ impl OpenCodePlugin {
         )
         .await
     }
-}
-
-/// The frozen, nonsecret integration ID or name. OpenCode resolves the
-/// selected connection in its launch store and process environment.
-fn start_auth_selector(
-    profile: &serde_json::Map<String, Value>,
-    is_fragment: bool,
-) -> Result<Option<IntegrationSelector>> {
-    let raw = profile
-        .get("auth_integration")
-        .and_then(Value::as_str)
-        .filter(|value| !value.trim().is_empty());
-    if is_fragment {
-        if raw.is_some() {
-            return Err(Error::new(
-                ErrorCode::ProfileError,
-                "OpenCode local provider profiles cannot name an auth_integration",
-            ));
-        }
-        return Ok(None);
-    }
-    let Some(raw) = raw else {
-        if let Some(migration) = retained_eliot_local_migration(profile) {
-            return Err(migration);
-        }
-        return Err(Error::new(
-            ErrorCode::ProfileError,
-            "OpenCode profile requires an explicit auth_integration selector",
-        ));
-    };
-    IntegrationSelector::new(raw).map(Some)
 }
 
 /// Older local-provider snapshots need a new profile before they can run.
