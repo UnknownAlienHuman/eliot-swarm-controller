@@ -2040,9 +2040,13 @@ impl Router {
             .route_qualification(&route_id)?;
         let deadline = std::time::Instant::now() + crate::adhoc::DISCOVERY_BUDGET;
         let router = self.clone();
+        let needs_owner = crate::adhoc::uses_qualified_executable(&route.harness);
+        let executable = saved
+            .as_ref()
+            .and_then(|record| record.binding.target.executable.clone());
         let route = route.clone();
         let target = crate::adhoc::blocking_discovery(deadline, move || {
-            router.route_qualification_target(&route, deadline)
+            router.route_qualification_target(&route, executable.as_ref(), deadline)
         })
         .await??;
         let binding = RouteQualificationBinding {
@@ -2055,6 +2059,19 @@ impl Router {
             .lock()
             .await
             .check_route_qualification(&binding)?;
+        if needs_owner
+            && (status != RouteQualificationStatus::Qualified
+                || binding
+                    .target
+                    .executable
+                    .as_ref()
+                    .is_none_or(|executable| executable.sha256.is_none()))
+        {
+            return Err(Error::new(
+                ErrorCode::ProfileError,
+                "the Task route requires an explicit Owner `swarm routes qualify`",
+            ));
+        }
         if status == RouteQualificationStatus::Stale && requalify_stale {
             let request = RouteQualifyRequest {
                 id: operation_id(),
@@ -2062,7 +2079,7 @@ impl Router {
             };
             // The claim transaction owns Task blocker notices, including refusals
             // that were already recorded by the route doctor.
-            return Ok(self.requalify_route(&request, None).await?.binding);
+            return Ok(self.requalify_route(&request, None, false).await?.binding);
         }
         Ok(binding)
     }

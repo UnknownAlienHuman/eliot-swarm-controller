@@ -5149,6 +5149,15 @@ why = "Verify the selected Antigravity executable and its negotiated ACP capabil
 src = "checked"
 
 [[entry]]
+path = "plugins/antigravity/src/install/provenance.rs"
+fate = "keep"
+stage = 12
+target = "plugins/antigravity.md"
+take = "Keep current-release verification at the Owner qualification boundary."
+why = "Compare the executable selected by an Owner qualification with Google's verified Linux release archive."
+src = "checked"
+
+[[entry]]
 path = "plugins/antigravity/src/instructions.rs"
 fate = "keep"
 stage = 12

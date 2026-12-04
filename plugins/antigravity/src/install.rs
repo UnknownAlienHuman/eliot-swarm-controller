@@ -6,8 +6,8 @@ use eliot_core as core;
 use eliot_core::ErrorCode;
 use eliot_core::api::{RouteExecutableIdentity, TaskRouteCapability};
 use eliot_plugin::install::{
-    InstallDiscovery, InstallIdentity, InstallStrategy, find_on_path, is_script_wrapper,
-    local_roots,
+    InstallDiscovery, InstallIdentity, InstallStrategy, cli_identity_matches, find_on_path,
+    is_script_wrapper, linux_file_revision, local_roots,
 };
 use std::{
     future::Future,
@@ -18,8 +18,33 @@ use std::{
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-/// Required CLI file stem: only `agy` implements the native ACP/model CLI.
-pub const CLI_STEM: &str = "agy";
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod provenance;
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+const CLI_FILE_IDENTITY: InstallIdentity = InstallIdentity {
+    matches_file: None,
+    qualify_file: Some(provenance::verify_latest_linux_cli),
+    refusal: "Antigravity on Linux x64 requires an Owner route qualification",
+};
+
+#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+const CLI_FILE_IDENTITY: InstallIdentity = InstallIdentity {
+    matches_file: Some(matches_cli_image),
+    qualify_file: None,
+    refusal: "executable did not establish Antigravity CLI identity and version",
+};
+
+/// Public command for the native ACP/model CLI.
+const CLI_STEM: &str = "agy";
+
+pub(crate) fn matches_cli_name(cmd: &str) -> bool {
+    cli_identity_matches(cmd, CLI_STEM)
+        // Linux bundles may expose the original archive entry as the canonical path.
+        || (cfg!(all(target_os = "linux", target_arch = "x86_64"))
+            && Path::new(cmd).is_absolute()
+            && Path::new(cmd).file_name().is_some_and(|name| name == "antigravity"))
+}
 
 /// Local-roots-relative IDE subpath, named for guidance only when no CLI is
 /// found. The IDE is never returned, executed or version-probed.
@@ -181,6 +206,7 @@ fn route_executable_matches(executable: &RouteExecutableIdentity) -> bool {
         && metadata.is_file()
         && metadata.len() == executable.size
         && (modified.as_secs(), modified.subsec_nanos()) == executable.modified
+        && linux_file_revision(&metadata) == executable.linux_file_revision
 }
 
 fn task_route_probe_error() -> core::Error {
@@ -197,11 +223,8 @@ pub fn discovery() -> InstallDiscovery {
         model_hold_revision: None,
         exe_stems: &["agy"],
         strategy: InstallStrategy::FirstExisting,
-        cli_identity: Some(CLI_STEM),
-        version_identity: Some(InstallIdentity {
-            matches_file: matches_cli_image,
-            refusal: "executable did not establish Antigravity CLI identity and version",
-        }),
+        cli_identity: Some(matches_cli_name),
+        version_identity: Some(CLI_FILE_IDENTITY),
         allow_script_wrapper: false,
         ide_hint_subpath: Some(IDE_HINT_SUBPATH),
         timeout_label: None,
@@ -214,12 +237,14 @@ pub fn discovery() -> InstallDiscovery {
     }
 }
 
+#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
 fn matches_cli_image(program: &Path, deadline: Instant) -> bool {
     verify_cli_image(program, deadline).is_some()
 }
 
 /// Verify the installed console image without running it. Some Windows vendor
 /// builds omit the Go module record, so authenticate the publisher there.
+#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
 fn verify_cli_image(program: &Path, deadline: Instant) -> Option<()> {
     use object::{BinaryFormat, Object, ObjectSection, ReadRef, SectionFlags, read::ReadCache};
     let file = std::fs::File::open(program).ok()?;
@@ -290,6 +315,7 @@ fn is_windows_console<'data>(image: &object::File<'data, impl object::ReadRef<'d
     subsystem == object::pe::IMAGE_SUBSYSTEM_WINDOWS_CUI
 }
 
+#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
 fn matches_main_module(module: &[u8]) -> bool {
     // Go's cmd/go/internal/modload frames the tab-separated module records.
     let Some(module) = module
@@ -307,6 +333,7 @@ fn matches_main_module(module: &[u8]) -> bool {
     })
 }
 
+#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
 fn take_go_build_string(input: &[u8]) -> Option<(&[u8], &[u8])> {
     let mut len = 0;
     // The caller caps the whole buffer to 1 MiB, so four base-128 bytes suffice.
