@@ -8864,10 +8864,12 @@ impl Store {
             let core::api::TaskResult::Report { payload_digest, .. } = &result else {
                 return Err(Error::new(ErrorCode::SourceIntegrity, "Aggregate review requires a frozen report"));
             };
-            analysis::record_review_assignment_tx(tx, &scope, &core::api::TaskVerdictSubject::Report {
+            let result_ref = core::api::TaskVerdictSubject::Report {
                 task_id: scope.task.clone(), rev: scope.rev, r#gen: scope.r#gen,
                 payload_digest: payload_digest.clone(),
-            }, now)?;
+            };
+            let snapshot_id = super::tasks::retain_task_aggregate_report_tx(tx, &result, now)?;
+            analysis::record_review_assignment_tx(tx, &scope, &result_ref, now)?;
             if choice.independence == core::RouteIndependence::SameModel {
                 super::coordination::sync_owner_wait_tx(
                     tx,
@@ -8883,7 +8885,7 @@ impl Store {
             }
             events.push(insert_daemon_event(
                 tx, now, "task.aggregate_review_admitted", "task", None, None,
-                json!({"task_id":scope.task,"scope":scope,"independence":choice.independence,"result":result}),
+                json!({"task_id":scope.task,"scope":scope,"independence":choice.independence,"result_ref":result_ref,"snapshot_id":snapshot_id}),
             )?);
             Ok(events)
         })

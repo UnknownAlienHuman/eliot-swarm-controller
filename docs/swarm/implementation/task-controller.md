@@ -92,6 +92,8 @@ Manager передаёт task.plan: полный следующий набор �
 
 Принятый plan сохраняет автора для исключения из reviewer assignment. После принятого плана родитель ждёт в held(children); all-done для непустого актуального набора создаёт aggregate report и независимое review. Reject возвращает конкретные замечания следующему bounded manager Attempt; analyst split остаётся способом восстановления, а не обязательным входом обычного планирования. Канонические поля, приём плана, fencing и отказы manager — [automata.md](automata.md#план-менеджера).
 
+The Store freezes the aggregate report with reviewer admission. The admission event carries the Task revision, generation, report digest and the ID of the retained report snapshot. The snapshot remains available after a later plan changes the current Task result. The reviewer reads the matching current report from the Store and verifies its digest.
+
 ## Ход работы
 
 - План. Менеджер пишет task.md с проверяемыми критериями (команда проверки или чеклист для ревьюера), областью записи (glob путей) и видом результата. Исходный запрос владельца хранится в задаче рядом с критериями: если менеджер ошибся при нарезке, финальная проверка сравнивает с запросом, а не только с придуманными критериями. Задача без команды проверки идёт через ревью. Если область непонятна, сначала разведка только на чтение. Запись вне области отзывает допуск. В NP-Bench на детерминированных сценариях с заранее заданными областями было 9 чистых интеграций из 9 против 1 из 9 (ADA AUT-H19); гарантии для произвольного проекта это не даёт, а выводить области автоматически мы не умеем.

@@ -4063,6 +4063,56 @@ fn task_result_scope(result: &TaskResult) -> (&str, i64, i64) {
     }
 }
 
+/// Keep the exact admission evidence even when a later plan replaces the
+/// Task's current result. A reviewer retry shares this immutable receipt.
+pub(super) fn retain_task_aggregate_report_tx(
+    tx: &Transaction<'_>,
+    result: &TaskResult,
+    now: i64,
+) -> Result<String> {
+    const METHOD: &str = "task.aggregate.report";
+    let TaskResult::Report {
+        scope: TaskReportScope::Aggregate { task, rev, r#gen },
+        payload_digest,
+        ..
+    } = result
+    else {
+        return Err(Error::new(
+            ErrorCode::SourceIntegrity,
+            "Aggregate report snapshot has the wrong result scope",
+        ));
+    };
+    let id = format!("{task}/aggregate-report/{rev}/{gen}/{payload_digest}");
+    let digest = canonical::digest_serializable(result)?;
+    let retained = db!(tx
+        .query_row(
+            "SELECT digest FROM task_admissions WHERE id=?1 AND task_id=?2 AND method=?3",
+            params![id, task, METHOD],
+            |row| row.get::<_, Vec<u8>>(0),
+        )
+        .optional());
+    match retained {
+        Some(retained) if retained == digest => {}
+        Some(_) => {
+            return Err(Error::new(
+                ErrorCode::SourceIntegrity,
+                "Aggregate report snapshot changed",
+            ));
+        }
+        None => insert_task_admission_tx(
+            tx,
+            &id,
+            "task-scheduler",
+            METHOD,
+            &digest,
+            task,
+            result,
+            now,
+        )?,
+    }
+    Ok(id)
+}
+
 /// Persist only the immutable report result. The caller owns the state
 /// transition and reviewer assignment in the surrounding transaction.
 pub(super) fn store_task_aggregate_report_tx(
