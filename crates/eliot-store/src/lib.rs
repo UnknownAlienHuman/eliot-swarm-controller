@@ -92,7 +92,9 @@ pub use config_overlay::AgentConfig;
 pub use context::{
     ContextDispatch, SendInput, TurnInsertionEvidence, observe_context_digest_warnings,
 };
-pub use coordination::{MailSendOutcome, MailSendResult, NoticeClaim};
+pub use coordination::{
+    GroupedVarSet, MailSendOutcome, MailSendResult, NoticeClaim, VarSetAudit, VarSetGroupOutcome,
+};
 pub use digests::{
     DigestRegisterOutcome, DigestRow, DigestTurn, PendingDigestRows, SkippedDigestRow,
     child_run_digest_id,
@@ -6765,7 +6767,7 @@ fn write_command_state(
     switch::refresh_disposal_parent_tx(tx, id, state, now)
 }
 
-fn owner_submission_event_tx(
+pub(crate) fn owner_submission_event_tx(
     tx: &Transaction<'_>,
     method: &str,
     mutation_id: Option<&str>,

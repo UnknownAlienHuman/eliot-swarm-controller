@@ -842,7 +842,7 @@ macro_rules! swarm_methods {
                 true, [Owner, Agent], false, 30, direct mail_ack(request, principal),
                 "Acknowledge 1..100 exact delivery ids in your mailbox.", {"id":$crate::api::discovery::EXAMPLE_ID,"deliveries":["previous-write/a1"]};
             VarSet: "var.set", $crate::api::VarSetRequest => $crate::api::VarSetResponse,
-                true, [Owner, Agent], false, 30, direct var_set(request, principal),
+                true, [Owner, Agent], false, 30, direct var_set(request, principal, owner_process),
                 "Set a shared variable, optionally using compare-and-swap.", {"id":$crate::api::discovery::EXAMPLE_ID,"key":"progress","value":"working","expect_version":0};
             VarGet: "var.get", $crate::api::VarGetRequest => $crate::api::VarGetResponse,
                 false, [Owner, Agent], false, 30, direct var_get(request, principal),
