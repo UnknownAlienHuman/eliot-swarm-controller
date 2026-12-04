@@ -1576,7 +1576,10 @@ A direct Owner CLI or Fluent launch with a compatible registered Git Project
 Goal returns the admitted Task receipt, including its `task_id`. Read and
 control it with `swarm task` or open its Fluent Task detail. The
 `command.submit` launch opts into this response with `args.task_intake` and
-returns the retained receipt in `outcome.task`.
+returns the retained receipt in `outcome.task`. The same Owner opt-in on
+`launch.enqueue` admits the Goal to the Task scheduler and returns an admitted
+intent with `task_id`. `launch.intent.get` recovers that receipt by the original
+launch ID. Previously queued Agent launches retain their exact command receipts.
 
 `swarm launch --queue` calls `launch.enqueue` with a mutation ID and ordinary launch
 arguments. `args.goal`, when present, is a partial Goal object. The Owner may

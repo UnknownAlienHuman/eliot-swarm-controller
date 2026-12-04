@@ -59,9 +59,15 @@ evidence comes from publication readback. Workspace retirement uses verified
 Attempt exit. Finish legacy Agent work with its existing completion and custody
 path before cutover. The durable folder fence preserves prior admissions.
 
-An Owner's direct CLI or Fluent launch with a managed Git Goal can admit a Task
-in its registered Project when the workflow preserves the Goal's constraints.
-The required workflow check must match the Goal check.
+An Owner's direct or queued CLI or Fluent launch with a managed Git Goal can
+admit a Task in its registered Project when the workflow preserves the Goal's
+constraints. The required workflow check must match the Goal check. A queued
+Goal waits in the Task scheduler, and the original launch intent reads back the
+admitted Task id. Previously queued Agent launches keep their original receipts.
+A launch that inherits its Goal from Project policy uses the Agent path with
+that check when Task admission cannot preserve the requested route, named
+worktree, or check. An explicit launch Goal requires a compatible Task mapping
+in a registered Git Project.
 
 ### Запуск Task
 

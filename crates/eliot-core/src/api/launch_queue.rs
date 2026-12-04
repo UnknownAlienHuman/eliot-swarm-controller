@@ -65,6 +65,9 @@ pub struct LaunchIntentView {
     pub project: String,
     pub state: LaunchIntentState,
     pub command_id: Option<String>,
+    /// The durable Task admission when its scheduler owns the launch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<String>,
     pub reason: Option<LaunchWaitReason>,
 }
 
