@@ -487,7 +487,7 @@ pub(crate) enum SettingsCommand {
 
 #[derive(Args)]
 pub(crate) struct McpArgs {
-    /// Serve StreamableHTTP on 127.0.0.1 instead of stdio.
+    /// Serve the supervised Access-protected StreamableHTTP origin on 127.0.0.1.
     #[arg(long)]
     pub(crate) http: bool,
     /// Require a complete inherited Agent identity for stdio calls; never use Owner or Run.
@@ -499,9 +499,6 @@ pub(crate) struct McpArgs {
     /// Loopback port for --http; 0 selects an ephemeral port (actual address is printed in the ready frame).
     #[arg(long, default_value_t = 0)]
     pub(crate) port: u16,
-    /// Public https tunnel URL (path /mcp) widening the --http Host/Origin checks; required with --managed-child.
-    #[arg(long, value_name = "URL")]
-    pub(crate) public_url: Option<String>,
     /// Managed-child lifecycle: also exit cleanly when stdin reaches EOF.
     #[arg(long, hide = true)]
     pub(crate) managed_child: bool,

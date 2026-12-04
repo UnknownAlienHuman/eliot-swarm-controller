@@ -66,7 +66,7 @@ fn edit_distance(left: &str, right: &str) -> usize {
 fn visible(method: &Method, principal: &Principal) -> bool {
     matches!(
         principal,
-        Principal::Owner | Principal::Agent { .. } | Principal::RemoteManager(_)
+        Principal::Owner | Principal::Agent { .. } | Principal::RemoteAccess(_)
     ) && super::auth::authorize_rpc_method(principal, method.name, Some(method)).is_ok()
 }
 
@@ -150,11 +150,6 @@ impl Router {
                 principal:"owner".to_owned(), agent_id:None, generation:None,
                 allowed_scopes:vec!["global".to_owned(), "project:<name>".to_owned(), "mailbox:<agent>".to_owned()],
                 limits:"Owner authority; native actions still require the target generation's advertised capabilities.".to_owned(),
-            }),
-            Principal::RemoteManager(grant) => Ok(IdentityResponse {
-                principal: "remote_manager".to_owned(), agent_id: None, generation: None,
-                allowed_scopes: vec![format!("project:{}", grant.project)],
-                limits: format!("Grant {} revision {}. Agent control requires the current assignment.", grant.instance, grant.revision),
             }),
             Principal::Agent { id, generation } => {
                 let agent = self.inner.store.lock().await.get_agent(id)?

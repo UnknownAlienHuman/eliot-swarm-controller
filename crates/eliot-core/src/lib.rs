@@ -109,7 +109,7 @@ pub use presentation::{
     origin_words, parse_elapsed_duration, parse_rfc3339_epoch_nanos, parse_rfc3339_timestamp_ms,
     reason_message, reason_words, swarm_note, swarm_note_with_trusted_review_labels,
 };
-pub use remote_call::{RemoteCallContext, RemoteIdentity, RemoteManagerGrant};
+pub use remote_call::{RemoteAccessGrant, RemoteCallContext, RemoteIdentity, RemoteManagerGrant};
 pub use restart::{
     CONTINUE_FROM_STOP_ARG, RESTART_PRINCIPAL, UPDATE_STOP_PREPARATION_ARG, UPDATE_STOP_RESUME_ARG,
     format_restart_interrupted_turn_note_body,

@@ -1534,20 +1534,8 @@ fn validate_parsed(config: &FileConfig, source: &str) -> core::Result<()> {
     config.automation.clone().validate(source)?;
     config.daemon.clone().validate()?;
     config.mail.clone().validate()?;
-    if let Some(cloud) = &config.cloud_mcp {
-        let executable = std::env::current_exe().map_err(|_| {
-            core::Error::new(ErrorCode::PlatformIo, "cannot locate the daemon executable")
-        })?;
-        let settings = crate::cloud_mcp::CloudMcpConfig {
-            http_mcp_executable: executable,
-            cloudflared_executable: cloud.cloudflared_executable.clone(),
-            tunnel_id: cloud.tunnel_id.clone(),
-            credentials_file: cloud.credentials_file.clone(),
-            hostname: cloud.hostname.clone(),
-            access_team_name: cloud.access_team_name.clone(),
-            access_audience_tag: cloud.access_audience_tag.clone(),
-        };
-        crate::cloud_mcp::validate_config(&settings)?;
+    if let Some(cloud) = config.cloud_mcp.as_ref().filter(|cloud| cloud.enabled) {
+        cloud.supervisor_config()?;
     }
     Ok(())
 }

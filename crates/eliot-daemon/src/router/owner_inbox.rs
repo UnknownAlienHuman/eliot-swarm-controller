@@ -345,7 +345,7 @@ impl Router {
                 .await
                 .map(RpcReply::into_value),
             "task.get" => self
-                .task_get(RpcParams::new(params))
+                .task_get(RpcParams::new(params), principal)
                 .await
                 .map(RpcReply::into_value),
             "task.gate.get" => self

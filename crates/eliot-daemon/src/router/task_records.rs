@@ -80,8 +80,24 @@ impl Router {
         &self,
         params: RpcParams<'_, TaskCreateRequest>,
         principal: &Principal,
+        context: SubmissionContext<'_>,
     ) -> Result<RpcReply<TaskMutationResponse>> {
         let request = params.decode()?;
+        let remote = if let Principal::RemoteAccess(grant) = principal {
+            let remote = context
+                .remote
+                .filter(|remote| grant.matches_identity(&remote.identity))
+                .filter(|_| grant.allows_project(&request.definition.project_id))
+                .ok_or_else(|| {
+                    Error::new(
+                        ErrorCode::NotAllowed,
+                        "Task is outside the remote project Grant",
+                    )
+                })?;
+            Some((remote, grant.revision))
+        } else {
+            None
+        };
         let scope_admission = self.task_scope_admission(&request.definition).await;
         let policy = self.secret_policy_snapshot();
         let mut store = self.inner.store.lock().await;
@@ -89,15 +105,24 @@ impl Router {
         // Keep the Store guard through admission so a workflow edit cannot
         // move the head between the policy read and the Task commit.
         let workflow = store.current_workflow_policy();
-        let change = crate::rpc_latency::measure_admission(|| {
-            store.create_task(
+        let change = crate::rpc_latency::measure_admission(|| match remote {
+            Some((remote, revision)) => store.create_remote_task(
+                remote,
+                revision,
+                &request,
+                workflow,
+                scope_admission,
+                &policy,
+                now_ms(),
+            ),
+            None => store.create_task(
                 &principal_name(principal),
                 &request,
                 workflow,
                 scope_admission,
                 &policy,
                 now_ms(),
-            )
+            ),
         })?;
         self.flush_task_controls(&mut store)?;
         crate::rpc_latency::record_owner_ack();
@@ -624,15 +649,27 @@ impl Router {
     pub(super) async fn task_list(
         &self,
         params: RpcParams<'_, TaskListRequest>,
+        principal: &Principal,
     ) -> Result<RpcReply<TaskListResponse>> {
         let request = params.decode()?;
+        if let Principal::RemoteAccess(grant) = principal
+            && request
+                .project_id
+                .as_deref()
+                .is_some_and(|project| !grant.allows_project(project))
+        {
+            return Err(Error::new(
+                ErrorCode::NotAllowed,
+                "project is outside the remote Grant",
+            ));
+        }
         let policy = self.secret_policy_snapshot();
-        let page = self
-            .inner
-            .store
-            .lock()
-            .await
-            .list_tasks(&request, &policy)?;
+        let store = self.inner.store.lock().await;
+        let page = if let Principal::RemoteAccess(grant) = principal {
+            store.list_tasks_scoped(&request, &policy, Some(&grant.projects))?
+        } else {
+            store.list_tasks(&request, &policy)?
+        };
         task_reply(page)
     }
 
@@ -652,13 +689,28 @@ impl Router {
     pub(super) async fn task_get(
         &self,
         params: RpcParams<'_, TaskGetRequest>,
+        principal: &Principal,
     ) -> Result<RpcReply<TaskGetResponse>> {
         let request = params.decode()?;
         request.validate()?;
         let policy = self.secret_policy_snapshot();
         let (mut task, definition, attempt, claim_blocker, result, detail) = {
             let store = self.inner.store.lock().await;
-            let (task, definition) = store.task_definition(&request.task_id)?;
+            let (task, definition) = match store.task_definition(&request.task_id) {
+                Ok(task) => task,
+                Err(error)
+                    if error.code == ErrorCode::NotFound
+                        && matches!(principal, Principal::RemoteAccess(_)) =>
+                {
+                    return Err(Error::new(ErrorCode::NotAllowed, "Task is unavailable"));
+                }
+                Err(error) => return Err(error),
+            };
+            if let Principal::RemoteAccess(grant) = principal
+                && !grant.allows_project(&task.project_id)
+            {
+                return Err(Error::new(ErrorCode::NotAllowed, "Task is unavailable"));
+            }
             let (attempt, claim_blocker) = store.task_execution_projection(&request.task_id)?;
             let result = if request.section == "result" {
                 store.task_result(&request.task_id)?
