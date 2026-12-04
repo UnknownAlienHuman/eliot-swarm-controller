@@ -778,6 +778,25 @@ pub(super) fn folder_task_create_receipt_on(
 }
 
 impl Store {
+    /// Clear display/control pointers left by completed Tasks with settled reviewers.
+    /// Verdict receipts and exact Attempt and custody records retain their identities.
+    pub fn retire_completed_review_assignments(&mut self) -> Result<()> {
+        self.task_write(|tx| {
+            db!(tx.execute(
+                "UPDATE tasks AS t SET current_attempt_id=NULL
+                 WHERE t.status='done' AND t.current_attempt_id IS NOT NULL
+                   AND EXISTS (SELECT 1 FROM task_attempts a
+                     JOIN task_attempt_custody c ON c.task_id=a.task_id AND c.gen=a.gen AND c.attempt_id=a.attempt_id
+                     WHERE a.task_id=t.id AND a.gen=t.gen AND a.attempt_id=t.current_attempt_id
+                       AND a.role='reviewer' AND a.status='stopped' AND c.stop_proof_json IS NOT NULL)
+                   AND NOT EXISTS (SELECT 1 FROM task_runtime_intents i
+                     WHERE i.attempt_id=t.current_attempt_id AND i.state IN ('planned','sending','unknown'))",
+                [],
+            ));
+            Ok(())
+        })
+    }
+
     pub fn release_expired_integration_review_reservations(
         &mut self,
         now: i64,
@@ -2294,6 +2313,11 @@ fn task_owner_wait(reason: &str) -> eliot_core::api::OwnerWait {
             "Wait for the claim decision before assigning the executor.",
             Some("Review the proposed Task claim."),
         ),
+        "claim_gate_approval" => (
+            reason,
+            "The edited Task waits for approval of its exact revision before the retained Attempt can start.",
+            Some("Read the current Task Gate and approve or reject it."),
+        ),
         "claim_gate_approved" => (
             reason,
             "Swarm will recheck the approved route, dependencies, writer scope and capacity before claiming.",
@@ -2303,6 +2327,18 @@ fn task_owner_wait(reason: &str) -> eliot_core::api::OwnerWait {
             reason,
             "Swarm will wait for a changed claim basis or a Task edit.",
             None,
+        ),
+        "retained_claim_gate_approved" => (
+            reason,
+            "The exact edited revision is approved; Swarm will dispatch the retained Attempt.",
+            None,
+        ),
+        "retained_claim_gate_rejected" => (
+            reason,
+            "The retained Attempt will not start; edit the Task to request a new Gate or wait for its original claim deadline.",
+            Some(
+                "Edit the Task to reopen approval, or let the original claim deadline expire safely.",
+            ),
         ),
         "replacement_gate_rejected" => (
             reason,
@@ -3137,6 +3173,11 @@ pub(super) fn apply_task_execution_state_tx(
     let current_attempt = state
         .current_attempt
         .as_ref()
+        .filter(|attempt| {
+            !(state.status == TaskStatus::Done
+                && attempt.role == eliot_core::AttemptRole::Reviewer
+                && attempt.status == eliot_core::AttemptStatus::Stopped)
+        })
         .map(|attempt| attempt.id.as_str());
     let changed = db!(tx.execute(
         "UPDATE tasks SET status=?2,gen=?3,
@@ -4143,7 +4184,6 @@ pub(super) fn record_report_gate_tx(
     tx: &Transaction<'_>,
     scope: &eliot_core::CommandScope,
     digest: &str,
-    workflow_rev: i64,
 ) -> Result<()> {
     let gate = json!({
         "id": ulid::Ulid::generate().to_string(),
@@ -4152,10 +4192,10 @@ pub(super) fn record_report_gate_tx(
         "rev": scope.rev,
         "gen": scope.r#gen,
         "subject": {"kind":"report","task_id":scope.task,"rev":scope.rev,"gen":scope.r#gen,"payload_digest":digest},
-        "workflow_rev": workflow_rev,
     });
     db!(tx.execute(
-        "UPDATE tasks SET gate_wait=json_set(?4,'$.policy_rev',policy_rev),prev_status='running'
+        "UPDATE tasks SET gate_wait=json_set(?4,'$.policy_rev',policy_rev,
+            '$.workflow_rev',COALESCE(workflow_rev,creation_workflow_rev)),prev_status='running'
          WHERE id=?1 AND rev=?2 AND gen=?3",
         params![scope.task, scope.rev, scope.r#gen, encode_json(&gate)?],
     ));

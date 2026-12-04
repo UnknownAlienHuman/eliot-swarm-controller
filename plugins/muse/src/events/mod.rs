@@ -2922,10 +2922,18 @@ impl EventProcessor {
             if !self.gap_reported {
                 self.record_coverage_gap(
                     "Muse frame names the retained unknown turn; it stays unknown for Owner resolution",
-                    &["session", "turn", "message", "tool", "request"],
+                    &["turn", "message", "tool", "request"],
                 )
                 .await?;
             }
+            return Ok(());
+        }
+        if is_owned_subagent_presentation(&method, &params, self.status.session_id.as_deref()) {
+            // Muse emits subagent transcript items in the parent's retained
+            // session. Their turnId can name an earlier parent turn when a
+            // late child notification arrives; the workflow item owns child
+            // lifecycle and attribution, so these presentation frames must
+            // not be rebound to the currently active parent turn.
             return Ok(());
         }
         if is_workflow_item_frame(&method, &params) {
@@ -5182,6 +5190,47 @@ impl EventProcessor {
         };
         (source, &mut self.messages)
     }
+}
+
+/// Return true only for a well-formed subagent transcript item from this
+/// exact owned session. Workflow items carry the authoritative child
+/// lifecycle; this secondary presentation view is safe to ignore even when
+/// its parent turn has already ended.
+fn is_owned_subagent_presentation(
+    method: &str,
+    params: &Value,
+    owned_session_id: Option<&str>,
+) -> bool {
+    if !matches!(method, "item/started" | "item/updated" | "item/completed")
+        || params.pointer("/item/kind").and_then(Value::as_str) != Some("subagent")
+    {
+        return false;
+    }
+    let Some(owned_session_id) = owned_session_id else {
+        return false;
+    };
+    let Ok(NativeItemStartedNotification {
+        session_id, item, ..
+    }) = serde_json::from_value(params.clone())
+    else {
+        return false;
+    };
+    session_id == owned_session_id
+        && !item.item_id.trim().is_empty()
+        && item.revision > 0
+        && !item.status.trim().is_empty()
+        && item
+            .turn_id
+            .as_deref()
+            .is_some_and(|turn_id| !turn_id.trim().is_empty())
+        && params
+            .pointer("/item/subagentId")
+            .and_then(Value::as_str)
+            .is_some_and(|value| !value.trim().is_empty())
+        && params
+            .pointer("/item/workflowRunId")
+            .and_then(Value::as_str)
+            .is_some_and(|value| !value.trim().is_empty())
 }
 
 async fn run(

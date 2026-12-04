@@ -283,6 +283,7 @@ struct TaskDetectorReadbackParams {
 }
 
 struct Initialized {
+    protocol: eliot_plugin::protocol::PluginProtocolVersion,
     credential: String,
     instance_dir: String,
     journal_root: Option<PathBuf>,
@@ -1965,23 +1966,24 @@ impl CodexPlugin {
                 "readback is not bound to this Runtime start",
             ));
         }
-        let instance_dir = self
-            .initialized
-            .as_ref()
-            .map(|instance| &instance.instance_dir);
+        let Some(initialized) = &self.initialized else {
+            return Ok(Value::Null);
+        };
+        let instance_dir = &initialized.instance_dir;
+        let manifest = codex_manifest().with_protocol(initialized.protocol);
         if let Some(session) = self.session.as_ref().filter(|session| {
             session.start_command_id == offered.start_op_id && session.phase == SessionPhase::Ready
         }) && let Some(thread) = &session.thread_id
         {
             return Ok(
-                json!({"native_scope":session.native_scope, "native_ref":thread, "instance_dir":instance_dir, "manifest":codex_manifest()}),
+                json!({"native_scope":session.native_scope, "native_ref":thread, "instance_dir":instance_dir, "manifest":manifest}),
             );
         }
         if let Some(session) = &self.task_session
             && eliot_plugin::peer::journal::Binding::from(&session.start_scope) == offered
         {
             return Ok(
-                json!({"native_scope":session.native_scope, "native_ref":session.native_ref, "instance_dir":instance_dir}),
+                json!({"native_scope":session.native_scope, "native_ref":session.native_ref, "instance_dir":instance_dir, "manifest":manifest}),
             );
         }
         Ok(Value::Null)
@@ -2070,7 +2072,7 @@ impl CodexPlugin {
         if !initialize_fields_valid(&params) {
             return Err(Error::new(
                 ErrorCode::Invalid,
-                "Codex plugin initialize requires protocol, private instance directory, and credential",
+                "Codex plugin initialize requires a private instance directory, and credential",
             ));
         }
         self.initialize_instance(params, false)
@@ -2079,10 +2081,7 @@ impl CodexPlugin {
     fn initialize_discovery(&mut self, raw: &Value) -> Result<Value> {
         let params: InitializeParams =
             decode(raw, "Codex discovery initialize params are invalid")?;
-        if params.protocol != "eliot-plugin/1"
-            || !params.credential.is_empty()
-            || params.instance_dir.trim().is_empty()
-        {
+        if !params.credential.is_empty() || params.instance_dir.trim().is_empty() {
             return Err(Error::new(
                 ErrorCode::Invalid,
                 "Codex discovery initialize requires a private instance directory and no credential",
@@ -2107,9 +2106,11 @@ impl CodexPlugin {
         params: InitializeParams,
         discovery_only: bool,
     ) -> Result<Value> {
+        let protocol = params.select_protocol()?;
         let journal_root = params.store_root.map(PathBuf::from);
         if let Some(existing) = &self.initialized {
-            if existing.credential != params.credential
+            if existing.protocol != protocol
+                || existing.credential != params.credential
                 || existing.instance_dir != params.instance_dir
                 || existing.journal_root != journal_root
                 || existing.discovery_only != discovery_only
@@ -2121,13 +2122,14 @@ impl CodexPlugin {
             }
         } else {
             self.initialized = Some(Initialized {
+                protocol,
                 credential: params.credential,
                 instance_dir: params.instance_dir,
                 journal_root,
                 discovery_only,
             });
         }
-        serde_json::to_value(codex_manifest()).map_err(|_| {
+        serde_json::to_value(codex_manifest().with_protocol(protocol)).map_err(|_| {
             Error::new(
                 ErrorCode::Internal,
                 "Codex plugin manifest could not be encoded",

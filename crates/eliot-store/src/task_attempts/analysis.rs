@@ -75,7 +75,67 @@ pub struct TaskAnalysisRoute {
     pub independence: RouteIndependence,
 }
 
+pub fn verdict_assignment_unavailable() -> Error {
+    Error::new(
+        ErrorCode::BadState,
+        "This Attempt has no live verdict assignment. The Owner can inspect the Task for its outcome and next action. If a verdict is still needed, submit it from the new reviewer or analyst assignment.",
+    )
+    .with_where("task.verdict.assignment")
+}
+
+fn verdict_scope_on(conn: &Connection, credential_digest: &str) -> Result<CommandScope> {
+    let scope = match Store::task_credential_scope_on(conn, credential_digest) {
+        Ok(scope) => scope,
+        Err(error)
+            if matches!(
+                error.code,
+                ErrorCode::AuthenticationFailed
+                    | ErrorCode::StaleGeneration
+                    | ErrorCode::StaleRevision
+            ) =>
+        {
+            // A retained digest can explain the denial. It grants no authority
+            // to read the Task or accept another verdict.
+            let known_verdict_author: bool = db!(conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM task_runtime_intents i
+                 JOIN task_attempts a ON a.task_id=i.task_id AND a.gen=i.gen AND a.attempt_id=i.attempt_id
+                 WHERE i.credential_digest=?1 AND i.kind IN ('start','revision_changed')
+                   AND a.role IN ('reviewer','analyst'))",
+                [credential_digest],
+                |row| row.get(0),
+            ));
+            return Err(if known_verdict_author {
+                verdict_assignment_unavailable()
+            } else {
+                error
+            });
+        }
+        Err(error) => return Err(error),
+    };
+    let (role, status): (AttemptRole, AttemptStatus) = db!(conn.query_row(
+        "SELECT role,status FROM task_attempts WHERE attempt_id=?1",
+        [&scope.attempt_id],
+        |row| Ok((read_task_enum(row, 0)?, read_task_enum(row, 1)?)),
+    ));
+    if !matches!(role, AttemptRole::Reviewer | AttemptRole::Analyst) {
+        return Err(Error::new(
+            ErrorCode::NotAllowed,
+            "Verdict requires the assigned reviewer or analyst",
+        ));
+    }
+    if status != AttemptStatus::Running {
+        return Err(verdict_assignment_unavailable());
+    }
+    Ok(scope)
+}
+
 impl Store {
+    pub fn task_verdict_scope(&self, credential_digest: &str) -> Result<CommandScope> {
+        validate_task_credential_digest(credential_digest)?;
+        self.ensure_committed_reads()?;
+        verdict_scope_on(&self.connection, credential_digest)
+    }
+
     pub fn task_verdict_replay_scope(
         &self,
         credential_digest: &str,
@@ -116,14 +176,14 @@ impl Store {
                 };
                 return Ok(Change {value,events:Vec::new()});
             }
-            if Self::task_credential_scope_on(tx,credential_digest)? != *scope {
-                return Err(Error::new(ErrorCode::NotAllowed,"Verdict Attempt authority changed"));
+            if verdict_scope_on(tx,credential_digest)? != *scope {
+                return Err(verdict_assignment_unavailable());
             }
             let state = load_task_execution_state_on(tx,&scope.task)?;
             let attempt = state.current_attempt.as_ref().filter(|attempt| {
                 matches!(attempt.role,AttemptRole::Reviewer | AttemptRole::Analyst)
                     && attempt.status == AttemptStatus::Running && scope.validate_for(attempt).is_ok()
-            }).ok_or_else(|| Error::new(ErrorCode::NotAllowed,"Verdict requires the assigned role"))?;
+            }).ok_or_else(verdict_assignment_unavailable)?;
             if (attempt.role == AttemptRole::Analyst) != (request.kind == TaskVerdictKind::Analysis) {
                 return Err(Error::new(ErrorCode::Invalid,"Verdict kind does not match the assigned role"));
             }

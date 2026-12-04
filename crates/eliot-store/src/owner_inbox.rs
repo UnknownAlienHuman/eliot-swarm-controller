@@ -26,6 +26,7 @@ pub(crate) const REPEATED_FAILURE_REASON: &str = "repeated_failure";
 /// startup recovery attempt already establishes the wait, so the inbox
 /// reports it without a second liveness sample.
 pub(crate) const PROBE_RECOVERY_NEEDS_OWNER: &str = "provider_probe_artifact_unknown";
+pub(crate) const RESTART_CAPACITY_NEEDS_OWNER: &str = "restart_capacity_custody_unproven";
 const ARTIFACT_LEDGER_SUBJECT: &str = "artifact-ledger";
 const CLEANUP_WORKTREES_SUBJECT: &str = "automatic-sweep";
 const TASK_OWNER_WAIT_PAGE_SIZE: usize = 100;
@@ -178,6 +179,7 @@ pub(super) fn project_into(
     project_unknown_commands(connection, now, items, &mut liveness, &[])?;
     project_unknown_restores(connection, now, items, &mut liveness, &[])?;
     project_unknown_turns(connection, now, items, &mut liveness, &[])?;
+    project_restart_capacity(connection, now, items, &mut liveness, &[])?;
     project_holds(connection, now, items, &mut liveness, &[])?;
     project_harness_checks(connection, now, items, &mut liveness, &[])?;
     super::auth_login::project_harness_auth(connection, now, items, &mut liveness, &[])?;
@@ -303,6 +305,9 @@ pub(crate) fn project_item(
             Some(("artifact", id)) if kind == OwnerInboxKind::Stuck => {
                 (project_probe_recovery_artifacts, id)
             }
+            Some(("restart-capacity", key)) if kind == OwnerInboxKind::Stuck => {
+                (project_restart_capacity, key)
+            }
             Some(("launch", id)) => (project_launch_intents, id),
             Some(("assignment", timer)) => (project_assignment_waits, timer),
             Some((agent, generation))
@@ -327,6 +332,17 @@ pub(crate) fn project_item(
         kind.as_str()
     };
     match key_kind {
+        "restart-capacity" => {
+            let Some((agent, generation)) = key.split_once(":g") else {
+                return Ok(None);
+            };
+            let (Ok(agent), Ok(generation)) =
+                (eliot_core::parse_agent_id(agent), generation.parse::<i64>())
+            else {
+                return Ok(None);
+            };
+            projector(db, now, &mut items, &mut stats, &[&agent, &generation])?;
+        }
         "harness_request" | "unknown_turn" => {
             let Some((agent, tail)) = key.split_once(":g") else {
                 return Ok(None);
@@ -1418,7 +1434,8 @@ fn project_unknown_turns(
                   ORDER BY e.seq DESC LIMIT 1),0),
                 a.archived=1 AND a.state IN ('stopped','failed','lost')
          FROM turns t CROSS JOIN agents a INDEXED BY owner_inbox_ordinary_agent ON a.id=t.agent
-         WHERE t.state='unknown' AND json_type(a.profile_snapshot, '$._harness_check') IS NULL",
+         WHERE t.state='unknown' AND a.observe_only=0
+           AND json_type(a.profile_snapshot, '$._harness_check') IS NULL",
         "t.agent=?1 AND t.generation=?2 AND t.turn_id=?3",
         bindings,
     )?;
@@ -1480,6 +1497,55 @@ fn project_unknown_turns(
             ));
         }
         items.push(projected);
+    }
+    Ok(())
+}
+
+fn project_restart_capacity(
+    db: &Connection,
+    now: i64,
+    items: &mut dyn OwnerInboxItemSink,
+    _stats: &mut SwarmLiveness,
+    bindings: &[&dyn ToSql],
+) -> eliot_core::Result<()> {
+    let query = format!(
+        "SELECT a.id,a.generation,COALESCE(e.ts,a.updated_at),COALESCE(e.seq,0),
+                json_extract(e.data,'$.missing')
+         FROM agents a LEFT JOIN events e ON e.seq=(
+           SELECT retained.seq FROM events retained
+           WHERE retained.agent=a.id AND retained.generation=a.generation
+             AND retained.kind='capacity.retained' AND retained.source='daemon'
+           ORDER BY retained.seq DESC LIMIT 1)
+         WHERE {}",
+        super::capacity::RESTART_RETAINED_RESERVATION,
+    );
+    let mut statement = projection_query(db, &query, "a.id=?1 AND a.generation=?2", bindings)?;
+    let mut rows = statement.query(bindings).map_err(sql_error!())?;
+    while let Some(row) = rows.next().map_err(sql_error!())? {
+        let agent = format!("a{}", row.get::<_, i64>(0).map_err(sql_error!())?);
+        let generation: i64 = row.get(1).map_err(sql_error!())?;
+        let since: i64 = row.get(2).map_err(sql_error!())?;
+        let seq: i64 = row.get(3).map_err(sql_error!())?;
+        let missing: Option<String> = row.get(4).map_err(sql_error!())?;
+        let mut entry = item(
+            OwnerInboxKind::Stuck,
+            format!("restart-capacity:{agent}:g{generation}"),
+            format!("event:{seq}"),
+            now,
+            since,
+            RESTART_CAPACITY_NEEDS_OWNER,
+            None,
+            vec![action("inspect", "agent.get", json!({"id":agent}))],
+        );
+        entry.detail = Some(format!(
+            "{agent} generation {generation} still holds a capacity reservation."
+        ));
+        entry.instructions = Some(match missing {
+            Some(missing) => format!("Inspect the Agent and its custody evidence. The last probe reported {}. Swarm will release capacity after proving process exit and source drain.", eliot_core::reason_words(&missing)),
+            None => "Inspect the Agent and its custody evidence. Swarm will release capacity after proving process exit and source drain.".to_owned(),
+        });
+        entry.blocks_work = true;
+        items.push(entry);
     }
     Ok(())
 }

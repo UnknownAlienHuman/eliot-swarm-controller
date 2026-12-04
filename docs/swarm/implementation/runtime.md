@@ -39,6 +39,8 @@ On Windows, a managed Codex Runtime checks that it launched outside the daemon's
 
 An owner-forced daemon stop and a refused adoption stop the exact retained Windows Runtime root in either scope after verifying its live boot and process birth. Swarm observes root exit and Job closure before settling custody. A mismatch leaves the process untouched, keeps replacement fenced, and reports the recorded PID and required action to the owner. Completed interactive logoff ends the session's Runtime and reboot ends all Runtimes. Startup still verifies process exit, Job closure and source evidence before releasing custody. [Microsoft logoff semantics](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-exitwindowsex).
 
+For a refused detached Agent adoption, the daemon records the exact retirement intent in its private data directory before stopping the Runtime. The restart custody worker retries against the retained generation, process identity, and local namespace, with at most three failed attempts at least 30 seconds apart. It then raises the custody Owner Envelope and continues observing for exit without further signaling. Confirmed family exit and journal readback settle the record. An unresolved journal keeps the reservation and its evidence available for the Owner.
+
 Локальная identity — runtime_id, PID, время старта и boot id; одного PID недостаточно. Remote runtime использует vendor/external_ref и фактическое состояние провайдера, без выдуманного локального PID.
 
 ## Протокол NDJSON

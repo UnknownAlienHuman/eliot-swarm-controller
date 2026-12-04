@@ -19,6 +19,8 @@ use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+pub(crate) const MAX_CONFIG_BYTES: usize = 128 * 1024;
+
 pub(crate) fn unrepairable_root_acl(error: &Error) -> bool {
     matches!(
         error.failure_where.as_deref(),
@@ -360,6 +362,7 @@ impl DataDir {
                 process_birth,
                 endpoint: endpoint.to_owned(),
                 diagnostic_version: diagnostic_version.to_owned(),
+                rpc_protocol: Some(eliot_core::rpc::DAEMON_RPC_PROTOCOL),
             };
             let bytes = serde_json::to_vec_pretty(&info)
                 .map_err(|error| Error::new(ErrorCode::DaemonMetadata, error.to_string()))?;

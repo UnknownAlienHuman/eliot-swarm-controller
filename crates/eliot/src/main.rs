@@ -163,6 +163,7 @@ fn main() -> ExitCode {
                 "git_sha": option_env!("ELIOT_BUILD_GIT_SHA").filter(|sha| !sha.is_empty()),
                 "store_schema": eliot_daemon::operator::STORE_SCHEMA_VERSION,
                 "backup_update": true,
+                "store_replacement_protocol": eliot_daemon::operator::STORE_REPLACEMENT_PROTOCOL,
                 "update_readiness_v1": true,
                 "container_runtime_protocol": u8::from(cfg!(target_os = "linux")),
             }),

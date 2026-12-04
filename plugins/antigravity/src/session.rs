@@ -47,8 +47,17 @@ const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
 /// an empty diagnostic snapshot.
 const SEND_TIMEOUT: Duration = Duration::from_secs(25);
 
-fn admit_cancel(state: &events::State, turn_id: &str) -> Result<()> {
-    if state.active_turn() != Some(turn_id) || state.source_unknown || state.batch_unknown {
+fn admit_cancel(state: &events::State, turn_id: &str, owner_control: bool) -> Result<()> {
+    if !owner_control && (state.source_unknown || state.batch_unknown) {
+        return Err(Error::new(
+            ErrorCode::Unknown,
+            "Antigravity cannot confirm the cancel target while source or batch evidence is unresolved",
+        ));
+    }
+    if state
+        .active_turn()
+        .map_or(!owner_control, |active| active != turn_id)
+    {
         return Err(Error::new(
             ErrorCode::NativeNotDispatched,
             crate::capabilities::CANCEL_TURN_REFUSAL,
@@ -1122,15 +1131,7 @@ impl Session {
                         && !state.batch_unknown,
                 );
             };
-            if state
-                .active_turn()
-                .map_or(!owner_control, |active| active != turn_id)
-            {
-                return Err(Error::new(
-                    ErrorCode::NativeNotDispatched,
-                    "turn/interrupt does not match the exact active native turn",
-                ));
-            }
+            admit_cancel(&state, turn_id, owner_control)?;
             (turn_id, state.subscribe_settlement())
         };
         if op_id == self.start_command || self.stop.as_ref().is_some_and(|s| s.0 == op_id) {
@@ -1194,14 +1195,7 @@ impl Session {
         until: Instant,
     ) -> Result<()> {
         let mut state = self.state.lock().await;
-        if !owner_control {
-            admit_cancel(&state, turn_id)?;
-        } else if state.active_turn().is_some_and(|active| active != turn_id) {
-            return Err(Error::new(
-                ErrorCode::NativeNotDispatched,
-                "Antigravity is running a different turn",
-            ));
-        }
+        admit_cancel(&state, turn_id, owner_control)?;
         // Hold the event lock across write and latch so late asks observe intent.
         let dispatched = self
             .client

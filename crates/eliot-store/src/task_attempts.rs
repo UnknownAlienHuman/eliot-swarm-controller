@@ -18,7 +18,7 @@ mod remote;
 pub(crate) use remote::load_remote_runtime_on;
 mod turn_control;
 pub(crate) use analysis::enter_task_analysis_tx;
-pub use analysis::{TaskAnalysisAdmission, TaskAnalysisRoute};
+pub use analysis::{TaskAnalysisAdmission, TaskAnalysisRoute, verdict_assignment_unavailable};
 pub use corrections::TaskCorrectionReadback;
 pub(super) use corrections::settle_task_input_corrections;
 pub(super) use detector::record_task_turn_observation_tx;
@@ -1240,6 +1240,20 @@ pub(super) mod runtime {
           JOIN task_attempt_custody c ON c.task_id=i.task_id AND c.gen=i.gen AND c.attempt_id=i.attempt_id
           WHERE (?3 IS NULL OR i.task_id=?3)
           AND i.task_id NOT IN (SELECT value FROM json_each(?2))
+          AND NOT EXISTS (
+            SELECT 1 FROM tasks held_gate
+            WHERE held_gate.id=i.task_id
+              AND i.kind='start' AND i.state='planned'
+              AND json_extract(held_gate.gate_wait,'$.retained_start_scope.op_id')=i.op_id
+              AND json_extract(held_gate.gate_wait,'$.state')<>'approved'
+              AND EXISTS (
+                SELECT 1 FROM accepted_definitions workflow
+                WHERE workflow.kind='workflow'
+                  AND workflow.revision=(SELECT MAX(current.revision) FROM accepted_definitions current WHERE current.kind='workflow')
+                  AND json_extract(workflow.definition,'$.gate.claim')='owner'
+                  AND json_extract(held_gate.gate_wait,'$.workflow_rev')=workflow.revision
+              )
+          )
           AND NOT EXISTS (SELECT 1 FROM task_remote_runtimes rr
               WHERE rr.swarm_task_id=i.task_id AND rr.gen=i.gen AND rr.attempt_id=i.attempt_id
                 AND (i.kind NOT IN ('stop','revision_changed') OR rr.orphan=1 OR rr.terminal_id IS NOT NULL))
@@ -3012,10 +3026,14 @@ pub(super) mod runtime {
                 events.extend(super::analysis::resolve_review_stop_tx(tx, scope, now)?);
             }
             if stop_reason.as_deref() == Some("false_done") && transition.state.status == TaskStatus::Running {
-                let continuation = park.then(|| task_check_continuation_on(
-                    tx, &scope.task, format!("continue-{}",scope.op_id),
-                    "Swarm found no committed diff against the Workspace base. Commit the requested changes before submitting done again.".to_owned(),
-                )).transpose()?;
+                let continuation = park.then(|| {
+                    let detail = if task_summary(tx, &scope.task)?.kind == core::api::TaskKind::Report {
+                        super::super::check_runs::MISSING_REPORT_DETAIL
+                    } else {
+                        "Swarm found no committed diff against the Workspace base. Commit the requested changes before submitting done again."
+                    };
+                    task_check_continuation_on(tx, &scope.task, format!("continue-{}",scope.op_id), detail.to_owned())
+                }).transpose()?;
                 let next = reduce_task_execution(&transition.state, &TaskExecutionEvent::ContinueFalseDone {
                     scope: scope.clone(), continuation,
                 })?;
@@ -5585,8 +5603,9 @@ fn persist_task_edit_tx(
     tx: &Transaction<'_>,
     edited: &core::TaskExecutionTransition,
     previous_rev: i64,
+    superseded_gate: Option<TaskGateView>,
     now: i64,
-) -> Result<()> {
+) -> Result<Vec<Event>> {
     let task_id = &edited.state.task_id;
     if let Some(attempt) = &edited.state.current_attempt
         && attempt.authorized_rev == edited.state.rev
@@ -5594,21 +5613,63 @@ fn persist_task_edit_tx(
         authorize_edited_attempt_tx(tx, attempt, now)?;
     }
     analysis::supersede_task_analysis_tx(tx, task_id, previous_rev, now)?;
-    persist_task_execution_transition_tx(tx, edited, None, now)?;
-    Ok(())
+    let mut events = persist_task_execution_transition_tx(tx, edited, None, now)?;
+    if edited.state.status == TaskStatus::Claimed
+        && let Some(scope) = edited.intents.iter().find_map(|intent| match intent {
+            TaskExecutionIntent::Start { scope } => Some(scope.clone()),
+            _ => None,
+        })
+    {
+        let (workflow_rev, workflow) = super::tasks::accepted_task_workflow(tx)?;
+        if workflow.gate.claim != "owner" {
+            return Ok(events);
+        }
+        let raw: Option<String> = db!(tx
+            .query_row(
+                "SELECT qualification_binding_json FROM task_attempt_custody
+             WHERE task_id=?1 AND gen=?2 AND attempt_id=?3",
+                params![scope.task, scope.r#gen, scope.attempt_id],
+                |row| row.get(0),
+            )
+            .optional());
+        let qualification: RouteQualificationBinding = raw
+            .as_deref()
+            .map(runtime::decode_runtime_json)
+            .transpose()?
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorCode::SourceIntegrity,
+                    "Retained Attempt qualification is missing",
+                )
+            })?;
+        let summary = super::tasks::task_summary(tx, task_id)?;
+        events.extend(admission_gate::open_retained_claim_gate_tx(
+            tx,
+            &summary,
+            scope,
+            qualification,
+            superseded_gate,
+            workflow_rev,
+            now,
+        )?);
+    }
+    Ok(events)
 }
 
 fn apply_task_edit_tx(
     tx: &Transaction<'_>,
     request: &TaskEditRequest,
     now: i64,
-) -> Result<TaskMutationResponse> {
+) -> Result<(TaskMutationResponse, Vec<Event>)> {
+    let superseded_gate = admission_gate::read_executor_gate_on(tx, &request.task_id)?
+        .filter(|gate| gate.retained_start_scope.is_some())
+        .map(|gate| gate.view);
     let (receipt, execution) =
         super::tasks::edit_task_definition_tx(tx, request, now, |definition, unmet_dependency| {
             edit_task_execution_tx(tx, request, definition, unmet_dependency)
         })?;
-    persist_task_edit_tx(tx, &execution, request.expected_rev, now)?;
-    Ok(receipt)
+    let events = persist_task_edit_tx(tx, &execution, request.expected_rev, superseded_gate, now)?;
+    Ok((receipt, events))
 }
 
 fn authorize_edited_attempt_tx(
@@ -5806,7 +5867,7 @@ pub(super) fn apply_dependency_gate_tx(
             super::tasks::approve_deferred_dependency_edit_tx(tx, task, edit_id, now)?;
             return Ok(());
         }
-        let mut receipt = apply_task_edit_tx(tx, &edit, now)?;
+        let (mut receipt, _gate_events) = apply_task_edit_tx(tx, &edit, now)?;
         receipt.edit_disposition = Some(core::api::TaskEditDisposition::AppliedRevision);
         receipt
     };
@@ -6464,7 +6525,8 @@ impl Store {
                     }
                     (response, receipt, "task.edit_pending")
                 } else {
-                    let response = apply_task_edit_tx(tx, request, now)?;
+                    let (response, gate_events) = apply_task_edit_tx(tx, request, now)?;
+                    events.extend(gate_events);
                     let receipt = json!(response);
                     (response, receipt, "task.edited")
                 };
@@ -6818,14 +6880,6 @@ impl Store {
                 let task = task_summary(tx, &scope.task)?;
                 if request.no_change && task.kind != core::api::TaskKind::Change {
                     return Err(Error::invalid_field("no_change", "a change Task"));
-                }
-                if task.kind == core::api::TaskKind::Report
-                    && request
-                        .text
-                        .as_deref()
-                        .is_none_or(|text| text.trim().is_empty())
-                {
-                    return Err(Error::invalid_field("text", "nonblank report artifact"));
                 }
                 let sql = format!(
                     "SELECT EXISTS(SELECT 1 {} AND t.id=?1)",

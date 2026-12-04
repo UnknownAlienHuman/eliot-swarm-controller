@@ -392,12 +392,7 @@ pub(super) async fn call_typed_at<P: Serialize + ?Sized, R: DeserializeOwned>(
     };
     let deadline = deadline.unwrap_or_else(|| Instant::now() + Duration::from_secs(seconds));
     let value = call_mutation(data_dir, name, params, deadline).await?;
-    serde_json::from_value(value).map_err(|_| {
-        CoreError::new(
-            ErrorCode::Unknown,
-            "daemon returned a malformed typed result",
-        )
-    })
+    serde_json::from_value(value).map_err(|_| eliot_client::unreadable_daemon_result(name))
 }
 
 pub(super) async fn call_mutation(

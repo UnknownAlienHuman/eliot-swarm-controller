@@ -148,7 +148,6 @@ Stall detection uses native-event and verified process-family CPU/IO progress un
 | `result_change` | агент: swarm done для kind = change | running |
 | `result_no_change` | агент: swarm done --no-change с обоснованием | running |
 | `result_report` | агент: swarm done для kind = report | running |
-| `report_acceptance_wait` | task controller evaluates an owner-configured report acceptance gate | running |
 | `result_unavailable` | task controller could not capture or read the submitted result or its verification inputs | running |
 | `continue_false_done` | task controller receives custody proof after a false done | running |
 | `check_outcome_unknown` | check runner lacks proof of a CheckRun outcome | checking |
@@ -231,8 +230,7 @@ Stall detection uses native-event and verified process-family CPU/IO progress un
 | running | `result_change` | kind = change; нового коммита нет, false\_done >= 2 after this observation <!-- reducer: false_done_analysis --> | held(analysis) | — | Record false_done and request park. |
 | running | `result_no_change` | kind = change; сохранены неизменяемый payload и замороженный base\_oid | checking | — | записать Task.result {kind=no\_change, base\_oid, tree, payload\_digest, evidence\_ref} и check intents с тем же subject\_key; Candidate не создавать; исполнить весь configured required set на base\_oid |
 | running | `result_report` | kind = report; review = true <!-- reducer: review_required --> | review | — | ReviewSubject report с digest сохранённого payload; Candidate не создаётся |
-| running | `result_report` | kind = report; review = false <!-- reducer: review_disabled --> | done | accept\_review | приёмка отчёта по Gate; Candidate не создаётся |
-| running | `report_acceptance_wait` | Report is saved, review is disabled, and accept_review requires the Owner <!-- reducer: owner_gate --> | held(gate:accept_review) | — | Persist the digest-bound acceptance Gate and park the executor. TaskWait opens the saved report and offers approval or rejection after Runtime custody settles. |
+| running | `result_report` | kind = report; review = false <!-- reducer: review_disabled --> | held(gate:accept_review) | — | Persist the digest-bound acceptance Gate and park the executor. TaskWait opens the saved report and offers approval or rejection after Runtime custody settles. |
 | running, held | `cloud_result` | cloud\_import\_allowed; provider\_state = terminal\_ok; import\_outcome = ready; result\_class = change | checking | — | закрыть terminal Attempt/slot; Candidate {rev, gen, base, tree, commit, source = vendor} по frozen OID и check intents; повтор import не создаёт executor |
 | running, held | `cloud_result` | cloud\_import\_allowed; provider\_state = terminal\_ok; import\_outcome = ready; result\_class = no\_change | checking | — | закрыть terminal Attempt/slot; Task.result с frozen base/tree/payload/evidence и check intents; Candidate не создавать; ReviewSubject появится после checks |
 | running, held | `cloud_result` | cloud\_import\_allowed; provider\_state = terminal\_ok; import\_outcome = ready; result\_class = report | review | — | закрыть terminal Attempt/slot; ReviewSubject report с digest сохранённого payload; cloud report всегда проходит ревью независимо от review policy |
@@ -249,7 +247,7 @@ Stall detection uses native-event and verified process-family CPU/IO progress un
 | checking | `check_infra` | CheckRun.error_retries < 2 после этого | = | — | новый CheckRun; повтор на том же subject\_key для change или no\_change |
 | checking | `check_infra` | CheckRun.error_retries >= 2 после этого | held(infra) | — | Stop infra; владелец получает уведомление |
 | running | `result_unavailable` | The frozen result or its verification inputs cannot be captured or read <!-- reducer: unreadable_subject --> | held(infra) | — | Preserve the observation and request park. A captured scope violation settles through `checks_red` after park (see the result-settlement entry in the [code map](../code-map.toml)). |
-| running | `continue_false_done` | Park proved and a spent Attempt retains its native session <!-- reducer: resumable --> | = | — | Resume that Attempt with the missing diff finding. |
+| running | `continue_false_done` | Park proved and a spent Attempt retains its native session <!-- reducer: resumable --> | = | — | Resume that Attempt with the finding for the missing committed diff or report content. |
 | running | `continue_false_done` | No resumable session and attempts remain <!-- reducer: no_session --> | ready | — | Recheck admission for a fresh Attempt. |
 | checking | `check_outcome_unknown` | Execution cannot be proven, including loss of a running CheckRun at restart <!-- reducer: result_unknown --> | held(infra) | — | Settle the same CheckRun as error and notify the Owner. |
 | checking, held | `secret_scan_finding` | Exact frozen scan records a finding <!-- reducer: secret_found --> | held(blocked:secret_scan) | — | Block result or analyst admission and notify the Owner without recording scanner output. |
@@ -428,7 +426,7 @@ Scoped outbox нужен только для команд Runtime, порожд�
 
 #### Правка во время claim
 
-Edit в `claimed` не создаёт Attempt, gen или reservation заново. Если outbox start intent ещё в `planned` и точно не отправлялся, Store помечает этот неизменный intent superseded и в той же транзакции создаёт новый start intent с отдельным op_id и текущей rev для той же Attempt/gen. Старые op_id/digest/payload не переписываются; существующий Account-capacity reservation и первоначальный claim deadline сохраняются, edit его не продлевает.
+Edit в `claimed` не создаёт Attempt или gen заново. Если outbox start intent ещё в `planned` и точно не отправлялся, Store помечает этот неизменный intent superseded и в той же транзакции создаёт новый start intent с отдельным op_id и текущей rev для той же Attempt/gen. При `gate.claim = owner` Store открывает Gate для новой rev и связывает его с точным start scope. Planned intent остаётся в outbox до одобрения этой rev. При отклонении Attempt ждёт первоначального claim deadline. Последующая правка открывает Gate для своей rev. Старые op_id/digest/payload не переписываются; существующий Account-capacity reservation и первоначальный claim deadline сохраняются, edit его не продлевает.
 
 Если start уже `sending` или `unknown`, нового start нет до readback точного прежнего op_id, завершения отправителя и доказанного отсутствия эффекта. Подтверждённое отсутствие до первоначального deadline разрешает новый op_id той же Attempt/gen; unknown остаётся под существующей политикой readback/reap. Если readback подтверждает, что Runtime уже создан, его start receipt устанавливает только Attempt/runtime identity и accounting. Task остаётся `claimed`; Runtime применяет `revision.changed` на safe boundary, и только после ACK начинает бизнес-ход по текущей rev, который даёт `launch_ok`. Старый receipt или turn output не авторизует старую rev и не удовлетворяет этому `launch_ok`.
 

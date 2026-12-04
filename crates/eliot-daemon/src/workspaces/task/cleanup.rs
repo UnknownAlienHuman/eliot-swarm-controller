@@ -162,10 +162,31 @@ impl WorkspaceManager {
                 store.require_task_cleanup_effect(&step.id)?;
                 parent.remove_file("task.md", &bytes)?;
             }
-            let command = git
+            let command = match step
                 .workspace
-                .prepare_remove(&git.preparation, branch_tip, deadline)
-                .await?;
+                .wip
+                .as_ref()
+                .filter(|wip| branch_tip == wip.parent)
+            {
+                None => {
+                    git.workspace
+                        .prepare_remove(&git.preparation, branch_tip, deadline)
+                        .await?
+                }
+                Some(wip) => {
+                    git.workspace
+                        .prepare_remove_covered_by_wip(
+                            &git.preparation,
+                            branch_tip,
+                            &crate::workspace_git::WipCoverage {
+                                commit: wip.commit.as_str(),
+                                parent: branch_tip,
+                            },
+                            deadline,
+                        )
+                        .await?
+                }
+            };
             git.require_archive(&git.refs(deadline).await?, &tip, deadline)
                 .await?;
             self.run_cleanup_git(&step.id, command, Vec::new(), shutdown)
@@ -386,25 +407,50 @@ impl TaskCleanupGit {
         tip: &str,
         deadline: Instant,
     ) -> Result<Option<(Directory, Vec<u8>)>> {
-        let (_, files) = self
+        // The branch tip is the WIP parent exactly when the frozen archive tip
+        // is the WIP commit: the checkout keeps archived dirt by design.
+        let covered = step
             .workspace
-            .removal_candidates(
-                &self.preparation,
-                &[".swarm/task.md".to_owned()],
-                Some(tip),
-                deadline,
-            )
-            .await
-            .map_err(|error| {
-                if error.code == ErrorCode::NotAllowed {
-                    problem(
-                        ErrorCode::Dirty,
-                        "Task Workspace contains uncommitted files outside the generated task card",
+            .wip
+            .as_ref()
+            .filter(|wip| tip == wip.parent)
+            .map(|wip| crate::workspace_git::WipCoverage {
+                commit: wip.commit.as_str(),
+                parent: tip,
+            });
+        let preflight = match &covered {
+            None => {
+                self.workspace
+                    .removal_candidates(
+                        &self.preparation,
+                        &[".swarm/task.md".to_owned()],
+                        Some(tip),
+                        deadline,
                     )
-                } else {
-                    error
-                }
-            })?;
+                    .await
+            }
+            Some(coverage) => {
+                self.workspace
+                    .removal_candidates_covered_by_wip(
+                        &self.preparation,
+                        &[".swarm/task.md".to_owned()],
+                        Some(tip),
+                        coverage,
+                        deadline,
+                    )
+                    .await
+            }
+        };
+        let (_, files) = preflight.map_err(|error| {
+            if error.code == ErrorCode::NotAllowed {
+                problem(
+                    ErrorCode::Dirty,
+                    "Task Workspace contains uncommitted files outside the generated task card",
+                )
+            } else {
+                error
+            }
+        })?;
         let Some(candidate) = files.first() else {
             return Ok(None);
         };

@@ -236,7 +236,6 @@ async fn run_with_update(
     let daemon_lock = data_dir.acquire_daemon_lock()?;
     #[cfg(windows)]
     drop(startup);
-    data_dir.initialize_retention_config(&daemon_lock)?;
     if let Some(attempt) = attempt {
         let backup = crate::update_backup::update_backup_path(data_dir.path(), attempt)?;
         crate::platform::data_dir::validate_private_file(&backup)?;
@@ -250,6 +249,19 @@ async fn run_with_update(
     let _log = logging::init(&data_dir, &daemon_lock)?;
     let policy = Arc::new(SecretPolicy::new([data_dir.owner_token()]));
     let build_identity = crate::build_identity::current();
+    crate::update_backup::resume_store_replacement(
+        &data_dir,
+        &daemon_lock,
+        build_identity.executable_sha256.as_deref(),
+    )
+    .map_err(|error| {
+        Error::new(
+            error.code,
+            format!("{}. Dispatch is closed. Preserve the Store restore marker, backup and parked sidecars.", error.message),
+        )
+        .with_where("update.rollback.store_replacement")
+    })?;
+    data_dir.initialize_retention_config(&daemon_lock)?;
     let unavailable = "unavailable";
     logging::record(
         &policy,
@@ -354,18 +366,6 @@ async fn run_owned(
     removed: Vec<crate::platform::ForeignDataDirAce>,
     agent_mcp_url: Option<String>,
 ) -> Result<()> {
-    crate::update_backup::resume_store_replacement(
-        data_dir,
-        daemon_lock,
-        crate::build_identity::current().executable_sha256.as_deref(),
-    )
-    .map_err(|error| {
-        Error::new(
-            error.code,
-            format!("{}. Dispatch is closed. Preserve the Store restore marker, backup and parked sidecars.", error.message),
-        )
-        .with_where("update.rollback.store_replacement")
-    })?;
     let runtime = initialize_runtime(data_dir, policy, daemon_config, agent_mcp_url).await?;
     runtime
         .router
@@ -478,6 +478,7 @@ async fn initialize_runtime(
         return Err(Error::new(error.code, message));
     }
     store.require_legacy_publication_drained()?;
+    store.retire_completed_review_assignments()?;
     crate::automation::check_legacy_automation_cutover(data_dir.path(), &store).await?;
     store.interrupt_bulk_cleanup_jobs(now_ms())?;
     crate::config::bootstrap_definitions(data_dir.path(), &mut store, &policy)

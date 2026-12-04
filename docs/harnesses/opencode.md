@@ -32,15 +32,15 @@ native executable. The model string is split at its first slash only.
 
 ## Authentication
 
-Model discovery and Runtime start use bounded native
-`auth list --format json --standalone` metadata under the selected roots and
-provider environment. The selector matches one integration by ID or display
-name. That integration must report exactly one connection. A fresh launch
-first checks an approved environment credential in its isolated database. The
-native login lives in `<data-dir>/native-login/opencode/opencode.db`, which
-discovery and native-login launches also use. A retained session uses its
-original database. OpenCode owns credential resolution and storage. Missing
-or ambiguous authentication gives a typed refusal before session creation.
+Model discovery and Runtime start resolve one integration by ID or display name
+using bounded OpenCode metadata. A fresh profile with a nonempty `pass_env`
+uses its isolated database and requires exactly one environment connection
+reported by OpenCode for a name approved in `pass_env`. Set the provider's
+variable in the daemon environment if the connection is missing. For a fresh
+native-login profile, omit `pass_env` and save one connection in the daemon's
+OpenCode-owned login database. A retained session uses its original database.
+OpenCode owns credential resolution and storage. Missing or ambiguous
+authentication gives a typed refusal before session creation.
 [OpenCode provider authentication](https://opencode.ai/docs/cli/providers)
 
 Startup emits metadata-only `opencode.start_step` records through the existing
