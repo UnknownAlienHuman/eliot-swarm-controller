@@ -584,10 +584,10 @@ impl OwnedServer {
                     "auth_list",
                 )
             })?
-        } else if retained == Some(SessionStore::Login) {
+        } else if retained.is_some_and(|store| store != SessionStore::Isolated) {
             return Err(Error::new(
                 ErrorCode::NativeScopeUnverified,
-                "OpenCode local provider cannot resume a native-login session",
+                "OpenCode local provider requires the original local provider store",
             ));
         } else {
             SessionStore::Isolated
