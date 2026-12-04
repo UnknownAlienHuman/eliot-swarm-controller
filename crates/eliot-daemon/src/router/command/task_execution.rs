@@ -1910,7 +1910,15 @@ impl Router {
                 reason: ClaimBlockerReason::Definition,
                 blocking_ids: vec![task.project_id.clone()],
                 retry_at_ms: None,
-                detail: Some("The Project needs one highest-priority local Task route".into()),
+                detail: Some(
+                    "Save `swarm routes get` output to a TOML file. Set the route `id` to a \
+                     Task-capable local profile allowed by the Project, use its `harness`, set an \
+                     explicit `model` and an existing `account`, and omit `legacy_profile`. Give \
+                     it the unique highest `priority`, or add it to the previous route's `fallback` \
+                     for a provider replacement. Apply with `swarm routes edit <file> --expected-rev \
+                     <rev>` and run `swarm routes qualify <id>`."
+                        .into(),
+                ),
             }),
             Err(error) => input
                 .external_blockers
