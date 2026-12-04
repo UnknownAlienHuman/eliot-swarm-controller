@@ -1371,7 +1371,7 @@ impl Router {
             let harness = harness.to_owned();
             let scope = scope.clone();
             let credential = credential.clone();
-            let login_tracked = cache_key.scope.login.is_tracked();
+            let route_pinned = cache_key.scope.pinned_route;
             let read = move |read_deadline: Instant| async move {
                 let source = if workspace.is_some() {
                     "workspace"
@@ -1391,8 +1391,8 @@ impl Router {
                     catalog::native_models_response(&harness, &cmd, scope, credential, raw)?;
                 if source == "workspace" {
                     response.ttl_ms = WORKSPACE_MODEL_TTL_MS;
-                } else if !login_tracked {
-                    response.ttl_ms = UNTRACKED_LOGIN_TTL_MS;
+                } else if !route_pinned {
+                    response.ttl_ms = NATIVE_CATALOG_TTL_MS;
                 }
                 response.validate()?;
                 Ok(response)
@@ -1433,10 +1433,10 @@ impl Router {
             let mut cache = self.inner.catalog_cache.lock_recover();
             let now = now_ms();
             let cached = cache.models.get(&key);
-            let tracked = key.scope.login.is_tracked();
+            let tracked = key.scope.pinned_route;
             let lead = match mode {
                 ModelReadMode::Refresh if tracked => CATALOG_REFRESH_LEAD_MS,
-                ModelReadMode::Refresh => UNTRACKED_LOGIN_TTL_MS / 3,
+                ModelReadMode::Refresh => NATIVE_CATALOG_TTL_MS / 3,
                 _ => 0,
             };
             let failure = cache
@@ -1495,7 +1495,7 @@ impl Router {
                             Err(catalog_shutting_down())
                         }
                         .and_then(|response| {
-                            if !key.executable.is_current() || !key.scope.login.is_current() {
+                            if !key.executable.is_current() {
                                 return Err(catalog_source_changed());
                             }
                             Ok(response)
@@ -1551,8 +1551,7 @@ impl Router {
     /// Agent. Each adapter reads its provider-supported quota source and
     /// projects signals into its declared detail shape. Routing and the
     /// catalogue consume all adapters through one normalized projection
-    /// ([`catalog::projected_quota`]). Sparse stream observations use the same
-    /// typed window projection and only decorate cached detail readbacks.
+    /// ([`catalog::projected_quota`]).
     /// A method-not-found or schema mismatch stays `unsupported` or `unknown`
     /// naming the checked method; no numbers are fabricated. A quota failure
     /// never selects another model or account.
@@ -1704,16 +1703,8 @@ impl Router {
         };
         let route_verified = cache_key.is_some();
         if let Some(key) = &cache_key
-            && let Some(mut hit) = self.cached_quota(key)
+            && let Some(hit) = self.cached_quota(key)
         {
-            self.overlay_quota_observation(
-                &mut hit,
-                &key.login,
-                route.identity.as_deref(),
-                &profile,
-                deadline,
-            )
-            .await?;
             request.validate_response(&hit)?;
             return Ok(catalog::ScopedQuota {
                 response: hit,
@@ -1804,7 +1795,7 @@ impl Router {
             response.note = Some(reason);
         }
         request.validate_response(&response)?;
-        if let Some(key) = cache_key.filter(|key| key.login.is_current()) {
+        if let Some(key) = cache_key {
             self.inner
                 .catalog_cache
                 .lock_recover()
@@ -1821,113 +1812,6 @@ impl Router {
             .catalog_cache
             .lock_recover()
             .get_quota(key, now_ms())
-    }
-
-    async fn overlay_quota_observation(
-        &self,
-        response: &mut HarnessQuotaResponse,
-        login: &NativeLoginRevision,
-        identity: Option<&str>,
-        profile: &Value,
-        deadline: Instant,
-    ) -> Result<()> {
-        let Some(projection) = HarnessCapabilities::of(&response.harness)
-            .quota_readback
-            .and_then(|readback| readback.window_projection)
-        else {
-            return Ok(());
-        };
-        let (Some(identity), Some(since), Some(details)) =
-            (identity, login.file_change_ms(), response.details.as_mut())
-        else {
-            return Ok(());
-        };
-        if response.status != eliot_core::api::HARNESS_QUOTA_SUPPORTED
-            || details["state"] == "error"
-        {
-            return Ok(());
-        }
-        let now = now_ms();
-        let range = {
-            let Ok(store) = tokio::time::timeout_at(deadline.into(), self.inner.store.lock()).await
-            else {
-                return Ok(());
-            };
-            store.quota_observations_after(
-                &response.harness,
-                identity,
-                profile,
-                now,
-                since,
-                response.fetched_at_ms,
-            )?
-        };
-        // A truncated range is checked before the login state: an incomplete
-        // range can neither decorate a current read nor leave a stale read's
-        // values standing, so the windows are unknown either way.
-        if range.truncated {
-            eliot_core::api::harness::mark_quota_windows_unknown(details, projection);
-            return Ok(());
-        }
-        if login.is_current() {
-            // A sparse watch update does not refresh the full read's timestamp
-            // or its ordinary-usage authorization. Hold release still requires
-            // the actual read to be newer than the hold.
-            for observation in range.observations {
-                Self::overlay_quota_windows(details, &observation, projection);
-            }
-        }
-        Ok(())
-    }
-
-    /// Merge sparse typed stream observations into the declared quota detail
-    /// shape. The observation timestamp remains provenance only; the enclosing
-    /// response's full-read timestamp and native usage authorization are intact.
-    fn overlay_quota_windows(
-        details: &mut Value,
-        observation: &eliot_core::api::harness::QuotaObservation,
-        projection: eliot_core::api::harness::QuotaWindowProjection,
-    ) {
-        // Sparse values cannot safely decorate an incomplete/non-object full read.
-        let Some(details) = details.as_object_mut() else {
-            return;
-        };
-        let Some(container) = details
-            .get_mut(projection.container_key)
-            .and_then(Value::as_object_mut)
-        else {
-            return;
-        };
-        for window in &observation.windows {
-            let Some(slot) = projection
-                .slots
-                .iter()
-                .find(|slot| slot.label == window.label)
-            else {
-                continue;
-            };
-            let entry = container
-                .entry(slot.selector_key.to_owned())
-                .or_insert_with(|| json!({}));
-            let Some(fields) = entry.as_object_mut() else {
-                continue;
-            };
-            fields.insert(slot.used_percent_key.to_owned(), json!(window.used_percent));
-            if let Some(reset_key) = slot.reset_key {
-                let value = window.resets_at_ms.map(|at| match slot.reset_unit {
-                    eliot_core::api::harness::QuotaResetUnit::Milliseconds => at,
-                    eliot_core::api::harness::QuotaResetUnit::Seconds => at / 1_000,
-                });
-                fields.insert(reset_key.to_owned(), json!(value));
-            }
-            if let Some(key) = slot.duration_mins_key {
-                fields.insert(key.to_owned(), json!(window.window_duration_mins));
-            }
-        }
-        details.insert(
-            projection.observed_at_key.to_owned(),
-            json!(observation.observed_at_ms),
-        );
     }
 
     /// Page the installed harness catalogues for the current settings revision.
@@ -2502,7 +2386,7 @@ impl Router {
         if !snapshot.is_usable() {
             return Err(Error::new(
                 ErrorCode::Unavailable,
-                "model catalogue login freshness expired during refresh",
+                "model catalogue freshness expired during refresh",
             ));
         }
         let query = request.query.as_deref().unwrap_or("");
@@ -2592,7 +2476,7 @@ const CATALOG_REFRESH_LEAD_MS: u64 = 105_000;
 
 /// Serve cached catalogue/quota entries for this long after the native read.
 pub(crate) const CATALOG_TTL_MS: u64 = HARNESS_READ_TTL_MS;
-const UNTRACKED_LOGIN_TTL_MS: u64 = 90_000;
+const NATIVE_CATALOG_TTL_MS: u64 = 90_000;
 const WORKSPACE_MODEL_TTL_MS: u64 = 30_000;
 
 const PARTIAL_AGGREGATE_TTL_MS: u64 = DISCOVERY_RETRY_INTERVAL.as_millis() as u64;
@@ -2646,7 +2530,7 @@ fn apply_source_age(
         .fetched_at_ms
         .saturating_add(response.ttl_ms as i64);
     *expires = (*expires).min(source_expires);
-    if response.ttl_ms == UNTRACKED_LOGIN_TTL_MS {
+    if response.ttl_ms == NATIVE_CATALOG_TTL_MS {
         *hard_expires_at =
             Some(hard_expires_at.map_or(source_expires, |previous| previous.min(source_expires)));
     }
@@ -2674,97 +2558,16 @@ fn model_source_identity(
     environment: &Value,
 ) -> Option<ModelSourceIdentity> {
     let scope = canonical_cache_identity(label, profile, verified, environment)?;
-    let login = NativeLoginRevision::read(profile["harness"].as_str()?, environment);
-    Some(ModelSourceIdentity { scope, login })
+    Some(ModelSourceIdentity {
+        scope,
+        pinned_route: profile["route_binding"].is_object(),
+    })
 }
 
 #[derive(PartialEq, Eq, Clone, Hash, Serialize)]
 struct ModelSourceIdentity {
     scope: String,
-    login: NativeLoginRevision,
-}
-
-#[derive(PartialEq, Eq, Clone, Hash, Serialize)]
-enum NativeLoginRevision {
-    Untracked,
-    Files(Vec<(std::path::PathBuf, Option<crate::adhoc::VersionKey>)>),
-}
-
-impl NativeLoginRevision {
-    fn file_change_ms(&self) -> Option<i64> {
-        let Self::Files(files) = self else {
-            return None;
-        };
-        files.first()?.1.as_ref()?.modified_at_ms()
-    }
-
-    fn is_tracked(&self) -> bool {
-        match self {
-            // The first declared file is the sign-in store. Later entries
-            // can also affect the catalogue, but do not establish login.
-            Self::Files(files) => files
-                .first()
-                .is_some_and(|(_, revision)| revision.is_some()),
-            Self::Untracked => false,
-        }
-    }
-
-    fn read(harness: &str, environment: &Value) -> Self {
-        use std::path::PathBuf;
-        let env_path = |name: &str| {
-            environment
-                .as_object()?
-                .iter()
-                .find(|(key, _)| {
-                    key.as_str() == name || (cfg!(windows) && key.eq_ignore_ascii_case(name))
-                })
-                .and_then(|(_, value)| value.as_str())
-                .filter(|value| !value.is_empty())
-                .map(PathBuf::from)
-        };
-        let home = || {
-            env_path(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
-                .or_else(|| eliot_plugin::quota::home().ok())
-        };
-        match HarnessCapabilities::of(harness).model_login_source {
-            None => Self::Untracked,
-            Some(eliot_core::api::harness::ModelLoginSource::Files {
-                root_env,
-                default_root,
-                files,
-            }) => {
-                let Some(root) = env_path(root_env)
-                    .or_else(|| home().map(|home| home.join(default_root)))
-                    .filter(|root| root.is_absolute())
-                else {
-                    return Self::Untracked;
-                };
-                Self::Files(
-                    files
-                        .iter()
-                        .map(|name| {
-                            let path = root.join(name);
-                            let revision = Self::file_revision(&path);
-                            (path, revision)
-                        })
-                        .collect(),
-                )
-            }
-        }
-    }
-
-    fn file_revision(path: &std::path::Path) -> Option<crate::adhoc::VersionKey> {
-        crate::adhoc::VersionKey::read(path.to_str()?, None)
-    }
-
-    fn is_current(&self) -> bool {
-        match self {
-            Self::Untracked => true,
-            Self::Files(files) => files
-                .iter()
-                .all(|(path, revision)| &Self::file_revision(path) == revision),
-        }
-    }
+    pinned_route: bool,
 }
 
 fn executable_upgrade_notice_id(agent: &Agent, record: &RouteQualification) -> Result<String> {
@@ -2966,13 +2769,12 @@ fn qualification_credential_selector(
     let mut environment = serde_json::Map::new();
     if let Some(native) = capabilities.frozen_store_environment {
         for &selector in native.selectors {
-            let value = if let Some(root) = stand_home {
-                Some(root.join(native.private_directory).into_os_string())
-            } else if eliot_plugin::session::is_passed_env(selector, profile.get("pass_env")) {
-                std::env::var_os(selector)
-            } else {
-                None
-            };
+            let value = stand_home
+                .filter(|_| {
+                    profile["route_binding"].is_object() || selector == native.state_selector
+                })
+                .map(|root| root.join(native.private_directory).into_os_string())
+                .or_else(|| std::env::var_os(selector));
             if let Some(value) = value.and_then(|value| value.into_string().ok()) {
                 environment.insert(selector.to_owned(), Value::String(value));
             }
@@ -3003,24 +2805,7 @@ fn qualification_credential_selector(
         // to its fixed route label without inspecting credential files.
         (json!(["native_login", "fixed", label, environment]), true)
     } else {
-        let login = NativeLoginRevision::read(harness, &environment);
-        let (paths, applicable) = match login {
-            NativeLoginRevision::Files(files) => {
-                let applicable = files.first().is_some_and(|(path, revision)| {
-                    revision.is_some()
-                        && path
-                            .metadata()
-                            .is_ok_and(|metadata| metadata.is_file() && metadata.len() > 0)
-                });
-                let paths = files.into_iter().map(|(path, _)| path).collect::<Vec<_>>();
-                (paths, applicable)
-            }
-            NativeLoginRevision::Untracked => (Vec::new(), false),
-        };
-        // A stand's Codex launch admits an adopted route only.
-        let applicable = applicable
-            && !(stand_home.is_some() && capabilities.frozen_store_environment.is_some());
-        (json!(["native_login", paths, environment]), applicable)
+        (json!(["native_login", environment]), true)
     };
     Ok(CredentialRouteSelector {
         identity: qualification_metadata_digest(&identity)?,
@@ -3376,7 +3161,7 @@ impl CatalogKey {
                 .position(|name| *name == harness)
                 .and_then(|index| self.adhoc.get(index)?.as_ref()),
         };
-        scope.is_some_and(|scope| scope.login.is_tracked())
+        scope.is_some_and(|scope| scope.pinned_route)
     }
 }
 

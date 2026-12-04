@@ -59,7 +59,9 @@ config.toml without config_version uses version 1. Additive settings keep that v
 | ProcessProfile | id, executable, args, cwd policy, явные имена разрешённого env, требуемые возможности custody; id и принятая ревизия закрепляются при запуске. Разрешённые значения native login остаются у харнесса |
 | SecretRef | id и ссылка на источник, доступный нужному процессу; значение не экспортируется в work-truth.git. Provider key разрешён выбранному harness, forge credential — только forge-процессу Swarm. В local это разделение наследования, не ОС-изоляция same-user |
 
-The harness launch profile uses the existing named profile, executable selection and explicit environment allowlist. The adopted proxy or local provider names its selected environment SecretRef. Qualification records the reference and approved names. At launch, an unavailable selected reference refuses the effect. Configured credential references belonging to other profiles are removed from the launch allowlist.
+The named launch profile selects an executable, model and environment allowlist. Ordinary local launches use the Owner's native harness configuration and login. Profile resolution can bind an inherited native home for exact session readback. The harness handles provider availability and sign-in. Private stands can bind their own home for test sessions.
+
+An explicitly adopted proxy or typed local provider uses its selected route and approved environment names. Its qualification covers the configured endpoint and process policy. Configured references belonging to other routes are excluded from the launch environment.
 
 Use the optional `profiles.<id>.process_requirements` table to require OS isolation, network isolation or detached custody. The flags are `require_os_isolation`, `require_network_isolation` and `require_detached_custody`. An unverified requirement is visible in selected-route qualification and refuses managed launch. Omit the table for the ordinary owner session.
 
