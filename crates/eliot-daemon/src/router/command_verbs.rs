@@ -1118,6 +1118,18 @@ impl Router {
         agent: &Agent,
         dispatched: Command,
     ) -> bool {
+        let harness_upgrade = dispatched.principal == eliot_store::HARNESS_UPGRADE_PRINCIPAL;
+        if harness_upgrade
+            && (agent.state != eliot_core::AgentState::Idle || agent.active_turn.is_some())
+        {
+            self.settle(
+                id,
+                CommandState::Rejected,
+                Some(json!({"reason": "harness_upgrade_waiting_for_idle"})),
+            )
+            .await;
+            return true;
+        }
         // Store dispatch atomically latches a preparation cancel before
         // the manager signals its custody. Otherwise this is native stop.
         match self.inner.workspaces.cancel(id).await {
@@ -1162,7 +1174,10 @@ impl Router {
         let force = eliot_core::StopCommandArgs::retained(&dispatched.args)
             .force
             .unwrap_or(false);
-        if !force && (dispatched.principal == "owner" || agent.active_turn.is_some()) {
+        if !harness_upgrade
+            && !force
+            && (dispatched.principal == "owner" || agent.active_turn.is_some())
+        {
             self.interrupt_before_stop(agent, id).await;
         }
         match self

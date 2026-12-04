@@ -12,6 +12,29 @@ pub struct RpcLatencyReport {
     pub samples_per_method: usize,
     pub methods: Vec<RpcMethodLatency>,
     pub slowest: Vec<SlowRpcCall>,
+    /// All Store admissions timed through local RPC diagnostics since daemon start.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub store_admission: Vec<RpcStoreAdmissionLatency>,
+}
+
+#[derive(JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RpcStoreAdmissionLatency {
+    pub method: String,
+    pub writer_wait_us: RpcAdmissionPercentiles,
+    pub ingress_to_commit_us: RpcAdmissionPercentiles,
+    pub sqlite_commit_us: RpcAdmissionPercentiles,
+    pub response_encode_us: RpcAdmissionPercentiles,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ingress_to_owner_ack_us: Option<RpcAdmissionPercentiles>,
+}
+
+/// Percentiles from every observed sample. Values are upper bucket bounds.
+#[derive(JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RpcAdmissionPercentiles {
+    pub count: u64,
+    pub p50: u64,
+    pub p95: u64,
+    pub p99: u64,
 }
 
 #[derive(JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

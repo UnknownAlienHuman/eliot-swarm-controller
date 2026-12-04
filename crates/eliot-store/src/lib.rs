@@ -125,7 +125,7 @@ use std::{
     collections::{BTreeMap, HashSet},
     path::Path,
     sync::Arc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use ulid::Ulid;
 use workspace::recover_workspaces;
@@ -327,6 +327,7 @@ mod coordination;
 pub use coordination::MAX_VAR_WRITE_GROUP;
 mod digests;
 mod dispatch;
+pub use dispatch::HARNESS_UPGRADE_PRINCIPAL;
 mod event_coverage;
 mod fleet;
 mod git;
@@ -512,7 +513,35 @@ fn commit_transaction(tx: Transaction<'_>, write_faulted: &Cell<bool>) -> Result
 }
 
 fn commit_sql(tx: &Transaction<'_>) -> rusqlite::Result<()> {
-    tx.execute_batch("COMMIT")
+    let started = COMMIT_OBSERVATION.with(|sample| sample.get().is_some().then(Instant::now));
+    let result = tx.execute_batch("COMMIT");
+    if let Some(started) = started
+        && result.is_ok()
+    {
+        let committed = Instant::now();
+        COMMIT_OBSERVATION.with(|sample| sample.set(Some(Some((committed, committed - started)))));
+    }
+    result
+}
+
+thread_local! {
+    static COMMIT_OBSERVATION: Cell<Option<Option<(Instant, Duration)>>> = const { Cell::new(None) };
+}
+
+/// Observe the successful SQL COMMIT in one synchronous Store operation.
+/// Readbacks and unsuccessful commits leave the observation empty.
+pub fn observe_commit<T>(operation: impl FnOnce() -> T) -> (T, Option<(Instant, Duration)>) {
+    struct Restore(Option<Option<(Instant, Duration)>>);
+
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            COMMIT_OBSERVATION.with(|sample| sample.set(self.0));
+        }
+    }
+
+    let _restore = Restore(COMMIT_OBSERVATION.with(|sample| sample.replace(Some(None))));
+    let result = operation();
+    (result, COMMIT_OBSERVATION.with(Cell::get).flatten())
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1560,7 +1589,7 @@ impl Store {
                 events: change.events,
             });
         }
-        let result = self.dispatch_inner(id, now, None, None);
+        let result = self.dispatch_inner(id, now, None, None, None);
         self.fault_on_persistence_error(&result);
         result
     }
@@ -1579,7 +1608,7 @@ impl Store {
             ));
         }
         let mut input = SendInput::default();
-        let result = self.dispatch_inner(id, now, None, Some(&mut input));
+        let result = self.dispatch_inner(id, now, None, None, Some(&mut input));
         self.fault_on_persistence_error(&result);
         let change = result?;
         Ok(Change {
@@ -1601,9 +1630,87 @@ impl Store {
         binding: &core::ProfileStoreResult,
     ) -> Result<Change<Command>> {
         self.ensure_writer_healthy()?;
-        let result = self.dispatch_inner(id, now, Some((expected_agent, binding)), None);
+        let result = self.dispatch_inner(id, now, Some((expected_agent, binding)), None, None);
         self.fault_on_persistence_error(&result);
         result
+    }
+
+    /// Refresh the executable pinned by an ordinary Agent's retained route
+    /// while atomically dispatching its exact admitted Resume.
+    pub fn dispatch_with_resume_executable(
+        &mut self,
+        id: &str,
+        now: i64,
+        expected_agent: &Agent,
+        qualification: &core::api::RouteQualificationBinding,
+    ) -> Result<Change<Command>> {
+        self.ensure_writer_healthy()?;
+        let result =
+            self.dispatch_inner(id, now, None, Some((expected_agent, qualification)), None);
+        self.fault_on_persistence_error(&result);
+        result
+    }
+
+    /// Use the existing command outbox for a qualified idle handoff. Its
+    /// authority is internal and never comes from caller-supplied Stop args.
+    pub fn submit_harness_upgrade_stop(
+        &mut self,
+        agent: &Agent,
+        qualification: &core::api::RouteQualificationBinding,
+        now: i64,
+    ) -> Result<Option<Admission>> {
+        let Some(current) = self.get_agent(&agent.id)? else {
+            return Ok(None);
+        };
+        if current.generation != agent.generation
+            || current.profile_snapshot != agent.profile_snapshot
+            || !dispatch::harness_upgrade_idle_on(&self.connection, &current, None)?
+        {
+            return Ok(None);
+        }
+        definitions::refreshed_resume_profile_snapshot(&self.connection, &current, qualification)?;
+        let mut request = SubmitCommand::new(Ulid::generate().to_string(), "stop");
+        request.target = Some(current.id);
+        request.expected_generation = Some(current.generation);
+        request.args = json!({
+            "force": false,
+            "qualification": qualification,
+            "resume_id": Ulid::generate().to_string(),
+        });
+        self.submit(dispatch::HARNESS_UPGRADE_PRINCIPAL, request, now)
+            .map(Some)
+    }
+
+    /// An intervening Owner Stop supersedes the automatic handoff. Read the
+    /// latest Stop before testing its principal, generation and custody proof.
+    pub fn pending_harness_upgrade_resume(&self, agent: &Agent) -> Result<Option<String>> {
+        self.ensure_committed_reads()?;
+        if agent.observe_only || agent.archived || agent.state != AgentState::Stopped {
+            return Ok(None);
+        }
+        let id: Option<String> = db!(self
+            .connection
+            .query_row(
+                "SELECT id FROM commands WHERE target=?1 AND generation=?2 AND verb='stop'
+             ORDER BY rowid DESC LIMIT 1",
+                params![parse_agent_id(&agent.id)?, agent.generation],
+                |row| row.get(0),
+            )
+            .optional());
+        let Some(id) = id else { return Ok(None) };
+        let Some(stop) = self.get_command(&id)? else {
+            return Ok(None);
+        };
+        if stop.principal != dispatch::HARNESS_UPGRADE_PRINCIPAL
+            || stop.state != CommandState::Applied
+            || !stop.outcome.as_ref().is_some_and(|proof| {
+                proof["process_custody_exit_proven"] == true
+                    && proof["native_source_drain_proven"] == true
+            })
+        {
+            return Ok(None);
+        }
+        Ok(stop.args["resume_id"].as_str().map(str::to_owned))
     }
 
     /// Settle a known command result. `unknown` is durable and does not authorize

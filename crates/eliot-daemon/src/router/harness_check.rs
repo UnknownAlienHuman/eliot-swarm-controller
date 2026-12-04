@@ -70,6 +70,89 @@ impl HarnessCheckCleanupScan {
 }
 
 impl Router {
+    /// Use the same maintenance wake as harness checks. The Stop and Resume
+    /// receipts, rather than the maintenance pass, own handoff progress.
+    async fn maintain_harness_upgrades(&self) -> Result<()> {
+        let mut after = None;
+        loop {
+            let (page, truncated) = self
+                .inner
+                .store
+                .lock()
+                .await
+                .list_agents(after.as_deref(), CLEANUP_CANDIDATE_PAGE)?;
+            let Some(last) = page.last() else {
+                return Ok(());
+            };
+            let exhausted = page.len() < CLEANUP_CANDIDATE_PAGE && !truncated;
+            after = Some(last.id.clone());
+            for agent in page {
+                if self.inner.mode.load(Ordering::SeqCst) != MODE_OPEN {
+                    return Ok(());
+                }
+                if let Err(error) = self.advance_harness_upgrade(&agent).await {
+                    crate::logging::record(
+                        &self.secret_policy_snapshot(),
+                        "harness.upgrade_deferred",
+                        &[("agent", &agent.id)],
+                        Some(&error),
+                    );
+                }
+            }
+            if exhausted {
+                return Ok(());
+            }
+        }
+    }
+
+    async fn advance_harness_upgrade(&self, agent: &Agent) -> Result<()> {
+        let admission = if agent.state == AgentState::Idle
+            && agent.active_turn.is_none()
+            && !agent.archived
+            && self
+                .inner
+                .plugin_host
+                .controls_generation(&agent.id, agent.generation)
+        {
+            let Some(binding) = self.qualified_resume_executable(agent, false).await? else {
+                return Ok(());
+            };
+            let mut store = self.inner.store.lock().await;
+            self.check_command_admission_mode("stop")?;
+            let admission = store.submit_harness_upgrade_stop(agent, &binding, now_ms())?;
+            if let Some(admission) = &admission {
+                self.publish_locked(&admission.events);
+            }
+            admission
+        } else if agent.state == AgentState::Stopped {
+            let mut store = self.inner.store.lock().await;
+            self.check_command_admission_mode("resume")?;
+            let Some(resume_id) = store.pending_harness_upgrade_resume(agent)? else {
+                return Ok(());
+            };
+            if store.get_command(&resume_id)?.is_some() {
+                return Ok(());
+            }
+            let mut request = SubmitCommand::new(resume_id, "resume");
+            request.target = Some(agent.id.clone());
+            request.expected_generation = Some(agent.generation);
+            let admission =
+                store.submit(eliot_store::HARNESS_UPGRADE_PRINCIPAL, request, now_ms())?;
+            self.publish_locked(&admission.events);
+            Some(admission)
+        } else {
+            None
+        };
+        if let Some(admission) = admission
+            && admission.is_new
+            && command_needs_worker(&admission.command)
+        {
+            self.schedule_admission(&admission);
+            self.signal_progress();
+        }
+        Ok(())
+    }
+
     /// Refresh the Store from the observed installation and admit one due
     /// check after interrupted Agents have been cleaned up.
     pub(crate) async fn maintain_harness_checks(
@@ -81,6 +164,7 @@ impl Router {
         if available == 0 || self.inner.mode.load(Ordering::SeqCst) != MODE_OPEN {
             return Ok((Vec::new(), Vec::new()));
         }
+        self.maintain_harness_upgrades().await?;
         let now = now_ms();
         let due = {
             let mut store = self.inner.store.lock().await;

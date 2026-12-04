@@ -16,7 +16,8 @@ use eliot_core::{
     Agent, AgentState, Command, CommandState, CompactionFailure, Error, Event, FailureOrigin,
     FrozenScriptRun, InjectPoint, Result, SecretPolicy, WorkspacePhase,
     api::{
-        FrozenGitFetch, HarnessCapabilities, ProjectRegistrationView, configure_uses_native_session,
+        FrozenGitFetch, HarnessCapabilities, ProjectRegistrationView, RouteQualificationBinding,
+        configure_uses_native_session,
     },
     classify_dispatched_error,
 };
@@ -102,7 +103,7 @@ pub(super) enum RunWorkerStart {
 struct PreparedCommand {
     command: Command,
     git_fetch_registration: Option<ProjectRegistrationView>,
-    launch_binding: Option<(Agent, eliot_plugin::protocol::ProfileStoreResult)>,
+    start_binding: Option<StartBinding>,
     resume_source_state: Option<Value>,
 }
 
@@ -114,8 +115,13 @@ struct DispatchedCommand {
 /// Launch/resume start inputs captured before dispatch: the native Store
 /// binding for a Codex launch and the retained source state for a resume.
 struct StartInputs {
-    launch_binding: Option<(Agent, eliot_plugin::protocol::ProfileStoreResult)>,
+    start_binding: Option<StartBinding>,
     resume_source_state: Option<Value>,
+}
+
+enum StartBinding {
+    Launch(Agent, eliot_plugin::protocol::ProfileStoreResult),
+    Resume(Agent, RouteQualificationBinding),
 }
 
 impl Router {
@@ -166,7 +172,7 @@ impl Router {
                 &id,
                 &mut receiver,
                 &prepared.command,
-                &prepared.launch_binding,
+                &prepared.start_binding,
             )
             .await
         else {
@@ -243,7 +249,7 @@ impl Router {
         Some(PreparedCommand {
             command,
             git_fetch_registration,
-            launch_binding: inputs.launch_binding,
+            start_binding: inputs.start_binding,
             resume_source_state: inputs.resume_source_state,
         })
     }
@@ -1141,9 +1147,9 @@ impl Router {
         } else {
             None
         };
-        let (resume_profile, resume_source_state) = if command.verb == "resume" {
+        let (resume_agent, resume_source_state) = if command.verb == "resume" {
             match self.capture_resume_source_state(id).await {
-                Ok((profile, source_state)) => (Some(profile), Some(source_state)),
+                Ok((agent, source_state)) => (Some(agent), Some(source_state)),
                 Err(error) => {
                     self.reject_undispatched_error(id, &error).await;
                     return None;
@@ -1155,7 +1161,7 @@ impl Router {
         let controlled_profile = launch_agent
             .as_ref()
             .map(|agent| &agent.profile_snapshot)
-            .or(resume_profile.as_ref());
+            .or(resume_agent.as_ref().map(|agent| &agent.profile_snapshot));
         if let Some(profile) = controlled_profile
             && profile.get("route_binding").is_some()
             && let Err(error) = crate::proxy::check_profile_ready(profile).await
@@ -1163,7 +1169,7 @@ impl Router {
             self.reject_undispatched_error(id, &error).await;
             return None;
         }
-        let launch_binding = if let Some(agent) = launch_agent {
+        let start_binding = if let Some(agent) = launch_agent {
             if eliot_core::api::HarnessCapabilities::of(&agent.harness)
                 .frozen_store_environment
                 .is_some()
@@ -1199,15 +1205,23 @@ impl Router {
                         return None;
                     }
                 };
-                Some((agent, binding))
+                Some(StartBinding::Launch(agent, binding))
             } else {
                 None // Fake retains its ordinary dispatch; no metadata filesystem I/O.
+            }
+        } else if let Some(agent) = resume_agent {
+            match self.qualified_resume_executable(&agent, true).await {
+                Ok(binding) => binding.map(|binding| StartBinding::Resume(agent, binding)),
+                Err(error) => {
+                    self.reject_undispatched_error(id, &error).await;
+                    return None;
+                }
             }
         } else {
             None
         };
         Some(StartInputs {
-            launch_binding,
+            start_binding,
             resume_source_state,
         })
     }
@@ -1221,7 +1235,7 @@ impl Router {
         id: &str,
         receiver: &mut broadcast::Receiver<Event>,
         command: &Command,
-        launch_binding: &Option<(Agent, eliot_plugin::protocol::ProfileStoreResult)>,
+        start_binding: &Option<StartBinding>,
     ) -> Option<DispatchedCommand> {
         loop {
             self.refresh_model_hold_for_dispatch(command).await;
@@ -1251,9 +1265,18 @@ impl Router {
                         }
                     }
                 }
-                let dispatched = match launch_binding {
-                    Some((expected_agent, binding)) => store
+                let dispatched = match start_binding {
+                    Some(StartBinding::Launch(expected_agent, binding)) => store
                         .dispatch_with_native_store_binding(id, now_ms(), expected_agent, binding)
+                        .map(|change| {
+                            (
+                                change.value,
+                                eliot_store::SendInput::default(),
+                                change.events,
+                            )
+                        }),
+                    Some(StartBinding::Resume(expected_agent, binding)) => store
+                        .dispatch_with_resume_executable(id, now_ms(), expected_agent, binding)
                         .map(|change| {
                             (
                                 change.value,
@@ -1744,8 +1767,8 @@ impl Router {
     pub(super) async fn capture_resume_source_state(
         &self,
         command_id: &str,
-    ) -> Result<(Value, Value)> {
-        let (profile, mut source_state) = {
+    ) -> Result<(Agent, Value)> {
+        let (agent, mut source_state) = {
             let store = self.inner.store.lock().await;
             let command = store
                 .get_command(command_id)?
@@ -1761,10 +1784,10 @@ impl Router {
                 .ok_or_else(|| Error::new(ErrorCode::NotFound, "resume Agent was not found"))?;
             validate_retained_resume_agent(&agent, &command)?;
             let source_state = retained_resume_source(&store, &agent)?;
-            (agent.profile_snapshot, source_state)
+            (agent, source_state)
         };
         self.redact_native_value(&mut source_state);
-        Ok((profile, source_state))
+        Ok((agent, source_state))
     }
 }
 
