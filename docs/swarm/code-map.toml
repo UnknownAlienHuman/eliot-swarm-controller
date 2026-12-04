@@ -2560,6 +2560,15 @@ take = "Keep the exact plan, job outcome and ownership or absence evidence."
 target = "integrator.md"
 
 [[entry]]
+path = "crates/eliot-daemon/src/router/cleanup/worktree_cache.rs"
+fate = "keep"
+stage = 12
+target = "operations.md"
+take = "Discover, measure and reclaim tagged worktree caches with a fresh custody check."
+why = "Bounded cache retention for exact managed Agent and Task worktrees."
+src = "checked"
+
+[[entry]]
 path = "crates/eliot-daemon/src/router/command.rs"
 fate = "rewrite"
 stage = 2

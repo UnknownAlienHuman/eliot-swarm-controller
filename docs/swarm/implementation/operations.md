@@ -65,7 +65,25 @@ worktree, Git refs, tracked files, and changes outside the declared scratch
 stay available. Stand expiry uses the registered stand identity, expiry, and
 custody evidence.
 
-**Донор:** `crates/eliot-daemon/src/router/task_records.rs`, `crates/eliot-store/src/task_attempts.rs`, `crates/eliot-daemon/src/router/legacy_reset_settlement.rs` and `crates/eliot-daemon/src/work_truth_repo.rs` supply the Stage 12 Task detail and reset settlement paths.
+The cleanup owner also sweeps rebuildable caches in retained managed worktrees.
+A child directory with a regular `CACHEDIR.TAG` bearing the
+[Cache Directory Tagging Specification](https://bford.info/cachedir/)
+signature is eligible after its
+Agent becomes terminal or its Task Attempt ends, is superseded, or belongs to
+a done or cancelled Task. Committed workspace and writer custody must still
+permit removal. The bounded maintenance pass rechecks custody and directory
+identity before removing only the cache. It skips links and reparse points
+and preserves the checkout, its branch, and files outside the cache, including
+dirty source. An unresolved historical turn can keep a whole worktree while
+its cache remains eligible once writer custody is closed.
+
+Owner `cleanup plan` lists eligible cache paths and measured bytes in
+`worktree_caches`. A measurement that exceeds the scan budget is unknown.
+The automatic cleanup event records the bytes of removed caches. Qualification
+builds a Cargo target in a stopped Agent's worktree and in a superseded Attempt's
+worktree, reads the measured bytes, and checks that source and refs survive.
+
+**Донор:** `crates/eliot-daemon/src/router/task_records.rs`, `crates/eliot-store/src/task_attempts.rs`, `crates/eliot-daemon/src/router/legacy_reset_settlement.rs` and `crates/eliot-daemon/src/work_truth_repo.rs` supply the Stage 12 Task detail and reset settlement paths. `crates/eliot-daemon/src/router/cleanup/worktree_cache.rs` owns the cache pass and preview. `crates/eliot-store/src/cleanup.rs` and Task Attempt custody verify that writers are settled.
 
 ### Рестарт, обновление, откат, упаковка
 

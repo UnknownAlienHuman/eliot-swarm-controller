@@ -680,7 +680,7 @@ pub(super) fn require_workspace_owner_deletable(tx: &Transaction<'_>, agent: &Ag
                 "worktree is bound to a current project assignment",
             ));
         }
-        if workspace_has_borrowers(tx, &agent.id, &workspace.worktree_path)? {
+        if workspace_has_borrowers(tx, Some(&agent.id), &workspace.worktree_path)? {
             return Err(Error::new(
                 ErrorCode::WorkspaceHasBorrowers,
                 "another nonterminal Agent references this worktree or a descendant",
@@ -1116,17 +1116,19 @@ pub(super) fn gate_workspace_start(
 
 pub(super) fn workspace_has_borrowers(
     connection: &Connection,
-    owner: &str,
+    owner: Option<&str>,
     path: &str,
 ) -> Result<bool> {
     let mut statement = connection
         .prepare(
-            "SELECT workspace FROM agents WHERE id <> ?1 AND workspace IS NOT NULL
+            "SELECT workspace FROM agents WHERE (?1 IS NULL OR id <> ?1) AND workspace IS NOT NULL
              AND state IN ('created','starting','idle','busy','waiting','unknown')",
         )
         .map_err(sql_error!())?;
     let borrowers = statement
-        .query_map([parse_agent_id(owner)?], |row| row.get::<_, String>(0))
+        .query_map([owner.map(parse_agent_id).transpose()?], |row| {
+            row.get::<_, String>(0)
+        })
         .map_err(sql_error!())?;
     for borrower in borrowers {
         if managed_path_contains(path, &borrower.map_err(sql_error!())?) {
@@ -1176,7 +1178,7 @@ pub(super) fn require_workspace_removable(
             "cancel the pending start before removing its workspace",
         ));
     }
-    if workspace_has_borrowers(connection, &agent.id, &workspace.worktree_path)? {
+    if workspace_has_borrowers(connection, Some(&agent.id), &workspace.worktree_path)? {
         return Err(Error::new(
             ErrorCode::Busy,
             "another nonterminal Agent references this worktree or a descendant",
@@ -1258,7 +1260,7 @@ pub(super) fn require_workspace_removable(
 
 pub(super) const WORKSPACE_REMOVAL_QUIET_MS: i64 = 60_000;
 
-fn assignment_overlaps_workspace(connection: &Connection, path: &str) -> Result<bool> {
+pub(super) fn assignment_overlaps_workspace(connection: &Connection, path: &str) -> Result<bool> {
     let mut statement = connection
         .prepare("SELECT workspace_path FROM project_assignments WHERE workspace_path IS NOT NULL")
         .map_err(sql_error!())?;
@@ -1640,7 +1642,7 @@ pub(crate) fn reconcile_no_write_removal_tx(
                 && !agent.observe_only
                 && agent.active_turn.is_none()
         })
-        || workspace_has_borrowers(tx, &proof.agent, &proof.worktree_path)?
+        || workspace_has_borrowers(tx, Some(&proof.agent), &proof.worktree_path)?
         || repo_git_write_blocked_tx(tx, id, &proof.repo_common_dir)?
     {
         return Ok(None);
@@ -2497,6 +2499,7 @@ impl Store {
                         .map(|(task, generation, attempt): &(String, i64, String)| {
                             (task.as_str(), *generation, attempt.as_str())
                         }),
+                    None,
                     100,
                 )?;
                 let Some(last) = page.last() else {

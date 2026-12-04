@@ -769,6 +769,7 @@ pub(crate) struct CleanupTree {
     _parent: std::sync::Arc<Directory>,
     entries: Vec<CleanupEntry>,
     scanned: usize,
+    cache: bool,
     pub(crate) identity: String,
     pub(crate) bytes: u64,
     pub(crate) contains_daemon_lock: bool,
@@ -781,6 +782,7 @@ const MAX_CLEANUP_TREE_ENTRIES: usize = 262_144;
 enum CleanupEntry {
     Plain(File),
     CargoLinks(hard_links::Group),
+    CacheRoot { tag: File, directory: File },
 }
 
 #[cfg(windows)]
@@ -801,7 +803,15 @@ impl CleanupTree {
         deadline: std::time::Instant,
         cargo_links: bool,
     ) -> Result<Self> {
-        Self::open_tree(parent, path, deadline, cargo_links, None)
+        Self::open_tree(parent, path, deadline, cargo_links, None, false)
+    }
+
+    pub(crate) fn open_cache(
+        parent: std::sync::Arc<Directory>,
+        path: &Path,
+        deadline: std::time::Instant,
+    ) -> Result<Self> {
+        Self::open_tree(parent, path, deadline, true, None, true)
     }
 
     pub(crate) fn open_stand(
@@ -827,6 +837,7 @@ impl CleanupTree {
             deadline,
             false,
             Some(&mut stand),
+            false,
         )
     }
 
@@ -836,6 +847,7 @@ impl CleanupTree {
         deadline: std::time::Instant,
         cargo_links: bool,
         mut stand: Option<&mut StandTreeScan<'_>>,
+        cache: bool,
     ) -> Result<Self> {
         if stand.is_none()
             && let Some(name) = path.file_name().and_then(|name| name.to_str())
@@ -861,12 +873,23 @@ impl CleanupTree {
         {
             return Err(stand_identity_changed());
         }
+        let cache_tag = if cache {
+            let mut tag = native::open_cleanup(&root, std::ffi::OsStr::new(CACHE_TAG_NAME), false)
+                .map_err(cleanup_open_error)?;
+            if !valid_cache_tag(&mut tag) {
+                return Err(Error::new(ErrorCode::IdentityChanged, "cache tag changed"));
+            }
+            Some((check_cleanup_file(&tag)?, tag))
+        } else {
+            None
+        };
         let mut tree = Self {
             _parent: parent,
             entries: Vec::new(),
             scanned: 1,
+            cache,
             identity,
-            bytes: 0,
+            bytes: cache_tag.as_ref().map_or(0, |(bytes, _)| *bytes),
             contains_daemon_lock: false,
         };
         let mut links = cargo_links
@@ -897,7 +920,13 @@ impl CleanupTree {
             tree.entries
                 .extend(stand.marker.take().map(CleanupEntry::Plain));
         }
-        tree.entries.push(CleanupEntry::Plain(root));
+        tree.entries.push(match cache_tag {
+            Some((_, tag)) => CleanupEntry::CacheRoot {
+                tag,
+                directory: root,
+            },
+            None => CleanupEntry::Plain(root),
+        });
         Ok(tree)
     }
 
@@ -945,6 +974,9 @@ impl CleanupTree {
                 ));
             }
             let text = name.to_str().ok_or_else(refused)?;
+            if self.cache && depth == 0 && text.eq_ignore_ascii_case(CACHE_TAG_NAME) {
+                continue;
+            }
             plain(text)?;
             if stand.is_none() {
                 cleanup_name(text)?;
@@ -1068,6 +1100,14 @@ impl CleanupTree {
                 CleanupEntry::CargoLinks(group) => {
                     group.remove(&cancelled)?;
                     continue;
+                }
+                CleanupEntry::CacheRoot { tag, directory } => {
+                    // Keep the tag discoverable until all cache contents are gone.
+                    native::delete_cleanup_entry(&tag).map_err(|_| {
+                        Error::new(ErrorCode::Unknown, "cache tag could not be removed")
+                    })?;
+                    drop(tag);
+                    directory
                 }
             };
             let unknown = |_| {
@@ -1234,6 +1274,12 @@ fn require_single_cleanup_link(file: &File) -> Result<()> {
 }
 
 const MAX_VERIFIED_FILE_BYTES: usize = 256 * 1024;
+
+pub(crate) const CACHE_TAG_NAME: &str = "CACHEDIR.TAG";
+
+pub(crate) fn valid_cache_tag(file: &mut File) -> bool {
+    read(file).is_ok_and(|bytes| bytes.starts_with(b"Signature: 8a477f597d28d172789f06886806bc55"))
+}
 
 /// Bound the read to the verified file handle.
 pub(crate) fn read(file: &mut File) -> Result<Vec<u8>> {

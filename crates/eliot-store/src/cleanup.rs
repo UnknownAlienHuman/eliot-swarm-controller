@@ -174,6 +174,93 @@ impl Store {
         artifact_capacity(&self.connection)
     }
 
+    /// Whether the exact current managed workspace of a terminal ordinary
+    /// Agent has no remaining runtime or assignment custody. Historical turns
+    /// alone do not retain the cache once all possible writers are settled.
+    pub fn agent_cache_workspace_quiescent(
+        &self,
+        preparation: &core::WorkspacePreparation,
+    ) -> Result<bool> {
+        self.ensure_committed_reads()?;
+        let Some(workspace) = self.get_workspace(&preparation.agent)? else {
+            return Ok(false);
+        };
+        let Some(agent) = self.get_agent(&preparation.agent)? else {
+            return Ok(false);
+        };
+        if workspace != *preparation
+            || workspace.target_generation != agent.generation
+            || !matches!(
+                workspace.phase,
+                core::WorkspacePhase::Ready | core::WorkspacePhase::Failed
+            )
+            || !matches!(
+                agent.state,
+                AgentState::Stopped | AgentState::Failed | AgentState::Lost
+            )
+            || agent.observe_only
+            || agent.active_turn.is_some()
+        {
+            return Ok(false);
+        }
+        let agent_num = parse_agent_id(&agent.id)?;
+        let held: bool = self.connection.query_row(
+            "SELECT capacity_generation IS NOT NULL
+                 OR EXISTS(SELECT 1 FROM processes INDEXED BY processes_live_owner WHERE
+                           (owner GLOB 'agent:a'||?1||'#*' OR owner GLOB 'workspace:a'||?1||'#*')
+                           AND state IN ('running','unknown'))
+                 OR EXISTS(SELECT 1 FROM goal_markers WHERE agent=?1 AND state IN ('running','unknown'))
+                 OR EXISTS(SELECT 1 FROM source_state WHERE agent=?1 AND state='open'
+                           AND source NOT IN ('daemon','os','git','workspace_process'))
+                 OR EXISTS(SELECT 1 FROM commands WHERE target=?1 AND state IN ('accepted','queued','dispatched','unknown'))
+                 OR EXISTS(SELECT 1 FROM turns WHERE agent=?1 AND state='running')
+             FROM agents WHERE id=?1",
+            params![agent_num],
+            |row| row.get(0),
+        ).map_err(sql_error!())?;
+        Ok(!held
+            && !workspace::assignment_overlaps_workspace(
+                &self.connection,
+                &workspace.worktree_path,
+            )?
+            && !workspace::workspace_has_borrowers(
+                &self.connection,
+                Some(&agent.id),
+                &workspace.worktree_path,
+            )?)
+    }
+
+    /// Identifies the narrow case where a retained unknown turn from an older
+    /// generation is the only historical cleanup gate for a terminal worktree.
+    pub fn cleanup_has_retained_unknown_turn(&self, artifact: &ArtifactView) -> Result<bool> {
+        self.ensure_committed_reads()?;
+        if artifact.kind != ArtifactKind::Worktree {
+            return Ok(false);
+        }
+        let Some(agent) = self.get_agent(&artifact.agent)? else {
+            return Ok(false);
+        };
+        let Some(workspace) = self.get_workspace(&artifact.agent)? else {
+            return Ok(false);
+        };
+        if !cleanup_terminal(agent.state)
+            || workspace.worktree_path != artifact.path
+            || !self.agent_cache_workspace_quiescent(&workspace)?
+        {
+            return Ok(false);
+        }
+        let agent_num = parse_agent_id(&agent.id)?;
+        let current_unknown: bool = self.connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM turns WHERE agent=?1 AND generation=?2 AND state='unknown')",
+            params![agent_num, agent.generation], |row| row.get(0),
+        ).map_err(sql_error!())?;
+        let older_unknown: bool = self.connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM turns WHERE agent=?1 AND generation<?2 AND state='unknown')",
+            params![agent_num, agent.generation], |row| row.get(0),
+        ).map_err(sql_error!())?;
+        Ok(older_unknown && !current_unknown)
+    }
+
     pub(super) fn prune_cleanup_metadata(&mut self, now: i64) -> Result<(i64, i64)> {
         let tx = self
             .connection
@@ -1864,6 +1951,7 @@ impl Store {
                     plan_id: request.plan_id.clone(),
                     created_at: 0,
                     items: Vec::new(),
+                    worktree_caches: Vec::new(),
                     inventory_issues: Vec::new(),
                     truncated: false,
                     continuation: None,
@@ -2112,7 +2200,11 @@ impl Store {
         if project_assignment::workspace_path_bound(&self.connection, &artifact.path)? {
             return Ok(Some(ErrorCode::AssignmentBound));
         }
-        if workspace::workspace_has_borrowers(&self.connection, &artifact.agent, &artifact.path)? {
+        if workspace::workspace_has_borrowers(
+            &self.connection,
+            Some(&artifact.agent),
+            &artifact.path,
+        )? {
             return Ok(Some(ErrorCode::WorkspaceBorrowed));
         }
         Ok(None)
