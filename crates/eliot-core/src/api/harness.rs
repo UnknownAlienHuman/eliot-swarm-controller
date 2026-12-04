@@ -413,6 +413,7 @@ pub struct ProfileCapabilities {
     pub local_provider: Option<LocalProviderProfile>,
     pub launch_model_scope: LaunchModelScope,
     pub project_doc_max_bytes: bool,
+    pub cyber_access_program: bool,
     /// Native approval selector in profile summaries. The default field is `approval_policy`.
     pub approval_field: Option<&'static str>,
     pub native_subagents_policy: Option<super::native_profile::NativeSubagentsPolicy>,

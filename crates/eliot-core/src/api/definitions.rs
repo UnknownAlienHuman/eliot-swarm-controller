@@ -255,6 +255,7 @@ pub enum RouteQualificationRefusal {
     VersionBelowMinimum { minimum: String },
     CapabilityMissing { capability: TaskRouteCapability },
     TaskRouteProbeUnverified,
+    CyberAccessProgramUnverified { program: crate::CyberAccessProgram },
     OsIsolationUnverified,
     NetworkIsolationUnverified,
     DetachedCustodyUnverified,
@@ -283,6 +284,9 @@ impl RouteQualificationRefusal {
             }
             Self::TaskRouteProbeUnverified => {
                 "the selected harness task capabilities could not be verified".into()
+            }
+            Self::CyberAccessProgramUnverified { program } => {
+                format!("Codex model/list did not verify cyber access program {program} for the selected model")
             }
             Self::OsIsolationUnverified => "the requested OS isolation is unverified".into(),
             Self::NetworkIsolationUnverified => {

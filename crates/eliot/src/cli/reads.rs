@@ -934,6 +934,9 @@ pub(crate) fn print_doctor_table(response: &HarnessDoctorResponse) {
             issue.profile
         );
     }
+    for (profile, reason) in &response.profile_cyber_access_program_issues {
+        outln!("Codex profile {profile} has an unverified cyber access program. {reason}");
+    }
     if response.owner_rules_check_unavailable {
         outln!("Owner rules comparison unavailable");
     }

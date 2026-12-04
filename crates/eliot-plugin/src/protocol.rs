@@ -341,6 +341,9 @@ pub struct ModelListParams {
     pub workspace: Option<String>,
     #[serde(default)]
     pub part: ModelListPart,
+    /// Check the frozen profile's selected program against the exact model.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub qualify_cyber_access_program: bool,
 }
 
 /// Host-owned scratch subtree for OpenCode's short-lived reader credentials.

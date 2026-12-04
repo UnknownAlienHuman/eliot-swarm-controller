@@ -31,10 +31,10 @@ use eliot_core::api::{
     TaskTurnAction, TaskTurnCommand, TaskTurnControlReceipt, TaskTurnControlState,
 };
 use eliot_core::{
-    CommandScope, CompactionFailure, CompactionFailureStage, ContextOutcome, Error, InjectArgs,
-    InjectPoint, McpPolicy, NativeStoreBinding, Result, RuntimeDeadlines, SecretPolicy,
-    TaskAttemptInitialSendParams, TaskAttemptStartParams, TaskNativeSession, TaskRevisionAck,
-    TaskRevisionChangedParams,
+    CommandScope, CompactionFailure, CompactionFailureStage, ContextOutcome, CyberAccessProgram,
+    Error, InjectArgs, InjectPoint, McpPolicy, NativeStoreBinding, Result, RuntimeDeadlines,
+    SecretPolicy, TaskAttemptInitialSendParams, TaskAttemptStartParams, TaskNativeSession,
+    TaskRevisionAck, TaskRevisionChangedParams,
 };
 use eliot_plugin::{
     AgentCommandParams, AgentCommandVerb, AgentSnapshotParams, AgentStartParams, AgentStopParams,
@@ -111,6 +111,7 @@ struct TaskSession {
     native_ref: String,
     selected_model: String,
     selected_effort: Option<String>,
+    cyber_access_program: Option<CyberAccessProgram>,
     native: NativeProcess,
     client: NativeClient,
     resumed: bool,
@@ -331,6 +332,7 @@ struct AgentSession {
     /// Pinned reasoning effort, or `None` when the profile omitted it and
     /// the native/provider default is preserved by omitting the wire field.
     selected_effort: Option<String>,
+    cyber_access_program: Option<CyberAccessProgram>,
     /// Actual native readback effort from thread start/resume. Used only to
     /// preserve the native selection through the full collaboration-settings
     /// replacement when the profile effort is omitted; `requested` stays
@@ -447,6 +449,7 @@ struct NativeStartContext<'a> {
     catalogue_digest: Option<&'a str>,
     metadata_secrets: &'a [String],
     resuming: bool,
+    cyber_access_program: Option<CyberAccessProgram>,
 }
 
 /// Validated Codex start plan: every frozen-profile, workspace and launch
@@ -460,6 +463,7 @@ struct ValidatedStartPlan {
     requested_model: Option<String>,
     daemon_model: Option<String>,
     requested_effort: Option<String>,
+    cyber_access_program: Option<CyberAccessProgram>,
     collaboration_mode: Option<NativeCollaborationModeKind>,
     permissions: String,
     approval_policy: String,
@@ -723,6 +727,7 @@ fn validate_start_plan(
         requested_model,
         daemon_model,
         requested_effort,
+        cyber_access_program: profile_cyber_access_program(profile.get("cyber_access_program"))?,
         collaboration_mode,
         permissions,
         approval_policy,
@@ -2169,15 +2174,29 @@ impl CodexPlugin {
         let snapshot =
             eliot_plugin::session::model_catalogue_profile(raw, occupied, "codex", "Codex", false)?;
         let route = CodexRoute::from_profile(snapshot)?;
-        let (launch, secrets, metadata_secrets) = self.reader_launch(snapshot, &json!({}))?;
+        let program = if raw["qualify_cyber_access_program"] == true {
+            profile_cyber_access_program(snapshot.get("cyber_access_program"))?
+        } else {
+            None
+        };
+        let empty_environment = json!({});
+        let environment = raw
+            .get("target_environment")
+            .filter(|_| program.is_some())
+            .unwrap_or(&empty_environment);
+        let (launch, secrets, metadata_secrets) = self.reader_launch(snapshot, environment)?;
         let entries = crate::discovery::list_models(
             launch,
             &route,
             &metadata_secrets,
             &secrets,
+            program.is_some(),
             tokio::time::Instant::now() + crate::discovery::READ_TIMEOUT,
         )
         .await?;
+        if let Some(program) = program {
+            require_cyber_access_program(&entries, snapshot["model"].as_str(), program)?;
+        }
         let default = entries
             .iter()
             .find(|entry| entry.is_default)
@@ -2548,6 +2567,8 @@ impl CodexPlugin {
         let profile = params.profile.as_object().ok_or_else(|| {
             local_start_plan_profile_error("TaskAttempt requires a frozen Codex profile")
         })?;
+        let cyber_access_program =
+            profile_cyber_access_program(profile.get("cyber_access_program"))?;
         if profile.get("harness").and_then(Value::as_str) != Some("codex") {
             return Err(local_start_plan_profile_error(
                 "Codex TaskAttempt received a profile for another harness",
@@ -2782,6 +2803,7 @@ impl CodexPlugin {
                     .and_then(Value::as_str),
                 metadata_secrets: &metadata_secrets,
                 resuming: params.native_session.is_some(),
+                cyber_access_program,
             },
         )
         .await?;
@@ -2941,6 +2963,7 @@ impl CodexPlugin {
             native_ref: native_ref.clone(),
             selected_model: selected.id,
             selected_effort: selected.effort,
+            cyber_access_program,
             native,
             client,
             resumed: params.native_session.is_some(),
@@ -3480,6 +3503,7 @@ impl CodexPlugin {
             input: task_native_input(params.text, params.correction_texts),
             cwd: None,
             model: Some(session.selected_model.clone()),
+            cyber_access_program: session.cyber_access_program,
             effort: params
                 .config
                 .effort_override
@@ -3692,6 +3716,7 @@ impl CodexPlugin {
                     input: task_native_input(params.text, params.correction_texts),
                     cwd: None,
                     model: Some(session.selected_model.clone()),
+                    cyber_access_program: session.cyber_access_program,
                     effort: params
                         .config
                         .effort_override
@@ -4111,6 +4136,7 @@ impl CodexPlugin {
             thread_id: None,
             native_scope: String::new(),
             selected_model: String::new(),
+            cyber_access_program: plan.cyber_access_program,
             selected_effort: None,
             native_effort: None,
             collaboration_mode: plan.collaboration_mode,
@@ -4180,6 +4206,7 @@ impl CodexPlugin {
                 catalogue_digest: plan.catalogue_digest.as_deref(),
                 metadata_secrets: &plan.metadata_secrets,
                 resuming: plan.resume_subject.is_some(),
+                cyber_access_program: plan.cyber_access_program,
             },
         )
         .await
@@ -4703,9 +4730,11 @@ impl CodexPlugin {
                 version: env!("CARGO_PKG_VERSION").to_owned(),
                 title: Some("Eliot".to_owned()),
             },
-            capabilities: experimental_api.then_some(NativeInitializeCapabilities {
-                experimental_api: true,
-            }),
+            capabilities: (experimental_api || context.cyber_access_program.is_some()).then_some(
+                NativeInitializeCapabilities {
+                    experimental_api: true,
+                },
+            ),
         };
         let init_value = serde_json::to_value(init_params).map_err(|_| {
             Error::new(
@@ -4838,19 +4867,27 @@ impl CodexPlugin {
                     "Codex Responses route requires an explicit model id",
                 )
             })?;
-            let catalogue_omits_model = if catalogue_changed {
-                let entries = discover_models(client).await;
-                let entry = entries
-                    .as_deref()
-                    .ok()
-                    .and_then(|entries| entries.iter().find(|entry| entry.id == requested));
-                if let Some(effort) = requested_effort {
-                    verify_catalogue_effort(entry, effort, true)?;
-                }
-                entries.is_ok() && entry.is_none()
-            } else {
-                false
-            };
+            let catalogue_omits_model =
+                if catalogue_changed || context.cyber_access_program.is_some() {
+                    let entries = discover_models(client).await;
+                    if let Some(program) = context.cyber_access_program {
+                        require_cyber_access_program(
+                            entries.as_ref().map_err(Clone::clone)?,
+                            Some(requested),
+                            program,
+                        )?;
+                    }
+                    let entry = entries
+                        .as_deref()
+                        .ok()
+                        .and_then(|entries| entries.iter().find(|entry| entry.id == requested));
+                    if let Some(effort) = requested_effort {
+                        verify_catalogue_effort(entry, effort, true)?;
+                    }
+                    entries.is_ok() && entry.is_none()
+                } else {
+                    false
+                };
             return Ok((
                 SelectedModel {
                     id: requested.to_owned(),
@@ -4891,6 +4928,9 @@ impl CodexPlugin {
                 })?;
             ModelSelection::new(&default.id, Some(default))
         };
+        if let Some(program) = context.cyber_access_program {
+            require_cyber_access_program(&entries, Some(selection.id), program)?;
+        }
         // An unchanged catalogue may omit an explicit profile selector as an
         // advisory. A daemon-selected default needs a row to verify its effort.
         let advisory_omission =
@@ -5389,6 +5429,7 @@ impl CodexPlugin {
         effort: Option<String>,
         collaboration_mode: Option<NativeCollaborationModeKind>,
         native_effort: Option<String>,
+        cyber_access_program: Option<CyberAccessProgram>,
     ) -> NativeTurnStartParams {
         NativeTurnStartParams {
             thread_id,
@@ -5406,6 +5447,7 @@ impl CodexPlugin {
             }),
             sandbox_policy: None,
             client_user_message_id: None,
+            cyber_access_program,
         }
     }
 
@@ -5533,6 +5575,15 @@ impl CodexPlugin {
             .model_override
             .clone()
             .unwrap_or_else(|| session.selected_model.clone());
+        if let Some(program) = session.cyber_access_program
+            && model != session.selected_model
+        {
+            let entries = discover_models(&session.native_client)
+                .await
+                .map_err(|error| error.with_code(ErrorCode::NativeNotDispatched))?;
+            require_cyber_access_program(&entries, Some(&model), program)
+                .map_err(|error| error.with_code(ErrorCode::NativeNotDispatched))?;
+        }
         let effort = params
             .effort_override
             .clone()
@@ -5559,6 +5610,7 @@ impl CodexPlugin {
             effort.clone(),
             session.collaboration_mode,
             session.native_effort.clone(),
+            session.cyber_access_program,
         );
         let encoded = serde_json::to_value(turn_params).map_err(|_| {
             Error::new(
@@ -6362,6 +6414,47 @@ fn verify_catalogue_effort(
 /// Bounded launch catalogue: per-page `RPC_TIMEOUT` capped by an overall
 /// launch budget, so two slow pages fit their individual budgets.
 const LAUNCH_CATALOGUE_BUDGET: std::time::Duration = std::time::Duration::from_secs(120);
+
+fn profile_cyber_access_program(value: Option<&Value>) -> Result<Option<CyberAccessProgram>> {
+    value
+        .map(|value| {
+            serde_json::from_value(value.clone()).map_err(|_| {
+                local_start_plan_profile_error(
+                    "Codex cyber_access_program must be standard, daybreakBlue or daybreakRed",
+                )
+            })
+        })
+        .transpose()
+}
+
+fn require_cyber_access_program(
+    entries: &[NativeModelEntry],
+    model: Option<&str>,
+    program: CyberAccessProgram,
+) -> Result<()> {
+    let entry = entries
+        .iter()
+        .find(|entry| model.map_or(entry.is_default, |id| entry.id == id));
+    if entry
+        .and_then(|entry| entry.available_access_programs.as_ref())
+        .is_some_and(|advertised| {
+            advertised
+                .cyber
+                .iter()
+                .any(|value| value == program.as_str())
+        })
+    {
+        return Ok(());
+    }
+    let model = model.or_else(|| entry.map(|entry| entry.id.as_str()));
+    Err(Error::new(
+        ErrorCode::ProfileError,
+        format!(
+            "Codex model/list did not advertise cyber access program {program} for {}",
+            model.unwrap_or("the native default model")
+        ),
+    ))
+}
 
 async fn discover_models(client: &NativeClient) -> Result<Vec<NativeModelEntry>> {
     // Only prerequisite reads ran; no thread or input was dispatched.
