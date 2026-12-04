@@ -20,7 +20,7 @@ use super::instructions::{InstructionInventoryPath, normalize_instruction_invent
 use crate::ErrorCode;
 use crate::{Error, Result};
 use serde::{Deserialize, Serialize};
-use std::sync::OnceLock;
+use std::{future::Future, pin::Pin, sync::OnceLock, time::Instant};
 
 pub mod profile_blocks;
 
@@ -522,6 +522,14 @@ pub type ShellCredentialProbe =
         std::time::Instant,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send>>;
 
+/// Negotiates the version-specific capabilities of the pinned executable.
+/// The returned set is intersected with the adapter's static declarations.
+pub type TaskRouteCapabilityProbe =
+    fn(
+        super::RouteExecutableIdentity,
+        Instant,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<super::TaskRouteCapability>>> + Send>>;
+
 /// Prelaunch capability declaration supplied by each built-in adapter.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct HarnessCapabilities {
@@ -530,6 +538,8 @@ pub struct HarnessCapabilities {
     pub native_route: NativeRoute,
     pub task_route_minimum: Option<[u64; 3]>,
     pub task_route_capabilities: &'static [super::TaskRouteCapability],
+    /// Runs a bounded, read-only native negotiation for Task route support.
+    pub task_route_capability_probe: Option<TaskRouteCapabilityProbe>,
     /// Recognize a stable vendor build suffix after the dash in a normalized version.
     pub release_build_suffix: Option<fn(&str) -> bool>,
     pub launch_capabilities: Option<super::HarnessLaunchCapabilities>,

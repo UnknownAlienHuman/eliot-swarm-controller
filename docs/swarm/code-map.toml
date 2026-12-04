@@ -5085,90 +5085,107 @@ src = "checked"
 
 [[entry]]
 path = "plugins/antigravity/src/capabilities.rs"
-fate = "delete"
+fate = "rewrite"
 stage = 12
-why = "reuse-map: Antigravity заменяется общим ACP (настоящий ACP v1 agy acp); ACP реализуется как второй харнесс (migration, этап 6); plugins/README.md относит Antigravity ко второй волне, конфликт отмечен; этап 12 — плагин Antigravity второй волны (migration.md)"
+target = "plugins/antigravity.md"
+why = "Declare Antigravity-specific launch policy and Runtime capabilities, with protocol support verified through the common ACP client."
 src = "checked"
 edits = [{ stage = 0, what = "удалить quota_readback и ModelLoginSource::Keyring; объявить retired_text_quota_holds только этому адаптеру; передать внешние GEMINI_API_KEY/GOOGLE_API_KEY/GOOGLE_APPLICATION_CREDENTIALS в отдельную HarnessCapabilities.external_route", refs = ["plugins/antigravity/src/capabilities.rs:30-33", "plugins/antigravity/src/capabilities.rs:57-69"], symbols = ["ModelLoginSource::Keyring", "NativeQuotaReadback::route_refusal"] }, { stage = 1, what = "Declare profile choices alongside the native subagent policy, provider strategy and native-auth availability used by the daemon projection. The sibling swarm helper uses the same resolve and classify callbacks where supplied.", symbols = ["capabilities::declaration"] }, { stage = 12, what = "при подключении структурной ACP-квоты убрать временную retired_text_quota_holds capability вместе с Store cleanup и вызывающими" }]
 
 [[entry]]
 path = "plugins/antigravity/src/catalog_presentation.rs"
-fate = "delete"
+fate = "keep"
 stage = 12
-why = "reuse-map: Antigravity заменяется общим ACP (настоящий ACP v1 agy acp); ACP реализуется как второй харнесс (migration, этап 6); plugins/README.md относит Antigravity ко второй волне, конфликт отмечен; этап 12 — плагин Antigravity второй волны (migration.md)"
+target = "plugins/antigravity.md"
+take = "Project native Antigravity model selectors into the shared catalogue."
+why = "Project native Antigravity model selectors into the shared catalogue."
 src = "checked"
 
 [[entry]]
 path = "plugins/antigravity/src/events.rs"
-fate = "delete"
+fate = "rewrite"
 stage = 12
-why = "reuse-map: Antigravity заменяется общим ACP (настоящий ACP v1 agy acp); ACP реализуется как второй харнесс (migration, этап 6); plugins/README.md относит Antigravity ко второй волне, конфликт отмечен; этап 12 — плагин Antigravity второй волны (migration.md)"
+target = "plugins/antigravity.md"
+why = "Translate Antigravity-specific updates, hooks, permission offers and provider evidence into scoped Runtime facts."
 src = "checked"
-edits = [{ stage = 0, what = "оба completion paths: текстовая квота даёт Failure и data.provider_hint {kind,retry_after_ms?,source}; не создавать ProviderRestriction/Hold; hint не запускает provider switch или retry", refs = ["plugins/antigravity/src/events.rs:968-1044", "plugins/antigravity/src/events.rs:2650-2784", "plugins/antigravity/src/quota.rs:16-41"], symbols = ["turn_restriction", "settle_native_stop"] }]
+edits = [{ stage = 0, what = "оба completion paths: текстовая квота даёт Failure и data.provider_hint {kind,retry_after_ms?,source}; не создавать ProviderRestriction/Hold; hint не запускает provider switch или retry", refs = ["plugins/antigravity/src/events.rs:968-1044", "plugins/antigravity/src/events.rs:2650-2784", "plugins/antigravity/src/quota.rs:16-41"], symbols = ["turn_restriction", "settle_native_stop"] }, { stage = 12, what = "Keep exact ordered Stop readback and the native transcript cursor until the retained Runtime source is the checkpoint read path.", symbols = ["eliot_plugin::stop_readback::OrderedStop", "eliot_plugin::stop_readback::OrderedStop::default", "StopCandidate", "eliot_plugin::stop_readback::StopProvenance", "eliot_plugin::stop_readback::StopProvenance::Active", "eliot_plugin::stop_readback::bind_stop", "checkpoints", "checkpoints::Checkpoints", "read_new", "take_identity_gap"] }]
 
 [[entry]]
 path = "plugins/antigravity/src/host.rs"
-fate = "delete"
+fate = "rewrite"
 stage = 12
-why = "reuse-map: Antigravity заменяется общим ACP (настоящий ACP v1 agy acp); ACP реализуется как второй харнесс (migration, этап 6); plugins/README.md относит Antigravity ко второй волне, конфликт отмечен; этап 12 — плагин Antigravity второй волны (migration.md)"
+target = "plugins/antigravity.md"
+why = "Dispatch both Antigravity execution scopes through the shared Runtime and translate commands to the ACP session."
 src = "checked"
 edits = [{ stage = 0, what = "quota.read (host.rs:239) отвечает unsupported вместо crate::quota::read", refs = ["plugins/antigravity/src/host.rs:239"] }]
 
 [[entry]]
 path = "plugins/antigravity/src/install.rs"
-fate = "delete"
+fate = "rewrite"
 stage = 12
-why = "reuse-map: Antigravity заменяется общим ACP (настоящий ACP v1 agy acp); ACP реализуется как второй харнесс (migration, этап 6); plugins/README.md относит Antigravity ко второй волне, конфликт отмечен; этап 12 — плагин Antigravity второй волны (migration.md)"
+target = "plugins/antigravity.md"
+why = "Verify the selected Antigravity executable and its negotiated ACP capability before launch."
 src = "checked"
 
 [[entry]]
 path = "plugins/antigravity/src/instructions.rs"
-fate = "delete"
+fate = "keep"
 stage = 12
-why = "reuse-map: Antigravity заменяется общим ACP (настоящий ACP v1 agy acp); ACP реализуется как второй харнесс (migration, этап 6); plugins/README.md относит Antigravity ко второй волне, конфликт отмечен; этап 12 — плагин Antigravity второй волны (migration.md)"
+target = "plugins/antigravity.md"
+take = "Describe the Antigravity instruction file vocabulary and project instruction paths."
+why = "Describe the Antigravity instruction file vocabulary and project instruction paths."
 src = "checked"
 
 [[entry]]
 path = "plugins/antigravity/src/lib.rs"
-fate = "delete"
+fate = "rewrite"
 stage = 12
-why = "reuse-map: Antigravity заменяется общим ACP (настоящий ACP v1 agy acp); ACP реализуется как второй харнесс (migration, этап 6); plugins/README.md относит Antigravity ко второй волне, конфликт отмечен; этап 12 — плагин Antigravity второй волны (migration.md)"
+target = "plugins/antigravity.md"
+why = "Export the Antigravity entry point and register it with the shared Runtime."
 src = "checked"
 edits = [{ stage = 0, what = "mod quota; (lib.rs:14) убирается вместе с quota.rs", refs = ["plugins/antigravity/src/lib.rs:14"] }]
 
 [[entry]]
 path = "plugins/antigravity/src/mcp.rs"
-fate = "delete"
+fate = "keep"
 stage = 12
-why = "reuse-map: Antigravity заменяется общим ACP (настоящий ACP v1 agy acp); ACP реализуется как второй харнесс (migration, этап 6); plugins/README.md относит Antigravity ко второй волне, конфликт отмечен; этап 12 — плагин Antigravity второй волны (migration.md)"
+target = "plugins/antigravity.md"
+take = "Prepare qualified per-profile Antigravity MCP configuration and own its cleanup."
+why = "Prepare qualified per-profile Antigravity MCP configuration and own its cleanup."
 src = "checked"
 
 [[entry]]
 path = "plugins/antigravity/src/native/mod.rs"
-fate = "delete"
+fate = "rewrite"
 stage = 12
-why = "reuse-map: Antigravity заменяется общим ACP (настоящий ACP v1 agy acp); ACP реализуется как второй харнесс (migration, этап 6); plugins/README.md относит Antigravity ко второй волне, конфликт отмечен; этап 12 — плагин Antigravity второй волны (migration.md)"
+target = "plugins/antigravity.md"
+why = "Expose common ACP wire types and the Antigravity-specific native translations."
 src = "checked"
 
 [[entry]]
 path = "plugins/antigravity/src/native/models.rs"
-fate = "delete"
+fate = "keep"
 stage = 12
-why = "reuse-map: Antigravity заменяется общим ACP (настоящий ACP v1 agy acp); ACP реализуется как второй харнесс (migration, этап 6); plugins/README.md относит Antigravity ко второй волне, конфликт отмечен; этап 12 — плагин Antigravity второй волны (migration.md)"
+target = "plugins/antigravity.md"
+take = "Read the Antigravity model catalogue without starting an ACP session."
+why = "Read the Antigravity model catalogue without starting an ACP session."
 src = "checked"
 
 [[entry]]
 path = "plugins/antigravity/src/profile.rs"
-fate = "delete"
+fate = "rewrite"
 stage = 12
-why = "reuse-map: Antigravity заменяется общим ACP (настоящий ACP v1 agy acp); ACP реализуется как второй харнесс (migration, этап 6); plugins/README.md относит Antigravity ко второй волне, конфликт отмечен; этап 12 — плагин Antigravity второй волны (migration.md)"
+target = "plugins/antigravity.md"
+why = "Freeze Antigravity-specific launch settings and pass the correct scoped Swarm MCP identity."
 src = "checked"
 
 [[entry]]
 path = "plugins/antigravity/src/profile_config.rs"
-fate = "delete"
+fate = "keep"
 stage = 12
-why = "reuse-map: Antigravity заменяется общим ACP (настоящий ACP v1 agy acp); ACP реализуется как второй харнесс (migration, этап 6); plugins/README.md относит Antigravity ко второй волне, конфликт отмечен; этап 12 — плагин Antigravity второй волны (migration.md)"
+target = "plugins/antigravity.md"
+take = "Parse the Antigravity-specific profile options that the shared launcher freezes."
+why = "Parse the Antigravity-specific profile options that the shared launcher freezes."
 src = "checked"
 
 [[entry]]
@@ -5187,9 +5204,11 @@ src = "checked"
 
 [[entry]]
 path = "plugins/antigravity/src/hooks.rs"
-fate = "delete"
+fate = "keep"
 stage = 12
-why = "reuse-map: hooks.rs правит .agents/hooks.json вендора, удаляется; этап 12 — плагин Antigravity второй волны (migration.md)"
+target = "plugins/antigravity.md"
+take = "Translate Antigravity hook callbacks through authenticated Runtime-owned IPC."
+why = "Translate Antigravity hook callbacks through authenticated Runtime-owned IPC."
 src = "checked"
 
 [[entry]]
@@ -5197,7 +5216,7 @@ path = "plugins/antigravity/src/native/client.rs"
 fate = "donor"
 stage = 12
 target = "plugins/acp.md"
-take = "клиент AGY ACP поверх общего child transport как основа общего ACP-плагина"
+take = "Generic ACP request correlation and bounded IO moved to eliot-plugin; Antigravity ordered frame classification moved to native/frames.rs."
 why = "reuse-map: взять native/client.rs как основу общего ACP-плагина; этап 12 — плагин Antigravity второй волны (migration.md)"
 src = "reuse-map"
 
@@ -5206,17 +5225,16 @@ path = "plugins/antigravity/src/native/types.rs"
 fate = "donor"
 stage = 12
 target = "plugins/acp.md"
-take = "ACP v1 wire-типы (agy 1.5.2)"
+take = "Common ACP v1 wire types moved to eliot-plugin; Antigravity update, permission and usage interpretation moved to native/updates.rs."
 why = "reuse-map: взять native/types.rs как основу общего ACP-плагина; этап 12 — плагин Antigravity второй волны (migration.md)"
 src = "reuse-map"
 
 [[entry]]
 path = "plugins/antigravity/src/session.rs"
-fate = "donor"
+fate = "rewrite"
 stage = 12
 target = "plugins/acp.md"
-take = "дедлайн graceful close на terminate, если совпадает с session/close ACP"
-why = "не названо в reuse-map; часть логики сессии может пригодиться ACP-плагину; не проверено; этап 12 — плагин Antigravity второй волны (migration.md)"
+why = "Use the shared ACP wire types and client under Runtime custody. Keep vendor settings, permission and hook policy in the Antigravity profile."
 src = "checked"
 edits = [
   { stage = 12, what = "Replace the Antigravity cancel refusal with qualified ACP capability gating and runtime confirmation of interruption.", refs = ["plugins/antigravity/src/session.rs:53"], symbols = ["crate::capabilities::CANCEL_TURN_REFUSAL"] },
@@ -6710,4 +6728,40 @@ stage = 12
 target = "config.md"
 take = "Display scheduler checkpoints and edit the accepted trigger definition through eliot-client."
 why = "The Fluent settings route is the owner-facing trigger authoring and readback surface."
+src = "checked"
+
+[[entry]]
+path = "crates/eliot-plugin/src/acp.rs"
+fate = "keep"
+stage = 12
+target = "plugins/acp.md"
+take = "Shared ACP v1 wire types, bounded requests and response correlation for local Runtime adapters."
+why = "Shared ACP v1 wire types, bounded requests and response correlation for local Runtime adapters."
+src = "checked"
+
+[[entry]]
+path = "plugins/antigravity/src/native/frames.rs"
+fate = "keep"
+stage = 12
+target = "plugins/antigravity.md"
+take = "Order terminal responses after session updates on the Antigravity stream."
+why = "Order terminal responses after session updates on the Antigravity stream."
+src = "checked"
+
+[[entry]]
+path = "plugins/antigravity/src/native/updates.rs"
+fate = "keep"
+stage = 12
+target = "plugins/antigravity.md"
+take = "Interpret Antigravity native updates, requests and provider usage."
+why = "Interpret Antigravity native updates, requests and provider usage."
+src = "checked"
+
+[[entry]]
+path = "plugins/antigravity/src/task.rs"
+fate = "keep"
+stage = 12
+target = "runtime.md"
+take = "Bind Task Attempt receipts to the original Runtime journal and publish them over the current authenticated attachment."
+why = "Bind Task Attempt receipts to the original Runtime journal and publish them over the current authenticated attachment."
 src = "checked"

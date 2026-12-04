@@ -235,6 +235,7 @@ pub enum RouteQualificationRefusal {
     VersionUnavailable,
     VersionBelowMinimum { minimum: String },
     CapabilityMissing { capability: TaskRouteCapability },
+    TaskRouteProbeUnverified,
     OsIsolationUnverified,
     NetworkIsolationUnverified,
     DetachedCustodyUnverified,
@@ -257,6 +258,9 @@ impl RouteQualificationRefusal {
             }
             Self::CapabilityMissing { capability } => {
                 format!("the adapter lacks {}", capability.description())
+            }
+            Self::TaskRouteProbeUnverified => {
+                "the selected harness task capabilities could not be verified".into()
             }
             Self::OsIsolationUnverified => "the requested OS isolation is unverified".into(),
             Self::NetworkIsolationUnverified => {

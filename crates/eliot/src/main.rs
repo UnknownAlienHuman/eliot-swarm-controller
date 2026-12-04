@@ -357,6 +357,12 @@ async fn run_plugin_command(command: PluginCommand, detached_runtime: bool) -> R
                     eliot_daemon::run_detached_runtime(eliot_plugin_opencode::run_attached_opencode)
                         .await
                 }
+                PluginCommand::Antigravity => {
+                    eliot_daemon::run_detached_runtime(
+                        eliot_plugin_antigravity::run_attached_antigravity,
+                    )
+                    .await
+                }
                 PluginCommand::Muse => {
                     eliot_daemon::run_detached_runtime(eliot_plugin_muse::run_attached_muse).await
                 }

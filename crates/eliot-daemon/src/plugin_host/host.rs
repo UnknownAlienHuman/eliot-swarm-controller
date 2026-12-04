@@ -1849,7 +1849,13 @@ impl PluginHost {
             .expect("creating a journal returns a writer");
         let prepared_mcp =
             if let Some(layout) = HarnessCapabilities::of(&agent.harness).prepared_mcp_config {
-                match mcp_sources::prepare(layout, &agent, &target_environment, &instance_dir) {
+                match mcp_sources::prepare(
+                    layout,
+                    &agent.profile_snapshot,
+                    agent.workspace.as_deref().map(Path::new),
+                    &target_environment,
+                    &instance_dir,
+                ) {
                     Ok(config) => config,
                     Err(error) => {
                         remove_empty_instance_dir(&instance_dir);
@@ -4400,6 +4406,7 @@ fn plugin_command_args(command: &Command, verb: &AgentCommandVerb) -> Result<Val
         AgentCommandVerb::Send => {
             args.remove("notice_kind");
             args.remove("inline_digest");
+            args.remove(eliot_store::SEND_SOURCE_BASE_BYTES_ARG);
         }
         AgentCommandVerb::Configure => {
             // The model/effort overlay rides to the plugin verbatim: the
