@@ -11,11 +11,11 @@ use eliot_core::api::{
 use eliot_core::{
     AcceptedRouteBinding, AttemptRole, ClaimBlocker, ClaimBlockerReason, CommandScope, Error,
     ErrorCode, Event, FailureOrigin, NativeWorkEvidence, ProviderRestrictionKind, Result,
-    RuntimeDeadlines, TaskNativeSession, TaskRevisionAck, TaskRevisionChangedParams,
+    RuntimeDeadlines, TaskNativeSession, TaskRevisionAck, TaskRevisionChangedParams, TaskRouteWait,
 };
 use eliot_store::{
     TaskAnalysisRoute, TaskClaimCandidate, TaskClaimInput, TaskDetectorSteer, TaskDispatchState,
-    TaskIntentKind, TaskIntentWork, TaskRuntimeIntent, TaskStopProof,
+    TaskIntentKind, TaskIntentWork, TaskLaunchRefusal, TaskRuntimeIntent, TaskStopProof,
 };
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -31,6 +31,20 @@ const BATCH: usize = 32;
 const DISPATCH_LIMIT: usize = 4;
 const WAKE_RECOVERY_INTERVAL: Duration = Duration::from_secs(30);
 const TASK_INITIAL_INPUT: &str = "Read .swarm/task.md and carry out the task in this workspace. Keep the task file outside your changes.";
+
+struct TaskStartInputError {
+    error: Box<Error>,
+    route_wait: Option<TaskRouteWait>,
+}
+
+impl From<Error> for TaskStartInputError {
+    fn from(error: Error) -> Self {
+        Self {
+            error: Box::new(error),
+            route_wait: None,
+        }
+    }
+}
 
 #[derive(Clone)]
 enum TaskDispatch {
@@ -307,6 +321,7 @@ impl Router {
             self.publish_locked(&events);
         }
         self.expire_task_claim(task_id).await?;
+        self.reconcile_retained_route(task_id).await?;
         self.reconcile_task_executor_replacement(task_id).await?;
         self.claim_ready_task(task_id).await?;
         self.reconcile_task_manager(task_id).await?;
@@ -1092,14 +1107,15 @@ impl Router {
                     ErrorCode::ProfileError,
                     "Executor Gate basis changed before start",
                 );
-                return self.refuse_task_start(&scope, true, None, &error).await;
+                return self
+                    .refuse_task_start(&scope, TaskLaunchRefusal::Other, None, &error)
+                    .await;
             }
         }
         let (qualification, project, task_md, resume_session) =
             match self.task_start_inputs(&intent).await {
                 Ok(inputs) => inputs,
-                Err(error) if transient_admission_change(&error) => return Ok(()),
-                Err(error) => return self.refuse_task_start(&scope, true, None, &error).await,
+                Err(failure) => return self.refuse_task_start_input(&scope, failure).await,
             };
         let planned = intent.dispatch_state == TaskDispatchState::Planned;
         if planned
@@ -1137,14 +1153,25 @@ impl Router {
                     )
                     .await;
             }
-            Err(error) => return self.refuse_task_start(&scope, false, None, &error).await,
+            Err(error) => {
+                return self
+                    .refuse_task_start(&scope, TaskLaunchRefusal::Other, None, &error)
+                    .await;
+            }
         };
         let Some(executable) = qualification.target.executable.clone() else {
             let error = Error::new(
                 ErrorCode::ProfileError,
                 "Qualified executable evidence is missing",
             );
-            return self.refuse_task_start(&scope, true, None, &error).await;
+            return self
+                .refuse_task_start(
+                    &scope,
+                    TaskLaunchRefusal::LocalRoute(TaskRouteWait::Qualification),
+                    None,
+                    &error,
+                )
+                .await;
         };
         let card_digest = eliot_core::task_revision_digest(task_md.as_bytes());
         let request = match self
@@ -1159,7 +1186,11 @@ impl Router {
             .await
         {
             Ok(request) => request,
-            Err(error) => return self.refuse_task_start(&scope, true, None, &error).await,
+            Err(error) => {
+                return self
+                    .refuse_task_start(&scope, TaskLaunchRefusal::Other, None, &error)
+                    .await;
+            }
         };
         if planned && let Some(detail) = self.disk_reserve_blocker(Some(&request.workspace)).await?
         {
@@ -1178,11 +1209,10 @@ impl Router {
         match sending {
             Ok(true) => {}
             Ok(false) => return Ok(()),
-            Err(error) if is_task_route_failure(&error) => {
-                return self.refuse_task_start(&scope, true, None, &error).await;
-            }
-            Err(error) if error.code == ErrorCode::NotAllowed => {
-                return self.refuse_task_start(&scope, false, None, &error).await;
+            Err(error) if matches!(error.code, ErrorCode::NotAllowed | ErrorCode::ProfileError) => {
+                return self
+                    .refuse_task_start(&scope, TaskLaunchRefusal::Other, None, &error)
+                    .await;
             }
             Err(error) => return Err(error),
         }
@@ -1195,10 +1225,9 @@ impl Router {
                 "Task start receipt did not match its scope",
             )),
             Err(failure) if failure.receipt.state == TaskRuntimeState::Refused => {
-                let route_failure = is_task_route_failure(&failure.error);
                 self.refuse_task_start(
                     &scope,
-                    route_failure,
+                    TaskLaunchRefusal::Other,
                     failure.receipt.pre_native_auth_exit,
                     &failure.error,
                 )
@@ -1232,12 +1261,15 @@ impl Router {
     async fn task_start_inputs(
         &self,
         intent: &TaskRuntimeIntent,
-    ) -> Result<(
-        RouteQualificationBinding,
-        eliot_core::api::ProjectRegistrationView,
-        String,
-        Option<TaskNativeSession>,
-    )> {
+    ) -> std::result::Result<
+        (
+            RouteQualificationBinding,
+            eliot_core::api::ProjectRegistrationView,
+            String,
+            Option<TaskNativeSession>,
+        ),
+        TaskStartInputError,
+    > {
         let resume_session = match (&intent.native_scope, &intent.native_ref) {
             (None, None) => intent.external_adoption.clone(),
             (Some(native_scope), Some(native_ref)) => {
@@ -1252,7 +1284,8 @@ impl Router {
                 return Err(Error::new(
                     ErrorCode::SourceIntegrity,
                     "Task retained native session binding is incomplete",
-                ));
+                )
+                .into());
             }
         };
         let task_md = self.task_card_for_intent(intent).await?;
@@ -1269,14 +1302,25 @@ impl Router {
                         "Task Project registration is unavailable",
                     )
                 })?;
-            let route = store.selected_route(&intent.attempt.route_binding.route_id)?;
+            let route = store
+                .selected_route(&intent.attempt.route_binding.route_id)
+                .map_err(|error| TaskStartInputError {
+                    route_wait: (error.code == ErrorCode::NotFound)
+                        .then_some(TaskRouteWait::Missing),
+                    error: Box::new(error),
+                })?;
             (project, route)
         };
         let retained_resume =
             intent.dispatch_state == TaskDispatchState::Planned && intent.retained_resume;
-        let qualification = self
-            .task_route_qualification(&route, retained_resume)
-            .await?;
+        let qualification =
+            self.task_route_qualification(&route, false)
+                .await
+                .map_err(|error| TaskStartInputError {
+                    route_wait: (error.code == ErrorCode::ProfileError)
+                        .then_some(TaskRouteWait::Qualification),
+                    error: Box::new(error),
+                })?;
         if !intent.accepts_start_qualification(&qualification)
             || (!retained_resume
                 && accepted_task_route(intent.attempt.route_binding.routes_rev, &qualification)
@@ -1290,10 +1334,13 @@ impl Router {
                 .check_route_qualification(&qualification)?
                 != RouteQualificationStatus::Qualified
         {
-            return Err(Error::new(
-                ErrorCode::ProfileError,
-                "Task route qualification is no longer current",
-            ));
+            return Err(TaskStartInputError {
+                error: Box::new(Error::new(
+                    ErrorCode::ProfileError,
+                    "Task route qualification is no longer current",
+                )),
+                route_wait: Some(TaskRouteWait::Qualification),
+            });
         }
         Ok((qualification, project, task_md, resume_session))
     }
@@ -1878,26 +1925,42 @@ impl Router {
         })
     }
 
+    async fn refuse_task_start_input(
+        &self,
+        scope: &CommandScope,
+        failure: TaskStartInputError,
+    ) -> Result<()> {
+        if transient_admission_change(&failure.error) {
+            return Ok(());
+        }
+        let refusal = failure
+            .route_wait
+            .map_or(TaskLaunchRefusal::Other, TaskLaunchRefusal::LocalRoute);
+        self.refuse_task_start(scope, refusal, None, &failure.error)
+            .await
+    }
+
     async fn refuse_task_start(
         &self,
         scope: &CommandScope,
-        route_failure: bool,
+        refusal: TaskLaunchRefusal,
         auth_exit: Option<(eliot_core::ProcessIdentity, i64, String)>,
         error: &Error,
     ) -> Result<()> {
         let auth_process_exit = auth_exit
             .as_ref()
             .map(|(identity, observed_at_ms, _)| (identity, *observed_at_ms));
-        let provider_failure = if auth_process_exit.is_some() {
-            Some(ProviderRestrictionKind::Auth)
+        let refusal = if auth_process_exit.is_some() {
+            TaskLaunchRefusal::Provider(ProviderRestrictionKind::Auth)
+        } else if let Some(kind) = task_provider_launch_failure(error) {
+            TaskLaunchRefusal::Provider(kind)
         } else {
-            task_provider_launch_failure(error)
-                .or(route_failure.then_some(ProviderRestrictionKind::Outage))
+            refusal
         };
         let mut store = self.inner.store.lock().await;
         let change = store.settle_task_launch_refused(
             scope,
-            provider_failure,
+            refusal,
             auth_process_exit,
             NativeWorkEvidence::ConfirmedAbsent,
             &operation_id(),
@@ -2023,6 +2086,30 @@ impl Router {
                 external_blockers: Vec::new(),
             },
         ))
+    }
+
+    async fn reconcile_retained_route(&self, task_id: &str) -> Result<()> {
+        let (intent, route) = {
+            let store = self.inner.store.lock().await;
+            let Some(intent) = store.task_retained_route_wait(task_id)? else {
+                return Ok(());
+            };
+            let route = match store.selected_route(&intent.attempt.route_binding.route_id) {
+                Ok(route) => route,
+                Err(error) if error.code == ErrorCode::NotFound => return Ok(()),
+                Err(error) => return Err(error),
+            };
+            (intent, route)
+        };
+        let qualification = match self.task_route_qualification(&route, false).await {
+            Ok(qualification) => qualification,
+            Err(error) if error.code == ErrorCode::ProfileError => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        let mut store = self.inner.store.lock().await;
+        let events = store.continue_task_retained_route(&intent.scope, &qualification, now_ms())?;
+        self.publish_locked(&events);
+        Ok(())
     }
 
     async fn reconcile_task_executor_replacement(&self, task_id: &str) -> Result<()> {
@@ -2437,10 +2524,6 @@ fn transient_admission_change(error: &Error) -> bool {
     )
 }
 
-fn is_task_route_failure(error: &Error) -> bool {
-    error.code == ErrorCode::ProfileError || task_provider_launch_failure(error).is_some()
-}
-
 fn task_provider_launch_failure(error: &Error) -> Option<ProviderRestrictionKind> {
     Some(match error.code {
         ErrorCode::AuthRequired
@@ -2452,7 +2535,7 @@ fn task_provider_launch_failure(error: &Error) -> Option<ProviderRestrictionKind
             ProviderRestrictionKind::ModelRemoved
         }
         ErrorCode::ModelMismatch => ProviderRestrictionKind::ModelMismatch,
-        ErrorCode::ProviderHeld => ProviderRestrictionKind::Outage,
+        ErrorCode::ProviderHeld => return None,
         _ if error.origin == Some(FailureOrigin::Provider) => ProviderRestrictionKind::Outage,
         _ => return None,
     })

@@ -2587,6 +2587,33 @@ pub(super) fn task_owner_wait_on(
         }
     }
     let mut wait = task_owner_wait(reason);
+    if let Some(route_wait) = core::TaskRouteWait::from_reason(reason) {
+        let route: String = db!(conn.query_row(
+            "SELECT json_extract(a.route_binding_json,'$.route_id')
+             FROM tasks t JOIN task_attempts a ON a.attempt_id=t.current_attempt_id WHERE t.id=?1",
+            [task],
+            |row| row.get(0),
+        ));
+        let (detail, action) = match route_wait {
+            core::TaskRouteWait::Missing => (
+                format!(
+                    "Retained route {route} is absent from the accepted routes. Swarm will recheck the route when the definition or qualification changes."
+                ),
+                format!(
+                    "Restore the compatible route {route} with swarm routes edit, then run swarm routes qualify {route}."
+                ),
+            ),
+            core::TaskRouteWait::Qualification => (
+                format!(
+                    "Retained route {route} needs a current qualification. Swarm will recheck the route when the qualification changes."
+                ),
+                format!("Run swarm routes qualify {route}."),
+            ),
+        };
+        wait.next_step = detail;
+        wait.owner_action = Some(action);
+        return Ok(wait);
+    }
     if reason == "auth_required" {
         let has_resume = db!(conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM tasks WHERE id=?1 AND status='held' AND held_reason='auth_required')",

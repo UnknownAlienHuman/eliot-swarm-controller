@@ -137,8 +137,8 @@ pub use task_execution::{
     TaskCheckTransition, TaskDetectorAction, TaskDetectorCounters, TaskEditRuntime,
     TaskExecutionEvent, TaskExecutionFact, TaskExecutionIntent, TaskExecutionState,
     TaskExecutionTransition, TaskFactKind, TaskFactReceipt, TaskFactRequest, TaskResultTransition,
-    TaskSourceBatch, TaskTurnSnapshot, reduce_task_execution, task_execution_transition_table,
-    task_source_pending_name,
+    TaskRouteWait, TaskSourceBatch, TaskTurnSnapshot, reduce_task_execution,
+    task_execution_transition_table, task_source_pending_name,
 };
 pub use verbatim::{display_path, verbatim_path, workspace_path_key};
 
