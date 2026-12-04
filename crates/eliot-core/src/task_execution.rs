@@ -631,6 +631,8 @@ pub enum TaskExecutionEvent {
         scope: CommandScope,
         route_failure: bool,
         #[serde(default)]
+        permanent: bool,
+        #[serde(default)]
         auth_required: bool,
         native_work: NativeWorkEvidence,
         stop_op_id: String,
@@ -2148,6 +2150,7 @@ pub fn reduce_task_execution(
         TaskExecutionEvent::LaunchRefused {
             scope,
             route_failure,
+            permanent,
             auth_required,
             native_work,
             stop_op_id,
@@ -2203,7 +2206,7 @@ pub fn reduce_task_execution(
                 if !route_failure && !auth_required {
                     state.launch_failures = state.launch_failures.saturating_add(1);
                 }
-                let at_limit = state.launch_infra_trial || state.launch_failures >= 3;
+                let at_limit = *permanent || state.launch_infra_trial || state.launch_failures >= 3;
                 if *auth_required && !*route_failure {
                     if resuming {
                         RESUME_AUTH.apply_task(&mut state)?;

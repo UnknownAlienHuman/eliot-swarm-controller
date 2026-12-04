@@ -92,6 +92,25 @@ impl SessionStore {
         if self != Self::Native {
             return Ok(self.private_scope(data_dir));
         }
+        let database = Self::resolved_database(program, context, deadline).await?;
+        let scope = format!(
+            "{NATIVE_SCOPE}{:016x}:{:016x}",
+            scope_hash(data_dir),
+            scope_hash(&database)
+        );
+        if retained.is_some_and(|previous| previous != scope || !database.is_file()) {
+            return Err(scope_unverified());
+        }
+        Ok(scope)
+    }
+
+    /// Ask the installed OpenCode binary for the database selected by this
+    /// exact command environment. The command is read-only and bounded.
+    pub(crate) async fn resolved_database(
+        program: &OsStr,
+        context: &ReaderContext<'_>,
+        deadline: Instant,
+    ) -> Result<PathBuf> {
         let mut command = context.command(program);
         command.args(["debug", "paths", "db"]);
         let output = run_bounded_utf8(
@@ -106,19 +125,11 @@ impl SessionStore {
             },
         )
         .await?;
-        let database = Path::new(output.trim());
-        if !database.is_absolute() || output.trim().lines().count() != 1 {
+        let path = output.trim();
+        if !Path::new(path).is_absolute() || path.lines().count() != 1 {
             return Err(scope_unverified());
         }
-        let scope = format!(
-            "{NATIVE_SCOPE}{:016x}:{:016x}",
-            scope_hash(data_dir),
-            scope_hash(database)
-        );
-        if retained.is_some_and(|previous| previous != scope || !database.is_file()) {
-            return Err(scope_unverified());
-        }
-        Ok(scope)
+        Ok(PathBuf::from(path))
     }
 }
 

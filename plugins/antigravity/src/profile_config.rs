@@ -24,11 +24,13 @@ fn fields(
     entry: &NativeProfileInput<'_>,
     snapshot: &mut JsonMap<String, Value>,
 ) -> NativeProfileResult<()> {
-    reject_unmapped_native_fields(&[(
+    let effort = validated_native_choice(
         "effort",
-        entry.effort.is_some_and(|effort| !effort.trim().is_empty()),
-        "the Antigravity slice has no reasoning-effort mapping",
-    )])?;
+        entry.effort,
+        &ANTIGRAVITY_EFFORTS,
+        "must be low, medium, high, xhigh, or max",
+        ErrorCode::ProfileError,
+    )?;
     let mode = validated_native_choice(
         "mode",
         entry.mode,
@@ -59,6 +61,9 @@ fn fields(
     if let Some(mode) = mode {
         snapshot.insert("mode".to_owned(), Value::String(mode.to_owned()));
     }
+    if let Some(effort) = effort {
+        snapshot.insert("effort".to_owned(), Value::String(effort.to_owned()));
+    }
     snapshot.insert(
         "dangerously_skip_permissions".to_owned(),
         Value::Bool(entry.dangerously_skip_permissions.unwrap_or(false)),
@@ -68,3 +73,7 @@ fn fields(
 
 /// Antigravity `mode` values.
 pub const ANTIGRAVITY_MODES: [&str; 3] = ["plan", "auto", "accept-edits"];
+
+/// ACP thought levels supported by the adapter. The selected model must
+/// advertise the requested value before any live selector write proceeds.
+pub const ANTIGRAVITY_EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];

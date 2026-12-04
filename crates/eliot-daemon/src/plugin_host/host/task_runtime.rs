@@ -18,7 +18,7 @@ use eliot_core::{
     },
 };
 use eliot_plugin::sync::LockExt;
-use eliot_store::{Store, TaskDispatchState, TaskIntentKind, TaskTurnAdmission};
+use eliot_store::{Store, TaskDispatchState, TaskIntentKind, TaskIntentWork, TaskTurnAdmission};
 use serde_json::{Map, Value};
 use std::{path::PathBuf, sync::Arc, time::Duration};
 use tokio::sync::Mutex;
@@ -49,6 +49,7 @@ pub(crate) struct TaskAttemptRuntime {
     /// Required to resume a previously recorded native session; never inferred.
     pub resume_session: Option<TaskNativeSession>,
     pub external_adoption: bool,
+    pub retained_adopted_workspace: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -163,7 +164,7 @@ fn current_task_input_context(
                 TaskDispatchState::Sending | TaskDispatchState::Applied
             ) | (TaskIntentKind::RevisionChanged, TaskDispatchState::Applied)
         )
-        || store.task_source_runtime(&intent.scope)?.is_none()
+        || !store.task_input_uses_current_source(&intent.scope)?
     {
         return Err(unauthorized());
     }
@@ -991,6 +992,7 @@ impl PluginHost {
             task_hook_surface: request.qualification.task_hook_surface(),
             task_hook_config: request.qualification.task_hook_config,
             external_adoption: request.external_adoption,
+            retained_adopted_workspace: request.retained_adopted_workspace,
         };
         let native = self
             .retained_task_plugin(&request.scope)?
@@ -1033,7 +1035,9 @@ impl PluginHost {
             },
         };
         native_session.validate()?;
-        if request.external_adoption && request.resume_session.as_ref() != Some(&native_session) {
+        if (request.external_adoption || request.retained_adopted_workspace)
+            && request.resume_session.as_ref() != Some(&native_session)
+        {
             return Err(Error::new(
                 ErrorCode::SourceIntegrity,
                 "Task adoption returned a different native session",
@@ -1122,9 +1126,7 @@ impl PluginHost {
 
         let send = {
             let mut store = self.state.store.lock().await;
-            let text = if request.resume_session.is_some()
-                && (!request.external_adoption || intent.retained_resume)
-            {
+            let text = if request.resume_session.is_some() {
                 self.prepare_task_input_context(&store, &request.scope, &request.initial_input)
             } else if intent.attempt.role == AttemptRole::Executor {
                 store
@@ -1181,12 +1183,11 @@ impl PluginHost {
                     // the Store already owns the replacement revision.
                     return Ok(());
                 }
-                let _ = self
-                    .state
-                    .store
-                    .lock()
-                    .await
-                    .mark_task_turn_unknown(&request.scope, now_ms());
+                let _ = self.state.store.lock().await.mark_task_turn_unknown(
+                    &request.scope,
+                    &request.initial_turn_op_id,
+                    now_ms(),
+                );
                 return Err(error.with_code(ErrorCode::Unknown));
             }
         };
@@ -1400,7 +1401,7 @@ impl PluginHost {
                     slot.insert(RunningPlugin::Task(TaskPluginEntry {
                         endpoint: endpoint.clone(),
                         process: Arc::clone(&process),
-                        identity,
+                        identity: identity.clone(),
                         instance_dir: instance_dir.clone(),
                     }));
                 }
@@ -1435,10 +1436,36 @@ impl PluginHost {
                 drained,
             },
         ));
+        let state = Arc::downgrade(&self.state);
+        let runtime = scope.clone();
         tokio::spawn(async move {
             endpoint.client.wait_closed().await;
-            if let Some(process) = process.upgrade() {
-                process.lock().await.observe_exit(&owner, &endpoint).await;
+            let (Some(process), Some(state)) = (process.upgrade(), state.upgrade()) else {
+                return;
+            };
+            let closed = {
+                let mut process = process.lock().await;
+                process.observe_exit(&owner, &endpoint).await;
+                process.family_closed
+            };
+            if !closed {
+                return;
+            }
+            let result = {
+                let mut store = state.store.lock().await;
+                defer_exited_task_runtime(&mut store, &runtime, &identity)
+            };
+            match result {
+                Ok(events) => state.bus.publish(&events),
+                Err(error) => crate::logging::record(
+                    &SecretPolicy::new(endpoint.source_credentials.iter()),
+                    "task.plugin_exit_recovery",
+                    &[
+                        ("context_id", &runtime.task),
+                        ("attempt", &runtime.attempt_id),
+                    ],
+                    Some(&error),
+                ),
             }
         });
         Ok(client)
@@ -1893,6 +1920,28 @@ impl PluginHost {
             super::remove_empty_instance_dir(&entry.instance_dir);
         }
     }
+}
+
+fn defer_exited_task_runtime(
+    store: &mut Store,
+    runtime: &CommandScope,
+    identity: &ProcessIdentity,
+) -> Result<Vec<eliot_core::Event>> {
+    // A planned Stop owns its exit. Reconcile only an applied start still
+    // bound to this process, through the controller's original-start readback.
+    if !store.task_runtime_intent(runtime)?.is_some_and(|intent| {
+        intent.dispatch_state == TaskDispatchState::Applied
+            && intent.attempt.status == AttemptStatus::Running
+            && intent.process_identity.as_ref() == Some(identity)
+    }) {
+        return Ok(Vec::new());
+    }
+    store.defer_task_runtime_intent(
+        runtime,
+        TaskIntentWork::RecoverStart,
+        "The original Task Runtime exited",
+        now_ms(),
+    )
 }
 
 fn pre_native_auth_refusal(error: &Error) -> Option<&str> {

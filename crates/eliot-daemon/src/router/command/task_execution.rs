@@ -715,6 +715,28 @@ impl Router {
         if intent.attempt.route_binding.harness == cloud::HARNESS {
             return Ok(());
         }
+        if intent.is_unbound_restored_adoption_start() {
+            if crate::update_backup::restored_task_start_has_journal(
+                &self.inner.data_root,
+                &intent.scope,
+            )? {
+                return Err(Error::new(
+                    ErrorCode::ProcessCustodyUnproven,
+                    "Restored adoption has Runtime journal evidence without its original custody. Restore the matching Store backup or WAL.",
+                ));
+            }
+            let mut store = self.inner.store.lock().await;
+            let change = store.settle_task_launch_refused(
+                &intent.scope,
+                TaskLaunchRefusal::RestoredAdoption,
+                None,
+                NativeWorkEvidence::ConfirmedAbsent,
+                &operation_id(),
+                now_ms(),
+            )?;
+            self.publish_locked(&change.events);
+            return Ok(());
+        }
         #[cfg(not(any(windows, target_os = "linux")))]
         let _ = adopt;
         let mut readback_scope = None;
@@ -1271,7 +1293,9 @@ impl Router {
         TaskStartInputError,
     > {
         let resume_session = match (&intent.native_scope, &intent.native_ref) {
-            (None, None) => intent.external_adoption.clone(),
+            (None, None) if !intent.adopted_attempt || intent.external_adoption.is_some() => {
+                intent.external_adoption.clone()
+            }
             (Some(native_scope), Some(native_ref)) => {
                 let session = TaskNativeSession {
                     native_scope: native_scope.clone(),
@@ -1291,7 +1315,7 @@ impl Router {
         let task_md = self.task_card_for_intent(intent).await?;
         let (project, route) = {
             let store = self.inner.store.lock().await;
-            if intent.external_adoption.is_some() {
+            if intent.adopted_attempt {
                 store.require_task_adoption_project(&intent.scope)?;
             }
             let project = store
@@ -1631,11 +1655,11 @@ impl Router {
             Ok(turn_id) => turn_id,
             Err(error) if eliot_core::api::harness::is_codex_account_fence(&error) => return Ok(()),
             Err(error) => {
-                self.inner
-                    .store
-                    .lock()
-                    .await
-                    .mark_task_turn_unknown(scope, now_ms())?;
+                self.inner.store.lock().await.mark_task_turn_unknown(
+                    scope,
+                    &turn_op_id,
+                    now_ms(),
+                )?;
                 crate::logging::record(
                     &self.secret_policy_snapshot(),
                     "task.revision_turn_unconfirmed",
@@ -1833,13 +1857,17 @@ impl Router {
                 ));
             }
             format!(
-                "Read .swarm/task.md and plan the goal without editing project files. \
+                "Read the Task definition below, including the original request and goal, and plan without editing project files. \
                  Use the managed Swarm MCP server to submit the full next set of children through task.plan. \
                  Use task_id {}, rev {}, gen {}, and attempt_id {}. \
-                 Include each child's allocation and the original criterion IDs it covers. \
+                 Include the original criterion IDs each child covers. \
                  After an accepted_pending receipt, your plan is queued for application after this Attempt stops. \
-                 Use the committed child and review evidence below when updating a plan.\n\n{context}",
-                scope.task, scope.rev, scope.r#gen, scope.attempt_id,
+                 Use the committed child outcomes and rejection findings below when updating a plan.\n\n{context}",
+                scope.task,
+                scope.rev,
+                scope.r#gen,
+                scope.attempt_id,
+                context = eliot_core::fence_untrusted_text(&context.to_string()),
             )
         } else if intent.attempt.role == AttemptRole::Analyst {
             let (subject, evidence) = self
@@ -1921,6 +1949,8 @@ impl Router {
             initial_input,
             resume_session,
             external_adoption: intent.external_adoption.is_some(),
+            retained_adopted_workspace: intent.adopted_attempt
+                && intent.external_adoption.is_none(),
         })
     }
 
@@ -1949,13 +1979,16 @@ impl Router {
         let auth_process_exit = auth_exit
             .as_ref()
             .map(|(identity, observed_at_ms, _)| (identity, *observed_at_ms));
-        let refusal = if auth_process_exit.is_some() {
-            TaskLaunchRefusal::Provider(ProviderRestrictionKind::Auth)
-        } else if let Some(kind) = task_provider_launch_failure(error) {
-            TaskLaunchRefusal::Provider(kind)
-        } else {
-            refusal
-        };
+        let refusal =
+            if error.failure_where.as_deref() == Some(eliot_store::TASK_ADOPTION_PROJECT_DRIFT) {
+                TaskLaunchRefusal::AdoptionProject
+            } else if auth_process_exit.is_some() {
+                TaskLaunchRefusal::Provider(ProviderRestrictionKind::Auth)
+            } else if let Some(kind) = task_provider_launch_failure(error) {
+                TaskLaunchRefusal::Provider(kind)
+            } else {
+                refusal
+            };
         let mut store = self.inner.store.lock().await;
         let change = store.settle_task_launch_refused(
             scope,

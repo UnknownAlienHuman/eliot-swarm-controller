@@ -47,6 +47,7 @@ use eliot_plugin::{
         ProfileStoreParams, stream_sources,
     },
     resume::ResumePreflight,
+    retry::{Readiness, settle_readiness},
     session::{
         ModelSelection, attach_reply_diagnostics, begin_stop, decode, ensure_dedicated_reader,
         ensure_reader_harness, initialize_fields_valid, is_passed_env, is_secret_name,
@@ -121,6 +122,7 @@ struct TaskSession {
     cyber_access_program: Option<CyberAccessProgram>,
     native: NativeProcess,
     client: NativeClient,
+    principal: Option<CodexPrincipal>,
     network_permission_revoked: watch::Receiver<bool>,
     resumed: bool,
     last_turn: Option<TaskInitialTurn>,
@@ -363,6 +365,7 @@ struct AgentSession {
     native: NativeProcess,
     native_client: NativeClient,
     launch: NativeLaunch,
+    principal: Option<CodexPrincipal>,
     restart: Option<Box<AgentRestart>>,
     events: EventHandle,
     deadlines: Option<AgentDeadlineGuard>,
@@ -383,6 +386,91 @@ fn restart_deadline_error() -> Error {
         ErrorCode::NativeNotDispatched,
         "Codex app-server replacement timed out before input dispatch",
     )
+}
+
+/// Non-secret native identity retained for automatic-resume comparison. A
+/// ChatGPT login proves its user and workspace; an adopted Responses route
+/// carries only its frozen credential selector. Raw identities are never
+/// retained: only an in-memory digest or a marker. The native CLI owns
+/// sign-in; Swarm never inspects its credential files or starts a login.
+#[derive(PartialEq, Eq)]
+enum CodexPrincipal {
+    ChatGpt(String),
+    FrozenProxyKey,
+}
+
+fn account_fence_error() -> Error {
+    Error::new(
+        ErrorCode::NativeNotDispatched,
+        "Codex could not prove the original provider Account. Restore that login or use an admitted route for the new Account.",
+    )
+    .with_where(eliot_core::api::harness::CODEX_ACCOUNT_FENCE_LOCATION)
+}
+
+fn chatgpt_principal(account: &Value) -> Option<CodexPrincipal> {
+    let user = account["userId"]
+        .as_str()
+        .filter(|id| !id.trim().is_empty())?;
+    let workspace = account
+        .pointer("/workspaceRouting/chatgptAccountId")?
+        .as_str()
+        .filter(|id| !id.trim().is_empty())?;
+    // Only an in-memory digest is retained. Do not retain display names or raw identities.
+    Some(CodexPrincipal::ChatGpt(
+        eliot_core::api::inference::sha256_hex(json!([user, workspace]).to_string().as_bytes()),
+    ))
+}
+
+/// Prove the live native identity for automatic-resume comparison. A ChatGPT
+/// route reads its non-secret digest via `account/read`; an adopted proxy
+/// route carries its frozen selector marker. Any failure yields `None` and
+/// the replacement comparison fails closed. This gates only automatic
+/// replacement: launches are never refused here, and no thread or input is
+/// dispatched by this read.
+async fn prove_current_principal(
+    client: &NativeClient,
+    route: &CodexRoute,
+) -> Option<CodexPrincipal> {
+    if !route.requires_chatgpt() {
+        return match route {
+            CodexRoute::Responses(binding) if binding.client_key_env_name.is_some() => {
+                Some(CodexPrincipal::FrozenProxyKey)
+            }
+            _ => None,
+        };
+    }
+    let account = client
+        .call(
+            "account/read",
+            json!({"refreshToken": false}),
+            Instant::now() + RPC_TIMEOUT,
+        )
+        .await
+        .ok()?;
+    if account
+        .get("account")
+        .and_then(|value| value.get("type"))
+        .and_then(Value::as_str)
+        != Some("chatgpt")
+    {
+        return None;
+    }
+    chatgpt_principal(&account)
+}
+
+/// Compare the retained provider Account against the replacement's proof
+/// before an automatic resume. A store path stays the same when its
+/// signed-in user or workspace changes, so scope and thread checks alone
+/// cannot prove the Account. A missing or changed principal refuses before
+/// dispatch and needs an explicit route/admission decision.
+fn verify_principal_replacement(
+    retained: Option<&CodexPrincipal>,
+    current: Option<&CodexPrincipal>,
+) -> Result<()> {
+    match (retained, current) {
+        (Some(retained), Some(current)) if retained == current => Ok(()),
+        _ => Err(account_fence_error()),
+    }
 }
 
 struct AgentDeadlineGuard {
@@ -2988,7 +3076,14 @@ impl CodexPlugin {
             },
         )
         .await?;
+        let principal = prove_current_principal(&client, &route).await;
         if let Some(previous) = previous {
+            if let Err(error) =
+                verify_principal_replacement(previous.principal.as_ref(), principal.as_ref())
+            {
+                native.terminate(true, Instant::now() + RPC_TIMEOUT).await?;
+                return Err(error);
+            }
             previous.require_deadline_turn_authority()?;
             let until = Instant::now() + RPC_TIMEOUT;
             previous.native.terminate(false, until).await?;
@@ -3113,15 +3208,25 @@ impl CodexPlugin {
         };
         // The native shell sandbox can deny local IPC. Verify that the
         // separate managed reporting path is usable before sending Task input.
-        Self::read_mcp_status(
-            &client,
-            &native_ref,
-            (mcp_policy == McpPolicy::Minimal).then_some(mcp_allow.as_slice()),
-            Some(&server),
-            &["swarm_search", "swarm_run"],
-            &metadata_secrets,
-        )
+        settle_readiness(Instant::now() + Duration::from_secs(5), async |deadline| {
+            let status = Self::read_mcp_status(
+                &client,
+                &native_ref,
+                (mcp_policy == McpPolicy::Minimal).then_some(mcp_allow.as_slice()),
+                Some(&server),
+                &["swarm_search", "swarm_run"],
+                &metadata_secrets,
+                Some(deadline),
+            )
+            .await;
+            if status.as_ref().is_err_and(|error| error.code == ErrorCode::Busy) {
+                Readiness::Pending(status)
+            } else {
+                Readiness::Settled(status)
+            }
+        })
         .await
+        .ok_or_else(|| Error::new(ErrorCode::NativeReadback, "Codex omitted the managed reporting inventory"))?
         .map_err(|error| {
             let message = format!(
                 "Codex Task reporting could not be qualified: {}. Check the managed Swarm MCP configuration for this route",
@@ -3179,6 +3284,7 @@ impl CodexPlugin {
             cyber_access_program,
             native,
             client,
+            principal,
             network_permission_revoked,
             resumed: params.native_session.is_some(),
             last_turn: None,
@@ -3462,6 +3568,9 @@ impl CodexPlugin {
                 "Codex Task has no retained Runtime",
             )
         })?;
+        if session.principal.is_none() {
+            return Err(account_fence_error());
+        }
         let mut launch = session.launch.clone();
         launch.scope = session.authorized_scope.clone();
         let session = timeout_at(deadline, self.replace_task_session(launch, peer))
@@ -4425,6 +4534,7 @@ impl CodexPlugin {
             native,
             native_client,
             launch,
+            principal: None,
             restart: None,
             events,
             deadlines,
@@ -4517,6 +4627,7 @@ impl CodexPlugin {
         session.selected_model = selected.id.clone();
         session.selected_effort = selected.effort.clone();
         session.native_scope = native_scope;
+        session.principal = prove_current_principal(&session.native_client, &plan.route).await;
 
         #[cfg(windows)]
         if plan.sandbox_mode == NativeSandboxMode::WorkspaceWrite
@@ -4825,6 +4936,7 @@ impl CodexPlugin {
                 (!plan.provider_probe).then_some(plan.mcp_server_name.as_str()),
                 &[],
                 &plan.metadata_secrets,
+                None,
             )
             .await
             {
@@ -5207,12 +5319,14 @@ impl CodexPlugin {
         own_mcp_server: Option<&str>,
         required_own_tools: &[&str],
         metadata_secrets: &[String],
+        deadline: Option<Instant>,
     ) -> Result<McpReadback> {
         let mut accumulated: Vec<String> = Vec::new();
         let mut seen: HashSet<String> = HashSet::new();
         let mut cursor: Option<String> = None;
         let mut incomplete = true;
         let mut own_tools_ready = required_own_tools.is_empty();
+        let mut own_tools_starting = false;
         for _ in 0..crate::mcp::MAX_MCP_STATUS_PAGES {
             let mut params = json!({
                 "detail": "toolsAndAuthOnly",
@@ -5223,7 +5337,11 @@ impl CodexPlugin {
                 params["cursor"] = Value::String(cursor.to_owned());
             }
             let response = client
-                .call("mcpServerStatus/list", params, Instant::now() + RPC_TIMEOUT)
+                .call(
+                    "mcpServerStatus/list",
+                    params,
+                    deadline.unwrap_or_else(|| Instant::now() + RPC_TIMEOUT),
+                )
                 .await
                 .map_err(|error| {
                     // The inventory is a read: no input was dispatched, so a
@@ -5240,16 +5358,22 @@ impl CodexPlugin {
                 own_mcp_server.unwrap_or_default(),
             )?;
             if !own_tools_ready && let Some(entries) = response["data"].as_array() {
-                own_tools_ready = entries.iter().any(|entry| {
-                    entry["name"].as_str() == own_mcp_server
-                        && entry["runtimeStatus"].as_str() == Some("connected")
-                        && entry["toolsError"].is_null()
-                        && entry["tools"].as_object().is_some_and(|tools| {
-                            required_own_tools
-                                .iter()
-                                .all(|tool| tools.contains_key(*tool))
-                        })
-                });
+                for entry in entries
+                    .iter()
+                    .filter(|entry| entry["name"].as_str() == own_mcp_server)
+                {
+                    match entry["runtimeStatus"].as_str() {
+                        Some("notStarted" | "starting") => own_tools_starting = true,
+                        Some("connected") if entry["toolsError"].is_null() => {
+                            own_tools_ready |= entry["tools"].as_object().is_some_and(|tools| {
+                                required_own_tools
+                                    .iter()
+                                    .all(|tool| tools.contains_key(*tool))
+                            });
+                        }
+                        _ => {}
+                    }
+                }
             }
             let names = Value::Array(page.effective.iter().cloned().map(Value::String).collect());
             if SecretPolicy::new(metadata_secrets.iter().cloned()).contains_value(&names) {
@@ -5271,6 +5395,12 @@ impl CodexPlugin {
             ));
         }
         if !own_tools_ready {
+            if own_tools_starting {
+                return Err(Error::new(
+                    ErrorCode::Busy,
+                    "Codex managed reporting tools are still starting",
+                ));
+            }
             return Err(Error::new(
                 ErrorCode::ProfileError,
                 "Codex did not connect the managed Swarm MCP server with its reporting tools",
@@ -5744,6 +5874,9 @@ impl CodexPlugin {
     }
 
     async fn restart_agent(session: &mut AgentSession, peer: &PeerClient) -> Result<()> {
+        if session.principal.is_none() {
+            return Err(account_fence_error());
+        }
         let restart = session.restart.as_ref().ok_or_else(|| {
             Error::new(
                 ErrorCode::BadState,
@@ -5762,7 +5895,7 @@ impl CodexPlugin {
         let latest = read_latest_native_turn_status(client, thread_id).await?;
         let retained_turn = latest.as_ref().map(|(id, _)| id.as_str());
         verify_resume_preflight(client, thread_id, retained_turn, false).await?;
-        let replacement = NativeProcess::spawn_backpressured(
+        let mut replacement = NativeProcess::spawn_backpressured(
             session.launch.clone(),
             SecretPolicy::new(session.secrets.iter().cloned()),
         )
@@ -5785,6 +5918,15 @@ impl CodexPlugin {
             },
         )
         .await?;
+        let principal = prove_current_principal(&client, &plan.route).await;
+        if let Err(error) =
+            verify_principal_replacement(session.principal.as_ref(), principal.as_ref())
+        {
+            replacement
+                .terminate(true, Instant::now() + RPC_TIMEOUT)
+                .await?;
+            return Err(error);
+        }
         if scope != session.native_scope {
             return Err(Error::new(
                 ErrorCode::NativeScopeUnverified,
@@ -5872,6 +6014,7 @@ impl CodexPlugin {
                 (!plan.provider_probe).then_some(plan.mcp_server_name.as_str()),
                 &[],
                 &plan.metadata_secrets,
+                None,
             )
             .await?;
         }

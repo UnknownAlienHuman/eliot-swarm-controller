@@ -20,6 +20,7 @@ use serde_json::{Value, json};
 use crate::{
     events::FAMILIES,
     native::{InitializeResult, SessionResult},
+    profile_config::ANTIGRAVITY_EFFORTS,
     session::without_verbatim_prefix,
 };
 
@@ -29,6 +30,7 @@ pub(crate) struct Plan {
     pub launch: NativeLaunch,
     pub policy: SecretPolicy,
     pub model: Option<String>,
+    requested_effort: Option<String>,
     /// Native realignment target: the inherited overlay's effective base
     /// model and thought level on a resume that carries them, else the
     /// frozen profile translation. `requested()` stays frozen; these drive
@@ -206,7 +208,7 @@ impl Plan {
     pub fn new(
         params: &AgentStartParams,
         credential: &str,
-        hook_token: &str,
+        hook_token: Option<&str>,
         hook_discovery_dir: &Path,
     ) -> Result<Self> {
         Self::build(params, credential, hook_token, hook_discovery_dir, None)
@@ -223,7 +225,7 @@ impl Plan {
         Self::build(
             params,
             credential,
-            hook_token,
+            Some(hook_token),
             hook_discovery_dir,
             Some(task),
         )
@@ -232,7 +234,7 @@ impl Plan {
     fn build(
         params: &AgentStartParams,
         credential: &str,
-        hook_token: &str,
+        hook_token: Option<&str>,
         hook_discovery_dir: &Path,
         task: Option<&TaskAttemptStartParams>,
     ) -> Result<Self> {
@@ -267,13 +269,17 @@ impl Plan {
                 "Antigravity cannot disable native subagents; set native_subagents = \"allow\" explicitly to launch",
             ));
         }
-        if profile.get("effort").is_some_and(|value| !value.is_null()) {
+        let model = optional_profile_text(profile, "model", "Antigravity")?;
+        let effort = optional_profile_text(profile, "effort", "Antigravity")?;
+        if effort
+            .as_deref()
+            .is_some_and(|effort| !ANTIGRAVITY_EFFORTS.contains(&effort))
+        {
             return Err(Error::new(
-                ErrorCode::Unsupported,
-                "Antigravity effort is unconnected on this route",
+                ErrorCode::ProfileError,
+                "Antigravity effort must be low, medium, high, xhigh, or max",
             ));
         }
-        let model = optional_profile_text(profile, "model", "Antigravity")?;
         let mcp_policy = eliot_core::McpPolicy::parse_snapshot(profile)?;
         let mcp_allow = eliot_core::parse_snapshot_allow_list(profile)?;
         let program = optional_profile_text(profile, "cmd", "Antigravity")?.ok_or_else(|| {
@@ -345,7 +351,7 @@ impl Plan {
             )?
         };
         secrets.push(credential.to_owned());
-        secrets.push(hook_token.to_owned());
+        secrets.extend(hook_token.map(str::to_owned));
         let agent_resume = params
             .resume_from
             .as_ref()
@@ -442,38 +448,44 @@ impl Plan {
         // already runs them), else the frozen profile translation. A
         // carried effort names a thought level it must spell exactly;
         // retained data that does not is corruption, never guessed.
-        let (effective_base, effective_level) =
-            if params.model_override.is_none() && params.effort_override.is_none() {
-                model.as_deref().map(translate_model).unwrap_or_default()
-            } else {
-                let base = params
-                    .model_override
-                    .as_deref()
-                    .map(|model| translate_model(model).0)
-                    .unwrap_or_else(|| model.as_deref().map(translate_model).unwrap_or_default().0);
-                let level = params.effort_override.clone().or_else(|| {
+        let (effective_base, effective_level) = if params.model_override.is_none()
+            && params.effort_override.is_none()
+        {
+            let (base, suffix_level) = model.as_deref().map(translate_model).unwrap_or_default();
+            (base, effort.clone().or(suffix_level))
+        } else {
+            let base = params
+                .model_override
+                .as_deref()
+                .map(|model| translate_model(model).0)
+                .unwrap_or_else(|| model.as_deref().map(translate_model).unwrap_or_default().0);
+            let level = params
+                .effort_override
+                .clone()
+                .or_else(|| {
                     params
                         .model_override
                         .as_deref()
                         .and_then(|model| translate_model(model).1)
-                });
-                if level
-                    .as_deref()
-                    .is_some_and(|level| !matches!(level, "low" | "medium" | "high" | "xhigh"))
-                {
-                    return Err(Error::new(
-                        ErrorCode::SourceIntegrity,
-                        "Antigravity retained configure effort is not a thought level",
-                    ));
-                }
-                if base.trim().is_empty() {
-                    return Err(Error::new(
-                        ErrorCode::SourceIntegrity,
-                        "Antigravity retained configure model is empty",
-                    ));
-                }
-                (base, level)
-            };
+                })
+                .or_else(|| effort.clone());
+            if level
+                .as_deref()
+                .is_some_and(|level| !ANTIGRAVITY_EFFORTS.contains(&level))
+            {
+                return Err(Error::new(
+                    ErrorCode::SourceIntegrity,
+                    "Antigravity retained configure effort is not a thought level",
+                ));
+            }
+            if base.trim().is_empty() {
+                return Err(Error::new(
+                    ErrorCode::SourceIntegrity,
+                    "Antigravity retained configure model is empty",
+                ));
+            }
+            (base, level)
+        };
         Ok(Self {
             launch: NativeLaunch {
                 program: program.into(),
@@ -483,6 +495,7 @@ impl Plan {
             },
             policy: SecretPolicy::new(secrets),
             model,
+            requested_effort: effort,
             effective_base,
             effective_level,
             scope,
@@ -575,7 +588,13 @@ impl Plan {
                 }
                 Ok(value.to_owned())
             };
-            (current("model")?, Some(current("thought_level")?))
+            (
+                current("model")?,
+                match self.effective_level.clone() {
+                    Some(level) => Some(level),
+                    None => Some(current("thought_level")?),
+                },
+            )
         } else {
             (self.effective_base.clone(), self.effective_level.clone())
         };
@@ -597,6 +616,7 @@ impl Plan {
             "mode": session.modes.as_ref().map(|modes| modes.current_mode_id.clone()),
             "mcp_servers": null,
             "mcp_servers_verified": false,
+            "swarm_mcp_offered": true,
             "mcp": self.mcp_policy.as_str(),
             "mcp_allow": self.mcp_allow,
             "mcp_config_root": self.mcp_root,
@@ -608,10 +628,10 @@ impl Plan {
     /// target carries one (an explicit effort, a model suffix, or the
     /// inherited overlay level).
     pub fn config_writes(&self) -> Vec<(String, String)> {
-        if self.effective_base.is_empty() {
-            return Vec::new();
+        let mut writes = Vec::new();
+        if !self.effective_base.is_empty() {
+            writes.push(("model".to_owned(), self.effective_base.clone()));
         }
-        let mut writes = vec![("model".to_owned(), self.effective_base.clone())];
         if let Some(level) = self.effective_level.clone() {
             writes.push(("thought_level".to_owned(), level));
         }
@@ -640,7 +660,8 @@ impl Plan {
     }
 
     pub fn requested(&self) -> Value {
-        json!({"model": self.model, "cwd": self.launch.cwd, "mode": self.mode,
+        json!({"model": self.model, "effort": self.requested_effort,
+            "cwd": self.launch.cwd, "mode": self.mode,
             "dangerously_skip_permissions": self.skip_permissions, "transport": "acp",
             "mcp": self.mcp_policy.as_str(), "mcp_allow": self.mcp_allow,
             "mcp_config_root": self.mcp_root,
@@ -834,15 +855,13 @@ pub(crate) fn resolve_configure_target(
     };
     let requested_effort = match args.get("effort") {
         None | Some(Value::Null) => None,
-        Some(Value::String(effort))
-            if matches!(effort.as_str(), "low" | "medium" | "high" | "xhigh") =>
-        {
+        Some(Value::String(effort)) if ANTIGRAVITY_EFFORTS.contains(&effort.as_str()) => {
             Some(effort.clone())
         }
         Some(Value::String(_)) => {
             return Err(Error::new(
                 ErrorCode::Invalid,
-                "Antigravity configure effort must be low, medium, high, or xhigh",
+                "Antigravity configure effort must be low, medium, high, xhigh, or max",
             ));
         }
         _ => {
@@ -886,12 +905,10 @@ pub(crate) fn resolve_configure_target(
 /// Translate a requested CLI model id into the ACP session vocabulary.
 /// The ACP `model` selector carries base family ids only (observed:
 /// `gemini-3.8-flash`, `gemini-4-argon`, …); the effort suffix lives in
-/// the separate `thought_level` selector (`low|medium|high|xhigh`, the
-/// documented `agy models` suffixes of agy 1.5.9). Only those four suffixes
-/// translate; any other suffix stays part of the base id and will be
-/// rejected by the server instead of guessed at.
+/// the separate `thought_level` selector. The live model's capabilities
+/// govern which levels can actually be selected.
 pub(crate) fn translate_model(model: &str) -> (String, Option<String>) {
-    for level in ["low", "medium", "high", "xhigh"] {
+    for level in ANTIGRAVITY_EFFORTS {
         if let Some(base) = model.strip_suffix(&format!("-{level}"))
             && !base.is_empty()
         {
@@ -957,6 +974,7 @@ fn native_args(skip_permissions: bool, hook_discovery_dir: &Path) -> Vec<OsStrin
     let mut args = [
         OsString::from("acp"),
         OsString::from("--stdio"),
+        OsString::from("--include-default-customizations=false"),
         format!("--dangerously-skip-permissions={skip_permissions}").into(),
     ]
     .to_vec();
