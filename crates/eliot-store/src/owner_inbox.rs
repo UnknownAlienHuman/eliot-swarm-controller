@@ -661,7 +661,8 @@ fn project_supervisor_waits(
          WHERE recipient=0 AND owner_wait_closed_at IS NULL
            AND (thread GLOB 'runtime-journal:*' OR thread GLOB 'runtime-adoption:*'
                 OR thread GLOB 'update-stop:*' OR thread GLOB 'daemon-restart:*'
-                OR thread GLOB 'daemon-panic:*' OR thread GLOB 'disk-reserve:*')
+                OR thread GLOB 'daemon-panic:*' OR thread GLOB 'disk-reserve:*'
+                OR thread GLOB 'store-writer:*')
            AND (?1 IS NULL OR thread=?1)",
         )
         .map_err(sql_error!())?;
@@ -684,7 +685,9 @@ fn project_supervisor_waits(
                 vec![action("inspect", "task.get", json!({"task_id": task_id}))],
             ),
             [_, "retention", name] if !name.is_empty() => (true, Vec::new()),
-            ["daemon-restart" | "daemon-panic", id] if ulid::Ulid::from_string(id).is_ok() => {
+            ["daemon-restart" | "daemon-panic" | "store-writer", id]
+                if ulid::Ulid::from_string(id).is_ok() =>
+            {
                 (true, Vec::new())
             }
             ["disk-reserve", volume] if volume.parse::<u64>().is_ok() => (false, Vec::new()),

@@ -1067,11 +1067,7 @@ impl Store {
             commit_transaction(tx, &self.write_faulted)?;
             Ok(vec![event])
         })();
-        // Refresh is optional. A failed pre-commit operation can leave the
-        // writer usable after rollback. Uncertain commits stay fenced.
-        if !self.connection.is_autocommit() {
-            self.write_faulted.set(true);
-        }
+        self.fault_on_persistence_error(&result);
         result
     }
 
