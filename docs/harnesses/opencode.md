@@ -23,8 +23,9 @@ auth_integration = "openrouter"
 pass_env = ["OPENROUTER_API_KEY"]
 ```
 
-`auth_integration` names the native integration to check in the isolated
-launch environment. Set the provider's supported credential variable in the
+`auth_integration` selects a native provider connection. Sign in once for the
+daemon with `swarm auth login opencode` through the interactive Swarm desktop.
+For an environment credential, set the provider's supported variable in the
 daemon environment and approve its name in `pass_env`. An omitted `cmd` uses the
 same native executable discovery as ad-hoc launch. An explicit `cmd` pins a
 native executable. The model string is split at its first slash only.
@@ -34,11 +35,12 @@ native executable. The model string is split at its first slash only.
 Model discovery and Runtime start use bounded native
 `auth list --format json --standalone` metadata under the selected roots and
 provider environment. The selector matches one integration by ID or display
-name. That integration must report exactly one connection. Fresh stores
-receive the approved provider environment reference. A retained session can
-use the native login already present in its exact store. OpenCode owns
-credential resolution and storage. Missing or ambiguous authentication gives
-a typed refusal before session creation.
+name. That integration must report exactly one connection. A fresh launch
+first checks an approved environment credential in its isolated database. The
+native login lives in `<data-dir>/native-login/opencode/opencode.db`, which
+discovery and native-login launches also use. A retained session uses its
+original database. OpenCode owns credential resolution and storage. Missing
+or ambiguous authentication gives a typed refusal before session creation.
 [OpenCode provider authentication](https://opencode.ai/docs/cli/providers)
 
 Startup emits metadata-only `opencode.start_step` records through the existing
@@ -69,10 +71,11 @@ per Agent unless the installed API demonstrates exact session event/request attr
 isolated tool environment, isolated stop and restoration of that environment after
 restart. Otherwise an owner-run shared session is observe-only.
 
-The host-owned store root is passed at `initialize` as `store_root`; the plugin
-derives the per-Agent store as `opencode-{agent_id}/data` under that root. It
-equals the old `instance_dir` parent (`{data_root}/plugins`), so the on-disk
-layout and per-Agent identity are unchanged across generations.
+The host passes `{data_root}/plugins` at `initialize` as `store_root`. The
+adapter derives `opencode-{agent_id}/data` under that root. Native-login
+sessions share the installation's OpenCode database while retaining separate
+Agent or Attempt identities and owned server processes. The scope identifies
+which database to open for resume and archive.
 
 Server custody is separate from Agent custody. Adopted services are never signalled or
 repaired. New/uncertain controller takeover increments Eliot generation; exact recovery
