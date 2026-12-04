@@ -813,12 +813,10 @@ pub fn unknown_control(reason: &str) -> Value {
     json!({"state": "unknown", "reason": reason})
 }
 
-/// The shared `initialize` identity check: exact protocol, a non-empty
-/// private instance directory, and a bounded non-empty credential. Each
-/// adapter adds its own extra checks and error message.
+/// Shared `initialize` identity check for the private instance directory and
+/// credential. The adapter selects a protocol before accepting the identity.
 pub fn initialize_fields_valid(params: &InitializeParams) -> bool {
-    params.protocol == "eliot-plugin/1"
-        && !params.instance_dir.trim().is_empty()
+    !params.instance_dir.trim().is_empty()
         && !params.credential.trim().is_empty()
         && params.credential.len() <= MAX_CREDENTIAL_BYTES
 }

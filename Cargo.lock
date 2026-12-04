@@ -510,6 +510,7 @@ dependencies = [
  "eliot-core",
  "futures-util",
  "libc",
+ "semver",
  "serde",
  "serde_json",
  "tokio",

@@ -181,6 +181,7 @@ enum HostLoopEvent {
 }
 
 struct Initialized {
+    protocol: eliot_plugin::protocol::PluginProtocolVersion,
     credential: String,
     instance_dir: String,
     store_root: Option<String>,
@@ -534,7 +535,7 @@ impl MusePlugin {
             "native_scope": start["native_scope"],
             "native_ref": start["native_ref"],
             "instance_dir": initialized.instance_dir,
-            "manifest": muse_manifest(),
+            "manifest": muse_manifest().with_protocol(initialized.protocol),
         }))
     }
 
@@ -648,14 +649,16 @@ impl MusePlugin {
 
     fn initialize(&mut self, raw: &Value) -> Result<Value> {
         let params: InitializeParams = decode(raw, "Muse plugin initialize params are invalid")?;
+        let protocol = params.select_protocol()?;
         if !initialize_fields_valid(&params) {
             return Err(Error::new(
                 ErrorCode::Invalid,
-                "Muse plugin initialize requires protocol, private instance directory, and credential",
+                "Muse plugin initialize requires a private instance directory, and credential",
             ));
         }
         if let Some(existing) = &self.initialized {
-            if existing.credential != params.credential
+            if existing.protocol != protocol
+                || existing.credential != params.credential
                 || existing.instance_dir != params.instance_dir
                 || existing.store_root != params.store_root
             {
@@ -666,12 +669,13 @@ impl MusePlugin {
             }
         } else {
             self.initialized = Some(Initialized {
+                protocol,
                 credential: params.credential,
                 instance_dir: params.instance_dir,
                 store_root: params.store_root,
             });
         }
-        serde_json::to_value(muse_manifest()).map_err(|_| {
+        serde_json::to_value(muse_manifest().with_protocol(protocol)).map_err(|_| {
             Error::new(
                 ErrorCode::Internal,
                 "Muse plugin manifest could not be encoded",
