@@ -332,6 +332,9 @@ impl Plugin {
                 .model_list(&request.params)
                 .await
                 .map(DispatchOutcome::Immediate),
+            "agent.validate_start" => self
+                .validate_start(&request.params)
+                .map(DispatchOutcome::Immediate),
             "agent.start" => self
                 .start(&request.params, peer)
                 .await
@@ -558,14 +561,35 @@ impl Plugin {
         }))
     }
 
+    fn validate_start(&self, raw: &Value) -> Result<Value> {
+        let params = agent_start_params(raw)?;
+        let initialized = self
+            .initialized
+            .as_ref()
+            .ok_or_else(|| not_initialized("Antigravity"))?;
+        // The owned reader shares the real hook directory's parent, so the
+        // retained minimal-mode namespace is checked without staging hooks.
+        let instance =
+            crate::session::without_verbatim_prefix(Path::new(&initialized.instance_dir));
+        let plan = crate::profile::Plan::new(&params, &initialized.credential, None, &instance)?;
+        crate::session::hook_helper_path()?;
+        plan.mcp_server_entry()?;
+        let program = Path::new(&plan.launch.program);
+        if !eliot_plugin::install::is_native_executable(program) {
+            return Err(Error::new(
+                ErrorCode::ProfileError,
+                "The pinned Antigravity CLI is unavailable or cannot execute",
+            )
+            .with_origin(
+                eliot_core::FailureOrigin::Swarm,
+                "local frozen profile validation",
+            ));
+        }
+        Ok(json!({"validated": true}))
+    }
+
     async fn start(&mut self, raw: &Value, peer: &PeerClient) -> Result<Value> {
-        let params: AgentStartParams = decode(raw, "Invalid Antigravity start")?;
-        validate_identity(
-            &params.agent_id,
-            params.generation,
-            &params.command_id,
-            "Antigravity",
-        )?;
+        let params = agent_start_params(raw)?;
         let initialized = self
             .initialized
             .as_ref()
@@ -646,8 +670,12 @@ impl Plugin {
         let hook_config =
             crate::session::stage_hook_config(&instance_dir, &workspace_path, &helper, &data_dir)
                 .map_err(|error| error.with_code(ErrorCode::NativeNotDispatched))?;
-        let plan =
-            crate::profile::Plan::new(&params, &credential, hooks.token(), hook_config.root())?;
+        let plan = crate::profile::Plan::new(
+            &params,
+            &credential,
+            Some(hooks.token()),
+            hook_config.root(),
+        )?;
         let mcp_config = crate::mcp::install(&plan, &instance_dir)
             .map_err(|error| error.with_code(ErrorCode::NativeNotDispatched))?;
         // Latch before creating a native conversation: this generation
@@ -895,6 +923,17 @@ impl Plugin {
             )),
         }
     }
+}
+
+fn agent_start_params(raw: &Value) -> Result<AgentStartParams> {
+    let params: AgentStartParams = decode(raw, "Invalid Antigravity start")?;
+    validate_identity(
+        &params.agent_id,
+        params.generation,
+        &params.command_id,
+        "Antigravity",
+    )?;
+    Ok(params)
 }
 
 fn runtime_journal_root(params: &InitializeParams) -> Result<&Path> {

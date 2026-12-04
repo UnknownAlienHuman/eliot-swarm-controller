@@ -813,9 +813,10 @@ pub(crate) async fn run_doctor(
     Ok(0)
 }
 
-const ANTIGRAVITY_RUNTIME_LIMITS: [&str; 2] = [
+const ANTIGRAVITY_RUNTIME_LIMITS: [&str; 3] = [
     "ACP cannot read back a lost native prompt reply. Native completion remains unproven.",
     "Task steering is unsupported.",
+    "ACP has no effective MCP server inventory. Verify Swarm MCP with a tool call.",
 ];
 
 pub(crate) fn report_doctor_acl(
