@@ -3866,8 +3866,8 @@ report every registry file they cannot use with its path and
 reason. `stand prune` never tears down such an entry, because it cannot prove
 its expiry or root, and exits 4.
 
-`stand down` requires that registry binding, the stand marker and the owner
-binding before any action. It refuses every daemon root the caller could resolve
+For a published stand, `stand down` requires the registry binding, stand
+marker and owner binding before any action. It refuses every daemon root the caller could resolve
 as its own: the root resolved without `--data-dir`, `ELIOT_HOME`, the durable
 selected root and the default, read from the environment and from the account's
 fixed profile location, plus the issuing daemon persisted in the registration
@@ -3885,6 +3885,10 @@ the CLI requests Force on that same verified daemon and reports the drain
 blocker. Force uses the daemon's owned process custody, and removal still
 requires exact daemon exit and a completed shutdown record. An offline copy
 with no daemon record is removed through the same registry and root checks.
+A stand whose startup failed before owner-token binding and daemon publication
+can also be removed offline. Teardown rechecks the registered directory and
+marker while holding the offline daemon lock and checks for external Git
+resources before removing the stand. This path cannot authorize daemon RPCs.
 A retry uses the recorded removal phase. On Windows, the daemon startup fence
 stays held through root disposition. If marker deletion succeeded and the root
 is still present, a retry removes it only when its identity matches the external

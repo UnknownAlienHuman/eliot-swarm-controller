@@ -17,7 +17,7 @@ use eliot_daemon::operator::{
     locate_stand_registration, lock_stand_removal, lock_transition, parse_stand_ttl_ms,
     read_stand_registration, registry_name, remove_offline_stand_root, remove_stand_registration,
     settle_former_registration, stand_base, stand_now_ms, stand_registry, verify_stand_marker,
-    verify_stand_target, write_stand_registration,
+    verify_stand_target, verify_unpublished_stand, write_stand_registration,
 };
 use serde_json::{Value, json};
 use std::fs::{self, File};
@@ -382,7 +382,7 @@ pub(crate) async fn down(path: PathBuf, json_output: bool) -> Result<u8, Failure
                 pid
             );
         } else {
-            outln!("Removed read-only Store copy {}", outcome.data_dir);
+            outln!("Removed offline stand {}", outcome.data_dir);
         }
         print_former(outcome.former_registration.as_ref());
         print_external_summary(&outcome.cleanup);
@@ -397,7 +397,7 @@ pub(crate) async fn down(path: PathBuf, json_output: bool) -> Result<u8, Failure
                 pid
             ),
             None => diag!(
-                "Retained read-only Store copy {} because one or more creation records were kept or unknown:",
+                "Retained offline stand {} because one or more creation records were kept or unknown:",
                 outcome.data_dir
             ),
         }
@@ -461,13 +461,13 @@ async fn down_inner(path: &Path, pruner: Option<&StandPruneAgent>) -> Result<Dow
     }
     check_directory_chain(&root).map_err(Failure::for_read)?;
     verify_stand_marker(&root, &record).map_err(Failure::for_read)?;
-    verify_stand_target(&root, &record).map_err(Failure::for_read)?;
+    verify_stand_cleanup_target(&root, &record)?;
     let _transition = lock_transition(&root).map_err(Failure::for_read)?;
     record =
         read_stand_registration(&located.registry, &reg_name, &root).map_err(Failure::for_read)?;
     require_prune_registrant(pruner, &record)?;
     verify_stand_marker(&root, &record).map_err(Failure::for_read)?;
-    verify_stand_target(&root, &record).map_err(Failure::for_read)?;
+    let unpublished = verify_stand_cleanup_target(&root, &record)?;
     #[cfg(windows)]
     if eliot_daemon::operator::resume_empty_stand_removal(&root, &record)
         .map_err(Failure::for_read)?
@@ -482,7 +482,7 @@ async fn down_inner(path: &Path, pruner: Option<&StandPruneAgent>) -> Result<Dow
         ));
     }
     check_nested_roots(&root).map_err(Failure::for_read)?;
-    let (daemon_pid, force_blocker) = if read_only_copy {
+    let (daemon_pid, force_blocker) = if read_only_copy || unpublished {
         (None, None)
     } else {
         let (pid, blocker) = match record.removing_pid {
@@ -493,13 +493,13 @@ async fn down_inner(path: &Path, pruner: Option<&StandPruneAgent>) -> Result<Dow
     };
     let offline = removal.lock_offline().map_err(Failure::for_read)?;
     verify_stand_marker(&root, &record).map_err(Failure::for_read)?;
-    verify_stand_target(&root, &record).map_err(Failure::for_read)?;
+    verify_stand_cleanup_target(&root, &record)?;
     let current_daemon = daemon_info(&root).map_err(Failure::for_read)?;
-    if read_only_copy {
+    if read_only_copy || unpublished {
         if current_daemon.is_some() {
             return Err(Failure::new(
                 4,
-                "read-only Store copy has a daemon process record; files retained",
+                "offline stand has a daemon process record; files retained",
             ));
         }
     } else if let Some(info) = current_daemon
@@ -546,6 +546,19 @@ async fn down_inner(path: &Path, pruner: Option<&StandPruneAgent>) -> Result<Dow
         cleanup,
         former_registration,
     })
+}
+
+fn verify_stand_cleanup_target(root: &Path, record: &StandRegistration) -> Result<bool, Failure> {
+    match verify_stand_target(root, record) {
+        Ok(_) => Ok(false),
+        Err(error) => {
+            if verify_unpublished_stand(root, record).map_err(Failure::for_read)? {
+                Ok(true)
+            } else {
+                Err(Failure::for_read(error))
+            }
+        }
+    }
 }
 
 fn scan_registry() -> Result<StandRegistryScan, Failure> {
