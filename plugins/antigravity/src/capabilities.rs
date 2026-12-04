@@ -22,6 +22,10 @@ pub fn declaration() -> HarnessCapabilities {
         task_route_capabilities: &TaskRouteCapability::REQUIRED,
         task_route_capability_probe: Some(crate::install::task_route_capability_probe),
         detached_runtime: true,
+        // Antigravity compacts through native `/compact` prompt text, flagged
+        // per turn, instead of a dedicated verb. Explicit `swarm compact`
+        // fails with "Agent plugin does not advertise compact".
+        compact: false,
         legacy_pre_write_refusals: &[
             LegacyPreWriteRefusal::StaleTurn(CommandVerb::Interrupt, CANCEL_TURN_REFUSAL),
             LegacyPreWriteRefusal::StaleTurn(CommandVerb::Steer, STEER_TURN_REFUSAL),
