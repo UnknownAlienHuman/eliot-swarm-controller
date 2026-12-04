@@ -651,6 +651,54 @@ impl Monitoring {
         }
     }
 
+    /// Close the OS source even if the reader has retired and there is no
+    /// final complete process sample. A drained reader and exited process
+    /// records still need independent readback of the exact local Job.
+    #[cfg(windows)]
+    pub(crate) async fn close_drained_generation_job(&self, agent: &Agent) -> Result<bool> {
+        let namespace = {
+            let store = self.inner.store.lock().await;
+            let proof = store.owned_exit_proof(&agent.id, agent.generation)?;
+            if !proof.native_source_drained {
+                return Ok(false);
+            }
+            if proof.process_custody_exited {
+                return Ok(true);
+            }
+            let Some(namespace) = store.exited_agent_job_namespace(&agent.id, agent.generation)?
+            else {
+                return Ok(false);
+            };
+            namespace
+        };
+        let name =
+            crate::platform::custody::agent_custody_name(&namespace, &agent.id, agent.generation);
+        let closed =
+            tokio::task::spawn_blocking(move || crate::platform::windows::named_job_closed(&name))
+                .await
+                .map_err(|_| {
+                    Error::new(ErrorCode::ProcessObservation, "Job readback task failed")
+                })??;
+        if !closed {
+            return Ok(false);
+        }
+        let mut store = self.inner.store.lock().await;
+        if store
+            .exited_agent_job_namespace(&agent.id, agent.generation)?
+            .as_deref()
+            != Some(namespace.as_str())
+            || !store
+                .owned_exit_proof(&agent.id, agent.generation)?
+                .native_source_drained
+        {
+            return Ok(false);
+        }
+        let events =
+            store.set_process_source_status(&agent.id, agent.generation, "ok", true, now_ms())?;
+        self.inner.bus.publish(&events);
+        Ok(true)
+    }
+
     pub(crate) fn release_background_wake_pin(&self, agent: &str, generation: i64) {
         if let Some(target) = self.target(agent, generation) {
             *target.pinned_wake.lock_recover() = None;
