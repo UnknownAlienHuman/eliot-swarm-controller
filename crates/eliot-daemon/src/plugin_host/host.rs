@@ -176,6 +176,15 @@ async fn wait_for_stop_exit_proof(
             break proof;
         }
         if !proof.process_custody_exited {
+            #[cfg(windows)]
+            if proof.native_source_drained
+                && matches!(
+                    timeout_at(until, state.monitoring.close_drained_generation_job(agent)).await,
+                    Ok(Ok(true))
+                )
+            {
+                continue;
+            }
             // A single sampling failure does not invalidate independent
             // proof from the OS observer or the host's final sample.
             let _ = timeout_at(until, state.monitoring.sample_generation(agent)).await;
@@ -2223,17 +2232,15 @@ impl PluginHost {
         let deadlines = StopDeadlines::new(Instant::now());
         #[cfg(windows)]
         if force {
-            return timeout_at(
-                Instant::now() + RPC_DEADLINE + STOP_GRACE + RPC_GRACE,
-                self.force_stop_generation(agent, &command),
-            )
-            .await
-            .map_err(|_| {
-                Error::new(
-                    ErrorCode::Unknown,
-                    "force-stop custody settlement timed out",
-                )
-            })?;
+            let until = Instant::now() + RPC_DEADLINE + STOP_GRACE + RPC_GRACE;
+            return timeout_at(until, self.force_stop_generation(agent, &command, until))
+                .await
+                .map_err(|_| {
+                    Error::new(
+                        ErrorCode::Unknown,
+                        "force-stop custody settlement timed out",
+                    )
+                })?;
         }
         let key = AgentKey {
             id: agent.id.clone(),
@@ -3006,16 +3013,36 @@ impl PluginHost {
     }
 
     fn create_instance_dir(&self, key: &AgentKey) -> Result<(PathBuf, String)> {
+        let (path, credential) = self.create_instance_dir_with_policy(key, true)?;
+        let credential = credential.ok_or_else(|| {
+            Error::new(
+                ErrorCode::Internal,
+                "standard plugin instance was created without its credential",
+            )
+        })?;
+        Ok((path, credential))
+    }
+
+    fn create_discovery_instance_dir(&self, key: &AgentKey) -> Result<PathBuf> {
+        self.create_instance_dir_with_policy(key, false)
+            .map(|(path, _)| path)
+    }
+
+    fn create_instance_dir_with_policy(
+        &self,
+        key: &AgentKey,
+        create_credential: bool,
+    ) -> Result<(PathBuf, Option<String>)> {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            self.create_instance_dir_with(key, |path| {
+            self.create_instance_dir_with(key, create_credential, |path| {
                 std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
             })
         }
         #[cfg(not(unix))]
         {
-            self.create_instance_dir_with(key, |_| Ok(()))
+            self.create_instance_dir_with(key, create_credential, |_| Ok(()))
         }
     }
 
@@ -3151,8 +3178,9 @@ impl PluginHost {
     fn create_instance_dir_with(
         &self,
         key: &AgentKey,
+        create_credential: bool,
         restrict: impl FnOnce(&Path) -> std::io::Result<()>,
-    ) -> Result<(PathBuf, String)> {
+    ) -> Result<(PathBuf, Option<String>)> {
         let parent = self.state.data_root.join("plugins");
         #[cfg(unix)]
         {
@@ -3250,7 +3278,8 @@ impl PluginHost {
                 format!("restrict plugin instance directory: {error}"),
             ));
         }
-        let credential = format!("{}{}", Ulid::generate(), Ulid::generate());
+        let credential =
+            create_credential.then(|| format!("{}{}", Ulid::generate(), Ulid::generate()));
         Ok((instance_dir, credential))
     }
 
@@ -3431,6 +3460,7 @@ impl PluginHost {
         &self,
         agent: &Agent,
         command: &Command,
+        until: Instant,
     ) -> Result<(Value, Option<ForceStopGuard>)> {
         let _startup = self.state.startup_gate.lock().await;
         let key = AgentKey {
@@ -3485,78 +3515,60 @@ impl PluginHost {
             )?;
             (namespace, guard)
         };
-        if let Some(identity) = self.agent_plugin_identity(agent).await?
-            && crate::platform::windows::runtime::is_retained_runtime(&identity)
+        if !self
+            .state
+            .monitoring
+            .close_drained_generation_job(agent)
+            .await?
         {
-            let scope = ExecutionScope::AgentGeneration {
-                agent_id: agent.id.clone(),
-                generation: agent.generation,
-            };
-            self.terminate_detached_runtime(
-                &scope,
-                &namespace,
-                &agent.id,
-                agent.generation,
-                &identity,
-            )
-            .await?;
-        } else {
-            let name = crate::platform::custody::agent_custody_name(
-                &namespace,
-                &agent.id,
-                agent.generation,
-            );
-            tokio::task::spawn_blocking(move || {
-                crate::platform::windows::terminate_named_generation_job(&name)
-            })
-            .await
-            .map_err(|_| Error::new(ErrorCode::Unknown, "force-stop Job termination task failed"))?
-            .map_err(|_| {
-                Error::new(
-                    ErrorCode::Unknown,
-                    "force-stop could not verify an empty generation Job",
+            if let Some(identity) = self.agent_plugin_identity(agent).await?
+                && crate::platform::windows::runtime::is_retained_runtime(&identity)
+            {
+                let scope = ExecutionScope::AgentGeneration {
+                    agent_id: agent.id.clone(),
+                    generation: agent.generation,
+                };
+                self.terminate_detached_runtime(
+                    &scope,
+                    &namespace,
+                    &agent.id,
+                    agent.generation,
+                    &identity,
                 )
-            })?;
-        }
-        loop {
-            // The observer refreshes exact creation-time identities and closes
-            // OS custody only after a complete empty Job sample. Store requires
-            // all recorded processes exited AND the host reader-drain record.
-            self.state
-                .monitoring
-                .sample_generation(agent)
+                .await?;
+            } else {
+                let name = crate::platform::custody::agent_custody_name(
+                    &namespace,
+                    &agent.id,
+                    agent.generation,
+                );
+                tokio::task::spawn_blocking(move || {
+                    crate::platform::windows::terminate_named_generation_job(&name)
+                })
                 .await
+                .map_err(|_| {
+                    Error::new(ErrorCode::Unknown, "force-stop Job termination task failed")
+                })?
                 .map_err(|_| {
                     Error::new(
                         ErrorCode::Unknown,
-                        "force-stop process readback is unconfirmed",
+                        "force-stop could not verify an empty generation Job",
                     )
                 })?;
-            if self
-                .state
-                .store
-                .lock()
-                .await
-                .has_owned_exit_and_reader_drain(&agent.id, agent.generation)?
-            {
-                return Ok((
-                    json!({
-                        "state": "applied", "custody": "exact", "terminated": true,
-                        "graceful": false,
-                        "process_custody_exit_proven": true,
-                        "native_source_drain_proven": true,
-                        "native_session_end_observed": false,
-                        "native_stop_reason": "native_session_end_unobserved",
-                    }),
-                    Some(guard),
-                ));
             }
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "This bounded wait is owned by the surrounding operation."
-            )]
-            tokio::time::sleep(Duration::from_millis(50)).await;
+            wait_for_stop_exit_proof(&Arc::downgrade(&self.state), agent, until).await?;
         }
+        Ok((
+            json!({
+                "state": "applied", "custody": "exact", "terminated": true,
+                "graceful": false,
+                "process_custody_exit_proven": true,
+                "native_source_drain_proven": true,
+                "native_session_end_observed": false,
+                "native_stop_reason": "native_session_end_unobserved",
+            }),
+            Some(guard),
+        ))
     }
 
     async fn mark_reader_unavailable(&self, key: &AgentKey) {

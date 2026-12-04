@@ -597,9 +597,9 @@ pub struct ResumeSubject {
 }
 
 /// Validate the retained resume subject and its generation continuity. The
-/// retained source must still bind this Agent's previous generation on the
-/// stream, and the retained `current_turn` summary must be complete: a
-/// malformed summary is `unknown`, never silently adopted.
+/// retained source must bind this Agent's stream. The daemon can supply an
+/// earlier source after proving intervening resumes never spawned. The
+/// retained `current_turn` summary must be complete.
 pub fn parse_resume_subject(
     resume: &Value,
     source_state: Option<&Value>,
@@ -675,12 +675,15 @@ pub fn parse_resume_subject(
             )
         })?;
     if retained_source.get("agent_id").and_then(Value::as_str) != Some(agent_id)
-        || retained_source.get("generation").and_then(Value::as_i64) != Some(retained_generation)
+        || !retained_source
+            .get("generation")
+            .and_then(Value::as_i64)
+            .is_some_and(|generation| (1..=retained_generation).contains(&generation))
         || retained_source.get("source").and_then(Value::as_str) != Some("stream")
     {
         return Err(Error::new(
             ErrorCode::StaleGeneration,
-            format!("{harness} resume source state does not match the retained Agent generation"),
+            format!("{harness} resume source state does not match the retained Agent stream"),
         ));
     }
     let families = retained_source

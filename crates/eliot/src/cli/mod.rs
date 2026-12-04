@@ -181,6 +181,9 @@ pub(crate) fn dispatch(
         CliCommand::Workflow(args) => {
             Box::pin(definitions::run_workflow(args, data_dir, json_output, id))
         }
+        CliCommand::Triggers(args) => {
+            Box::pin(definitions::run_triggers(args, data_dir, json_output, id))
+        }
         CliCommand::Auth(args) => match args.command {
             AuthCommand::Login { harness } => Box::pin(auth::login(harness, data_dir, json_output)),
         },

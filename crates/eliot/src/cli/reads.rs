@@ -21,7 +21,8 @@ use eliot_core::api::{
     EventsSubscribeRequest, EventsSubscribeResponse, GoalCheckDeadlineSource, HarnessCheckOutcome,
     HarnessDoctorRequest, HarnessDoctorResponse, MAX_SWARM_MCP_TURNS, ObservationPage,
     ObserveHeavyRequest, ObserveHeavyResponse, ProfileCommandIssue, SwarmWaitRequest,
-    TurnCounterMissing, UsageSummaryRequest, UsageSummaryResponse, WaitTurnRef,
+    TaskGetRequest, TaskGetResponse, TurnCounterMissing, UsageCost, UsageSummaryRequest,
+    UsageSummaryResponse, UsageTurn, WaitTurnRef,
 };
 use eliot_core::api::{AgentSummary, activity_state_name};
 use eliot_core::{AgentState, Error as CoreError, TurnState};
@@ -522,12 +523,47 @@ pub(crate) async fn run_usage(
         agent,
         agent_positional,
         generation: ReadGenerationArgs { generation },
+        task,
         project,
         root,
     }: UsageArgs,
     data_dir: PathBuf,
     json_output: bool,
 ) -> Result<u8, Failure> {
+    if let Some(task_id) = task {
+        let request = TaskGetRequest {
+            task_id,
+            section: "detail".to_owned(),
+            rev: None,
+            content_digest: None,
+            offset: None,
+        };
+        request.validate().map_err(Failure::for_read)?;
+        let response: TaskGetResponse = super::support::call_typed(&data_dir, "task.get", &request)
+            .await
+            .map_err(Failure::for_read)?;
+        request
+            .validate_response(&response)
+            .map_err(Failure::invalid_response)?;
+        let usage = response
+            .detail
+            .as_ref()
+            .map(|detail| &detail.usage)
+            .ok_or_else(|| {
+                Failure::invalid_response(CoreError::new(
+                    ErrorCode::Internal,
+                    "task.get omitted Task detail usage",
+                ))
+            })?;
+        if json_output {
+            let value = serde_json::to_value(usage)
+                .map_err(|_| Failure::new(4, "task.get usage response is invalid"))?;
+            print_value(&value, true);
+        } else {
+            print_task_usage(&response.task.task_id, usage);
+        }
+        return Ok(0);
+    }
     let params = UsageSummaryRequest {
         agent: resolve_agent_target(agent_positional, agent)?,
         generation,
@@ -542,6 +578,80 @@ pub(crate) async fn run_usage(
         UsageSummaryResponse,
         |response| print_usage_table(&response)
     )
+}
+
+fn usage_token(value: Option<i64>) -> String {
+    value.map_or_else(|| "unknown".to_owned(), |value| value.to_string())
+}
+
+fn usage_cost(cost: &UsageCost) -> String {
+    match cost {
+        UsageCost::Unknown => "unknown".to_owned(),
+        UsageCost::Provider { amount, unit } => format!("provider {amount} {unit}"),
+        UsageCost::Estimate { usd } => format!("estimate ${:.6}", usd),
+    }
+}
+
+fn usage_turn_line(turn: &UsageTurn) -> String {
+    let outcome = turn
+        .outcome
+        .map_or_else(|| "unknown".to_owned(), |outcome| format!("{outcome:?}"));
+    let model = turn.model.as_deref().unwrap_or("unknown");
+    format!(
+        "turn {} state {:?} outcome {} model {} input {} cached_read {} cached_write {} output {} reasoning {} cost {}",
+        turn.turn_id,
+        turn.state,
+        outcome,
+        model,
+        usage_token(turn.tokens.input_tokens),
+        usage_token(turn.tokens.cache_read_tokens),
+        usage_token(turn.tokens.cache_write_tokens),
+        usage_token(turn.tokens.output_tokens),
+        usage_token(turn.tokens.reasoning_tokens),
+        usage_cost(&turn.cost),
+    )
+}
+
+fn print_task_usage(task: &str, usage: &eliot_core::api::TaskUsageView) {
+    outln!("usage task {task}");
+    if usage.attempts.is_empty() {
+        outln!("  No retained Attempt usage.");
+    }
+    for attempt in &usage.attempts {
+        outln!(
+            "  Attempt {}#{} reservation {}",
+            attempt.attempt_id,
+            attempt.generation,
+            if attempt.reservation_unresolved {
+                "unresolved"
+            } else {
+                "none unresolved"
+            }
+        );
+        if attempt.turns.is_empty() {
+            outln!("    No retained turns; usage is unknown.");
+        }
+        for turn in &attempt.turns {
+            outln!("    {}", usage_turn_line(turn));
+        }
+        for child in &attempt.native_child_turns {
+            outln!(
+                "    native child session {} parent turn {} {}",
+                child.child_session_id,
+                child.parent_turn_id,
+                usage_turn_line(&child.turn)
+            );
+        }
+        if attempt.turns_truncated {
+            outln!("    Earlier Attempt turns are omitted.");
+        }
+        if attempt.native_child_turns_truncated {
+            outln!("    Earlier native child turns for this Attempt are omitted.");
+        }
+    }
+    if usage.truncated {
+        outln!("  Earlier Attempt usage is omitted.");
+    }
 }
 
 pub(crate) async fn run_doctor(
@@ -2205,6 +2315,27 @@ pub(crate) fn print_usage_table(response: &UsageSummaryResponse) {
             "    snapshots without cost {}",
             response.sessions.snapshots_without_cost
         );
+    }
+    if response.recent_turns.is_empty() {
+        outln!("  recent Agent turns: no retained turn provenance");
+    } else {
+        outln!("  recent Agent turns");
+        for row in &response.recent_turns {
+            outln!(
+                "    Agent {}#{}{} {}",
+                row.agent,
+                row.generation,
+                if row.native_child {
+                    " native-child"
+                } else {
+                    ""
+                },
+                usage_turn_line(&row.turn)
+            );
+        }
+    }
+    if response.recent_turns_truncated {
+        outln!("    Earlier Agent turns are omitted.");
     }
 }
 

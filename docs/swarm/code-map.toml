@@ -37,6 +37,15 @@ src = "checked"
 edits = [{ stage = 7, what = "Run each destructive effect only after Gate admission and read back the original sender, checkout and refs.", refs = ["crates/eliot-daemon/src/workspaces/task/cleanup.rs:42", "crates/eliot-daemon/src/workspaces/task/cleanup.rs:428"] }]
 
 [[entry]]
+path = "crates/eliot-daemon/src/workspaces/task/wip.rs"
+fate = "keep"
+stage = 6
+target = "daemon.md"
+take = "Capture stopped Task Workspace changes through a private Git index, preserve exact Task and generation trailers, and scan the exact commit before attaching its OID to retained Workspace custody."
+why = "Task WIP capture belongs to the existing Workspace Git owner and uses its exact stop and Workspace identity."
+src = "checked"
+
+[[entry]]
 path = "crates/eliot-daemon/src/router/task_publication.rs"
 fate = "keep"
 stage = 4
@@ -182,7 +191,7 @@ take = "Own Task Attempt admission, edit authorization and custody. Fence each r
 why = "The same writer transaction owns claim, accounting, capacity and durable effect intents."
 src = "checked"
 edits = [
-  { stage = 12, what = "Reuse route-price estimates and unknown charge reservations when projecting Attempt usage provenance.", refs = ["crates/eliot-store/src/task_attempts.rs:246", "crates/eliot-store/src/task_attempts.rs:267", "crates/eliot-store/src/task_attempts.rs:299"] },
+  { stage = 12, what = "Project retained usage by Attempt and native turn. Reuse route-price estimates and show unresolved reservations without debiting the budget.", symbols = ["task_attempt_usage", "task_turn_cost", "settle_task_budget_receipt_tx"] },
   { stage = 11, what = "Extend the Attempt's existing Store Runtime start intent to retain the provider session reference, polling position, last observation, provider state and original operation marker. Use the existing start recovery and exact custody settlement for terminal and orphan readback.", refs = ["crates/eliot-store/src/task_attempts.rs:1683", "crates/eliot-store/src/task_attempts.rs:2572", "crates/eliot-store/src/task_attempts.rs:2708"], symbols = ["begin_task_start", "plan_task_start_readback", "settle_task_start_recovery"] },
   { stage = 4, what = "Schedule reviewer TTL on the existing deadline queue and reuse exact stop custody for revocation and recovery.", symbols = ["task_controller_keys", "expire_task_claim", "record_task_stop_proof", "settle_task_start_recovery"] },
   { stage = 3, what = "Reserve wall before dispatch and settle the exact originating Attempt receipt, preserving uncertain balances.", symbols = ["begin_task_initial_turn", "settle_task_budget_receipt_tx", "advance_task_budget", "approve_task_budget"] },
@@ -2235,7 +2244,7 @@ edits = [
   { stage = 12, what = "Retire the turn checkpoint read RPCs. Use Task and Attempt readback with the retained runtime journal and stop-time WIP evidence.", refs = ["crates/eliot-daemon/src/router.rs:10"], symbols = ["checkpoint_reads"] },
   { stage = 12, what = "Retire turn-checkpoint restore. Recover through fenced Task and Attempt state and the Store, runtime journal and Git recovery path.", refs = ["crates/eliot-daemon/src/router.rs:11"], symbols = ["checkpoint_restore"] },
   { stage = 12, what = "Remove the legacy Run credential registry and principal only with the last executor. Use ordinary admission authority for the replacement trigger effects.", refs = ["crates/eliot-daemon/src/router.rs:83", "crates/eliot-daemon/src/router.rs:777", "crates/eliot-daemon/src/router.rs:3014", "crates/eliot-daemon/src/router.rs:3018", "crates/eliot-daemon/src/router.rs:8450"], symbols = ["crate::scripts::auth::RunCredentialGuard", "crate::scripts::auth::RunCredentialRegistry", "crate::scripts::auth::SavedRunPrincipal", "crate::scripts::auth::RunCredentialRegistry::default", "crate::scripts::auth::SavedRunPrincipal::ProjectRule", "crate::scripts::auth::SavedRunPrincipal::Owner"] },
-  { stage = 12, what = "Replace timer-slot arbitration and receipts with the scheduler checkpoint and ordinary admission for a stable cron firing id.", refs = ["crates/eliot-daemon/src/router.rs:123", "crates/eliot-daemon/src/router.rs:5190", "crates/eliot-daemon/src/router.rs:5214"], symbols = ["eliot_store::TimerDefinitionInput", "eliot_store::TimerSlotAdmission", "eliot_store::TimerSlotCommit", "Store::replay_timer_slot", "Store::commit_timer_slot_arbitrated"] },
+  { stage = 12, what = "Replace timer-slot arbitration and receipts with the scheduler checkpoint and ordinary admission for a stable cron firing id.", refs = ["crates/eliot-daemon/src/router.rs:123", "crates/eliot-daemon/src/router.rs:5190", "crates/eliot-daemon/src/router.rs:5214"], symbols = ["eliot_store::TimerDefinitionInput", "eliot_store::TimerSlotAdmission", "eliot_store::TimerSlotCommit", "Store::replay_timer_slot", "Store::commit_timer_slot_arbitrated", "eliot_store::FolderTaskInput", "Store::commit_folder_timer_slot", "crate::automation::FolderTaskChecks"] },
   { stage = 12, what = "Preserve native child and result grouping during the ACP cutover. The scanner matches entry by name against the Antigravity profile.", refs = ["crates/eliot-daemon/src/router.rs:5508", "crates/eliot-daemon/src/router.rs:7417"], symbols = ["HashMap::entry"] },
   { stage = 5, what = "Relocate Agent launch validation, Goal freeze and Workspace check locks with the retained worker.", refs = ["crates/eliot-daemon/src/router.rs:47", "crates/eliot-daemon/src/router.rs:81", "crates/eliot-daemon/src/router.rs:308", "crates/eliot-daemon/src/router.rs:868", "crates/eliot-daemon/src/router.rs:3800", "crates/eliot-daemon/src/router.rs:8842", "crates/eliot-daemon/src/router.rs:9569"], symbols = ["project_checks", "run_project_checks", "freeze_launch_goal", "validate_launch_inputs", "workspace_check_locks"] },
   { stage = 7, what = "Retire growth-only advisory projections in Agent reads.", refs = ["crates/eliot-daemon/src/router.rs:6157", "crates/eliot-daemon/src/router.rs:6208", "crates/eliot-daemon/src/router.rs:6259", "crates/eliot-daemon/src/router.rs:6461", "crates/eliot-daemon/src/router.rs:6468"] },
@@ -4163,7 +4172,7 @@ take = "Connection setup, SQLite pragmas and commit handling. Consolidate the wr
 why = "соединение и commit остаются, меняется путь ошибки записи"
 src = "checked"
 edits = [
-  { stage = 12, what = "Retire the FolderTaskInput re-export after folder triggers and manual intake use ordinary Task admission.", refs = ["crates/eliot-store/src/lib.rs:82"] },
+  { stage = 12, what = "Retire the FolderTaskInput re-export after folder triggers and manual intake use ordinary Task admission.", symbols = ["rules::FolderTaskInput"] },
   { stage = 9, what = "Use the existing single writable connection and IMMEDIATE admission as the baseline. Preserve commit classification, dispatch fences and per-ID readback in any measured transaction change.", refs = ["crates/eliot-store/src/lib.rs:495", "crates/eliot-store/src/lib.rs:736", "crates/eliot-store/src/lib.rs:761", "crates/eliot-store/src/lib.rs:802", "crates/eliot-store/src/lib.rs:836", "crates/eliot-store/src/lib.rs:905", "crates/eliot-store/src/lib.rs:929", "crates/eliot-store/src/lib.rs:1002", "crates/eliot-store/src/lib.rs:2538"], symbols = ["eliot_store::Store", "open_with_observer", "sql_error", "commit_transaction", "ensure_writer_healthy", "fault_on_persistence_error", "is_write_faulted", "submit_with_context", "record_write", "record_write_inner"] },
   { stage = 1, what = "создать store-owners.toml из production DML writers и callers всех Store API; назвать точные legacy_writers, не переписывая весь Store и не считая migration DDL/test fixtures production owners", refs = ["crates/eliot-store/src/lib.rs:1-48", "crates/eliot-store/src/lib.rs:686-720"], symbols = ["eliot_store::Store", "commit_transaction", "schema::migrate"] },
   { stage = 12, what = "mod agent_retirement (lib.rs:342) и pub use rules::{...} (lib.rs:75) убираются на этапе 12 вместе с файлами; вызов bound_script_outcome_stderr из scripts (lib.rs:6189) переписывается на этапе 12" },
@@ -4768,6 +4777,7 @@ target = "operations.md"
 why = "учёт токенов и исход хода возвращены как usage на Attempt"
 src = "inventory"
 edits = [
+  { stage = 12, what = "Expose recent Agent turn evidence including native child identity and missing usage under the existing authorized scope.", symbols = ["summarize_usage", "for_each_scoped_usage_turn"] },
   { stage = 12, what = "Preserve usage estimate and currency bucket aggregation during the ACP cutover. The scanner matches entry by name against the Antigravity profile.", refs = ["crates/eliot-store/src/usage.rs:1137", "crates/eliot-store/src/usage.rs:1174", "crates/eliot-store/src/usage.rs:1407"], symbols = ["BTreeMap::entry"] },
   { stage = 7, what = "Preserve attribution of historical growth-triggered actions and their retained receipts.", refs = ["crates/eliot-store/src/usage.rs:378", "crates/eliot-store/src/usage.rs:384"] },
 ]
@@ -5367,7 +5377,10 @@ target = "plugins/codex.md"
 take = "регистрация дочерних событий и буфер; без изменений"
 why = "reuse-map прямо не называет; дочерние потоки Codex нужны для регистрации native_child; проверено описанием модуля"
 src = "checked"
-edits = [{ stage = 6, what = "Keep bounded native-child warning evidence and its parent and source correlation through Runtime replay.", refs = ["plugins/codex/src/events/children.rs:32", "plugins/codex/src/events/children.rs:52", "plugins/codex/src/events/children.rs:91"] }]
+edits = [
+  { stage = 6, what = "Keep bounded native-child warning evidence and its parent and source correlation through Runtime replay.", refs = ["plugins/codex/src/events/children.rs:32", "plugins/codex/src/events/children.rs:52", "plugins/codex/src/events/children.rs:91"] },
+  { stage = 12, what = "Preserve validation of exact child reroute model evidence when moving the session reader.", symbols = ["crate::observe::valid_model_evidence"] },
+]
 
 [[entry]]
 path = "plugins/codex/src/events/mod.rs"
@@ -5381,7 +5394,18 @@ edits = [
   { stage = 6, what = "Keep native event correlation, bounded warning evidence and structured effect classification for the Runtime journal.", refs = ["plugins/codex/src/events/mod.rs:2", "plugins/codex/src/events/mod.rs:2269", "plugins/codex/src/events/mod.rs:3143"] },
   { stage = 3, what = "Bind elapsed time and final per-turn usage to the exact Task terminal notification.", symbols = ["TaskFactState", "task_native_fact"] },
   { stage = 3, what = "Reuse the real native notification parsing and exact thread/turn checks from the Agent event actor for the Task source; retain existing Agent event settlement.", refs = ["plugins/codex/src/events/mod.rs:626", "plugins/codex/src/events/mod.rs:1848", "plugins/codex/src/events/mod.rs:2182", "plugins/codex/src/events/mod.rs:2199"] },
+  { stage = 12, what = "Move the shared Agent and Task child model reader with its bounded exact-turn rollout verification.", symbols = ["crate::observe::read_turn_model"] },
 ]
+
+[[entry]]
+path = "plugins/codex/src/events/task_child_usage.rs"
+fate = "keep"
+stage = 12
+target = "operations.md"
+take = "Retain bounded native child usage under the original Task Attempt and parent turn."
+why = "Tracks exact child sessions and turns without creating a second Runtime or budgeting path."
+src = "checked"
+edits = [{ stage = 12, what = "Preserve validation of exact child reroute model evidence when moving the session reader.", symbols = ["crate::observe::valid_model_evidence"] }]
 
 [[entry]]
 path = "plugins/codex/src/events/warnings.rs"
@@ -5462,6 +5486,7 @@ src = "checked"
 edits = [
   { stage = 12, what = "Retire the legacy live-recovery publisher when Codex observations use scoped source batches and retained receipts.", refs = ["plugins/codex/src/observe.rs:7", "plugins/codex/src/observe.rs:386", "plugins/codex/src/observe.rs:509", "plugins/codex/src/observe.rs:517", "plugins/codex/src/observe.rs:592"], symbols = ["crate::live_recovery::LiveCommitOutcome", "crate::live_recovery::RecoveryPublisher", "crate::live_recovery::RecoveryPublisher::new", "crate::live_recovery::LiveCommitOutcome::Acknowledged", "crate::live_recovery::LiveCommitOutcome::Suppressed", "health"] },
   { stage = 12, what = "Use bounded read-only rollout projection for the exact native session and preserve cursor binding in normalized observations.", refs = ["plugins/codex/src/observe.rs:11", "plugins/codex/src/observe.rs:455", "plugins/codex/src/observe.rs:658"], symbols = ["observe::rollout", "read_page", "baseline_cursor"] },
+  { stage = 12, what = "Move the bounded child-model reader with its exact-session path and header validation.", refs = ["plugins/codex/src/observe.rs:10"], symbols = ["rollout::read_turn_model", "rollout::valid_model_evidence"] },
 ]
 
 [[entry]]
@@ -5469,7 +5494,7 @@ path = "plugins/codex/src/rollout.rs"
 fate = "donor"
 stage = 12
 target = "operations.md"
-take = "проекция JSONL-файла rollout по точному пути; донор наблюдения сессий этапа 12"
+take = "Reuse verified rollout path, session header and bounded reads for native inventory and exact-turn model evidence."
 why = "модуль подключён только из observe.rs (observe.rs:5 #[path]) и опирается на discovery::fingerprint; относится к наблюдению сессий, удаляемому до этапа 12"
 src = "checked"
 
@@ -6604,3 +6629,21 @@ take = "Bind executor claim and replacement Gates to the selected route, proposa
 why = "The Task controller uses the existing claim transaction and original Start intent for effects and recovery."
 src = "checked"
 edits = [{ stage = 7, what = "Open typed claim and replacement Gates, and revalidate their original Start authority at dispatch.", refs = ["crates/eliot-store/src/task_attempts/admission_gate.rs:129", "crates/eliot-store/src/task_attempts/admission_gate.rs:816", "crates/eliot-store/src/task_attempts/admission_gate.rs:1136"], symbols = ["claim_sender_admitted_on", "reconcile_task_replacement", "open_claim_gate_tx"] }]
+
+[[entry]]
+path = "crates/eliot-store/src/trigger_checkpoints.rs"
+fate = "keep"
+stage = 12
+target = "config.md"
+take = "Keep one cursor and at most one pending firing per trigger. Fence and settle the ordinary admission in its Store transaction."
+why = "The legacy timers table requires a Rule and cannot represent a standalone event or cron trigger."
+src = "checked"
+
+[[entry]]
+path = "crates/eliot-daemon/src/router/triggers.rs"
+fate = "keep"
+stage = 12
+target = "config.md"
+take = "Reconcile accepted triggers in the existing automation worker and dispatch them through ordinary Task or mail admission."
+why = "The automation worker handles scheduling. Task and mail admission retain their normal Store writers."
+src = "checked"

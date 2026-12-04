@@ -36,8 +36,6 @@ pub(super) enum ObserverAction {
     Detach,
 }
 
-pub(super) const CONTROLLED_PLUGIN_SOURCE: &str = "stream";
-
 /// Bounded pre-dispatch re-reads of one admitted command: a transient Store
 /// blip must not strand accepted work, but an unreadable command must never
 /// dispatch.
@@ -1795,15 +1793,15 @@ impl Router {
 pub(super) fn retained_resume_source(store: &eliot_store::Store, agent: &Agent) -> Result<Value> {
     let agent_id = agent.id.as_str();
     let generation = agent.generation;
-    let source = store.read_source_state(agent_id, generation, CONTROLLED_PLUGIN_SOURCE)?;
+    let (source_generation, source) = store.read_resume_stream(agent)?;
     // A promptless resume can open the same native subject in a new generation.
     // Its newest native turn can still belong to an earlier generation.
     let turn_generation = if HarnessCapabilities::of(&agent.harness).resume_previous_turn {
         store
-            .latest_retained_turn_generation(agent_id, generation)?
-            .unwrap_or(generation)
+            .latest_retained_turn_generation(agent_id, source_generation)?
+            .unwrap_or(source_generation)
     } else {
-        generation
+        source_generation
     };
     let latest_turn = store
         .list_turns(agent_id, turn_generation, 1)?

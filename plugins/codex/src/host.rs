@@ -228,12 +228,21 @@ enum TaskEventTurn {
     },
 }
 
+struct TaskParentTurnBinding {
+    scope: CommandScope,
+    thread_id: String,
+    turn_id: String,
+    started_retained: bool,
+}
+
 struct TaskFactRuntime {
     scope: CommandScope,
     limits: RuntimeDeadlines,
     daemon_peer: watch::Receiver<Option<PeerClient>>,
     journal: eliot_plugin::peer::journal::Journal,
     secrets: SecretPolicy,
+    codex_home: PathBuf,
+    model_secrets: Vec<String>,
     completed_turn: watch::Sender<Option<String>>,
     deadline_dispatch_closed: watch::Sender<bool>,
 }
@@ -280,6 +289,7 @@ struct Initialized {
     credential: String,
     instance_dir: String,
     journal_root: Option<PathBuf>,
+    discovery_only: bool,
 }
 
 /// One start already settled failed: the daemon retires this plugin process
@@ -895,9 +905,12 @@ async fn observe_task_facts(
     // exact turn ID is unknown and release it only after binding succeeds.
     let mut pending = VecDeque::new();
     let mut pending_bytes = 0;
-    let mut fact_state = None;
-    let mut bound_turn = None;
+    let mut fact_state: Option<events::TaskFactState> = None;
+    let mut bound_turn: Option<(CommandScope, String)> = None;
+    let mut previous_terminal = None;
     let mut interrupted_at = None;
+    let mut child_usage = events::TaskChildUsageTracker::new(thread_id.clone());
+    let mut parent_binding: Option<TaskParentTurnBinding> = None;
     loop {
         let turn = turns.borrow_and_update().clone();
         if let TaskEventTurn::Bound {
@@ -911,20 +924,44 @@ async fn observe_task_facts(
                 .as_ref()
                 .is_none_or(|(bound_scope, bound_id)| bound_scope != scope || bound_id != turn_id)
             {
+                if let (Some((scope, turn_id)), Some(state)) =
+                    (bound_turn.take(), fact_state.take())
+                    && state.terminal
+                {
+                    previous_terminal = Some((scope, turn_id, state));
+                }
                 bound_turn = Some((scope.clone(), turn_id.clone()));
                 fact_state = Some(events::TaskFactState::new(*started_at));
                 interrupted_at = None;
+                parent_binding = Some(TaskParentTurnBinding {
+                    scope: scope.clone(),
+                    thread_id: thread_id.clone(),
+                    turn_id: turn_id.clone(),
+                    started_retained: false,
+                });
             }
             while let Some(frame) = pending.pop_front() {
+                let (pending_method, pending_params, _) = &frame;
                 retain_task_notification(
                     source,
                     scope,
                     (&thread_id, turn_id),
                     fact_state.as_mut().expect("task fact state initialized"),
                     hooks.as_mut(),
-                    frame,
+                    frame.clone(),
                 )
                 .await?;
+                if let Some(parent_binding) = parent_binding.as_mut() {
+                    track_task_child_binding(
+                        source,
+                        &native,
+                        &mut child_usage,
+                        parent_binding,
+                        pending_method,
+                        pending_params,
+                    )
+                    .await?;
+                }
             }
             pending_bytes = 0;
         }
@@ -1109,6 +1146,7 @@ async fn observe_task_facts(
                 | "item/started"
                 | "item/completed"
                 | "thread/tokenUsage/updated"
+                | "model/rerouted"
                 | "error"
         ) {
             continue;
@@ -1122,6 +1160,49 @@ async fn observe_task_facts(
         let observed_at = matches!(method.as_str(), "turn/completed" | "item/started")
             .then(events::task_clock_now)
             .transpose()?;
+        let observed_thread = params
+            .get("threadId")
+            .or_else(|| params.pointer("/thread/id"))
+            .and_then(Value::as_str);
+        if let Some(child_thread) = observed_thread.filter(|id| *id != thread_id) {
+            retain_task_child_observation(
+                source,
+                &native,
+                &mut child_usage,
+                vec![events::TaskChildFrame {
+                    thread: child_thread.to_owned(),
+                    method,
+                    params,
+                }],
+            )
+            .await?;
+            continue;
+        }
+        if method == "thread/tokenUsage/updated" && params["threadId"] == thread_id {
+            let observed_turn = params["turnId"].as_str();
+            let original = match (bound_turn.as_ref(), fact_state.as_mut()) {
+                (Some((scope, id)), Some(state))
+                    if state.terminal && observed_turn == Some(id.as_str()) =>
+                {
+                    Some((scope, id.as_str(), state))
+                }
+                _ => previous_terminal.as_mut().and_then(|(scope, id, state)| {
+                    (observed_turn == Some(id.as_str())).then_some((&*scope, id.as_str(), state))
+                }),
+            };
+            if let Some((scope, id, state)) = original {
+                retain_task_notification(
+                    source,
+                    scope,
+                    (&thread_id, id),
+                    state,
+                    None,
+                    (method, params, observed_at),
+                )
+                .await?;
+                continue;
+            }
+        }
         match turn {
             TaskEventTurn::Idle => {}
             TaskEventTurn::Pending { .. } => {
@@ -1147,6 +1228,8 @@ async fn observe_task_facts(
                 ref turn_id,
                 ..
             } => {
+                let method_for_child = method.clone();
+                let params_for_child = params.clone();
                 retain_task_notification(
                     source,
                     scope,
@@ -1156,6 +1239,17 @@ async fn observe_task_facts(
                     (method, params, observed_at),
                 )
                 .await?;
+                if let Some(parent_binding) = parent_binding.as_mut() {
+                    track_task_child_binding(
+                        source,
+                        &native,
+                        &mut child_usage,
+                        parent_binding,
+                        &method_for_child,
+                        &params_for_child,
+                    )
+                    .await?;
+                }
             }
         }
     }
@@ -1411,6 +1505,72 @@ async fn retain_task_notification(
     Ok(())
 }
 
+async fn track_task_child_binding(
+    source: &TaskFactSink,
+    native: &NativeClient,
+    tracker: &mut events::TaskChildUsageTracker,
+    parent: &mut TaskParentTurnBinding,
+    method: &str,
+    params: &Value,
+) -> Result<()> {
+    if matches!(method, "turn/started" | "turn/completed")
+        && params.get("threadId").and_then(Value::as_str) == Some(parent.thread_id.as_str())
+        && params.pointer("/turn/id").and_then(Value::as_str) == Some(parent.turn_id.as_str())
+    {
+        parent.started_retained = true;
+    }
+    if !parent.started_retained {
+        return Ok(());
+    }
+    let released = tracker.confirm_spawn(
+        &parent.thread_id,
+        &parent.turn_id,
+        (&parent.scope, &parent.turn_id),
+        method,
+        params,
+    );
+    retain_task_child_observation(source, native, tracker, released).await
+}
+
+async fn retain_task_child_observation(
+    source: &TaskFactSink,
+    native: &NativeClient,
+    tracker: &mut events::TaskChildUsageTracker,
+    frames: Vec<events::TaskChildFrame>,
+) -> Result<()> {
+    let mut pending = VecDeque::from(frames);
+    while let Some(frame) = pending.pop_front() {
+        pending.extend(tracker.confirm_descendants(&frame));
+        let events::TaskChildFrame {
+            thread,
+            method,
+            params,
+        } = frame;
+        let Some(mut event) = tracker.observe(&thread, &method, params)? else {
+            continue;
+        };
+        if method == "turn/completed"
+            && event.data.get("effective_model").is_none()
+            && let Some(turn) = event.data["child_turn_id"].as_str()
+            && let Some(model) = events::read_child_turn_model(
+                native,
+                &source.runtime.codex_home,
+                &thread,
+                &thread,
+                turn,
+                &source.runtime.model_secrets,
+            )
+            .await
+            && let Some(updated) = tracker.set_model_readback(&thread, turn, model)?
+        {
+            event = updated;
+        }
+        if let Some(scope) = tracker.scope(&thread) {
+            source.retain(scope, event).await?;
+        }
+    }
+    Ok(())
+}
 impl TaskFactSink {
     async fn retain_correction_receipt(
         &self,
@@ -1979,8 +2139,23 @@ impl CodexPlugin {
     }
 
     async fn dispatch(&mut self, request: &RpcRequest, client: &PeerClient) -> Result<Value> {
+        if self
+            .initialized
+            .as_ref()
+            .is_some_and(|initialized| initialized.discovery_only)
+            && !matches!(
+                request.method.as_str(),
+                "discover" | "discover.initialize" | "shutdown"
+            )
+        {
+            return Err(Error::new(
+                ErrorCode::NotAllowed,
+                "credentialless Codex reader only supports discovery and shutdown",
+            ));
+        }
         let result = match request.method.as_str() {
             "initialize" => self.initialize(&request.params),
+            "discover.initialize" => self.initialize_discovery(&request.params),
             "discover" => self.discover(&request.params).await,
             "profile.store" => self.profile_store(&request.params).await,
             "model.list" => self.model_list(&request.params).await,
@@ -2049,11 +2224,46 @@ impl CodexPlugin {
                 "Codex plugin initialize requires protocol, private instance directory, and credential",
             ));
         }
+        self.initialize_instance(params, false)
+    }
+
+    fn initialize_discovery(&mut self, raw: &Value) -> Result<Value> {
+        let params: InitializeParams =
+            decode(raw, "Codex discovery initialize params are invalid")?;
+        if params.protocol != "eliot-plugin/1"
+            || !params.credential.is_empty()
+            || params.instance_dir.trim().is_empty()
+        {
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "Codex discovery initialize requires a private instance directory and no credential",
+            ));
+        }
+        if self.session.is_some()
+            || self.task_session.is_some()
+            || self.observer.is_some()
+            || self.failed_start.is_some()
+            || self.failed_attach.is_some()
+        {
+            return Err(Error::new(
+                ErrorCode::BadState,
+                "Codex discovery initialize is unavailable after session setup",
+            ));
+        }
+        self.initialize_instance(params, true)
+    }
+
+    fn initialize_instance(
+        &mut self,
+        params: InitializeParams,
+        discovery_only: bool,
+    ) -> Result<Value> {
         let journal_root = params.store_root.map(PathBuf::from);
         if let Some(existing) = &self.initialized {
             if existing.credential != params.credential
                 || existing.instance_dir != params.instance_dir
                 || existing.journal_root != journal_root
+                || existing.discovery_only != discovery_only
             {
                 return Err(Error::new(
                     ErrorCode::BadState,
@@ -2065,6 +2275,7 @@ impl CodexPlugin {
                 credential: params.credential,
                 instance_dir: params.instance_dir,
                 journal_root,
+                discovery_only,
             });
         }
         serde_json::to_value(codex_manifest()).map_err(|_| {
@@ -2076,6 +2287,14 @@ impl CodexPlugin {
     }
 
     async fn discover(&self, raw: &Value) -> Result<Value> {
+        if !self.initialized.as_ref().is_some_and(|initialized| {
+            initialized.discovery_only && initialized.credential.is_empty()
+        }) {
+            return Err(Error::new(
+                ErrorCode::NotAllowed,
+                "Codex discovery requires the credentialless read-only bootstrap",
+            ));
+        }
         ensure_dedicated_reader(
             self.session.is_some()
                 || self.failed_start.is_some()
@@ -2234,8 +2453,10 @@ impl CodexPlugin {
                 "discovery cannot receive Agent identity or tokens",
             ));
         }
-        secrets.push(initialized.credential.clone());
-        metadata_secrets.push(initialized.credential.clone());
+        if !initialized.credential.is_empty() {
+            secrets.push(initialized.credential.clone());
+            metadata_secrets.push(initialized.credential.clone());
+        }
         let native_subagents = profile.get("native_subagents").and_then(Value::as_str);
         let launch = NativeLaunch {
             program,
@@ -2690,7 +2911,7 @@ impl CodexPlugin {
             NativeProcess::spawn(launch, SecretPolicy::new(secrets.iter().cloned())).await?;
         let frames = native.take_frames()?;
         let client = native.client();
-        let (selected, native_scope) = Self::initialize_native(
+        let (selected, native_scope, codex_home) = Self::initialize_native(
             &client,
             &workspace,
             requested_model.as_deref(),
@@ -2719,6 +2940,16 @@ impl CodexPlugin {
                 return Err(Error::new(
                     ErrorCode::NativeScopeUnverified,
                     "TaskAttempt resume session is outside the authenticated Codex scope",
+                ));
+            }
+            let thread = read_owned_thread(&client, &session.native_ref).await?;
+            if !matches!(
+                thread.pointer("/status/type").and_then(Value::as_str),
+                Some("idle" | "notLoaded")
+            ) {
+                return Err(Error::new(
+                    ErrorCode::NativeReadback,
+                    "Codex retained Task thread is active or has no resumable runtime status",
                 ));
             }
             thread_method = "thread/resume";
@@ -2825,6 +3056,8 @@ impl CodexPlugin {
                 })?,
                 journal: journal.clone(),
                 secrets: SecretPolicy::new(secrets.iter()),
+                codex_home,
+                model_secrets: secrets.clone(),
                 completed_turn: commit_boundary,
                 deadline_dispatch_closed: close_deadline_dispatch,
             }),
@@ -3698,7 +3931,23 @@ impl CodexPlugin {
             .initialized
             .as_ref()
             .ok_or_else(|| not_initialized("Codex"))?;
-        let plan = validate_start_plan(&params, initialized)?;
+        let plan = match validate_start_plan(&params, initialized) {
+            Ok(plan) => plan,
+            // Plan validation precedes native spawn. The host can settle the
+            // refusal after proving this plugin exited.
+            Err(error) if params.resume_from.is_some() => {
+                return eliot_plugin::start_classification::start_failure(
+                    &params,
+                    "codex",
+                    "resume_preflight",
+                    eliot_plugin::start_classification::StartPoint::BeforeSpawn,
+                    error,
+                    None,
+                    None,
+                );
+            }
+            Err(error) => return Err(error),
+        };
         let session = self.spawn_owned_session(&plan, &params, peer).await?;
 
         self.dispatch_thread_start(session, params, plan).await
@@ -4010,6 +4259,7 @@ impl CodexPlugin {
                 generation: params.generation,
                 secrets: plan.secrets.clone(),
                 native_scope: String::new(),
+                codex_home: None,
                 publish_account_quota: matches!(&plan.route, CodexRoute::Direct),
                 deadline_activity: deadlines.as_ref().map(|deadline| deadline.activity.clone()),
                 runtime_source: journal.zip(self.daemon_peer.clone()),
@@ -4079,7 +4329,7 @@ impl CodexPlugin {
         params: AgentStartParams,
         plan: ValidatedStartPlan,
     ) -> Result<Value> {
-        let (selected, native_scope) = match Self::initialize_native(
+        let (selected, native_scope, codex_home) = match Self::initialize_native(
             &session.native_client,
             &plan.workspace,
             plan.requested_model.as_deref(),
@@ -4107,6 +4357,15 @@ impl CodexPlugin {
                 );
             }
         };
+        if let Err(error) = session.events.set_codex_home(codex_home).await {
+            let error = discard_failed_start(&mut session, error).await;
+            return self.settle_pre_dispatch_outcome(
+                session,
+                &params,
+                error,
+                "owned app-server cleanup is unconfirmed; no thread or input was sent",
+            );
+        }
         session.selected_model = selected.id.clone();
         session.selected_effort = selected.effort.clone();
         session.native_scope = native_scope;
@@ -4599,7 +4858,7 @@ impl CodexPlugin {
         requested_effort: Option<&str>,
         experimental_api: bool,
         context: NativeStartContext<'_>,
-    ) -> Result<(SelectedModel, String)> {
+    ) -> Result<(SelectedModel, String, PathBuf)> {
         let init_params = NativeInitializeParams {
             client_info: NativeClientInfo {
                 name: "eliot".to_owned(),
@@ -4684,6 +4943,7 @@ impl CodexPlugin {
             }
         })?;
         let native_scope = context.store.native_scope.clone();
+        let codex_home = PathBuf::from(&initialized.codex_home);
 
         if context.route.requires_chatgpt() {
             let account = client
@@ -4760,6 +5020,7 @@ impl CodexPlugin {
                     catalogue_omits_model,
                 },
                 native_scope,
+                codex_home,
             ));
         }
 
@@ -4808,6 +5069,7 @@ impl CodexPlugin {
                 catalogue_omits_model: selection.catalogue_omits_model(),
             },
             native_scope,
+            codex_home,
         ))
     }
 

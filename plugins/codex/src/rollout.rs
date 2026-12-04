@@ -1004,6 +1004,99 @@ struct RolloutLine {
     metadata: Option<Value>,
 }
 
+/// Read a model only from the turn_context record for this exact native turn.
+/// This shares the observer's path, identity, header, byte and deadline checks;
+/// unavailable or ambiguous evidence intentionally remains unknown.
+pub(crate) fn read_turn_model(
+    path: &Path,
+    codex_home: &Path,
+    native_ref: &str,
+    turn_id: &str,
+    secrets: &[String],
+    deadline: Instant,
+) -> Result<Option<String>> {
+    validate_text(native_ref, 256)?;
+    validate_text(turn_id, 256)?;
+    if !path.is_absolute()
+        || path.to_string_lossy().len() > MAX_PATH_BYTES
+        || !path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.starts_with("rollout-") && name.ends_with(".jsonl"))
+        || Instant::now() >= deadline
+    {
+        return Ok(None);
+    }
+    let mut file = OpenOptions::new()
+        .read(true)
+        .open(path)
+        .map_err(map_io_error)?;
+    if !file.metadata().map_err(map_io_error)?.is_file() {
+        return Ok(None);
+    }
+    let _identity = file_identity(&file).map_err(map_io_error)?;
+    let final_path = file_final_path(&file).map_err(map_io_error)?;
+    verify_final_path(&final_path, codex_home)?;
+    let Some((header_bytes, header_end)) =
+        read_complete_line(&mut file, 0, MAX_HEADER_BYTES, deadline)?
+    else {
+        return Ok(None);
+    };
+    let header = parse_line(&header_bytes)?;
+    validate_header(&header, native_ref)?;
+
+    let length = file.metadata().map_err(map_io_error)?.len();
+    if length < header_end {
+        return Ok(None);
+    }
+    let start = length.saturating_sub(MAX_SCAN_BYTES as u64).max(header_end);
+    let bytes = read_range(&mut file, start, (length - start) as usize, deadline)?;
+    let mut offset = if start == header_end {
+        0
+    } else {
+        let Some(first_line) = bytes.iter().position(|byte| *byte == b'\n') else {
+            return Ok(None);
+        };
+        first_line + 1
+    };
+    let mut found = None;
+    while offset < bytes.len() {
+        if Instant::now() >= deadline {
+            return Ok(None);
+        }
+        let Some(relative_end) = bytes[offset..].iter().position(|byte| *byte == b'\n') else {
+            break;
+        };
+        let end = offset + relative_end;
+        if end - offset > MAX_LINE_BYTES {
+            return Ok(None);
+        }
+        let line = parse_line(&bytes[offset..end])?;
+        if line.kind == "turn_context"
+            && line.payload.get("turn_id").and_then(Value::as_str) == Some(turn_id)
+        {
+            let model = line.payload.get("model").and_then(Value::as_str);
+            let Some(model) = model.filter(|model| valid_model_evidence(model, secrets)) else {
+                return Ok(None);
+            };
+            if found.as_deref().is_some_and(|previous| previous != model) {
+                return Ok(None);
+            }
+            found = Some(model.to_owned());
+        }
+        offset = end + 1;
+    }
+    Ok(found)
+}
+
+pub(crate) fn valid_model_evidence(model: &str, secrets: &[String]) -> bool {
+    !model.is_empty()
+        && model.len() <= 256
+        && model.trim() == model
+        && !model.chars().any(char::is_control)
+        && !SecretPolicy::new(secrets.iter()).contains_text(model)
+}
+
 pub(super) fn read_page(request: RolloutReadRequest) -> Result<RolloutPage> {
     let RolloutReadRequest {
         path,

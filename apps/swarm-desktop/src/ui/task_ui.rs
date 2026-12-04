@@ -552,6 +552,7 @@ fn task_sections(snapshot: &TaskGetResponse) -> Vec<KeyedView> {
         "budget",
         page_ui::panel(tokens::spacing::SM, lines),
     ));
+    items.push(task_usage_panel(&detail.usage));
     if let Some(gate) = &detail.gate {
         items.push(KeyedView::new("gate", gate_panel(gate)));
     }
@@ -572,6 +573,121 @@ fn task_sections(snapshot: &TaskGetResponse) -> Vec<KeyedView> {
         ));
     }
     items
+}
+
+fn task_usage_panel(usage: &eliot_core::api::TaskUsageView) -> KeyedView {
+    let mut lines = vec![KeyedView::new("head", page_ui::heading("Usage by Attempt"))];
+    if usage.attempts.is_empty() {
+        lines.push(KeyedView::new(
+            "empty",
+            page_ui::quiet("No retained Attempt usage."),
+        ));
+    }
+    for attempt in usage
+        .attempts
+        .iter()
+        .take(eliot_core::api::MAX_USAGE_ATTEMPTS)
+    {
+        lines.push(kv(
+            &format!("attempt-{}", attempt.attempt_id),
+            "Attempt",
+            &format!("{} · generation {}", attempt.attempt_id, attempt.generation),
+        ));
+        if attempt.reservation_unresolved {
+            lines.push(KeyedView::new(
+                format!("reservation-{}", attempt.attempt_id),
+                page_ui::quiet("A budget reservation is unresolved."),
+            ));
+        }
+        if attempt.turns.is_empty() {
+            lines.push(KeyedView::new(
+                format!("no-turns-{}", attempt.attempt_id),
+                page_ui::quiet("No retained turns. Usage is unknown."),
+            ));
+        }
+        for turn in attempt
+            .turns
+            .iter()
+            .take(eliot_core::api::MAX_ATTEMPT_USAGE_TURNS)
+        {
+            lines.push(kv(
+                &format!("turn-{}-{}", attempt.attempt_id, turn.turn_id),
+                "Turn",
+                &task_usage_turn_text(turn),
+            ));
+        }
+        for child in &attempt.native_child_turns {
+            let turn = &child.turn;
+            lines.push(kv(
+                &format!(
+                    "native-child-{}-{}-{}",
+                    attempt.attempt_id, child.child_session_id, turn.turn_id
+                ),
+                "Native child turn",
+                &format!(
+                    "session {} · parent turn {} · {}",
+                    child.child_session_id,
+                    child.parent_turn_id,
+                    task_usage_turn_text(turn)
+                ),
+            ));
+        }
+        if attempt.turns_truncated {
+            lines.push(KeyedView::new(
+                format!("turns-truncated-{}", attempt.attempt_id),
+                page_ui::quiet("Earlier turns for this Attempt are omitted."),
+            ));
+        }
+        if attempt.native_child_turns_truncated {
+            lines.push(KeyedView::new(
+                format!("native-child-turns-truncated-{}", attempt.attempt_id),
+                page_ui::quiet("Earlier native child turns for this Attempt are omitted."),
+            ));
+        }
+    }
+    if usage.truncated {
+        lines.push(KeyedView::new(
+            "attempts-truncated",
+            page_ui::quiet("Earlier Attempts are omitted."),
+        ));
+    }
+    KeyedView::new("usage", page_ui::panel(tokens::spacing::SM, lines))
+}
+
+fn task_usage_turn_text(turn: &eliot_core::api::UsageTurn) -> String {
+    let model = turn.model.as_deref().unwrap_or("unknown model");
+    let outcome = turn
+        .outcome
+        .map_or_else(|| "unknown".to_owned(), |outcome| format!("{outcome:?}"));
+    let cost = match &turn.cost {
+        eliot_core::api::UsageCost::Unknown => "unknown".to_owned(),
+        eliot_core::api::UsageCost::Provider { amount, unit } => {
+            format!("provider {amount} {unit}")
+        }
+        eliot_core::api::UsageCost::Estimate { usd } => format!("estimate ${usd:.6}"),
+    };
+    let tokens = format!(
+        "input {} · cache read {} · cache write {} · output {} · reasoning {}",
+        turn.tokens
+            .input_tokens
+            .map_or_else(|| "unknown".to_owned(), |value| value.to_string()),
+        turn.tokens
+            .cache_read_tokens
+            .map_or_else(|| "unknown".to_owned(), |value| value.to_string()),
+        turn.tokens
+            .cache_write_tokens
+            .map_or_else(|| "unknown".to_owned(), |value| value.to_string()),
+        turn.tokens
+            .output_tokens
+            .map_or_else(|| "unknown".to_owned(), |value| value.to_string()),
+        turn.tokens
+            .reasoning_tokens
+            .map_or_else(|| "unknown".to_owned(), |value| value.to_string()),
+    );
+    format!(
+        "{} · {:?} · {} · {} · {} · cost {}",
+        turn.turn_id, turn.state, outcome, model, tokens, cost
+    )
 }
 
 fn decision_input(action: &OwnerAction) -> Option<String> {

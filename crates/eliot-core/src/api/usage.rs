@@ -15,6 +15,9 @@ pub const MAX_FIRST_CALL_TURNS: usize = 64;
 pub const MAX_NATIVE_CHILD_TURN_MARKERS: usize = 64;
 pub const PROFILE_FIRST_CALL_WINDOW: usize = 256;
 pub const MAX_ASSIGNMENT_USAGE_PAGE: usize = 256;
+pub const MAX_USAGE_RECENT_TURNS: usize = 64;
+pub const MAX_USAGE_ATTEMPTS: usize = 16;
+pub const MAX_ATTEMPT_USAGE_TURNS: usize = 16;
 
 /// Page of retained turn usage for one project assignment epoch. Omit the
 /// epoch to read the project's unattributed turns.
@@ -303,12 +306,180 @@ pub struct TurnCounterTotals {
 }
 
 impl TurnCounterTotals {
+    pub fn from_reported(usage: Option<&crate::TurnUsage>) -> Self {
+        let Some(usage) = usage else {
+            return Self::default();
+        };
+        let valid = |value: Option<i64>| value.filter(|value| *value >= 0);
+        Self {
+            input_tokens: valid(usage.input_tokens),
+            output_tokens: valid(usage.output_tokens),
+            reasoning_tokens: valid(usage.reasoning_tokens),
+            thinking_tokens: valid(usage.thinking_tokens),
+            cache_read_tokens: valid(usage.cache_read_tokens),
+            cache_write_tokens: valid(usage.cache_write_tokens),
+            total_tokens: valid(usage.total_tokens),
+        }
+    }
+
     pub fn reported_total(&self) -> Option<i64> {
         crate::reported_token_total(
             self.input_tokens,
             self.cache_read_tokens,
             self.output_tokens,
         )
+    }
+}
+
+/// Cost evidence for one native turn. An absent charge remains unknown even
+/// when token usage is available.
+#[derive(schemars::JsonSchema, Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "source", rename_all = "snake_case")]
+pub enum UsageCost {
+    Provider {
+        amount: f64,
+        unit: String,
+    },
+    Estimate {
+        usd: f64,
+    },
+    #[default]
+    Unknown,
+}
+
+impl UsageCost {
+    pub fn from_reported(usage: Option<&crate::TurnUsage>) -> Self {
+        if let Some(cost) = usage.and_then(|usage| usage.provider_cost.as_ref())
+            && let Some(amount) = cost
+                .amount
+                .filter(|amount| amount.is_finite() && *amount >= 0.0)
+            && let Some(unit) = cost
+                .unit
+                .as_ref()
+                .filter(|unit| !unit.trim().is_empty() && unit.len() <= 32)
+        {
+            return Self::Provider {
+                amount,
+                unit: unit.clone(),
+            };
+        }
+        Self::Unknown
+    }
+}
+
+#[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UsageTurn {
+    pub turn_id: String,
+    pub state: crate::TurnState,
+    pub outcome: Option<crate::TurnOutcome>,
+    pub model: Option<String>,
+    /// Reported counters. Cached and reasoning tokens may be included in
+    /// the native input and output counters respectively.
+    pub tokens: TurnCounterTotals,
+    pub cost: UsageCost,
+}
+
+impl UsageTurn {
+    pub(super) fn validate(&self) -> Result<()> {
+        validate_text(&self.turn_id)?;
+        if let Some(model) = &self.model {
+            validate_text(model)?;
+        }
+        let valid_cost = match &self.cost {
+            UsageCost::Unknown => true,
+            UsageCost::Estimate { usd } => usd.is_finite() && *usd >= 0.0,
+            UsageCost::Provider { amount, unit } => {
+                amount.is_finite() && *amount >= 0.0 && validate_text(unit).is_ok()
+            }
+        };
+        if !valid_cost
+            || [
+                self.tokens.input_tokens,
+                self.tokens.output_tokens,
+                self.tokens.reasoning_tokens,
+                self.tokens.thinking_tokens,
+                self.tokens.cache_read_tokens,
+                self.tokens.cache_write_tokens,
+                self.tokens.total_tokens,
+            ]
+            .into_iter()
+            .flatten()
+            .any(|value| value < 0)
+        {
+            return Err(invalid_response());
+        }
+        Ok(())
+    }
+}
+
+#[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentUsageTurn {
+    pub agent: String,
+    pub generation: i64,
+    pub native_child: bool,
+    pub turn: UsageTurn,
+}
+
+#[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NativeChildUsageTurn {
+    pub child_session_id: String,
+    pub parent_turn_id: String,
+    pub turn: UsageTurn,
+}
+
+#[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AttemptUsage {
+    pub attempt_id: String,
+    pub generation: i64,
+    pub reservation_unresolved: bool,
+    pub turns: Vec<UsageTurn>,
+    pub turns_truncated: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub native_child_turns: Vec<NativeChildUsageTurn>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub native_child_turns_truncated: bool,
+}
+
+#[derive(schemars::JsonSchema, Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TaskUsageView {
+    pub attempts: Vec<AttemptUsage>,
+    pub truncated: bool,
+}
+
+impl TaskUsageView {
+    pub(super) fn validate(&self) -> Result<()> {
+        if self.attempts.len() > MAX_USAGE_ATTEMPTS {
+            return Err(invalid_response());
+        }
+        let mut attempts = std::collections::BTreeSet::new();
+        for attempt in &self.attempts {
+            validate_text(&attempt.attempt_id)?;
+            if attempt.generation < 0
+                || !attempts.insert(&attempt.attempt_id)
+                || attempt.turns.len() > MAX_ATTEMPT_USAGE_TURNS
+                || attempt.native_child_turns.len() > MAX_ATTEMPT_USAGE_TURNS
+            {
+                return Err(invalid_response());
+            }
+            for turn in &attempt.turns {
+                turn.validate()?;
+            }
+            let mut children = std::collections::BTreeSet::new();
+            for child in &attempt.native_child_turns {
+                validate_text(&child.child_session_id)?;
+                validate_text(&child.parent_turn_id)?;
+                child.turn.validate()?;
+                if !children.insert((&child.child_session_id, &child.turn.turn_id)) {
+                    return Err(invalid_response());
+                }
+            }
+        }
+        Ok(())
     }
 }
 
@@ -551,6 +722,10 @@ pub struct UsageSummaryResponse {
     pub swarm_mcp: Vec<super::SwarmMcpTurnUsage>,
     #[serde(default)]
     pub swarm_mcp_truncated: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recent_turns: Vec<AgentUsageTurn>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub recent_turns_truncated: bool,
 }
 
 impl UsageSummaryResponse {
@@ -560,6 +735,19 @@ impl UsageSummaryResponse {
         }
         if self.observed_native_agents > self.agents_included {
             return Err(invalid_response());
+        }
+        if self.recent_turns.len() > MAX_USAGE_RECENT_TURNS {
+            return Err(invalid_response());
+        }
+        let mut recent = std::collections::BTreeSet::new();
+        for row in &self.recent_turns {
+            if crate::parse_agent_id(&row.agent).is_err()
+                || row.generation < 0
+                || !recent.insert((&row.agent, row.generation, &row.turn.turn_id))
+            {
+                return Err(invalid_response());
+            }
+            row.turn.validate()?;
         }
         if self.pruned_through < 0 {
             return Err(invalid_response());

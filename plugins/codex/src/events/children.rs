@@ -27,12 +27,12 @@ pub(super) struct ChildState {
     batch_unknown: bool,
     failure: Option<String>,
     final_text: Option<String>,
+    effective_model: Option<(String, String)>,
     lifecycle: ChildLifecycle,
     unclassified_seq: u64,
     warnings: warnings::Warnings,
-    /// Baseline and latest cumulative token snapshot for this exact child
-    /// turn. The terminal event carries only their difference.
-    turn_usage: Option<(String, NativeTokenUsageDelta, NativeTokenUsageDelta)>,
+    turn_usage: Option<TurnUsageSnapshots>,
+    late_turn_usage: Option<(String, Option<TurnUsageSnapshots>)>,
     ready_committed: bool,
 }
 
@@ -47,10 +47,12 @@ impl ChildState {
             batch_unknown: false,
             failure: None,
             final_text: None,
+            effective_model: None,
             lifecycle: ChildLifecycle::default(),
             unclassified_seq: 0,
             warnings: warnings::Warnings::default(),
             turn_usage: None,
+            late_turn_usage: None,
             ready_committed: false,
         }
     }
@@ -1304,6 +1306,7 @@ impl EventProcessor {
                     .ok_or_else(|| Error::new(ErrorCode::BadState, "Codex child state missing"))?;
                 state.lifecycle.started(turn_id);
                 state.final_text = None;
+                state.effective_model = None;
                 state.turn_usage = None;
                 if let Some(native_tag) = unknown_status.as_deref() {
                     state
@@ -1398,8 +1401,27 @@ impl EventProcessor {
             "turn/completed" => {
                 self.complete_child_turn(child_thread, params).await?;
             }
+            "model/rerouted" => {
+                let thread_id = params.get("threadId").and_then(Value::as_str);
+                let turn_id = params.get("turnId").and_then(Value::as_str);
+                let from_model = params.get("fromModel").and_then(Value::as_str);
+                let model = params.get("toModel").and_then(Value::as_str);
+                let reason = params.get("reason").and_then(Value::as_str);
+                if thread_id == Some(child_thread)
+                    && let (Some(turn_id), Some(model)) = (turn_id, model)
+                    && let Some(from_model) = from_model
+                    && reason == Some("highRiskCyberActivity")
+                    && crate::observe::valid_model_evidence(from_model, &self.secrets)
+                    && let Some(state) = self.child_states.get_mut(child_thread)
+                    && state.lifecycle.active_turn.as_deref() == Some(turn_id)
+                {
+                    state.effective_model =
+                        crate::observe::valid_model_evidence(model, &self.secrets)
+                            .then(|| (turn_id.to_owned(), model.to_owned()));
+                }
+            }
             "thread/tokenUsage/updated" => {
-                self.note_child_token_usage(child_thread, &params)?;
+                self.note_child_token_usage(child_thread, &params).await?;
             }
             // This notification is process-account evidence, never child quota.
             "account/rateLimits/updated" => {}
@@ -1469,7 +1491,7 @@ impl EventProcessor {
         Ok(())
     }
 
-    fn note_child_token_usage(&mut self, child_thread: &str, params: &Value) -> Result<()> {
+    async fn note_child_token_usage(&mut self, child_thread: &str, params: &Value) -> Result<()> {
         let notification: NativeThreadTokenUsageUpdatedNotification =
             serde_json::from_value(params.clone()).map_err(|_| {
                 Error::new(
@@ -1487,21 +1509,25 @@ impl EventProcessor {
             .child_states
             .get_mut(child_thread)
             .ok_or_else(|| Error::new(ErrorCode::BadState, "Codex child state missing"))?;
-        if state.lifecycle.active_turn.as_deref() != Some(notification.turn_id.as_str())
-            || !notification.token_usage.last.has_response_counters()
-        {
-            // A late or stale update must never bind to another child turn.
-            return Ok(());
+        if state.lifecycle.active_turn.as_deref() == Some(notification.turn_id.as_str()) {
+            observe_turn_usage(&mut state.turn_usage, &notification.token_usage);
         }
-        let Some(total) = notification.token_usage.total else {
-            return Ok(());
-        };
-        match state.turn_usage.as_mut() {
-            Some((turn_id, _, latest)) if turn_id == &notification.turn_id => *latest = total,
-            _ => {
-                let baseline = usage_baseline(&total, &notification.token_usage.last);
-                state.turn_usage = Some((notification.turn_id, baseline, total));
-            }
+        if let Some((turn_id, snapshots)) = state.late_turn_usage.as_mut()
+            && turn_id == &notification.turn_id
+            && observe_turn_usage(snapshots, &notification.token_usage)
+            && let Some(usage) = snapshots.as_ref().and_then(TurnUsageSnapshots::expenditure)
+        {
+            let (native_id, data) = late_turn_report(child_thread, &notification.turn_id, &usage)?;
+            state
+                .commit_event(
+                    &mut self.sink,
+                    &self.host,
+                    &self.credential,
+                    "turn.usage",
+                    native_id,
+                    data,
+                )
+                .await?;
         }
         Ok(())
     }
@@ -1571,6 +1597,18 @@ impl EventProcessor {
                 )
             })?;
         self.settle_spawn_window_for(child_thread);
+        let effective_model = if let Some(model) = self
+            .child_states
+            .get(child_thread)
+            .and_then(|state| state.effective_model.as_ref())
+            .filter(|(turn_id, _)| turn_id == &notification.turn.id)
+            .map(|(_, model)| model.clone())
+        {
+            Some(model)
+        } else {
+            self.read_child_turn_model(child_thread, &notification.turn.id)
+                .await
+        };
         let host = self.host.clone();
         let credential = self.credential.clone();
         let sink = &mut self.sink;
@@ -1605,14 +1643,15 @@ impl EventProcessor {
             "turn_id": notification.turn.id,
             "status": status_text,
         });
+        if let Some(model) = effective_model {
+            data["effective_model"] = Value::String(model);
+        }
         if matches!(&notification.turn.status, NativeTurnStatus::Other) {
             data["outcome"] = json!("unknown");
         }
-        let turn_usage = state
-            .turn_usage
-            .as_ref()
-            .filter(|(turn_id, _, _)| turn_id == &notification.turn.id)
-            .and_then(|(_, baseline, latest)| turn_expenditure(baseline, latest));
+        let active = state.lifecycle.active_turn.as_deref() == Some(notification.turn.id.as_str());
+        let snapshots = active.then(|| state.turn_usage.take()).flatten();
+        let turn_usage = snapshots.as_ref().and_then(TurnUsageSnapshots::expenditure);
         if let Some(usage) = turn_usage {
             data["usage"] = serde_json::to_value(usage).map_err(|_| {
                 Error::new(
@@ -1635,10 +1674,38 @@ impl EventProcessor {
         state
             .commit_event(sink, &host, &credential, "turn.completed", native_id, data)
             .await?;
-        state.final_text = None;
-        state.turn_usage = None;
-        state.lifecycle.completed(Some(&status_text));
+        if state
+            .late_turn_usage
+            .as_ref()
+            .is_none_or(|(turn, _)| turn != &notification.turn.id)
+        {
+            state.late_turn_usage = Some((notification.turn.id, snapshots));
+        }
+        if active || state.lifecycle.active_turn.is_none() {
+            state.final_text = None;
+            state.effective_model = None;
+            state.lifecycle.completed(Some(&status_text));
+        }
         Ok(())
+    }
+
+    async fn read_child_turn_model(&self, child_thread: &str, turn_id: &str) -> Option<String> {
+        let home = self.codex_home.clone()?;
+        let native_ref = self
+            .child_states
+            .get(child_thread)?
+            .binding
+            .native_ref
+            .clone();
+        super::read_child_turn_model(
+            &self.native,
+            &home,
+            &native_ref,
+            child_thread,
+            turn_id,
+            &self.secrets,
+        )
+        .await
     }
 
     async fn observe_child_spawn(
@@ -1716,7 +1783,7 @@ impl EventProcessor {
 }
 /// A `spawnAgent` collab call: its item id and the spawned thread ids
 /// (`receiverThreadIds`, filled once the spawn completes).
-fn spawn_call(item: &Value) -> Option<(String, Vec<String>)> {
+pub(super) fn spawn_call(item: &Value) -> Option<(String, Vec<String>)> {
     if item.get("type").and_then(Value::as_str) != Some("collabAgentToolCall")
         || item.get("tool").and_then(Value::as_str) != Some("spawnAgent")
     {
@@ -1736,6 +1803,11 @@ fn spawn_call(item: &Value) -> Option<(String, Vec<String>)> {
         .map(str::to_owned)
         .collect();
     Some((item_id.to_owned(), receivers))
+}
+
+pub(super) fn started_child(item: &Value) -> Option<&str> {
+    let activity = SubAgentActivity::from_item(item)?;
+    (activity.kind == "started").then_some(activity.thread)
 }
 
 struct SubAgentActivity<'a> {

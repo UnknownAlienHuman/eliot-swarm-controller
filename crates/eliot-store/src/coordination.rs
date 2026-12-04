@@ -305,10 +305,11 @@ struct PreparedMailSend {
 }
 
 #[derive(Clone, Copy)]
-enum MailSendKind {
+enum MailSendKind<'a> {
     Ordinary,
     Service,
     Digest,
+    Trigger(crate::TriggerAdmission<'a>),
 }
 
 struct PreparedMailAck {
@@ -646,19 +647,36 @@ impl Store {
         self.mail_send_filtered("owner", request, limits, now, MailSendKind::Service)
     }
 
+    pub fn mail_send_from_trigger(
+        &mut self,
+        trigger: crate::TriggerAdmission<'_>,
+        request: &MailSendRequest,
+        limits: MailLimits,
+        now: i64,
+    ) -> Result<MailSendResult> {
+        self.mail_send_filtered(
+            "trigger",
+            request,
+            limits,
+            now,
+            MailSendKind::Trigger(trigger),
+        )
+    }
+
     fn mail_send_filtered(
         &mut self,
         principal: &str,
         request: &MailSendRequest,
         limits: MailLimits,
         now: i64,
-        kind: MailSendKind,
+        kind: MailSendKind<'_>,
     ) -> Result<MailSendResult> {
         let allow_digest_id = matches!(kind, MailSendKind::Digest);
         let sender = match kind {
             MailSendKind::Ordinary => parse_sender(principal, "mail")?,
             MailSendKind::Service if principal == "owner" => Sender::Owner,
             MailSendKind::Digest if principal == SWARM_MAIL_SENDER => Sender::Owner,
+            MailSendKind::Trigger(_) => Sender::Owner,
             _ => {
                 return Err(Error::new(
                     ErrorCode::NotAllowed,
@@ -1553,7 +1571,7 @@ impl Store {
         prepared: &PreparedMailSend,
         limits: MailLimits,
         now: i64,
-        kind: MailSendKind,
+        kind: MailSendKind<'_>,
     ) -> Result<MailSendResult> {
         limits.validate()?;
         if request.mode != MailMode::Queue {
@@ -1712,8 +1730,10 @@ impl Store {
                 request.to == [parent]
                     && request.thread.as_deref() == Some(digest_thread(&request.id).as_str())
             });
-        let service_sender = matches!(kind, MailSendKind::Service | MailSendKind::Digest);
-        if attention_write {
+        let service_sender = !matches!(kind, MailSendKind::Ordinary);
+        if let MailSendKind::Trigger(trigger) = kind {
+            trigger.require_current_tx(&tx, &request.id)?;
+        } else if attention_write {
             validate_ulid(&request.id)?;
         } else if digest_exempt {
             // Authorized digest-delivery conversion: the id is already an
@@ -1772,6 +1792,9 @@ impl Store {
                     .map_err(|error| Error::new(ErrorCode::Internal, error.to_string()))?,
                 now,
             )?;
+        }
+        if let MailSendKind::Trigger(trigger) = kind {
+            trigger.complete_tx(&tx)?;
         }
         commit_transaction(tx, &self.write_faulted)?;
         Ok(MailSendResult {

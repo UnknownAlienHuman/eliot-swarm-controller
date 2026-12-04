@@ -36,6 +36,7 @@ mod launch_result;
 mod task_checks;
 mod task_publication;
 mod task_records;
+mod triggers;
 pub(crate) use launch_result::RULE_WORKTREE_GUARD_ARG;
 mod loss_recovery;
 mod organization;

@@ -728,6 +728,15 @@ impl Router {
         } else {
             None
         };
+        let wip = match &proof {
+            Some(proof) => {
+                self.inner
+                    .workspaces
+                    .capture_stopped_task(intent, proof, self.run_cancellation_receiver())
+                    .await?
+            }
+            None => None,
+        };
         let proven = proof.is_some();
         let unproven = !proven && readback_scope.is_some();
         let mut store = self.inner.store.lock().await;
@@ -741,6 +750,7 @@ impl Router {
         let change = store.settle_task_start_recovery(
             &intent.scope,
             proof,
+            wip.as_ref(),
             &operation_id(),
             &operation_id(),
             now_ms(),
@@ -879,11 +889,38 @@ impl Router {
                         Some(&error),
                     );
                 }
-                let scope = intent.scope;
+                let scope = &intent.scope;
                 match self.inner.plugin_host.stop_task(scope.clone()).await {
-                    Ok(receipt)
-                        if receipt.scope == scope && receipt.state == TaskRuntimeState::Stopped =>
+                    Ok((receipt, proof))
+                        if receipt.scope == *scope
+                            && receipt.state == TaskRuntimeState::Stopped =>
                     {
+                        let wip = match self
+                            .inner
+                            .workspaces
+                            .capture_stopped_task(&intent, &proof, shutdown)
+                            .await
+                        {
+                            Ok(wip) => wip,
+                            Err(error) => {
+                                return self
+                                    .defer_task_intent(
+                                        scope,
+                                        TaskIntentWork::Readback,
+                                        "task.stop_wip_unconfirmed",
+                                        &error,
+                                    )
+                                    .await;
+                            }
+                        };
+                        let mut store = self.inner.store.lock().await;
+                        let change =
+                            store.record_task_stop_proof(scope, &proof, wip.as_ref(), now_ms())?;
+                        self.publish_locked(&change.events);
+                        drop(store);
+                        if let TaskStopProof::ProcessExited { identity, .. } = &proof {
+                            self.inner.plugin_host.retire_task_plugin(scope, identity);
+                        }
                         Ok(())
                     }
                     Ok(_) => Err(Error::new(
@@ -891,7 +928,7 @@ impl Router {
                         "Task stop receipt did not match its scope",
                     )),
                     Err(failure) => {
-                        if failure.receipt.scope != scope {
+                        if failure.receipt.scope != *scope {
                             return Err(Error::new(
                                 ErrorCode::SourceIntegrity,
                                 "Task stop failure did not match its scope",
@@ -900,14 +937,14 @@ impl Router {
                         if failure.receipt.state == TaskRuntimeState::CustodyRetained {
                             let mut store = self.inner.store.lock().await;
                             let events = store.mark_task_custody_unknown(
-                                &scope,
+                                scope,
                                 TaskIntentKind::Stop,
                                 now_ms(),
                             )?;
                             self.publish_locked(&events);
                         }
                         self.defer_task_intent(
-                            &scope,
+                            scope,
                             TaskIntentWork::Readback,
                             "task.stop_unconfirmed",
                             &failure.error,
@@ -973,11 +1010,12 @@ impl Router {
                 return self.refuse_task_start(&scope, true, None, &error).await;
             }
         }
-        let (qualification, project, task_md) = match self.task_start_inputs(&intent).await {
-            Ok(inputs) => inputs,
-            Err(error) if transient_admission_change(&error) => return Ok(()),
-            Err(error) => return self.refuse_task_start(&scope, true, None, &error).await,
-        };
+        let (qualification, project, task_md, resume_session) =
+            match self.task_start_inputs(&intent).await {
+                Ok(inputs) => inputs,
+                Err(error) if transient_admission_change(&error) => return Ok(()),
+                Err(error) => return self.refuse_task_start(&scope, true, None, &error).await,
+            };
         let workspace = match self
             .inner
             .workspaces
@@ -1017,7 +1055,14 @@ impl Router {
         };
         let card_digest = eliot_core::task_revision_digest(task_md.as_bytes());
         let request = match self
-            .task_attempt_runtime(intent, qualification, executable, workspace, card_digest)
+            .task_attempt_runtime(
+                intent,
+                qualification,
+                executable,
+                workspace,
+                card_digest,
+                resume_session,
+            )
             .await
         {
             Ok(request) => request,
@@ -1094,7 +1139,25 @@ impl Router {
         RouteQualificationBinding,
         eliot_core::api::ProjectRegistrationView,
         String,
+        Option<TaskNativeSession>,
     )> {
+        let resume_session = match (&intent.native_scope, &intent.native_ref) {
+            (None, None) => None,
+            (Some(native_scope), Some(native_ref)) => {
+                let session = TaskNativeSession {
+                    native_scope: native_scope.clone(),
+                    native_ref: native_ref.clone(),
+                };
+                session.validate()?;
+                Some(session)
+            }
+            _ => {
+                return Err(Error::new(
+                    ErrorCode::SourceIntegrity,
+                    "Task retained native session binding is incomplete",
+                ));
+            }
+        };
         let task_md = self.task_card_for_intent(intent).await?;
         let (project, route) = {
             let store = self.inner.store.lock().await;
@@ -1109,10 +1172,16 @@ impl Router {
             let route = store.selected_route(&intent.attempt.route_binding.route_id)?;
             (project, route)
         };
-        let qualification = self.task_route_qualification(&route, false).await?;
-        if intent.qualification_binding.as_ref() != Some(&qualification)
-            || accepted_task_route(intent.attempt.route_binding.routes_rev, &qualification).as_ref()
-                != Some(&intent.attempt.route_binding)
+        let retained_resume =
+            intent.dispatch_state == TaskDispatchState::Planned && intent.retained_resume;
+        let qualification = self
+            .task_route_qualification(&route, retained_resume)
+            .await?;
+        if !intent.accepts_start_qualification(&qualification)
+            || (!retained_resume
+                && accepted_task_route(intent.attempt.route_binding.routes_rev, &qualification)
+                    .as_ref()
+                    != Some(&intent.attempt.route_binding))
             || self
                 .inner
                 .store
@@ -1126,7 +1195,7 @@ impl Router {
                 "Task route qualification is no longer current",
             ));
         }
-        Ok((qualification, project, task_md))
+        Ok((qualification, project, task_md, resume_session))
     }
 
     async fn edited_start_is_superseded(&self, intent: &TaskRuntimeIntent) -> Result<bool> {
@@ -1458,6 +1527,7 @@ impl Router {
             Option<eliot_store::TaskWorkspaceHandoff>,
         ),
         card_digest: String,
+        resume_session: Option<TaskNativeSession>,
     ) -> Result<TaskAttemptRuntime> {
         let workflow = self
             .inner
@@ -1512,14 +1582,6 @@ impl Router {
         let target_environment = Value::Object(
             crate::router::plugin_host::build_process_environment(&profile)?,
         );
-        let resume_session =
-            intent
-                .native_scope
-                .zip(intent.native_ref)
-                .map(|(native_scope, native_ref)| TaskNativeSession {
-                    native_scope,
-                    native_ref,
-                });
         crate::proxy::check_profile_ready(&profile)
             .await
             .map_err(|error| error.with_code(ErrorCode::ProfileError))?;

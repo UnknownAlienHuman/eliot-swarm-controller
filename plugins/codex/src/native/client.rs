@@ -27,6 +27,7 @@ impl NativeStdioConfig for CodexStdioConfig {
     const OVERSIZED_KNOWN_METHODS: &'static [&'static str] = &[
         "turn/started",
         "turn/completed",
+        "model/rerouted",
         "item/started",
         "item/completed",
         "serverRequest/resolved",

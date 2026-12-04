@@ -563,7 +563,12 @@ fn replay_task_batch(
 fn is_late_task_fact(event: &NativeEvent) -> bool {
     matches!(
         event.kind.as_str(),
-        "turn.completed" | "tool.completed" | "session.usage"
+        "turn.started"
+            | "turn.completed"
+            | "turn.usage"
+            | "turn.native_child_usage"
+            | "tool.completed"
+            | "session.usage"
     ) || (event.kind == "turn.notice"
         && matches!(
             event.data["code"].as_str(),
@@ -969,8 +974,44 @@ impl Store {
             {
                 task_attempts::settle_task_input_corrections(&tx, runtime, &scope, event)?;
             }
+            if event.kind == "turn.usage" && refused.binary_search(&index).is_err() {
+                let (turn_id, _) = late_turn_usage(event)?;
+                let terminal: bool = db!(tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM events WHERE task_id=?1 AND task_gen=?2
+                       AND attempt_id=?3 AND runtime_id=?4 AND task_rev=?5 AND native_id IS NOT NULL
+                        AND source='runtime' AND family='turn' AND kind='turn.completed'
+                       AND json_extract(data,'$.scope.op_id')=?6 AND json_extract(data,'$.turn_id')=?7)",
+                    params![scope.task,scope.r#gen,scope.attempt_id,runtime.op_id,scope.rev,scope.op_id,turn_id],
+                    |row| row.get(0)
+                ));
+                if !terminal {
+                    return Err(Error::new(
+                        ErrorCode::SourceIntegrity,
+                        "Task usage report has no terminal turn under the original Runtime scope",
+                    ));
+                }
+            }
+            if event.kind == "turn.native_child_usage" && refused.binary_search(&index).is_err() {
+                let child = task_attempts::native_child_usage_turn(&event.data)?;
+                let parent: bool = db!(tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM events WHERE task_id=?1 AND task_gen=?2
+                         AND attempt_id=?3 AND runtime_id=?4 AND task_rev=?5 AND native_id IS NOT NULL
+                         AND source='runtime' AND family='turn' AND kind IN ('turn.started','turn.completed')
+                         AND json_extract(data,'$.scope.op_id')=?6 AND json_extract(data,'$.turn_id')=?7)",
+                    params![scope.task,scope.r#gen,scope.attempt_id,runtime.op_id,scope.rev,scope.op_id,child.parent_turn_id],
+                    |row| row.get(0)
+                ));
+                if !parent {
+                    return Err(Error::new(
+                        ErrorCode::SourceIntegrity,
+                        "Native child usage has no parent turn under the original Runtime scope",
+                    ));
+                }
+            }
             let family = if refused.binary_search(&index).is_ok() {
                 "source"
+            } else if event.kind == "turn.native_child_usage" {
+                "turn"
             } else {
                 family_for_kind(&event.kind)?
             };
@@ -1282,13 +1323,54 @@ impl Store {
                 format!("Agent {agent} is at generation {current_generation}"),
             ));
         }
+        self.source_state_view(agent, agent_num, generation, source)
+    }
+
+    /// A resume that never spawned leaves the native session on its predecessor.
+    /// Walk only exact, definitively unspawned resume commands to find its stream.
+    pub fn read_resume_stream(&self, agent: &Agent) -> Result<(i64, Value)> {
+        let agent_num = parse_agent_id(&agent.id)?;
+        let mut generation = agent.generation;
+        let mut refused = self
+            .connection
+            .prepare_cached(
+                "SELECT EXISTS (
+                    SELECT 1 FROM commands c
+                    WHERE c.target = ?1 AND c.generation = ?2 AND c.verb = 'resume'
+                      AND c.state = 'failed' AND json_extract(c.outcome, '$.unspawned_start') = 1
+                      AND EXISTS (
+                          SELECT 1 FROM events e
+                          WHERE e.agent = c.target AND e.generation = c.generation
+                            AND e.kind = 'agent.starting' AND e.source = 'daemon'
+                            AND json_extract(e.data, '$.command_id') = c.id))",
+            )
+            .map_err(sql_error)?;
+        while generation > 1
+            && refused
+                .query_row(params![agent_num, generation], |row| row.get::<_, bool>(0))
+                .map_err(sql_error)?
+        {
+            generation -= 1;
+        }
+        let source = self.source_state_view(&agent.id, agent_num, generation, "stream")?;
+        Ok((generation, source))
+    }
+
+    fn source_state_view(
+        &self,
+        agent: &str,
+        agent_num: i64,
+        generation: i64,
+        source: &str,
+    ) -> Result<Value> {
         let state = load_source_state(&self.connection, agent_num, generation, source)?
             .ok_or_else(|| {
                 Error::new(ErrorCode::SourceIntegrity, "source has no committed state")
             })?;
         let (observer_ready, diagnostic_counts) = match self.load_snapshot_agent(agent_num)? {
             Some(agent) => (
-                observer::live_ready(&self.connection, &agent, generation)?,
+                agent.generation == generation
+                    && observer::live_ready(&self.connection, &agent, generation)?,
                 load_native_diagnostic_counts(&self.connection, &agent)?,
             ),
             None => (false, None),
@@ -2333,6 +2415,22 @@ impl Store {
                 enriched = Some(event);
             }
             let native_event = enriched.as_ref().unwrap_or_else(|| published.as_ref());
+            if native_event.kind == "turn.usage" {
+                let (turn_id, _) = late_turn_usage(native_event)?;
+                let terminal: bool = db!(tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM events WHERE agent=?1 AND generation=?2
+                       AND source=?3 AND family='turn' AND kind='turn.completed'
+                       AND json_extract(data,'$.turn_id')=?4)",
+                    params![agent_num, batch.generation, batch.source, turn_id],
+                    |row| row.get(0)
+                ));
+                if !terminal {
+                    return Err(Error::new(
+                        ErrorCode::SourceIntegrity,
+                        "Agent usage report has no terminal turn under the original source",
+                    ));
+                }
+            }
             if !observed {
                 validate_resume_ready_subject_tx(
                     tx,

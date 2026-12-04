@@ -87,6 +87,8 @@ pub(crate) enum CliCommand {
     Routes(RoutesArgs),
     /// Read or edit the accepted workflow definition.
     Workflow(DefinitionsArgs),
+    /// Read or edit accepted scheduled and event-triggered actions.
+    Triggers(TriggersArgs),
     /// Start, stop or update the local daemon, or manage logon startup.
     Daemon(DaemonArgs),
     /// Request an Owner-mediated native harness login.
@@ -382,6 +384,36 @@ pub(crate) struct SettingsArgs {
 pub(crate) struct DefinitionsArgs {
     #[command(subcommand)]
     pub(crate) command: DefinitionsCommand,
+}
+
+#[derive(Args)]
+pub(crate) struct TriggersArgs {
+    #[command(subcommand)]
+    pub(crate) command: TriggersCommand,
+}
+
+#[derive(Subcommand)]
+pub(crate) enum TriggersCommand {
+    /// Read the accepted trigger definition and firing checkpoints.
+    Get,
+    /// Replace the trigger definition from a bounded TOML file or inline TOML.
+    Edit {
+        #[arg(
+            value_name = "FILE",
+            required_unless_present = "inline",
+            conflicts_with = "inline"
+        )]
+        file: Option<PathBuf>,
+        #[arg(
+            long,
+            value_name = "TOML",
+            required_unless_present = "file",
+            conflicts_with = "file"
+        )]
+        inline: Option<String>,
+        #[arg(long, value_name = "REVISION", required = true)]
+        expected_rev: i64,
+    },
 }
 
 #[derive(Args)]
@@ -906,10 +938,17 @@ pub(crate) struct UsageArgs {
     pub(crate) agent: Option<String>,
     #[command(flatten)]
     pub(crate) generation: ReadGenerationArgs,
-    #[arg(long, value_name = "PROJECT", conflicts_with = "root")]
+    /// Show retained Task Attempt usage.
+    #[arg(
+        long,
+        value_name = "TASK",
+        conflicts_with_all = ["agent_positional", "agent", "generation", "project", "root"]
+    )]
+    pub(crate) task: Option<String>,
+    #[arg(long, value_name = "PROJECT", conflicts_with_all = ["root", "task"])]
     pub(crate) project: Option<String>,
     /// Subtree-root Agent ID; covers the root and its descendants.
-    #[arg(long, value_name = "AGENT")]
+    #[arg(long, value_name = "AGENT", conflicts_with = "task")]
     pub(crate) root: Option<String>,
 }
 

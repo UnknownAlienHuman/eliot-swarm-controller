@@ -20,13 +20,16 @@ use eliot_core::{
     Agent, Error, GitPathStatus, Result,
     api::{
         ClaimConflict, ClaimListRequest, ClaimListResponse, ClaimReleaseRequest, ClaimSetRequest,
-        ClaimView, GitView, MAX_WHO_PATHS, WhoRequest, WhoResponse, WhoSharedWorkspace, WhoWorker,
-        claim_globs_overlap_normalized,
+        ClaimView, GitView, MAX_WHO_PATHS, MAX_WHO_TASKS, WhoRequest, WhoResponse,
+        WhoSharedWorkspace, WhoTaskCommitEvidence, WhoWorker, claim_globs_overlap_normalized,
     },
 };
-use eliot_store::WhoWorkerRow;
+use eliot_store::{WhoTaskAttributionRow, WhoWorkerRow};
 use serde_json::json;
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::Path;
+use std::time::Duration;
+use tokio::time::Instant;
 
 fn truncate_paths(mut paths: Vec<String>) -> Vec<String> {
     paths.truncate(MAX_WHO_PATHS);
@@ -51,6 +54,8 @@ struct WhoInputs {
     claims: ClaimListResponse,
     counts: HashMap<String, i64>,
     agents: HashMap<String, Agent>,
+    task_attributions: Vec<WhoTaskAttributionRow>,
+    task_attributions_truncated: bool,
 }
 
 impl Router {
@@ -160,12 +165,14 @@ impl Router {
             claims,
             counts,
             agents,
+            task_attributions,
+            task_attributions_truncated,
         } = inputs;
         let mut by_agent: HashMap<String, Vec<ClaimView>> = HashMap::new();
         for claim in claims.claims {
             by_agent.entry(claim.agent.clone()).or_default().push(claim);
         }
-        let mut truncated = roster_truncated || claims.truncated;
+        let mut truncated = roster_truncated || claims.truncated || task_attributions_truncated;
         // The caller's own row carries the self mark, so an Agent can
         // answer "which one am I" from `who` alone. Owner/Run callers
         // authenticate without an Agent row and mark nothing.
@@ -215,9 +222,16 @@ impl Router {
             build_shared_workspaces(&workers, &counts, &mut workspace_dirty, &mut encoded_bytes)?;
         truncated = truncated || shared_truncated;
 
+        let (task_commits, task_commits_truncated) = verified_task_commits(
+            task_attributions,
+            EVENT_RESPONSE_ENTRIES_MAX_BYTES - encoded_bytes,
+        )
+        .await;
+        truncated |= task_commits_truncated;
         let response = WhoResponse {
             workers,
             shared,
+            task_commits,
             truncated,
         };
         request.validate_response(&response)?;
@@ -236,6 +250,8 @@ impl Router {
     ) -> Result<WhoInputs> {
         let store = self.inner.store.lock().await;
         let (rows, truncated) = store.who_workers(principal, project)?;
+        let (task_attributions, task_attributions_truncated) =
+            store.who_task_attributions(principal, project)?;
         let claims = store.claim_list(
             principal,
             &ClaimListRequest {
@@ -260,6 +276,8 @@ impl Router {
             claims,
             counts,
             agents,
+            task_attributions,
+            task_attributions_truncated,
         })
     }
 
@@ -307,6 +325,81 @@ impl Router {
                 .await;
         }
     }
+}
+
+/// Probe only retained exact OIDs in Store-registered Git checkouts. The
+/// response keeps every bounded Task scope even when no commit can be proven.
+async fn verified_task_commits(
+    rows: Vec<WhoTaskAttributionRow>,
+    byte_budget: usize,
+) -> (Vec<eliot_core::api::WhoTaskCommit>, bool) {
+    const MAX_COMMIT_PROBES: usize = MAX_WHO_TASKS;
+    const READ_BUDGET: Duration = Duration::from_secs(2);
+    let Ok(git) = crate::git_monitor::GitProbe::new() else {
+        return bounded_task_rows(rows.into_iter().map(|row| row.attribution), byte_budget);
+    };
+    let mut probes = 0;
+    let deadline = Instant::now() + READ_BUDGET;
+    let mut truncated = false;
+    let mut output = Vec::with_capacity(rows.len());
+    for mut row in rows {
+        for candidate in row.candidates {
+            if probes >= MAX_COMMIT_PROBES || Instant::now() >= deadline {
+                truncated = true;
+                break;
+            }
+            probes += 1;
+            let evidence = git
+                .task_commit_attribution(
+                    Path::new(&row.checkout),
+                    Path::new(&row.repo_common_dir),
+                    &candidate.oid,
+                    &row.attribution.task,
+                    candidate.generation,
+                    deadline,
+                )
+                .await;
+            if let Ok(Some((commit, paths_truncated))) = evidence {
+                truncated |= paths_truncated;
+                row.attribution.commits.push(WhoTaskCommitEvidence {
+                    generation: candidate.generation,
+                    commit,
+                });
+            }
+        }
+        row.attribution.commits.sort_by(|left, right| {
+            right
+                .generation
+                .cmp(&left.generation)
+                .then_with(|| right.commit.oid.cmp(&left.commit.oid))
+        });
+        output.push(row.attribution);
+    }
+    let (bounded, byte_truncated) = bounded_task_rows(output, byte_budget);
+    (bounded, truncated || byte_truncated)
+}
+
+fn bounded_task_rows(
+    rows: impl IntoIterator<Item = eliot_core::api::WhoTaskCommit>,
+    byte_budget: usize,
+) -> (Vec<eliot_core::api::WhoTaskCommit>, bool) {
+    let mut bytes = 0_usize;
+    let mut output = Vec::new();
+    let mut truncated = false;
+    for row in rows {
+        let Ok(encoded) = serde_json::to_vec(&row) else {
+            truncated = true;
+            continue;
+        };
+        let separator = if output.is_empty() { 0 } else { 1 };
+        if bytes.saturating_add(encoded.len() + separator) > byte_budget {
+            truncated = true;
+            continue;
+        }
+        bytes += encoded.len() + separator;
+        output.push(row);
+    }
+    (output, truncated)
 }
 
 /// One roster row: verified current-generation edits still dirty in the

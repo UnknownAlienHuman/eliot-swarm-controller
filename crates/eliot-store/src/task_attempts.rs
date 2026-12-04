@@ -430,6 +430,275 @@ fn task_turn_cost(
     Ok((cost.is_finite() && cost >= 0.0).then_some(cost))
 }
 
+impl Store {
+    /// Recent scoped turn evidence and the ledger's unresolved flag for each
+    /// retained Attempt. Reading newer evidence here cannot debit the budget.
+    pub fn task_attempt_usage(&self, task_id: &str) -> Result<core::api::TaskUsageView> {
+        use eliot_core::api::{AttemptUsage, MAX_USAGE_ATTEMPTS, TaskUsageView};
+
+        self.ensure_committed_reads()?;
+        let conn = &self.connection;
+        let mut query = db!(conn.prepare_cached(
+            "SELECT a.attempt_id,a.gen,a.route_binding_json,
+                    CASE WHEN a.status IN ('starting','running','stopping')
+                         AND c.turn_start_state='applied' THEN c.turn_id END,
+                    EXISTS(SELECT 1 FROM task_runtime_intents i
+                      WHERE i.attempt_id=a.attempt_id AND (i.budget_unknown_usd=1
+                         OR (i.budget_wall_ms IS NOT NULL AND i.budget_terminal_seq IS NOT NULL))),
+                    a.status IN ('starting','running','stopping')
+             FROM task_attempts a
+             LEFT JOIN task_attempt_custody c ON c.attempt_id=a.attempt_id
+             WHERE a.task_id=?1
+             ORDER BY a.gen DESC,a.n DESC,a.created_at DESC,a.attempt_id DESC LIMIT ?2"
+        ));
+        let mut rows = db!(query.query(params![task_id, (MAX_USAGE_ATTEMPTS + 1) as i64]));
+        let mut attempts = Vec::new();
+        while let Some(row) = db!(rows.next()) {
+            if attempts.len() == MAX_USAGE_ATTEMPTS {
+                return Ok(TaskUsageView {
+                    attempts,
+                    truncated: true,
+                });
+            }
+            let attempt_id: String = db!(row.get(0));
+            let generation = db!(row.get(1));
+            let route: AcceptedRouteBinding =
+                runtime::decode_runtime_json(&db!(row.get::<_, String>(2)))?;
+            let active_turn: Option<String> = db!(row.get(3));
+            let reservation_unresolved = db!(row.get(4));
+            let active = db!(row.get(5));
+            let (turns, turns_truncated) = task_attempt_usage_turns(
+                conn,
+                task_id,
+                generation,
+                &attempt_id,
+                &route,
+                active_turn.as_deref(),
+            )?;
+            let (native_child_turns, native_child_turns_truncated) =
+                task_native_child_turns(conn, task_id, generation, &attempt_id, active)?;
+            attempts.push(AttemptUsage {
+                attempt_id,
+                generation,
+                reservation_unresolved,
+                turns,
+                turns_truncated,
+                native_child_turns,
+                native_child_turns_truncated,
+            });
+        }
+        Ok(TaskUsageView {
+            attempts,
+            truncated: false,
+        })
+    }
+}
+
+fn task_attempt_usage_turns(
+    conn: &Connection,
+    task: &str,
+    generation: i64,
+    attempt: &str,
+    route: &AcceptedRouteBinding,
+    active_turn: Option<&str>,
+) -> Result<(Vec<core::api::UsageTurn>, bool)> {
+    use eliot_core::api::{MAX_ATTEMPT_USAGE_TURNS, TurnCounterTotals, UsageCost, UsageTurn};
+    use eliot_core::{TurnOutcome, TurnState, TurnUsage};
+
+    let mut query = db!(conn.prepare_cached(
+        "WITH receipts AS (
+             SELECT seq,kind,source,runtime_id,task_rev,data,json_extract(data,'$.turn_id') AS turn_id,
+                    json_extract(data,'$.scope.op_id') AS op_id
+             FROM events
+             WHERE task_id=?1 AND task_gen=?2 AND attempt_id=?3 AND family='turn'
+               AND ((source='runtime' AND native_id IS NOT NULL)
+                    OR (source='native_readback' AND kind='turn.completed'))
+               AND kind IN ('turn.started','turn.completed','turn.unknown','turn.usage')
+               AND json_type(data,'$.turn_id')='text' AND json_extract(data,'$.turn_id')<>''
+         ), ranked AS (
+             SELECT *,ROW_NUMBER() OVER (PARTITION BY runtime_id,turn_id
+                 ORDER BY CASE WHEN kind='turn.completed' AND source='runtime' THEN 0
+                               WHEN kind='turn.completed' THEN 1
+                               WHEN kind='turn.unknown' THEN 2 ELSE 3 END,seq) AS rank
+             FROM receipts WHERE kind<>'turn.usage'
+         )
+         SELECT r.kind,r.turn_id,r.data,r.seq,r.runtime_id,r.task_rev,r.op_id,
+                EXISTS(SELECT 1 FROM receipts u WHERE u.kind='turn.usage'
+                   AND u.runtime_id=r.runtime_id AND u.task_rev=r.task_rev AND u.op_id=r.op_id
+                   AND u.turn_id=r.turn_id AND u.seq>r.seq)
+         FROM ranked r WHERE r.rank=1 ORDER BY r.seq DESC LIMIT ?4"
+    ));
+    let mut rows = db!(query.query(params![
+        task,
+        generation,
+        attempt,
+        (MAX_ATTEMPT_USAGE_TURNS + 1) as i64
+    ]));
+    let mut turns = Vec::new();
+    while let Some(row) = db!(rows.next()) {
+        if turns.len() == MAX_ATTEMPT_USAGE_TURNS {
+            return Ok((turns, true));
+        }
+        let kind: String = db!(row.get(0));
+        let turn_id: String = db!(row.get(1));
+        let data: Value = runtime::decode_runtime_json(&db!(row.get::<_, String>(2)))?;
+        let state = match kind.as_str() {
+            "turn.completed" => TurnState::Completed,
+            "turn.started" if active_turn == Some(turn_id.as_str()) => TurnState::Running,
+            _ => TurnState::Unknown,
+        };
+        let mut usage: Option<TurnUsage> = serde_json::from_value(data["usage"].clone()).ok();
+        if db!(row.get::<_, bool>(7)) {
+            let terminal: i64 = db!(row.get(3));
+            let runtime_id: String = db!(row.get(4));
+            let source_revision: i64 = db!(row.get(5));
+            let op_id: String = db!(row.get(6));
+            let mut reports = db!(conn.prepare_cached(
+                "SELECT json_extract(data,'$.usage') FROM events
+                 WHERE task_id=?1 AND task_gen=?2 AND attempt_id=?3 AND runtime_id=?4 AND native_id IS NOT NULL
+                   AND source='runtime' AND family='turn' AND kind='turn.usage' AND seq>?5
+                   AND task_rev=?6 AND json_extract(data,'$.scope.op_id')=?7
+                   AND json_extract(data,'$.turn_id')=?8
+                 ORDER BY seq"
+            ));
+            let mut reports = db!(reports.query(params![
+                task,
+                generation,
+                attempt,
+                runtime_id,
+                terminal,
+                source_revision,
+                op_id,
+                turn_id
+            ]));
+            while let Some(report) = db!(reports.next()) {
+                let report: String = db!(report.get(0));
+                usage
+                    .get_or_insert_default()
+                    .merge_late(decode_reported_turn_usage(&report)?);
+            }
+        }
+        let mut cost = UsageCost::from_reported(usage.as_ref());
+        if cost == UsageCost::Unknown
+            && state == TurnState::Completed
+            && let Some(usd) = task_turn_cost(conn, route, usage.as_ref())?
+        {
+            cost = UsageCost::Estimate { usd };
+        }
+        let outcome = (state == TurnState::Completed).then(|| {
+            data["outcome"]
+                .as_str()
+                .and_then(TurnOutcome::parse)
+                .unwrap_or_else(|| {
+                    TurnOutcome::classify_legacy_status_for_harness(
+                        &route.harness,
+                        data["status"].as_str(),
+                    )
+                })
+        });
+        let model = data["effective_model"]
+            .as_str()
+            .filter(|model| !model.trim().is_empty())
+            .map(ToOwned::to_owned);
+        turns.push(UsageTurn {
+            turn_id,
+            state,
+            outcome,
+            model,
+            tokens: TurnCounterTotals::from_reported(usage.as_ref()),
+            cost,
+        });
+    }
+    Ok((turns, false))
+}
+
+fn task_native_child_turns(
+    conn: &Connection,
+    task: &str,
+    generation: i64,
+    attempt: &str,
+    active: bool,
+) -> Result<(Vec<core::api::NativeChildUsageTurn>, bool)> {
+    use eliot_core::{TurnState, api::MAX_ATTEMPT_USAGE_TURNS};
+
+    let mut query = db!(conn.prepare_cached(
+        "WITH snapshots AS (
+             SELECT data,seq,ROW_NUMBER() OVER (
+                 PARTITION BY json_extract(data,'$.child_session_id'),json_extract(data,'$.child_turn_id')
+                 ORDER BY seq DESC
+             ) AS rank
+             FROM events WHERE task_id=?1 AND task_gen=?2 AND attempt_id=?3
+               AND source='runtime' AND family='turn' AND kind='turn.native_child_usage'
+         )
+         SELECT data FROM snapshots WHERE rank=1 ORDER BY seq DESC LIMIT ?4"
+    ));
+    let mut rows = db!(query.query(params![
+        task,
+        generation,
+        attempt,
+        (MAX_ATTEMPT_USAGE_TURNS + 1) as i64
+    ]));
+    let mut turns = Vec::new();
+    while let Some(row) = db!(rows.next()) {
+        if turns.len() == MAX_ATTEMPT_USAGE_TURNS {
+            return Ok((turns, true));
+        }
+        let data = runtime::decode_runtime_json(&db!(row.get::<_, String>(0)))?;
+        let mut child = native_child_usage_turn(&data)?;
+        if !active && child.turn.state == TurnState::Running {
+            child.turn.state = TurnState::Unknown;
+        }
+        turns.push(child);
+    }
+    Ok((turns, false))
+}
+
+pub(super) fn native_child_usage_turn(data: &Value) -> Result<core::api::NativeChildUsageTurn> {
+    use eliot_core::{
+        TurnOutcome, TurnState, TurnUsage,
+        api::{NativeChildUsageTurn, TurnCounterTotals, UsageCost, UsageTurn},
+    };
+
+    let invalid = || Error::new(ErrorCode::Invalid, "Task native child usage is malformed");
+    let text = |key| {
+        data[key]
+            .as_str()
+            .filter(|value| {
+                !value.trim().is_empty()
+                    && value.len() <= 256
+                    && !value.chars().any(char::is_control)
+            })
+            .map(ToOwned::to_owned)
+    };
+    let state =
+        serde_json::from_value::<TurnState>(data["state"].clone()).map_err(|_| invalid())?;
+    let outcome = serde_json::from_value::<Option<TurnOutcome>>(data["outcome"].clone())
+        .map_err(|_| invalid())?;
+    if state != TurnState::Completed
+        && outcome.is_some_and(|outcome| outcome != TurnOutcome::Unknown)
+    {
+        return Err(invalid());
+    }
+    let usage = serde_json::from_value::<Option<TurnUsage>>(data["usage"].clone())
+        .map_err(|_| invalid())?;
+    let model = text("effective_model");
+    if model.is_none() && !data["effective_model"].is_null() {
+        return Err(invalid());
+    }
+    Ok(NativeChildUsageTurn {
+        child_session_id: text("child_session_id").ok_or_else(invalid)?,
+        parent_turn_id: text("turn_id").ok_or_else(invalid)?,
+        turn: UsageTurn {
+            turn_id: text("child_turn_id").ok_or_else(invalid)?,
+            state,
+            outcome,
+            model,
+            tokens: TurnCounterTotals::from_reported(usage.as_ref()),
+            cost: UsageCost::from_reported(usage.as_ref()),
+        },
+    })
+}
+
 fn task_budget_work_on(conn: &Connection, task_id: &str) -> Result<bool> {
     Ok(db!(conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM tasks t WHERE id=?1 AND (held_reason='budget'
@@ -757,6 +1026,60 @@ pub(super) fn task_source_runtime_on(
         })
 }
 
+fn wip_start_on(
+    conn: &Connection,
+    scope: &CommandScope,
+) -> Result<(CommandScope, Option<TaskWip>)> {
+    let (start, wip): (String, Option<String>) = db!(conn.query_row(
+        "SELECT scope_json,wip_json FROM task_runtime_intents
+         WHERE task_id=?1 AND gen=?2 AND attempt_id=?3 AND kind='start'
+         ORDER BY created_at DESC,rev DESC,op_id DESC LIMIT 1",
+        params![scope.task, scope.r#gen, scope.attempt_id],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    ));
+    Ok((
+        runtime::decode_runtime_json(&start)?,
+        wip.as_deref().map(decode_wip).transpose()?,
+    ))
+}
+
+fn decode_wip(raw: &str) -> Result<TaskWip> {
+    let wip: TaskWip = runtime::decode_runtime_json(raw)?;
+    if wip.parent == wip.commit
+        || !core::api::is_git_oid(&wip.parent)
+        || !core::api::is_git_oid(&wip.commit)
+        || wip.scan.tip != wip.commit
+        || !core::api::is_git_oid(&wip.scan.base)
+        || !core::api::is_git_oid(&wip.scan.tree)
+    {
+        return Err(Error::new(
+            ErrorCode::SourceIntegrity,
+            "Invalid Task WIP commit binding",
+        ));
+    }
+    Ok(wip)
+}
+
+fn stop_wip_json(
+    tx: &Transaction<'_>,
+    scope: &CommandScope,
+    proof: &TaskStopProof,
+    wip: Option<&TaskWip>,
+) -> Result<Option<String>> {
+    let expected = if matches!(proof, TaskStopProof::ProcessExited { .. }) {
+        wip_start_on(tx, scope)?.1
+    } else {
+        None
+    };
+    if expected.as_ref() != wip {
+        return Err(Error::new(
+            ErrorCode::SourceIntegrity,
+            "Task WIP differs from its scanned plan",
+        ));
+    }
+    wip.map(encode_json).transpose()
+}
+
 pub(super) fn require_task_source_scope_on(
     conn: &Connection,
     runtime: &CommandScope,
@@ -1052,7 +1375,25 @@ mod runtime {
                       ORDER BY si.created_at DESC,si.rev DESC,si.op_id DESC LIMIT 1),
                     CASE WHEN i.kind='revision_changed' AND i.state='planned'
                          AND t.status='running' AND a.status='running' THEN i.created_at END,
-                    a.independence
+                    a.independence,
+                    (i.kind='start' AND i.state IN ('planned','sending')
+                     AND c.process_identity_json IS NULL
+                     AND c.native_scope IS NOT NULL AND c.native_ref IS NOT NULL
+                     AND COALESCE(c.turn_start_state,'') NOT IN ('sending','unknown')
+                     AND EXISTS (
+                       SELECT 1 FROM task_runtime_intents s
+                       WHERE s.task_id=i.task_id AND s.gen=i.gen AND s.attempt_id=i.attempt_id
+                         AND s.kind='stop' AND s.state='confirmed_absent')
+                     AND NOT EXISTS (
+                       SELECT 1 FROM task_runtime_intents p
+                       WHERE p.task_id=i.task_id AND p.gen=i.gen AND p.attempt_id=i.attempt_id
+                         AND p.op_id<>i.op_id
+                         AND p.kind IN ('start','stop','readback','revision_changed')
+                         AND (p.state IN ('sending','unknown') OR (p.kind='stop' AND p.state='planned')))),
+                    (SELECT s.wip_json FROM task_runtime_intents s
+                      WHERE s.task_id=i.task_id AND s.gen=i.gen AND s.attempt_id=i.attempt_id
+                        AND s.kind='stop' AND s.state='confirmed_absent'
+                      ORDER BY s.created_at DESC,s.op_id DESC LIMIT 1)
              FROM task_runtime_intents i
              JOIN tasks t ON t.id=i.task_id
              JOIN task_attempts a ON a.task_id=i.task_id AND a.gen=i.gen AND a.attempt_id=i.attempt_id
@@ -1095,6 +1436,8 @@ mod runtime {
                     row.get::<_, Option<String>>(30)?,
                     row.get::<_, Option<i64>>(31)?,
                     row.get::<_, Option<String>>(32)?,
+                    row.get::<_, bool>(33)?,
+                    row.get::<_, Option<String>>(34)?,
                 ))
             },
         )
@@ -1134,6 +1477,8 @@ mod runtime {
             recovery_start_scope_json,
             running_revision_created_at,
             independence,
+            retained_resume,
+            wip_json,
         )) = row
         else {
             return Ok(None);
@@ -1194,6 +1539,7 @@ mod runtime {
                         .as_deref()
                         .map(decode_runtime_json)
                         .transpose()?,
+                    wip: wip_json.as_deref().map(decode_wip).transpose()?,
                 })
             })
             .transpose()?;
@@ -1242,6 +1588,7 @@ mod runtime {
                 .transpose()?,
             native_scope,
             native_ref,
+            retained_resume,
             turn_id,
             initial_turn_op_id: turn_start_op_id,
             initial_turn_state: turn_start_state
@@ -1765,7 +2112,10 @@ mod runtime {
         ) -> Result<bool> {
             scope.validate()?;
             self.task_write(|tx| {
-                if !task_start_authority_on(tx, scope, qualification, executable, now)? {
+                let Some(intent) = load_task_runtime_intent_on(tx, scope)? else {
+                    return Ok(false);
+                };
+                if !task_start_authority_on(tx, &intent, qualification, executable, now)? {
                     return Ok(false);
                 }
                 let changed = tx
@@ -1779,10 +2129,9 @@ mod runtime {
                     return Ok(false);
                 }
                 tx.execute(
-                    "UPDATE task_attempt_custody SET qualified_executable_json=?4,updated_at=?5
-                 WHERE task_id=?1 AND gen=?2 AND attempt_id=?3
-                   AND qualification_binding_json=?6
-                   AND (qualified_executable_json IS NULL OR qualified_executable_json=?4)",
+                    "UPDATE task_attempt_custody SET qualified_executable_json=?4,updated_at=?5,
+                        qualification_binding_json=?6
+                 WHERE task_id=?1 AND gen=?2 AND attempt_id=?3",
                     params![
                         scope.task,
                         scope.r#gen,
@@ -2400,15 +2749,16 @@ mod runtime {
                     "SELECT c.process_identity_json IS NOT NULL
                        OR (c.workspace_process_json IS NOT NULL AND c.workspace_state NOT IN ('ready','removed'))
                        OR (
-                           (c.native_scope IS NOT NULL OR c.native_ref IS NOT NULL OR c.turn_start_op_id IS NOT NULL)
+                           NOT ?4
+                           AND (c.native_scope IS NOT NULL OR c.native_ref IS NOT NULL OR c.turn_start_op_id IS NOT NULL)
                            AND NOT (c.native_scope IS NOT NULL AND c.native_ref IS NOT NULL AND EXISTS (
                              SELECT 1 FROM task_runtime_intents r WHERE r.attempt_id=c.attempt_id
                              AND r.kind='readback' AND r.state='confirmed_absent'))
-                           AND NOT (?4=1 AND ?5=1 AND ?6 IS NOT NULL AND ?7 IS NOT NULL
-                             AND c.native_ref=?6 AND c.native_scope=?7)
+                           AND NOT (?5=1 AND ?6=1 AND ?7 IS NOT NULL AND ?8 IS NOT NULL
+                             AND c.native_ref=?7 AND c.native_scope=?8)
                        )
                      FROM task_attempt_custody c WHERE c.task_id=?1 AND c.gen=?2 AND c.attempt_id=?3",
-                    params![scope.task,scope.r#gen,scope.attempt_id,
+                    params![scope.task,scope.r#gen,scope.attempt_id,intent.retained_resume,
                         auth_required, intent.attempt.native_work == NativeWorkEvidence::Observed,
                         intent.native_ref, intent.native_scope],
                     |row| row.get(0),
@@ -2509,6 +2859,7 @@ mod runtime {
             &mut self,
             scope: &CommandScope,
             proof: &TaskStopProof,
+            wip: Option<&TaskWip>,
             now: i64,
         ) -> Result<Change<bool>> {
             scope.validate()?;
@@ -2616,9 +2967,9 @@ mod runtime {
             }
             let mut events = persist_task_execution_transition_tx(tx, &transition, None, now)?;
             tx.execute(
-                "UPDATE task_runtime_intents SET state='confirmed_absent',updated_at=?2
+                "UPDATE task_runtime_intents SET state='confirmed_absent',updated_at=?2,wip_json=?3
                  WHERE op_id=?1 AND kind='stop' AND state='sending'",
-                params![scope.op_id, now],
+                params![scope.op_id, now, stop_wip_json(tx, scope, proof, wip)?],
             ).map_err(sql_error)?;
             retire_unknown_task_starts(tx, scope, now)?;
             events.extend(settle_parked_executor_budget_tx(tx, &scope.task, now)?);
@@ -2642,6 +2993,72 @@ mod runtime {
             }
             Ok(Change { value: true, events })
         })
+        }
+
+        /// Select the original writer start after terminal source proof. Both
+        /// normal stop and recovery therefore reconcile the same Git plan.
+        pub fn task_wip_source(
+            &self,
+            scope: &CommandScope,
+            identity: &ProcessIdentity,
+        ) -> Result<(CommandScope, Option<TaskWip>)> {
+            self.ensure_task_control_durable()?;
+            let (start, wip) = wip_start_on(&self.connection, scope)?;
+            let source = load_task_runtime_intent_on(&self.connection, &start)?;
+            let operation = load_task_runtime_intent_on(&self.connection, scope)?;
+            if source
+                .as_ref()
+                .and_then(|intent| intent.process_identity.as_ref())
+                != Some(identity)
+                || start.execution_scope() != scope.execution_scope()
+                || !operation.is_some_and(|intent| match intent.intent_kind {
+                    TaskIntentKind::Start => start == *scope,
+                    TaskIntentKind::Stop => intent.dispatch_state == TaskDispatchState::Sending,
+                    _ => false,
+                })
+            {
+                return Err(Error::new(
+                    ErrorCode::ProcessCustodyUnproven,
+                    "Task WIP writer does not match its retained start",
+                ));
+            }
+            require_task_terminal_turn(&self.connection, scope, None, [])?;
+            Ok((start, wip))
+        }
+
+        /// Freeze the exact scanner-approved commit before referencing it in
+        /// Git. A retry can only publish this same object.
+        pub fn plan_task_wip(
+            &mut self,
+            start: &CommandScope,
+            identity: &ProcessIdentity,
+            wip: &TaskWip,
+        ) -> Result<()> {
+            self.ensure_task_control_durable()?;
+            let encoded = encode_runtime_json(wip)?;
+            decode_wip(&encoded)?;
+            self.task_write(|tx| {
+                let (latest, retained) = wip_start_on(tx, start)?;
+                let source = load_task_runtime_intent_on(tx, start)?;
+                if latest != *start
+                    || !source.is_some_and(|intent| {
+                        intent.process_identity.as_ref() == Some(identity)
+                            && intent.attempt.role == AttemptRole::Executor
+                            && intent.workspace.as_ref().is_some_and(|workspace| {
+                                workspace.ready && workspace.state == "ready"
+                                    && workspace.comparison_base() == Some(wip.scan.base.as_str())
+                            })
+                    })
+                    || retained.as_ref().is_some_and(|value| value != wip)
+                {
+                    return Err(Error::new(ErrorCode::Conflict, "Task WIP plan no longer owns this writer"));
+                }
+                db!(tx.execute(
+                    "UPDATE task_runtime_intents SET wip_json=?2 WHERE op_id=?1 AND wip_json IS NULL",
+                    params![start.op_id, encoded],
+                ));
+                Ok(())
+            })
         }
 
         /// Commit the exact stop before touching custody. A repeated operation
@@ -2846,6 +3263,7 @@ mod runtime {
             &mut self,
             start: &CommandScope,
             proof: Option<TaskStopProof>,
+            wip: Option<&TaskWip>,
             resume_op_id: &str,
             stop_op_id: &str,
             now: i64,
@@ -2974,9 +3392,9 @@ mod runtime {
                 params![start.task, start.r#gen, start.attempt_id, encode_runtime_json(&proof)?, now, retry],
             ).map_err(sql_error)?;
             tx.execute(
-                "UPDATE task_runtime_intents SET state='confirmed_absent',updated_at=?2
+                "UPDATE task_runtime_intents SET state='confirmed_absent',updated_at=?2,wip_json=?3
                  WHERE op_id=?1 AND kind='stop' AND state IN ('planned','sending','unknown')",
-                params![stop_scope.op_id, now],
+                params![stop_scope.op_id, now, stop_wip_json(tx, &stop_scope, &proof, wip)?],
             ).map_err(sql_error)?;
             settle_task_readback_on(tx, start, now)?;
             retire_unknown_task_starts(tx, start, now)?;
@@ -3543,18 +3961,14 @@ mod runtime {
 
     fn task_start_authority_on(
         tx: &Transaction<'_>,
-        scope: &CommandScope,
+        intent: &TaskRuntimeIntent,
         qualification: &RouteQualificationBinding,
         executable: &RouteExecutableIdentity,
         now: i64,
     ) -> Result<bool> {
-        let intent = load_task_runtime_intent_on(tx, scope)?;
-        let Some(intent) = intent else {
-            return Ok(false);
-        };
+        let scope = &intent.scope;
         if intent.intent_kind != TaskIntentKind::Start
             || intent.dispatch_state != TaskDispatchState::Planned
-            || intent.qualification_binding.as_ref() != Some(qualification)
             || qualification.target.executable.as_ref() != Some(executable)
             || !matches!(intent.attempt.status, AttemptStatus::Starting)
             || intent
@@ -3563,6 +3977,12 @@ mod runtime {
                 .is_none_or(|workspace| !workspace.ready)
         {
             return Ok(false);
+        }
+        if !intent.accepts_start_qualification(qualification) {
+            return Err(Error::new(
+                ErrorCode::ProfileError,
+                "Task route qualification does not match the retained Attempt",
+            ));
         }
         let current: Option<(TaskStatus, Option<String>, Option<String>)> = tx
             .query_row(
@@ -4207,6 +4627,8 @@ pub struct TaskWorkspaceCustody {
     pub workspace_process: Option<ProcessIdentity>,
     pub task_definition: Option<TaskDefinition>,
     pub stop_proof: Option<TaskStopProof>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wip: Option<TaskWip>,
 }
 
 impl TaskWorkspaceCustody {
@@ -4220,6 +4642,16 @@ impl TaskWorkspaceCustody {
                     .map(|input| input.base_oid.as_str())
             })
     }
+}
+
+/// Exact Git snapshot of a stopped Task writer. The start intent retains
+/// the scanned plan and the settled stop copies it into its receipt.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TaskWip {
+    pub parent: String,
+    pub commit: String,
+    pub scan: core::api::SecretScanKey,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -4250,6 +4682,8 @@ pub struct TaskRuntimeIntent {
     pub process_identity: Option<ProcessIdentity>,
     pub native_scope: Option<String>,
     pub native_ref: Option<String>,
+    /// A new start against a settled Runtime and its retained session.
+    pub retained_resume: bool,
     pub turn_id: Option<String>,
     pub initial_turn_op_id: Option<String>,
     pub initial_turn_state: Option<TaskDispatchState>,
@@ -4259,6 +4693,23 @@ pub struct TaskRuntimeIntent {
     pub recovery_start: Option<CommandScope>,
     pub revision_boundary_deadline_ms: Option<i64>,
     pub changed_at_ms: i64,
+}
+
+impl TaskRuntimeIntent {
+    pub fn accepts_start_qualification(&self, qualification: &RouteQualificationBinding) -> bool {
+        let Some(previous) = &self.qualification_binding else {
+            return false;
+        };
+        if !self.retained_resume {
+            return previous == qualification
+                && self.qualified_executable.as_ref().is_none_or(|executable| {
+                    qualification.target.executable.as_ref() == Some(executable)
+                });
+        }
+        let mut target = qualification.target.clone();
+        target.executable.clone_from(&previous.target.executable);
+        target == previous.target
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

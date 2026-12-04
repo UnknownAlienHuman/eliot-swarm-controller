@@ -2891,7 +2891,7 @@ async fn verify_resume_preflight(
     // it; the retained no-turn case needs no scan because the session turn
     // counter proves absence exactly.
     let newest_turn = match retained_turn {
-        Some(_) => read_latest_native_turn_status(client, session_id).await?,
+        Some(retained_turn) => read_resume_turn_status(client, session_id, retained_turn).await?,
         None => None,
     };
     ResumePreflight {
@@ -2912,15 +2912,39 @@ async fn verify_resume_preflight(
     Ok(())
 }
 
+/// Latest applicable resume turn. A terminal native turn created only to
+/// consume a visible background-terminal inbox item is not a Swarm work turn;
+/// skip exactly that proved cancelled tail, matching Codex's standalone
+/// compaction treatment. Any additional or ambiguous turn stays the readback.
+async fn read_resume_turn_status(
+    client: &NativeClient,
+    session_id: &str,
+    retained_turn: &str,
+) -> Result<Option<(String, String)>> {
+    let response = read_backward_page(client, session_id, None).await?;
+    let newest = latest_native_turn_status_in_events(&response.events, session_id)?;
+    if let Some((newest_id, _)) = newest.as_ref()
+        && newest_id != retained_turn
+        && let Some(retained_status) = prove_cancelled_background_wake_tail(
+            &response.events,
+            session_id,
+            retained_turn,
+            newest_id,
+        )
+    {
+        return Ok(Some((retained_turn.to_owned(), retained_status.to_owned())));
+    }
+    Ok(newest)
+}
+
 /// Newest native turn as `(turn_id, terminal status)` from one backward
 /// view page, newest record first. A turn whose newest record is its start
 /// reports `inProgress`, which never satisfies the terminal match.
-async fn read_latest_native_turn_status(
-    client: &NativeClient,
+fn latest_native_turn_status_in_events(
+    events: &[NativeUnframedViewEvent],
     session_id: &str,
 ) -> Result<Option<(String, String)>> {
-    let response = read_backward_page(client, session_id, None).await?;
-    for event in response.events.iter().rev() {
+    for event in events.iter().rev() {
         match event.method.as_str() {
             "turn/completed" => {
                 let completed: NativeTurnCompletedNotification =
@@ -2963,6 +2987,70 @@ async fn read_latest_native_turn_status(
         }
     }
     Ok(None)
+}
+
+/// A native wake during shutdown can append a cancelled turn after the
+/// Store's last work turn. Recognize only a complete background-terminal
+/// wake in the same page, with no intervening input or tool work.
+fn prove_cancelled_background_wake_tail<'a>(
+    events: &'a [NativeUnframedViewEvent],
+    session_id: &str,
+    retained_turn: &str,
+    newest_turn: &str,
+) -> Option<&'a str> {
+    let [prefix @ .., started, drained, attempt, completed] = events else {
+        return None;
+    };
+    let owned_session =
+        |event: &NativeUnframedViewEvent| event.params["sessionId"].as_str() == Some(session_id);
+    let wake_event = |event: &NativeUnframedViewEvent, method: &str| {
+        event.method == method
+            && owned_session(event)
+            && event.params["turnId"].as_str() == Some(newest_turn)
+    };
+    // The native receipt names the specific run that drained the background
+    // completion item. It must appear between start and the model attempt.
+    if !wake_event(started, "turn/started")
+        || started.params["commandId"].as_str() != Some(newest_turn)
+        || drained.method != "backgroundTerminal/inboxItemDrained"
+        || !owned_session(drained)
+        || drained.params["deliveryVisible"].as_bool() != Some(true)
+        || !drained.params["itemId"]
+            .as_str()
+            .is_some_and(|id| !id.trim().is_empty())
+        || drained
+            .params
+            .pointer("/drainTargetRunStream/kind")
+            .and_then(Value::as_str)
+            != Some("run")
+        || drained
+            .params
+            .pointer("/drainTargetRunStream/id")
+            .and_then(Value::as_str)
+            != Some(newest_turn)
+        || !wake_event(attempt, "turn/modelAttemptStarted")
+        || !wake_event(completed, "turn/completed")
+        || completed.params["terminal"].as_str() != Some("cancelled")
+    {
+        return None;
+    }
+
+    // The final revisions of items from the retained turn can arrive after
+    // its terminal. Require that anchor directly before the wake and revisions.
+    let anchor = prefix.iter().rev().find(|event| {
+        !(matches!(event.method.as_str(), "item/updated" | "item/completed")
+            && owned_session(event)
+            && event.params.pointer("/item/turnId").and_then(Value::as_str) == Some(retained_turn))
+    })?;
+    if anchor.method != "turn/completed"
+        || !owned_session(anchor)
+        || anchor.params["turnId"].as_str() != Some(retained_turn)
+    {
+        return None;
+    }
+    anchor.params["terminal"]
+        .as_str()
+        .filter(|status| matches!(*status, "completed" | "failed" | "cancelled"))
 }
 
 async fn read_owned_turn(
