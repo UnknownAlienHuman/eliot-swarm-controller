@@ -257,19 +257,14 @@ impl Store {
         let scope = self.connection.query_row(
             "SELECT scope_json FROM task_remote_runtimes
              WHERE swarm_task_id=?1 AND (terminal_id IS NULL OR (state_class='terminal_ok' AND result_oid IS NULL AND orphan=0))
-             ORDER BY rev DESC,op_id DESC LIMIT 1",
-            [task_id], |row| row.get::<_, String>(0),
+               AND next_poll_at_ms<=?2
+             ORDER BY next_poll_at_ms,op_id LIMIT 1",
+            params![task_id,now], |row| row.get::<_, String>(0),
         ).optional().map_err(sql_error!())?;
         let Some(scope) = scope else { return Ok(None) };
         let scope: CommandScope = serde_json::from_value(decode_json(&scope)?)
             .map_err(|_| Error::new(ErrorCode::SourceIntegrity, "Remote scope is invalid"))?;
-        let Some(runtime) = load_remote_runtime_on(&self.connection, &scope)? else {
-            return Ok(None);
-        };
-        if runtime.next_poll_at_ms > now {
-            return Ok(None);
-        }
-        Ok(Some(runtime))
+        load_remote_runtime_on(&self.connection, &scope)
     }
 
     pub fn next_task_remote_import(&self, task_id: &str) -> Result<Option<TaskRemoteRuntime>> {
@@ -310,7 +305,7 @@ impl Store {
         state_class: RemoteProviderStateClass,
         next_poll_at_ms: i64,
         now: i64,
-    ) -> Result<Change<()>> {
+    ) -> Result<Change<bool>> {
         scope.validate()?;
         validate_optional_remote_text(task_id, 128, "provider task id")?;
         validate_optional_remote_text(session_id, 128, "provider session id")?;
@@ -326,13 +321,39 @@ impl Store {
             let before = load_remote_runtime_on(tx, scope)?.ok_or_else(|| {
                 Error::new(ErrorCode::ScopeMismatch, "Remote Runtime binding does not match this scope")
             })?;
-            ensure_remote_observation_identity(&before, task_id, session_id, state_class)?;
-            if before.terminal_id.is_some() && !state_class.is_terminal() {
-                return Err(Error::new(ErrorCode::ScopeMismatch, "Remote Runtime terminal state cannot regress"));
+            if poll_cursor <= before.poll_cursor {
+                return Ok(Change { value: false, events: Vec::new() });
+            }
+            let unconfirmed = state_class == RemoteProviderStateClass::Unknown
+                && task_id.is_none()
+                && session_id.is_none();
+            if !unconfirmed {
+                ensure_remote_observation_identity(&before, task_id, session_id, state_class)?;
+                if before.terminal_id.is_some() && state_class != before.state_class {
+                    return Err(Error::new(ErrorCode::ScopeMismatch, "Remote Runtime terminal state cannot regress or change"));
+                }
+            }
+            // Polling can continue after terminal custody is known while result
+            // evidence is pending. Preserve the accepted provider observation.
+            if unconfirmed || before.terminal_id.is_some() {
+                db!(tx.execute(
+                    "UPDATE task_remote_runtimes SET poll_cursor=?2,next_poll_at_ms=?3,updated_at_ms=?4
+                     WHERE op_id=?1 AND scope_json=?5",
+                    params![scope.op_id,poll_cursor,next_poll_at_ms,now,encode_json(scope)?],
+                ));
+                let mut events = Vec::new();
+                if unconfirmed {
+                    if before.task_id.is_none() {
+                        settle_remote_start_intent_tx(tx, scope, "unknown", None, now)?;
+                    }
+                    events.push(insert_daemon_event(tx,now,"task.remote_poll_unconfirmed","task",None,None,
+                        json!({"scope":scope,"poll_cursor":poll_cursor,"reason":provider_state}))?);
+                }
+                return Ok(Change { value: true, events });
             }
             db!(tx.execute(
                 "UPDATE task_remote_runtimes SET task_id=COALESCE(task_id,?2),
-                    session_id=COALESCE(session_id,?3),poll_cursor=MAX(poll_cursor,?4),
+                    session_id=COALESCE(session_id,?3),poll_cursor=?4,
                     last_observation=?5,provider_state=?6,state_class=?7,next_poll_at_ms=?8,
                     updated_at_ms=?9 WHERE op_id=?1 AND scope_json=?10 AND terminal_id IS NULL",
                 params![scope.op_id,task_id,session_id,poll_cursor,last_observation,provider_state,
@@ -356,7 +377,7 @@ impl Store {
                 json!({"scope":scope,"task_id":scope.task,"provider_task_id":task_id,"session_id":session_id,
                     "poll_cursor":poll_cursor,"provider_state":provider_state,
                     "state_class":state_class.as_str(),"orphan":before.orphan}))?);
-            Ok(Change { value: (), events })
+            Ok(Change { value: true, events })
         })
     }
 
@@ -465,6 +486,15 @@ impl Store {
                 return Err(Error::new(ErrorCode::ScopeMismatch, "Remote terminal receipt has another session identity"));
             }
             let (branch, oid) = if runtime.orphan { (None, None) } else { (branch, oid) };
+            if runtime.terminal_id.as_deref() == Some(terminal_id)
+                && runtime.state_class == state_class
+                && branch.is_none_or(|value| runtime.result_branch.as_deref() == Some(value))
+                && oid.is_none_or(|value| runtime.result_oid.as_deref() == Some(value))
+            {
+                // Exact terminal replay is idempotent; do not reset a retry
+                // deadline or emit a second terminal event.
+                return Ok(Change { value: (), events: Vec::new() });
+            }
             if let Some(existing) = runtime.terminal_id.as_deref()
                 && (existing != terminal_id
                     || runtime.state_class != state_class
@@ -473,13 +503,23 @@ impl Store {
             {
                 return Err(Error::new(ErrorCode::ScopeConflict, "Remote terminal receipt changed after settlement"));
             }
+            let terminal_retry_at = if state_class == RemoteProviderStateClass::TerminalOk
+                && branch.is_none()
+            {
+                runtime.next_poll_at_ms
+            } else {
+                now
+            };
             db!(tx.execute(
                 "UPDATE task_remote_runtimes SET terminal_id=?2,state_class=?3,
                     result_branch=COALESCE(result_branch,?4),result_oid=COALESCE(result_oid,?5),
-                    next_poll_at_ms=?6,updated_at_ms=?6 WHERE op_id=?1 AND scope_json=?7",
-                params![scope.op_id,terminal_id,state_class.as_str(),branch,oid,now,encode_json(scope)?],
+                    next_poll_at_ms=?6,updated_at_ms=?8 WHERE op_id=?1 AND scope_json=?7",
+                params![scope.op_id,terminal_id,state_class.as_str(),branch,oid,terminal_retry_at,encode_json(scope)?,now],
             ));
             settle_remote_start_intent_tx(tx, scope, "applied", None, now)?;
+            if runtime.terminal_id.is_some() {
+                return Ok(Change { value: (), events: Vec::new() });
+            }
             let mut events = Vec::new();
             let state = load_task_execution_state_on(tx, &scope.task)?;
             if state.current_attempt.as_ref().is_some_and(|attempt| remote_scope_matches_attempt(scope, attempt))
