@@ -108,7 +108,5 @@ fn cli(program: &OsStr, cwd: &Path, environment: &[(OsString, OsString)]) -> Com
     command
         .current_dir(cwd)
         .envs(environment.iter().map(|(name, value)| (name, value)));
-    #[cfg(windows)]
-    command.creation_flags(0x0800_0000);
     command
 }
