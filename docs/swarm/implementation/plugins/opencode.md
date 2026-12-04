@@ -30,9 +30,11 @@ opens a standalone login for the selected daemon. OpenCode saves that login in
 launches use that database with separate config, processes and exact session
 bindings. The adapter uses foreground `serve`. A fresh launch with a nonempty
 frozen `pass_env` requires an environment connection for the selected integration
-and an approved name in its isolated store. A fresh native-login profile omits
-`pass_env` and requires a saved connection in the login database. A retained
-session uses its original database. A missing connection
+and an approved name in its isolated store. The resulting native scope requires
+an approved environment connection again on resume. A fresh native-login profile
+omits `pass_env` and requires a saved connection in the login database.
+Retained sessions use their original database. Existing isolated scopes keep
+their original compatibility rules. A missing connection
 before `serve` holds the Task for credential recovery and explicit resume once
 process exit is proven. An ambiguous selected integration refuses readiness.
 The Console uses the native auth-list metadata, and typed local-provider
