@@ -899,7 +899,8 @@ impl MusePlugin {
             }
         };
         let policy = SecretPolicy::new(secrets.iter());
-        let native = match NativeProcess::spawn(launch.clone(), policy.clone()).await {
+        let native = match NativeProcess::spawn_backpressured(launch.clone(), policy.clone()).await
+        {
             Ok(native) => native,
             Err(error) => return self.fail_start_preparation(&params, "spawn", error, None),
         };
