@@ -563,7 +563,12 @@ fn replay_task_batch(
 fn is_late_task_fact(event: &NativeEvent) -> bool {
     matches!(
         event.kind.as_str(),
-        "turn.completed" | "tool.completed" | "session.usage"
+        "turn.started"
+            | "turn.completed"
+            | "turn.usage"
+            | "turn.native_child_usage"
+            | "tool.completed"
+            | "session.usage"
     ) || (event.kind == "turn.notice"
         && matches!(
             event.data["code"].as_str(),
@@ -969,8 +974,44 @@ impl Store {
             {
                 task_attempts::settle_task_input_corrections(&tx, runtime, &scope, event)?;
             }
+            if event.kind == "turn.usage" && refused.binary_search(&index).is_err() {
+                let (turn_id, _) = late_turn_usage(event)?;
+                let terminal: bool = db!(tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM events WHERE task_id=?1 AND task_gen=?2
+                       AND attempt_id=?3 AND runtime_id=?4 AND task_rev=?5 AND native_id IS NOT NULL
+                        AND source='runtime' AND family='turn' AND kind='turn.completed'
+                       AND json_extract(data,'$.scope.op_id')=?6 AND json_extract(data,'$.turn_id')=?7)",
+                    params![scope.task,scope.r#gen,scope.attempt_id,runtime.op_id,scope.rev,scope.op_id,turn_id],
+                    |row| row.get(0)
+                ));
+                if !terminal {
+                    return Err(Error::new(
+                        ErrorCode::SourceIntegrity,
+                        "Task usage report has no terminal turn under the original Runtime scope",
+                    ));
+                }
+            }
+            if event.kind == "turn.native_child_usage" && refused.binary_search(&index).is_err() {
+                let child = task_attempts::native_child_usage_turn(&event.data)?;
+                let parent: bool = db!(tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM events WHERE task_id=?1 AND task_gen=?2
+                         AND attempt_id=?3 AND runtime_id=?4 AND task_rev=?5 AND native_id IS NOT NULL
+                         AND source='runtime' AND family='turn' AND kind IN ('turn.started','turn.completed')
+                         AND json_extract(data,'$.scope.op_id')=?6 AND json_extract(data,'$.turn_id')=?7)",
+                    params![scope.task,scope.r#gen,scope.attempt_id,runtime.op_id,scope.rev,scope.op_id,child.parent_turn_id],
+                    |row| row.get(0)
+                ));
+                if !parent {
+                    return Err(Error::new(
+                        ErrorCode::SourceIntegrity,
+                        "Native child usage has no parent turn under the original Runtime scope",
+                    ));
+                }
+            }
             let family = if refused.binary_search(&index).is_ok() {
                 "source"
+            } else if event.kind == "turn.native_child_usage" {
+                "turn"
             } else {
                 family_for_kind(&event.kind)?
             };
@@ -2333,6 +2374,22 @@ impl Store {
                 enriched = Some(event);
             }
             let native_event = enriched.as_ref().unwrap_or_else(|| published.as_ref());
+            if native_event.kind == "turn.usage" {
+                let (turn_id, _) = late_turn_usage(native_event)?;
+                let terminal: bool = db!(tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM events WHERE agent=?1 AND generation=?2
+                       AND source=?3 AND family='turn' AND kind='turn.completed'
+                       AND json_extract(data,'$.turn_id')=?4)",
+                    params![agent_num, batch.generation, batch.source, turn_id],
+                    |row| row.get(0)
+                ));
+                if !terminal {
+                    return Err(Error::new(
+                        ErrorCode::SourceIntegrity,
+                        "Agent usage report has no terminal turn under the original source",
+                    ));
+                }
+            }
             if !observed {
                 validate_resume_ready_subject_tx(
                     tx,

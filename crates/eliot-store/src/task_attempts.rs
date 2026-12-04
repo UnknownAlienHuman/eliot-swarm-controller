@@ -430,6 +430,275 @@ fn task_turn_cost(
     Ok((cost.is_finite() && cost >= 0.0).then_some(cost))
 }
 
+impl Store {
+    /// Recent scoped turn evidence and the ledger's unresolved flag for each
+    /// retained Attempt. Reading newer evidence here cannot debit the budget.
+    pub fn task_attempt_usage(&self, task_id: &str) -> Result<core::api::TaskUsageView> {
+        use eliot_core::api::{AttemptUsage, MAX_USAGE_ATTEMPTS, TaskUsageView};
+
+        self.ensure_committed_reads()?;
+        let conn = &self.connection;
+        let mut query = db!(conn.prepare_cached(
+            "SELECT a.attempt_id,a.gen,a.route_binding_json,
+                    CASE WHEN a.status IN ('starting','running','stopping')
+                         AND c.turn_start_state='applied' THEN c.turn_id END,
+                    EXISTS(SELECT 1 FROM task_runtime_intents i
+                      WHERE i.attempt_id=a.attempt_id AND (i.budget_unknown_usd=1
+                         OR (i.budget_wall_ms IS NOT NULL AND i.budget_terminal_seq IS NOT NULL))),
+                    a.status IN ('starting','running','stopping')
+             FROM task_attempts a
+             LEFT JOIN task_attempt_custody c ON c.attempt_id=a.attempt_id
+             WHERE a.task_id=?1
+             ORDER BY a.gen DESC,a.n DESC,a.created_at DESC,a.attempt_id DESC LIMIT ?2"
+        ));
+        let mut rows = db!(query.query(params![task_id, (MAX_USAGE_ATTEMPTS + 1) as i64]));
+        let mut attempts = Vec::new();
+        while let Some(row) = db!(rows.next()) {
+            if attempts.len() == MAX_USAGE_ATTEMPTS {
+                return Ok(TaskUsageView {
+                    attempts,
+                    truncated: true,
+                });
+            }
+            let attempt_id: String = db!(row.get(0));
+            let generation = db!(row.get(1));
+            let route: AcceptedRouteBinding =
+                runtime::decode_runtime_json(&db!(row.get::<_, String>(2)))?;
+            let active_turn: Option<String> = db!(row.get(3));
+            let reservation_unresolved = db!(row.get(4));
+            let active = db!(row.get(5));
+            let (turns, turns_truncated) = task_attempt_usage_turns(
+                conn,
+                task_id,
+                generation,
+                &attempt_id,
+                &route,
+                active_turn.as_deref(),
+            )?;
+            let (native_child_turns, native_child_turns_truncated) =
+                task_native_child_turns(conn, task_id, generation, &attempt_id, active)?;
+            attempts.push(AttemptUsage {
+                attempt_id,
+                generation,
+                reservation_unresolved,
+                turns,
+                turns_truncated,
+                native_child_turns,
+                native_child_turns_truncated,
+            });
+        }
+        Ok(TaskUsageView {
+            attempts,
+            truncated: false,
+        })
+    }
+}
+
+fn task_attempt_usage_turns(
+    conn: &Connection,
+    task: &str,
+    generation: i64,
+    attempt: &str,
+    route: &AcceptedRouteBinding,
+    active_turn: Option<&str>,
+) -> Result<(Vec<core::api::UsageTurn>, bool)> {
+    use eliot_core::api::{MAX_ATTEMPT_USAGE_TURNS, TurnCounterTotals, UsageCost, UsageTurn};
+    use eliot_core::{TurnOutcome, TurnState, TurnUsage};
+
+    let mut query = db!(conn.prepare_cached(
+        "WITH receipts AS (
+             SELECT seq,kind,source,runtime_id,task_rev,data,json_extract(data,'$.turn_id') AS turn_id,
+                    json_extract(data,'$.scope.op_id') AS op_id
+             FROM events
+             WHERE task_id=?1 AND task_gen=?2 AND attempt_id=?3 AND family='turn'
+               AND ((source='runtime' AND native_id IS NOT NULL)
+                    OR (source='native_readback' AND kind='turn.completed'))
+               AND kind IN ('turn.started','turn.completed','turn.unknown','turn.usage')
+               AND json_type(data,'$.turn_id')='text' AND json_extract(data,'$.turn_id')<>''
+         ), ranked AS (
+             SELECT *,ROW_NUMBER() OVER (PARTITION BY runtime_id,turn_id
+                 ORDER BY CASE WHEN kind='turn.completed' AND source='runtime' THEN 0
+                               WHEN kind='turn.completed' THEN 1
+                               WHEN kind='turn.unknown' THEN 2 ELSE 3 END,seq) AS rank
+             FROM receipts WHERE kind<>'turn.usage'
+         )
+         SELECT r.kind,r.turn_id,r.data,r.seq,r.runtime_id,r.task_rev,r.op_id,
+                EXISTS(SELECT 1 FROM receipts u WHERE u.kind='turn.usage'
+                   AND u.runtime_id=r.runtime_id AND u.task_rev=r.task_rev AND u.op_id=r.op_id
+                   AND u.turn_id=r.turn_id AND u.seq>r.seq)
+         FROM ranked r WHERE r.rank=1 ORDER BY r.seq DESC LIMIT ?4"
+    ));
+    let mut rows = db!(query.query(params![
+        task,
+        generation,
+        attempt,
+        (MAX_ATTEMPT_USAGE_TURNS + 1) as i64
+    ]));
+    let mut turns = Vec::new();
+    while let Some(row) = db!(rows.next()) {
+        if turns.len() == MAX_ATTEMPT_USAGE_TURNS {
+            return Ok((turns, true));
+        }
+        let kind: String = db!(row.get(0));
+        let turn_id: String = db!(row.get(1));
+        let data: Value = runtime::decode_runtime_json(&db!(row.get::<_, String>(2)))?;
+        let state = match kind.as_str() {
+            "turn.completed" => TurnState::Completed,
+            "turn.started" if active_turn == Some(turn_id.as_str()) => TurnState::Running,
+            _ => TurnState::Unknown,
+        };
+        let mut usage: Option<TurnUsage> = serde_json::from_value(data["usage"].clone()).ok();
+        if db!(row.get::<_, bool>(7)) {
+            let terminal: i64 = db!(row.get(3));
+            let runtime_id: String = db!(row.get(4));
+            let source_revision: i64 = db!(row.get(5));
+            let op_id: String = db!(row.get(6));
+            let mut reports = db!(conn.prepare_cached(
+                "SELECT json_extract(data,'$.usage') FROM events
+                 WHERE task_id=?1 AND task_gen=?2 AND attempt_id=?3 AND runtime_id=?4 AND native_id IS NOT NULL
+                   AND source='runtime' AND family='turn' AND kind='turn.usage' AND seq>?5
+                   AND task_rev=?6 AND json_extract(data,'$.scope.op_id')=?7
+                   AND json_extract(data,'$.turn_id')=?8
+                 ORDER BY seq"
+            ));
+            let mut reports = db!(reports.query(params![
+                task,
+                generation,
+                attempt,
+                runtime_id,
+                terminal,
+                source_revision,
+                op_id,
+                turn_id
+            ]));
+            while let Some(report) = db!(reports.next()) {
+                let report: String = db!(report.get(0));
+                usage
+                    .get_or_insert_default()
+                    .merge_late(decode_reported_turn_usage(&report)?);
+            }
+        }
+        let mut cost = UsageCost::from_reported(usage.as_ref());
+        if cost == UsageCost::Unknown
+            && state == TurnState::Completed
+            && let Some(usd) = task_turn_cost(conn, route, usage.as_ref())?
+        {
+            cost = UsageCost::Estimate { usd };
+        }
+        let outcome = (state == TurnState::Completed).then(|| {
+            data["outcome"]
+                .as_str()
+                .and_then(TurnOutcome::parse)
+                .unwrap_or_else(|| {
+                    TurnOutcome::classify_legacy_status_for_harness(
+                        &route.harness,
+                        data["status"].as_str(),
+                    )
+                })
+        });
+        let model = data["effective_model"]
+            .as_str()
+            .filter(|model| !model.trim().is_empty())
+            .map(ToOwned::to_owned);
+        turns.push(UsageTurn {
+            turn_id,
+            state,
+            outcome,
+            model,
+            tokens: TurnCounterTotals::from_reported(usage.as_ref()),
+            cost,
+        });
+    }
+    Ok((turns, false))
+}
+
+fn task_native_child_turns(
+    conn: &Connection,
+    task: &str,
+    generation: i64,
+    attempt: &str,
+    active: bool,
+) -> Result<(Vec<core::api::NativeChildUsageTurn>, bool)> {
+    use eliot_core::{TurnState, api::MAX_ATTEMPT_USAGE_TURNS};
+
+    let mut query = db!(conn.prepare_cached(
+        "WITH snapshots AS (
+             SELECT data,seq,ROW_NUMBER() OVER (
+                 PARTITION BY json_extract(data,'$.child_session_id'),json_extract(data,'$.child_turn_id')
+                 ORDER BY seq DESC
+             ) AS rank
+             FROM events WHERE task_id=?1 AND task_gen=?2 AND attempt_id=?3
+               AND source='runtime' AND family='turn' AND kind='turn.native_child_usage'
+         )
+         SELECT data FROM snapshots WHERE rank=1 ORDER BY seq DESC LIMIT ?4"
+    ));
+    let mut rows = db!(query.query(params![
+        task,
+        generation,
+        attempt,
+        (MAX_ATTEMPT_USAGE_TURNS + 1) as i64
+    ]));
+    let mut turns = Vec::new();
+    while let Some(row) = db!(rows.next()) {
+        if turns.len() == MAX_ATTEMPT_USAGE_TURNS {
+            return Ok((turns, true));
+        }
+        let data = runtime::decode_runtime_json(&db!(row.get::<_, String>(0)))?;
+        let mut child = native_child_usage_turn(&data)?;
+        if !active && child.turn.state == TurnState::Running {
+            child.turn.state = TurnState::Unknown;
+        }
+        turns.push(child);
+    }
+    Ok((turns, false))
+}
+
+pub(super) fn native_child_usage_turn(data: &Value) -> Result<core::api::NativeChildUsageTurn> {
+    use eliot_core::{
+        TurnOutcome, TurnState, TurnUsage,
+        api::{NativeChildUsageTurn, TurnCounterTotals, UsageCost, UsageTurn},
+    };
+
+    let invalid = || Error::new(ErrorCode::Invalid, "Task native child usage is malformed");
+    let text = |key| {
+        data[key]
+            .as_str()
+            .filter(|value| {
+                !value.trim().is_empty()
+                    && value.len() <= 256
+                    && !value.chars().any(char::is_control)
+            })
+            .map(ToOwned::to_owned)
+    };
+    let state =
+        serde_json::from_value::<TurnState>(data["state"].clone()).map_err(|_| invalid())?;
+    let outcome = serde_json::from_value::<Option<TurnOutcome>>(data["outcome"].clone())
+        .map_err(|_| invalid())?;
+    if state != TurnState::Completed
+        && outcome.is_some_and(|outcome| outcome != TurnOutcome::Unknown)
+    {
+        return Err(invalid());
+    }
+    let usage = serde_json::from_value::<Option<TurnUsage>>(data["usage"].clone())
+        .map_err(|_| invalid())?;
+    let model = text("effective_model");
+    if model.is_none() && !data["effective_model"].is_null() {
+        return Err(invalid());
+    }
+    Ok(NativeChildUsageTurn {
+        child_session_id: text("child_session_id").ok_or_else(invalid)?,
+        parent_turn_id: text("turn_id").ok_or_else(invalid)?,
+        turn: UsageTurn {
+            turn_id: text("child_turn_id").ok_or_else(invalid)?,
+            state,
+            outcome,
+            model,
+            tokens: TurnCounterTotals::from_reported(usage.as_ref()),
+            cost: UsageCost::from_reported(usage.as_ref()),
+        },
+    })
+}
+
 fn task_budget_work_on(conn: &Connection, task_id: &str) -> Result<bool> {
     Ok(db!(conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM tasks t WHERE id=?1 AND (held_reason='budget'

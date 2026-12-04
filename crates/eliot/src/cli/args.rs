@@ -906,10 +906,17 @@ pub(crate) struct UsageArgs {
     pub(crate) agent: Option<String>,
     #[command(flatten)]
     pub(crate) generation: ReadGenerationArgs,
-    #[arg(long, value_name = "PROJECT", conflicts_with = "root")]
+    /// Show retained Task Attempt usage.
+    #[arg(
+        long,
+        value_name = "TASK",
+        conflicts_with_all = ["agent_positional", "agent", "generation", "project", "root"]
+    )]
+    pub(crate) task: Option<String>,
+    #[arg(long, value_name = "PROJECT", conflicts_with_all = ["root", "task"])]
     pub(crate) project: Option<String>,
     /// Subtree-root Agent ID; covers the root and its descendants.
-    #[arg(long, value_name = "AGENT")]
+    #[arg(long, value_name = "AGENT", conflicts_with = "task")]
     pub(crate) root: Option<String>,
 }
 

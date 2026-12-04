@@ -6947,14 +6947,24 @@ fn decode_turn_outcome(
 }
 
 fn decode_turn_usage(value: &str, harness: &str) -> Result<TurnUsage> {
-    serde_json::from_str(value)
-        .map(|usage: TurnUsage| usage.normalized(harness))
-        .map_err(|error| {
-            Error::new(
-                ErrorCode::Internal,
-                format!("invalid stored turn usage: {error}"),
-            )
-        })
+    decode_reported_turn_usage(value).map(|usage| usage.normalized(harness))
+}
+
+fn decode_reported_turn_usage(value: &str) -> Result<TurnUsage> {
+    serde_json::from_str(value).map_err(|error| {
+        Error::new(
+            ErrorCode::Internal,
+            format!("invalid stored turn usage: {error}"),
+        )
+    })
+}
+
+fn late_turn_usage(event: &NativeEvent) -> Result<(&str, TurnUsage)> {
+    let turn_id = event.data["turn_id"].as_str().unwrap_or_default();
+    require_nonempty(turn_id, "turn usage id")?;
+    let usage = serde_json::from_value(event.data["usage"].clone())
+        .map_err(|_| Error::new(ErrorCode::Invalid, "turn usage report is invalid"))?;
+    Ok((turn_id, usage))
 }
 
 fn decode_session_usage(value: &str, harness: &str) -> Result<SessionUsage> {
@@ -6996,6 +7006,7 @@ fn session_fallback_usage(snapshot: &SessionUsage) -> Option<TurnUsage> {
         cache_write_tokens: tokens.cache_write_tokens,
         total_tokens: None,
         first_call_input_tokens: None,
+        provider_cost: None,
     })
 }
 
@@ -7448,6 +7459,7 @@ pub fn family_for_kind(kind: &str) -> Result<&'static str> {
         | "quota.observed" => Ok("session"),
         "turn.started"
         | "turn.completed"
+        | "turn.usage"
         | "turn.unknown"
         | "turn.input_bound"
         | "turn.model_observed"
