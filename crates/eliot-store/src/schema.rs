@@ -3744,11 +3744,11 @@ impl Store {
                     SET definition=json_remove(definition,'$.limits.turn_max_min','$.limits.tool_max_min')
                     WHERE kind='workflow';
                  UPDATE accepted_definitions AS saved
-                    SET definition=json_set(definition,'$.route', (
+                    SET definition=json_set(definition,'$.route', json((
                         SELECT json_group_array(json_remove(route.value,'$.turn_max_min')
                                                 ORDER BY CAST(route.key AS INTEGER))
                         FROM json_each(saved.definition,'$.route') AS route
-                    ))
+                    )))
                     WHERE kind='routes' AND json_type(definition,'$.route')='array';
                  UPDATE tasks SET counters=json_remove(counters,'$.silence','$.turn_deadlines','$.tool_deadlines');
                  CREATE INDEX events_task_turn_progress ON events(task_id,task_gen,attempt_id,runtime_id,seq DESC)
