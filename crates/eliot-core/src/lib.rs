@@ -128,8 +128,8 @@ pub use routing::{
 pub use secrets::SecretPolicy;
 pub use source_handoff::{SourceHandoff, SourceHandoffAck, SourceHandoffGap};
 pub use task_execution::{
-    AnalysisSubject, AttemptRole, AttemptStatus, BudgetCharge, ClaimBlocker, ClaimBlockerReason,
-    ClaimFacts, CommandScope, ExecutionScope, ExecutorGateRevocation, IntegrationTaskOutcome,
+    AnalysisSubject, AttemptRole, AttemptStatus, ClaimBlocker, ClaimBlockerReason, ClaimFacts,
+    CommandScope, ExecutionScope, ExecutorGateRevocation, IntegrationTaskOutcome,
     NativeWorkEvidence, RecoveryEvidence, RouteIndependence, TaskAttempt, TaskCheckContinuation,
     TaskCheckTransition, TaskDetectorAction, TaskDetectorCounters, TaskEditRuntime,
     TaskExecutionEvent, TaskExecutionFact, TaskExecutionIntent, TaskExecutionState,
@@ -2744,6 +2744,7 @@ impl Error {
             crate::ProviderRestrictionKind::ModelRemoved => ErrorCode::ModelUnavailable,
             crate::ProviderRestrictionKind::ModelMismatch => ErrorCode::ModelMismatch,
             crate::ProviderRestrictionKind::Breaker => ErrorCode::ProviderHeld,
+            crate::ProviderRestrictionKind::Outage => ErrorCode::ProviderHeld,
         };
         Self::new(
             code,
@@ -2757,6 +2758,7 @@ impl Error {
                         "no longer serves the model for",
                     crate::ProviderRestrictionKind::ModelMismatch => "changed the model for",
                     crate::ProviderRestrictionKind::Breaker => "held the route for",
+                    crate::ProviderRestrictionKind::Outage => "could not serve the request for",
                 }
             ),
         )

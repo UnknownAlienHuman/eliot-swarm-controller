@@ -921,6 +921,13 @@ impl LegacyAccountMapping {
     }
 }
 
+// Accept the retired key when reading retained definitions or an older file.
+pub(super) fn ignore_retired_field<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<(), D::Error> {
+    serde::de::IgnoredAny::deserialize(deserializer).map(|_| ())
+}
+
 #[derive(schemars::JsonSchema, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WorkflowDefinition {
@@ -937,9 +944,16 @@ pub struct WorkflowDefinition {
     #[serde(default)]
     pub gate: GateDefinition,
     #[serde(default)]
-    pub budget: BudgetDefinition,
-    #[serde(default)]
     pub limits: LimitsDefinition,
+    #[serde(
+        default,
+        skip_serializing,
+        rename = "budget",
+        deserialize_with = "ignore_retired_field"
+    )]
+    #[schemars(skip)]
+    #[doc(hidden)]
+    pub legacy_budget: (),
 }
 
 impl WorkflowDefinition {
@@ -994,7 +1008,6 @@ impl WorkflowDefinition {
         self.plan.validate()?;
         self.merge.validate()?;
         self.gate.validate()?;
-        self.budget.validate()?;
         self.limits.validate()
     }
 }
@@ -1029,7 +1042,6 @@ impl CheckDefinition {
                 | "cleanup"
                 | "deploy"
                 | "analysis_verdict"
-                | "budget_extend"
                 | "dependency"
         ) || self.artifact != "subject.commit"
             || self.run.trim().is_empty()
@@ -1176,9 +1188,16 @@ pub struct GateDefinition {
     #[serde(default = "auto")]
     pub analysis_verdict: String,
     #[serde(default = "auto")]
-    pub budget_extend: String,
-    #[serde(default = "auto")]
     pub dependency: String,
+    #[serde(
+        default,
+        skip_serializing,
+        rename = "budget_extend",
+        deserialize_with = "ignore_retired_field"
+    )]
+    #[schemars(skip)]
+    #[doc(hidden)]
+    pub legacy_budget_extend: (),
 }
 fn auto() -> String {
     "auto".into()
@@ -1196,8 +1215,8 @@ impl Default for GateDefinition {
             cleanup: auto(),
             deploy: owner(),
             analysis_verdict: auto(),
-            budget_extend: auto(),
             dependency: auto(),
+            legacy_budget_extend: (),
         }
     }
 }
@@ -1211,7 +1230,6 @@ impl GateDefinition {
             &self.cleanup,
             &self.deploy,
             &self.analysis_verdict,
-            &self.budget_extend,
             &self.dependency,
         ] {
             if !matches!(value.as_str(), "auto" | "owner") {
@@ -1219,82 +1237,6 @@ impl GateDefinition {
             }
         }
         Ok(())
-    }
-}
-
-#[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct BudgetDefinition {
-    pub attempts: u64,
-    pub wall_hours: u64,
-    pub usd: serde_json::Value,
-    #[serde(default = "default_extend_attempts")]
-    pub extend_attempts: u64,
-    #[serde(default = "default_extend_wall_hours")]
-    pub extend_wall_hours: u64,
-    #[serde(default = "default_max_auto_extends")]
-    pub max_auto_extends: u64,
-    #[serde(default = "default_child_attempts")]
-    pub child_attempts: u64,
-    #[serde(default = "default_child_wall_hours")]
-    pub child_wall_hours: u64,
-}
-fn default_extend_attempts() -> u64 {
-    3
-}
-fn default_extend_wall_hours() -> u64 {
-    4
-}
-fn default_max_auto_extends() -> u64 {
-    2
-}
-fn default_child_attempts() -> u64 {
-    4
-}
-fn default_child_wall_hours() -> u64 {
-    2
-}
-impl Default for BudgetDefinition {
-    fn default() -> Self {
-        Self {
-            attempts: 6,
-            wall_hours: 8,
-            usd: serde_json::Value::String("unknown".into()),
-            extend_attempts: default_extend_attempts(),
-            extend_wall_hours: default_extend_wall_hours(),
-            max_auto_extends: default_max_auto_extends(),
-            child_attempts: default_child_attempts(),
-            child_wall_hours: default_child_wall_hours(),
-        }
-    }
-}
-impl BudgetDefinition {
-    fn validate(&self) -> Result<()> {
-        if self.usd.as_str() != Some("unknown")
-            && !self
-                .usd
-                .as_f64()
-                .is_some_and(|usd| usd.is_finite() && usd >= 0.0)
-        {
-            return Err(Error::new(
-                ErrorCode::Invalid,
-                "workflow budget usd must be unknown or a finite nonnegative amount",
-            ));
-        }
-        if self.attempts == 0
-            || self.wall_hours == 0
-            || self.extend_attempts == 0
-            || self.extend_wall_hours == 0
-            || self.child_attempts == 0
-            || self.child_wall_hours == 0
-        {
-            Err(Error::new(
-                ErrorCode::Invalid,
-                "budget limits must be positive",
-            ))
-        } else {
-            Ok(())
-        }
     }
 }
 
@@ -1866,7 +1808,6 @@ impl TriggerFolderIntakeRequest {
     pub fn validate_response(&self, reply: &super::TaskMutationResponse) -> Result<()> {
         super::agent_lifecycle::validate_ulid(&reply.task_id)?;
         if reply.id != reply.task_id
-            || reply.budget_root_id != reply.task_id
             || reply.rev != 1
             || reply.status != super::TaskStatus::Ready
             || reply.held_reason.is_some()

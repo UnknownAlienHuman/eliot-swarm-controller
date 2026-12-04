@@ -24,8 +24,8 @@
 
 | Сущность | Идентичность | Владелец | Обязательное свойство |
 | --- | --- | --- | --- |
-| Task | id, rev | task controller | Один актуальный запрос, scope, бюджет, статус и gen; дерево parent/children, depends без циклов |
-| Attempt | task, role, n; attempt_id | task controller | n исполнителя равен gen; credential связан с attempt_id; immutable route_binding; budget_charge учитывает резерв/расход; effort/config_revision — overlay по routing; resume не создаёт новую попытку |
+| Task | id, rev | task controller | Один актуальный запрос, scope, статус и gen; дерево parent/children, depends без циклов |
+| Attempt | task, role, n; attempt_id | task controller | n исполнителя равен gen; credential связан с attempt_id; immutable route_binding; usage хранит расход исходного Attempt; effort/config_revision — overlay по routing; resume не создаёт новую попытку |
 | ProjectAssignment | project_id, manager_agent_id, epoch, revision | project API / Store | Проектная manager lease/assignment не является brief admission, Task или manager Attempt; любая мутация проверяет текущие epoch и revision |
 | ExecutionScope | discriminated immutable owner identity | runtime supervisor | `AgentGeneration{agent_id,generation}` для обычного чата либо `TaskAttempt{task_id,gen,attempt_id}`; common custody, delivery, journal и capacity path |
 | Runtime authorization | ExecutionScope + current Task rev | harness supervisor | Task rev может обновиться на safe boundary без смены Attempt owner identity; каждый command, delivery и receipt фиксирует собственный frozen rev fence |
@@ -44,7 +44,7 @@
 | Grant | principal, rev | владелец через конфигурацию | projects, methods, expires; доступ только к разрешённым remote-методам |
 | Note | task, n | Store по команде note | Task-specific; источник, применимость, SHA и статус; секреты отсекаются до записи |
 
-Канонические переходы Task, Attempt, Delivery, IntegrationStep и Gate определены **только в [automata.md](automata.md)**; Task-specific budget, gates, subjects, result и generation rules применяются только к `TaskAttempt`. Task revision может меняться в пределах той же Attempt owner identity после `revision.changed`; текущая rev авторизует новые эффекты, а уже созданные команды и receipts остаются привязаны к своему frozen rev и не переписываются. Обычный чат использует существующие agent commands и native harness settings/approvals и не создаёт фиктивный Task, Attempt, budget или gate. ProjectAssignment переходы и transfer — отдельный project API контракт; Manager epoch fencing запрещает новые проектные мутации по отозванному назначению; обычный чат сохраняет собственные полномочия. Перенос сохраняет существующие Tasks и session links; receipt отозванной проектной операции уточняет только её исход/cleanup и не возвращает прежнее полномочие. Здесь нет второй копии таблиц переходов.
+Канонические переходы Task, Attempt, Delivery, IntegrationStep и Gate определены **только в [automata.md](automata.md)**; Task-specific gates, subjects, result и generation rules применяются только к `TaskAttempt`. Task revision может меняться в пределах той же Attempt owner identity после `revision.changed`; текущая rev авторизует новые эффекты, а уже созданные команды и receipts остаются привязаны к своему frozen rev и не переписываются. Обычный чат использует существующие agent commands и native harness settings/approvals и не создаёт фиктивный Task, Attempt или gate. ProjectAssignment переходы и transfer — отдельный project API контракт; Manager epoch fencing запрещает новые проектные мутации по отозванному назначению; обычный чат сохраняет собственные полномочия. Перенос сохраняет существующие Tasks и session links; receipt отозванной проектной операции уточняет только её исход/cleanup и не возвращает прежнее полномочие. Здесь нет второй копии таблиц переходов.
 
 | Определение или проекция | Источник и владелец | Как используется |
 | --- | --- | --- |
