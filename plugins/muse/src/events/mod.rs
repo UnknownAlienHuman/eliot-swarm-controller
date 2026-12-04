@@ -3286,6 +3286,24 @@ impl EventProcessor {
             "session/started" => {
                 self.observe_session_started(&params).await?;
             }
+            "session/todoListChanged" => {
+                // Full todo-list snapshot (SessionTodoListChangedParams).
+                // This processor tracks no todo state; ignored deliberately
+                // instead of recorded as unclassified noise.
+            }
+            "session/branchChanged" => {
+                // Durable workspace-branch observation
+                // (SessionBranchChangedParams). Branch tracking lives with
+                // Git custody outside this processor; ignored deliberately
+                // instead of recorded as unclassified noise.
+            }
+            "turn/foregroundCompleted" => {
+                // Foreground work done while background reminder checks hold
+                // the turn open (TurnForegroundCompletedParams). Explicitly
+                // non-terminal: the turn ends only at turn/completed, which
+                // this processor already tracks. Ignored deliberately
+                // instead of recorded as unclassified noise.
+            }
             "session/closed" => {
                 let notification: NativeSessionClosedNotification = serde_json::from_value(params)
                     .map_err(|_| {
