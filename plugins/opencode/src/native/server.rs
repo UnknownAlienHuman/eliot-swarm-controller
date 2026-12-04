@@ -4,8 +4,8 @@
 //! custody: the plugin process runs inside the generation's Windows Job, so
 //! the server child (spawned directly, never through a `.cmd` wrapper) and
 //! anything it spawns die with the generation. The server uses a generated
-//! config and, for native login, the local Swarm installation's OpenCode
-//! database. Authentication is a generated per-generation `OPENCODE_PASSWORD`;
+//! config and, for native login, OpenCode's default database.
+//! Authentication is a generated per-generation `OPENCODE_PASSWORD`;
 //! a preset password also suppresses the `server password` stdout line.
 //! The child inherits the daemon-allowlisted plugin environment plus the
 //! shared target environment, exactly like the Codex/Muse stdio servers
@@ -14,8 +14,8 @@
 //! Store layout: the generated `opencode.jsonc` is per generation (under the
 //! plugin instance directory), and `XDG_DATA_HOME` is per Agent. Sessions
 //! using an environment credential or local provider keep their per-Agent
-//! database. Sessions using native login share the same OpenCode database
-//! as the standalone sign-in command. The retained scope binds both the
+//! database. Sessions using native login share the Owner's OpenCode database.
+//! The retained scope binds both the
 //! Agent and the database choice for exact resume and archive.
 
 use eliot_core::ErrorCode;
@@ -34,11 +34,6 @@ use eliot_plugin::{
     session::paths_equal,
     skill, spawn_stderr, spawn_stderr_with_line_signal,
 };
-#[expect(
-    clippy::disallowed_types,
-    reason = "OpenCode server sessions are launched and supervised by this native adapter."
-)]
-use tokio::process::Command;
 use tokio::{
     net::TcpListener,
     process::Child,
@@ -46,10 +41,9 @@ use tokio::{
     time::{Instant, timeout_at},
 };
 
-use super::{apply_environment, apply_store_roots};
 use crate::native::{
     client::{OpenCodeHttp, server_native_directory},
-    login::{IntegrationSelector, SessionStore, select_store},
+    login::SessionStore,
     models::ReaderContext,
 };
 
@@ -322,7 +316,6 @@ pub struct ServerLaunch {
     pub retained_scope: Option<String>,
     pub environment: Vec<(OsString, OsString)>,
     pub model: Option<String>,
-    pub(crate) auth: Option<IntegrationSelector>,
     pub local_provider: Option<LocalProvider>,
     pub owner_rules: Option<String>,
     pub frozen_pass_env: Option<serde_json::Value>,
@@ -403,13 +396,29 @@ impl OwnedServer {
             .as_deref()
             .map(|scope| SessionStore::retained(scope, &data_dir))
             .transpose()?;
-        let login_database = crate::native_login_database(&launch.swarm_data_dir);
-        if retained == Some(SessionStore::Login) && !login_database.is_file() {
+        let local_provider = launch.local_provider.is_some();
+        let store = retained.unwrap_or_else(|| {
+            if local_provider {
+                SessionStore::Isolated
+            } else {
+                SessionStore::fresh(launch.frozen_pass_env.as_ref())
+            }
+        });
+        if local_provider && store != SessionStore::Isolated {
             return Err(Error::new(
                 ErrorCode::NativeScopeUnverified,
-                "OpenCode retained session login database is unavailable",
+                "OpenCode local provider requires the original local provider store",
             ));
         }
+        let database = store.legacy_database(&launch.store_root)?;
+        let context = ReaderContext {
+            workspace: &native_directory,
+            environment: &launch.environment,
+            config_home: Some(&config_root),
+            data_home: store.data_home(&data_dir),
+            database: database.as_deref(),
+            local_provider,
+        };
         std::fs::create_dir_all(&config_dir).map_err(|error| {
             Error::new(
                 ErrorCode::NativeSpawn,
@@ -553,45 +562,15 @@ impl OwnedServer {
             }
         }
         drop(prepare_timing);
-        let store = if launch.local_provider.is_none() {
-            let auth = launch.auth.as_ref().ok_or_else(|| {
-                Error::new(
-                    ErrorCode::ProfileError,
-                    "OpenCode profile requires an explicit auth_integration selector",
-                )
-            })?;
-            let context = ReaderContext {
-                workspace: &native_directory,
-                environment: &launch.environment,
-                xdg: Some((&config_root, &data_dir)),
-                database: None,
-                local_provider: false,
-            };
-            select_store(
+        let native_scope = store
+            .bind_scope(
                 &launch.program,
-                auth,
-                context,
-                &login_database,
-                retained,
-                launch.frozen_pass_env.as_ref(),
+                &context,
+                &data_dir,
+                launch.retained_scope.as_deref(),
                 envelope,
             )
-            .await
-            .map_err(|error| {
-                eliot_plugin::session::classify_start_failure(
-                    error.with_where("plugin.opencode.start.auth_list"),
-                    "opencode",
-                    "auth_list",
-                )
-            })?
-        } else if retained.is_some_and(|store| store != SessionStore::Isolated) {
-            return Err(Error::new(
-                ErrorCode::NativeScopeUnverified,
-                "OpenCode local provider requires the original local provider store",
-            ));
-        } else {
-            SessionStore::Isolated
-        };
+            .await?;
 
         // Reserve a loopback port, then hand it to the server. A transient
         // bind race resolves as a spawn/readiness failure with no process
@@ -636,27 +615,7 @@ impl OwnedServer {
         let capture = SecretPolicy::new(capture);
         let http = OpenCodeHttp::new(port, password.clone(), &native_directory)?;
 
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "This statement constructs a process owned by this module."
-        )]
-        #[expect(
-            clippy::disallowed_types,
-            reason = "This launches the selected OpenCode MCP server session."
-        )]
-        let mut command = Command::new(&launch.program);
-        command.env_clear();
-        apply_environment(
-            &mut command,
-            &launch.environment,
-            launch.local_provider.is_some(),
-        );
-        apply_store_roots(
-            &mut command,
-            &config_root,
-            &data_dir,
-            store.database(&login_database),
-        );
+        let mut command = context.command(&launch.program);
         command
             .arg("serve")
             .arg("--hostname")
@@ -733,7 +692,7 @@ impl OwnedServer {
             diagnostic_policy: capture,
             http,
             config_dir,
-            native_scope: store.scope(&data_dir),
+            native_scope,
         };
         // Readiness shares the start envelope: a loaded cold start gets the
         // full 60 s bound, but the whole launch still answers inside the
@@ -856,14 +815,15 @@ impl OwnedServer {
         let config_dir = config_root.join("opencode");
         let data_dir = stable_store_dir(&launch.store_root, &launch.agent_id)?;
         let store = SessionStore::retained(&launch.native_scope, &data_dir)?;
-        let login_database = super::login::database_for_store_root(&launch.store_root)?;
-        let database = store.database(&login_database);
-        if database.is_some_and(|path| !path.is_file()) {
-            return Err(Error::new(
-                ErrorCode::NativeScopeUnverified,
-                "OpenCode archive reader has no retained login database",
-            ));
-        }
+        let database = store.legacy_database(&launch.store_root)?;
+        let context = ReaderContext {
+            workspace: &native_directory,
+            environment: &launch.environment,
+            config_home: Some(&config_root),
+            data_home: store.data_home(&data_dir),
+            database: database.as_deref(),
+            local_provider: false,
+        };
         std::fs::create_dir_all(&config_dir).map_err(|error| {
             Error::new(
                 ErrorCode::NativeSpawn,
@@ -880,6 +840,15 @@ impl OwnedServer {
                 format!("OpenCode archive reader config could not be written: {error}"),
             )
         })?;
+        let native_scope = store
+            .bind_scope(
+                &launch.program,
+                &context,
+                &data_dir,
+                Some(&launch.native_scope),
+                envelope,
+            )
+            .await?;
         let port = TcpListener::bind("127.0.0.1:0")
             .await
             .map_err(|error| {
@@ -905,19 +874,9 @@ impl OwnedServer {
         capture.push(password.clone());
         let capture = SecretPolicy::new(capture);
         let http = OpenCodeHttp::new(port, password.clone(), &native_directory)?;
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "This statement constructs a process owned by this module."
-        )]
-        #[expect(
-            clippy::disallowed_types,
-            reason = "This launches OpenCode's retained native server session."
-        )]
-        let mut command = Command::new(&launch.program);
+        let mut command = context.command(&launch.program);
         #[cfg(windows)]
         eliot_plugin::native_cli::hide_console(&mut command);
-        apply_environment(&mut command, &launch.environment, false);
-        apply_store_roots(&mut command, &config_root, &data_dir, database);
         command
             .arg("serve")
             .arg("--hostname")
@@ -970,7 +929,7 @@ impl OwnedServer {
             diagnostic_policy: capture,
             http,
             config_dir,
-            native_scope: store.scope(&data_dir),
+            native_scope,
         };
         let ready_deadline = (Instant::now() + NATIVE_READINESS_BUDGET).min(envelope);
         if let Err(error) = server.await_ready(ready_deadline).await {

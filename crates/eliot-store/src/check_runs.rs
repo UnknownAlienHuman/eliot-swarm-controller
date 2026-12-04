@@ -1135,8 +1135,8 @@ fn scan_scope_is_ready_on(
     {
         return Ok(false);
     }
-    // The merge worker still scans while the Owner sees the planned Gate.
-    // Admit only the exact outgoing range of that Step.
+    // The current Attempt was fenced above and can be the parked Reviewer.
+    // The held Gate binds the scan to the frozen Candidate and outgoing Step.
     Ok(db!(conn.query_row(
         "SELECT EXISTS(
             SELECT 1 FROM integration_steps s JOIN tasks t ON t.id=s.task_id
@@ -1144,16 +1144,16 @@ fn scan_scope_is_ready_on(
                AND s.kind='push_main' AND s.state='planned'
                AND json_extract(t.gate_wait,'$.subject.kind')='merge'
                AND json_extract(t.gate_wait,'$.subject.step_id')=s.id
-               AND json_extract(s.input,'$.author.attempt_id')=?5
-               AND json_extract(s.input,'$.base')=?6 AND json_extract(s.input,'$.tree')=?7
-               AND s.new_oid=?8
+               AND json_extract(t.gate_wait,'$.subject.candidate')=json_extract(s.input,'$.commit')
+               AND json_extract(t.gate_wait,'$.subject.outgoing')=s.new_oid
+               AND json_extract(s.input,'$.base')=?5 AND json_extract(s.input,'$.tree')=?6
+               AND s.new_oid=?7
         )",
         params![
             scope.op_id,
             scope.task,
             scope.rev,
             scope.r#gen,
-            scope.attempt_id,
             key.base,
             key.tree,
             key.tip

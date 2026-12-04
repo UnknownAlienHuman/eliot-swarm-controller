@@ -22,11 +22,9 @@
 
 **Статус.** Значения стартовые, допущение.
 
-### Переход настроек квоты на этапе 0
+### Вывод настроек квоты из употребления
 
-До введения Account на этапе 2 действуют прежние `quota_unknown` и `quota_reserve_percent`. Для харнесса без capability чтения квоты загрузка конфигурации отклоняет `quota_unknown = "hold"` и явно заданный `quota_reserve_percent`: «этот харнесс не предоставляет чтение квоты; quota_unknown=hold и quota_reserve_percent недоступны, уберите эти поля». Проверка применяется к исходному файлу и owner API/overlay до принятия изменения. Пустая квота у поддерживающего readback харнесса — другой случай: его настроенная политика сохраняется.
-
-Неявные defaults (`admit` и резерв по умолчанию) допустимы и не обещают действующего резерва подписки там, где квота не читается. Присутствие поля сохраняется отдельно от его effective value: явное значение, совпавшее с default, всё равно явное; сохранение прочих настроек не превращает отсутствующий параметр в явный. На этапе 2 обе настройки заменяются явным резервом Account по общему контракту маршрутизации: это число свободных слотов владельца, не процент подписки. Этап 2 не обещает появление readback у каждого харнесса и не возвращает чтение credential-файлов.
+Ключи `quota_unknown` и `quota_reserve_percent` выведены из употребления: парсер принимает и игнорирует их как legacy, settings API вычищает их из профилей. Резерв задаётся полем `reserve` аккаунта в routes — числом свободных слотов владельца, не процентом подписки. Этап 2 не обещал появление readback у каждого харнесса и не возвращал чтение credential-файлов.
 
 ---
 
@@ -59,14 +57,16 @@ config.toml without config_version uses version 1. Additive settings keep that v
 | ProcessProfile | id, executable, args, cwd policy, явные имена разрешённого env, требуемые возможности custody; id и принятая ревизия закрепляются при запуске. Разрешённые значения native login остаются у харнесса |
 | SecretRef | id и ссылка на источник, доступный нужному процессу; значение не экспортируется в work-truth.git. Provider key разрешён выбранному harness, forge credential — только forge-процессу Swarm. В local это разделение наследования, не ОС-изоляция same-user |
 
-The harness launch profile uses the existing named profile, executable selection and explicit environment allowlist. The adopted proxy or local provider names its selected environment SecretRef. Qualification records the reference and approved names. At launch, an unavailable selected reference refuses the effect. Configured credential references belonging to other profiles are removed from the launch allowlist.
+The named launch profile selects an executable, model and environment allowlist. Ordinary local launches use the Owner's native harness configuration and login. Profile resolution can bind an inherited native home for exact session readback. The harness handles provider availability and sign-in. Private stands can bind their own home for test sessions.
+
+An explicitly adopted proxy or typed local provider uses its selected route and approved environment names. Its qualification covers the configured endpoint and process policy. Configured references belonging to other routes are excluded from the launch environment.
 
 Use the optional `profiles.<id>.process_requirements` table to require OS isolation, network isolation or detached custody. The flags are `require_os_isolation`, `require_network_isolation` and `require_detached_custody`. An unverified requirement is visible in selected-route qualification and refuses managed launch. Omit the table for the ordinary owner session.
 
 For an explicit Claude shell environment requirement, set `require_shell_credential_protection = true` in the same table. See the [Claude Code adapter](plugins/claude-code.md#инварианты-безопасности) for the qualified version, OS and scope.
 
 **Донор:** Stage 6 qualification and launch sources are `crates/eliot-daemon/src/router/catalog.rs:143`, `crates/eliot-daemon/src/config.rs:1833` and `crates/eliot-daemon/src/plugin_host/host.rs:3932`.
-Stage 12 trigger format and acceptance are in `crates/eliot-core/src/api/definitions.rs:1426` and `crates/eliot-store/src/definitions.rs:302`. Admission and checkpoint settlement use `crates/eliot-store/src/trigger_checkpoints.rs:95`. Extension configuration uses `crates/eliot-store/src/definitions.rs` and `crates/eliot-daemon/src/config/settings.rs`.
+Stage 12 trigger format and acceptance are in `crates/eliot-core/src/api/definitions.rs:1426` and `crates/eliot-store/src/definitions.rs:302`. Admission and checkpoint settlement use `crates/eliot-store/src/trigger_checkpoints.rs:95`. Extension configuration uses `crates/eliot-store/src/definitions.rs` and `crates/eliot-daemon/src/config/settings.rs`. Project registrations live under `[projects.<id>]` (`FileConfig.projects`, `crates/eliot-daemon/src/config.rs:590`); entry fields are `ProjectEntry` (`crates/eliot-daemon/src/config/projects.rs:232-263`). Retired quota keys are ignored legacy fields (`crates/eliot-daemon/src/config.rs:1693-1696`) stripped by settings (`crates/eliot-daemon/src/config/settings.rs:948`); the live reserve is `AccountDefinition.reserve` (`crates/eliot-core/src/api/definitions.rs:676-680`).
 | Grant | rev, principal=(iss, sub), projects, methods, expires_utc. Только owner изменяет; default deny для remote, local owner не требует Grant |
 
 Конкретная регистрация локального Project не требует App, ruleset, отдельного пользователя ОС, JWKS или сетевого фильтра. Doctor сообщает состояние каждой выбранной возможности; необязательная возможность со статусом unsupported не блокирует работу остальных. Hardened выбирается явно, с проверенной реализацией его ограничений на данной ОС ([security.md](security.md)).
@@ -97,12 +97,10 @@ pass_env = ["LANG"]            # необязательно, только име
 `config.edit` сохраняет снимок и квитанцию в Store. После COMMIT демон обновляет эти разделы config.toml. При неопределённом исходе экспорта повтор с тем же id возвращает исходную принятую ревизию и экспортирует текущую. После рестарта демон также экспортирует текущую ревизию. Прямые изменения экспортированных разделов не меняют авторизацию запуска.
 
 ```toml
-[project.eliot]
+[projects.eliot]
 path = "C:/work/eliot"          # пример; canonical common-dir проверяется на машине владельца
-main = "refs/heads/main"
-remote = "origin"              # имя remote; его URL может быть локальным bare-путём
-workflow = "default"
-security_mode = "local"
+profiles = ["sol", "muse"]      # пример; имена из раздела profiles
+actions = ["launch", "send"]
 
 [cloud_mcp]                     # по умолчанию выключен; независим от local/hardened Project
  enabled = false
@@ -255,6 +253,11 @@ key and required checks. Interval or one-shot timers, dynamic Rule actions
 and arbitrary executable actions require an explicit replacement or retirement
 decision before switching. The trigger API accepts complete definitions with
 an expected revision and a mutation ID.
+
+The config revision guards replacement of the full definition. A trigger
+keeps its definition revision, cursor and pending ID when an edit leaves that
+trigger unchanged. Before preparing a pending action again, the scheduler
+reads the firing's ordinary admission receipt by ID.
 
 Идентичность срабатывания — (trigger id, ревизия, плановое время UTC) для cron или (trigger id, ревизия, Event.seq) для события; из неё получается устойчивый admission id. Scheduler хранит в Store курсор и не больше одного pending firing на trigger id. Правка сохраняет прежний pending с исходной ревизией и источником. До отправки pending сохраняется. Обычный Task или Envelope, его admission receipt и продвижение курсора фиксируются одной транзакцией Store. Окончательный отказ продвигает курсор при закрытии pending. После принятия действие принадлежит обычной Task/Delivery. Её последующая предметная неудача не отключает trigger.
 

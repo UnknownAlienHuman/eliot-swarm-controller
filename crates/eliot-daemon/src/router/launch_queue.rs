@@ -227,12 +227,18 @@ impl Router {
         principal: &Principal,
         context: SubmissionContext<'_>,
     ) -> Result<RpcReply<eliot_core::api::LaunchIntentView>> {
-        let original: LaunchQueueRequest = params.decode()?;
+        let mut original: LaunchQueueRequest = params.decode()?;
         original.validate()?;
+        // The intake flag selects the scheduler. Strip it from the
+        // retained request so an old Agent intent still replays exactly.
+        let task_intake = take_task_launch_intake(&mut original.args, principal);
         let mut request = original.command();
         let caller = principal_name(principal);
         {
             let store = self.inner.store.lock().await;
+            if task_intake && store.launch_task_receipt(&request)?.is_some() {
+                return encode(store.launch_intent(&caller, &original.id)?);
+            }
             if let Some(view) = store.replay_launch_intent(&caller, &original)? {
                 return encode(view);
             }
@@ -250,6 +256,14 @@ impl Router {
                 ErrorCode::SecretInPayload,
                 "queued launch contains a known credential",
             ));
+        }
+        if task_intake {
+            self.authorize_submission_scope(&mut request, principal)
+                .await?;
+            if self.admit_managed_goal_launch(&request).await?.is_some() {
+                let store = self.inner.store.lock().await;
+                return encode(store.launch_intent(&caller, &original.id)?);
+            }
         }
         // Use the same workspace and authority lookup as a regular launch.
         // Profile selection is deferred until this project is visited.

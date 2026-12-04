@@ -1134,11 +1134,10 @@ impl Store {
         autonomy::revision(&self.connection)
     }
 
-    /// Refuse retained-command reads if a failed transaction left the
-    /// connection outside autocommit. In that state the same connection could
-    /// still observe transaction-local rows.
+    /// A read-only connection can pin a committed snapshot. A writer outside
+    /// autocommit could still observe transaction-local rows after a failure.
     pub fn ensure_committed_reads(&self) -> Result<()> {
-        if !self.connection.is_autocommit() {
+        if !self.connection.is_autocommit() && !db!(self.connection.is_readonly("main")) {
             return Err(Error::new(
                 ErrorCode::Unavailable,
                 "Store transaction state is uncertain; retained commands cannot be read",

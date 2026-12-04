@@ -217,7 +217,9 @@ impl Router {
             };
             let claimed = {
                 let mut store = self.inner.store.lock().await;
-                if store.harness_auth_held(&harness)? {
+                if super::auth_login::supports_login(&harness)
+                    && store.harness_auth_held(&harness)?
+                {
                     continue;
                 }
                 store.claim_harness_check(&harness, &version, &profile, now)?

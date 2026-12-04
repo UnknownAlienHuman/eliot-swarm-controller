@@ -177,7 +177,7 @@ Stall detection uses native-event and verified process-family CPU/IO progress un
 | `blocked` | агент: swarm blocked \<тип> | running |
 | `dep_cancelled` | task controller: зависимость cancelled | ready, held |
 | `provider_hold` | supervisor: подтверждён применимый Hold route/Account | claimed, running |
-| `route_wait` | task controller: local refusal of an unsent retained Start | running |
+| `route_wait` | task controller: local refusal of an unsent retained or adopted Start | claimed, running |
 | `route_qualified` | task controller: the retained route is current and admission permits Start | held |
 | `route_provider_wait` | task controller: an existing provider Hold applies after the route becomes current | held |
 | `runtime_died` | supervisor: runtime текущего executor Attempt умер, процессы вышли | claimed, running, checking |
@@ -221,6 +221,7 @@ Stall detection uses native-event and verified process-family CPU/IO progress un
 | ready | `claim` | mode = direct; все depends в done; область не пересекается с идущими; выбран применимый route без применимого Hold, а Account capacity допускает claim по [routing.md](routing.md); обратное давление в норме (определение — [task-controller.md](task-controller.md), «Ход работы»); нет прежнего executor Attempt этой Task со start sending/unknown; все прежние писатели той же Workspace подтверждённо остановлены либо изолированы в quarantine по [daemon.md](daemon.md) <!-- reducer: admitted --> | claimed | — (claim с этапа 3) | Одна Store-транзакция: Task → claimed; Attempt n = gen+1 → starting; Task.gen = n; branch и workflow\_rev; scoped launch intent в command outbox с новым op\_id. Worktree/profile preparation и запуск Runtime выполняются только после COMMIT. У cloud executor branch провайдера забирается в refs/swarm/cloud/\<task>-g\<n> (cloud-agents.md). |
 | claimed | `launch_ok` | The first business turn is observed on the current revision before the claim deadline <!-- reducer: first_running --> | running | — | Attempt → running; launch\_failures = 0 |
 | claimed | `launch_failed` | класс = route <!-- reducer: route_failure --> | held(provider) | — | prev = ready; Attempt follows the launch failure custody rows below; n использован; записать структурный Hold и Stop provider\_hold, launch\_failures не растёт; controller проверяет разрешённые fallback |
+| claimed | `launch_failed` | A local route check refused the unsent initial Start <!-- reducer: initial_route_refused_before_dispatch --> | ready | - | Close the absent Attempt and rerun current claim admission. |
 | claimed | `launch_failed` | Native authentication refused before start and process exit is proven <!-- reducer: auth_required --> | held(auth_required) | — | Close the failed start and record the authentication refusal. |
 | claimed | `launch_failed` | Original start is proven unsent and the claim Gate basis changed <!-- reducer: claim_gate_superseded --> | ready | — | Release the unspent reservation. Recheck claim under current admission before sending a new start. |
 | claimed | `launch_failed` | Original start is proven unsent and the replacement authority needs a fresh decision <!-- reducer: replacement_gate_superseded --> | held(gate:replace_executor) | — | Release the unspent reservation and keep the exact prior writer and replacement proposal for a new Gate. |
@@ -375,6 +376,8 @@ Stall detection uses native-event and verified process-family CPU/IO progress un
 | held | `unblocked` | held\_reason = blocked:\<тип>; тип != owner\_stop и secret\_scan | prev | — | ответ владельца доставляется агенту; до resume проверяет применимые Holds |
 | held | `dep_resolved` | held\_reason = dependency | ready | — | depends исправлены; если была правка — rev+1 |
 | held | `hold_lifted` | Provider wait with a resumable, spent Attempt <!-- reducer: provider_parked_attempt --> | running | — | Recheck all applicable Holds and resume the same Attempt on the frozen route. |
+| claimed | `route_wait` | Local refusal before sending an adopted Start <!-- reducer: adopted_start_refused_before_dispatch --> | held | - | Keep the adoption bound to the original Attempt and name the required route action. |
+| held | `route_qualified` | The same route is qualified for the unsent adoption <!-- reducer: adopted_route_current --> | claimed | - | Journal a fresh Start for the same adoption and refresh its claim deadline. |
 | held | `route_qualified` | The frozen route has a current qualification <!-- reducer: retained_route_current --> | running | — | Recheck admission and resume the same parked Attempt. |
 | held | `route_provider_wait` | The route is qualified and an existing provider Hold applies <!-- reducer: retained_route_current_and_provider_held --> | held(provider) | — | Attach its recorded provider Hold to the Task. |
 | held | `infra_fixed` | Infrastructure hold; fresh claim is required <!-- reducer: infra_ready --> | ready | — | Reset launch and auxiliary failures. Admit a fresh claim after custody settles and all current admission checks pass. |

@@ -2259,14 +2259,8 @@ impl Router {
         authorize_command(principal, &mut request)?;
         self.authorize_submission_scope(&mut request, principal)
             .await?;
-        let task_intake = request.verb == "launch"
-            && matches!(principal, Principal::Owner)
-            && request.args["task_intake"] == true;
-        if request.verb == "launch"
-            && let Some(args) = request.args.as_object_mut()
-        {
-            args.remove("task_intake");
-        }
+        let task_intake =
+            request.verb == "launch" && take_task_launch_intake(&mut request.args, principal);
         let replay_request = request.clone();
         match self
             .replay_command_submission(&mut request, principal, remote)
@@ -3970,10 +3964,8 @@ impl Router {
                 }
             };
             let deadline = std::time::Instant::now() + crate::adhoc::DISCOVERY_BUDGET;
-            let data_root = self.inner.data_root.clone();
             let mut snapshot = crate::adhoc::blocking_discovery(deadline, move || {
                 crate::adhoc::adhoc_snapshot(
-                    &data_root,
                     &harness,
                     model.as_deref(),
                     effort.as_deref(),
@@ -4580,7 +4572,7 @@ impl Router {
             )
             .await?;
         crate::adhoc::write_profile_command_snapshot(&mut profile, candidate)?;
-        crate::config::capture_observation_store_inputs(
+        crate::config::capture_native_store_inputs(
             &mut profile,
             self.inner.stand_store_root.as_deref(),
         )?;
@@ -7968,7 +7960,7 @@ async fn freeze_attach_profile(
         crate::adhoc::resolve_profile_command(profile_name, &harness, command).await?
     };
     crate::adhoc::write_profile_command_snapshot(&mut snapshot, candidate)?;
-    crate::config::capture_observation_store_inputs(&mut snapshot, stand_store_root)?;
+    crate::config::capture_native_store_inputs(&mut snapshot, stand_store_root)?;
     install_frozen_profile(request, &harness, snapshot, true)
 }
 
@@ -9202,6 +9194,13 @@ fn principal_name(principal: &Principal) -> String {
         Principal::Agent { id, generation } => format!("agent:{id}:{generation}"),
         Principal::Attempt(scope, _) => format!("attempt:{}:{}", scope.attempt_id, scope.rev),
     }
+}
+
+fn take_task_launch_intake(args: &mut Value, principal: &Principal) -> bool {
+    args.as_object_mut()
+        .and_then(|args| args.remove("task_intake"))
+        .is_some_and(|flag| flag == Value::Bool(true))
+        && matches!(principal, Principal::Owner)
 }
 
 fn task_launch_submit_result(receipt: eliot_core::api::TaskMutationResponse) -> Value {

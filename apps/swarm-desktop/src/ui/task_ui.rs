@@ -1090,6 +1090,28 @@ fn task_usage_panel(usage: &eliot_core::api::TaskUsageView) -> KeyedView {
                 page_ui::quiet("Usage settlement is unresolved."),
             ));
         }
+        if let Some(totals) = &attempt.totals {
+            let scope = if totals.recent_only {
+                "Recent turn costs"
+            } else {
+                "Retained turn costs"
+            };
+            let mut costs = Vec::new();
+            if let Some(usd) = totals.billed_usd {
+                costs.push(format!("Billed USD {usd:.8}"));
+            }
+            if let Some(usd) = totals.estimated_usd {
+                costs.push(format!("Estimated USD {usd:.8}"));
+            }
+            if !totals.usd_complete {
+                costs.push("Total USD unknown".into());
+            }
+            lines.push(kv(
+                &format!("costs-{}", attempt.attempt_id),
+                scope,
+                &costs.join(" · "),
+            ));
+        }
         if attempt.turns.is_empty() {
             lines.push(KeyedView::new(
                 format!("no-turns-{}", attempt.attempt_id),
