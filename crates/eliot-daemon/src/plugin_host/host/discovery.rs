@@ -165,7 +165,7 @@ impl PluginHost {
         if let Some(executable) = &target.executable {
             profile["cmd"] = json!(executable.path);
         }
-        crate::config::capture_observation_store_inputs(
+        crate::config::capture_native_store_inputs(
             &mut profile,
             self.state.stand_store_root.as_deref(),
         )?;

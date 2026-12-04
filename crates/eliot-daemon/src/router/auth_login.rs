@@ -173,6 +173,9 @@ impl Router {
     }
 
     pub(super) fn harness_auth_applies(&self, harness: &str, snapshot: &Value) -> bool {
+        if !supports_login(harness) {
+            return false;
+        }
         let Ok(environment) = super::build_process_environment(snapshot) else {
             // Invalid frozen environment is a launch error, not a native login request.
             return false;
@@ -291,7 +294,7 @@ impl Router {
 
     pub(super) async fn note_harness_auth_required(&self, harness: &str, code: Option<&str>) {
         if code != Some("auth_required")
-            || !SUPPORTED_HARNESSES.contains(&harness)
+            || !supports_login(harness)
             || self.inner.mode.load(Ordering::SeqCst) != MODE_OPEN
         {
             return;
@@ -300,7 +303,7 @@ impl Router {
             harness,
             None,
             false,
-            supports_login(harness),
+            true,
             now_ms(),
         );
         match result {

@@ -132,13 +132,7 @@ impl PluginHost {
         observation: Option<&Agent>,
         purpose: ReaderPurpose,
     ) -> ReaderOpen {
-        let verify_policy = match purpose {
-            ReaderPurpose::Observation | ReaderPurpose::ExternalDiscovery => {
-                crate::config::verify_stand_observation_store
-            }
-            ReaderPurpose::Metadata => crate::config::verify_stand_native_route,
-        };
-        if let Err(error) = verify_policy(
+        if let Err(error) = crate::config::verify_stand_native_route(
             self.state.stand_store_root.as_deref(),
             harness,
             profile,

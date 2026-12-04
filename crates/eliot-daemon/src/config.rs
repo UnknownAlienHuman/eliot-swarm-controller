@@ -303,19 +303,6 @@ pub(crate) fn stand_store_root(data_root: &Path) -> core::Result<Option<PathBuf>
     }
 }
 
-fn require_stand_proxy(
-    profile: &Value,
-    native: core::api::harness::FrozenStoreEnvironment,
-) -> core::Result<()> {
-    if !profile["route_binding"].is_object() {
-        return Err(core::Error::new(
-            native.direct_login_refusal.0.clone(),
-            native.direct_login_refusal.1,
-        ));
-    }
-    Ok(())
-}
-
 /// Compare the actual environment and any retained native store before the plugin
 /// starts. A retained binding can repin the home after environment setup.
 pub(crate) fn verify_stand_native_route(
@@ -324,35 +311,11 @@ pub(crate) fn verify_stand_native_route(
     profile: &Value,
     environment: Option<&JsonMap<String, Value>>,
 ) -> core::Result<()> {
-    verify_stand_native_store(stand_home, harness, profile, environment, true)
-}
-
-/// Metadata observation never starts a turn. It still must use the verified
-/// private home and retained binding, even when no inference route is present.
-pub(crate) fn verify_stand_observation_store(
-    stand_home: Option<&Path>,
-    harness: &str,
-    profile: &Value,
-    environment: Option<&JsonMap<String, Value>>,
-) -> core::Result<()> {
-    verify_stand_native_store(stand_home, harness, profile, environment, false)
-}
-
-fn verify_stand_native_store(
-    stand_home: Option<&Path>,
-    harness: &str,
-    profile: &Value,
-    environment: Option<&JsonMap<String, Value>>,
-    require_proxy: bool,
-) -> core::Result<()> {
     let Some((root, native)) =
         stand_home.zip(core::api::HarnessCapabilities::of(harness).frozen_store_environment)
     else {
         return Ok(());
     };
-    if require_proxy {
-        require_stand_proxy(profile, native)?;
-    }
     let home =
         canonical_stand_native_home(&root.join(native.private_directory), native.display_name)?;
     match std::fs::symlink_metadata(home.join(native.guard_file)) {
@@ -406,28 +369,9 @@ pub(crate) fn capture_native_store_inputs(
     profile: &mut Value,
     stand_home: Option<&Path>,
 ) -> core::Result<()> {
-    capture_store_inputs(profile, stand_home, true)
-}
-
-/// Capture selectors for an owner discovery or observe-only attach.
-pub(crate) fn capture_observation_store_inputs(
-    profile: &mut Value,
-    stand_home: Option<&Path>,
-) -> core::Result<()> {
-    capture_store_inputs(profile, stand_home, false)
-}
-
-fn capture_store_inputs(
-    profile: &mut Value,
-    stand_home: Option<&Path>,
-    require_proxy: bool,
-) -> core::Result<()> {
     let capabilities =
         core::api::HarnessCapabilities::of(profile["harness"].as_str().unwrap_or_default());
     let home = if let Some((root, native)) = stand_home.zip(capabilities.frozen_store_environment) {
-        if require_proxy {
-            require_stand_proxy(profile, native)?;
-        }
         let home = root.join(native.private_directory);
         if let Err(error) = std::fs::create_dir(&home)
             && error.kind() != std::io::ErrorKind::AlreadyExists
@@ -437,31 +381,35 @@ fn capture_store_inputs(
                 format!("create stand {} home: {error}", native.display_name),
             ));
         }
-        let names = profile["pass_env"].as_array_mut().ok_or_else(|| {
-            core::Error::new(
-                ErrorCode::Invalid,
-                "resolved profile pass_env must be an array",
-            )
-        })?;
-        for &selector in native.selectors {
-            if admitted_selector(names, selector).is_none() {
-                names.push(Value::from(selector));
-            }
-        }
         Some(canonical_stand_native_home(&home, native.display_name)?)
     } else {
         None
     };
 
-    let names = profile
-        .get("pass_env")
-        .and_then(Value::as_array)
-        .ok_or_else(|| {
-            core::Error::new(
-                ErrorCode::Invalid,
-                "resolved profile pass_env must be an array",
-            )
-        })?;
+    let names = profile["pass_env"].as_array_mut().ok_or_else(|| {
+        core::Error::new(
+            ErrorCode::Invalid,
+            "resolved profile pass_env must be an array",
+        )
+    })?;
+    if let Some(native) = capabilities.frozen_store_environment {
+        for &selector in native.selectors {
+            if (home.is_some() || std::env::var_os(selector).is_some())
+                && admitted_selector(names, selector).is_none()
+            {
+                names.push(Value::from(selector));
+            }
+        }
+    }
+    if let Some(directory) = capabilities.profile.environment.credential_directory
+        && std::env::var_os(directory).is_some()
+        && admitted_selector(names, directory).is_none()
+    {
+        names.push(Value::from(directory));
+    }
+    let names = profile["pass_env"]
+        .as_array()
+        .expect("native store capture preserves the validated environment allowlist");
     let mut values = serde_json::Map::new();
     for selector in frozen_store_selectors() {
         let selected = home

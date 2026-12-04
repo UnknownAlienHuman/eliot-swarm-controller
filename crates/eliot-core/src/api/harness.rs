@@ -311,16 +311,6 @@ pub struct ModelReaderOptions {
     pub interruption_code: Option<&'static ErrorCode>,
 }
 
-/// Local metadata that changes when an adapter's effective login changes.
-#[derive(Clone, Copy, Debug)]
-pub enum ModelLoginSource {
-    Files {
-        root_env: &'static str,
-        default_root: &'static str,
-        files: &'static [&'static str],
-    },
-}
-
 /// Environment vocabulary contributed by an adapter. Stable selector names
 /// are retained in snapshots and in the opaque route identity.
 #[derive(Clone, Copy, Debug, Default)]
@@ -349,7 +339,6 @@ pub struct FrozenStoreEnvironment {
     pub account_identity_keys: &'static [(&'static str, &'static str)],
     pub private_directory: &'static str,
     pub guard_file: &'static str,
-    pub direct_login_refusal: (&'static ErrorCode, &'static str),
     pub binding_refusal: &'static str,
 }
 
@@ -576,7 +565,6 @@ pub struct HarnessCapabilities {
     pub catalogue_provider: CatalogueProvider,
     pub model_catalogue_presentation: Option<ModelCataloguePresentation>,
     pub model_reader: ModelReaderOptions,
-    pub model_login_source: Option<ModelLoginSource>,
     /// Refuses native-login operations when the frozen route is external or ambiguous.
     pub external_route: Option<QuotaRouteRefusal>,
     /// Clears only retired text-only quota holds without a reset.

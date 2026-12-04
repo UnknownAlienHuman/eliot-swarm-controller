@@ -89,6 +89,8 @@ cleanup boundary using the requested permissions and approval policy.
 
 Use an existing authenticated `CODEX_HOME` and a disposable existing workspace.
 No proxy, native Goal, subagent, worktree creation or transcript handoff is needed yet.
+Codex owns sign-in through its native CLI; Swarm neither probes login status nor
+reads or copies Codex credential files.
 
 1. Spawn `codex app-server --listen stdio://` inside Agent custody and start its reader.
    The Windows plugin and app-server use redirected stdin, stdout, and stderr.
