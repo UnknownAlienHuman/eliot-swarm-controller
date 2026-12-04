@@ -6,7 +6,9 @@ use eliot_core::api::harness::{
     NativeRoute, ProfileCapabilities, ProfileFieldDeclaration, RetainedQuotaReadback,
 };
 use eliot_core::api::native_profile::{COMMON_EFFORTS, NativeSubagentsPolicy};
-use eliot_core::api::{ConfigureSessionMode, HarnessCapabilities, OwnerRulesDeliveryMethod};
+use eliot_core::api::{
+    ConfigureSessionMode, HarnessCapabilities, OwnerRulesDeliveryMethod, TaskRouteCapability,
+};
 use eliot_core::{InjectPoint, McpPolicy};
 use eliot_plugin::capabilities::{adhoc_launch, quota_readback, sandbox_permissions};
 use serde_json::Value;
@@ -41,6 +43,15 @@ pub(crate) fn route_refusal(profile: &Value, environment: &Value) -> Option<&'st
 
 pub fn declaration() -> HarnessCapabilities {
     HarnessCapabilities {
+        task_route_minimum: Some([1, 4, 25]),
+        task_route_capabilities: &[
+            TaskRouteCapability::StartWithExplicitEnvironment,
+            TaskRouteCapability::StructuredTurnCompletion,
+            TaskRouteCapability::Stop,
+            TaskRouteCapability::ReadSessionById,
+            TaskRouteCapability::ResumeSessionById,
+        ],
+        release_build_suffix: Some(is_release_build_suffix),
         catalogue_provider: eliot_core::api::harness::CatalogueProvider::Fixed("meta"),
         instruction_inventory: crate::instructions::INSTRUCTION_INVENTORY,
         model_login_source: Some(eliot_core::api::harness::ModelLoginSource::Files {
@@ -165,6 +176,18 @@ pub fn declaration() -> HarnessCapabilities {
         windows_detached_stdio: true,
         ..HarnessCapabilities::default()
     }
+}
+
+fn is_release_build_suffix(suffix: &str) -> bool {
+    // The native executable reports released builds as, for example, 1.4.25-R9361.1.
+    suffix
+        .strip_prefix('r')
+        .and_then(|suffix| suffix.split_once('.'))
+        .is_some_and(|(build, revision)| {
+            [build, revision]
+                .into_iter()
+                .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))
+        })
 }
 
 #[cfg(windows)]

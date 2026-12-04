@@ -6,7 +6,7 @@
 
 **Вход/выход.** Общий контракт [README.md](README.md): describe, start, send, cancel, status и events.put. MSP принимает JSON-RPC-команды; event stream сообщает terminal turn outcomes. Runtime kind = local.
 
-**Статус проверки.** Схемы Muse Code 1.4.0/1.4.20 сопоставлены; live stdio probe 1.4.20 отказал до session/start из-за пустого model catalog, успешный live запуск не подтверждён.
+**Статус проверки.** На Windows 03.12.2026 Muse Code `1.4.25-R9361.1` выдал `rawLog` и сообщил `accountLogin`. При явном выборе `muse-spark-1.3-contributor` модель найдена в `bundledCatalog`. Запрос каталога к Meta завершился транспортной ошибкой. Закрытие пункта Stage 12 требует живой проверки Task Attempt, обычного Agent, остановки, принятия Runtime после падения демона, возобновления сохранённой сессии и потерянного ответа.
 
 ## Схема и операции
 
@@ -43,6 +43,8 @@
 
 Live stdio probe на Muse Code 1.4.20-R8619.1 вернул пустой bundledCatalog; exact-model lookup отказал до session/start. Результат — безопасный отказ, но успешный live launch/resume/turn на этой версии не подтверждён. Пара @muse-code/sdk и версия Muse Code из прежней заметки не является целевой зависимостью: этот адаптер реализует MSP поверх JSON-RPC и не копирует SDK код.
 
+Task route doctor использует минимум `1.4.25` и связывает решение с выбранным исполняемым файлом и принятой ревизией `ProcessProfile`. Сравнение принимает суффикс выпуска Muse `-R<build>.<revision>` на пороге версии и сохраняет полный номер сборки при сверке.
+
 ## Приёмка
 
 - Doctor фиксирует версию, schema fingerprint, модель/провайдера и capability set; unknown required schema/change блокирует route.
@@ -55,4 +57,4 @@ Live stdio probe на Muse Code 1.4.20-R8619.1 вернул пустой bundled
 
 **Этап.** [Этап 12: вторая волна и эксплуатация](../../backlog.md#этап-12-вторая-волна-и-эксплуатация).
 
-**Донор:** сверить существующий MSP host, native DTOs, session start/resume preflight, view event handling, provider error mapping и stored output readback: plugins/muse/src/{host.rs,native/types.rs,native/client.rs,native/requests.rs,events/}; целевой контракт закрепляет wire guarantees, но не эти текущие module names.
+**Донор:** сверить MSP host, native DTOs, session start/resume preflight, view event handling, provider error mapping и stored output readback в plugins/muse/src/{host.rs,native/types.rs,native/client.rs,native/requests.rs,events/}, порог Muse в plugins/muse/src/capabilities.rs, сравнение версий в crates/eliot-daemon/src/harness_capabilities.rs и решение doctor в crates/eliot-daemon/src/router/catalog.rs.

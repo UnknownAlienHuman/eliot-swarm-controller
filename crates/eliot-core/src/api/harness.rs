@@ -520,6 +520,8 @@ pub struct HarnessCapabilities {
     pub native_route: NativeRoute,
     pub task_route_minimum: Option<[u64; 3]>,
     pub task_route_capabilities: &'static [super::TaskRouteCapability],
+    /// Recognize a stable vendor build suffix after the dash in a normalized version.
+    pub release_build_suffix: Option<fn(&str) -> bool>,
     pub launch_capabilities: Option<super::HarnessLaunchCapabilities>,
     pub task_hook_surface: Option<(&'static str, super::TaskHookSurface)>,
     pub native_auth: Option<NativeAuthCapability>,
