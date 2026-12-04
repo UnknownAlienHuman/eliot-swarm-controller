@@ -32,8 +32,8 @@ use eliot_core::{
         RouteExecutableIdentity, RouteQualificationBinding, RouteQualificationStatus,
         TaskCancelRequest, TaskDefinition, TaskEditRequest, TaskGateDecisionRequest,
         TaskGateSubject, TaskGateView, TaskManagerStartRequest, TaskManagerStartResponse, TaskMode,
-        TaskMutationResponse, TaskPlanChild, TaskPlanRequest, TaskPlanResponse, TaskPlanStatus,
-        TaskStatus, WorkflowDefinition,
+        TaskMutationResponse, TaskPlanChild, TaskPlanRequest, TaskPlanResponse, TaskPlanSection,
+        TaskPlanStatus, TaskStatus, WorkflowDefinition,
     },
     reduce_task_execution,
 };
@@ -7062,9 +7062,18 @@ impl Store {
                         "Task plan receipt belongs to another credential",
                     ));
                 }
+                let event = insert_daemon_event(
+                    tx,
+                    now,
+                    "task.plan_replayed",
+                    "task",
+                    None,
+                    None,
+                    json!({"task_id":scope.task,"receipt":previous.receipt}),
+                )?;
                 return Ok(Change {
                     value: previous.receipt,
-                    events: Vec::new(),
+                    events: vec![event],
                 });
             }
             if Self::task_credential_scope_on(tx, credential_digest)? != *scope {
@@ -7093,6 +7102,82 @@ impl Store {
                 events,
             })
         })
+    }
+
+    /// Read retained plan replies without exposing the proposal body or its credential binding.
+    pub fn task_plan_receipts(&self, task_id: &str, section: TaskPlanSection<'_>) -> Result<Value> {
+        const PAGE: usize = 32;
+        const QUERY_LIMIT: i64 = PAGE as i64 + 1;
+        self.ensure_committed_reads()?;
+        match section {
+            TaskPlanSection::Proposals { after } => {
+                let mut query = db!(self.connection.prepare_cached(
+                    "SELECT id, json_extract(receipt,'$.receipt') FROM task_admissions
+                     WHERE method='task.plan' AND task_id=?1 AND id>?2 ORDER BY id LIMIT ?3"
+                ));
+                let rows = db!(query.query_map(
+                    params![task_id, after.unwrap_or(""), QUERY_LIMIT],
+                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                ));
+                let mut proposals = Vec::new();
+                let mut last_id = None;
+                for row in rows {
+                    let (id, raw) = db!(row);
+                    if proposals.len() == PAGE {
+                        return Ok(json!({"proposals":proposals,"next_after":last_id}));
+                    }
+                    proposals.push(decode_task_plan_reply(&raw, &id)?);
+                    last_id = Some(id);
+                }
+                Ok(json!({"proposals":proposals,"next_after":null}))
+            }
+            TaskPlanSection::Proposal { id, after } => {
+                let proposal: Option<(String, i64)> =
+                    db!(self.connection.query_row(
+                    "SELECT json_extract(receipt,'$.receipt'), created_at FROM task_admissions
+                     WHERE id=?1 AND method='task.plan' AND task_id=?2",
+                    params![id, task_id], |row| Ok((row.get(0)?, row.get(1)?)),
+                ).optional());
+                let (raw, created_at) = proposal.ok_or_else(|| {
+                    Error::new(ErrorCode::NotFound, "Task plan proposal not found")
+                })?;
+                let current = decode_task_plan_reply(&raw, id)?;
+                let initial = accepted_task_plan_reply(id);
+                let mut query = db!(self.connection.prepare_cached(
+                    "SELECT seq,ts,json_extract(data,'$.receipt') FROM events
+                     WHERE kind='task.plan_replayed' AND seq>?1
+                       AND json_extract(data,'$.task_id')=?2
+                       AND json_extract(data,'$.receipt.plan_pending_id')=?3
+                     ORDER BY seq LIMIT ?4"
+                ));
+                let rows = db!(query.query_map(
+                    params![after, task_id, id, QUERY_LIMIT],
+                    |row| Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, String>(2)?
+                    ))
+                ));
+                let mut replays = Vec::new();
+                let mut last_seq = None;
+                let mut next_after = None;
+                for row in rows {
+                    let (seq, at_ms, raw) = db!(row);
+                    if replays.len() == PAGE {
+                        next_after = last_seq;
+                        break;
+                    }
+                    replays.push(
+                        json!({"seq":seq,"at_ms":at_ms,"receipt":decode_task_plan_reply(&raw,id)?}),
+                    );
+                    last_seq = Some(seq);
+                }
+                Ok(json!({
+                    "proposal_id":id, "created_at_ms":created_at,
+                    "initial":initial, "current":current, "replays":replays, "next_after":next_after
+                }))
+            }
+        }
     }
 
     pub fn cancel_task(
@@ -8138,6 +8223,32 @@ enum AnalysisSplitApproval {
     Owner(String),
 }
 
+fn decode_task_plan_reply(raw: &str, id: &str) -> Result<TaskPlanResponse> {
+    let reply: TaskPlanResponse = serde_json::from_str(raw).map_err(|_| {
+        Error::new(
+            ErrorCode::SourceIntegrity,
+            "Stored Task plan reply is invalid",
+        )
+    })?;
+    if reply.plan_pending_id != id {
+        return Err(Error::new(
+            ErrorCode::SourceIntegrity,
+            "Stored Task plan reply refers to another proposal",
+        ));
+    }
+    Ok(reply)
+}
+
+fn accepted_task_plan_reply(id: &str) -> TaskPlanResponse {
+    TaskPlanResponse {
+        status: TaskPlanStatus::AcceptedPending,
+        plan_pending_id: id.to_owned(),
+        rev: None,
+        child_ids: Vec::new(),
+        reason: None,
+    }
+}
+
 fn admit_task_plan_tx(
     tx: &Transaction<'_>,
     request: &TaskPlanRequest,
@@ -8155,13 +8266,7 @@ fn admit_task_plan_tx(
     validate_id_age(&request.id, now)?;
     validate_task_plan_children(tx, request)?;
     super::tasks::write_task_plan_pending_tx(tx, request, analysis.is_some())?;
-    let receipt = TaskPlanResponse {
-        status: TaskPlanStatus::AcceptedPending,
-        plan_pending_id: request.id.clone(),
-        rev: None,
-        child_ids: Vec::new(),
-        reason: None,
-    };
+    let receipt = accepted_task_plan_reply(&request.id);
     let payload = serde_json::to_value(request)
         .map_err(|_| Error::new(ErrorCode::Internal, "Task plan could not be encoded"))?;
     super::tasks::insert_task_admission_tx(
