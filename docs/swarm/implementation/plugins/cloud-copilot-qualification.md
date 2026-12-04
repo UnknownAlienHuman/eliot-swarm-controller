@@ -6,7 +6,7 @@ Copilot creates a new `copilot/*` branch and opens its PR against `main`. Swarm 
 
 ## 1. Verify the registered Project and repository policy
 
-Run the readbacks from the Owner's PowerShell. Use the running production daemon only to identify the existing Project and its approved configuration.
+Run the readbacks from the Owner's PowerShell 7 console. Use the running production daemon only to identify the existing Project and its approved configuration.
 
 ```powershell
 $repo = 'UnknownAlienHuman/eliot-swarm-controller'
@@ -168,6 +168,19 @@ Use a separate Owner console to follow committed events. Reopen it after restart
 & $swarm --data-dir $stand --json watch --after 0
 ```
 
+Record the provider task IDs before the first create so the Owner can independently check all tasks added during this run.
+
+```powershell
+function Get-QualificationProviderTaskIds {
+    foreach ($archived in @('false', 'true')) {
+        $ids = gh api -H $api --paginate "agents/repos/$repo/tasks?per_page=25&is_archived=$archived" --jq '.tasks[].id'
+        if ($LASTEXITCODE -ne 0) { throw 'Could not list the provider tasks' }
+        $ids
+    }
+}
+$providerTasksBefore = @(Get-QualificationProviderTaskIds | Sort-Object -Unique -CaseSensitive)
+```
+
 ```powershell
 $definition = @{
   project_id = $projectId
@@ -194,22 +207,38 @@ Wait for the first scoped `task.remote_observed` with `provider_state=create_rep
 
 ```powershell
 & $swarm --data-dir $stand daemon stop
-$daemon.WaitForExit(30000)
+if ($LASTEXITCODE -ne 0 -or !$daemon.WaitForExit(30000)) { throw 'The original stand daemon did not exit' }
 $daemon = Start-QualificationDaemon $false
 & $swarm --data-dir $stand --json task get --task-id $task --section detail
-foreach ($archived in @('false', 'true')) {
-    gh api -H $api --paginate "agents/repos/$repo/tasks?per_page=25&is_archived=$archived" --jq '.tasks[] | {id,state,session_count,archived_at}'
-}
 ```
 
-Record task ID, revision, generation, Attempt ID, start op ID, and the exact full LaunchMarker `swarm:<task>:r<rev>:g<gen>:executor:<attempt_id>`. Record the single matching provider task and session, the prior unknown and new cursor, and whether a restart actually separated the observations. Read task details by the recovered provider ID, selecting only the marker line and public-state fields:
+Record task ID, revision, generation, Attempt ID, start op ID, and the exact full LaunchMarker `swarm:<task>:r<rev>:g<gen>:executor:<attempt_id>`. Record the prior unknown and new cursor and whether a restart actually separated the observations. Check the first prompt line of every new provider session and compare the one exact match to the recovered binding.
 
 ```powershell
-$providerTask = 'REPLACE_WITH_RECOVERED_PROVIDER_TASK_ID'
-gh api -H $api "agents/repos/$repo/tasks/$providerTask" --jq '{id,state,session_count,sessions:[.sessions[] | {id,state,updated_at,head_ref,base_ref,marker:(.prompt|split("\n")[0])}]}'
+$marker = Read-Host 'Full LaunchMarker from the original start'
+$providerTask = Read-Host 'Recovered provider task ID'
+$providerSession = Read-Host 'Recovered provider session ID'
+$providerTasksAfter = @(Get-QualificationProviderTaskIds | Sort-Object -Unique -CaseSensitive)
+$matchesForMarker = @(foreach ($id in $providerTasksAfter) {
+    if ($providerTasksBefore -ccontains $id) { continue }
+    $receiptJson = gh api -H $api "agents/repos/$repo/tasks/$id" --jq '{id,state,session_count,sessions:[.sessions[] | {id,state,updated_at,head_ref,base_ref,marker:(.prompt|split("\n")[0]|rtrimstr("\r"))}]}'
+    if ($LASTEXITCODE -ne 0) { throw 'Could not read an added provider task' }
+    $receipt = $receiptJson | ConvertFrom-Json
+    if (@($receipt.sessions).Count -ne $receipt.session_count) { throw 'Provider session readback is incomplete' }
+    foreach ($session in $receipt.sessions) {
+        if ($session.marker -ceq $marker) {
+            [pscustomobject]@{ task_id = $receipt.id; state = $receipt.state; session = $session }
+        }
+    }
+})
+if ($matchesForMarker.Count -ne 1 -or $matchesForMarker[0].task_id -cne $providerTask -or
+    $matchesForMarker[0].session.id -cne $providerSession) {
+    throw 'The exact LaunchMarker did not identify one session with the recovered binding'
+}
+$matchesForMarker | ConvertTo-Json -Depth 5
 ```
 
-Correlate the single committed start intent with one exact marker match across the complete bounded search. Capture provider 403/404 or incomplete results as such. A missing receipt requires readback of the original start.
+Capture the single committed start intent and its matching provider receipt. Record provider 403/404 or incomplete results as such. A missing receipt requires readback of the original start.
 
 ## 5. Verify the imported Candidate and publish
 
@@ -235,7 +264,9 @@ gh api -H $api "repos/$repo/pulls/$providerPr" --jq '{number,state,merged,head:{
 If the normal production workflow requires Owner approval, approve only the printed merge Gate for this Candidate at its current revision. For an automatic Gate, capture the admission receipt and let the integrator publish under the copied production policy.
 
 ```powershell
-& $swarm --data-dir $stand --json task gate-decide --task-id $task --expected-rev $detail.task.rev --gate-id YOUR_MERGE_GATE_ID
+$mergeGate = Read-Host 'Current merge Gate ID for the verified Candidate'
+$current = & $swarm --data-dir $stand --json task get --task-id $task --section detail | ConvertFrom-Json
+& $swarm --data-dir $stand --json task gate-decide --task-id $task --expected-rev $current.task.rev --gate-id $mergeGate
 & $swarm --data-dir $stand --json task get --task-id $task --section detail
 gh api -H $api "repos/$repo/git/ref/heads/main" --jq .object.sha
 ```
@@ -263,8 +294,13 @@ $definition | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $cancelFile -En
 $cancelTask = & $swarm --data-dir $stand --json task create --project $projectId --definition $cancelFile | ConvertFrom-Json
 $cancelTaskId = $cancelTask.task_id
 & $swarm --data-dir $stand --json task get --task-id $cancelTaskId --section detail
-# Run after an active provider receipt, use the Task's current revision.
-& $swarm --data-dir $stand --json task cancel --task-id $cancelTaskId --expected-rev $cancelTask.rev --reason 'Qualification of unsupported remote cancel'
+```
+
+Run the cancellation after the active provider receipt arrives.
+
+```powershell
+$current = & $swarm --data-dir $stand --json task get --task-id $cancelTaskId --section detail | ConvertFrom-Json
+& $swarm --data-dir $stand --json task cancel --task-id $cancelTaskId --expected-rev $current.task.rev --reason 'Qualification of unsupported remote cancel'
 & $swarm --data-dir $stand --json task get --task-id $cancelTaskId --section detail
 ```
 
