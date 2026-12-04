@@ -5,9 +5,13 @@
 
 mod data_acl;
 mod prepared_console;
+mod update_process;
 
 use eliot_core::ErrorCode;
 pub use prepared_console::{LoginConsole, PreparedConsole, prepare_console};
+pub use update_process::{
+    UpdateDaemonProcess, preflight_update_daemon_executable, start_update_daemon_executable,
+};
 
 pub use data_acl::{
     acl_repair_failed, check_acl_write_access, data_dir_acl_report, inspect_current_user_acl,

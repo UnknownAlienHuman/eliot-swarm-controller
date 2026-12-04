@@ -460,7 +460,7 @@ pub use task_integration::{
     IntegrationOutcome, IntegrationPhase, IntegrationRebuildInput, TaskCleanupEffect,
     TaskCleanupStep, TaskExternalCiProbe, TaskExternalCiWork, TaskForgeIntent, TaskForgeOutcome,
     TaskIntegrationStep, TaskPrIntent, TaskPrReceipt, TaskPublicationCandidate,
-    TaskPublicationText, TaskPushAdmission, TaskPushTarget,
+    TaskPublicationText, TaskPublicationWork, TaskPushAdmission, TaskPushTarget,
 };
 pub use tasks::{TaskAggregateReview, TaskExport, TaskExportNotice};
 mod work_truth;
@@ -6114,6 +6114,36 @@ fn digest_id_bound(connection: &Connection, id: &str) -> Result<bool> {
             |row| row.get(0),
         )
         .map_err(sql_error!())
+}
+
+fn read_cleanup_receipt<T: DeserializeOwned>(json: &str) -> Result<T> {
+    serde_json::from_str(json)
+        .map_err(|_| Error::new(ErrorCode::SourceIntegrity, "invalid cleanup receipt"))
+}
+
+fn replay_cleanup_write<T: DeserializeOwned>(
+    conn: &Connection,
+    principal: &str,
+    id: &str,
+    method: &str,
+    digest: &[u8],
+) -> Result<Option<T>> {
+    if let Some((p, m, d, result)) = write_binding(conn, id)? {
+        if p != principal || m != method || d != digest {
+            return Err(Error::new(
+                ErrorCode::IdConflict,
+                "cleanup write id has another binding",
+            ));
+        }
+        return read_cleanup_receipt(&result).map(Some);
+    }
+    if command_binding(conn, id)?.is_some() || digest_id_bound(conn, id)? {
+        return Err(Error::new(
+            ErrorCode::IdConflict,
+            "cleanup id is already in use",
+        ));
+    }
+    Ok(None)
 }
 
 /// Shared digest-ID reservation: no public write path may bind a fresh

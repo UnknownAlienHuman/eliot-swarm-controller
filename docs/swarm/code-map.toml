@@ -725,6 +725,15 @@ why = "Desktop owns the console and the native login remains in the owner sessio
 src = "checked"
 
 [[entry]]
+path = "crates/eliot-client/src/platform/windows/update_process.rs"
+fate = "keep"
+stage = 6
+target = "operations.md"
+take = "Verify Windows Job independence and capture startup stderr for update and rollback daemon processes"
+why = "The updater owns the exact replacement process before it can open the Store"
+src = "checked"
+
+[[entry]]
 path = "crates/eliot-core/src/"
 fate = "keep"
 stage = 0

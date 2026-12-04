@@ -818,7 +818,7 @@ fn recover_runtime_restore_inner(root: &Path, marker: &Path, store: &Store) -> R
                 "Legacy Task source has no ordered restore receipt",
             ))
         } else if let Some(last_part) = last_part {
-            retention::verify_restored_retirement(&plugins, &name, last_part, &id, &manifest)
+            retention::verify_restored_retirement(&plugins, &name, last_part, &id, &manifest, store)
                 .and_then(|retired| {
                     if retired {
                         return Ok(());
@@ -826,7 +826,6 @@ fn recover_runtime_restore_inner(root: &Path, marker: &Path, store: &Store) -> R
                     recover_runtime_journal(
                         &plugins.join(&name),
                         last_part,
-                        &sources,
                         manifest.event_high_water,
                         store,
                     )
@@ -862,11 +861,12 @@ fn recover_runtime_restore_inner(root: &Path, marker: &Path, store: &Store) -> R
 fn recover_runtime_journal(
     path: &Path,
     last_part: u64,
-    sources: &[RuntimeSourceWatermark],
     high_water: i64,
     store: &Store,
 ) -> Result<()> {
+    let retention_floor = store.retention_watermark()?;
     let mut start = None;
+    let mut closed = false;
     let mut identity = String::new();
     Journal::reconcile_restore(
         path,
@@ -880,11 +880,13 @@ fn recover_runtime_journal(
                         "journal filename differs from its binding ({identity})"
                     )));
                 }
-                start = prove_runtime_start(store, binding, &identity)?;
+                (start, closed) = restore_runtime_binding(store, binding, &identity)?;
                 Ok(None)
             }
             RestoreRecord::Command(command) => {
-                if !prove_runtime_command(store, binding, start.as_ref(), command, false)? {
+                if !closed
+                    && !prove_runtime_command(store, binding, start.as_ref(), command, false)?
+                {
                     return Err(restore_gap(format!(
                         "backup cannot prove original dispatch of {} ({identity}, operation {})",
                         command.method, command.op_id,
@@ -899,21 +901,93 @@ fn recover_runtime_journal(
                         "backup cannot prove source {source} batch {batch_id} at its original Store position ({identity})"
                     ))
                 };
-                let bound = has_runtime_watermark(sources, binding, source);
-                if !bound || range.is_some_and(|(_, last)| last > high_water) {
+                if range.is_some_and(|(_, last)| last > high_water) {
                     return Err(missing_receipt());
                 }
-                let ack = runtime_source_ack(store, start.as_ref(), batch)?
-                    .filter(|ack| {
-                        ack.last_seq <= high_water
-                            && range
-                                .is_none_or(|expected| expected == (ack.first_seq, ack.last_seq))
-                    })
-                    .ok_or_else(missing_receipt)?;
-                Ok(Some(ack))
+                if closed {
+                    // The backup already revoked this publisher and settled
+                    // process custody. Leave any unacknowledged frame intact.
+                    return Ok(None);
+                }
+                if let Some(ack) = runtime_source_ack(store, start.as_ref(), batch)?.filter(|ack| {
+                    ack.last_seq <= high_water
+                        && range.is_none_or(|expected| expected == (ack.first_seq, ack.last_seq))
+                }) {
+                    return Ok(Some(ack));
+                }
+                if let Some((first, last)) = range
+                    && first > 0
+                    && last <= retention_floor
+                    && store
+                        .read_retained_events(first - 1, 1, Some(last))?
+                        .is_empty()
+                {
+                    // The journal ACK identifies the original Store span.
+                    // A zero-event ACK cannot prove the source cursor at backup.
+                    return Ok(None);
+                }
+                Err(missing_receipt())
             }
         },
     )
+}
+
+fn restore_runtime_binding(
+    store: &Store,
+    binding: &Binding,
+    identity: &str,
+) -> Result<(Option<eliot_core::CommandScope>, bool)> {
+    use eliot_core::{AttemptStatus, ExecutionScope, NativeWorkEvidence};
+    if let ExecutionScope::AgentGeneration {
+        agent_id,
+        generation,
+    } = &binding.scope
+        && binding.start_rev.is_none()
+    {
+        let ended = store.get_agent(agent_id)?.is_some_and(|agent| {
+            agent.generation > *generation
+                || (agent.generation == *generation && agent.state.is_terminal())
+        });
+        let closed = ended && store.has_retired_runtime_custody(agent_id, *generation)?;
+        let start = store.generation_start_command(agent_id, *generation)?;
+        if start
+            .as_ref()
+            .is_some_and(|start| agent_start_matches(start, binding))
+            || (closed && start.is_none())
+        {
+            return Ok((None, closed));
+        }
+        return Err(restore_gap(format!(
+            "backup is missing the original start binding ({identity})"
+        )));
+    }
+    let start = prove_runtime_start(store, binding, identity)?;
+    let Some(intent) = start
+        .as_ref()
+        .map(|scope| store.task_runtime_intent(scope))
+        .transpose()?
+        .flatten()
+    else {
+        return Ok((start, false));
+    };
+    let closed = match intent.attempt.status {
+        AttemptStatus::Lost => intent.attempt.native_work == NativeWorkEvidence::ConfirmedAbsent,
+        AttemptStatus::Parked | AttemptStatus::Stopped => {
+            intent
+                .workspace
+                .is_some_and(|workspace| match workspace.stop_proof {
+                    Some(eliot_store::TaskStopProof::ProcessExited { identity, .. }) => {
+                        intent.process_identity.as_ref() == Some(&identity)
+                    }
+                    Some(eliot_store::TaskStopProof::ConfirmedAbsent { .. }) => {
+                        intent.attempt.native_work == NativeWorkEvidence::ConfirmedAbsent
+                    }
+                    None => false,
+                })
+        }
+        _ => false,
+    };
+    Ok((start, closed))
 }
 
 fn has_runtime_watermark(
@@ -993,13 +1067,7 @@ fn prove_runtime_start(
         ) => {
             if store
                 .generation_start_command(agent_id, *generation)?
-                .is_some_and(|start| {
-                    start.id == binding.start_op_id
-                        && !matches!(
-                            start.state,
-                            eliot_core::CommandState::Accepted | eliot_core::CommandState::Queued
-                        )
-                })
+                .is_some_and(|start| agent_start_matches(&start, binding))
             {
                 return Ok(None);
             }
@@ -1031,6 +1099,14 @@ fn prove_runtime_start(
     Err(restore_gap(format!(
         "backup is missing the original start binding ({identity})"
     )))
+}
+
+fn agent_start_matches(start: &eliot_core::Command, binding: &Binding) -> bool {
+    start.id == binding.start_op_id
+        && !matches!(
+            start.state,
+            eliot_core::CommandState::Accepted | eliot_core::CommandState::Queued
+        )
 }
 
 fn prove_runtime_command(

@@ -619,7 +619,12 @@ async fn initialize_runtime(
                 Some(&error),
             );
         }
-        match crate::crash::import_daemon_panics(data_dir.path(), &mut writer, &policy) {
+        if let Err(error) =
+            crate::crash::import_daemon_panics(data_dir.path(), &mut writer, &policy)
+        {
+            crate::logging::record(&policy, "daemon.panic_evidence_pending", &[], Some(&error));
+        }
+        match writer.latest_daemon_panic() {
             Ok(previous) => previous,
             Err(error) => {
                 crate::logging::record(&policy, "daemon.panic_evidence_pending", &[], Some(&error));
@@ -628,28 +633,7 @@ async fn initialize_runtime(
         }
     };
 
-    if let Some(previous) = previous_crash {
-        let when = previous.timestamp;
-        let summary = previous.summary();
-        crate::logging::record(
-            &policy,
-            "daemon.panicked",
-            &[
-                ("when", &when.to_string()),
-                ("location", previous.location.as_str()),
-                ("thread", previous.thread.as_str()),
-            ],
-            Some(
-                &eliot_core::Error::new(ErrorCode::DaemonPanicked, summary)
-                    .with_where("daemon.runtime.panic")
-                    .with_origin(
-                        eliot_core::FailureOrigin::Swarm,
-                        "previous daemon run panicked before shutdown",
-                    ),
-            ),
-        );
-        router.set_previous_crash(Some(previous));
-    }
+    router.set_previous_crash(previous_crash);
     let recovered = router.recover_agent_runtime_sources().await?;
     {
         let mut store = store.lock().await;

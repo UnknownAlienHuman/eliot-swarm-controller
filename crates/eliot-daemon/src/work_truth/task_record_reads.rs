@@ -3,9 +3,9 @@ use super::*;
 use eliot_core::ErrorCode;
 use eliot_core::api::{
     BindingGetRequest, MAX_TASK_SOURCES, TASK_RECORD_TEXT_PAGE_BYTES, TaskDefinition,
-    TaskGetRequest, TaskGetResponse, TaskResult, TaskSnapshotManifest, TaskSnapshotOrigin,
-    TaskSnapshotSource, TaskSummary, inference::sha256_hex, is_git_oid,
-    task_definition_source_index, task_source_index,
+    TaskGetRequest, TaskGetResponse, TaskSnapshotManifest, TaskSnapshotOrigin, TaskSnapshotSource,
+    TaskSummary, inference::sha256_hex, is_git_oid, task_definition_source_index,
+    task_source_index,
 };
 use eliot_core::{ClaimBlocker, TaskAttempt};
 
@@ -16,7 +16,7 @@ pub(crate) fn read_task_definition_section(
     definition: &TaskDefinition,
     attempt: Option<TaskAttempt>,
     claim_blocker: Option<ClaimBlocker>,
-    result: Option<&TaskResult>,
+    section_value: Option<Value>,
     request: &TaskGetRequest,
     policy: &SecretPolicy,
 ) -> Result<TaskGetResponse> {
@@ -54,9 +54,9 @@ pub(crate) fn read_task_definition_section(
                 "scope" => serde_json::json!(definition.scope),
                 "constraints" => serde_json::json!(definition.constraints),
                 "checks" => serde_json::json!(definition.checks),
-                "result" => serde_json::json!(result),
                 "sources" => serde_json::json!(definition.required_sources),
-                _ => return Err(Error::invalid_field("section", "Task definition section")),
+                _ => section_value
+                    .ok_or_else(|| Error::invalid_field("section", "Task definition section"))?,
             };
             redact_record_value(&mut value, policy);
             value.to_string()

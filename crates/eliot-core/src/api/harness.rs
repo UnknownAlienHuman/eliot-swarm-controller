@@ -1278,6 +1278,14 @@ impl ConfigureSupport {
     }
 }
 
+/// A replacement Codex app-server could not prove the retained provider Account.
+pub const CODEX_ACCOUNT_FENCE_LOCATION: &str = "plugin.codex.restart.account_fence";
+
+pub fn is_codex_account_fence(error: &crate::Error) -> bool {
+    error.code == crate::ErrorCode::NativeNotDispatched
+        && error.failure_where.as_deref() == Some(CODEX_ACCOUNT_FENCE_LOCATION)
+}
+
 /// Whether a dispatched `configure` must switch the live native session
 /// through the owned plugin with native proof before the Router stores
 /// anything. Mirrors [`ConfigureSupport`]: OpenCode and Antigravity always

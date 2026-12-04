@@ -1604,8 +1604,8 @@ impl MusePlugin {
     /// against its readback (`session/read` for the model, the durable
     /// `session/reasoningEffortChanged` view event for the effort); a
     /// refusal or a provably-undispatched write refuses with its reason,
-    /// and a lost or ambiguous outcome settles unknown without a replay,
-    /// storing nothing.
+    /// and a lost or ambiguous outcome keeps the original operation
+    /// available for exact readback without replaying the setter.
     async fn configure_command(&mut self, params: AgentCommandParams) -> Result<Value> {
         let session = self
             .session
@@ -1727,29 +1727,29 @@ impl MusePlugin {
                 "reason": format!("Muse effort {effort} is not a variant of model {requested_model}"),
             }));
         }
-        let native_selection = catalog.selection(selection.id);
         let model_command = new_command_id();
+        let model_params = serde_json::to_value(NativeSessionSetModelParams {
+            command_id: model_command.clone(),
+            session_id: session_id.clone(),
+            model: catalog.selection(selection.id),
+        })
+        .map_err(|_| {
+            Error::new(
+                ErrorCode::Internal,
+                "Muse session/setModel params could not be encoded",
+            )
+        })?;
+        // The retained Runtime must recognize this operation even if
+        // the native acknowledgement never reaches this client.
+        let previous_operation = session.configure_operation_id.replace(params.command_id);
         let model_response = match session
             .native_client
-            .call(
-                "session/setModel",
-                serde_json::to_value(NativeSessionSetModelParams {
-                    command_id: model_command.clone(),
-                    session_id: session_id.clone(),
-                    model: native_selection,
-                })
-                .map_err(|_| {
-                    Error::new(
-                        ErrorCode::Internal,
-                        "Muse session/setModel params could not be encoded",
-                    )
-                })?,
-                deadline,
-            )
+            .call("session/setModel", model_params, deadline)
             .await
         {
             Ok(value) => value,
             Err(error) if error.code == ErrorCode::NativeRejected => {
+                session.configure_operation_id = previous_operation;
                 return Ok(with_model_catalogue_diagnostic(
                     json!({
                         "state": "rejected",
@@ -1762,6 +1762,7 @@ impl MusePlugin {
                 ));
             }
             Err(error) if native_no_write(error.code.as_str()) => {
+                session.configure_operation_id = previous_operation;
                 return Ok(json!({
                     "state": "rejected",
                     "reason": "Muse session/setModel was not dispatched",
@@ -1803,7 +1804,6 @@ impl MusePlugin {
             ));
         }
         session.expected_model = Some(requested_model.clone());
-        session.configure_operation_id = Some(params.command_id.clone());
         session
             .events
             .remember_expected_model(requested_model.clone())

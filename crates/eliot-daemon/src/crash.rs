@@ -18,9 +18,9 @@
 //! observing daemon (plugin), never inside the hook. Arbitrary panic
 //! payloads are never classified as safe, even when no policy is available.
 //!
-//! Daemon startup commits an Owner Envelope for each valid daemon marker
-//! before consuming it. Status and diagnosis can display the latest one from
-//! that startup. Plugin error settlement reads only the exact owned plugin's
+//! Daemon startup commits an Owner Envelope with redacted evidence for each
+//! valid daemon marker before consuming it. Status and diagnosis can display
+//! the latest committed panic. Plugin error settlement reads only the exact owned plugin's
 //! stderr pipe. Restart exhaustion has its own manager evidence and identity.
 
 pub use crate::platform::data_dir::{
@@ -338,7 +338,7 @@ pub(crate) fn import_daemon_panics(
     data_root: &Path,
     store: &mut eliot_store::Store,
     policy: &SecretPolicy,
-) -> eliot_core::Result<Option<CrashMarker>> {
+) -> eliot_core::Result<()> {
     let dir = crash_dir(data_root);
     let unavailable = || {
         eliot_core::Error::new(
@@ -348,16 +348,9 @@ pub(crate) fn import_daemon_panics(
     };
     match std::fs::symlink_metadata(&dir) {
         Ok(_) => eliot_client::data_dir::validate_private_root(&dir)?,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(_) => return Err(unavailable()),
     }
-    let wait = eliot_core::api::OwnerWait {
-        reason: policy.redact_text("The Swarm daemon panicked before shutdown."),
-        next_step: policy.redact_text("Swarm has restarted and will reconcile retained work."),
-        next_at_ms: None,
-        owner_action: Some(policy.redact_text(CrashMarker::DAEMON_RECOVERY_ACTION)),
-    };
-    let mut latest: Option<CrashMarker> = None;
     let paths = marker_paths(&dir, "daemon.panicked").map_err(|_| unavailable())?;
     for path in paths.into_iter().take(MAX_MARKERS_PER_CODE) {
         let marker = match read_marker(&path, "daemon.panicked") {
@@ -371,12 +364,32 @@ pub(crate) fn import_daemon_panics(
             .and_then(|marker| panic_marker_id(&path, marker.timestamp).map(|id| (marker, id)));
         let malformed = incident.is_none();
         if let Some((marker, incident)) = incident {
-            store.record_daemon_panic(incident, &wait, marker.timestamp)?;
-            if latest
-                .as_ref()
-                .is_none_or(|previous| previous.timestamp <= marker.timestamp)
-            {
-                latest = Some(marker);
+            let marker = redact_marker(marker, policy);
+            let wait = eliot_core::api::OwnerWait {
+                reason: marker.summary(),
+                next_step: policy
+                    .redact_text("Swarm has restarted and will reconcile retained work."),
+                next_at_ms: None,
+                owner_action: Some(policy.redact_text(CrashMarker::DAEMON_RECOVERY_ACTION)),
+            };
+            if store.record_daemon_panic(incident, &wait, &marker)? {
+                crate::logging::record(
+                    policy,
+                    "daemon.panicked",
+                    &[
+                        ("when", &marker.timestamp.to_string()),
+                        ("location", &marker.location),
+                        ("thread", &marker.thread),
+                    ],
+                    Some(
+                        &eliot_core::Error::new(ErrorCode::DaemonPanicked, wait.reason)
+                            .with_where("daemon.runtime.panic")
+                            .with_origin(
+                                eliot_core::FailureOrigin::Swarm,
+                                "previous daemon run panicked before shutdown",
+                            ),
+                    ),
+                );
             }
         }
         // An interrupted removal leaves the original id ready for Store replay.
@@ -396,7 +409,7 @@ pub(crate) fn import_daemon_panics(
             _ => {}
         }
     }
-    Ok(latest.map(|marker| redact_marker(marker, policy)))
+    Ok(())
 }
 
 fn panic_marker_id(path: &Path, timestamp: i64) -> Option<ulid::Ulid> {

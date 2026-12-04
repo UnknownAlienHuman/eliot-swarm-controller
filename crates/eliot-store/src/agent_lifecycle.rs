@@ -116,7 +116,7 @@ fn agent_delete_receipt_tx(
     id: &str,
     digest: &[u8],
 ) -> Result<Option<AgentDeleteReceipt>> {
-    super::cleanup::replay_cleanup_write(tx, "owner", id, "agent.delete", digest)
+    super::replay_cleanup_write(tx, "owner", id, "agent.delete", digest)
 }
 
 fn current_agent_tree_tx(
@@ -733,9 +733,7 @@ impl Store {
                 .connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(sql_error!())?;
-            if let Some(result) =
-                super::cleanup::replay_cleanup_write(&tx, "owner", id, METHOD, &digest)?
-            {
+            if let Some(result) = super::replay_cleanup_write(&tx, "owner", id, METHOD, &digest)? {
                 return Ok(Change {
                     value: result,
                     events: Vec::new(),
