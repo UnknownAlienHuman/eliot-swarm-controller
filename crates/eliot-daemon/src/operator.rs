@@ -189,15 +189,9 @@ pub fn refuse_issuing_root(
 /// is no credential to bind or return, and only the root protections apply.
 pub fn verify_stand_target(
     root: &Path,
-    registration: &crate::stand_cleanup::StandRegistration,
+    registration: &StandRegistration,
 ) -> Result<Option<String>> {
-    if target_is_protected_from_stand_owner_auth(root) {
-        return Err(Error::new(
-            ErrorCode::NotAllowed,
-            "a stand operation cannot target a daemon root this process resolves as its own",
-        ));
-    }
-    refuse_issuing_root(root, registration)?;
+    verify_stand_root_protection(root, registration)?;
     let live = match daemon_info(root) {
         Ok(None) => false,
         Ok(Some(info)) => daemon_alive(&info).unwrap_or(true),
@@ -224,6 +218,33 @@ pub fn verify_stand_target(
         )),
         Err(error) => Err(error),
     }
+}
+
+/// Prove a registered stand never bound an owner token or published a daemon
+/// endpoint. This is teardown evidence only. The caller must also hold the
+/// offline daemon lock before removing the stand.
+pub fn verify_unpublished_stand(root: &Path, registration: &StandRegistration) -> Result<bool> {
+    if registration.owner_token_sha256.is_some()
+        || registration.removing_pid.is_some_and(|pid| pid != 0)
+    {
+        return Ok(false);
+    }
+    verify_stand_root_protection(root, registration)?;
+    if daemon_info(root)?.is_some() {
+        return Ok(false);
+    }
+    crate::stand_cleanup::verify_registered_stand(root, registration)?;
+    Ok(true)
+}
+
+fn verify_stand_root_protection(root: &Path, registration: &StandRegistration) -> Result<()> {
+    if target_is_protected_from_stand_owner_auth(root) {
+        return Err(Error::new(
+            ErrorCode::NotAllowed,
+            "a stand operation cannot target a daemon root this process resolves as its own",
+        ));
+    }
+    refuse_issuing_root(root, registration)
 }
 
 pub fn lock_offline(path: &Path) -> Result<DaemonLock> {

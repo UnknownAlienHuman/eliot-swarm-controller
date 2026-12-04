@@ -160,43 +160,67 @@ impl Store {
                 format!("Store schema version {current} is newer than this binary"),
             ));
         }
+        // The old order could advance to 147–172 before running 121–146.
+        // Repair those interrupted migrations before attempting 173 again.
+        let repair_interrupted = (SWITCH_CHILD_ID_RESERVATIONS_VERSION
+            ..TASK_AUXILIARY_GENERATION_VERSION)
+            .contains(&current);
+        let mut applied_versions = HashSet::new();
+        if repair_interrupted {
+            let mut statement = self
+                .connection
+                .prepare("SELECT version FROM schema_migrations WHERE version BETWEEN ?1 AND ?2")
+                .map_err(sql_error!())?;
+            let versions = statement
+                .query_map(
+                    [NATIVE_FOLLOWUP_SCHEMA_VERSION, DESKTOP_USAGE_LOOKUP_VERSION],
+                    |row| row.get::<_, i64>(0),
+                )
+                .map_err(sql_error!())?;
+            for version in versions {
+                applied_versions.insert(version.map_err(sql_error!())?);
+            }
+        }
         self.migrate_through_42(current)?;
         self.migrate_after_42(current)?;
         self.migrate_work_truth(current)?;
         self.migrate_model_mismatch_hold(current)?;
         self.migrate_repeat_failure_alerts(current)?;
-        if current < NATIVE_FOLLOWUP_SCHEMA_VERSION {
+        let migration_missing = |version| {
+            current < version || (repair_interrupted && !applied_versions.contains(&version))
+        };
+        if migration_missing(NATIVE_FOLLOWUP_SCHEMA_VERSION) {
             self.migrate_native_followup()?;
         }
-        if current < MUSE_TURN_MODEL_VERSION {
+        if migration_missing(MUSE_TURN_MODEL_VERSION) {
             self.migrate_muse_turn_models()?;
         }
-        if current < AUTH_LOGIN_SCHEMA_VERSION {
+        if migration_missing(AUTH_LOGIN_SCHEMA_VERSION) {
             self.migrate_auth_login(AUTH_LOGIN_SCHEMA_VERSION)?;
         }
-        if current < MAIL_PENDING_WAKE_VERSION {
+        if migration_missing(MAIL_PENDING_WAKE_VERSION) {
             self.migrate_mail_pending_wake()?;
         }
-        if current < ATTENTION_LOOKUPS_VERSION {
+        if migration_missing(ATTENTION_LOOKUPS_VERSION) {
             self.migrate_attention_lookups()?;
         }
-        if current < MAIL_NOTICE_REVISION_VERSION {
+        if migration_missing(MAIL_NOTICE_REVISION_VERSION) {
             self.migrate_mail_notice_revision()?;
         }
-        if current < CHECKPOINT_RESTORE_INTENT_VERSION {
+        if migration_missing(CHECKPOINT_RESTORE_INTENT_VERSION) {
             self.migrate_checkpoint_restore_intents()?;
         }
-        if current < CHECKPOINT_RESTORE_CUSTODY_VERSION {
+        if migration_missing(CHECKPOINT_RESTORE_CUSTODY_VERSION) {
             self.migrate_sql(
                 "ALTER TABLE checkpoint_restore_intents ADD COLUMN writer_namespace TEXT;
                  ALTER TABLE checkpoint_restore_intents ADD COLUMN custody_error TEXT;",
                 Some(CHECKPOINT_RESTORE_CUSTODY_VERSION),
             )?;
         }
-        if current < FAILED_CUSTODY_VERSION {
+        if migration_missing(FAILED_CUSTODY_VERSION) {
             self.migrate_failed_custody(FAILED_CUSTODY_VERSION)?;
         }
-        if current < CHAT_ARTIFACT_RESUME_VERSION {
+        if migration_missing(CHAT_ARTIFACT_RESUME_VERSION) {
             self.migrate_sql(
                 "UPDATE artifacts AS artifact
                  SET generation = agent.generation,
@@ -215,7 +239,7 @@ impl Store {
                 None,
             )?;
         }
-        if current < OWNER_INBOX_LOOKUPS_VERSION {
+        if migration_missing(OWNER_INBOX_LOOKUPS_VERSION) {
             self.migrate_sql(
                 "CREATE INDEX owner_inbox_resume_failures ON commands(id, updated_at)
                    WHERE verb = 'resume' AND principal = 'owner'
@@ -224,7 +248,7 @@ impl Store {
                 None,
             )?;
         }
-        if current < ATTENTION_NATIVE_TURN_ACTIVITY_VERSION {
+        if migration_missing(ATTENTION_NATIVE_TURN_ACTIVITY_VERSION) {
             self.migrate_sql(
                 "CREATE INDEX attention_native_turn_activity
                  ON events(agent, generation, json_extract(data, '$.turn_id'), seq, ts, source)
@@ -237,23 +261,23 @@ impl Store {
                 None,
             )?;
         }
-        if current < AUTH_LOGIN_UNKNOWN_VERSION {
+        if migration_missing(AUTH_LOGIN_UNKNOWN_VERSION) {
             self.migrate_auth_login_unknown(AUTH_LOGIN_UNKNOWN_VERSION)?;
         }
-        if current < ATTENTION_ENDPOINTS_CUSTODY_VERSION {
+        if migration_missing(ATTENTION_ENDPOINTS_CUSTODY_VERSION) {
             self.migrate_sql(
                 include_str!("../migrations/attention_endpoints_and_custody.sql"),
                 Some(ATTENTION_ENDPOINTS_CUSTODY_VERSION),
             )?;
         }
-        if current < PROJECT_OVERVIEW_GIT_VERSION {
+        if migration_missing(PROJECT_OVERVIEW_GIT_VERSION) {
             self.migrate_sql(
                 "CREATE INDEX project_overview_git ON events(agent, generation, seq DESC)
                    WHERE source = 'git' AND kind = 'git.changed';",
                 Some(PROJECT_OVERVIEW_GIT_VERSION),
             )?;
         }
-        if current < BROKEN_NATIVE_SESSION_VERSION {
+        if migration_missing(BROKEN_NATIVE_SESSION_VERSION) {
             self.migrate_sql(
                 "CREATE TABLE broken_native_sessions (
                     agent INTEGER NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
@@ -266,7 +290,7 @@ impl Store {
                 Some(BROKEN_NATIVE_SESSION_VERSION),
             )?;
         }
-        if current < CHILD_CLEANUP_VERSION {
+        if migration_missing(CHILD_CLEANUP_VERSION) {
             self.migrate_sql(
                 "CREATE TABLE child_cleanup (
                      child INTEGER NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
@@ -322,7 +346,7 @@ impl Store {
                     DEFAULT 0 CHECK (sealed IN (0, 1));",
             ).map_err(sql_error!())?;
         }
-        if current < RESTART_CONTINUATION_BRIEF_VERSION {
+        if migration_missing(RESTART_CONTINUATION_BRIEF_VERSION) {
             let tx = self
                 .connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -353,7 +377,7 @@ impl Store {
             .map_err(sql_error!())?;
             tx.commit().map_err(sql_error!(@ "COMMIT"))?;
         }
-        if current < NEXT_INPUT_CONTEXT_EXPIRY_VERSION {
+        if migration_missing(NEXT_INPUT_CONTEXT_EXPIRY_VERSION) {
             self.migrate_sql(
                 "CREATE INDEX commands_next_input_context_expiry
                  ON commands(json_extract(args, '$.expires_at_ms'))
@@ -364,13 +388,13 @@ impl Store {
                 Some(NEXT_INPUT_CONTEXT_EXPIRY_VERSION),
             )?;
         }
-        if current < SOURCE_REPLAY_COMPARISON_VERSION {
+        if migration_missing(SOURCE_REPLAY_COMPARISON_VERSION) {
             self.migrate_sql(
                 "ALTER TABLE source_state ADD COLUMN last_batch_replay TEXT;",
                 Some(SOURCE_REPLAY_COMPARISON_VERSION),
             )?;
         }
-        if current < CHILD_DIGEST_ASSIGNMENT_VERSION {
+        if migration_missing(CHILD_DIGEST_ASSIGNMENT_VERSION) {
             self.migrate_sql(
                 "ALTER TABLE completion_digests ADD COLUMN requested_parent INTEGER;
                  ALTER TABLE completion_digests ADD COLUMN transferred_child INTEGER;
@@ -381,13 +405,13 @@ impl Store {
                 Some(CHILD_DIGEST_ASSIGNMENT_VERSION),
             )?;
         }
-        if current < OWNER_PROJECTION_LOOKUP_VERSION {
+        if migration_missing(OWNER_PROJECTION_LOOKUP_VERSION) {
             self.migrate_sql(
                 include_str!("../migrations/owner_projection_lookup.sql"),
                 Some(OWNER_PROJECTION_LOOKUP_VERSION),
             )?;
         }
-        if current < AGENT_RESULT_READS_VERSION {
+        if migration_missing(AGENT_RESULT_READS_VERSION) {
             self.migrate_sql(
                 "CREATE TABLE agent_result_reads (
                      child INTEGER NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
@@ -399,13 +423,13 @@ impl Store {
                 Some(AGENT_RESULT_READS_VERSION),
             )?;
         }
-        if current < FLUENT_READ_REVISIONS_VERSION {
+        if migration_missing(FLUENT_READ_REVISIONS_VERSION) {
             self.migrate_sql(
                 include_str!("../migrations/fluent_read_revisions.sql"),
                 Some(FLUENT_READ_REVISIONS_VERSION),
             )?;
         }
-        if current < DESKTOP_USAGE_LOOKUP_VERSION {
+        if migration_missing(DESKTOP_USAGE_LOOKUP_VERSION) {
             let tx = self
                 .connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -430,6 +454,7 @@ impl Store {
             .map_err(sql_error!())?;
             commit_transaction(tx, &self.write_faulted)?;
         }
+        self.migrate_after_146(current)?;
         Ok(())
     }
 
@@ -2981,6 +3006,10 @@ impl Store {
                 Some(REPEAT_FAILURE_ALERTS_VERSION),
             )?;
         }
+        Ok(())
+    }
+
+    fn migrate_after_146(&mut self, current: i64) -> Result<()> {
         if current < SWITCH_CHILD_ID_RESERVATIONS_VERSION {
             self.migrate_sql(
                 "CREATE TABLE switch_child_id_reservations (
