@@ -1576,9 +1576,6 @@ impl TriggersDefinition {
             match &trigger.action {
                 TriggerAction::Task { definition } => definition.validate()?,
                 TriggerAction::Message { to, text } => {
-                    if trigger.cron.is_some() {
-                        return Err(Error::new(ErrorCode::Invalid, "cron triggers create Tasks"));
-                    }
                     require_text(to, "trigger message recipient")?;
                     require_text(text, "trigger message text")?;
                     crate::parse_agent_id(to)?;
