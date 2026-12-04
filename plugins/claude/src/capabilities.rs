@@ -23,6 +23,9 @@ pub fn declaration() -> HarnessCapabilities {
             manifest: skill_manifest,
         }),
         catalogue_provider: eliot_core::api::harness::CatalogueProvider::Fixed("anthropic"),
+        shell_credential_protection: Some((crate::native::SHELL_CREDENTIAL_VERSION, |deadline| {
+            Box::pin(crate::native::probe_shell_credentials(deadline.into()))
+        })),
         instruction_inventory: crate::instructions::INSTRUCTION_INVENTORY,
         model_login_source: Some(eliot_core::api::harness::ModelLoginSource::Files {
             root_env: "CLAUDE_CONFIG_DIR",

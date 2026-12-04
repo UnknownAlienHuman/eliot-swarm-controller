@@ -139,6 +139,8 @@ pub struct ProcessRestrictions {
     pub require_network_isolation: bool,
     #[serde(skip_serializing_if = "crate::is_false")]
     pub require_detached_custody: bool,
+    #[serde(skip_serializing_if = "crate::is_false")]
+    pub require_shell_credential_protection: bool,
 }
 
 impl ProcessRestrictions {
@@ -235,6 +237,10 @@ pub enum RouteQualificationRefusal {
     OsIsolationUnverified,
     NetworkIsolationUnverified,
     DetachedCustodyUnverified,
+    ClaudeShellProtectionNativeWindows,
+    ShellCredentialProtectionUnsupported,
+    ShellCredentialProtectionUnverified,
+    ShellCredentialProtectionVersionUnverified,
     CredentialRouteNotApplicable,
 }
 
@@ -257,6 +263,18 @@ impl RouteQualificationRefusal {
             }
             Self::DetachedCustodyUnverified => {
                 "the requested detached process custody is unverified".into()
+            }
+            Self::ClaudeShellProtectionNativeWindows => {
+                "Claude Code has no native Windows shell sandbox. Select a qualified Claude Code Linux route".into()
+            }
+            Self::ShellCredentialProtectionUnsupported => {
+                "the requested shell credential protection is unsupported on this harness and OS. Select a qualified Claude Code Linux route".into()
+            }
+            Self::ShellCredentialProtectionUnverified => {
+                "Claude shell credential protection could not be verified. Check bubblewrap, socat and Linux namespace permissions, then retry".into()
+            }
+            Self::ShellCredentialProtectionVersionUnverified => {
+                "the selected Claude Code version has no shell credential protection qualification. Select the qualified 2.1.335 executable".into()
             }
             Self::CredentialRouteNotApplicable => {
                 "the selected credential route is not applicable".into()

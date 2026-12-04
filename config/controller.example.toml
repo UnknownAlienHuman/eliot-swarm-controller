@@ -48,6 +48,8 @@ mcp = "inherit"
 harness = "claude"
 model = "claude-opus-4-6"
 # approval = "plan"
+# Opt in only on a qualified Linux route with Claude Code 2.1.335.
+# process_requirements.require_shell_credential_protection = true
 
 # OpenCode (per-Agent `serve`). Discovery selects the installed native executable,
 # not a wrapper. model is the exact provider/model-id string; auth_integration

@@ -125,14 +125,22 @@ impl Store {
         if admitted != qualification_json(target)? {
             return Err(qualification_changed());
         }
+        // A shell-only doctor result proves launch prerequisites for an
+        // ordinary Agent. Task qualification still requires a credential route.
+        let shell_only = task_id.is_none()
+            && target.restrictions.require_shell_credential_protection
+            && eliot_core::api::HarnessCapabilities::of(&target.harness)
+                .task_route_minimum
+                .is_none();
         if record.refusal.is_none()
             && (record.binding.version.is_none()
                 || target.executable.is_none()
                 || target.process_profile_rev.is_none()
-                || !target
-                    .credential_selector
-                    .as_ref()
-                    .is_some_and(|selector| selector.applicable))
+                || (!shell_only
+                    && !target
+                        .credential_selector
+                        .as_ref()
+                        .is_some_and(|selector| selector.applicable)))
         {
             return Err(Error::new(
                 ErrorCode::Invalid,
@@ -151,7 +159,7 @@ impl Store {
         if settled != 1 {
             return Err(qualification_changed());
         }
-        let event = if record.refusal.is_none() {
+        let event = if record.refusal.is_none() && !shell_only {
             Some(insert_daemon_event(
                 &tx,
                 record.checked_at_ms,
@@ -486,6 +494,23 @@ pub(super) fn refreshed_resume_profile_snapshot(
             )
         })?;
     Ok(snapshot)
+}
+
+pub(super) fn check_task_route_qualification(
+    conn: &Connection,
+    binding: &RouteQualificationBinding,
+) -> Result<RouteQualificationStatus> {
+    let status = check_route_qualification(conn, binding)?;
+    if status == RouteQualificationStatus::Qualified
+        && !binding
+            .target
+            .credential_selector
+            .as_ref()
+            .is_some_and(|selector| selector.applicable)
+    {
+        return Ok(RouteQualificationStatus::Refused);
+    }
+    Ok(status)
 }
 
 fn qualification_changed() -> Error {
