@@ -727,9 +727,6 @@ fn print_status_summary(response: &DaemonStatusResponse, data_dir: &Path) {
                 StatusBlocker::CommandUnsettledMore { count } => {
                     outln!("  {count} more unsettled command(s)")
                 }
-                StatusBlocker::ScriptRunActive { run_id } => {
-                    outln!("  script run {run_id} is still active")
-                }
                 StatusBlocker::StoreWriteFaulted => outln!("  Store writes are faulted"),
                 StatusBlocker::CommandUnknown { command_id } => {
                     outln!("  command {command_id} has an unknown outcome")

@@ -584,9 +584,10 @@ This is an automation increment, not a Task/Issue/acceptance engine.
 
 ### CI notification recipes
 
-Install [PR checks](../../config/recipes/pr-checks.toml) and [red main](../../config/recipes/red-main.toml)
-as Owner rules with their polling scripts and `github_ci.py` under the private
-script root. The recipe headers describe interpreter approval and placeholders.
+The previous engine's PR checks and red-main polling recipes are recorded in the
+[pre-cutover source tree](https://github.com/UnknownAlienHuman/eliot-swarm-controller/tree/aba7e6dd81e7341ddfee9a07b7179834e399ce50/config/recipes).
+The accepted [trigger and workflow contract](../swarm/implementation/config.md)
+now owns automation.
 Set each recipient to the Agent that owns the PR or handles failures on `main`.
 The Owner selects the recipient explicitly. Project-rule mail still requires
 the recipient's frozen authorization scope to match the project principal.
@@ -619,7 +620,7 @@ out of rule settings, argv, watch state and event payloads.
 ### Worktree review recipe
 
 Run `swarm rule install-review --project ID --author PROFILE --workspace PATH`
-to install [review-after-turn.toml](../../config/recipes/review-after-turn.toml)
+to install the historical `review-after-turn.toml` recipe
 through the existing rule save API. To replace an existing file, supply its
 `--expected-revision` from `swarm rule read`. Approve launch, initial send and
 inject in the project registration. Approve reviewer profiles with native read-only

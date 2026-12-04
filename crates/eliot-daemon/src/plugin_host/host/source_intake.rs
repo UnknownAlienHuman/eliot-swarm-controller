@@ -977,12 +977,9 @@ async fn completion_capture(
     let Some(host) = state.upgrade() else {
         return (None, None);
     };
-    if host.completion_interests.lock_recover().is_empty() {
-        return (None, None);
-    }
     // Both lookups and Git capture leave the native lifecycle commit its own budget.
     let capture_until = until - RPC_GRACE;
-    let (agent, registered, fields) = {
+    let (agent, registered) = {
         let Ok(store) = timeout_at(capture_until, store.lock()).await else {
             return (None, None);
         };
@@ -994,10 +991,6 @@ async fn completion_capture(
         else {
             return (None, None);
         };
-        let fields = completion_fields_for(&host, &agent);
-        if !fields.needed() {
-            return (None, None);
-        }
         let registered = if agent.project.is_empty() {
             Some(false)
         } else {
@@ -1006,7 +999,7 @@ async fn completion_capture(
                 .ok()
                 .map(|registration| registration.is_some())
         };
-        (agent, registered, fields)
+        (agent, registered)
     };
     let Some(turn_id) = agent.active_turn.as_deref() else {
         return (None, None);
@@ -1040,8 +1033,8 @@ async fn completion_capture(
             None => None,
         }
     };
-    let capture = match (fields.worktree, project_check) {
-        (true, Some(true)) => match (
+    let capture = match project_check {
+        Some(true) => match (
             GitProbe::new(),
             agent.workspace.as_deref(),
             agent.base_oid.as_deref(),
@@ -1067,8 +1060,7 @@ async fn completion_capture(
             }
             _ => None,
         },
-        (true, Some(false)) => host.monitoring.completion_worktree_capture(&agent),
-        _ => None,
+        Some(false) | None => None,
     };
     let capture = capture.map(|capture| eliot_store::CompletionWorktreeCapture {
         base: capture.base,
@@ -1079,26 +1071,6 @@ async fn completion_capture(
     (capture, project_check)
 }
 
-fn completion_fields_for(
-    host: &HostState,
-    agent: &eliot_core::Agent,
-) -> crate::automation::CompletionFields {
-    let interests = host.completion_interests.lock_recover();
-    let project = format!("project:{}", agent.project);
-    let mut fields = crate::automation::CompletionFields::default();
-    let Some(subject) = serde_json::to_value(eliot_core::EventSubject::from(agent)).ok() else {
-        return fields;
-    };
-    for principal in ["owner", project.as_str()] {
-        if let Some(rules) = interests.get(principal) {
-            for rule in rules.iter().filter(|rule| rule.matches_agent(&subject)) {
-                fields.worktree |= rule.fields.worktree;
-                fields.project_check |= rule.fields.project_check;
-            }
-        }
-    }
-    fields
-}
 async fn put_usage_sample(
     store: &StoreHandle,
     monitoring: &Monitoring,

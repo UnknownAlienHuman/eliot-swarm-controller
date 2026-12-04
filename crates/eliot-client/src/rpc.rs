@@ -6,7 +6,9 @@ use eliot_core::ErrorCode;
 use eliot_core::api::harness::HARNESS_UI_PROTOCOL_VERSION;
 use eliot_core::api::{
     CommandGetRequest, HarnessListRequest, HarnessListResponse, MAX_SWARM_WAIT_MS,
-    SwarmWaitRequest, SwarmWaitResponse, WaitTurnRef,
+    SwarmWaitRequest, SwarmWaitResponse, TaskMutationResponse, TriggerFolderIntakeRequest,
+    TriggersDefinition, TriggersEditRequest, TriggersEditResponse, TriggersGetRequest,
+    TriggersGetResponse, WaitTurnRef,
 };
 use eliot_core::rpc::{RpcError, RpcRequest, RpcResponse};
 use eliot_core::{
@@ -173,12 +175,10 @@ pub async fn verify_explicit_agent_identity(
 fn required_agent_identity_for(target: &Path) -> Result<ClientIdentity> {
     match caller_identity_for_target(target)? {
         identity @ ClientIdentity::Agent { .. } => Ok(identity),
-        ClientIdentity::Owner | ClientIdentity::Run { .. } | ClientIdentity::Attempt { .. } => {
-            Err(Error::new(
-                ErrorCode::NotAllowed,
-                "a complete Agent identity is required; Owner, Run and Task Attempt contexts are rejected",
-            ))
-        }
+        ClientIdentity::Owner | ClientIdentity::Attempt { .. } => Err(Error::new(
+            ErrorCode::NotAllowed,
+            "a complete Agent identity is required; Owner and Task Attempt contexts are rejected",
+        )),
     }
 }
 
@@ -337,14 +337,6 @@ fn authenticated_parts(
             "kind": "agent",
             "agent_id": id,
             "generation": generation,
-            "credential": token,
-        }),
-        ClientIdentity::Run {
-            run_command_id,
-            token,
-        } => json!({
-            "kind": "run",
-            "run_command_id": run_command_id,
             "credential": token,
         }),
         ClientIdentity::Attempt { token } => json!({
@@ -704,6 +696,55 @@ pub async fn client_call_typed<P: Serialize + ?Sized, R: DeserializeOwned>(
         )
     })?;
     decode_client_result(method, client_call(data_dir, method, params).await)
+}
+
+/// Read the accepted trigger definition and its durable scheduler checkpoints.
+pub async fn get_triggers(data_dir: &Path) -> Result<TriggersGetResponse> {
+    let request = TriggersGetRequest {};
+    let response: TriggersGetResponse =
+        client_call_typed(data_dir, "triggers.get", &request).await?;
+    request.validate_response(&response)?;
+    Ok(response)
+}
+
+/// Admit a complete trigger definition against its expected configuration revision.
+pub async fn edit_triggers(
+    data_dir: &Path,
+    mutation_id: String,
+    expected_rev: i64,
+    definition: TriggersDefinition,
+) -> Result<TriggersEditResponse> {
+    let request = TriggersEditRequest {
+        id: mutation_id,
+        expected_rev,
+        definition,
+    };
+    request.validate()?;
+    let response: TriggersEditResponse =
+        client_call_typed(data_dir, "triggers.edit", &request).await?;
+    request.validate_response(&response)?;
+    Ok(response)
+}
+
+/// Admit one folder brief through the accepted trigger and return its Task receipt.
+pub async fn folder_intake(
+    data_dir: &Path,
+    mutation_id: String,
+    trigger_id: String,
+    expected_rev: i64,
+    include: Option<String>,
+) -> Result<TaskMutationResponse> {
+    let request = TriggerFolderIntakeRequest {
+        id: mutation_id,
+        trigger_id,
+        expected_rev,
+        include,
+    };
+    request.validate()?;
+    let response: TaskMutationResponse =
+        client_call_typed(data_dir, "triggers.folder_intake", &request).await?;
+    request.validate_response(&response)?;
+    Ok(response)
 }
 
 /// Wait server-side (`swarm.wait`, mode `all`) until every listed command and

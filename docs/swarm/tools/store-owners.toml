@@ -10,7 +10,7 @@ callers = ["src/config.rs", "src/router/config_ops.rs", "src/router/triggers.rs"
 name = "trigger_checkpoints"
 owner = "src/trigger_checkpoints.rs"
 legacy_writers = []
-callers = ["src/router/config_ops.rs", "src/router/triggers.rs"]
+callers = ["src/router/config_ops.rs", "src/router/triggers.rs", "src/router/folder_intake.rs"]
 
 [[table]]
 name = "route_qualifications"
@@ -120,7 +120,6 @@ callers = [
     "src/router/insertion_facts.rs",
     "src/router/launch_queue.rs",
     "src/router/launch_refusal.rs",
-    "src/router/launch_result.rs",
     "src/router/patch_digest.rs",
     "src/router/goals/project_worker.rs",
     "src/router/provider_resilience.rs",
@@ -169,19 +168,19 @@ callers = [
 name = "assignment_admissions"
 owner = "src/assignment.rs"
 legacy_writers = []
-callers = ["src/automation/assignment.rs", "src/router/rules.rs"]
+callers = ["src/automation/assignment.rs", "src/router/folder_intake.rs"]
 
 [[table]]
 name = "assignment_legacy_floors"
 owner = "src/assignment.rs"
 legacy_writers = []
-callers = ["src/automation/assignment.rs", "src/router/rules.rs"]
+callers = ["src/automation/assignment.rs", "src/router/folder_intake.rs"]
 
 [[table]]
 name = "assignment_waits"
-owner = "src/launch_queue.rs"
-legacy_writers = ["src/rule_timers.rs"]
-callers = ["src/router/launch_queue.rs", "src/router/rules.rs"]
+owner = "src/schema.rs"
+legacy_writers = []
+callers = []
 
 [[table]]
 name = "attention_wakes"
@@ -269,9 +268,6 @@ legacy_writers = [
     "src/native_events.rs",
     "src/restart_queue.rs",
     "src/retention.rs",
-    "src/rule_history.rs",
-    "src/rules.rs",
-    "src/scripts.rs",
     "src/switch.rs",
 ]
 callers = [
@@ -299,7 +295,6 @@ callers = [
     "src/router/owner_inbox.rs",
     "src/router/provider_resilience.rs",
     "src/router/resolution.rs",
-    "src/router/rules.rs",
     "src/router/status.rs",
     "src/router/task_card.rs",
     "src/router/wake.rs",
@@ -365,7 +360,6 @@ callers = [
     "src/router/launch_refusal.rs",
     "src/router/provider_resilience.rs",
     "src/router/resolution.rs",
-    "src/router/rules.rs",
     "src/router/wake.rs",
     "src/router/work_truth.rs",
     "src/update_backup.rs",
@@ -640,9 +634,9 @@ callers = ["src/router/owner_inbox.rs", "src/router/status.rs"]
 
 [[table]]
 name = "paused_assignment_timers"
-owner = "src/rule_timers.rs"
+owner = "src/schema.rs"
 legacy_writers = []
-callers = ["src/router.rs", "src/router/config_ops.rs", "src/router/rules.rs"]
+callers = []
 
 [[table]]
 name = "pending_requests"
@@ -691,7 +685,6 @@ callers = [
     "src/router/goals/launch.rs",
     "src/router/project_assignment.rs",
     "src/router/goals/project_worker.rs",
-    "src/router/rules.rs",
     "src/router/switch.rs",
 ]
 
@@ -745,26 +738,21 @@ callers = ["src/maintenance.rs"]
 
 [[table]]
 name = "rule_key_usage"
-owner = "src/rules.rs"
+owner = "src/schema.rs"
 legacy_writers = []
-callers = ["src/automation.rs", "src/router/rules.rs"]
+callers = []
 
 [[table]]
 name = "rule_once_keys"
-owner = "src/rules.rs"
+owner = "src/schema.rs"
 legacy_writers = []
-callers = ["src/automation.rs", "src/router/rules.rs"]
+callers = []
 
 [[table]]
 name = "rule_state"
-owner = "src/rules.rs"
+owner = "src/schema.rs"
 legacy_writers = []
-callers = [
-    "src/automation.rs",
-    "src/router.rs",
-    "src/router/config_ops.rs",
-    "src/router/rules.rs",
-]
+callers = []
 
 [[table]]
 name = "schema_migrations"
@@ -847,15 +835,9 @@ callers = ["src/router/switch.rs"]
 
 [[table]]
 name = "timers"
-owner = "src/rule_timers.rs"
-legacy_writers = ["src/rules.rs"]
-callers = [
-    "src/automation.rs",
-    "src/router.rs",
-    "src/router/config_ops.rs",
-    "src/router/launch_queue.rs",
-    "src/router/rules.rs",
-]
+owner = "src/schema.rs"
+legacy_writers = []
+callers = []
 
 [[table]]
 name = "turn_attention_steps"
@@ -919,7 +901,7 @@ callers = ["src/plugin_host/host/task_runtime.rs", "src/router/command/task_exec
 name = "task_admissions"
 owner = "src/tasks.rs"
 legacy_writers = []
-callers = ["src/router/task_records.rs"]
+callers = ["src/router/task_records.rs", "src/router/folder_intake.rs"]
 
 [[table]]
 name = "tasks"

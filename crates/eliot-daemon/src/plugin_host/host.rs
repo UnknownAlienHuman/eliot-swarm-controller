@@ -685,7 +685,6 @@ struct HostState {
     tool_batches: source_intake::ReadyToolBatches,
     bus: Bus,
     monitoring: Monitoring,
-    completion_interests: Mutex<HashMap<String, Vec<crate::automation::CompletionRuleInterest>>>,
     agent_custodies: AgentCustodies,
     secrets: SecretSet,
     agent_credentials: AgentCredentials,
@@ -1558,7 +1557,6 @@ impl PluginHost {
                 tool_batches: source_intake::ReadyToolBatches::default(),
                 bus,
                 monitoring,
-                completion_interests: Mutex::default(),
                 agent_custodies: AgentCustodies::default(),
                 secrets,
                 agent_credentials,
@@ -1576,29 +1574,6 @@ impl PluginHost {
                 reader_slots: Arc::new(Semaphore::new(discovery::MAX_READERS)),
                 launch_reader_slots: Arc::new(Semaphore::new(discovery::MAX_LAUNCH_READERS)),
             }),
-        }
-    }
-
-    pub(crate) fn install_completion_interests(
-        &self,
-        principal: &str,
-        interests: Vec<crate::automation::CompletionRuleInterest>,
-    ) {
-        let mut stored = self.state.completion_interests.lock_recover();
-        if interests.is_empty() {
-            stored.remove(principal);
-        } else {
-            stored.insert(principal.to_owned(), interests);
-        }
-    }
-
-    pub(crate) fn remove_completion_interest(&self, principal: &str, id: &str) {
-        let mut stored = self.state.completion_interests.lock_recover();
-        if let Some(rules) = stored.get_mut(principal) {
-            rules.retain(|rule| rule.id != id);
-            if rules.is_empty() {
-                stored.remove(principal);
-            }
         }
     }
 

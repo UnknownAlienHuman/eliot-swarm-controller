@@ -5,24 +5,67 @@ use eliot_core::api::{
     TriggerDefinition, TriggerFiringView, TriggerOnEvent,
 };
 use eliot_core::{Error, ErrorCode, Event, Result};
+use eliot_plugin::sync::LockExt;
 use eliot_store::{TriggerAdmission, TriggerSettlement};
+use std::time::Duration;
+use tokio::sync::watch;
 
 // Five-field cron has minute slots. Limit a delayed wake to the current
 // scheduling window and never claim a slot that passed before worker startup.
 const CRON_WINDOW_MS: i64 = 60_000;
 const EVENT_PAGE: usize = 128;
+const TRIGGER_RECONCILE_INTERVAL: Duration = Duration::from_secs(2);
+
+pub(crate) async fn run_trigger_scheduler(
+    router: Router,
+    mut shutdown: watch::Receiver<bool>,
+) -> Result<()> {
+    let mut reconcile = tokio::time::interval(TRIGGER_RECONCILE_INTERVAL);
+    reconcile.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let started_at = now_ms();
+    router.note_worker_task_running("trigger_scheduler");
+    loop {
+        tokio::select! {
+            changed = shutdown.changed() => {
+                if changed.is_err() || *shutdown.borrow() {
+                    return Ok(());
+                }
+            }
+            _ = reconcile.tick() => {
+                if let Err(error) = router.reconcile_triggers(started_at).await {
+                    logging::record(
+                        &router.secret_policy_snapshot(),
+                        "daemon.triggers_unavailable",
+                        &[],
+                        Some(&error),
+                    );
+                }
+            }
+        }
+    }
+}
 
 impl Router {
     pub(crate) async fn reconcile_triggers(&self, started_at: i64) -> Result<()> {
-        if !self.rule_firings_open() {
+        if !self.background_admission_open() {
             return Ok(());
         }
         let snapshot = self.inner.store.lock().await.triggers_definition()?;
         let Some(definition) = snapshot.definition else {
             return Ok(());
         };
+        let folder_keys = definition
+            .triggers
+            .iter()
+            .filter(|trigger| trigger.enabled)
+            .filter_map(|trigger| trigger.folder.as_ref().map(|folder| folder.key.as_str()))
+            .collect();
+        self.inner
+            .assignment_observations
+            .lock_recover()
+            .retain_queues(&folder_keys);
         for checkpoint in snapshot.checkpoints {
-            if !self.rule_firings_open() {
+            if !self.background_admission_open() {
                 break;
             }
             if checkpoint.disabled_reason.is_some() {
@@ -67,7 +110,7 @@ impl Router {
                 .cursor
                 .max(started_at)
                 .max(now.saturating_sub(CRON_WINDOW_MS));
-            let Some(slot) = schedule::next_after(&schedule, 0, after)?.filter(|slot| *slot <= now)
+            let Some(slot) = schedule::next_after(&schedule, after)?.filter(|slot| *slot <= now)
             else {
                 return Ok(());
             };
@@ -117,14 +160,14 @@ impl Router {
 
     async fn dispatch_trigger(&self, trigger_id: &str, firing: &TriggerFiringView) -> Result<()> {
         let trigger = TriggerAdmission { trigger_id, firing };
-        let action = self
+        let definition = self
             .inner
             .store
             .lock()
             .await
-            .trigger_action_at(trigger_id, firing.revision);
-        let outcome = match action {
-            Ok(action) => self.admit_trigger(trigger, action).await,
+            .trigger_definition_at(trigger_id, firing.revision);
+        let outcome = match definition {
+            Ok(definition) => self.admit_trigger(trigger, definition).await,
             Err(error) if error.code == ErrorCode::SourceIntegrity => Err(Error::new(
                 ErrorCode::HistoryGap,
                 "pending trigger definition is missing or unreadable",
@@ -145,7 +188,10 @@ impl Router {
                 | ErrorCode::NotFound
                 | ErrorCode::SecretInPayload
                 | ErrorCode::Unsupported => TriggerSettlement::Refused(error.code),
-                ErrorCode::Busy | ErrorCode::Capacity | ErrorCode::MailboxFull => return Ok(()),
+                ErrorCode::Busy
+                | ErrorCode::Capacity
+                | ErrorCode::MailboxFull
+                | ErrorCode::BriefSettling => return Ok(()),
                 // Retry through the same admission with the same id. Admission
                 // reads its committed receipt before attempting a fresh write.
                 _ => return Err(error),
@@ -161,18 +207,21 @@ impl Router {
     async fn admit_trigger(
         &self,
         trigger: TriggerAdmission<'_>,
-        action: TriggerAction,
+        definition: TriggerDefinition,
     ) -> Result<bool> {
         let policy = self.secret_policy_snapshot();
-        match action {
-            TriggerAction::Task { definition } => {
+        match definition.action {
+            TriggerAction::Task { definition: task } => {
+                if let Some(folder) = &definition.folder {
+                    return self.admit_folder_trigger(trigger, folder, *task).await;
+                }
                 let request = TaskCreateRequest {
                     id: trigger.firing.id.clone(),
-                    definition: *definition,
+                    definition: *task,
                 };
                 let scope = self.task_scope_admission(&request.definition).await;
                 let mut store = self.inner.store.lock().await;
-                if !self.rule_firings_open() {
+                if !self.background_admission_open() {
                     return Err(Error::new(ErrorCode::Busy, "trigger admissions are paused"));
                 }
                 self.flush_task_controls(&mut store)?;
@@ -194,7 +243,7 @@ impl Router {
                 crate::config::require_definition_safe(&request, &policy)?;
                 let change = {
                     let mut store = self.inner.store.lock().await;
-                    if !self.rule_firings_open() {
+                    if !self.background_admission_open() {
                         return Err(Error::new(ErrorCode::Busy, "trigger admissions are paused"));
                     }
                     let change = store.mail_send_from_trigger(

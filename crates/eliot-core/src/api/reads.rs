@@ -8,107 +8,6 @@ use serde::{Deserialize, Serialize};
 
 #[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct RuleGetRequest {
-    #[serde(deserialize_with = "required_id")]
-    #[schemars(description = "Nonblank string; preserved without trimming or normalization.")]
-    pub id: String,
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "optional_project"
-    )]
-    #[schemars(description = "Nonblank string; preserved without trimming or normalization.")]
-    pub project: Option<String>,
-}
-
-impl RuleGetRequest {
-    pub fn new(id: impl Into<String>) -> Self {
-        Self {
-            id: id.into(),
-            project: None,
-        }
-    }
-
-    pub fn in_project(mut self, project: impl Into<String>) -> Self {
-        self.project = Some(project.into());
-        self
-    }
-
-    pub fn validate(&self) -> Result<()> {
-        validate_id(&self.id)?;
-        if let Some(project) = &self.project {
-            validate_id(project)?;
-        }
-        Ok(())
-    }
-}
-
-#[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RuleStateView {
-    pub id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub project: Option<String>,
-    pub revision: i64,
-    pub current_cursor: i64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub retiring_revision: Option<i64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub retiring_cursor: Option<i64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub retire_through: Option<i64>,
-    pub enabled: bool,
-    #[serde(default)]
-    pub suppressed_count: i64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub paused_reason: Option<String>,
-}
-
-impl RuleStateView {
-    pub fn validate(&self) -> Result<()> {
-        validate_id(&self.id)?;
-        if let Some(project) = &self.project {
-            validate_id(project)?;
-        }
-        if self.revision < 0 || self.current_cursor < 0 || self.suppressed_count < 0 {
-            return Err(Error::new(
-                ErrorCode::Invalid,
-                "rule revision, cursor and suppression count must be nonnegative",
-            ));
-        }
-        if self
-            .paused_reason
-            .as_deref()
-            .is_some_and(|reason| reason.trim().is_empty())
-        {
-            return Err(Error::new(
-                ErrorCode::Invalid,
-                "paused_reason must be nonempty",
-            ));
-        }
-        match (
-            self.retiring_revision,
-            self.retiring_cursor,
-            self.retire_through,
-        ) {
-            (None, None, None) => Ok(()),
-            (Some(revision), Some(cursor), Some(through))
-                if revision >= 0
-                    && revision < self.revision
-                    && cursor >= 0
-                    && through >= cursor =>
-            {
-                Ok(())
-            }
-            _ => Err(Error::new(
-                ErrorCode::Invalid,
-                "rule retirement progress must be a complete, ordered tuple",
-            )),
-        }
-    }
-}
-
-#[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct CommandGetRequest {
     #[serde(deserialize_with = "required_command_id")]
     #[schemars(
@@ -417,16 +316,6 @@ fn required_id<'de, D: serde::Deserializer<'de>>(
     let id = String::deserialize(deserializer)?;
     validate_id(&id).map_err(serde::de::Error::custom)?;
     Ok(id)
-}
-
-fn optional_project<'de, D: serde::Deserializer<'de>>(
-    deserializer: D,
-) -> std::result::Result<Option<String>, D::Error> {
-    let project = Option::<String>::deserialize(deserializer)?;
-    if let Some(project) = &project {
-        validate_id(project).map_err(serde::de::Error::custom)?;
-    }
-    Ok(project)
 }
 
 pub(super) fn generation<'de, D: serde::Deserializer<'de>>(

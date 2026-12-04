@@ -3,7 +3,7 @@
 use super::{
     Router,
     command::{
-        ObserverAction, RunWorkerStart, classify_start_result, coordination_commit_error_state,
+        ObserverAction, classify_start_result, coordination_commit_error_state,
         validate_observer_command_result,
     },
     plugin_host::{OWNER_INTERRUPT_TIMEOUT, PendingCommand},
@@ -35,21 +35,6 @@ pub(super) fn update_stop_settle_wait() -> Duration {
 }
 
 impl Router {
-    /// Run a dispatched `run` command to worker completion, or settle the
-    /// pre-start cancellation when Force was requested first.
-    pub(super) async fn execute_run_command(&self, dispatched: Command) {
-        let run_id = dispatched.id.clone();
-        match self.start_run_worker(dispatched) {
-            RunWorkerStart::Started | RunWorkerStart::AlreadyActive => {
-                self.wait_run_worker(&run_id).await;
-            }
-            RunWorkerStart::ForceRequested => {
-                self.settle_run_cancelled_before_start(&run_id).await;
-            }
-        }
-        self.signal_progress();
-    }
-
     /// Execute one frozen local branch integration and settle its short typed result.
     pub(super) async fn execute_git_integrate_command(
         &self,
@@ -88,7 +73,7 @@ impl Router {
             id,
             &frozen,
             &registration,
-            self.run_cancellation_receiver(),
+            self.operation_cancellation_receiver(),
             self.secret_policy_snapshot(),
         )
         .await;
@@ -213,7 +198,7 @@ impl Router {
             id,
             &frozen,
             &registration,
-            self.inner.run_cancellation.subscribe(),
+            self.operation_cancellation_receiver(),
         )
         .await;
         self.redact_native_value(&mut execution.outcome);
