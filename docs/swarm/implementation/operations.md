@@ -42,7 +42,17 @@
 - Если запись Store не проходит из-за полного диска/IO error, dispatch закрывается; принятая Task не продолжает запуск новых side effects. Известные local Runtime можно best-effort физически остановить; если `task.stop` не получил durable Store commit, клиент получает `degraded/unavailable`, а не подтверждение принятого stop. После освобождения места Swarm сверяет SQLite, control.log/runtime journal и Git, прежде чем открывать dispatch. Секреты, команды или состояние задач не удаляются автоматически ради продолжения работы.
 - A daemon panic writes a private marker with the process identity and a bounded, redacted backtrace. On recovery the Store commits one informational Owner Envelope for that identity before Swarm removes the marker. An unavailable Store or interrupted removal leaves the original marker for replay. Status and relevant diagnosis show the previous crash and recovery action. Service-manager restart exhaustion retains its separate evidence and identity.
 
-Build-каталоги и кеши завершённой попытки удаляются вместе с её worktree; незавершённые сохраняются до сверки (ADA SYS-D28).
+The daemon checks the Store and destination volumes before new launches, turns,
+and build-capable checks. Below the accepted reserve, it holds new effects and
+records one Owner Envelope per affected volume. The queued work checks the
+reserve again on retry. Stop, cancel, and readback can still reconcile custody.
+
+On Windows, a bounded sweep reclaims frozen-profile scratch in a managed
+worktree after the Agent generation is terminal and its custody is closed.
+The sweep also runs when automatic whole-worktree cleanup is disabled. The
+worktree, Git refs, tracked files, and changes outside the declared scratch
+stay available. Stand expiry uses the registered stand identity, expiry, and
+custody evidence.
 
 ### Рестарт, обновление, откат, упаковка
 

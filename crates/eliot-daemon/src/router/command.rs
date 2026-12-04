@@ -1250,22 +1250,6 @@ impl Router {
         start_binding: &Option<StartBinding>,
     ) -> Option<DispatchedCommand> {
         loop {
-            // Pressure may keep this worker waiting after an owner Stop or
-            // cancellation. Re-read the durable command state before each
-            // retry so terminal intent releases the waiter without dispatch.
-            let current = self.inner.store.lock().await.get_command(id);
-            match current {
-                Ok(Some(command))
-                    if matches!(command.state, CommandState::Accepted | CommandState::Queued) =>
-                {
-                    // Still eligible for first dispatch.
-                }
-                Ok(_) => return None,
-                Err(_) => {
-                    tokio::time::sleep(std::time::Duration::from_secs(5)).await;
-                    continue;
-                }
-            }
             self.refresh_model_hold_for_dispatch(command).await;
             if !self.wait_for_disk_reserve(id, command).await {
                 return None;
@@ -1418,6 +1402,7 @@ impl Router {
             return true;
         }
         loop {
+            let retry_at = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
             let current = self.inner.store.lock().await.get_command(id);
             match current {
                 Ok(Some(command))
@@ -1427,7 +1412,10 @@ impl Router {
                 }
                 Ok(_) => return false,
                 Err(_) => {
-                    tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                    if self.inner.mode.load(Ordering::SeqCst) != super::MODE_OPEN {
+                        return false;
+                    }
+                    tokio::time::sleep_until(retry_at).await;
                     continue;
                 }
             }
@@ -1437,8 +1425,8 @@ impl Router {
                 Ok(None) => return true,
                 Err(error) => {
                     crate::logging::record(
-                        &SecretPolicy::new(self.daemon_secrets()),
-                        error.code.as_str(),
+                        &self.secret_policy_snapshot(),
+                        "daemon.command_disk_reserve_unavailable",
                         &[("command", id)],
                         Some(&error),
                     );
@@ -1447,7 +1435,10 @@ impl Router {
             // Disk space may be freed without a Store event. Bounded polling
             // keeps this retryable while the command-state read above lets a
             // durable stop or cancellation release the waiter promptly.
-            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+            if self.inner.mode.load(Ordering::SeqCst) != super::MODE_OPEN {
+                return false;
+            }
+            tokio::time::sleep_until(retry_at).await;
         }
     }
 
@@ -1455,6 +1446,24 @@ impl Router {
     /// lock across disk inspection. Agent work runs on its workspace volume;
     /// project and script operations can provide their workspace directly.
     async fn command_disk_workspace(&self, command: &Command) -> Option<std::path::PathBuf> {
+        if command.verb == "git.integrate" {
+            return command
+                .args
+                .get("canonical_checkout")
+                .and_then(Value::as_str)
+                .map(std::path::PathBuf::from);
+        }
+        if command.verb == "run" {
+            let frozen: FrozenScriptRun = serde_json::from_value(command.args.clone()).ok()?;
+            let cwd = frozen.definition.cwd.as_deref().map(std::path::Path::new);
+            if let Some(cwd) = cwd.filter(|path| path.is_absolute()) {
+                return Some(cwd.to_path_buf());
+            }
+            let root = crate::scripts::freeze::event_workspace(&frozen.context)
+                .map(std::path::Path::new)
+                .or_else(|| std::path::Path::new(&frozen.entry.canonical_path).parent())?;
+            return Some(cwd.map_or_else(|| root.to_path_buf(), |cwd| root.join(cwd)));
+        }
         if command.verb == "switch" {
             let launch = command.args.get("launch");
             if let Some(project) = launch
@@ -1503,19 +1512,6 @@ impl Router {
             .args
             .get("workspace")
             .and_then(Value::as_str)
-            .or_else(|| {
-                command
-                    .args
-                    .get("canonical_checkout")
-                    .and_then(Value::as_str)
-            })
-            .or_else(|| {
-                command
-                    .args
-                    .get("definition")
-                    .and_then(|definition| definition.get("cwd"))
-                    .and_then(Value::as_str)
-            })
             .or_else(|| {
                 command
                     .args

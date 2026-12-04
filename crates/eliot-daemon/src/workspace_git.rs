@@ -1208,6 +1208,114 @@ impl WorkspaceGit {
         Ok((subject.head, candidates.into_iter().collect()))
     }
 
+    /// Enumerate only declared scratch for reclamation while preserving any
+    /// unrelated dirty source in the worktree. Unlike full worktree removal,
+    /// this operation never requires the worktree to be clean: it ignores
+    /// paths outside the frozen scratch prefixes and refuses scratch prefixes
+    /// containing tracked paths.
+    #[cfg(windows)]
+    pub(crate) async fn scratch_reclaim_candidates(
+        &self,
+        preparation: &WorkspacePreparation,
+        scratch: &[String],
+        deadline: Instant,
+    ) -> Result<(String, Vec<PathBuf>)> {
+        let subject = self.subject(preparation, deadline).await?;
+        let root = &subject.target.root;
+        let mut allowed = BTreeSet::new();
+        for value in scratch {
+            if Instant::now() >= deadline {
+                return Err(problem(
+                    ErrorCode::Unavailable,
+                    "scratch preflight deadline elapsed",
+                ));
+            }
+            let relative = scratch_relative(value)?;
+            let prefix = destination_path(&path_text(&root.join(relative))?)?;
+            if prefix == *root || !prefix.starts_with(root) {
+                return Err(problem(
+                    ErrorCode::NotAllowed,
+                    "scratch prefix escapes the exact worktree",
+                ));
+            }
+            allowed.insert(prefix);
+        }
+        if allowed.is_empty() {
+            self.confirm_subject(preparation, &subject, deadline)
+                .await?;
+            return Ok((subject.head, Vec::new()));
+        }
+
+        let cached = scratch_paths(self.git.cached_index_paths(root, deadline).await?)?;
+        let head = scratch_paths(self.git.head_tree_paths(root, deadline).await?)?;
+        for relative in cached.union(&head) {
+            if Instant::now() >= deadline {
+                return Err(problem(
+                    ErrorCode::Unavailable,
+                    "scratch preflight deadline elapsed",
+                ));
+            }
+            let tracked = destination_path(&path_text(&root.join(relative))?)?;
+            if allowed.iter().any(|prefix| tracked.starts_with(prefix)) {
+                return Err(problem(
+                    ErrorCode::NotAllowed,
+                    "declared scratch contains tracked source",
+                ));
+            }
+        }
+
+        let other = self.scratch_listing(root, UNTRACKED_ARGS, deadline).await?;
+        let ignored = self.scratch_listing(root, IGNORED_ARGS, deadline).await?;
+        let mut candidates = BTreeSet::new();
+        for relative in other.union(&ignored) {
+            if Instant::now() >= deadline {
+                return Err(problem(
+                    ErrorCode::Unavailable,
+                    "scratch preflight deadline elapsed",
+                ));
+            }
+            let path = destination_path(&path_text(&root.join(relative))?)?;
+            if path == *root || !path.starts_with(root) {
+                return Err(problem(
+                    ErrorCode::NotAllowed,
+                    "scratch candidate escapes the exact worktree",
+                ));
+            }
+            if !allowed.iter().any(|prefix| path.starts_with(prefix)) {
+                continue;
+            }
+            let metadata = fs::symlink_metadata(&path).map_err(|_| {
+                problem(
+                    ErrorCode::Unavailable,
+                    "scratch candidate metadata is unavailable",
+                )
+            })?;
+            if !metadata.file_type().is_file() {
+                return Err(problem(
+                    ErrorCode::Unavailable,
+                    "scratch coverage includes a directory, symlink, or nonregular file",
+                ));
+            }
+            candidates.insert(path);
+        }
+
+        let cached_readback = scratch_paths(self.git.cached_index_paths(root, deadline).await?)?;
+        let head_readback = scratch_paths(self.git.head_tree_paths(root, deadline).await?)?;
+        if cached != cached_readback
+            || head != head_readback
+            || other != self.scratch_listing(root, UNTRACKED_ARGS, deadline).await?
+            || ignored != self.scratch_listing(root, IGNORED_ARGS, deadline).await?
+        {
+            return Err(problem(
+                ErrorCode::Unavailable,
+                "scratch/index coverage changed during preflight",
+            ));
+        }
+        self.confirm_subject(preparation, &subject, deadline)
+            .await?;
+        Ok((subject.head, candidates.into_iter().collect()))
+    }
+
     async fn scratch_listing(
         &self,
         root: &Path,

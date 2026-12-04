@@ -1101,6 +1101,145 @@ impl WorkspaceManager {
         })
     }
 
+    /// Remove only frozen-profile scratch files from a stopped managed worktree.
+    /// Source paths are deliberately outside this operation's write set.
+    #[cfg(windows)]
+    pub(crate) async fn reclaim_terminal_scratch(
+        &self,
+        preparation: &WorkspacePreparation,
+    ) -> Result<Option<usize>> {
+        if preparation.phase != WorkspacePhase::Ready {
+            return Ok(None);
+        }
+        require_managed_cleanup_path(&self.inner.data_root, Path::new(&preparation.worktree_path))?;
+        let slot = self.register_slot(preparation).await?;
+        let _operation = slot.operation.lock().await;
+        if !workspace_git_effect_quiescent(&slot) {
+            return Ok(None);
+        }
+        let profile = {
+            let _gate = slot.gate.clone().lock_owned().await;
+            let _startup = self.inner.startup_gate.lock().await;
+            if self.inner.startup_closed.load(Ordering::SeqCst) {
+                return Ok(None);
+            }
+            let store = self.inner.store.lock().await;
+            let Some(profile) = self.scratch_reclaim_profile(&store, preparation)? else {
+                return Ok(None);
+            };
+            if store.has_open_git_sources_within(&preparation.worktree_path)? {
+                return Ok(None);
+            }
+            profile
+        };
+        let scratch = frozen_scratch(&profile)?;
+        if scratch.is_empty() {
+            return Ok(Some(0));
+        }
+        let deadline = Instant::now() + CLEANUP_TIME;
+        let git = WorkspaceGit::new()?;
+        // Full-worktree preflight intentionally refuses dirty source. Scratch
+        // reclaim has a narrower write set and ignores unrelated changes.
+        let (_, candidates) = git
+            .scratch_reclaim_candidates(preparation, &scratch, deadline)
+            .await?;
+        let (_, confirmed) = git
+            .scratch_reclaim_candidates(preparation, &scratch, deadline)
+            .await?;
+        if candidates.iter().any(|path| !confirmed.contains(path)) {
+            return Err(problem(
+                ErrorCode::IdentityChanged,
+                "scratch candidates changed during reclaim preflight",
+            ));
+        }
+        let mut removed = 0;
+        for candidate in candidates {
+            if Instant::now() >= deadline {
+                return Err(problem(
+                    ErrorCode::Unavailable,
+                    "scratch reclaim deadline elapsed",
+                ));
+            }
+            let _gate = slot.gate.clone().lock_owned().await;
+            let _startup = self.inner.startup_gate.lock().await;
+            if self.inner.startup_closed.load(Ordering::SeqCst) {
+                return Err(problem(
+                    ErrorCode::Unavailable,
+                    "daemon shutdown closed scratch reclaim",
+                ));
+            }
+            let store = self.inner.store.lock().await;
+            let Some(current_profile) = self.scratch_reclaim_profile(&store, preparation)? else {
+                return Ok(None);
+            };
+            if current_profile != profile
+                || store.has_open_git_sources_within(&preparation.worktree_path)?
+            {
+                return Err(problem(
+                    ErrorCode::Unknown,
+                    "scratch reclaim custody changed",
+                ));
+            }
+            drop(store);
+            let file = self.checked_scratch_file(preparation, &scratch, &candidate)?;
+            let observed = fs::File::open(&file)
+                .map_err(|_| problem(ErrorCode::Unknown, "scratch candidate changed"))?;
+            let expected_identity = eliot_plugin::file_identity(&observed).map_err(|_| {
+                problem(ErrorCode::IdentityChanged, "scratch file identity changed")
+            })?;
+            let (parent, name) = file
+                .parent()
+                .zip(file.file_name())
+                .ok_or_else(|| problem(ErrorCode::NotAllowed, "scratch candidate has no parent"))?;
+            let parent = crate::platform::script_file::Directory::open(parent)?;
+            let pinned = parent
+                .open_cleanup_file(name)
+                .map_err(|_| problem(ErrorCode::Unknown, "scratch candidate changed"))?
+                .ok_or_else(|| problem(ErrorCode::Unknown, "scratch candidate disappeared"))?;
+            let current_identity = eliot_plugin::file_identity(&pinned).map_err(|_| {
+                problem(ErrorCode::IdentityChanged, "scratch file identity changed")
+            })?;
+            if expected_identity != current_identity {
+                return Err(problem(
+                    ErrorCode::IdentityChanged,
+                    "scratch file identity changed",
+                ));
+            }
+            crate::platform::script_file::remove_cleanup_file(pinned)?;
+            removed += 1;
+        }
+        Ok(Some(removed))
+    }
+
+    #[cfg(not(windows))]
+    pub(crate) async fn reclaim_terminal_scratch(
+        &self,
+        _preparation: &WorkspacePreparation,
+    ) -> Result<Option<usize>> {
+        Ok(None)
+    }
+
+    #[cfg(windows)]
+    fn scratch_reclaim_profile(
+        &self,
+        store: &eliot_store::Store,
+        preparation: &WorkspacePreparation,
+    ) -> Result<Option<Value>> {
+        let current = store
+            .get_workspace(&preparation.agent)?
+            .ok_or_else(|| problem(ErrorCode::NotFound, "managed workspace disappeared"))?;
+        let agent = store
+            .get_agent(&preparation.agent)?
+            .ok_or_else(|| problem(ErrorCode::NotFound, "workspace owner disappeared"))?;
+        if current != *preparation {
+            return Ok(None);
+        }
+        if !store.managed_worktree_scratch_reclaim_allowed(preparation)? {
+            return Ok(None);
+        }
+        Ok(Some(agent.profile_snapshot))
+    }
+
     async fn remove_workspace(
         &self,
         command: &CoreCommand,

@@ -148,6 +148,49 @@ pub fn cleanup_worktree_command_id(apply_id: &str, artifact_id: &str) -> Result<
 }
 
 impl Store {
+    /// Exact managed-worktree custody gate for scratch-only reclamation. This
+    /// keeps the source worktree and applies the same process/source, borrower,
+    /// project-assignment, and generation checks as artifact retirement.
+    pub fn managed_worktree_scratch_reclaim_allowed(
+        &self,
+        preparation: &core::WorkspacePreparation,
+    ) -> Result<bool> {
+        let Some(workspace) = self.get_workspace(&preparation.agent)? else {
+            return Ok(false);
+        };
+        let Some(agent) = self.get_agent(&preparation.agent)? else {
+            return Ok(false);
+        };
+        if workspace != *preparation
+            || workspace.phase != core::WorkspacePhase::Ready
+            || workspace.target_generation != agent.generation
+            || !agent.state.is_terminal()
+            || agent.observe_only
+        {
+            return Ok(false);
+        }
+        let artifact = ArtifactView {
+            id: String::new(),
+            agent: agent.id,
+            generation: agent.generation,
+            project: agent.project,
+            tree: Vec::new(),
+            path: preparation.worktree_path.clone(),
+            kind: ArtifactKind::Worktree,
+            purpose: "managed worktree scratch reclaim".to_owned(),
+            identity: String::new(),
+            created_at: agent.created_at,
+            expires_at: None,
+            state: "registered".to_owned(),
+            reconciliation: None,
+            git: None,
+        };
+        if !self.cleanup_agent_quiescent(&artifact)? {
+            return Ok(false);
+        }
+        Ok(self.cleanup_worktree_blocker(&artifact)?.is_none())
+    }
+
     pub fn artifact_capacity(&self) -> Result<ArtifactCapacityView> {
         self.ensure_committed_reads()?;
         artifact_capacity(&self.connection)

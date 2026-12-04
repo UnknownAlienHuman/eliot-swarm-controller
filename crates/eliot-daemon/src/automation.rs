@@ -1190,14 +1190,29 @@ async fn join_cleanup_task(task: &mut Option<tokio::task::JoinHandle<Option<Stri
     }
 }
 
+async fn join_scratch_task(task: &mut Option<tokio::task::JoinHandle<()>>) {
+    if let Some(task) = task.take() {
+        let _ = task.await;
+    }
+}
+
 pub(crate) async fn run_global_rules(
     router: Router,
     start: RuleWorkerStart,
     shutdown: watch::Receiver<bool>,
 ) -> Result<RuleWorkerExit> {
     let mut cleanup_task = None;
-    let result = run_global_rules_inner(router, start, shutdown, &mut cleanup_task).await;
+    let mut scratch_task = None;
+    let result = run_global_rules_inner(
+        router,
+        start,
+        shutdown,
+        &mut cleanup_task,
+        &mut scratch_task,
+    )
+    .await;
     join_cleanup_task(&mut cleanup_task).await;
+    join_scratch_task(&mut scratch_task).await;
     result
 }
 
@@ -1210,6 +1225,7 @@ async fn run_global_rules_inner(
     start: RuleWorkerStart,
     mut shutdown: watch::Receiver<bool>,
     cleanup_task: &mut Option<tokio::task::JoinHandle<Option<String>>>,
+    scratch_task: &mut Option<tokio::task::JoinHandle<()>>,
 ) -> Result<RuleWorkerExit> {
     let mut rules = start.global_rules;
     let mut project_rules = start.project_rules;
@@ -1266,6 +1282,7 @@ async fn run_global_rules_inner(
     let mut cleanup_after = None;
     let mut terminal_cargo = std::collections::BTreeSet::new();
     let mut last_cleanup_at: Option<std::time::Instant> = None;
+    let mut last_scratch_at: Option<std::time::Instant> = None;
     let mut cleanup_enabled = false;
     let mut notices = initial_notices;
     let mut owner_config_notices = ReloadNoticeContext::default();
@@ -1338,6 +1355,7 @@ async fn run_global_rules_inner(
     loop {
         if *shutdown.borrow() {
             join_cleanup_task(cleanup_task).await;
+            join_scratch_task(scratch_task).await;
             return Ok(RuleWorkerExit::Shutdown);
         }
         if recover_rule_children {
@@ -1428,6 +1446,7 @@ async fn run_global_rules_inner(
             changed = progress.changed() => {
                 if changed.is_err() {
                     join_cleanup_task(cleanup_task).await;
+                    join_scratch_task(scratch_task).await;
                     return Ok(RuleWorkerExit::Exited);
                 }
                 recover_rule_children = true;
@@ -1435,6 +1454,7 @@ async fn run_global_rules_inner(
             changed = arbitration.changed() => {
                 if changed.is_err() {
                     join_cleanup_task(cleanup_task).await;
+                    join_scratch_task(scratch_task).await;
                     return Ok(RuleWorkerExit::Exited);
                 }
                 arbitrate_launches = true;
@@ -1469,6 +1489,7 @@ async fn run_global_rules_inner(
                 }
                 Err(broadcast::error::RecvError::Closed) => {
                     join_cleanup_task(cleanup_task).await;
+                    join_scratch_task(scratch_task).await;
                     return Err(Error::new(ErrorCode::Unavailable, "event bus is closed"));
                 }
             },
@@ -1518,9 +1539,18 @@ async fn run_global_rules_inner(
                     None
                 };
             }
+            _ = async {
+                match scratch_task.as_mut() {
+                    Some(task) => { let _ = task.await; }
+                    None => std::future::pending::<()>().await,
+                }
+            } => {
+                *scratch_task = None;
+            }
         }
         if shutdown_requested {
             join_cleanup_task(cleanup_task).await;
+            join_scratch_task(scratch_task).await;
             return Ok(RuleWorkerExit::Shutdown);
         }
         if let Some(watcher) = &mut watcher {
@@ -1562,6 +1592,16 @@ async fn run_global_rules_inner(
                     .release_terminal_cargo_targets(&agent, generation)
                     .await;
                 after
+            }));
+        }
+
+        if scratch_task.is_none()
+            && last_scratch_at.is_none_or(|last| last.elapsed() >= Duration::from_secs(2))
+        {
+            last_scratch_at = Some(std::time::Instant::now());
+            let scratch_router = router.clone();
+            *scratch_task = Some(tokio::spawn(async move {
+                scratch_router.auto_reclaim_terminal_scratch().await;
             }));
         }
         if !reload_requested {

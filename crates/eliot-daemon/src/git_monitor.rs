@@ -60,6 +60,7 @@ fn is_metadata_read(args: &[&str]) -> bool {
             "remote.origin.url",
         ]
         | ["worktree", "list", "--porcelain", "-z"]
+        | ["ls-tree", "-r", "--name-only", "-z", "HEAD"]
         | ["symbolic-ref", "--quiet", "--no-recurse", "HEAD"]
         | ["symbolic-ref", "--quiet", "HEAD"]
         | [
@@ -452,6 +453,22 @@ impl GitProbe {
             .index_snapshot(root, &[], deadline, Gitlinks::NamesOnly)
             .await?;
         Ok(index.into_keys().collect())
+    }
+
+    #[cfg(windows)]
+    pub(crate) async fn head_tree_paths(
+        &self,
+        root: &Path,
+        deadline: Instant,
+    ) -> Result<BTreeSet<String>> {
+        let args = ["ls-tree", "-r", "--name-only", "-z", "HEAD"];
+        let overrides = self.safe_overrides(root, deadline).await?;
+        let command = self.build_command(root, &args, &overrides, None)?;
+        let (code, paths) = Self::capture_git(command, &[], deadline, read_path_listing).await?;
+        if code != 0 {
+            return Err(unavailable("Git HEAD path listing failed"));
+        }
+        Ok(paths)
     }
 
     async fn filter_attributes(
