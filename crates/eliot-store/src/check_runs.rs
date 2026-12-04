@@ -974,7 +974,7 @@ impl Store {
         self.ensure_task_control_durable()?;
         self.task_write(|tx| {
             let state = load_task_execution_state_on(tx, &scope.task)?;
-            if !scope_is_current(&state, scope) || !scan_scope_is_ready(&state) {
+            if !scan_scope_is_ready_on(tx, &state, scope, key)? {
                 return Ok(None);
             }
             if clean_secret_scan_receipt_on(tx, key)?.is_some() {
@@ -1017,7 +1017,7 @@ impl Store {
     ) -> Result<bool> {
         self.task_write(|tx| {
             let state = load_task_execution_state_on(tx, &scope.task)?;
-            if !scope_is_current(&state, scope) || !scan_scope_is_ready(&state) {
+            if !scan_scope_is_ready_on(tx, &state, scope, key)? {
                 return Ok(false);
             }
             let (status, exit, reason) = match outcome {
@@ -1100,6 +1100,56 @@ impl Store {
             Ok(events)
         })
     }
+}
+
+fn scan_scope_is_ready_on(
+    conn: &Connection,
+    state: &core::TaskExecutionState,
+    scope: &CommandScope,
+    key: &SecretScanKey,
+) -> Result<bool> {
+    if !scope_is_current(state, scope) {
+        return Ok(false);
+    }
+    if scan_scope_is_ready(state) {
+        return Ok(true);
+    }
+    if state.status != TaskStatus::Held
+        || state.held_reason.as_deref() != Some("gate:merge")
+        || !state.current_attempt.as_ref().is_some_and(|attempt| {
+            matches!(
+                attempt.status,
+                AttemptStatus::Parked | AttemptStatus::Stopped
+            )
+        })
+    {
+        return Ok(false);
+    }
+    // The merge worker still scans while the Owner sees the planned Gate.
+    // Admit only the exact outgoing range of that Step.
+    Ok(db!(conn.query_row(
+        "SELECT EXISTS(
+            SELECT 1 FROM integration_steps s JOIN tasks t ON t.id=s.task_id
+             WHERE s.id=?1 AND s.task_id=?2 AND s.rev=?3 AND s.gen=?4
+               AND s.kind='push_main' AND s.state='planned'
+               AND json_extract(t.gate_wait,'$.subject.kind')='merge'
+               AND json_extract(t.gate_wait,'$.subject.step_id')=s.id
+               AND json_extract(s.input,'$.author.attempt_id')=?5
+               AND json_extract(s.input,'$.base')=?6 AND json_extract(s.input,'$.tree')=?7
+               AND s.new_oid=?8
+        )",
+        params![
+            scope.op_id,
+            scope.task,
+            scope.rev,
+            scope.r#gen,
+            scope.attempt_id,
+            key.base,
+            key.tree,
+            key.tip
+        ],
+        |row| row.get(0),
+    )))
 }
 
 fn scan_scope_is_ready(state: &core::TaskExecutionState) -> bool {
