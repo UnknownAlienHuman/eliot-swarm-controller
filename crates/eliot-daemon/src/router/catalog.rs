@@ -3348,6 +3348,7 @@ fn harness_ui(capabilities: HarnessCapabilities) -> HarnessUiCapabilities {
         signed_in_probe: capabilities
             .native_auth
             .is_some_and(|auth| auth.signed_in_check.is_some()),
+        native_discovery: capabilities.native_discovery,
     }
 }
 

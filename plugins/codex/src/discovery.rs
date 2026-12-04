@@ -24,7 +24,7 @@ use eliot_core::api::harness::{
 use eliot_core::{
     Error, NativeStoreBinding, Result, SecretPolicy,
     api::{
-        DiscoverCoverage, DiscoverPage, DiscoverSubject, MAX_DISCOVER_PAGE_BYTES,
+        DiscoverCoverage, DiscoverCustody, DiscoverPage, DiscoverSubject, MAX_DISCOVER_PAGE_BYTES,
         MAX_DISCOVER_PAGE_ENTRIES,
     },
     canonical_json_sha256,
@@ -44,7 +44,7 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
-    time::Duration,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tokio::{
     task::JoinHandle,
@@ -59,7 +59,9 @@ const MAX_CURSOR_BYTES: usize = 16 * 1024;
 const MAX_NATIVE_CURSOR_BYTES: usize = 8 * 1024;
 const MAX_REFERENCE_BYTES: usize = 256;
 const MAX_TEXT_BYTES: usize = 4096;
-const CURSOR_PREFIX: &str = "codex-discover-v1:";
+const CURSOR_PREFIX: &str = "codex-discover-v2:";
+// Codex rust-v0.173.0, codex-rs/state/src/sqlite.rs, STATE_DB_FILENAME.
+const STATE_DB: &str = "state_5.sqlite";
 
 const SOURCE_KINDS: [NativeDiscoverySourceKind; 10] = [
     NativeDiscoverySourceKind::Cli,
@@ -81,6 +83,7 @@ struct Cursor {
     native_scope: String,
     binding: String,
     store_binding: String,
+    source_revision: String,
     native_cursor: String,
 }
 
@@ -1605,6 +1608,10 @@ async fn read_page(
     // Scope and cursor remain bound to the original selection, not the forced
     // query process's synthetic sessionFlags layer.
     let scope = &store.scope;
+    let source_revision = inventory_revision(store.root())?;
+    if cursor.is_some_and(|cursor| cursor.source_revision != source_revision) {
+        return Err(inventory_changed());
+    }
 
     let query = NativeThreadListParams {
         cursor: cursor.map(|cursor| cursor.native_cursor.clone()),
@@ -1630,6 +1637,13 @@ async fn read_page(
                 "Codex discovery thread/list failed",
             )
         })?;
+    let observed_at = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|duration| i64::try_from(duration.as_millis()).ok());
+    if inventory_revision(store.root())? != source_revision {
+        return Err(inventory_changed());
+    }
     reject_secrets(&response, secrets)?;
     let page: NativeThreadListResponse =
         serde_json::from_value(response).map_err(|_| invalid_page())?;
@@ -1645,7 +1659,11 @@ async fn read_page(
                 "Codex discovery page repeats a native reference",
             ));
         }
-        let subject = project_subject(thread)?;
+        let subject = DiscoverSubject {
+            workspace: None,
+            custody: Some(DiscoverCustody::Unknown),
+            ..project_subject(thread)?
+        };
         if encoded_len(&subject)? > MAX_EVENT_BYTES {
             return Err(too_large());
         }
@@ -1663,10 +1681,11 @@ async fn read_page(
         let encoded = format!(
             "{CURSOR_PREFIX}{}",
             serde_json::to_string(&Cursor {
-                version: 1,
+                version: 2,
                 native_scope: scope.clone(),
                 binding: binding.to_owned(),
                 store_binding: store.binding.clone(),
+                source_revision,
                 native_cursor: next,
             })
             .map_err(|_| invalid_page())?
@@ -1681,6 +1700,7 @@ async fn read_page(
     let value = serde_json::to_value(DiscoverPage {
         harness: "codex".to_owned(),
         native_scope: scope.clone(),
+        observed_at,
         subjects,
         next_cursor,
         coverage: DiscoverCoverage {
@@ -1696,6 +1716,29 @@ async fn read_page(
     Ok(value)
 }
 
+fn inventory_revision(root: &Path) -> Result<String> {
+    // Codex's native list cursor is a keyset position. Between queries the
+    // index can receive new writes in the main file, WAL, or rollback journal.
+    // Only stat these known files. An empty sidecar can come from reader startup.
+    let names = [STATE_DB, "state_5.sqlite-wal", "state_5.sqlite-journal"];
+    let mut files = Vec::with_capacity(names.len());
+    for name in names {
+        let metadata = match std::fs::symlink_metadata(root.join(name)) {
+            Ok(metadata) if metadata.is_file() => metadata,
+            Err(error) if name != STATE_DB && error.kind() == std::io::ErrorKind::NotFound => {
+                continue;
+            }
+            _ => return Err(unverified_store()),
+        };
+        if name != STATE_DB && metadata.len() == 0 {
+            continue;
+        }
+        let modified = metadata.modified().map_err(|_| unverified_store())?;
+        files.push((name, metadata.len(), modified, metadata.created().ok()));
+    }
+    fingerprint(serde_json::to_value(files).map_err(|_| unverified_store())?)
+}
+
 pub(crate) fn project_subject(thread: NativeDiscoveryThread) -> Result<DiscoverSubject> {
     check_text(&thread.id, MAX_REFERENCE_BYTES, true)?;
     check_text(&thread.cwd, MAX_TEXT_BYTES, false)?;
@@ -1707,6 +1750,7 @@ pub(crate) fn project_subject(thread: NativeDiscoveryThread) -> Result<DiscoverS
         updated_at: Some(milliseconds(thread.updated_at)?),
         source: Some(source_label(&thread.source).to_owned()),
         ephemeral: Some(thread.ephemeral),
+        custody: None,
     })
 }
 
@@ -1906,15 +1950,10 @@ fn decode_cursor(raw: Option<&str>, binding: &str, scope: Option<&str>) -> Resul
     .map_err(|_| cursor_mismatch())?;
     check_text(&cursor.native_scope, MAX_REFERENCE_BYTES, true)?;
     check_text(&cursor.native_cursor, MAX_NATIVE_CURSOR_BYTES, true)?;
-    if cursor.store_binding.len() != 64
-        || !cursor
-            .store_binding
-            .bytes()
-            .all(|byte| byte.is_ascii_hexdigit())
-    {
-        return Err(cursor_mismatch());
-    }
-    if cursor.version != 1
+    if [&cursor.store_binding, &cursor.source_revision]
+        .into_iter()
+        .any(|digest| digest.len() != 64 || !digest.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        || cursor.version != 2
         || cursor.binding != binding
         || scope.is_some_and(|scope| scope != cursor.native_scope)
     {
@@ -2013,6 +2052,13 @@ fn cursor_mismatch() -> Error {
     Error::new(
         ErrorCode::CursorMismatch,
         "Codex discovery cursor does not match its profile, environment, store, scope or query",
+    )
+}
+
+fn inventory_changed() -> Error {
+    Error::new(
+        ErrorCode::CursorMismatch,
+        "Codex session inventory changed; refresh from the first page",
     )
 }
 

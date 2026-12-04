@@ -10,6 +10,13 @@ use crate::{Error, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+#[derive(schemars::JsonSchema, Clone, Copy, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DiscoverCustody {
+    /// This source cannot establish which process, if any, can still write.
+    Unknown,
+}
+
 #[derive(schemars::JsonSchema, Clone, Debug, Serialize, Deserialize)]
 pub struct DiscoverSubject {
     pub native_ref: String,
@@ -19,6 +26,8 @@ pub struct DiscoverSubject {
     pub updated_at: Option<i64>,
     pub source: Option<String>,
     pub ephemeral: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custody: Option<DiscoverCustody>,
 }
 
 #[derive(schemars::JsonSchema, Clone, Debug, Serialize, Deserialize)]
@@ -31,6 +40,9 @@ pub struct DiscoverCoverage {
 pub struct DiscoverPage {
     pub harness: String,
     pub native_scope: String,
+    /// Time the native reader sampled this page, in Unix milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observed_at: Option<i64>,
     pub subjects: Vec<DiscoverSubject>,
     pub next_cursor: Option<String>,
     pub coverage: DiscoverCoverage,

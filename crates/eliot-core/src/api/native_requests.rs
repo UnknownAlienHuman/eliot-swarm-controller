@@ -97,6 +97,7 @@ impl AgentDiscoverRequest {
                 .as_ref()
                 .is_some_and(|value| value != &page.native_scope)
             || !bounded_text(&page.native_scope, 512)
+            || page.observed_at.is_some_and(|time| time < 0)
             || page.subjects.len() > self.limit
             || !bounded_text(&page.coverage.kind, 128)
             || page.coverage.complete != page.next_cursor.is_none()
