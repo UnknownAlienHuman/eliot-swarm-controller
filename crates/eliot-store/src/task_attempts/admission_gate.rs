@@ -393,7 +393,11 @@ impl Store {
                 return provider_fallback_routes_on(&self.connection, project, &attempt, "manager");
             }
         }
-        selected_routes_for_task_on(&self.connection, task, project)
+        Ok(
+            selected_project_route_on(&self.connection, project, AttemptRole::Manager)?
+                .into_iter()
+                .collect(),
+        )
     }
 
     pub(crate) fn claim_task_gate_on(
@@ -743,6 +747,7 @@ fn provider_fallback_routes_on(
                 continue;
             };
             if !eligible_executor_route(route, &project.profiles)
+                || (role == "manager" && route.harness == "copilot")
                 || task_route_on_hold(conn, route)?
                 || candidates
                     .iter()
@@ -762,9 +767,11 @@ fn eligible_executor_route(route: &RouteDefinition, profiles: &[String]) -> bool
             .task_route_minimum
             .is_some()
         && (profiles.is_empty()
-            || profiles
-                .iter()
-                .any(|profile| profile == route.qualification_profile()))
+            || profiles.iter().any(|profile| {
+                profile == route.qualification_profile()
+                    || (route.harness == "copilot"
+                        && core::api::cloud_route_selector(profile) == Some(route.id.as_str()))
+            }))
 }
 
 fn replacement_basis_on(
@@ -1288,9 +1295,17 @@ pub(super) fn qualified_binding_matches(
             == RouteQualificationStatus::Qualified)
 }
 
-pub(super) fn selected_executor_route_on(
+fn selected_executor_route_on(
     conn: &Connection,
     project: &str,
+) -> Result<Option<(i64, RouteDefinition)>> {
+    selected_project_route_on(conn, project, AttemptRole::Executor)
+}
+
+fn selected_project_route_on(
+    conn: &Connection,
+    project: &str,
+    role: AttemptRole,
 ) -> Result<Option<(i64, RouteDefinition)>> {
     if project.is_empty() {
         return Ok(None);
@@ -1305,7 +1320,10 @@ pub(super) fn selected_executor_route_on(
     let mut eligible = routes
         .route
         .into_iter()
-        .filter(|route| eligible_executor_route(route, &project.profiles))
+        .filter(|route| {
+            eligible_executor_route(route, &project.profiles)
+                && (role == AttemptRole::Executor || route.harness != "copilot")
+        })
         .collect::<Vec<_>>();
     eligible.sort_by_key(|route| std::cmp::Reverse(route.priority));
     if eligible.len() > 1 && eligible[0].priority == eligible[1].priority {
