@@ -879,6 +879,10 @@ pub(super) fn triggers_at_revision(
     definition_at_revision(conn, TRIGGERS, rev)
 }
 
+pub(super) fn triggers_revision(conn: &Connection) -> Result<i64> {
+    revision(conn, TRIGGERS)
+}
+
 fn definition_at_revision<T: DeserializeOwned>(
     conn: &Connection,
     kind: &str,

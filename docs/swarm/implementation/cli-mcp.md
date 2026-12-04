@@ -172,10 +172,13 @@ Launcher передаёт argv prefix и хвост после `--` отдель
 
 ## CLI и MCP
 
-Грамматика CLI описывается вручную и разбирается clap; команда вызывает запись METHODS. MCP предоставляет ровно два инструмента:
+Грамматика CLI описывается вручную и разбирается clap; команда вызывает запись METHODS. MCP предоставляет три инструмента:
 
 - `swarm_search(query)` — разрешённые методы, краткое описание и схема аргументов;
-- `swarm_run(command, args)` — проверка схемы/полномочий и вызов того же диспетчера.
+- `swarm_run(command, args)` — проверка схемы/полномочий и вызов того же диспетчера;
+- `swarm_read(command, args)` — только чтение через тот же диспетчер; мутация или неизвестный метод отклоняется структурированным `not_allowed` до вызова.
+
+Признак чтения выводится из реестра, отдельного списка нет: чтение — это запись METHODS с `mutates=false`. `task.list` и `task.get` объявлены чтением, как и `api.methods`/`api.help`, поэтому обнаружение работает и через `swarm_read`. Дескриптор `swarm_read` в списке инструментов несёт `readOnlyHint=true, destructiveHint=false, openWorldHint=false`; дескриптор `swarm_run` не менялся (`readOnlyHint=false`). Разрешённые чтения идут через тот же вызов диспетчера, что и `swarm_run`, поэтому principal, Grant, область проекта и аудит одинаковы для обоих инструментов.
 
 Это вызов зарегистрированных методов, не исполнение присланного JavaScript/Rust. Для remote_manager одновременно нужны principals, remote=true и действующий Grant для метода/проекта. SWARM_TASK, SWARM_GEN и SWARM_RUNTIME_SOCK — метки/адреса; полномочия выводятся из handshake с credential данного Attempt по [runtime.md](runtime.md), включая attempt_id. Одного peer UID или знания адреса недостаточно; агентский клиент не читает owner token.
 
@@ -246,4 +249,4 @@ Owner cancel/stop/resume/unblock используют резерв admission и�
 
 ## Приёмка
 
-Одна новая запись видна в RPC и обоих MCP-инструментах; запрещённый principal не вызывает handler; скрытый remote-метод недоступен через поиск и вызов. CLI/MCP/desktop используют один клиент; desktop не зависит от eliot-daemon/бинарного крейта. Любой desktop `Checked` reply validator работает без регистрации plugin declarations; проверка adapter-specific inventory остаётся daemon-side. `harness.list` отдаёт UI projection из тех же зарегистрированных declarations, кеш ограничен data-dir/daemon boot/protocol, а local native-auth helper не содержит callback и сохраняет Owner session и receipt-before-start. Явный и автоматический запуск демона, операторские команды и CLI startup diagnostics используют клиентские helpers. Два первых запуска дают один демон, перезапуск и закрытие UI проверяются на реальном desktop. Порядок появления команд — [backlog.md](../backlog.md), сценарии [12, 17, 21](scenarios.md).
+Одна новая запись видна в RPC, поиске и вызывающих MCP-инструментах (`swarm_run`; метод чтения — также в `swarm_read`); запрещённый principal не вызывает handler; скрытый remote-метод недоступен через поиск и вызов. Мутация через `swarm_read` даёт `not_allowed` без вызова handler. CLI/MCP/desktop используют один клиент; desktop не зависит от eliot-daemon/бинарного крейта. Любой desktop `Checked` reply validator работает без регистрации plugin declarations; проверка adapter-specific inventory остаётся daemon-side. `harness.list` отдаёт UI projection из тех же зарегистрированных declarations, кеш ограничен data-dir/daemon boot/protocol, а local native-auth helper не содержит callback и сохраняет Owner session и receipt-before-start. Явный и автоматический запуск демона, операторские команды и CLI startup diagnostics используют клиентские helpers. Два первых запуска дают один демон, перезапуск и закрытие UI проверяются на реальном desktop. Порядок появления команд — [backlog.md](../backlog.md), сценарии [12, 17, 21](scenarios.md).

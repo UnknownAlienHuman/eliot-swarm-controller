@@ -258,6 +258,11 @@ and arbitrary executable actions require an explicit replacement or retirement
 decision before switching. The trigger API accepts complete definitions with
 an expected revision and a mutation ID.
 
+The config revision guards replacement of the full definition. A trigger
+keeps its definition revision, cursor and pending ID when an edit leaves that
+trigger unchanged. Before preparing a pending action again, the scheduler
+reads the firing's ordinary admission receipt by ID.
+
 Идентичность срабатывания — (trigger id, ревизия, плановое время UTC) для cron или (trigger id, ревизия, Event.seq) для события; из неё получается устойчивый admission id. Scheduler хранит в Store курсор и не больше одного pending firing на trigger id. Правка сохраняет прежний pending с исходной ревизией и источником. До отправки pending сохраняется. Обычный Task или Envelope, его admission receipt и продвижение курсора фиксируются одной транзакцией Store. Окончательный отказ продвигает курсор при закрытии pending. После принятия действие принадлежит обычной Task/Delivery. Её последующая предметная неудача не отключает trigger.
 
 `backlog_full` до admission сохраняет pending и повторяется с тем же id после retry_after; `unavailable`, timeout или неизвестный COMMIT сначала сверяются по этому id. Новый id для повтора не создаётся. При неизвестном исходе pending и исходные ссылки сохраняются, trigger не отключается. Исходные definition/template/Event и нужный admission receipt не удаляются retention до закрытия pending; пропуск Event cursor при восстановлении виден как gap и не изображается успешной обработкой. Это не расширяет admission лимиты и не создаёт неограниченную очередь срабатываний.

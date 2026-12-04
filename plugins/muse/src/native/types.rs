@@ -362,6 +362,16 @@ pub struct NativeSessionReadResult {
     pub history: NativeSessionHistory,
     pub session: NativeSession,
     pub view_cursor: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_turn: Option<NativeLastTurn>,
+}
+
+/// Terminal summary from the native session fold, even when a view page omits it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NativeLastTurn {
+    pub turn_id: String,
+    pub terminal: NativeTurnTerminal,
 }
 
 #[derive(Serialize)]

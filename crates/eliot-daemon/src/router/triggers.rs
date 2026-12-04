@@ -71,11 +71,10 @@ impl Router {
             if checkpoint.disabled_reason.is_some() {
                 continue;
             }
-            let trigger = definition.triggers.iter().find(|trigger| {
-                trigger.id == checkpoint.trigger_id
-                    && trigger.enabled
-                    && checkpoint.revision == snapshot.triggers_rev
-            });
+            let trigger = definition
+                .triggers
+                .iter()
+                .find(|trigger| trigger.id == checkpoint.trigger_id && trigger.enabled);
             if let Err(error) = self
                 .reconcile_trigger(&checkpoint, trigger, started_at)
                 .await
@@ -129,16 +128,22 @@ impl Router {
                 return Ok(());
             }
             let events = store.read_events(checkpoint.cursor, EVENT_PAGE, Some(bounds.hi))?;
-            if let Some(event) = events
-                .iter()
-                .find(|event| event_matches(subscription, event))
-            {
-                store.select_trigger_slot(checkpoint, event.seq, true, true)
-            } else if let Some(last) = events.last() {
-                store.select_trigger_slot(checkpoint, last.seq, true, false)
-            } else {
+            let mut through = checkpoint.cursor;
+            let mut matched = false;
+            for event in &events {
+                if through.checked_add(1) != Some(event.seq) {
+                    break;
+                }
+                through = event.seq;
+                if event_matches(subscription, event) {
+                    matched = true;
+                    break;
+                }
+            }
+            if through == checkpoint.cursor {
                 return store.hold_trigger_event_gap(checkpoint, now_ms());
             }
+            store.select_trigger_slot(checkpoint, through, true, matched)
         } else {
             return Err(Error::new(
                 ErrorCode::SourceIntegrity,
@@ -160,12 +165,13 @@ impl Router {
 
     async fn dispatch_trigger(&self, trigger_id: &str, firing: &TriggerFiringView) -> Result<()> {
         let trigger = TriggerAdmission { trigger_id, firing };
-        let definition = self
-            .inner
-            .store
-            .lock()
-            .await
-            .trigger_definition_at(trigger_id, firing.revision);
+        let definition = {
+            let mut store = self.inner.store.lock().await;
+            if !store.trigger_firing_needs_dispatch(trigger)? {
+                return Ok(());
+            }
+            store.trigger_definition_at(trigger_id, firing.revision)
+        };
         let outcome = match definition {
             Ok(definition) => self.admit_trigger(trigger, definition).await,
             Err(error) if error.code == ErrorCode::SourceIntegrity => Err(Error::new(
@@ -192,8 +198,8 @@ impl Router {
                 | ErrorCode::Capacity
                 | ErrorCode::MailboxFull
                 | ErrorCode::BriefSettling => return Ok(()),
-                // Retry through the same admission with the same id. Admission
-                // reads its committed receipt before attempting a fresh write.
+                // Leave the firing pending. The next pass reads back its
+                // admission id before deciding whether to dispatch.
                 _ => return Err(error),
             },
         };

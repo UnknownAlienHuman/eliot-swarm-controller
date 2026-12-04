@@ -739,42 +739,43 @@ fn task_attempt_usage_turns(
     use eliot_core::{TurnOutcome, TurnState, TurnUsage};
 
     let mut query = db!(conn.prepare_cached(
-        "WITH receipts AS (
-             SELECT seq,kind,source,runtime_id,task_rev,data,json_extract(data,'$.turn_id') AS turn_id,
-                    json_extract(data,'$.scope.op_id') AS op_id
-             FROM events
-             WHERE task_id=?1 AND task_gen=?2 AND attempt_id=?3 AND family='turn'
-               AND ((source='runtime' AND native_id IS NOT NULL)
-                    OR (source IN ('native_readback','runtime_exit') AND kind='turn.completed')
-                    OR (source='daemon' AND kind='turn.unknown' AND json_extract(data,'$.reason')=?4))
-               AND kind IN ('turn.started','turn.completed','turn.unknown','turn.usage')
-               AND json_type(data,'$.turn_id')='text' AND json_extract(data,'$.turn_id')<>''
-         ), ranked AS (
-             SELECT *,ROW_NUMBER() OVER (PARTITION BY runtime_id,turn_id
+        "WITH ranked AS (
+             SELECT seq,ROW_NUMBER() OVER (PARTITION BY runtime_id,json_extract(data,'$.turn_id')
                  ORDER BY CASE WHEN kind='turn.completed' AND source='runtime' THEN 0
                                WHEN kind='turn.completed' THEN 1
                                WHEN kind='turn.unknown' THEN 2 ELSE 3 END,seq) AS rank
-             FROM receipts WHERE kind<>'turn.usage'
+             FROM events INDEXED BY events_task_turn_progress
+             WHERE task_id=?1 AND task_gen=?2 AND attempt_id=?3
+               AND task_id IS NOT NULL AND family IN ('turn','message','tool','request') AND family='turn'
+               AND ((source='runtime' AND native_id IS NOT NULL)
+                    OR (source IN ('native_readback','runtime_exit') AND kind='turn.completed')
+                    OR (source='daemon' AND kind='turn.unknown' AND json_extract(data,'$.reason')=?4))
+               AND kind IN ('turn.started','turn.completed','turn.unknown')
+               AND json_type(data,'$.turn_id')='text' AND json_extract(data,'$.turn_id')<>''
+         ), recent AS (
+             SELECT seq FROM ranked WHERE rank=1 ORDER BY seq DESC LIMIT ?5
          )
-         SELECT r.kind,r.turn_id,r.data,r.seq,r.runtime_id,r.task_rev,r.op_id,
-                EXISTS(SELECT 1 FROM receipts u WHERE u.kind='turn.usage'
-                   AND u.runtime_id=r.runtime_id AND u.task_rev=r.task_rev AND u.op_id=r.op_id
-                   AND u.turn_id=r.turn_id AND u.seq>r.seq)
-         FROM ranked r WHERE r.rank=1 ORDER BY r.seq DESC"
+         SELECT e.kind,json_extract(e.data,'$.turn_id'),e.data,e.seq,e.runtime_id,e.task_rev,
+                json_extract(e.data,'$.scope.op_id')
+         FROM recent JOIN events e USING(seq) ORDER BY e.seq DESC"
     ));
     let mut rows = db!(query.query(params![
         task,
         generation,
         attempt,
         core::limits::NATIVE_PROGRESS_STALLED_REASON,
+        (MAX_ATTEMPT_USAGE_TURNS + 1) as i64,
     ]));
     let mut totals = AttemptUsageTotals::default();
     let mut sums = [0; TURN_COUNTERS];
     let mut supplied = [0; TURN_COUNTERS];
-    let mut usd = 0.0;
     let mut turns = Vec::new();
     let mut turns_truncated = false;
     while let Some(row) = db!(rows.next()) {
+        if turns.len() == MAX_ATTEMPT_USAGE_TURNS {
+            turns_truncated = true;
+            break;
+        }
         let kind: String = db!(row.get(0));
         let turn_id: String = db!(row.get(1));
         let data: Value = runtime::decode_runtime_json(&db!(row.get::<_, String>(2)))?;
@@ -784,14 +785,16 @@ fn task_attempt_usage_turns(
             _ => TurnState::Unknown,
         };
         let mut usage: Option<TurnUsage> = serde_json::from_value(data["usage"].clone()).ok();
-        if db!(row.get::<_, bool>(7)) {
+        if let (Some(runtime_id), Some(source_revision), Some(op_id)) = (
+            db!(row.get::<_, Option<String>>(4)),
+            db!(row.get::<_, Option<i64>>(5)),
+            db!(row.get::<_, Option<String>>(6)),
+        ) {
             let terminal: i64 = db!(row.get(3));
-            let runtime_id: String = db!(row.get(4));
-            let source_revision: i64 = db!(row.get(5));
-            let op_id: String = db!(row.get(6));
             let mut reports = db!(conn.prepare_cached(
-                "SELECT json_extract(data,'$.usage') FROM events
+                "SELECT json_extract(data,'$.usage') FROM events INDEXED BY events_task_turn_progress
                  WHERE task_id=?1 AND task_gen=?2 AND attempt_id=?3 AND runtime_id=?4 AND native_id IS NOT NULL
+                   AND task_id IS NOT NULL AND family IN ('turn','message','tool','request')
                    AND source='runtime' AND family='turn' AND kind='turn.usage' AND seq>?5
                    AND task_rev=?6 AND json_extract(data,'$.scope.op_id')=?7
                    AND json_extract(data,'$.turn_id')=?8
@@ -832,18 +835,14 @@ fn task_attempt_usage_turns(
                 }
             }
             match &cost {
-                UsageCost::Estimate { usd: amount } => usd += amount,
+                UsageCost::Estimate { usd } => *totals.estimated_usd.get_or_insert(0.0) += usd,
                 UsageCost::Provider { amount, unit } if unit.eq_ignore_ascii_case("usd") => {
-                    usd += amount;
+                    *totals.billed_usd.get_or_insert(0.0) += amount;
                 }
                 _ => totals.unpriced_turns += 1,
             }
         } else if state == TurnState::Unknown {
             totals.unresolved_turns += 1;
-        }
-        if turns.len() == MAX_ATTEMPT_USAGE_TURNS {
-            turns_truncated = true;
-            continue;
         }
         let outcome = (state == TurnState::Completed).then(|| {
             data["outcome"]
@@ -870,11 +869,14 @@ fn task_attempt_usage_turns(
         });
     }
     totals.tokens = counter_totals(&sums, &supplied);
-    totals.usd = (totals.terminal_turns != 0
+    totals.usd_complete = totals.terminal_turns != 0
         && totals.unpriced_turns == 0
         && totals.unresolved_turns == 0
-        && usd.is_finite())
-    .then_some(usd);
+        && totals.billed_usd.is_none_or(f64::is_finite)
+        && totals.estimated_usd.is_none_or(f64::is_finite);
+    totals.billed_usd = totals.billed_usd.filter(|usd| usd.is_finite());
+    totals.estimated_usd = totals.estimated_usd.filter(|usd| usd.is_finite());
+    totals.recent_only = turns_truncated;
     Ok((totals, turns, turns_truncated))
 }
 
@@ -5473,6 +5475,22 @@ pub(crate) fn load_task_execution_state_on(
     })
 }
 
+// Cancellation revokes sends that have not started, including on replay of a
+// stored child plan. Stop and readback still own custody.
+fn supersede_cancelled_task_dispatches_tx(
+    tx: &Transaction<'_>,
+    task: &str,
+    now: i64,
+) -> Result<()> {
+    db!(tx.execute(
+        "UPDATE task_runtime_intents SET state='superseded',updated_at=?2
+         WHERE task_id=?1 AND state='planned' AND kind IN ('start','revision_changed')
+           AND EXISTS (SELECT 1 FROM tasks WHERE id=?1 AND status='cancelled')",
+        params![task, now],
+    ));
+    Ok(())
+}
+
 pub(crate) fn persist_task_execution_transition_tx(
     tx: &Transaction<'_>,
     transition: &eliot_core::TaskExecutionTransition,
@@ -5482,6 +5500,9 @@ pub(crate) fn persist_task_execution_transition_tx(
     infra::observe_local_transition_tx(tx, transition, now)?;
     let manager_failed = record_manager_exit_tx(tx, transition, now)?;
     super::tasks::apply_task_execution_state_tx(tx, &transition.state, now)?;
+    if transition.state.status == TaskStatus::Cancelled {
+        supersede_cancelled_task_dispatches_tx(tx, &transition.state.task_id, now)?;
+    }
     corrections::supersede_revoked_corrections_tx(tx, &transition.state.task_id)?;
     if transition
         .state
@@ -10003,7 +10024,11 @@ fn cancel_quiescent_plan_child_tx(
     now: i64,
 ) -> Result<Vec<Event>> {
     let state = load_task_execution_state_on(tx, child)?;
-    if matches!(state.status, TaskStatus::Done | TaskStatus::Cancelled) {
+    if state.status == TaskStatus::Cancelled {
+        supersede_cancelled_task_dispatches_tx(tx, child, now)?;
+        return Ok(Vec::new());
+    }
+    if state.status == TaskStatus::Done {
         return Ok(Vec::new());
     }
     let transition = reduce_task_execution(

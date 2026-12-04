@@ -160,7 +160,7 @@ impl Router {
                         if let Some(task) = task_event_key(&event) {
                             deferred.remove(task);
                             queue.push(task.to_owned());
-                            if terminal_task_event(&event)
+                            if (terminal_task_event(&event) || event.kind == "task.stop_confirmed")
                                 && let Some(parent) = self.inner.store.lock().await
                                     .task_aggregate_parent_for_child(task)?
                             {
