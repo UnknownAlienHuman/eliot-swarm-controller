@@ -4079,22 +4079,16 @@ impl Store {
             )?;
         }
         if current < DEFINITIONS_OBJECT_CHECK_VERSION {
-            // New (codec-1) rows decode straight into structs, so they must be
-            // objects; codec-0 rows keep grandfathered legacy encodings, which
-            // decode_accepted still reads. Existing rows all satisfy the new
-            // CHECK, so the rebuild copies everything.
+            // Guard new codec-1 writes without revalidating retained history:
+            // a table CHECK would re-check every historical row and fail the
+            // upgrade on one already-fenced definition. Codec-0 rows keep
+            // grandfathered legacy encodings, which decode_accepted still
+            // reads, and opaque future codecs stay untouched.
             self.migrate_sql(
-                "CREATE TABLE accepted_definitions_v196 (
-                     kind TEXT NOT NULL CHECK (kind IN ('routes', 'workflow', 'triggers', 'config')),
-                     revision INTEGER NOT NULL CHECK (revision > 0),
-                     definition TEXT NOT NULL,
-                     codec_version INTEGER NOT NULL CHECK (codec_version >= 0),
-                     CHECK (codec_version = 0 OR json_type(definition) = 'object'),
-                     PRIMARY KEY (kind, revision)
-                 ) WITHOUT ROWID;
-                 INSERT INTO accepted_definitions_v196 SELECT * FROM accepted_definitions;
-                 DROP TABLE accepted_definitions;
-                 ALTER TABLE accepted_definitions_v196 RENAME TO accepted_definitions;",
+                "CREATE TRIGGER accepted_definitions_object_insert BEFORE INSERT
+                     ON accepted_definitions WHEN NEW.codec_version = 1
+                     AND json_type(NEW.definition) != 'object'
+                 BEGIN SELECT RAISE(ABORT,'new codec-1 definition must be a JSON object'); END;",
                 Some(DEFINITIONS_OBJECT_CHECK_VERSION),
             )?;
         }
