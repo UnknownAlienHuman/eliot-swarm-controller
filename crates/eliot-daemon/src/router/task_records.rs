@@ -9,7 +9,7 @@ use eliot_core::api::{
     TaskListResponse, TaskManagerStartRequest, TaskManagerStartResponse, TaskMutationResponse,
     TaskPlanRequest, TaskPlanResponse, TaskResult, TaskResumeRequest, TaskStatus, TaskSteerRequest,
     TaskStopRequest, TaskTurnAction, TaskTurnControlGetRequest, TaskTurnControlReceipt,
-    TaskTurnControlState,
+    TaskTurnControlState, task_plan_section,
 };
 use eliot_store::{
     SecretScanOutcome, SecretScanWork, Store, TaskCheckStep, TaskCheckWork, TaskDoneObservation,
@@ -677,7 +677,14 @@ impl Router {
         let request = params.decode()?;
         request.validate()?;
         let policy = self.secret_policy_snapshot();
-        let (mut task, definition, attempt, claim_blocker, result, detail) = {
+        let plan_section = task_plan_section(&request.section);
+        if plan_section.is_some() && matches!(principal, Principal::RemoteAccess(_)) {
+            return Err(Error::new(
+                ErrorCode::NotAllowed,
+                "Task plan receipts require the Owner",
+            ));
+        }
+        let (mut task, definition, attempt, claim_blocker, section_value, detail) = {
             let store = self.inner.store.lock().await;
             let (task, definition) = match store.task_definition(&request.task_id) {
                 Ok(task) => task,
@@ -695,8 +702,10 @@ impl Router {
                 return Err(Error::new(ErrorCode::NotAllowed, "Task is unavailable"));
             }
             let (attempt, claim_blocker) = store.task_execution_projection(&request.task_id)?;
-            let result = if request.section == "result" {
-                store.task_result(&request.task_id)?
+            let section_value = if let Some(section) = plan_section {
+                Some(store.task_plan_receipts(&request.task_id, section)?)
+            } else if request.section == "result" {
+                Some(json!(store.task_result(&request.task_id)?))
             } else {
                 None
             };
@@ -730,7 +739,14 @@ impl Router {
             } else {
                 None
             };
-            (task, definition, attempt, claim_blocker, result, detail)
+            (
+                task,
+                definition,
+                attempt,
+                claim_blocker,
+                section_value,
+                detail,
+            )
         };
         if detail.is_some() {
             task.set_title(&definition.goal, &policy);
@@ -740,7 +756,7 @@ impl Router {
             &definition,
             attempt,
             claim_blocker,
-            result.as_ref(),
+            section_value,
             &request,
             &policy,
         )?;
