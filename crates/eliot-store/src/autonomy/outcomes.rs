@@ -5,8 +5,6 @@ use eliot_core::{
 };
 use rusqlite::{Connection, params};
 
-use super::super::sql_error;
-
 const MAX_ROWS: i64 = 10_000;
 const PROBE_ROWS: i64 = MAX_ROWS + 1;
 
@@ -26,9 +24,9 @@ pub(super) fn window_changes(tx: &Connection, from: i64, through: i64) -> Result
                        WHERE verb = 'git.integrate' AND state = 'applied'
                          AND updated_at BETWEEN ?1 AND ?2)",
     )
-    .map_err(sql_error)?
+    .map_err(sql_error!())?
     .query_row(params![from, through], |row| row.get(0))
-    .map_err(sql_error)
+    .map_err(sql_error!())
 }
 
 pub(super) fn unknown_turns(
@@ -44,9 +42,9 @@ pub(super) fn unknown_turns(
                  ORDER BY ts, seq LIMIT ?3
              )",
         )
-        .map_err(sql_error)?
+        .map_err(sql_error!())?
         .query_row(params![since, until, PROBE_ROWS], |row| row.get(0))
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     let mut row = AutonomyRow::complete(
         "retained turn.unknown events",
         AutonomyUnknownTurns {
@@ -73,10 +71,10 @@ pub(super) fn idle_queue(
              WHERE w.method = 'launch.enqueue' AND w.created_at BETWEEN ?1 AND ?2
              ORDER BY w.created_at DESC, w.id DESC LIMIT ?3",
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     let mut rows = statement
         .query(params![since, until, PROBE_ROWS])
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     let mut counts = AutonomyIdleQueue {
         admitted: 0,
         admitted_wait_ms: 0,
@@ -85,14 +83,14 @@ pub(super) fn idle_queue(
     };
     let mut missing_admission = false;
     for _ in 0..MAX_ROWS {
-        let Some(row) = rows.next().map_err(sql_error)? else {
+        let Some(row) = rows.next().map_err(sql_error!())? else {
             break;
         };
-        let enqueued: i64 = row.get(0).map_err(sql_error)?;
-        let state: String = row.get(1).map_err(sql_error)?;
+        let enqueued: i64 = row.get(0).map_err(sql_error!())?;
+        let state: String = row.get(1).map_err(sql_error!())?;
         match state.as_str() {
             "admitted" => {
-                let admitted: Option<i64> = row.get(2).map_err(sql_error)?;
+                let admitted: Option<i64> = row.get(2).map_err(sql_error!())?;
                 match admitted {
                     Some(at) if (enqueued..=until).contains(&at) => {
                         counts.admitted += 1;
@@ -116,7 +114,7 @@ pub(super) fn idle_queue(
     if missing_admission {
         row.limit_coverage("some admitted intents lack a launch timestamp within the window");
     }
-    if rows.next().map_err(sql_error)?.is_some() {
+    if rows.next().map_err(sql_error!())?.is_some() {
         row.limit_coverage("the launch intent scan reached its 10,000-row cap");
     }
     if commands_window_pruned(tx, since)? || writes_window_pruned(tx, since)? {
@@ -133,7 +131,7 @@ pub(super) fn idle_queue(
 fn commands_window_pruned(tx: &Connection, since: i64) -> Result<bool> {
     let first: Option<i64> = tx
         .query_row("SELECT MIN(created_at) FROM commands", [], |row| row.get(0))
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     Ok(first.is_none_or(|ts| ts >= since))
 }
 
@@ -142,7 +140,7 @@ fn commands_window_pruned(tx: &Connection, since: i64) -> Result<bool> {
 fn writes_window_pruned(tx: &Connection, since: i64) -> Result<bool> {
     let first: Option<i64> = tx
         .query_row("SELECT MIN(created_at) FROM writes", [], |row| row.get(0))
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     Ok(first.is_none_or(|ts| ts >= since))
 }
 
@@ -194,18 +192,18 @@ pub(super) fn accepted_change_cost(
                AND updated_at BETWEEN ?1 AND ?2
              ORDER BY updated_at DESC, id DESC LIMIT ?3",
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     let mut rows = statement
         .query(params![since, until, PROBE_ROWS])
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     let mut accepted = 0;
     for _ in 0..MAX_ROWS {
-        let Some(row) = rows.next().map_err(sql_error)? else {
+        let Some(row) = rows.next().map_err(sql_error!())? else {
             break;
         };
-        accepted += u64::from(row.get::<_, Option<bool>>(0).map_err(sql_error)? == Some(true));
+        accepted += u64::from(row.get::<_, Option<bool>>(0).map_err(sql_error!())? == Some(true));
     }
-    let capped = rows.next().map_err(sql_error)?.is_some();
+    let capped = rows.next().map_err(sql_error!())?.is_some();
     let mut row = AutonomyRow::partial(
         "retained normalized turn usage and applied git.integrate branch advances",
         "window-wide token ratio. Command retention can omit acceptances. Changes accepted outside Swarm have no receipt",

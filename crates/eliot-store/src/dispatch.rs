@@ -103,7 +103,7 @@ fn dispatch_target_tx(tx: &Transaction<'_>, command: &CommandRecord) -> Result<(
             "SELECT parent_command FROM commands WHERE id=?1 AND verb='send' AND link_kind='send' AND ordinal=0",
             [&command.command.id],
             |row| row.get::<_, String>(0),
-        ).optional().map_err(sql_error)?;
+        ).optional().map_err(sql_error!())?;
         let Some(launch) = launch_id
             .as_deref()
             .map(|id| load_command(tx, id))
@@ -204,7 +204,7 @@ fn dispatch_launch_tx(
             [id],
             |row| row.get(0),
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     super::result_page::record_generation_reason_tx(
         tx,
         agent_num,
@@ -1265,7 +1265,7 @@ impl Store {
             let tx = self
                 .connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             let interrupt = load_command_record(&tx, interrupt_id)?.ok_or_else(|| {
                 Error::new(ErrorCode::NotFound, "interrupt command was not found")
             })?;
@@ -1353,7 +1353,7 @@ impl Store {
             let tx = self
                 .connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             let stop = load_command_record(&tx, stop_id)?
                 .ok_or_else(|| Error::new(ErrorCode::NotFound, "stop command was not found"))?;
             let (Some(agent_num), Some(generation)) = (stop.target, stop.command.generation) else {
@@ -1378,7 +1378,7 @@ impl Store {
                     [stop_id],
                     |row| row.get(0),
                 )
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             if already_attempted {
                 return Err(Error::new(
                     ErrorCode::BadState,
@@ -1447,7 +1447,7 @@ impl Store {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let command = load_dispatchable_tx(&tx, id)?;
         if remote_managers::is_remote(&command.command.principal) {
             let remote = command_cause_tx(&tx, id)?.and_then(|cause| cause.remote_call);

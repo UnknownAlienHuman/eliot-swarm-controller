@@ -2215,7 +2215,7 @@ take = "матч диспетчера генерируется из METHODS (rou
 why = "реестр METHODS уже покрывает матч диспетчера; сам файл остаётся"
 src = "checked"
 edits = [
-  { stage = 12, what = "Move folder timer arbitration to the trigger checkpoint and ordinary admission. Preserve the admitted folder brief and frozen check requirements.", refs = ["crates/eliot-daemon/src/router.rs:5251", "crates/eliot-daemon/src/router.rs:5261", "crates/eliot-daemon/src/router.rs:5664"] },
+  { stage = 12, what = "Move folder timer arbitration to the trigger checkpoint and ordinary admission. Preserve the admitted folder brief and frozen check requirements.", refs = ["crates/eliot-daemon/src/router.rs:5253", "crates/eliot-daemon/src/router.rs:5263", "crates/eliot-daemon/src/router.rs:5666"] },
   { stage = 9, what = "Measure command admission from daemon ingress through the Store commit. Preserve exact command readback, writer health and post-COMMIT publication if admission moves.", refs = ["crates/eliot-daemon/src/router.rs:2247", "crates/eliot-daemon/src/router.rs:2250", "crates/eliot-daemon/src/router.rs:2254", "crates/eliot-daemon/src/router.rs:2265", "crates/eliot-daemon/src/router.rs:2315", "crates/eliot-daemon/src/router.rs:2375"], symbols = ["RouterInner", "Router::new", "rpc_agent_archive", "task_fact", "handle_authorized", "request_force", "force_owned_processes", "recover_workspaces", "recover_accepted_commands", "recover_restart_agents", "wait_restart_resume_workers", "prepare_restart_resume", "report_restart_resume_blocked", "mark_admission_preflight", "submit_decoded", "replay_command_submission", "submit_git_integrate", "retained_git_integrate_submit", "prepare_git_integrate_submission", "submit_git_fetch", "submit_attention_event", "retained_git_fetch_submit", "issue_run_credential", "prepare_git_fetch_submission", "load_git_publish_facts", "project_rule_target_snapshot", "verify_project_rule_submission_target_generation", "authorize_submission_scope", "prepare_submission_with_routing", "verify_native_control_target", "check_safe_point_steer_target", "hydrate_retained_launch", "hydrate_retained_attach", "hydrate_detach_generation", "freeze_launch_admission", "freeze_project_command_guards", "freeze_launch_profile", "provider_holds", "provider_clear_hold", "project_get", "project_list", "workspace_list", "rule_get", "timer_get", "initialize_rules", "reconcile_configured_projects", "rule_processing", "settle_rule_backlog", "get_rule_timer", "list_due_rule_timers", "replay_rule_timer_slot", "commit_rule_timer_slot", "rule_high_water", "read_rule_events", "replay_rule_event_action", "advance_rule_cursor", "recover_rule_children", "command_get", "observe_heavy", "harness_doctor", "agent_history", "retained_observe_subject_page", "agent_get", "session_usage", "advisory_agent_readbacks", "agent_processes", "agent_git", "agent_edits", "agent_stats", "usage_summary", "agent_list", "agent_result", "turn_get", "readable_var_scopes", "events_bounds", "wait_snapshot", "read_filtered", "maintenance_purge_legacy_attention_advisories", "shutdown", "restart_status", "restart_shutdown", "expire_restart_lease", "admit_script_output", "prepare_script_output", "Router::settle", "settle_stop_with_proof", "forget_token_if_revoked", "note_unknown_if_uncertain", "clear_terminal_unknown_cache", "mask_unknown_turns"] },
   { stage = 1, what = "Generate the dispatcher match from Core METHODS and check the registered handler request and response types during compilation.", symbols = ["dispatch_registered"] },
   { stage = 7, what = "Use committed Task child outcomes and parent Events for Task work. Keep ordinary AgentGeneration readback on its original identity.", refs = ["crates/eliot-daemon/src/router.rs:20", "crates/eliot-daemon/src/router.rs:77"], symbols = ["crate::router::digests", "digests::run_completion_digest"] },
@@ -3926,6 +3926,7 @@ edits = [
   { stage = 3, what = "Write and retire owner wait Envelopes in the transaction that changes the underlying blocker.", refs = ["crates/eliot-store/src/coordination.rs:59"], symbols = ["sync_owner_wait_tx"] },
   { stage = 3, what = "Extract stable recipient/delivery reservation, cooldown and terminal settlement patterns for owner Envelopes. Existing mail notice rows continue serving retained Agent recipients.", refs = ["crates/eliot-store/src/coordination.rs:978", "crates/eliot-store/src/coordination.rs:994", "crates/eliot-store/src/coordination.rs:1027", "crates/eliot-store/src/coordination.rs:1090", "crates/eliot-store/src/coordination.rs:2301"], symbols = ["notice_claim", "notice_release", "due_mail_notice_recipients", "settle_notice_terminal_tx"] },
   { stage = 7, what = "Use committed Task child outcomes and parent Events for Task work. Keep ordinary AgentGeneration readback on its original identity.", refs = ["crates/eliot-store/src/coordination.rs:1132"], symbols = ["super::digests::CLOSED_COMPLETION_PARENT"] },
+  { stage = 12, what = "Commit daemon panic and restart-exhaustion Envelopes under separate incident subjects using the existing owner mailbox transaction.", refs = ["crates/eliot-store/src/coordination.rs:429", "crates/eliot-store/src/coordination.rs:438", "crates/eliot-store/src/coordination.rs:451"], symbols = ["record_daemon_incident"] },
 ]
 
 [[entry]]
@@ -4319,6 +4320,7 @@ edits = [
   { stage = 4, what = "Move the work_not_in_git module registration and its exports with the proof donor. Keep the remaining owner decision handlers and retained resolution path.", refs = ["crates/eliot-store/src/owner_decisions.rs:22-24"], symbols = ["work_not_in_git::recorded_missing_work"] },
   { stage = 7, what = "Read pending Tasks, Holds and Gates from committed state and use explicit Gate decisions and owner Envelope acknowledgments.", refs = ["crates/eliot-store/src/owner_decisions.rs:1", "crates/eliot-store/src/owner_decisions.rs:193", "crates/eliot-store/src/owner_decisions.rs:220", "crates/eliot-store/src/owner_decisions.rs:223", "crates/eliot-store/src/owner_decisions.rs:226", "crates/eliot-store/src/owner_decisions.rs:304", "crates/eliot-store/src/owner_decisions.rs:368", "crates/eliot-store/src/owner_decisions.rs:438", "crates/eliot-store/src/owner_decisions.rs:444", "crates/eliot-store/src/owner_decisions.rs:464", "crates/eliot-store/src/owner_decisions.rs:468", "crates/eliot-store/src/owner_decisions.rs:501", "crates/eliot-store/src/owner_decisions.rs:640"], symbols = ["super::owner_inbox::OwnerInboxItemSink", "super::owner_inbox::PROBE_RECOVERY_NEEDS_OWNER", "super::owner_inbox::REPEATED_FAILURE_REASON", "super::owner_inbox::SWITCH_FENCE_NEEDS_OWNER", "super::owner_inbox::project", "super::owner_inbox::project_into", "super::owner_inbox::project_item"] },
   { stage = 12, what = "Preserve owner decision counts during the ACP cutover. The scanner matches entry by name against the Antigravity profile.", refs = ["crates/eliot-store/src/owner_decisions.rs:152"], symbols = ["BTreeMap::entry"] },
+  { stage = 12, what = "Expose already committed daemon incidents without waiting for a liveness sample.", refs = ["crates/eliot-store/src/owner_decisions.rs:231"], symbols = ["is_reportable"] },
 ]
 
 [[entry]]
@@ -4358,6 +4360,7 @@ edits = [
   { stage = 5, what = "Keep unknown legacy obligation waits visible after moving the worker.", refs = ["crates/eliot-store/src/owner_inbox.rs:407"] },
   { stage = 7, what = "Read Task waits, Holds and Envelopes in their committed projection.", refs = ["crates/eliot-store/src/owner_inbox.rs:169", "crates/eliot-store/src/owner_inbox.rs:413", "crates/eliot-store/src/owner_inbox.rs:475", "crates/eliot-store/src/owner_inbox.rs:526", "crates/eliot-store/src/owner_inbox.rs:1793", "crates/eliot-store/src/owner_inbox.rs:2855"] },
   { stage = 7, what = "Project each terminal Workspace Gate from its scoped wait and exact archived subject.", refs = ["crates/eliot-store/src/owner_inbox.rs:423"], symbols = ["project_task_scoped_waits"] },
+  { stage = 12, what = "Project committed daemon panic Envelopes through the existing supervisor Inbox and exact acknowledgement readback.", refs = ["crates/eliot-store/src/owner_inbox.rs:228", "crates/eliot-store/src/owner_inbox.rs:625", "crates/eliot-store/src/owner_inbox.rs:660"], symbols = ["project_supervisor_waits"] },
 ]
 
 [[entry]]
@@ -6117,6 +6120,15 @@ edits = [
 ]
 
 [[entry]]
+path = "plugins/muse/src/events/task.rs"
+fate = "keep"
+stage = 12
+target = "plugins/muse-code.md"
+take = "journal retention, source publication and active runtime evidence"
+why = "Scope MSP facts to the existing Task journal and publish them through the authenticated shared Runtime attachment."
+src = "checked"
+
+[[entry]]
 path = "plugins/muse/src/host/start.rs"
 fate = "rewrite"
 stage = 12
@@ -6132,6 +6144,15 @@ stage = 12
 target = "plugins/muse-code.md"
 take = "process custody/control loop, event actor binding, exact-turn send/steer/interrupt gates, no resend on unknown outcome, resume snapshot/readback and late-joiner adoption"
 why = "source-reviewed per-file donor boundaries; retain only the listed native facts while replacing the Muse-specific adapter at stage 12"
+src = "checked"
+
+[[entry]]
+path = "plugins/muse/src/host/task.rs"
+fate = "keep"
+stage = 12
+target = "plugins/muse-code.md"
+take = "Task command fencing, native start readback, and exact turn control"
+why = "Check Task Attempt commands at the MSP boundary and read back the original scoped operation."
 src = "checked"
 
 [[entry]]

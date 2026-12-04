@@ -199,7 +199,7 @@ impl Store {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let agent_num = parse_agent_id(agent)?;
         let Some(mut row) = load_goal_row(&tx, agent_num, "eliot")? else {
             return Ok(false);
@@ -216,7 +216,7 @@ impl Store {
             "UPDATE goals SET state=?1 WHERE agent=?2 AND mode='eliot'",
             params![encode_json(&row.state)?, agent_num],
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
         commit_transaction(tx, &self.write_faulted)?;
         Ok(true)
     }
@@ -236,7 +236,7 @@ impl Store {
                   OR (json_extract(state,'$.audit_cycle.generation')=goals.generation
                       AND json_extract(state,'$.audit_cycle.revision')=goals.revision))
              ORDER BY agent LIMIT ?2"
-        ).map_err(sql_error)?;
+        ).map_err(sql_error!())?;
         let rows = statement
             .query_map([after, GOAL_AUDIT_CANDIDATE_LIMIT], |row| {
                 let definition: String = row.get(4)?;
@@ -252,7 +252,7 @@ impl Store {
                     row.get::<_, i64>(7)?,
                 ))
             })
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let mut out = Vec::new();
         let mut last = None;
         for result in rows {
@@ -265,7 +265,7 @@ impl Store {
                 state,
                 last_round_key,
                 updated_at,
-            ) = result.map_err(sql_error)?;
+            ) = result.map_err(sql_error!())?;
             last = Some(agent_num);
             let row = GoalRow {
                 agent_num,
@@ -299,7 +299,7 @@ impl Store {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let agent_num = parse_agent_id(agent)?;
         let Some(mut row) = load_goal_row(&tx, agent_num, "eliot")? else {
             return Err(Error::new(ErrorCode::NotFound, "audit source Goal missing"));
@@ -333,8 +333,8 @@ impl Store {
             "UPDATE goals SET state=?1,updated_at=?2 WHERE agent=?3 AND mode='eliot' AND generation=?4 AND revision=?5",
             params![encode_json(&row.state)?, now, agent_num, generation, revision],
         )
-        .map_err(sql_error)?;
-        tx.commit().map_err(sql_error)
+        .map_err(sql_error!())?;
+        tx.commit().map_err(sql_error!(@ "COMMIT"))
     }
 
     /// Reserve the one audit launch against the exact blocked Goal revision.
@@ -358,14 +358,14 @@ impl Store {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let agent_num = parse_agent_id(agent)?;
         let Some(mut row) = load_goal_row(&tx, agent_num, "eliot")? else {
-            tx.rollback().map_err(sql_error)?;
+            tx.rollback().map_err(sql_error!(@ "ROLLBACK"))?;
             return Ok(None);
         };
         if row.generation != generation || row.revision != revision {
-            tx.rollback().map_err(sql_error)?;
+            tx.rollback().map_err(sql_error!(@ "ROLLBACK"))?;
             return Ok(None);
         }
         if let Some(cycle) = &row.state.audit_cycle {
@@ -374,10 +374,10 @@ impl Store {
                 && cycle.max_audits == max_audits
                 && cycle.launch_command == launch_command;
             if replay {
-                tx.commit().map_err(sql_error)?;
+                tx.commit().map_err(sql_error!(@ "COMMIT"))?;
                 return self.goal_audit_step_for(agent_num);
             }
-            tx.rollback().map_err(sql_error)?;
+            tx.rollback().map_err(sql_error!(@ "ROLLBACK"))?;
             return Ok(None);
         }
         if row.state.status != GoalStatus::Blocked
@@ -388,14 +388,14 @@ impl Store {
                 )
             })
         {
-            tx.rollback().map_err(sql_error)?;
+            tx.rollback().map_err(sql_error!(@ "ROLLBACK"))?;
             return Ok(None);
         }
         let cycle = u8::try_from(row.state.audit_history.len())
             .unwrap_or(u8::MAX)
             .saturating_add(1);
         if cycle > max_audits || max_audits == 0 {
-            tx.rollback().map_err(sql_error)?;
+            tx.rollback().map_err(sql_error!(@ "ROLLBACK"))?;
             return Ok(None);
         }
         row.state.audit_cycle = Some(GoalAuditCycle {
@@ -414,8 +414,8 @@ impl Store {
             blocked_reason: None,
         });
         let changed = tx.execute("UPDATE goals SET state=?1,updated_at=?2 WHERE agent=?3 AND mode='eliot' AND generation=?4 AND revision=?5",
-            params![encode_json(&row.state)?, now, agent_num, generation, revision]).map_err(sql_error)?;
-        tx.commit().map_err(sql_error)?;
+            params![encode_json(&row.state)?, now, agent_num, generation, revision]).map_err(sql_error!())?;
+        tx.commit().map_err(sql_error!(@ "COMMIT"))?;
         if changed == 1 {
             Ok(Some(GoalAuditStep::Running {
                 source: load_agent_by_num(&self.connection, agent_num)?
@@ -472,16 +472,16 @@ impl Store {
                AND json_extract(result,'$.revision')<=?3
              ORDER BY created_at DESC,id DESC LIMIT 64",
             )
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let records = statement
             .query_map(params![agent, generation, revision], |r| {
                 r.get::<_, String>(0)
             })
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let mut observations = Vec::new();
         let mut digests = Vec::new();
         for raw in records {
-            let raw = raw.map_err(sql_error)?;
+            let raw = raw.map_err(sql_error!())?;
             let Ok(record) = serde_json::from_str::<GoalRoundRecord>(&raw) else {
                 continue;
             };
@@ -532,14 +532,14 @@ impl Store {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let agent_num = parse_agent_id(agent)?;
         let Some(mut row) = load_goal_row(&tx, agent_num, "eliot")? else {
-            tx.rollback().map_err(sql_error)?;
+            tx.rollback().map_err(sql_error!(@ "ROLLBACK"))?;
             return Ok(None);
         };
         let Some(cycle) = row.state.audit_cycle.as_mut() else {
-            tx.rollback().map_err(sql_error)?;
+            tx.rollback().map_err(sql_error!(@ "ROLLBACK"))?;
             return Ok(None);
         };
         if row.generation != generation
@@ -548,14 +548,14 @@ impl Store {
             || cycle.revision != revision
             || cycle.launch_command != launch_command
         {
-            tx.rollback().map_err(sql_error)?;
+            tx.rollback().map_err(sql_error!(@ "ROLLBACK"))?;
             return Ok(None);
         }
         if matches!(
             cycle.phase.as_str(),
             "audit_complete" | "audit_unknown" | "audit_failed" | "stop_unknown" | "held"
         ) {
-            tx.rollback().map_err(sql_error)?;
+            tx.rollback().map_err(sql_error!(@ "ROLLBACK"))?;
             return self.goal_audit_step_for(agent_num);
         }
         let before_phase = cycle.phase.clone();
@@ -565,8 +565,8 @@ impl Store {
             cycle.phase = "audit_unknown".into();
             cycle.blocked_reason = Some("audit_launch_missing".into());
             let _ = tx.execute("UPDATE goals SET state=?1,updated_at=?2 WHERE agent=?3 AND mode='eliot' AND generation=?4 AND revision=?5",
-                params![encode_json(&row.state)?, now, agent_num, generation, revision]).map_err(sql_error)?;
-            tx.commit().map_err(sql_error)?;
+                params![encode_json(&row.state)?, now, agent_num, generation, revision]).map_err(sql_error!())?;
+            tx.commit().map_err(sql_error!(@ "COMMIT"))?;
             return self.goal_audit_step_for(agent_num);
         };
         let linked = load_linked_command(&tx, launch_command)?;
@@ -590,7 +590,7 @@ impl Store {
                 "SELECT turn_id FROM turns WHERE agent=?1 AND generation=?2 AND start_command_id=?3 ORDER BY started_at DESC LIMIT 1",
                 params![turn_agent, turn_generation, launch_command],
                 |r| r.get(0),
-            ).optional().map_err(sql_error)?;
+            ).optional().map_err(sql_error!())?;
         }
         let Some(turn_id) = turn_id else {
             let unknown = launch.state == CommandState::Unknown
@@ -622,12 +622,12 @@ impl Store {
                 None
             };
             if cycle.phase == before_phase && cycle.blocked_reason == before_reason {
-                tx.rollback().map_err(sql_error)?;
+                tx.rollback().map_err(sql_error!(@ "ROLLBACK"))?;
                 return self.goal_audit_step_for(agent_num);
             }
             tx.execute("UPDATE goals SET state=?1,updated_at=?2 WHERE agent=?3 AND mode='eliot' AND generation=?4 AND revision=?5",
-                params![encode_json(&row.state)?, now, agent_num, generation, revision]).map_err(sql_error)?;
-            tx.commit().map_err(sql_error)?;
+                params![encode_json(&row.state)?, now, agent_num, generation, revision]).map_err(sql_error!())?;
+            tx.commit().map_err(sql_error!(@ "COMMIT"))?;
             return self.goal_audit_step_for(agent_num);
         };
         let exact_command_applied = launch.state == CommandState::Applied
@@ -636,7 +636,7 @@ impl Store {
                 .is_none_or(|command| command.state == CommandState::Applied);
         let turn = load_turn(&tx, turn_agent, turn_generation, &turn_id)?;
         let Some(turn) = turn else {
-            tx.rollback().map_err(sql_error)?;
+            tx.rollback().map_err(sql_error!(@ "ROLLBACK"))?;
             return Ok(None);
         };
         if turn.state == core::TurnState::Unknown
@@ -698,12 +698,12 @@ impl Store {
             });
         }
         if cycle.phase == before_phase && cycle.blocked_reason == before_reason {
-            tx.rollback().map_err(sql_error)?;
+            tx.rollback().map_err(sql_error!(@ "ROLLBACK"))?;
             return self.goal_audit_step_for(agent_num);
         }
         tx.execute("UPDATE goals SET state=?1,updated_at=?2 WHERE agent=?3 AND mode='eliot' AND generation=?4 AND revision=?5",
-            params![encode_json(&row.state)?, now, agent_num, generation, revision]).map_err(sql_error)?;
-        tx.commit().map_err(sql_error)?;
+            params![encode_json(&row.state)?, now, agent_num, generation, revision]).map_err(sql_error!())?;
+        tx.commit().map_err(sql_error!(@ "COMMIT"))?;
         self.goal_audit_step_for(agent_num)
     }
 
@@ -734,7 +734,7 @@ impl Store {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let agent_num = parse_agent_id(agent)?;
         let Some(mut row) = load_goal_row(&tx, agent_num, "eliot")? else {
             return Err(Error::new(ErrorCode::NotFound, "audit source Goal missing"));
@@ -761,8 +761,8 @@ impl Store {
         cycle.blocked_reason = Some(reason.to_owned());
         row.state.blocked_reason = Some(reason.to_owned());
         tx.execute("UPDATE goals SET state=?1,updated_at=?2 WHERE agent=?3 AND mode='eliot' AND generation=?4 AND revision=?5",
-            params![encode_json(&row.state)?, now, agent_num, generation, revision]).map_err(sql_error)?;
-        tx.commit().map_err(sql_error)
+            params![encode_json(&row.state)?, now, agent_num, generation, revision]).map_err(sql_error!())?;
+        tx.commit().map_err(sql_error!(@ "COMMIT"))
     }
 }
 
@@ -946,7 +946,7 @@ pub(crate) fn settle_goal_audit_switch_tx(
         cycle.blocked_reason = Some("audit_switch_missing".into());
         row.state.blocked_reason = cycle.blocked_reason.clone();
         tx.execute("UPDATE goals SET state=?1,updated_at=?2 WHERE agent=?3 AND mode='eliot' AND generation=?4 AND revision=?5",
-            params![encode_json(&row.state)?, now, source_num, source.generation, row.revision]).map_err(sql_error)?;
+            params![encode_json(&row.state)?, now, source_num, source.generation, row.revision]).map_err(sql_error!())?;
         return Ok(());
     };
     let reason = match command.state {
@@ -961,7 +961,7 @@ pub(crate) fn settle_goal_audit_switch_tx(
         cycle.blocked_reason = Some(reason.into());
         row.state.blocked_reason = Some(reason.into());
         tx.execute("UPDATE goals SET state=?1,updated_at=?2 WHERE agent=?3 AND mode='eliot' AND generation=?4 AND revision=?5",
-            params![encode_json(&row.state)?, now, source_num, source.generation, row.revision]).map_err(sql_error)?;
+            params![encode_json(&row.state)?, now, source_num, source.generation, row.revision]).map_err(sql_error!())?;
     }
     Ok(())
 }

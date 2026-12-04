@@ -440,7 +440,7 @@ pub(super) fn admit_send_member(
             |row| row.get::<_, Option<String>>(0),
         )
         .optional()
-        .map_err(sql_error)?
+        .map_err(sql_error!())?
         .flatten();
     if open_notice.as_deref() == Some(request.id.as_str()) {
         if request.args["notice_kind"].as_str() != Some("mail") {
@@ -1506,7 +1506,7 @@ fn admit_worktree_remove_tx(
                 params![agent_num, agent.generation, now.saturating_sub(300_000)],
                 |row| row.get::<_, bool>(0),
             )
-            .map_err(sql_error)?
+            .map_err(sql_error!())?
     {
         return Err(Error::new(
             ErrorCode::Busy,
@@ -1855,7 +1855,7 @@ pub(super) fn require_idle_compaction(
             params![agent_num, agent.generation, command_id],
             |row| row.get(0),
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     if pending {
         return Err(Error::new(
             ErrorCode::Busy,
@@ -1948,7 +1948,7 @@ pub(super) fn owner_control_turn(tx: &Transaction<'_>, agent: &Agent) -> Result<
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     Ok(latest
         .filter(|(_, state)| state == "unknown")
         .map(|(id, _)| id))
@@ -2770,15 +2770,15 @@ pub(super) fn request_reply_blocked(
                AND state IN ('accepted', 'queued', 'dispatched', 'unknown', 'applied')
                AND (?4 IS NULL OR id != ?4)",
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     let rows: Vec<(String, Option<String>)> = stmt
         .query_map(
             params![agent, generation, request_id, except_command],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
-        .map_err(sql_error)?
+        .map_err(sql_error!())?
         .collect::<std::result::Result<Vec<_>, _>>()
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     if rows.iter().any(|(state, _)| {
         matches!(
             state.as_str(),

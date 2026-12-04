@@ -156,7 +156,7 @@ pub(super) fn team_anchor(conn: &Connection, project: &str) -> Result<Option<(i6
         |row| Ok((row.get(0)?, row.get(1)?)),
     )
     .optional()
-    .map_err(sql_error)
+    .map_err(sql_error!())
 }
 
 pub(super) fn write_remote_assignment(

@@ -45,7 +45,7 @@ impl Store {
              ORDER BY s.source_seq LIMIT 1",
             params![task,now],
             |row| Ok((row.get::<_, String>(0)?,row.get(1)?,row.get(2)?,read_task_enum(row,3)?)),
-        ).optional().map_err(sql_error)?.map(|(raw,op_id,previous_turn_id,state)| {
+        ).optional().map_err(sql_error!())?.map(|(raw,op_id,previous_turn_id,state)| {
             let scope = serde_json::from_str(&raw)
                 .map_err(|_| Error::new(ErrorCode::SourceIntegrity, "Stored steer scope is invalid"))?;
             Ok(TaskDetectorSteer {scope,op_id,previous_turn_id,state})
@@ -201,7 +201,7 @@ fn capture_boundary_on(
                          AND o.runtime_id=?6 AND o.native_turn_id=?5)",
         params![scope.task, scope.rev, scope.r#gen, scope.attempt_id, turn_id, runtime.op_id, scope.op_id],
         |row| Ok((row.get(0)?, PathBuf::from(row.get::<_, String>(1)?),row.get(2)?)),
-    ).optional().map_err(sql_error)
+    ).optional().map_err(sql_error!())
 }
 
 pub(in crate::task_attempts) fn read_detector_counters(

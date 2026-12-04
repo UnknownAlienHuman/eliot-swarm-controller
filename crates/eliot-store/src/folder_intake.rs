@@ -197,7 +197,7 @@ fn accepted_folder_trigger_on(
             |row| row.get(0),
         )
         .optional()
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     let Some(pending_revision) = pending_revision else {
         return Err(Error::new(
             ErrorCode::StaleRevision,
@@ -218,7 +218,7 @@ fn accepted_folder_trigger_on(
             |row| row.get(0),
         )
         .optional()
-        .map_err(sql_error)?
+        .map_err(sql_error!())?
         .ok_or_else(|| Error::new(ErrorCode::StaleRevision, "folder trigger revision expired"))?;
     let definition: TriggersDefinition = serde_json::from_str(&encoded).map_err(|_| {
         Error::new(

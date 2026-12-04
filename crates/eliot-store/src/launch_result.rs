@@ -47,14 +47,14 @@ impl Store {
                  FROM turns t
                  WHERE t.agent=?1 AND t.generation=?2 AND t.turn_id=?3 AND t.outcome='success'",
             )
-            .map_err(sql_error)?
+            .map_err(sql_error!())?
             .query_row(
                 params![parse_agent_id(agent)?, generation, turn, completed],
                 |row| row.get::<_, Option<String>>(0),
             )
             .optional()
             .map(Option::flatten)
-            .map_err(sql_error)
+            .map_err(sql_error!())
     }
 
     pub fn pending_project_check_obligations(&self, after: i64, limit: i64) -> Result<Vec<Event>> {
@@ -63,11 +63,11 @@ impl Store {
              FROM project_check_obligations o JOIN events e ON e.seq=o.completion_seq
              WHERE o.state='not_started' AND o.completion_seq>?1
              ORDER BY o.completion_seq LIMIT ?2",
-        ).map_err(sql_error)?;
+        ).map_err(sql_error!())?;
         let rows = statement
             .query_map(params![after, limit.clamp(1, 256)], event_record_from_row)
-            .map_err(sql_error)?;
-        rows.map(|row| event_from_record(row.map_err(sql_error)?))
+            .map_err(sql_error!())?;
+        rows.map(|row| event_from_record(row.map_err(sql_error!())?))
             .collect()
     }
 
@@ -78,7 +78,7 @@ impl Store {
              WHERE completion_seq=?1 AND state='not_started' AND agent=(SELECT id FROM agents WHERE id=?2)
                AND generation=?3 AND turn_id=?4 AND fingerprint=?5",
             params![event.seq, parse_agent_id(event.agent.as_deref().unwrap_or_default())?, event.generation.unwrap_or_default(), event.data["turn_id"].as_str().unwrap_or_default(), event.data["worktree"]["fingerprint"].as_str().unwrap_or_default()],
-        ).map_err(sql_error)?;
+        ).map_err(sql_error!())?;
         Ok(changed == 1)
     }
 
@@ -98,7 +98,7 @@ impl Store {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         settle_project_check_obligation_tx(&tx, event, outcome, now)?;
         commit_transaction(tx, &self.write_faulted)?;
         Ok(())
@@ -110,7 +110,7 @@ impl Store {
             "UPDATE project_check_obligations SET state='settled',outcome='unknown',settled_at=?1
              WHERE state='checker_started'",
             [now],
-        ).map_err(sql_error)?;
+        ).map_err(sql_error!())?;
         Ok(())
     }
 
@@ -142,7 +142,7 @@ impl Store {
                 params![parse_agent_id(agent)?, generation, fingerprint],
                 |row| row.get(0),
             )
-            .map_err(sql_error)
+            .map_err(sql_error!())
     }
 
     pub fn record_project_worktree_check_outcome(
@@ -156,7 +156,7 @@ impl Store {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let empty = Change {
             value: (),
             events: Vec::new(),
@@ -169,7 +169,7 @@ impl Store {
                 event_record_from_row,
             )
             .optional()
-            .map_err(sql_error)?
+            .map_err(sql_error!())?
             .ok_or_else(|| Error::new(ErrorCode::NotFound, "retained Event was not found"))
             .and_then(event_from_record)?;
         let (Some(agent), Some(generation), Some(turn)) = (
@@ -234,7 +234,7 @@ impl Store {
                     [retained.seq],
                     |row| row.get(0),
                 )
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             if obligation_exists {
                 return Ok(empty);
             }
@@ -279,7 +279,7 @@ fn settle_project_check_obligation_tx(
                 fingerprint
             ],
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     Ok(changed == 1)
 }
 
@@ -298,5 +298,5 @@ fn worktree_check_outcome_exists(
             params![agent, generation, completion_seq],
             |row| row.get(0),
         )
-        .map_err(sql_error)
+        .map_err(sql_error!())
 }

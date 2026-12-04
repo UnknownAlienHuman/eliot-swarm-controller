@@ -19,7 +19,7 @@ impl Store {
                 |row| row.get::<_, String>(0),
             )
             .optional()
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let Some(command_id) = command_id else {
             return Ok(None);
         };
@@ -62,7 +62,7 @@ impl Store {
                 |row| row.get::<_, String>(0),
             )
             .optional()
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let Some(command_id) = command_id else {
             return Ok(None);
         };

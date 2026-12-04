@@ -576,6 +576,8 @@ pub enum TaskExecutionEvent {
     LaunchRefused {
         scope: CommandScope,
         route_failure: bool,
+        #[serde(default)]
+        auth_required: bool,
         native_work: NativeWorkEvidence,
         stop_op_id: String,
         #[serde(default)]
@@ -766,6 +768,7 @@ pub enum TaskExecutionFact {
 #[serde(rename_all = "snake_case")]
 pub enum TaskLaunchFailureClass {
     Route,
+    Authentication,
     Other,
     GateSuperseded,
 }
@@ -862,11 +865,13 @@ lifecycle_rules! {
         EDIT_HELD_OTHER: [Held] "edit" ["held_other"] => None;
         LAUNCH_OK: [Claimed] "launch_ok" ["first_running"] => Some(TaskStatus::Running);
         LAUNCH_ROUTE: [Claimed] "launch_failed" ["route_failure"] => Some(TaskStatus::Held), "provider";
+        LAUNCH_AUTH: [Claimed] "launch_failed" ["auth_required"] => Some(TaskStatus::Held), "auth_required";
         LAUNCH_CLAIM_GATE_STALE: [Claimed] "launch_failed" ["claim_gate_superseded"] => Some(TaskStatus::Ready);
         LAUNCH_REPLACEMENT_GATE_STALE: [Claimed] "launch_failed" ["replacement_gate_superseded"] => Some(TaskStatus::Held), "gate:replace_executor";
         LAUNCH_RETRY: [Claimed] "launch_failed" ["other_below_limit"] => Some(TaskStatus::Ready);
         LAUNCH_LIMIT: [Claimed] "launch_failed" ["other_at_limit"] => Some(TaskStatus::Held), "infra";
         RESUME_ROUTE: [Running] "resume_failed" ["route_failure"] => Some(TaskStatus::Held), "provider";
+        RESUME_AUTH: [Running] "resume_failed" ["auth_required"] => Some(TaskStatus::Held), "auth_required";
         RESUME_RETRY: [Running] "resume_failed" ["other_below_limit"] => Some(TaskStatus::Ready);
         RESUME_LIMIT: [Running] "resume_failed" ["other_at_limit"] => Some(TaskStatus::Held), "infra";
         PROVIDER_HOLD: [Running] "provider_hold" ["active_route_hold"] => Some(TaskStatus::Held), "provider";
@@ -932,6 +937,7 @@ lifecycle_rules! {
         ATTEMPT_LAUNCH_ABSENT: [Starting] "launch_failed" ["native_work_absent"] => Some(AttemptStatus::Lost);
         ATTEMPT_LAUNCH_UNCERTAIN: [Starting] "launch_failed" ["native_work_not_proven_absent"] => Some(AttemptStatus::Stopping);
         ATTEMPT_RESUME_ABSENT: [Starting] "resume_failed" ["native_work_absent"] => Some(AttemptStatus::Lost);
+        ATTEMPT_RESUME_AUTH: [Starting] "resume_failed" ["auth_required"] => Some(AttemptStatus::Parked);
         ATTEMPT_RESUME_UNCERTAIN: [Starting] "resume_failed" ["native_work_not_proven_absent"] => Some(AttemptStatus::Stopping);
         ATTEMPT_STOP: [Starting,Running,Parked,Lost] "stop_requested" ["unconditional"] => Some(AttemptStatus::Stopping);
         ATTEMPT_EXIT: [Stopping] "stop_confirmed" ["no_retry"] => Some(AttemptStatus::Stopped);
@@ -2000,6 +2006,7 @@ pub fn reduce_task_execution(
         TaskExecutionEvent::LaunchRefused {
             scope,
             route_failure,
+            auth_required,
             native_work,
             stop_op_id,
             auxiliary_exhausted,
@@ -2025,9 +2032,12 @@ pub fn reduce_task_execution(
                     ));
                 }
                 attempt.native_work = *native_work;
+                let auth_resume =
+                    resuming && *auth_required && *native_work == NativeWorkEvidence::Observed;
                 match (resuming, proven_absent) {
                     (false, true) => ATTEMPT_LAUNCH_ABSENT,
                     (false, false) => ATTEMPT_LAUNCH_UNCERTAIN,
+                    (true, false) if auth_resume => ATTEMPT_RESUME_AUTH,
                     (true, true) => ATTEMPT_RESUME_ABSENT,
                     (true, false) => ATTEMPT_RESUME_UNCERTAIN,
                 }
@@ -2036,7 +2046,7 @@ pub fn reduce_task_execution(
                 if refund {
                     attempt.budget_charge = BudgetCharge::Released;
                 }
-                let stop_scope = if proven_absent {
+                let stop_scope = if proven_absent || auth_resume {
                     None
                 } else {
                     Some(stop_scope(attempt, stop_op_id.clone())?)
@@ -2056,19 +2066,27 @@ pub fn reduce_task_execution(
                 }
                 .apply_task(&mut state)?;
             } else if role == AttemptRole::Executor {
-                if !route_failure {
+                if !route_failure && !auth_required {
                     state.launch_failures = state.launch_failures.saturating_add(1);
                 }
                 let at_limit = state.launch_infra_trial || state.launch_failures >= 3;
-                match (resuming, *route_failure, at_limit) {
-                    (false, true, _) => LAUNCH_ROUTE,
-                    (false, false, false) => LAUNCH_RETRY,
-                    (false, false, true) => LAUNCH_LIMIT,
-                    (true, true, _) => RESUME_ROUTE,
-                    (true, false, false) => RESUME_RETRY,
-                    (true, false, true) => RESUME_LIMIT,
+                if *auth_required {
+                    if resuming {
+                        RESUME_AUTH.apply_task(&mut state)?;
+                    } else {
+                        LAUNCH_AUTH.apply_task(&mut state)?;
+                    }
+                } else {
+                    match (resuming, *route_failure, at_limit) {
+                        (false, true, _) => LAUNCH_ROUTE,
+                        (false, false, false) => LAUNCH_RETRY,
+                        (false, false, true) => LAUNCH_LIMIT,
+                        (true, true, _) => RESUME_ROUTE,
+                        (true, false, false) => RESUME_RETRY,
+                        (true, false, true) => RESUME_LIMIT,
+                    }
+                    .apply_task(&mut state)?;
                 }
-                .apply_task(&mut state)?;
             }
             if let Some(stop_scope) = stop_scope {
                 intents.push(TaskExecutionIntent::Readback {
@@ -2083,6 +2101,8 @@ pub fn reduce_task_execution(
                 scope: scope.clone(),
                 class: if gate_superseded.is_some() {
                     TaskLaunchFailureClass::GateSuperseded
+                } else if *auth_required {
+                    TaskLaunchFailureClass::Authentication
                 } else if *route_failure {
                     TaskLaunchFailureClass::Route
                 } else {
@@ -2218,11 +2238,20 @@ pub fn reduce_task_execution(
             held_reason,
             resume,
         } => {
+            let auth_hold = state.held_reason.as_deref() == Some("auth_required");
             if *expected_rev != state.rev
-                || state.held_reason.as_deref() != Some("blocked:owner_stop")
+                || !matches!(
+                    state.held_reason.as_deref(),
+                    Some("blocked:owner_stop" | "auth_required")
+                )
+                || (auth_hold
+                    && !matches!(
+                        (target, held_reason, resume),
+                        (TaskStatus::Ready, None, None) | (TaskStatus::Running, None, Some(_))
+                    ))
             {
                 return Err(invalid_transition(
-                    "Task has no Owner pause at this revision",
+                    "Task has no resumable Owner hold at this revision",
                 ));
             }
             let rule = match (target, held_reason, resume) {

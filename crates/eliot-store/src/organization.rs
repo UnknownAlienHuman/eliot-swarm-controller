@@ -138,7 +138,7 @@ fn content_tags(
             |row| row.get(0),
         )
         .optional()
-        .map_err(sql_error)?
+        .map_err(sql_error!())?
         .ok_or_else(|| {
             Error::new(
                 ErrorCode::NotFound,
@@ -227,13 +227,13 @@ fn organization_roots(conn: &Connection, project: &str, archived: &str) -> Resul
                AND a.chat = 0 AND {archived}
              ORDER BY m.agent LIMIT ?2",
         ))
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     let rows = statement
         .query_map(params![project, MAX_ORG_ROOTS_PER_GROUP as i64], |row| {
             row.get(0)
         })
-        .map_err(sql_error)?;
-    rows.collect::<rusqlite::Result<_>>().map_err(sql_error)
+        .map_err(sql_error!())?;
+    rows.collect::<rusqlite::Result<_>>().map_err(sql_error!())
 }
 
 /// Potential independent writers in a registered project. Ambiguous legacy
@@ -263,11 +263,11 @@ pub(super) fn retained_root_writers(
                     AND ?1 IN ({matches})))
              ORDER BY a.id LIMIT ?3",
         ))
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     let rows = statement
         .query_map(params![project, except, limit], |row| row.get(0))
-        .map_err(sql_error)?;
-    rows.collect::<rusqlite::Result<_>>().map_err(sql_error)
+        .map_err(sql_error!())?;
+    rows.collect::<rusqlite::Result<_>>().map_err(sql_error!())
 }
 
 fn checkout_key_sql(column: &str) -> String {
@@ -368,7 +368,7 @@ pub(super) fn agent_organization(
             [agent],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     let tags = match raw_tags {
         Some(raw) => decode_tags(&raw)?,
         None => Vec::new(),
@@ -392,13 +392,13 @@ fn organization_count(
              WHERE m.project IS ?1 AND {archived}{}",
             read.query_suffix(2),
         ))
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     let mut params =
         vec![project.map_or(rusqlite::types::Value::Null, |name| name.to_owned().into())];
     params.extend(read.query_params());
     let total: i64 = statement
         .query_row(rusqlite::params_from_iter(params.iter()), |row| row.get(0))
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     Ok(total as usize)
 }
 
@@ -501,7 +501,7 @@ fn organization_members(
              ORDER BY a.id",
             read.query_suffix(3)
         ))
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     let mut params = vec![
         project.map_or(rusqlite::types::Value::Null, |name| name.to_owned().into()),
         take.into(),
@@ -527,9 +527,9 @@ fn organization_members(
                 row.get::<_, Option<String>>(14)?,
             ))
         })
-        .map_err(sql_error)?
+        .map_err(sql_error!())?
         .collect::<rusqlite::Result<_>>()
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     for (
         num,
         generation,
@@ -913,7 +913,7 @@ impl Store {
             let tx = self
                 .connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             let mut nums = Vec::with_capacity(agents.len());
             for agent in agents {
                 let num = parse_agent_id(agent)?;
@@ -955,7 +955,7 @@ impl Store {
                         },
                     )
                     .optional()
-                    .map_err(sql_error)?;
+                    .map_err(sql_error!())?;
                 // A menu write carries the revision it observed (0 for no
                 // row yet); a write that raced another is refused whole and
                 // nothing is applied.

@@ -44,13 +44,13 @@ pub(super) fn withdraw_swarm_notes_tx(
             "SELECT c.id,c.generation FROM commands c
              WHERE c.target=?1 AND {UNDISPATCHED_SWARM_NOTE_SQL} ORDER BY c.created_at,c.id"
         ))
-        .map_err(sql_error)?
+        .map_err(sql_error!())?
         .query_map([agent], |row| {
             Ok((row.get::<_, String>(0)?, row.get::<_, Option<i64>>(1)?))
         })
-        .map_err(sql_error)?
+        .map_err(sql_error!())?
         .collect::<rusqlite::Result<Vec<_>>>()
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     let outcome = json!({"delivery":"withdrawn", "reason":reason});
     for (id, generation) in commands {
         update_command_state(tx, &id, CommandState::Cancelled, Some(&outcome), None, now)?;
@@ -146,19 +146,19 @@ impl Store {
             if !self
                 .connection
                 .prepare_cached(DUE)
-                .map_err(sql_error)?
+                .map_err(sql_error!())?
                 .exists(params![now, 1])
-                .map_err(sql_error)?
+                .map_err(sql_error!())?
             {
                 return Ok(Vec::new());
             }
             let tx = self
                 .connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             let due = tx
                 .prepare_cached(DUE)
-                .map_err(sql_error)?
+                .map_err(sql_error!())?
                 .query_map(params![now, BATCH], |row| {
                     Ok((
                         row.get::<_, String>(0)?,
@@ -166,9 +166,9 @@ impl Store {
                         row.get::<_, i64>(2)?,
                     ))
                 })
-                .map_err(sql_error)?
+                .map_err(sql_error!())?
                 .collect::<rusqlite::Result<Vec<_>>>()
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             let mut events = Vec::with_capacity(due.len());
             for (id, target, generation) in due {
                 let record = load_command_record(&tx, &id)?.ok_or_else(|| {
@@ -209,7 +209,7 @@ impl Store {
                 event_record_from_row,
             )
             .optional()
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         record.map(event_from_record).transpose()
     }
 
@@ -238,7 +238,7 @@ impl Store {
                 params![agent, turn.generation, through, turn.turn_id],
                 |row| row.get(0),
             )
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         if !covered {
             return Ok(None);
         }
@@ -263,15 +263,15 @@ impl Store {
                AND path.type = 'text'
              ORDER BY edit.seq DESC LIMIT 128",
             )
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let edits = statement
             .query_map(
                 params![agent, turn.generation, through, turn.turn_id],
                 |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
             )
-            .map_err(sql_error)?
+            .map_err(sql_error!())?
             .collect::<std::result::Result<Vec<_>, _>>()
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let git_edit: Option<i64> = self
             .connection
             .query_row(
@@ -286,7 +286,7 @@ impl Store {
                 |row| row.get(0),
             )
             .optional()
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let last_edit = edits.first().map(|(seq, _)| *seq).max(git_edit);
         let mut evidence = TurnInsertionEvidence {
             native_paths: edits.into_iter().map(|(_, path)| path).collect(),
@@ -345,7 +345,7 @@ impl Store {
             params![agent, turn.generation, through, started, turn.turn_id, check, short_check,
                 last_edit, goal_revision],
             |row| row.get(0),
-        ).map_err(sql_error)?;
+        ).map_err(sql_error!())?;
         Ok(Some(evidence))
     }
 
@@ -381,7 +381,7 @@ impl Store {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let mut events = Vec::new();
         let mut value = None;
         if let Some(agent) = load_agent_by_num(&tx, agent_num)?
@@ -408,7 +408,7 @@ impl Store {
                     |row| row.get(0),
                 )
                 .optional()
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             if let Some(id) = previous {
                 let command = load_command_record(&tx, &id)?.ok_or_else(|| {
                     Error::new(
@@ -506,7 +506,7 @@ impl Store {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let Some(agent) = load_agent_by_num(&tx, agent_num)?.filter(|agent| {
             agent.generation == generation
                 && !agent.is_terminal()
@@ -529,7 +529,7 @@ impl Store {
                     |row| row.get(0),
                 )
                 .optional()
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             if let Some(previous) = previous
                 && let Some(record) = load_command_record(&tx, &previous)?
             {
@@ -565,7 +565,7 @@ impl Store {
                 [id],
                 |row| row.get(0),
             )
-            .map_err(sql_error)?
+            .map_err(sql_error!())?
         } else {
             tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM commands INDEXED BY commands_target
@@ -579,7 +579,7 @@ impl Store {
                 params![agent_num, generation, principal, turn_id, kind, event.seq],
                 |row| row.get(0),
             )
-            .map_err(sql_error)?
+            .map_err(sql_error!())?
         };
         if duplicate {
             return Ok(empty);
@@ -662,7 +662,7 @@ pub(super) fn has_unhealthy_native_stream_tx(
         params![agent_num, generation, INITIAL_SOURCE],
         |row| row.get(0),
     )
-    .map_err(sql_error)
+    .map_err(sql_error!())
 }
 
 /// Room a safe-point steer session needs around the context in its native
@@ -1173,7 +1173,7 @@ impl Store {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let agent = load_agent_by_num(&tx, agent_num)?
             .ok_or_else(|| Error::new(ErrorCode::NotFound, "context target Agent was not found"))?;
         observer::require_controlled(&agent)?;
@@ -1389,7 +1389,7 @@ impl Store {
             &marker_json,
             now,
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
         commit_transaction(tx, &self.write_faulted)?;
         Ok(Change {
             value: selected,
@@ -1632,7 +1632,7 @@ fn captured_turn_exists(
         params![agent_num, generation, turn_id],
         |row| row.get::<_, bool>(0),
     )
-    .map_err(sql_error)
+    .map_err(sql_error!())
 }
 
 /// A confirmed receipt reconciles when its exact turn is still the active
@@ -1915,7 +1915,7 @@ pub(super) fn turn_accepts_context_tx(
         params![agent_num, generation, turn_id],
         |row| row.get(0),
     )
-    .map_err(sql_error)
+    .map_err(sql_error!())
 }
 
 pub(super) fn unknown_claim_outcome(outcome: Option<&Value>, reason: &str) -> Value {
@@ -1969,8 +1969,8 @@ fn pending_context_batch_page(
            AND json_extract(args, '$.point') = ?3 AND turn_id IS ?4
            AND (created_at, rowid) > (?5, ?6)
          ORDER BY created_at, rowid LIMIT 1";
-    let mut first_statement = tx.prepare(FIRST_SQL).map_err(sql_error)?;
-    let mut after_statement = tx.prepare(AFTER_SQL).map_err(sql_error)?;
+    let mut first_statement = tx.prepare(FIRST_SQL).map_err(sql_error!())?;
+    let mut after_statement = tx.prepare(AFTER_SQL).map_err(sql_error!())?;
     let point_name = inject_point_name(point);
     let mut cursor = after;
     let mut visited = 0;
@@ -1983,12 +1983,12 @@ fn pending_context_batch_page(
                 .query(params![
                     agent_num, generation, point_name, turn_id, created_at, rowid,
                 ])
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             read_pending_context_candidate(&mut rows)?
         } else {
             let mut rows = first_statement
                 .query(params![agent_num, generation, point_name, turn_id])
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             read_pending_context_candidate(&mut rows)?
         };
         let Some((id, created_at, rowid, args_bytes)) = candidate else {
@@ -2035,7 +2035,7 @@ fn pending_turn_steers(
                AND turn_id = ?3
              ORDER BY created_at, rowid LIMIT ?4",
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     let mut rows = statement
         .query(params![
             agent_num,
@@ -2043,7 +2043,7 @@ fn pending_turn_steers(
             turn_id,
             MAX_CONTEXT_QUERY_ROWS as i64
         ])
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     let mut materialized_bytes = 0_usize;
     let mut records = Vec::new();
     while let Some((id, created_at, rowid, args_bytes)) = read_pending_context_candidate(&mut rows)?
@@ -2074,14 +2074,14 @@ fn pending_turn_steers(
 fn read_pending_context_candidate(
     rows: &mut rusqlite::Rows<'_>,
 ) -> Result<Option<(String, i64, i64, i64)>> {
-    let Some(row) = rows.next().map_err(sql_error)? else {
+    let Some(row) = rows.next().map_err(sql_error!())? else {
         return Ok(None);
     };
     Ok(Some((
-        row.get::<_, String>(0).map_err(sql_error)?,
-        row.get::<_, i64>(1).map_err(sql_error)?,
-        row.get::<_, i64>(2).map_err(sql_error)?,
-        row.get::<_, i64>(3).map_err(sql_error)?,
+        row.get::<_, String>(0).map_err(sql_error!())?,
+        row.get::<_, i64>(1).map_err(sql_error!())?,
+        row.get::<_, i64>(2).map_err(sql_error!())?,
+        row.get::<_, i64>(3).map_err(sql_error!())?,
     )))
 }
 
@@ -2105,11 +2105,11 @@ fn pending_turn_command_ids(
     generation: i64,
     turn_id: &str,
 ) -> Result<Vec<String>> {
-    let mut statement = tx.prepare(sql).map_err(sql_error)?;
+    let mut statement = tx.prepare(sql).map_err(sql_error!())?;
     let rows = statement
         .query_map(params![agent_num, generation, turn_id], |row| row.get(0))
-        .map_err(sql_error)?;
-    rows.collect::<rusqlite::Result<_>>().map_err(sql_error)
+        .map_err(sql_error!())?;
+    rows.collect::<rusqlite::Result<_>>().map_err(sql_error!())
 }
 
 fn claimed_context_commands(
@@ -2169,7 +2169,7 @@ fn claimed_context_commands(
             "turn-safe-point claim lookup has no exact turn",
         ));
     }
-    let mut statement = tx.prepare(sql).map_err(sql_error)?;
+    let mut statement = tx.prepare(sql).map_err(sql_error!())?;
     let rows = statement
         .query_map(
             params![agent_num, generation, consumer_id, turn_id],
@@ -2183,10 +2183,11 @@ fn claimed_context_commands(
                 ))
             },
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     let mut claims = Vec::new();
     for row in rows {
-        let (command_id, verb, stored_turn_id, state, encoded_outcome) = row.map_err(sql_error)?;
+        let (command_id, verb, stored_turn_id, state, encoded_outcome) =
+            row.map_err(sql_error!())?;
         let state = match state.as_str() {
             "dispatched" => CommandState::Dispatched,
             "unknown" => CommandState::Unknown,
@@ -2245,15 +2246,15 @@ fn dispatched_turn_safe_point_claims(
                AND json_extract(outcome, '$.claim.application_point') = 'turn_safe_point'
              ORDER BY created_at, rowid",
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     let rows = statement
         .query_map(params![agent_num, generation, turn_id], |row| {
             Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
         })
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     let mut claims = Vec::new();
     for row in rows {
-        let (id, encoded_outcome) = row.map_err(sql_error)?;
+        let (id, encoded_outcome) = row.map_err(sql_error!())?;
         let encoded_outcome = encoded_outcome.ok_or_else(|| {
             Error::new(
                 ErrorCode::SourceIntegrity,
@@ -2395,7 +2396,7 @@ fn validate_context_consumer_tx(
                     params![claim.consumer_id, target, generation, turn_id],
                     |row| row.get::<_, bool>(0),
                 )
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             if !send_matches {
                 return Err(Error::new(
                     ErrorCode::StaleGeneration,

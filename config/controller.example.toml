@@ -53,8 +53,8 @@ model = "claude-opus-4-6"
 
 # OpenCode (per-Agent `serve`). Discovery selects the installed native executable,
 # not a wrapper. model is the exact provider/model-id string; auth_integration
-# selects the native integration in the isolated launch. Allowlist the
-# provider's credential environment name for fresh stores.
+# selects the native integration. Sign in once with `swarm auth login opencode`,
+# or allowlist the provider's credential environment name in pass_env.
 [profiles.opencode-openrouter]
 harness = "opencode"
 model = "openrouter/stealth/crouton-alpha"

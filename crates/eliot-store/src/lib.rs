@@ -2,6 +2,35 @@
 
 //! Durable L1 state for Agents, commands, native events, turns, and source acks.
 
+// The call site identifies the statement without logging its SQL or parameters.
+macro_rules! sql_site {
+    () => {
+        concat!(file!(), ":", line!(), ":", column!())
+    };
+    ($statement:literal) => {
+        concat!(sql_site!(), " (", $statement, ")")
+    };
+}
+
+macro_rules! sql_error {
+    () => {
+        |error| sql_error!(error)
+    };
+    (@ $statement:literal) => {
+        |error| sql_error!(error, $statement)
+    };
+    ($error:expr) => {
+        $crate::translate_sql_error($error, sql_site!(), false)
+    };
+    ($error:expr, $statement:literal) => {
+        $crate::translate_sql_error(
+            $error,
+            sql_site!($statement),
+            matches!($statement, "COMMIT" | "ROLLBACK"),
+        )
+    };
+}
+
 // Keep this projection in the order consumed by command_record_from_row.
 macro_rules! command_record_select {
     () => {
@@ -130,7 +159,7 @@ use std::{
     cell::{Cell, RefCell},
     collections::{BTreeMap, HashSet},
     path::Path,
-    sync::Arc,
+    sync::{Arc, OnceLock},
     time::{Duration, Instant},
 };
 use ulid::Ulid;
@@ -217,20 +246,20 @@ fn has_restart_work_on(connection: &Connection, lossless: bool) -> Result<bool> 
             ((active_turn IS NOT NULL OR state IN ('busy','waiting'))
               AND (?1 OR harness IN (SELECT value FROM json_each(?2))))))",
         )
-        .map_err(sql_error)?
+        .map_err(sql_error!())?
         .query_row(params![lossless, encode_json(&needs_idle)?], |row| {
             row.get(0)
         })
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     if active {
         return Ok(true);
     }
     let sql = format!("SELECT EXISTS(SELECT 1 FROM commands WHERE {RESTART_COMMANDS_WHERE})");
     connection
         .prepare_cached(&sql)
-        .map_err(sql_error)?
+        .map_err(sql_error!())?
         .query_row([], |row| row.get(0))
-        .map_err(sql_error)
+        .map_err(sql_error!())
 }
 const COMMAND_RECORD_SELECT: &str = command_record_select!();
 /// Live Agent rows that can still produce work. Shared by the bounded drain
@@ -316,7 +345,10 @@ const LIST_PROCESSES_CURSOR_PAGE_SQL: &str =
 
 macro_rules! db {
     ($expression:expr) => {
-        $expression.map_err(sql_error)?
+        $expression.map_err(sql_error!())?
+    };
+    ($expression:expr, $statement:literal) => {
+        $expression.map_err(sql_error!(@ $statement))?
     };
 }
 
@@ -447,26 +479,107 @@ fn decode_owner_rules_delivery(value: &str) -> Result<StoredOwnerRulesDelivery> 
     Ok(stored)
 }
 
-fn sql_error(error: rusqlite::Error) -> Error {
+/// SQLite failure metadata safe to retain independently of the input values.
+pub struct SqliteDiagnostic {
+    pub statement: &'static str,
+    pub primary_code: Option<i32>,
+    pub extended_code: Option<i32>,
+    pub input_offset: Option<i32>,
+}
+
+type SqliteErrorObserver = fn(&Error, SqliteDiagnostic);
+static SQLITE_ERROR_OBSERVER: OnceLock<SqliteErrorObserver> = OnceLock::new();
+
+/// Install a process-local sink for Store SQLite diagnostics.
+pub fn observe_sqlite_errors(observer: SqliteErrorObserver) {
+    let _ = SQLITE_ERROR_OBSERVER.set(observer);
+}
+
+fn translate_sql_error(
+    error: rusqlite::Error,
+    statement: &'static str,
+    report_lock_failure: bool,
+) -> Error {
+    let (failure, input_offset) = match &error {
+        rusqlite::Error::SqliteFailure(failure, _) => (Some(failure), None),
+        rusqlite::Error::SqlInputError { error, offset, .. } => (Some(error), Some(*offset)),
+        _ => (None, None),
+    };
+    let translated = map_sql_error(&error, failure, statement);
+    if (translated.code == ErrorCode::Internal
+        || (report_lock_failure && translated.code == ErrorCode::Busy))
+        && let Some(observe) = SQLITE_ERROR_OBSERVER.get()
+    {
+        observe(
+            &translated,
+            SqliteDiagnostic {
+                statement,
+                primary_code: failure.map(|failure| failure.extended_code & 0xff),
+                extended_code: failure.map(|failure| failure.extended_code),
+                input_offset,
+            },
+        );
+    }
+    translated
+}
+
+fn map_sql_error(
+    error: &rusqlite::Error,
+    failure: Option<&rusqlite::ffi::Error>,
+    statement: &'static str,
+) -> Error {
+    use rusqlite::ErrorCode as SqliteCode;
+
+    let Some(failure) = failure else {
+        return match error {
+            rusqlite::Error::QueryReturnedNoRows => {
+                Error::new(ErrorCode::Internal, "SQLite query returned no rows")
+                    .with_where("store.sqlite.mapping")
+            }
+            rusqlite::Error::InvalidColumnType(index, _, kind) => Error::new(
+                ErrorCode::Internal,
+                format!("SQLite column {index} has unexpected type {kind}"),
+            )
+            .with_where("store.sqlite.mapping"),
+            _ => Error::new(ErrorCode::Internal, error.to_string()),
+        };
+    };
     if matches!(
-        &error,
+        error,
         rusqlite::Error::SqliteFailure(_, Some(message))
-            if message.as_str() == "switch_child_id_reserved"
+            if message == "switch_child_id_reserved"
     ) {
-        Error::new(
+        return Error::new(
             ErrorCode::IdConflict,
             "mutation id is reserved by an unsettled switch",
-        )
-    } else if matches!(
-        error.sqlite_error_code(),
-        Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
+        );
+    }
+    if matches!(
+        failure.code,
+        SqliteCode::DatabaseBusy | SqliteCode::DatabaseLocked
     ) {
-        Error::new(
+        return Error::new(
             ErrorCode::Busy,
-            "SQLite lock unavailable for Store operation",
-        )
-    } else {
-        Error::new(ErrorCode::Internal, error.to_string())
+            format!("SQLite lock unavailable for Store operation: {failure} at {statement}"),
+        );
+    }
+    // Display the extended result code and its static SQLite description.
+    // The optional driver message can include SQL, trigger text or values.
+    let error = Error::new(
+        ErrorCode::Internal,
+        format!("SQLite {failure} at {statement}"),
+    );
+    match failure.code {
+        SqliteCode::SystemIoFailure
+        | SqliteCode::DiskFull
+        | SqliteCode::ReadOnly
+        | SqliteCode::CannotOpen
+        | SqliteCode::DatabaseCorrupt
+        | SqliteCode::NotADatabase => error
+            .with_where("store.sqlite.persistence")
+            .with_persistence_failure(),
+        SqliteCode::ConstraintViolation => error.with_where("store.sqlite.constraint"),
+        _ => error.with_where("store.sqlite.statement"),
     }
 }
 
@@ -496,25 +609,26 @@ fn event_high_water(conn: &Connection) -> Result<i64> {
         [],
         |row| row.get(0),
     )
-    .map_err(sql_error)
+    .map_err(sql_error!())
 }
 
 fn commit_transaction(tx: Transaction<'_>, write_faulted: &Cell<bool>) -> Result<()> {
     let Err(error) = commit_sql(&tx) else {
         return Ok(());
     };
-    let error = sql_error(error);
-    if error.code == ErrorCode::Busy {
-        if !tx.is_autocommit() && tx.rollback().is_ok() {
-            return Err(error);
-        }
+    let error = sql_error!(error, "COMMIT");
+    if error.is_persistence_failure() {
         write_faulted.set(true);
-        return Err(Error::new(
-            ErrorCode::Internal,
-            "Store commit could not be settled",
-        ));
+    }
+    if !tx.is_autocommit() && tx.rollback().map_err(sql_error!(@ "ROLLBACK")).is_ok() {
+        return Err(error);
     }
     write_faulted.set(true);
+    if error.code == ErrorCode::Busy {
+        return Err(error
+            .with_code(ErrorCode::Internal)
+            .with_where("store.sqlite.statement"));
+    }
     Err(error)
 }
 
@@ -690,7 +804,7 @@ impl Store {
                         OR (verb='launch' AND json_extract(args,'$.assignment.key') IS NOT NULL))
                  ORDER BY created_at, id",
             )
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let rows = statement
             .query_map([], |row| {
                 let state: String = row.get(2)?;
@@ -701,10 +815,10 @@ impl Store {
                     subject_state: None,
                 })
             })
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let mut blockers = rows
             .collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         drop(statement);
 
         let mut statement = self
@@ -717,7 +831,7 @@ impl Store {
                AND l.target IS NOT NULL AND l.generation IS NOT NULL
              ORDER BY l.created_at, l.id",
             )
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let launches = statement
             .query_map([], |row| {
                 Ok((
@@ -727,9 +841,9 @@ impl Store {
                     row.get::<_, String>(3)?,
                 ))
             })
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         for launch in launches {
-            let (command_id, agent, generation, subject_state) = launch.map_err(sql_error)?;
+            let (command_id, agent, generation, subject_state) = launch.map_err(sql_error!())?;
             if !assignment::assignment_generation_drained(&self.connection, agent, generation)? {
                 blockers.push(LegacyAutomationBlocker {
                     command_id,
@@ -767,13 +881,13 @@ impl Store {
         let path: &Path = &owned_path;
         let connection =
             Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
         connection
             .busy_timeout(Duration::from_secs(1))
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         connection
             .execute_batch("PRAGMA query_only = ON; BEGIN DEFERRED;")
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         // A read-only stand can contain an older Store, which it cannot migrate.
         let has_first_owner_message = connection
             .query_row(
@@ -782,14 +896,14 @@ impl Store {
                 [],
                 |row| row.get(0),
             )
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let has_event_prune_coverage = connection
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name = 'event_prune_coverage')",
                 [],
                 |row| row.get(0),
             )
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         Ok(Self {
             connection,
             has_first_owner_message,
@@ -848,10 +962,10 @@ impl Store {
                 }
             }
         }
-        let connection = Connection::open(path).map_err(sql_error)?;
+        let connection = Connection::open(path).map_err(sql_error!())?;
         connection
             .busy_timeout(Duration::from_secs(5))
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         on_phase(StoreOpenPhase::ConnectionOpened);
         let has_schema: bool = connection
             .query_row(
@@ -862,14 +976,14 @@ impl Store {
                 [],
                 |row| row.get(0),
             )
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         if !has_schema {
             // Set this before migrations create the first table. Existing
             // databases keep their current mode until an owner opts into the
             // startup VACUUM path; retention still reuses their freed pages.
             connection
                 .execute_batch("PRAGMA auto_vacuum=INCREMENTAL;")
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
         }
         connection
             .execute_batch(
@@ -878,7 +992,7 @@ impl Store {
                  PRAGMA foreign_keys=ON;
                  PRAGMA journal_size_limit=67108864;",
             )
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         on_phase(StoreOpenPhase::PragmasApplied);
 
         let mut store = Self {
@@ -927,13 +1041,14 @@ impl Store {
 
     fn fault_on_persistence_error<T>(&self, result: &Result<T>) {
         if let Err(error) = result
-            && error.code == ErrorCode::Internal
+            && (error.is_persistence_failure() || !self.connection.is_autocommit())
         {
             self.write_faulted.set(true);
         }
     }
 
-    /// Whether a previous SQLite commit failure fenced this Store instance.
+    /// Whether a SQLite persistence failure or unsettled transaction fenced
+    /// this Store instance.
     pub fn is_write_faulted(&self) -> bool {
         self.write_faulted.get()
     }
@@ -1044,7 +1159,7 @@ impl Store {
             let tx = self
                 .connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             if let Some(pass) = direct_launch {
                 launch_queue::check_arbitrated_project(&tx, pass.project)?;
             }
@@ -1292,7 +1407,7 @@ impl Store {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let mut admission = admission::submit_restart_resume_tx(
             &tx,
             request,
@@ -1336,10 +1451,10 @@ fn unknown_start_command(connection: &Connection, agent: i64) -> Result<Option<S
                  AND verb IN ('launch', 'resume') AND state = 'unknown'
              ORDER BY created_at DESC, id DESC LIMIT 1",
         )
-        .map_err(sql_error)?
+        .map_err(sql_error!())?
         .query_row([agent], |row| row.get(0))
         .optional()
-        .map_err(sql_error)
+        .map_err(sql_error!())
 }
 
 fn require_resolved_start(connection: &Connection, agent: i64) -> Result<()> {
@@ -1368,7 +1483,7 @@ fn has_pending_resume_tx(
         params![agent, generation, except_id],
         |row| row.get(0),
     )
-    .map_err(sql_error)
+    .map_err(sql_error!())
 }
 
 /// Whether a `dispatched` and whether an `unknown` stop target this generation.
@@ -1382,7 +1497,7 @@ fn open_stops_tx(tx: &Transaction<'_>, agent: i64, generation: i64) -> Result<(b
         params![agent, generation],
         |row| Ok((row.get(0)?, row.get(1)?)),
     )
-    .map_err(sql_error)
+    .map_err(sql_error!())
 }
 
 /// A dispatched or unknown stop fences native control of its generation.
@@ -1415,7 +1530,7 @@ impl Store {
             let tx = self
                 .connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             let event = insert_daemon_event(
                 &tx,
                 now,
@@ -1514,7 +1629,7 @@ impl Store {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let mut restart_events = Vec::new();
         if command_binding(&tx, id)?.is_some() {
             return Err(Error::new(
@@ -1539,7 +1654,7 @@ impl Store {
                 [id],
                 |row| row.get::<_, bool>(0),
             )
-            .map_err(sql_error)?
+            .map_err(sql_error!())?
         {
             return Err(Error::new(
                 ErrorCode::IdConflict,
@@ -1621,10 +1736,10 @@ impl Store {
         }
         validate_id_age(id, now)?;
         insert_write_tx(&tx, id, principal, method, &digest, &result_json, now)
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let committed = if seal {
             tx.pragma_update(None, "query_only", true)
-                .map_err(sql_error)
+                .map_err(sql_error!())
                 .and_then(|()| commit_transaction(tx, &self.write_faulted))
         } else {
             commit_transaction(tx, &self.write_faulted)
@@ -1635,10 +1750,7 @@ impl Store {
             && let Err(error) = self.connection.pragma_update(None, "query_only", false)
         {
             self.write_faulted.set(true);
-            return Err(Error::new(
-                ErrorCode::Internal,
-                format!("could not reopen Store writes after restart refusal: {error}"),
-            ));
+            return Err(sql_error!(error, "PRAGMA query_only = OFF").with_code(ErrorCode::Internal));
         }
         committed?;
         Ok((
@@ -1870,7 +1982,7 @@ impl Store {
                 |row| row.get(0),
             )
             .optional()
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         value
             .flatten()
             .map(|value| {
@@ -1914,7 +2026,7 @@ impl Store {
                 |row| row.get(0),
             )
             .optional()
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         value
             .flatten()
             .as_deref()
@@ -1948,7 +2060,7 @@ impl Store {
                     view.status == OwnerRulesDeliveryStatus::NotDelivered,
                 ],
             )
-            .map_err(sql_error);
+            .map_err(sql_error!());
         self.fault_on_persistence_error(&result);
         Ok(result? == 1)
     }
@@ -1973,7 +2085,7 @@ impl Store {
              WHERE id = ?2 AND generation = ?3 AND owner_rules_delivery IS NULL",
                 params![encode_json(&stored)?, parse_agent_id(agent)?, generation],
             )
-            .map_err(sql_error);
+            .map_err(sql_error!());
         self.fault_on_persistence_error(&result);
         Ok(result? == 1)
     }
@@ -1993,7 +2105,7 @@ impl Store {
             let tx = self
                 .connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             let Some(command) = load_command(&tx, command_id)? else {
                 return Err(Error::new(
                     ErrorCode::NotFound,
@@ -2016,7 +2128,7 @@ impl Store {
                     |row| Ok((row.get(0)?, row.get(1)?)),
                 )
                 .optional()
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             let Some((generation, Some(encoded))) = agent else {
                 return Ok(false);
             };
@@ -2079,7 +2191,7 @@ impl Store {
                         command_id
                     ],
                 )
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             }
             stored.view.status = OwnerRulesDeliveryStatus::Offered;
             stored.view.delivered = false;
@@ -2088,7 +2200,7 @@ impl Store {
                 "UPDATE agents SET owner_rules_delivery = ?1 WHERE id = ?2",
                 params![encode_json(&stored)?, agent_num],
             )
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
             commit_transaction(tx, &self.write_faulted)?;
             Ok(true)
         })();
@@ -2112,7 +2224,7 @@ impl Store {
             let tx = self
                 .connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             let Some(launch) = load_command(&tx, command_id)? else {
                 return Err(Error::new(
                     ErrorCode::NotFound,
@@ -2135,7 +2247,7 @@ impl Store {
                     |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
                 )
                 .optional()
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             let Some((generation, workspace, chat, existing)) = agent else {
                 return Err(Error::new(
                     ErrorCode::NotFound,
@@ -2185,7 +2297,7 @@ impl Store {
                          WHERE id = ?3 AND state IN ('accepted', 'queued')",
                         params![linked_args, now, linked.id],
                     )
-                    .map_err(sql_error)?;
+                    .map_err(sql_error!())?;
                 if changed != 1 {
                     return Err(Error::new(
                         ErrorCode::BadState,
@@ -2200,7 +2312,7 @@ impl Store {
                      WHERE id = ?2 AND generation = 0 AND instruction_delivery IS NULL",
                     params![encoded, agent_num],
                 )
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             if changed != 1 {
                 return Ok(false);
             }
@@ -2222,7 +2334,7 @@ impl Store {
                 |row| row.get(0),
             )
             .optional()
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         Ok(token.flatten())
     }
 
@@ -2241,15 +2353,15 @@ impl Store {
                 "
                  FROM agents WHERE id > ?1 ORDER BY id LIMIT ?2"
             ))
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let rows = statement
             .query_map(params![after_num, limit as i64], agent_record_from_row)
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let mut agents = Vec::new();
         for row in rows {
             agents.push(agent_from_record(
                 &self.connection,
-                row.map_err(sql_error)?,
+                row.map_err(sql_error!())?,
             )?);
         }
         let fetched = agents.len();
@@ -2288,15 +2400,15 @@ impl Store {
                  )
                  ORDER BY id LIMIT ?2"
             ))
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let rows = statement
             .query_map(params![after_num, limit as i64], agent_record_from_row)
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let mut agents = Vec::new();
         for row in rows {
             agents.push(agent_from_record(
                 &self.connection,
-                row.map_err(sql_error)?,
+                row.map_err(sql_error!())?,
             )?);
         }
         enforce_page_bytes(&mut agents)?;
@@ -2327,7 +2439,7 @@ impl Store {
                    AND (updated_at, id) < (?1, ?2)
                  ORDER BY updated_at DESC, id DESC LIMIT ?3",
             )
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let rows = statement
             .query_map(params![updated_at, id, limit as i64], |row| {
                 Ok((
@@ -2336,10 +2448,10 @@ impl Store {
                     row.get::<_, i64>(2)?,
                 ))
             })
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let mut agents = Vec::new();
         for row in rows {
-            agents.push(row.map_err(sql_error)?);
+            agents.push(row.map_err(sql_error!())?);
         }
         let mut losses = Vec::with_capacity(agents.len());
         for (num, generation, row_updated_at) in agents {
@@ -2377,7 +2489,7 @@ impl Store {
                 |row| row.get(0),
             )
             .optional()
-            .map_err(sql_error)
+            .map_err(sql_error!())
     }
 
     /// Whether an attention incident event with this incident id is retained.
@@ -2394,7 +2506,7 @@ impl Store {
                 params![incident_id],
                 |row| row.get(0),
             )
-            .map_err(sql_error)
+            .map_err(sql_error!())
     }
 
     /// Whether Swarm already mailed this retained fact to the recipient.
@@ -2408,7 +2520,7 @@ impl Store {
                 params![thread, num],
                 |row| row.get(0),
             )
-            .map_err(sql_error)
+            .map_err(sql_error!())
     }
 
     /// Match an attention mutation's committed delivery even if the Agent
@@ -2428,7 +2540,7 @@ impl Store {
                 params![id, thread],
                 |row| row.get(0),
             )
-            .map_err(sql_error)
+            .map_err(sql_error!())
     }
 
     /// Whether an owner notice naming this attention incident was committed.
@@ -2444,7 +2556,7 @@ impl Store {
                 params![incident_id],
                 |row| row.get(0),
             )
-            .map_err(sql_error)
+            .map_err(sql_error!())
     }
 
     /// Return live Agent projections independently of historical-row volume.
@@ -2453,15 +2565,15 @@ impl Store {
         let sql = format!(
             "{LIST_NONTERMINAL_AGENTS_COLUMNS} WHERE {NONTERMINAL_AGENTS_WHERE} ORDER BY id LIMIT ?1"
         );
-        let mut statement = self.connection.prepare(&sql).map_err(sql_error)?;
+        let mut statement = self.connection.prepare(&sql).map_err(sql_error!())?;
         let rows = statement
             .query_map([limit as i64], agent_record_from_row)
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let mut agents = Vec::new();
         for row in rows {
             agents.push(agent_from_record(
                 &self.connection,
-                row.map_err(sql_error)?,
+                row.map_err(sql_error!())?,
             )?);
         }
         enforce_page_bytes(&mut agents)?;
@@ -2475,7 +2587,7 @@ impl Store {
         let sql = format!("SELECT COUNT(*) FROM agents WHERE {NONTERMINAL_AGENTS_WHERE}");
         self.connection
             .query_row(&sql, [], |row| row.get(0))
-            .map_err(sql_error)
+            .map_err(sql_error!())
     }
 
     /// Cheap preflight before backing up. The seal repeats it in its own transaction.
@@ -2498,7 +2610,7 @@ impl Store {
                     AND w.target_generation = b.generation))
              ORDER BY b.created_at, b.id"
         );
-        let mut statement = self.connection.prepare_cached(&sql).map_err(sql_error)?;
+        let mut statement = self.connection.prepare_cached(&sql).map_err(sql_error!())?;
         let rows = statement
             .query_map([limit], |row| {
                 let verb: String = row.get(1)?;
@@ -2531,9 +2643,9 @@ impl Store {
                     workspace_stop: row.get(6)?,
                 })
             })
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         rows.collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(sql_error)
+            .map_err(sql_error!())
     }
 
     /// Total unsettled commands ignoring the drain list bound and the page
@@ -2543,7 +2655,7 @@ impl Store {
         let sql = format!("SELECT COUNT(*) FROM commands WHERE {UNSETTLED_COMMANDS_WHERE}");
         self.connection
             .query_row(&sql, [], |row| row.get(0))
-            .map_err(sql_error)
+            .map_err(sql_error!())
     }
 
     /// Live custody snapshot from the Store source of truth: distinct process
@@ -2564,20 +2676,20 @@ impl Store {
                 [],
                 |row| row.get(0),
             )
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let mut statement = self
             .connection
             .prepare(
                 "SELECT DISTINCT owner FROM processes INDEXED BY processes_live_owner WHERE state IN ('running','unknown')
                  ORDER BY owner LIMIT ?1",
             )
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let rows = statement
             .query_map([limit as i64], |row| row.get::<_, String>(0))
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let mut owners = Vec::new();
         for row in rows {
-            if let Some(owner) = parse_live_process_owner(&row.map_err(sql_error)?) {
+            if let Some(owner) = parse_live_process_owner(&row.map_err(sql_error!())?) {
                 owners.push(owner);
             }
         }
@@ -2600,7 +2712,7 @@ impl Store {
         );
         self.connection
             .query_row(&sql, [id], |row| row.get(0))
-            .map_err(sql_error)
+            .map_err(sql_error!())
     }
 
     /// Total retained-unresolved unknowns, exhaustive over all stored
@@ -2613,7 +2725,7 @@ impl Store {
         );
         self.connection
             .query_row(&sql, [], |row| row.get(0))
-            .map_err(sql_error)
+            .map_err(sql_error!())
     }
 
     /// Bounded retained-unresolved page for the drain receipt, oldest first,
@@ -2639,14 +2751,14 @@ impl Store {
             .prepare_cached(
                 "SELECT id,observe_only FROM agents WHERE id IN (SELECT value FROM json_each(?1))",
             )
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         statement
             .query_map([encode_json(&agents)?], |row| {
                 Ok((format_agent_id(row.get(0)?), row.get(1)?))
             })
-            .map_err(sql_error)?
+            .map_err(sql_error!())?
             .collect::<rusqlite::Result<BTreeMap<_, _>>>()
-            .map_err(sql_error)
+            .map_err(sql_error!())
     }
 
     /// Return unsettled commands without letting terminal history consume the limit.
@@ -2673,13 +2785,13 @@ impl Store {
         let sql = format!(
             "{COMMAND_RECORD_SELECT} WHERE {predicate} ORDER BY created_at, rowid LIMIT ?1"
         );
-        let mut statement = self.connection.prepare(&sql).map_err(sql_error)?;
+        let mut statement = self.connection.prepare(&sql).map_err(sql_error!())?;
         let rows = statement
             .query_map([limit as i64], command_record_from_row)
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let mut commands = Vec::new();
         for row in rows {
-            commands.push(command_from_raw(row.map_err(sql_error)?)?.command);
+            commands.push(command_from_raw(row.map_err(sql_error!())?)?.command);
         }
         enforce_page_bytes(&mut commands)?;
         Ok(commands)
@@ -2696,7 +2808,7 @@ impl Store {
         );
         self.connection
             .query_row(&sql, [], |row| row.get(0))
-            .map_err(sql_error)
+            .map_err(sql_error!())
     }
 
     /// Page only keys for unattempted ordinary Owner admissions in index order.
@@ -2716,14 +2828,14 @@ impl Store {
                AND (created_at, rowid) > (?1, ?2)
              ORDER BY created_at, rowid LIMIT ?3"
         );
-        let mut statement = self.connection.prepare(&sql).map_err(sql_error)?;
+        let mut statement = self.connection.prepare(&sql).map_err(sql_error!())?;
         let rows = statement
             .query_map(params![created_at, rowid, limit as i64], |row| {
                 Ok((row.get(0)?, row.get(1)?, row.get(2)?))
             })
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         rows.collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(sql_error)
+            .map_err(sql_error!())
     }
 
     /// Recheck one key under the Store lock before handing it to the scheduler.
@@ -2740,7 +2852,7 @@ impl Store {
                 [id],
                 |row| row.get::<_, bool>(0),
             )
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         if !eligible {
             return Ok(None);
         }
@@ -2764,7 +2876,7 @@ impl Store {
                 [],
                 |row| row.get(0),
             )
-            .map_err(sql_error)
+            .map_err(sql_error!())
     }
 
     pub fn get_command(&self, id: &str) -> Result<Option<Command>> {
@@ -2790,7 +2902,7 @@ impl Store {
                 |row| row.get(0),
             )
             .optional()
-            .map_err(sql_error)?
+            .map_err(sql_error!())?
             .flatten();
         match id {
             Some(id) => load_command(&self.connection, &id),
@@ -2809,7 +2921,7 @@ impl Store {
         let id: Option<String> = self.connection.query_row(
             "SELECT id FROM commands WHERE target = ?1 AND generation = ?2 AND verb IN ('launch', 'resume') ORDER BY created_at DESC, id DESC LIMIT 1",
             params![parse_agent_id(agent)?, generation], |row| row.get(0),
-        ).optional().map_err(sql_error)?;
+        ).optional().map_err(sql_error!())?;
         id.map(|id| self.get_command(&id))
             .transpose()
             .map(Option::flatten)
@@ -2836,7 +2948,7 @@ impl Store {
                 event_record_from_row,
             )
             .optional()
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         record.map(event_from_record).transpose()
     }
 
@@ -2887,7 +2999,7 @@ impl Store {
                 |row| row.get(0),
             )
             .optional()
-            .map_err(sql_error)
+            .map_err(sql_error!())
     }
 
     /// Stable sequence for the current unhealthy source episode. The caller
@@ -2913,7 +3025,7 @@ impl Store {
                 |row| row.get(0),
             )
             .optional()
-            .map_err(sql_error)
+            .map_err(sql_error!())
     }
 
     /// Summarize exact-turn tool events only when the retained history proves
@@ -2939,7 +3051,7 @@ impl Store {
                 |row| row.get(0),
             )
             .optional()
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let Some(start_seq) = start_seq else {
             return Ok(ActiveToolCoverage::Unknown);
         };
@@ -2955,7 +3067,7 @@ impl Store {
                 params![agent_num, generation],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         if tool_owners == 0 || tool_owners != healthy_tool_owners {
             return Ok(ActiveToolCoverage::Unknown);
         }
@@ -2967,7 +3079,7 @@ impl Store {
                  WHERE agent = ?1 AND generation = ?2 AND seq > ?3 AND kind = 'source.gap'
                  ORDER BY seq LIMIT ?4",
             )
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let gap_rows = gaps
             .query_map(
                 params![
@@ -2978,14 +3090,14 @@ impl Store {
                 ],
                 |row| row.get::<_, String>(0),
             )
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let mut gap_count = 0_usize;
         for row in gap_rows {
             gap_count += 1;
             if gap_count > MAX_GAP_EVENTS {
                 return Ok(ActiveToolCoverage::Unknown);
             }
-            let data = decode_json(&row.map_err(sql_error)?)?;
+            let data = decode_json(&row.map_err(sql_error!())?)?;
             if data
                 .get("families")
                 .and_then(Value::as_array)
@@ -3008,7 +3120,7 @@ impl Store {
                    AND json_extract(data, '$.turn_id') = ?4
                  ORDER BY seq LIMIT ?5",
             )
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let rows = statement
             .query_map(
                 params![
@@ -3020,7 +3132,7 @@ impl Store {
                 ],
                 |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
             )
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let mut active = HashSet::new();
         let mut event_count = 0_usize;
         for row in rows {
@@ -3028,7 +3140,7 @@ impl Store {
             if event_count > MAX_TOOL_EVENTS {
                 return Ok(ActiveToolCoverage::Unknown);
             }
-            let (kind, raw_data) = row.map_err(sql_error)?;
+            let (kind, raw_data) = row.map_err(sql_error!())?;
             let data = decode_json(&raw_data)?;
             let Some(key) = data
                 .get("item_id")
@@ -3076,7 +3188,7 @@ impl Store {
                 params![agent_num, through_generation],
                 |row| row.get(0),
             )
-            .map_err(sql_error)
+            .map_err(sql_error!())
     }
 
     pub fn list_turns(&self, agent: &str, generation: i64, limit: usize) -> Result<Vec<Turn>> {
@@ -3099,16 +3211,16 @@ impl Store {
                  ORDER BY COALESCE(started_at, completed_at, 0) DESC, turn_id DESC
                  LIMIT ?3",
             )
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let rows = statement
             .query_map(
                 params![agent_num, generation, limit as i64],
                 turn_record_from_row,
             )
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let mut turns = Vec::new();
         for row in rows {
-            turns.push(turn_from_record(row.map_err(sql_error)?, &harness)?);
+            turns.push(turn_from_record(row.map_err(sql_error!())?, &harness)?);
         }
         enforce_page_bytes(&mut turns)?;
         Ok(turns)
@@ -3143,16 +3255,16 @@ impl Store {
                    AND json_extract(data, '$.reason') = 'owned_exit_before_restart'
                  ORDER BY seq DESC LIMIT ?3",
             )
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let rows = statement
             .query_map(
                 params![agent_num, generation, limit as i64],
                 event_record_from_row,
             )
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let mut events = Vec::new();
         for row in rows {
-            events.push(event_from_record(row.map_err(sql_error)?)?);
+            events.push(event_from_record(row.map_err(sql_error!())?)?);
         }
         Ok(events)
     }
@@ -3189,13 +3301,13 @@ impl Store {
                  WHERE seq > ?1 AND (?2 IS NULL OR seq <= ?2)
                  ORDER BY seq LIMIT ?3",
             )
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let rows = statement
             .query_map(params![after, through, limit as i64], event_record_from_row)
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let mut events = Vec::new();
         for row in rows {
-            events.push(event_from_record(row.map_err(sql_error)?)?);
+            events.push(event_from_record(row.map_err(sql_error!())?)?);
         }
         enforce_page_bytes(&mut events)?;
         Ok(events)
@@ -3265,13 +3377,13 @@ impl Store {
         values.extend(kinds.iter().map(|kind| (*kind).to_owned().into()));
         values.extend(sources.iter().map(|source| (*source).to_owned().into()));
         values.push((limit as i64).into());
-        let mut statement = self.connection.prepare(&sql).map_err(sql_error)?;
+        let mut statement = self.connection.prepare(&sql).map_err(sql_error!())?;
         let rows = statement
             .query_map(rusqlite::params_from_iter(values), event_record_from_row)
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let mut events = Vec::new();
         for row in rows {
-            events.push(event_from_record(row.map_err(sql_error)?)?);
+            events.push(event_from_record(row.map_err(sql_error!())?)?);
         }
         if !var_scopes.is_empty() && (kinds.is_empty() || kinds.contains(&"var.changed")) {
             let mut sql = format!(
@@ -3289,12 +3401,12 @@ impl Store {
             values.extend(var_scopes.iter().map(|scope| (*scope).to_owned().into()));
             values.extend(sources.iter().map(|source| (*source).to_owned().into()));
             values.push((limit as i64).into());
-            let mut statement = self.connection.prepare(&sql).map_err(sql_error)?;
+            let mut statement = self.connection.prepare(&sql).map_err(sql_error!())?;
             let rows = statement
                 .query_map(rusqlite::params_from_iter(values), event_record_from_row)
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             for row in rows {
-                events.push(event_from_record(row.map_err(sql_error)?)?);
+                events.push(event_from_record(row.map_err(sql_error!())?)?);
             }
             events.sort_by_key(|event| event.seq);
             events.truncate(limit);
@@ -3353,7 +3465,7 @@ impl Store {
                 |row| row.get(0),
             )
             .optional()
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let start_ms = start_ms.ok_or_else(|| {
             Error::new(
                 ErrorCode::WorkspaceBranchUnattributed,
@@ -3422,7 +3534,7 @@ impl Store {
                             AND json_type(c.data, '$.shell_execution_cwd') = 'text'))
                  ORDER BY c.seq DESC"
             ))
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let rows = statement
             .query_map(
                 params![
@@ -3447,7 +3559,7 @@ impl Store {
                     ))
                 },
             )
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let mut candidates = Vec::new();
         for row in rows {
             let (
@@ -3458,7 +3570,7 @@ impl Store {
                 start_ts,
                 start_data,
                 terminal_data,
-            ) = row.map_err(sql_error)?;
+            ) = row.map_err(sql_error!())?;
             let start: Value = serde_json::from_str(&start_data).map_err(|_| {
                 Error::new(
                     ErrorCode::SourceIntegrity,
@@ -3543,7 +3655,7 @@ impl Store {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         coordination::close_released_runtime_waits_tx(&tx, now)?;
         let mut adopted = BTreeMap::new();
         let mut refusals = BTreeMap::new();
@@ -3629,7 +3741,7 @@ impl Store {
                 "SELECT id, target, generation, verb, outcome FROM commands
                  WHERE state = 'dispatched' ORDER BY created_at, rowid",
             )
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let dispatched_rows = dispatched_statement
             .query_map([], |row| {
                 Ok((
@@ -3640,10 +3752,10 @@ impl Store {
                     row.get::<_, Option<String>>(4)?,
                 ))
             })
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let mut dispatched_commands = Vec::new();
         for row in dispatched_rows {
-            dispatched_commands.push(row.map_err(sql_error)?);
+            dispatched_commands.push(row.map_err(sql_error!())?);
         }
         drop(dispatched_statement);
 
@@ -3688,15 +3800,15 @@ impl Store {
                 "SELECT id, generation, state = 'idle' FROM agents
                  WHERE observe_only = 0 AND state IN ('starting', 'idle', 'busy', 'waiting') ORDER BY id",
             )
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let rows = statement
             .query_map([], |row| {
                 Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?, row.get(2)?))
             })
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let mut agents = Vec::new();
         for row in rows {
-            agents.push(row.map_err(sql_error)?);
+            agents.push(row.map_err(sql_error!())?);
         }
         drop(statement);
 
@@ -3783,7 +3895,7 @@ impl Store {
             let tx = self
                 .connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             let current = load_agent_by_num(&tx, agent_num)?
                 .ok_or_else(|| Error::new(ErrorCode::NotFound, "owned-exit Agent was not found"))?;
             observer::require_controlled(&current)?;
@@ -3854,7 +3966,7 @@ impl Store {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let current = load_agent_by_num(&tx, agent_num)?.ok_or_else(|| {
             Error::new(ErrorCode::NotFound, format!("Agent {agent} was not found"))
         })?;
@@ -3931,7 +4043,7 @@ fn matches_agent_runtime_start(
         ],
         |row| row.get(0),
     )
-    .map_err(sql_error)
+    .map_err(sql_error!())
 }
 
 /// Evidence bound to one confirmed generation loss. The stderr tail and
@@ -4067,7 +4179,7 @@ impl Store {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let current = load_agent_by_num(&tx, agent_num)?
             .ok_or_else(|| Error::new(ErrorCode::NotFound, "process source Agent was not found"))?;
         validate_process_generation(&tx, &current, generation, scope, true)?;
@@ -4088,7 +4200,7 @@ impl Store {
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let source = load_source_state(&tx, agent_num, generation, scope.source())?;
         let mut events = Vec::new();
         match (owner, source) {
@@ -4169,7 +4281,7 @@ impl Store {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let current = load_agent_by_num(&tx, agent_num)?
             .ok_or_else(|| Error::new(ErrorCode::NotFound, "process source Agent was not found"))?;
         validate_process_generation(&tx, &current, generation, scope, false)?;
@@ -4195,7 +4307,7 @@ impl Store {
                     [scope.owner(agent, generation)],
                     |row| row.get(0),
                 )
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             if retained {
                 return Err(Error::new(
                     ErrorCode::BadState,
@@ -4277,11 +4389,11 @@ impl Store {
                 None => LIST_PROCESSES_FIRST_PAGE_SQL,
                 Some(_) => LIST_PROCESSES_CURSOR_PAGE_SQL,
             })
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let rows = match cursor {
             None => statement
                 .query_map(params![owner, limit as i64], process_record_from_row)
-                .map_err(sql_error)?,
+                .map_err(sql_error!())?,
             Some((identity, start_time)) => statement
                 .query_map(
                     params![
@@ -4293,11 +4405,11 @@ impl Store {
                     ],
                     process_record_from_row,
                 )
-                .map_err(sql_error)?,
+                .map_err(sql_error!())?,
         };
         let mut records = Vec::new();
         for row in rows {
-            records.push(row.map_err(sql_error)?);
+            records.push(row.map_err(sql_error!())?);
         }
         enforce_page_bytes(&mut records)?;
         Ok(records)
@@ -4310,9 +4422,9 @@ impl Store {
         let exists: bool = self
             .connection
             .prepare_cached("SELECT EXISTS(SELECT 1 FROM agents WHERE id = ?1)")
-            .map_err(sql_error)?
+            .map_err(sql_error!())?
             .query_row([agent_num], |row| row.get(0))
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         if !exists {
             return Ok(None);
         }
@@ -4320,10 +4432,10 @@ impl Store {
         let git: Option<i64> = self
             .connection
             .prepare_cached(GIT_PROGRESS_SQL)
-            .map_err(sql_error)?
+            .map_err(sql_error!())?
             .query_row(params![agent_num, generation], |row| row.get(0))
             .optional()
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         Ok(native.into_iter().chain(git).max())
     }
 }
@@ -4344,7 +4456,7 @@ impl Store {
             let tx = self
                 .connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             let current = current_git_agent(&tx, agent, generation, Some(workspace))?;
             let agent_num = parse_agent_id(agent)?;
             let mut statement = tx
@@ -4352,15 +4464,15 @@ impl Store {
                     "SELECT source, mechanism FROM source_owners
                  WHERE agent = ?1 AND generation = ?2 AND family IN ('git', 'file')",
                 )
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             let rows = statement
                 .query_map(params![agent_num, generation], |row| {
                     Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
                 })
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             let owners = rows
                 .collect::<rusqlite::Result<Vec<_>>>()
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             drop(statement);
             let source = load_source_state(&tx, agent_num, generation, GIT_SOURCE)?;
             let mut events = Vec::new();
@@ -4456,13 +4568,13 @@ impl Store {
                 "SELECT DISTINCT path FROM agent_edits WHERE workspace = ?1
              ORDER BY path LIMIT ?2",
             )
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let rows = statement
             .query_map(params![workspace, limit as i64 + 1], |row| row.get(0))
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let mut paths = rows
             .collect::<rusqlite::Result<Vec<String>>>()
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let complete = paths.len() <= limit;
         paths.truncate(limit);
         Ok((paths, complete))
@@ -4487,7 +4599,7 @@ impl Store {
              WHERE agent = ?1 AND generation = ?2 AND (?3 IS NULL OR path > ?3)
              ORDER BY path LIMIT ?4",
             )
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let rows = statement
             .query_map(
                 params![agent_num, generation, after_path, limit as i64],
@@ -4501,10 +4613,10 @@ impl Store {
                     })
                 },
             )
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let mut edits = rows
             .collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         enforce_page_bytes(&mut edits)?;
         Ok(edits)
     }
@@ -4529,7 +4641,7 @@ impl Store {
             let tx = self
                 .connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             let current = load_agent_by_num(&tx, agent_num)?
                 .ok_or_else(|| Error::new(ErrorCode::NotFound, "Git source Agent was not found"))?;
             if generation <= 0 || generation > current.generation {
@@ -4563,7 +4675,7 @@ impl Store {
                           AND json_extract(e.data,'$.source')='git' ORDER BY e.seq DESC LIMIT 1),
                        CASE WHEN s.generation=a.generation THEN a.workspace END)=?1)",
                     [&workspace], |row| row.get(0),
-                ).map_err(sql_error)?;
+                ).map_err(sql_error!())?;
                 (!shared).then_some(workspace)
             } else {
                 None
@@ -4593,7 +4705,7 @@ fn retained_git_workspace(connection: &Connection, agent: &str, generation: i64)
         "SELECT data FROM events WHERE agent = ?1 AND generation = ?2 AND kind = 'source.opened'
          AND json_extract(data, '$.source') = 'git' ORDER BY seq DESC LIMIT 1",
         params![agent_num, generation], |row| row.get(0),
-    ).optional().map_err(sql_error)?;
+    ).optional().map_err(sql_error!())?;
     if let Some(opened) = opened {
         return decode_json(&opened)?
             .get("workspace")
@@ -4638,7 +4750,7 @@ fn git_interval_gap_covers(
     let data: Option<String> = connection.query_row(
         "SELECT data FROM events WHERE seq = ?1 AND agent = ?2 AND generation = ?3 AND kind = 'source.gap'",
         params![seq, agent, generation], |row| row.get(0),
-    ).optional().map_err(sql_error)?;
+    ).optional().map_err(sql_error!())?;
     let Some(data) = data else {
         return Ok(false);
     };
@@ -4687,7 +4799,7 @@ fn last_pending_git_hint(
             params![agent, generation, git_sequence(cursor)?],
             |row| row.get(0),
         )
-        .map_err(sql_error)
+        .map_err(sql_error!())
 }
 
 fn current_git_agent(
@@ -4733,7 +4845,7 @@ fn require_git_source(
             params![agent, generation],
             |row| row.get(0),
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     if count != 2 {
         return Err(Error::new(
             ErrorCode::SourceIntegrity,
@@ -4756,7 +4868,7 @@ fn git_source_cursor(source: &SourceStateRecord) -> Result<u64> {
 fn load_git_baseline(connection: &Connection, workspace: &str) -> Result<Option<GitBaseline>> {
     connection
         .prepare_cached("SELECT head, updated_at FROM git_workspaces WHERE workspace = ?1")
-        .map_err(sql_error)?
+        .map_err(sql_error!())?
         .query_row([workspace], |row| {
             Ok(GitBaseline {
                 head: row.get(0)?,
@@ -4764,7 +4876,7 @@ fn load_git_baseline(connection: &Connection, workspace: &str) -> Result<Option<
             })
         })
         .optional()
-        .map_err(sql_error)
+        .map_err(sql_error!())
 }
 
 fn git_sequence(seq: u64) -> Result<i64> {
@@ -4823,7 +4935,7 @@ fn scan_git_hints(
                 OR json_type(data, '$.redacted') = 'true')
          ORDER BY seq LIMIT ?3",
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     let rows = statement
         .query_map(
             params![
@@ -4835,10 +4947,10 @@ fn scan_git_hints(
             ],
             event_record_from_row,
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     let mut scanned = Vec::new();
     for row in rows {
-        scanned.push(event_from_record(row.map_err(sql_error)?)?);
+        scanned.push(event_from_record(row.map_err(sql_error!())?)?);
     }
     let rows_read = scanned.len();
     enforce_page_bytes(&mut scanned)?;
@@ -4879,7 +4991,7 @@ fn load_native_git_hint(
             event_record_from_row,
         )
         .optional()
-        .map_err(sql_error)?
+        .map_err(sql_error!())?
         .ok_or_else(|| {
             Error::new(
                 ErrorCode::SourceIntegrity,
@@ -4983,7 +5095,7 @@ fn require_process_source(
             params![agent, generation, scope.family(), scope.source()],
             |row| row.get(0),
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     if !owned {
         return Err(Error::new(
             ErrorCode::SourceIntegrity,
@@ -5031,7 +5143,7 @@ fn close_drained_workspace_process_source(
     let retained: bool = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM processes WHERE owner = ?1 AND state IN ('running','unknown'))",
         [format!("workspace:{}#{generation}", format_agent_id(agent))], |row| row.get(0),
-    ).map_err(sql_error)?;
+    ).map_err(sql_error!())?;
     let state = if retained { "open" } else { "closed" };
     let health = if retained {
         "stale"
@@ -5546,10 +5658,10 @@ fn load_agent_by_num(connection: &Connection, id: i64) -> Result<Option<Agent>> 
             "
              FROM agents WHERE id = ?1"
         ))
-        .map_err(sql_error)?
+        .map_err(sql_error!())?
         .query_row([id], agent_record_from_row)
         .optional()
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     record
         .map(|record| agent_from_record(connection, record))
         .transpose()
@@ -5638,7 +5750,7 @@ fn load_command_record(connection: &Connection, id: &str) -> Result<Option<Comma
             command_record_from_row,
         )
         .optional()
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     raw.map(command_from_raw).transpose()
 }
 
@@ -5654,7 +5766,7 @@ fn command_binding(connection: &Connection, id: &str) -> Result<Option<(String, 
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .optional()
-        .map_err(sql_error)
+        .map_err(sql_error!())
 }
 
 fn repo_git_write_blocked_tx(
@@ -5668,7 +5780,7 @@ fn repo_git_write_blocked_tx(
             [common_dir],
             |row| row.get(0),
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     Ok(restoring || repo_git_write_conflicts_tx(tx, command_id, common_dir)?)
 }
 
@@ -5688,7 +5800,7 @@ fn repo_git_write_conflicts_tx(
             [command_id],
             |row| row.get(0),
         )
-        .map_err(sql_error)?
+        .map_err(sql_error!())?
     };
     let git_action_pending = tx
         .query_row(
@@ -5712,7 +5824,7 @@ fn repo_git_write_conflicts_tx(
             params![command_id, common_dir, current_rowid],
             |row| row.get(0),
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     if git_action_pending {
         return Ok(true);
     }
@@ -5768,7 +5880,7 @@ fn repo_git_write_conflicts_tx(
         params![command_id, common_dir, current_rowid],
         |row| row.get(0),
     )
-    .map_err(sql_error)
+    .map_err(sql_error!())
 }
 
 pub(crate) fn resume_parent_payload_matches(
@@ -5807,7 +5919,7 @@ fn command_cause_tx(connection: &Connection, command_id: &str) -> Result<Option<
             |row| row.get(0),
         )
         .optional()
-        .map_err(sql_error)?
+        .map_err(sql_error!())?
         .flatten();
     Ok(decode_event_cause(encoded.as_deref(), Some(command_id)))
 }
@@ -5855,7 +5967,7 @@ fn write_binding(connection: &Connection, id: &str) -> Result<Option<StoredWrite
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         )
         .optional()
-        .map_err(sql_error)
+        .map_err(sql_error!())
 }
 
 fn digest_id_bound(connection: &Connection, id: &str) -> Result<bool> {
@@ -5865,7 +5977,7 @@ fn digest_id_bound(connection: &Connection, id: &str) -> Result<bool> {
             [id],
             |row| row.get(0),
         )
-        .map_err(sql_error)
+        .map_err(sql_error!())
 }
 
 /// Shared digest-ID reservation: no public write path may bind a fresh
@@ -5891,7 +6003,7 @@ fn write_exists(connection: &Connection, id: &str) -> Result<bool> {
             [id],
             |row| row.get(0),
         )
-        .map_err(sql_error)
+        .map_err(sql_error!())
 }
 
 fn load_linked_command(connection: &Connection, parent: &str) -> Result<Option<Command>> {
@@ -5903,7 +6015,7 @@ fn load_linked_command(connection: &Connection, parent: &str) -> Result<Option<C
             |row| row.get(0),
         )
         .optional()
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     match child_id {
         Some(id) => load_command(connection, &id),
         None => Ok(None),
@@ -5979,7 +6091,7 @@ fn annotate_admission_event_cause_tx(
             "UPDATE events SET cause = ?1 WHERE seq = ?2 AND source = 'daemon' AND cause IS ?3",
             params![encoded, event.seq, original],
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     if changed != 1 {
         let stored: Option<String> = tx
             .query_row(
@@ -5988,7 +6100,7 @@ fn annotate_admission_event_cause_tx(
                 |row| row.get(0),
             )
             .optional()
-            .map_err(sql_error)?
+            .map_err(sql_error!())?
             .flatten();
         if decode_event_cause(stored.as_deref(), Some(&cause.command_id)).as_ref() != Some(cause) {
             return Err(Error::new(
@@ -6019,7 +6131,7 @@ fn annotate_new_event_cause_tx(
             "UPDATE events SET cause = ?1 WHERE seq = ?2 AND source = 'daemon' AND cause IS NULL",
             params![encoded, event.seq],
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     if changed != 1 {
         let stored: Option<String> = tx
             .query_row(
@@ -6028,7 +6140,7 @@ fn annotate_new_event_cause_tx(
                 |row| row.get(0),
             )
             .optional()
-            .map_err(sql_error)?
+            .map_err(sql_error!())?
             .flatten();
         if decode_event_cause(stored.as_deref(), None).as_ref() != Some(&cause) {
             return Err(Error::new(
@@ -6152,7 +6264,7 @@ fn annotate_owner_events(
             "UPDATE events SET data = ?1 WHERE seq = ?2",
             params![encoded, event.seq],
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
         event.data = data;
     }
     Ok(())
@@ -6162,7 +6274,7 @@ fn latest_command_rowid(tx: &Transaction<'_>) -> Result<i64> {
     tx.query_row("SELECT COALESCE(MAX(rowid), 0) FROM commands", [], |row| {
         row.get(0)
     })
-    .map_err(sql_error)
+    .map_err(sql_error!())
 }
 
 fn annotate_remote_submission(
@@ -6233,7 +6345,7 @@ fn annotate_remote_admission_event_tx(
                 encode_json(&stored)?
             ],
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     if changed != 1 {
         return Err(Error::new(
             ErrorCode::SourceIntegrity,
@@ -6366,7 +6478,7 @@ fn current_config_revision_tx(tx: &Transaction<'_>, agent: i64, generation: i64)
         params![agent, generation],
         |row| row.get(0),
     )
-    .map_err(sql_error)
+    .map_err(sql_error!())
 }
 
 fn update_command_state(
@@ -6382,7 +6494,7 @@ fn update_command_state(
             row.get(0)
         })
         .optional()
-        .map_err(sql_error)?
+        .map_err(sql_error!())?
         .ok_or_else(|| Error::new(ErrorCode::NotFound, "command state row was not found"))?;
     let previous: CommandState = parse_enum(&previous, "command state")?;
     if !core::command_transition_allowed(previous, state) {
@@ -6422,7 +6534,7 @@ fn settle_owner_rules_failure_tx(
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .optional()
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     let Some((Some(agent_num), verb, generation)) = binding else {
         return Ok(());
     };
@@ -6440,7 +6552,7 @@ fn settle_owner_rules_failure_tx(
                AND json_extract(owner_rules_delivery, '$.input_command_id') IS NULL",
             params![encode_json(&status)?, agent_num, generation],
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     }
     Ok(())
 }
@@ -6458,7 +6570,7 @@ fn update_owner_rules_input_status(
             |row| row.get(0),
         )
         .optional()
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     let Some(encoded) = encoded.flatten() else {
         return Ok(());
     };
@@ -6473,7 +6585,7 @@ fn update_owner_rules_input_status(
         "UPDATE agents SET owner_rules_delivery = ?1 WHERE id = ?2",
         params![encode_json(&stored)?, agent_num],
     )
-    .map_err(sql_error)?;
+    .map_err(sql_error!())?;
     Ok(())
 }
 
@@ -6735,25 +6847,31 @@ fn insert_event(tx: &Transaction<'_>, mut event: EventInsert<'_>) -> Result<Even
             "event subject or cause contains a credential",
         ));
     }
-    let mut insert = db!(tx.prepare_cached(
-        "INSERT INTO events(ts, kind, family, agent, generation, source, native_id,
+    let mut insert = db!(
+        tx.prepare_cached(
+            "INSERT INTO events(ts, kind, family, agent, generation, source, native_id,
                             cursor, payload_digest, data, subject, cause)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)"
-    ));
-    db!(insert.execute(params![
-        event.ts,
-        event.kind,
-        event.family,
-        event.agent,
-        event.generation,
-        event.source,
-        event.native_id,
-        event.cursor,
-        event.payload_digest,
-        data_json,
-        subject_json,
-        cause_json,
-    ]));
+        ),
+        "prepare INSERT INTO events"
+    );
+    db!(
+        insert.execute(params![
+            event.ts,
+            event.kind,
+            event.family,
+            event.agent,
+            event.generation,
+            event.source,
+            event.native_id,
+            event.cursor,
+            event.payload_digest,
+            data_json,
+            subject_json,
+            cause_json,
+        ]),
+        "execute INSERT INTO events"
+    );
     let seq = tx.last_insert_rowid();
     if event.kind == "session.usage"
         && let (Some(agent), Some(generation)) = (event.agent, event.generation)
@@ -7012,7 +7130,7 @@ impl Store {
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         snapshot
             .map(|(value, harness)| decode_session_usage(&value, &harness))
             .transpose()
@@ -7030,7 +7148,7 @@ impl Store {
                 params![agent_num, generation],
                 |row| row.get(0),
             )
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         if count <= 0 {
             return Ok(None);
         }
@@ -7039,17 +7157,17 @@ impl Store {
             .prepare(
                 "SELECT data FROM events WHERE kind = 'activity.heavy' AND agent = ?1 AND generation = ?2 ORDER BY seq DESC LIMIT ?3",
             )
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let rows = statement
             .query_map(
                 params![agent_num, generation, HEAVY_ROLLUP_EPISODES],
                 |row| row.get::<_, String>(0),
             )
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         project_heavy_rollup(
             count,
             rows.map(|row| {
-                serde_json::from_str(&row.map_err(sql_error)?).map_err(heavy_rollup_error)
+                serde_json::from_str(&row.map_err(sql_error!())?).map_err(heavy_rollup_error)
             }),
         )
     }
@@ -7115,7 +7233,7 @@ impl Store {
                 |row| row.get(0),
             )
             .optional()
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         raw.map(|raw| {
             serde_json::from_str(&raw)
                 .map_err(|_| Error::new(ErrorCode::Internal, "event data is malformed"))
@@ -7156,7 +7274,7 @@ impl Store {
             sql.push_str(&format!(" AND generation = ?{generation_index}"));
         }
         sql.push_str(" ORDER BY seq DESC LIMIT ?");
-        let mut statement = self.connection.prepare(&sql).map_err(sql_error)?;
+        let mut statement = self.connection.prepare(&sql).map_err(sql_error!())?;
         let mut params: Vec<&dyn rusqlite::ToSql> = vec![&since];
         // `params!` cannot spell a dynamic list; bind positionally instead.
         let mut bound: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
@@ -7179,10 +7297,10 @@ impl Store {
                     row.get::<_, String>(2)?,
                 ))
             })
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let mut episodes = Vec::new();
         for row in rows {
-            let (agent, generation, raw) = row.map_err(sql_error)?;
+            let (agent, generation, raw) = row.map_err(sql_error!())?;
             let data: Value = serde_json::from_str(&raw)
                 .map_err(|_| Error::new(ErrorCode::Internal, "heavy episode data is malformed"))?;
             episodes.push(HeavyWindowRow {
@@ -7269,7 +7387,7 @@ fn get_agent_config_tx(
         |row| agent_config_from_row(agent, generation, row),
     )
     .optional()
-    .map_err(sql_error)
+    .map_err(sql_error!())
 }
 
 fn load_turn(
@@ -7288,7 +7406,7 @@ fn load_turn(
             turn_record_from_row,
         )
         .optional()
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     record
         .map(|record| {
             let harness = load_harness_by_num(connection, agent)?;
@@ -7305,7 +7423,7 @@ fn load_harness_by_num(connection: &Connection, agent: i64) -> Result<String> {
             row.get::<_, String>(0)
         })
         .optional()
-        .map_err(sql_error)
+        .map_err(sql_error!())
         .map(|harness| harness.unwrap_or_default())
 }
 
@@ -7358,7 +7476,7 @@ fn load_source_state(
                     last_batch_first_seq, last_batch_last_seq, state, health,
                     gap_id, gap_digest, gap_from, gap_to, gap_seq, last_handoff_digest, last_handoff,
                     last_batch_dropped
-             FROM source_state WHERE agent = ?1 AND generation = ?2 AND source = ?3").map_err(sql_error)?.query_row(params![agent, generation, source],
+             FROM source_state WHERE agent = ?1 AND generation = ?2 AND source = ?3").map_err(sql_error!())?.query_row(params![agent, generation, source],
             |row| {
                 Ok(SourceStateRecord {
                     cursor: row.get(0)?,
@@ -7381,7 +7499,7 @@ fn load_source_state(
             },
         )
         .optional()
-        .map_err(sql_error)
+        .map_err(sql_error!())
 }
 
 fn install_initial_source_plan(
@@ -7521,7 +7639,7 @@ fn is_unbound_native_turn(
             params![agent_num, generation, turn_id],
             |row| row.get(0),
         )
-        .map_err(sql_error)
+        .map_err(sql_error!())
 }
 
 /// The durable part of the SEND gate also applies after a generation stops.
@@ -7541,11 +7659,11 @@ fn send_outcome_gate_open_except(
 ) -> Result<bool> {
     let mut statement = connection
         .prepare_cached(SEND_OUTCOME_GATE_SQL)
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     statement
         .exists(params![agent_num, generation, open_native_turn])
         .map(|blocked| !blocked)
-        .map_err(sql_error)
+        .map_err(sql_error!())
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -7580,7 +7698,7 @@ fn send_outcome_gate_blockers(
 ) -> Result<Vec<SendOutcomeGateBlocker>> {
     let mut statement = connection
         .prepare_cached(SEND_OUTCOME_GATE_SQL)
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     let rows = statement
         .query_map(params![agent_num, generation, open_native_turn], |row| {
             Ok(SendOutcomeGateBlocker {
@@ -7590,9 +7708,9 @@ fn send_outcome_gate_blockers(
                 state: row.get(3)?,
             })
         })
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     rows.collect::<rusqlite::Result<Vec<_>>>()
-        .map_err(sql_error)
+        .map_err(sql_error!())
 }
 
 /// Identify gate blockers for one queued SEND using the same native-turn
@@ -7610,7 +7728,7 @@ pub(crate) fn queued_send_gate_blockers(
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     let Some((agent_num, generation)) = command else {
         return Ok(Vec::new());
     };
@@ -7656,7 +7774,7 @@ fn earliest_pending_send(
             |row| row.get(0),
         )
         .optional()
-        .map_err(sql_error)
+        .map_err(sql_error!())
 }
 
 /// Admission order of one command as `(created_at, rowid)`: the shared
@@ -7670,7 +7788,7 @@ fn command_admission_key(connection: &Connection, id: &str) -> Result<(i64, i64)
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()
-        .map_err(sql_error)?
+        .map_err(sql_error!())?
         .ok_or_else(|| Error::new(ErrorCode::Internal, "queued command disappeared"))
 }
 
@@ -7693,7 +7811,7 @@ fn earliest_pending_configure_key(
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .optional()
-        .map_err(sql_error)
+        .map_err(sql_error!())
 }
 
 /// Earliest send input that has not frozen its revision or association yet
@@ -7716,7 +7834,7 @@ fn earliest_unresolved_send_key(
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .optional()
-        .map_err(sql_error)
+        .map_err(sql_error!())
 }
 
 /// Current-generation `send` input awaiting `turn.started` (accepted,
@@ -7738,7 +7856,7 @@ fn has_pending_send_input(
             params![agent_num, generation],
             |row| row.get(0),
         )
-        .map_err(sql_error)
+        .map_err(sql_error!())
 }
 
 /// Unknown command or turn fencing notice presentation; shared by the
@@ -7752,7 +7870,7 @@ fn has_unknown_gate(connection: &Connection, agent_num: i64) -> Result<bool> {
             params![agent_num],
             |row| row.get(0),
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     if unknown_command {
         return Ok(true);
     }
@@ -7764,7 +7882,7 @@ fn has_unknown_gate(connection: &Connection, agent_num: i64) -> Result<bool> {
             params![agent_num, turn_state_name(TurnState::Unknown)],
             |row| row.get(0),
         )
-        .map_err(sql_error)
+        .map_err(sql_error!())
 }
 
 fn decode_pending_request(
@@ -7811,7 +7929,7 @@ fn load_pending_request(
             },
         )
         .optional()
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     row.map(|(turn_id, kind, details, state)| {
         Ok((
             decode_pending_request(request_id.to_owned(), turn_id, kind, details)?,
@@ -7832,7 +7950,7 @@ fn capture_single_pending_request(
              WHERE agent = ?1 AND generation = ?2 AND state = 'pending'
              ORDER BY request_id LIMIT 2",
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     let rows = statement
         .query_map(params![agent, generation], |row| {
             Ok((
@@ -7842,10 +7960,10 @@ fn capture_single_pending_request(
                 row.get::<_, String>(3)?,
             ))
         })
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     let mut pending = Vec::with_capacity(2);
     for row in rows {
-        pending.push(row.map_err(sql_error)?);
+        pending.push(row.map_err(sql_error!())?);
     }
     match pending.len() {
         0 => Err(Error::new(
@@ -7883,7 +8001,7 @@ fn validate_resume_ready_subject_tx(
             params![agent_num, generation],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     if count == 0 {
         return Ok(());
     }
@@ -8021,15 +8139,15 @@ fn command_id_for_turn_tx(
                AND verb = 'send' AND state = 'applied'
              ORDER BY id LIMIT 2",
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     let rows = statement
         .query_map(params![agent_num, generation, turn_id], |row| {
             row.get::<_, String>(0)
         })
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     let mut ids = Vec::with_capacity(2);
     for row in rows {
-        ids.push(row.map_err(sql_error)?);
+        ids.push(row.map_err(sql_error!())?);
     }
     match ids.as_slice() {
         [command_id] => Ok(Some(command_id.clone())),
@@ -8079,7 +8197,7 @@ fn update_agent_projection(tx: &Transaction<'_>, agent: &Agent) -> Result<()> {
                 agent_num,
             ],
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     if changed != 1 {
         return Err(Error::new(
             ErrorCode::NotFound,
@@ -8158,7 +8276,7 @@ fn fail_unstarted_launch_tx(
              WHERE id = ?2 AND generation = 0 AND state = 'created'",
             params![now, agent_num],
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     if changed != 1 {
         return Err(Error::new(
             ErrorCode::StaleGeneration,
@@ -8243,13 +8361,13 @@ fn command_ids_in_state(
              WHERE target = ?1 AND generation = ?2 AND state = ?3
              ORDER BY created_at, rowid",
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     let rows = statement
         .query_map(params![agent, generation, state], |row| row.get(0))
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     let mut ids = Vec::new();
     for row in rows {
-        ids.push(row.map_err(sql_error)?);
+        ids.push(row.map_err(sql_error!())?);
     }
     Ok(ids)
 }
@@ -8265,13 +8383,13 @@ fn pending_command_ids(
              WHERE target = ?1 AND generation = ?2 AND state IN ('accepted', 'queued')
              ORDER BY created_at, rowid",
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     let rows = statement
         .query_map(params![agent, generation], |row| row.get(0))
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     let mut ids = Vec::new();
     for row in rows {
-        ids.push(row.map_err(sql_error)?);
+        ids.push(row.map_err(sql_error!())?);
     }
     Ok(ids)
 }
@@ -8290,7 +8408,7 @@ fn terminalize_generation_commands(
              WHERE target = ?1 AND generation = ?2 AND state = 'dispatched'
              ORDER BY created_at, rowid",
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     let rows = statement
         .query_map(params![agent, generation], |row| {
             Ok((
@@ -8299,10 +8417,10 @@ fn terminalize_generation_commands(
                 row.get::<_, Option<String>>(2)?,
             ))
         })
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     let mut dispatched = Vec::new();
     for row in rows {
-        dispatched.push(row.map_err(sql_error)?);
+        dispatched.push(row.map_err(sql_error!())?);
     }
     drop(statement);
     for (id, verb, encoded_outcome) in dispatched {
@@ -8438,7 +8556,7 @@ fn latest_lost_seq(
             |row| row.get(0),
         )
         .optional()
-        .map_err(sql_error)
+        .map_err(sql_error!())
 }
 
 fn enforce_page_bytes<T: serde::Serialize>(items: &mut Vec<T>) -> Result<()> {

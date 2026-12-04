@@ -30,7 +30,7 @@ impl Store {
              WHERE state='unknown' AND (agent,generation,turn_id) > (?1,?2,?3)
              ORDER BY agent,generation,turn_id LIMIT ?4",
             )
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let after = after.cloned().unwrap_or_default();
         let keys = statement
             .query_map(params![after.0, after.1, after.2, PAGE as i64 + 1], |r| {
@@ -40,9 +40,9 @@ impl Store {
                     r.get::<_, String>(2)?,
                 ))
             })
-            .map_err(sql_error)?
+            .map_err(sql_error!())?
             .collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let next = (keys.len() > PAGE).then(|| keys[PAGE - 1].clone());
         let mut turns = Vec::new();
         for (agent, generation, turn) in keys.into_iter().take(PAGE) {
@@ -67,7 +67,7 @@ impl Store {
             let tx = self
                 .connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             let Some(current) = binding(&tx, num, captured.generation, &captured.turn_id)? else {
                 return Ok(Vec::new());
             };
@@ -102,7 +102,7 @@ impl Store {
                         captured.turn_id
                     ],
                 )
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             if updated == 0 {
                 return Ok(Vec::new());
             }
@@ -156,14 +156,14 @@ fn binding(
            AND json_type(data,'$.native_scope')='text' AND json_type(data,'$.native_ref')='text'
          LIMIT 2",
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     let subjects = statement
         .query_map(params![num, generation], |r| {
             Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
         })
-        .map_err(sql_error)?
+        .map_err(sql_error!())?
         .collect::<rusqlite::Result<Vec<_>>>()
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     let [(scope, reference)] = subjects.as_slice() else {
         return Ok(None);
     };
@@ -175,14 +175,14 @@ fn binding(
            AND native_id IS NOT NULL AND json_extract(data,'$.turn_id')=?3
          LIMIT 2",
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     let start = starts
         .query_map(params![num, generation, turn, agent.observe_only], |r| {
             r.get::<_, Option<String>>(0)
         })
-        .map_err(sql_error)?
+        .map_err(sql_error!())?
         .collect::<rusqlite::Result<Vec<_>>>()
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     let [command_id] = start.as_slice() else {
         return Ok(None);
     };
@@ -196,7 +196,7 @@ fn binding(
            AND json_extract(data,'$.command_id') IS ?4
          LIMIT 2",
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     let rows = terminals
         .query_map(
             params![num, generation, turn, command_id, agent.observe_only],
@@ -208,9 +208,9 @@ fn binding(
                 ))
             },
         )
-        .map_err(sql_error)?
+        .map_err(sql_error!())?
         .collect::<rusqlite::Result<Vec<_>>>()
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     let retained_terminal = match rows.as_slice() {
         [] => None,
         [(seq, status, outcome)] => {
@@ -232,7 +232,7 @@ fn binding(
            AND json_type(args,'$.profile_snapshot')='object'
          ORDER BY rowid DESC LIMIT 1",
         params![num,generation],|r|r.get::<_,String>(0),
-    ).optional().map_err(sql_error)?;
+    ).optional().map_err(sql_error!())?;
     let profile = match snapshot {
         Some(snapshot) => decode_json(&snapshot)?,
         None if agent.native_scope.as_ref() == Some(scope)

@@ -151,9 +151,12 @@ async fn run() {
                 if next_probe.get(&key).is_some_and(|at| Instant::now() < *at) {
                     continue;
                 }
-                let reply =
-                    crate::client::native_auth_helper(&work.harness, NativeAuthOperation::Probe)
-                        .await;
+                let reply = crate::client::native_auth_helper(
+                    &data_dir,
+                    &work.harness,
+                    NativeAuthOperation::Probe,
+                )
+                .await;
                 next_probe.insert(key, Instant::now() + PROBE_INTERVAL);
                 let Ok(NativeAuthHelperReply::Probe { state, .. }) = reply else {
                     continue;
@@ -182,6 +185,7 @@ async fn run() {
             }) = claimed
             {
                 let prepared = match crate::client::native_auth_helper(
+                    &data_dir,
                     &work.harness,
                     NativeAuthOperation::ResolveLogin,
                 )
@@ -193,6 +197,7 @@ async fn run() {
                     }) => prepare_console(
                         &invocation.executable,
                         &invocation.args,
+                        &invocation.environment,
                         &work.revision,
                         start_by_ms,
                     ),

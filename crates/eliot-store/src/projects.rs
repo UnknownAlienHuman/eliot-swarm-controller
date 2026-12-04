@@ -47,7 +47,7 @@ impl Store {
             let tx = self
                 .connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             let view = upsert_project_registration_tx(&tx, &input)?;
             ensure_project_registration_bytes(std::slice::from_ref(&view))?;
             commit_transaction(tx, &self.write_faulted)?;
@@ -92,12 +92,12 @@ impl Store {
             let tx = self
                 .connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             let existing = project_registration_ids_tx(&tx)?;
             for id in existing {
                 if !ids.contains(id.as_str()) {
                     tx.execute("DELETE FROM project_registrations WHERE id = ?1", [&id])
-                        .map_err(sql_error)?;
+                        .map_err(sql_error!())?;
                 }
             }
             for input in &inputs {
@@ -123,10 +123,10 @@ impl Store {
             let tx = self
                 .connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             for id in ids {
                 tx.execute("DELETE FROM project_registrations WHERE id = ?1", [id])
-                    .map_err(sql_error)?;
+                    .map_err(sql_error!())?;
             }
             commit_transaction(tx, &self.write_faulted)
         })();
@@ -222,7 +222,7 @@ impl Store {
                    AND a.created_at BETWEEN ?2 AND ?3
                  GROUP BY p.value",
                 )
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             let rows = statement
                 .query_map(params![page, cutoff, now], |row| {
                     Ok((
@@ -232,9 +232,9 @@ impl Store {
                         row.get(3)?,
                     ))
                 })
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             for row in rows {
-                let (project, total, applied, opted_out) = row.map_err(sql_error)?;
+                let (project, total, applied, opted_out) = row.map_err(sql_error!())?;
                 let view = &mut usage[index(&project)?];
                 view.applied = count(applied)?;
                 view.total = count(total)?;
@@ -254,7 +254,7 @@ impl Store {
              )
              ORDER BY p.value, a.created_at DESC, a.id DESC",
             )
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let rows = statement
             .query_map(
                 params![
@@ -274,9 +274,9 @@ impl Store {
                     ))
                 },
             )
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         for row in rows {
-            let (project, opt_out) = row.map_err(sql_error)?;
+            let (project, opt_out) = row.map_err(sql_error!())?;
             usage[index(&project)?].opt_outs.push(opt_out);
         }
         for project_usage in &usage {
@@ -478,7 +478,7 @@ impl Store {
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         if let Some((id, state)) = command {
             return Err(Error::new(
                 ErrorCode::BadState,
@@ -507,7 +507,7 @@ impl Store {
              ORDER BY m.updated_at LIMIT 1",
             [],
             |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?)),
-        ).optional().map_err(sql_error)?;
+        ).optional().map_err(sql_error!())?;
         if let Some((id, generation, revision, state)) = check {
             return Err(Error::new(
                 ErrorCode::BadState,
@@ -529,7 +529,7 @@ impl Store {
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         if let Some((principal, rule)) = rule {
             return Err(Error::new(
                 ErrorCode::Unsupported,
@@ -637,7 +637,7 @@ pub(super) fn capture_project_command_binding_tx(
                 |row| row.get(0),
             )
             .optional()
-            .map_err(sql_error)?
+            .map_err(sql_error!())?
             .flatten();
         return binding.map(Some).ok_or_else(|| {
             Error::new(
@@ -702,7 +702,7 @@ pub(super) fn validate_project_command_dispatch_tx(
             |row| row.get(0),
         )
         .optional()
-        .map_err(sql_error)?
+        .map_err(sql_error!())?
         .flatten();
     let binding = encoded
         .as_deref()
@@ -1123,7 +1123,7 @@ fn project_start_input_binding_tx(
             |row| row.get(0),
         )
         .optional()
-        .map_err(sql_error)?
+        .map_err(sql_error!())?
         .flatten();
     let saved = encoded
         .as_deref()
@@ -1360,7 +1360,7 @@ fn upsert_project_registration_tx(
                 "DELETE FROM project_registrations WHERE id = ?1 AND revision = ?2",
                 params![input.id, existing.revision],
             )
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         if changed != 1 {
             return Err(Error::new(
                 ErrorCode::BadState,
@@ -1384,7 +1384,7 @@ fn upsert_project_registration_tx(
             git,
         ],
     )
-    .map_err(sql_error)?;
+    .map_err(sql_error!())?;
     load_project_registration(tx, &input.id)?.ok_or_else(|| {
         Error::new(
             ErrorCode::Internal,
@@ -1396,12 +1396,12 @@ fn upsert_project_registration_tx(
 fn project_registration_ids_tx(connection: &Connection) -> Result<Vec<String>> {
     let mut statement = connection
         .prepare("SELECT id FROM project_registrations ORDER BY id")
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     let rows = statement
         .query_map([], |row| row.get::<_, String>(0))
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     rows.collect::<rusqlite::Result<Vec<_>>>()
-        .map_err(sql_error)
+        .map_err(sql_error!())
 }
 
 fn list_project_registrations_tx(
@@ -1416,16 +1416,16 @@ fn list_project_registrations_tx(
              WHERE ?1 IS NULL OR id > ?1
              ORDER BY id LIMIT ?2",
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     let rows = statement
         .query_map(
             params![after_id, limit as i64],
             project_registration_from_row,
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     let mut registrations = Vec::new();
     for row in rows {
-        registrations.push(row.map_err(sql_error)?);
+        registrations.push(row.map_err(sql_error!())?);
     }
     Ok(registrations)
 }
@@ -1442,7 +1442,7 @@ fn load_project_registration(
             project_registration_from_row,
         )
         .optional()
-        .map_err(sql_error)
+        .map_err(sql_error!())
 }
 
 fn ensure_project_registration_bytes(
