@@ -1323,13 +1323,54 @@ impl Store {
                 format!("Agent {agent} is at generation {current_generation}"),
             ));
         }
+        self.source_state_view(agent, agent_num, generation, source)
+    }
+
+    /// A resume that never spawned leaves the native session on its predecessor.
+    /// Walk only exact, definitively unspawned resume commands to find its stream.
+    pub fn read_resume_stream(&self, agent: &Agent) -> Result<(i64, Value)> {
+        let agent_num = parse_agent_id(&agent.id)?;
+        let mut generation = agent.generation;
+        let mut refused = self
+            .connection
+            .prepare_cached(
+                "SELECT EXISTS (
+                    SELECT 1 FROM commands c
+                    WHERE c.target = ?1 AND c.generation = ?2 AND c.verb = 'resume'
+                      AND c.state = 'failed' AND json_extract(c.outcome, '$.unspawned_start') = 1
+                      AND EXISTS (
+                          SELECT 1 FROM events e
+                          WHERE e.agent = c.target AND e.generation = c.generation
+                            AND e.kind = 'agent.starting' AND e.source = 'daemon'
+                            AND json_extract(e.data, '$.command_id') = c.id))",
+            )
+            .map_err(sql_error)?;
+        while generation > 1
+            && refused
+                .query_row(params![agent_num, generation], |row| row.get::<_, bool>(0))
+                .map_err(sql_error)?
+        {
+            generation -= 1;
+        }
+        let source = self.source_state_view(&agent.id, agent_num, generation, "stream")?;
+        Ok((generation, source))
+    }
+
+    fn source_state_view(
+        &self,
+        agent: &str,
+        agent_num: i64,
+        generation: i64,
+        source: &str,
+    ) -> Result<Value> {
         let state = load_source_state(&self.connection, agent_num, generation, source)?
             .ok_or_else(|| {
                 Error::new(ErrorCode::SourceIntegrity, "source has no committed state")
             })?;
         let (observer_ready, diagnostic_counts) = match self.load_snapshot_agent(agent_num)? {
             Some(agent) => (
-                observer::live_ready(&self.connection, &agent, generation)?,
+                agent.generation == generation
+                    && observer::live_ready(&self.connection, &agent, generation)?,
                 load_native_diagnostic_counts(&self.connection, &agent)?,
             ),
             None => (false, None),
