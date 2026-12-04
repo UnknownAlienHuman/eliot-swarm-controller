@@ -916,9 +916,11 @@ impl Router {
             (intent, definition, input, registration)
         };
         if intent.intent_kind != eliot_store::TaskIntentKind::Start
-            || intent.project_id != registration.id
-            || input.project != registration.checkout
-            || input.repo_common_dir != registration.repo_common_dir
+            || input.project != registration.id
+            || eliot_core::workspace_path_key(&input.repo_path)
+                != eliot_core::workspace_path_key(&registration.checkout)
+            || eliot_core::workspace_path_key(&input.repo_common_dir)
+                != eliot_core::workspace_path_key(&registration.repo_common_dir)
         {
             return Err(Error::new(
                 ErrorCode::IdentityChanged,
