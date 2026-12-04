@@ -41,19 +41,24 @@ native scope, including `opencode-login-store` sessions. The Console uses
 native auth-list metadata. Qualification of the Owner login path covers model
 discovery, both Runtime scopes and resume from the original database.
 
-The retired transfer wrote to `plugins/opencode-<agent>/data`. The later
-Swarm login path used `native-login/opencode`. In a private stand with
-OpenCode databases in both layouts, cleanup plan `01M9130M5GD3481SJ85YJMM45J`
-offered neither directory. Stand teardown removed both under the stand's root
-custody. Workspace-bound cleanup starts OpenCode with the prepared process
-environment and verifies the retained session binding. On Swarm `79a1b84c` with
-OpenCode v2.4.4, cleanup `01M915MRJ8NWBNYJ34XB73ZD0X` removed the exact
-stopped legacy session `ses_dbda62864ffe2Mk6Kiborpfadw` through OpenCode's
-API. Native readback confirmed the session was absent and the other session
-in the same database was present. The database remained until stand teardown.
-Directory reclamation still needs a custody record that distinguishes a
-retired transfer store from a retained session store or the Owner's default
-store. [Cleanup and custody map](../../code-map.toml)
+Legacy OpenCode login stores live at `plugins/opencode-<agent>/data` or
+`native-login/opencode`. Archive the exact retained native sessions through
+the ordinary cleanup plan and apply. The Owner can then nominate the Agent
+whose session was archived with
+`swarm cleanup plan --scope all --retire-native-store <agent>`.
+Swarm derives the directory from its local custody and the retained login
+route. OpenCode must resolve that database, confirm the exact session is
+absent and report an empty inventory. Other retained sessions in the shared
+store block nomination. The Owner applies the returned plan with the specific
+artifact ID. Apply repeats native verification and uses the existing
+filesystem custody checks. A junction or a path containing the Owner's
+current native database blocks reclamation.
+
+On Swarm `79a1b84c` with OpenCode v2.4.4, cleanup
+`01M915MRJ8NWBNYJ34XB73ZD0X` archived exactly
+`ses_dbda62864ffe2Mk6Kiborpfadw`. Native readback confirmed the archive and
+found the sibling session in the same database.
+[Cleanup and custody map](../../code-map.toml)
 
 Task turn steering, in-place Task revision and credential rotation, per-send
 effort overrides and interactive Task-native approval and form handling are

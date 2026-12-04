@@ -340,6 +340,114 @@ impl Store {
         known_native_session_artifact(&self.connection, parse_agent_id(agent)?, path)
     }
 
+    /// Return the OpenCode Agent whose exact removed legacy-login
+    /// session can authorize retirement of its retained store directory.
+    /// This is a synchronous read gate so callers can hold the Store lock
+    /// across native proof and the subsequent custody write.
+    pub fn retired_native_store_anchor(&self, agent_id: &str) -> Result<Agent> {
+        self.ensure_committed_reads()?;
+        let agent = self
+            .get_agent(agent_id)?
+            .ok_or_else(|| Error::new(ErrorCode::NotFound, "retired OpenCode Agent is absent"))?;
+        let namespace = self.custody_namespace()?;
+        validate_retired_opencode_agent(&self.connection, &agent, &namespace)?;
+
+        let scope = agent.native_scope.as_deref().expect("validated scope");
+        if scope.starts_with("opencode-login-store:") {
+            ensure_shared_login_store_quiescent(&self.connection, &namespace)?;
+        }
+        Ok(agent)
+    }
+
+    /// Record a directory only after the caller has obtained native proof
+    /// from the exact removed OpenCode session receipt. The caller holds the
+    /// Store lock across the read gate and write. The
+    /// ledger write is admitted only from the exact native proof; path
+    /// rediscovery by itself does not establish ownership.
+    pub fn record_retired_native_store(
+        &mut self,
+        artifact: ArtifactView,
+        expected: &Agent,
+    ) -> Result<()> {
+        self.ensure_writer_healthy()?;
+        let anchor = self.retired_native_store_anchor(&expected.id)?;
+        if anchor.id != expected.id
+            || anchor.generation != expected.generation
+            || anchor.native_scope != expected.native_scope
+            || anchor.native_ref != expected.native_ref
+            || anchor.harness != expected.harness
+            || artifact.agent != expected.id
+            || artifact.generation != expected.generation
+            || artifact.project != expected.project
+            || artifact.kind != ArtifactKind::DataDir
+            || artifact.purpose != core::api::SWARM_RETIRED_OPENCODE_STORE_PURPOSE
+            || artifact.state != "registered"
+            || artifact.path.trim().is_empty()
+            || artifact.identity.trim().is_empty()
+            || artifact.expires_at.is_some()
+            || artifact.reconciliation.is_some()
+            || artifact.git.is_some()
+        {
+            return Err(Error::new(
+                ErrorCode::NativeScopeUnverified,
+                "retired OpenCode store proof does not match its archived Agent",
+            ));
+        }
+
+        if let Some(existing) = self.known_artifact_path(&artifact.path)? {
+            if existing.agent != artifact.agent
+                || existing.generation != artifact.generation
+                || existing.project != artifact.project
+                || existing.kind != artifact.kind
+                || existing.purpose != artifact.purpose
+                || existing.identity != artifact.identity
+                || existing.state != "registered"
+            {
+                return Err(Error::new(
+                    ErrorCode::Conflict,
+                    "retired OpenCode store path has another active custody binding",
+                ));
+            }
+            if self.artifact_registered_here(&existing)? {
+                return Ok(());
+            }
+            return Err(Error::new(
+                ErrorCode::NativeScopeUnverified,
+                "retired OpenCode store path is already registered without local custody",
+            ));
+        }
+        let tombstone: bool = self
+            .connection
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM artifacts
+                   WHERE path='retired:'||id AND json_extract(body,'$.path')=?1)",
+                [&artifact.path],
+                |row| row.get(0),
+            )
+            .map_err(sql_error!())?;
+        if tombstone {
+            return Err(Error::new(
+                ErrorCode::Conflict,
+                "retired OpenCode store path is already tombstoned",
+            ));
+        }
+        let path = artifact.path.clone();
+        self.record_artifact_custody(artifact, true)?;
+        let readback = self.known_artifact_path(&path)?.ok_or_else(|| {
+            Error::new(
+                ErrorCode::SourceIntegrity,
+                "retired OpenCode store custody is absent",
+            )
+        })?;
+        if !self.artifact_registered_here(&readback)? {
+            return Err(Error::new(
+                ErrorCode::NativeScopeUnverified,
+                "retired OpenCode store was not bound to this Store custody namespace",
+            ));
+        }
+        Ok(())
+    }
+
     /// Internal, non-deletable custody row committed before the native Agent
     /// receives its new directory. Legacy paths are never adopted as roots.
     pub fn agent_artifact_root(
@@ -2011,6 +2119,15 @@ impl Store {
     }
 
     pub fn cleanup_agent_quiescent(&self, artifact: &ArtifactView) -> Result<bool> {
+        if artifact.kind == ArtifactKind::DataDir
+            && artifact.purpose == core::api::SWARM_RETIRED_OPENCODE_STORE_PURPOSE
+        {
+            let agent = self.retired_native_store_anchor(&artifact.agent)?;
+            return Ok(agent.generation == artifact.generation
+                && agent.project == artifact.project
+                && artifact.state == "registered"
+                && self.artifact_registered_here(artifact)?);
+        }
         let Some(agent) = self.get_agent(&artifact.agent)? else {
             return Ok(false);
         };
@@ -2405,6 +2522,203 @@ fn known_native_session_artifact(
         })
     })
     .transpose()
+}
+
+fn validate_retired_opencode_agent(
+    connection: &Connection,
+    agent: &Agent,
+    local_namespace: &str,
+) -> Result<()> {
+    let scope = agent.native_scope.as_deref().unwrap_or_default();
+    let reference = agent.native_ref.as_deref().unwrap_or_default();
+    let per_agent_transfer = valid_opencode_transfer_scope(scope, "opencode-store:");
+    let shared_transfer = valid_opencode_transfer_scope(scope, "opencode-login-store:");
+    if core::api::HarnessCapabilities::of(&agent.harness).native_archive
+        != Some(core::api::harness::NativeArchiveBinding::Workspace)
+        || (!per_agent_transfer && !shared_transfer)
+        || reference.is_empty()
+        || agent.observe_only
+        || !matches!(
+            agent.state,
+            AgentState::Idle | AgentState::Stopped | AgentState::Failed | AgentState::Lost
+        )
+    {
+        return Err(Error::new(
+            ErrorCode::NativeScopeUnverified,
+            "retired store requires a quiescent OpenCode Agent on a legacy transfer route",
+        ));
+    }
+    if per_agent_transfer {
+        let selector = agent
+            .profile_snapshot
+            .get("auth_integration")
+            .and_then(Value::as_str)
+            .is_some_and(|value| !value.trim().is_empty());
+        let local_provider = agent.profile_snapshot.get("local_provider").is_some();
+        let pass_env = agent
+            .profile_snapshot
+            .get("pass_env")
+            .is_some_and(|value| !value.as_array().is_some_and(Vec::is_empty));
+        if !selector || local_provider || pass_env {
+            return Err(Error::new(
+                ErrorCode::NativeScopeUnverified,
+                "per-Agent OpenCode store retirement requires an explicit auth selector without local_provider or pass_env",
+            ));
+        }
+    }
+
+    let generation_namespace: Option<String> = connection
+        .query_row(
+            "SELECT custody_namespace FROM agents WHERE id=?1 AND generation=?2",
+            params![parse_agent_id(&agent.id)?, agent.generation],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(sql_error!())?
+        .flatten();
+    if generation_namespace.as_deref() != Some(local_namespace) {
+        return Err(Error::new(
+            ErrorCode::NativeScopeUnverified,
+            "archived OpenCode generation belongs to another or unknown Store custody namespace",
+        ));
+    }
+
+    let path = format!("native:{scope}:{reference}");
+    let Some(receipt) =
+        known_native_session_artifact(connection, parse_agent_id(&agent.id)?, &path)?
+    else {
+        return Err(Error::new(
+            ErrorCode::NativeScopeUnverified,
+            "archived OpenCode session has no retained native cleanup receipt",
+        ));
+    };
+    if receipt.agent != agent.id
+        || receipt.generation != agent.generation
+        || receipt.kind != ArtifactKind::NativeSession
+        || receipt.identity != scope
+        || receipt.purpose != agent.harness
+        || receipt.path != path
+        || receipt.state != "removed"
+    {
+        return Err(Error::new(
+            ErrorCode::NativeScopeUnverified,
+            "archived OpenCode session lacks an exact removed native receipt",
+        ));
+    }
+
+    if agent.active_turn.is_some()
+        || !agent.pending.is_empty()
+        || agent
+            .activity
+            .as_ref()
+            .is_some_and(|activity| activity.has_open_turn)
+        || !retired_agent_quiescent(connection, agent)?
+    {
+        return Err(Error::new(
+            ErrorCode::AgentNotQuiescent,
+            "archived OpenCode Agent still has live or unresolved custody",
+        ));
+    }
+    Ok(())
+}
+
+fn retired_agent_quiescent(connection: &Connection, agent: &Agent) -> Result<bool> {
+    let agent_num = parse_agent_id(&agent.id)?;
+    connection
+        .query_row(
+            "SELECT NOT EXISTS(
+                 SELECT 1 FROM agents WHERE id=?1 AND capacity_generation IS NOT NULL
+             ) AND NOT EXISTS(
+                 SELECT 1 FROM processes WHERE state!='exited'
+                   AND (owner GLOB 'agent:a'||?1||'#*' OR owner GLOB 'workspace:a'||?1||'#*')
+             ) AND NOT EXISTS(
+                 SELECT 1 FROM source_state WHERE agent=?1 AND state='open'
+                   AND source NOT IN ('daemon','os','git','workspace_process')
+             ) AND NOT EXISTS(
+                 SELECT 1 FROM commands WHERE target=?1
+                   AND state IN ('accepted','queued','dispatched','unknown')
+             ) AND NOT EXISTS(
+                 SELECT 1 FROM goal_markers WHERE agent=?1 AND state IN ('running','unknown')
+             )",
+            [agent_num],
+            |row| row.get(0),
+        )
+        .map_err(sql_error!())
+}
+
+fn valid_opencode_transfer_scope(scope: &str, prefix: &str) -> bool {
+    scope.strip_prefix(prefix).is_some_and(|suffix| {
+        suffix.len() == 16 && suffix.bytes().all(|byte| byte.is_ascii_hexdigit())
+    })
+}
+
+fn ensure_shared_login_store_quiescent(
+    connection: &Connection,
+    local_namespace: &str,
+) -> Result<()> {
+    let scope_prefix = "opencode-login-store:%";
+    let mut statement = connection
+        .prepare_cached("SELECT id FROM agents WHERE native_scope LIKE ?1 ORDER BY id")
+        .map_err(sql_error!())?;
+    let rows = statement
+        .query_map([scope_prefix], |row| row.get::<_, i64>(0))
+        .map_err(sql_error!())?;
+    for row in rows {
+        let id = row.map_err(sql_error!())?;
+        let agent = load_agent_by_num(connection, id)?.ok_or_else(|| {
+            Error::new(
+                ErrorCode::SourceIntegrity,
+                "shared OpenCode Agent disappeared",
+            )
+        })?;
+        validate_retired_opencode_agent(connection, &agent, local_namespace)?;
+    }
+
+    let retained_task_scope: bool = connection
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM task_attempt_custody WHERE native_scope LIKE ?1)",
+            [scope_prefix],
+            |row| row.get(0),
+        )
+        .map_err(sql_error!())?;
+    if retained_task_scope {
+        return Err(Error::new(
+            ErrorCode::NativeScopeUnverified,
+            "Task custody still references the shared OpenCode login store",
+        ));
+    }
+
+    // A start with an explicit legacy selector may not yet have persisted a
+    // native scope. It is still an unresolved user of the shared login DB.
+    let mut statement = connection
+        .prepare_cached(
+            "SELECT a.id FROM agents a WHERE a.native_scope IS NULL
+               AND json_type(a.profile_snapshot,'$.auth_integration')='text'
+               AND json_extract(a.profile_snapshot,'$.auth_integration')<>''
+               AND (a.state='starting' OR EXISTS(
+                   SELECT 1 FROM commands c WHERE c.target=a.id AND c.verb IN ('launch','resume')
+                     AND c.state IN ('dispatched','unknown')
+               )) ORDER BY a.id",
+        )
+        .map_err(sql_error!())?;
+    let rows = statement
+        .query_map([], |row| row.get::<_, i64>(0))
+        .map_err(sql_error!())?;
+    for row in rows {
+        let id = row.map_err(sql_error!())?;
+        let agent = load_agent_by_num(connection, id)?.ok_or_else(|| {
+            Error::new(ErrorCode::SourceIntegrity, "unresolved Agent disappeared")
+        })?;
+        if core::api::HarnessCapabilities::of(&agent.harness).native_archive
+            == Some(core::api::harness::NativeArchiveBinding::Workspace)
+        {
+            return Err(Error::new(
+                ErrorCode::NativeScopeUnverified,
+                "an unresolved OpenCode transfer start may still use the shared login store",
+            ));
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn artifact_capacity(connection: &Connection) -> Result<ArtifactCapacityView> {
