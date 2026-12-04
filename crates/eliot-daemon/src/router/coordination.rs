@@ -22,7 +22,7 @@ use eliot_core::{
     },
 };
 use eliot_plugin::sync::LockExt;
-use eliot_store::{MailSendOutcome, MailSendResult};
+use eliot_store::{MailSendOutcome, MailSendResult, OwnerProcess};
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use std::time::Instant;
@@ -41,6 +41,7 @@ pub(super) fn changed_var(event: &Event) -> Option<VarSetResponse> {
 pub(super) struct PendingVarWrite {
     principal: String,
     request: VarSetRequest,
+    audit: Option<eliot_store::VarSetAudit>,
     queued_at: Option<Instant>,
     reply: oneshot::Sender<Result<VarWriteReceipt>>,
 }
@@ -298,53 +299,86 @@ impl Router {
         &self,
         params: RpcParams<'_, VarSetRequest>,
         principal: &Principal,
+        owner_process: Option<&OwnerProcess>,
     ) -> Result<RpcReply<VarSetResponse>> {
-        let request = params.decode_with(|raw| {
+        // The write and its Owner audit share the worker's group commit, so
+        // this method skips the pre-dispatch audit FIFO. Refusals that never
+        // reach the worker still audit the attempt through that FIFO.
+        let request = match params.decode_with(|raw| {
             decode_coordination_request(
                 raw,
                 &self.inner.secrets,
                 "var.set",
                 VarSetRequest::validate,
             )
-        })?;
+        }) {
+            Ok(request) => request,
+            Err(error) => {
+                let mutation_id = params
+                    .as_value()
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .filter(|id| ulid::Ulid::from_string(id).is_ok());
+                self.audit_refused_var_set(mutation_id, owner_process).await;
+                return Err(error);
+            }
+        };
         let name = principal_name(principal);
+        let mutation_id = ulid::Ulid::from_string(&request.id)
+            .is_ok()
+            .then(|| request.id.clone());
+        let audit = owner_process.map(|process| eliot_store::VarSetAudit {
+            method: "var.set".to_owned(),
+            mutation_id: mutation_id.clone(),
+            process: process.clone(),
+        });
         let (reply, received) = oneshot::channel();
-        {
+        let refusal = {
             let mut pending = self.inner.var_writes.lock_recover();
             if pending.closed {
-                return Err(Error::new(
+                Some(Error::new(
                     ErrorCode::Unavailable,
                     "variable write admission is closed",
-                ));
-            }
-            if pending.pending.len() >= eliot_store::MAX_VAR_WRITE_GROUP * 2 {
-                return Err(Error::new(
+                ))
+            } else if pending.pending.len() >= eliot_store::MAX_VAR_WRITE_GROUP * 2 {
+                Some(Error::new(
                     ErrorCode::Busy,
                     "variable write queue is full; nothing admitted",
-                ));
+                ))
+            } else {
+                pending.pending.push_back(PendingVarWrite {
+                    principal: name,
+                    request: request.clone(),
+                    audit,
+                    queued_at: crate::rpc_latency::observes_admission().then(Instant::now),
+                    reply,
+                });
+                // One owned consumer for every queued group, including after
+                // caller cancellation. Queue admission and worker retirement
+                // share this lock.
+                if !pending.active {
+                    // A shutdown joiner first closes admission under this same
+                    // queue lock, so an open queue can always take this guard.
+                    let mut worker = self
+                        .inner
+                        .var_worker
+                        .try_lock()
+                        .expect("open variable queue has no shutdown joiner");
+                    let router = self.clone();
+                    pending.active = true;
+                    *worker = Some(tokio::spawn(async move {
+                        router.flush_var_writes().await;
+                    }));
+                }
+                None
             }
-            pending.pending.push_back(PendingVarWrite {
-                principal: name,
-                request: request.clone(),
-                queued_at: crate::rpc_latency::observes_admission().then(Instant::now),
-                reply,
-            });
-            // One owned consumer for every queued group, including after caller
-            // cancellation. Queue admission and worker retirement share this lock.
-            if !pending.active {
-                // A shutdown joiner first closes admission under this same
-                // queue lock, so an open queue can always take this guard.
-                let mut worker = self
-                    .inner
-                    .var_worker
-                    .try_lock()
-                    .expect("open variable queue has no shutdown joiner");
-                let router = self.clone();
-                pending.active = true;
-                *worker = Some(tokio::spawn(async move {
-                    router.flush_var_writes().await;
-                }));
-            }
+        };
+        if let Some(error) = refusal {
+            // Audit outside the queue lock: the worker acquires queue after
+            // store, so auditing while holding queue would invert the order.
+            self.audit_refused_var_set(mutation_id.as_deref(), owner_process)
+                .await;
+            return Err(error);
         }
         let response = received.await.map_err(|_| {
             Error::new(
@@ -366,6 +400,36 @@ impl Router {
             .map_err(|_| Error::new(ErrorCode::Internal, "variable write could not be encoded"))
     }
 
+    /// Audit an Owner variable write that never reached the worker queue, so
+    /// refused attempts keep their attempted-submission fact. A failure here
+    /// is logged but never masks the refusal itself.
+    async fn audit_refused_var_set(
+        &self,
+        mutation_id: Option<&str>,
+        owner_process: Option<&OwnerProcess>,
+    ) {
+        let Some(process) = owner_process else {
+            return;
+        };
+        if let Err(error) = self
+            .record_ready_owner_submission("var.set", mutation_id, process)
+            .await
+        {
+            let pid = process.pid.map(|pid| pid.to_string()).unwrap_or_default();
+            crate::logging::record(
+                &self.secret_policy_snapshot(),
+                "owner.submission_record_failed",
+                &[
+                    ("method", "var.set"),
+                    ("command_id", mutation_id.unwrap_or_default()),
+                    ("pid", &pid),
+                    ("path", process.image_path.as_deref().unwrap_or_default()),
+                ],
+                Some(&error),
+            );
+        }
+    }
+
     async fn flush_var_writes(&self) {
         let mut failure = VarWorkerGuard {
             router: self.clone(),
@@ -384,24 +448,34 @@ impl Router {
                 let count = queue.pending.len().min(eliot_store::MAX_VAR_WRITE_GROUP);
                 queue.pending.drain(..count).collect()
             };
-            let requests: Vec<_> = pending
+            let writes: Vec<_> = pending
                 .iter()
-                .map(|write| (write.principal.clone(), write.request.clone()))
+                .map(|write| eliot_store::GroupedVarSet {
+                    principal: write.principal.clone(),
+                    request: write.request.clone(),
+                    audit: write.audit.clone(),
+                })
                 .collect();
             let (results, commit) = if pending.iter().any(|write| write.queued_at.is_some()) {
-                eliot_store::observe_commit(|| store.var_set_group(&requests, now_ms()))
+                eliot_store::observe_commit(|| store.var_set_group(&writes, now_ms()))
             } else {
-                (store.var_set_group(&requests, now_ms()), None)
+                (store.var_set_group(&writes, now_ms()), None)
             };
             // Publish all committed rows in Store order before another writer can
             // publish a later sequence, then deliver each caller's own outcome.
-            for change in results.iter().filter_map(|result| result.as_ref().ok()) {
-                self.publish_locked(&change.events);
+            // Each audit precedes its own write, matching the commit order.
+            for outcome in results.iter() {
+                if let Some(event) = &outcome.audit {
+                    self.publish_locked(std::slice::from_ref(event));
+                }
+                if let Ok(change) = &outcome.result {
+                    self.publish_locked(&change.events);
+                }
             }
             drop(store);
             self.signal_progress();
-            for (write, result) in pending.into_iter().zip(results) {
-                let _ = write.reply.send(result.map(|change| {
+            for (write, outcome) in pending.into_iter().zip(results) {
+                let _ = write.reply.send(outcome.result.map(|change| {
                     let commit =
                         commit.filter(|_| write.queued_at.is_some() && !change.events.is_empty());
                     VarWriteReceipt {

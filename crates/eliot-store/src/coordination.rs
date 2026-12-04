@@ -13,16 +13,17 @@
 //! version 0, so `expect_version: 0` creates.
 
 use super::{
-    Change, DaemonEventInput, Error, MAX_EVENT_BYTES, Result, Store, canonical, command_binding,
-    commit_transaction, decode_json, digest_id_bound, encode_json, enforce_page_bytes,
-    has_pending_send_input, has_unknown_gate, history_expired, insert_daemon_event_for_command,
-    insert_daemon_event_input, insert_write_tx, load_agent_by_num, load_command_record,
-    provider_holds, validate_external_call_id, validate_limit, validate_ulid, write_binding,
+    Change, DaemonEventInput, Error, MAX_EVENT_BYTES, OwnerProcess, Result, Store, canonical,
+    command_binding, commit_transaction, decode_json, digest_id_bound, encode_json,
+    enforce_page_bytes, has_pending_send_input, has_unknown_gate, history_expired,
+    insert_daemon_event_for_command, insert_daemon_event_input, insert_write_tx, load_agent_by_num,
+    load_command_record, owner_submission_event_tx, provider_holds, validate_external_call_id,
+    validate_limit, validate_ulid, write_binding,
 };
 use crate::LEGACY_ATTENTION_ADVISORY_MAIL_PREDICATE;
 use eliot_core::ErrorCode;
 use eliot_core::{
-    Agent, AgentState, CommandState,
+    Agent, AgentState, CommandState, Event,
     api::{
         CrashMarker, MAIL_NOTICE_COOLDOWN_MS, MailAckRequest, MailAckResponse, MailDefinitionArgs,
         MailDeliveredEvent, MailDelivery, MailDeliverySummary, MailInboxRequest, MailInboxResponse,
@@ -189,6 +190,32 @@ const FRESH_COMPLETION_WAKE_SQL: &str = concat!(
 );
 /// Bound lock hold time and rollback work when concurrent writes share a commit.
 pub const MAX_VAR_WRITE_GROUP: usize = 64;
+
+/// One Owner submission audit fact travelling with a variable write so the
+/// write and its audit share a single FULL-WAL commit.
+#[derive(Clone, Debug)]
+pub struct VarSetAudit {
+    pub method: String,
+    pub mutation_id: Option<String>,
+    pub process: OwnerProcess,
+}
+
+/// One queued variable write with its optional Owner audit.
+#[derive(Clone, Debug)]
+pub struct GroupedVarSet {
+    pub principal: String,
+    pub request: VarSetRequest,
+    pub audit: Option<VarSetAudit>,
+}
+
+/// One grouped outcome: the write's own result plus its committed audit
+/// event, if any. Refused and retained items keep an audit but no new
+/// variable event; nothing is published before the outer COMMIT.
+#[derive(Debug)]
+pub struct VarSetGroupOutcome {
+    pub result: Result<Change<VarSetResponse>>,
+    pub audit: Option<Event>,
+}
 
 struct PreparedVarSet {
     encoded_scope: String,
@@ -1061,44 +1088,58 @@ impl Store {
     /// request retains its own idempotency/CAS outcome; no result or event is
     /// visible before the outer commit. A persistence error rolls back all new
     /// writes and faults the writer. Retained retries remain readable when faulted.
-    pub fn var_set_group(
-        &mut self,
-        requests: &[(String, VarSetRequest)],
-        now: i64,
-    ) -> Vec<Result<Change<VarSetResponse>>> {
-        if requests.is_empty() || requests.len() > MAX_VAR_WRITE_GROUP {
-            return requests
+    ///
+    /// Every item carrying an audit records exactly one `owner.submitted`
+    /// fact in the same commit, before its own write: admitted, refused and
+    /// retained attempts are all audited once, in FIFO order, and receipts
+    /// still leave only after the commit. An unconfirmed outer commit
+    /// resolves every item by its original id.
+    pub fn var_set_group(&mut self, writes: &[GroupedVarSet], now: i64) -> Vec<VarSetGroupOutcome> {
+        if writes.is_empty() || writes.len() > MAX_VAR_WRITE_GROUP {
+            return writes
                 .iter()
-                .map(|_| {
-                    Err(Error::new(
+                .map(|_| VarSetGroupOutcome {
+                    result: Err(Error::new(
                         ErrorCode::Invalid,
                         "variable write group exceeds bound",
-                    ))
+                    )),
+                    audit: None,
                 })
                 .collect();
         }
-        let mut replies = Vec::with_capacity(requests.len());
+        let mut replies: Vec<Option<VarSetGroupOutcome>> = Vec::with_capacity(writes.len());
         let mut pending = Vec::new();
-        for (index, (principal, request)) in requests.iter().enumerate() {
+        for (index, write) in writes.iter().enumerate() {
             let prepared = self
                 .ensure_committed_reads()
-                .and_then(|()| self.prepare_var_set(principal, request));
+                .and_then(|()| self.prepare_var_set(&write.principal, &write.request));
             match prepared.and_then(|prepared| {
-                let retained = self.replay_retained_var_set(principal, request, &prepared)?;
+                let retained =
+                    self.replay_retained_var_set(&write.principal, &write.request, &prepared)?;
                 Ok((prepared, retained))
             }) {
-                Ok((_, Some(retained))) => replies.push(Some(Ok(retained))),
-                Ok((prepared, None)) => match self.require_var_write_live(principal) {
+                Ok((_, Some(retained))) => replies.push(Some(VarSetGroupOutcome {
+                    result: Ok(retained),
+                    audit: None,
+                })),
+                Ok((prepared, None)) => match self.require_var_write_live(&write.principal) {
                     Ok(()) => {
                         pending.push((index, prepared));
                         replies.push(None);
                     }
-                    Err(error) => replies.push(Some(Err(error))),
+                    Err(error) => replies.push(Some(VarSetGroupOutcome {
+                        result: Err(error),
+                        audit: None,
+                    })),
                 },
-                Err(error) => replies.push(Some(Err(error))),
+                Err(error) => replies.push(Some(VarSetGroupOutcome {
+                    result: Err(error),
+                    audit: None,
+                })),
             }
         }
-        if !pending.is_empty() {
+        let needs_commit = !pending.is_empty() || writes.iter().any(|write| write.audit.is_some());
+        if needs_commit {
             let result = (|| {
                 self.ensure_writer_healthy()?;
                 let tx = self
@@ -1106,37 +1147,71 @@ impl Store {
                     .transaction_with_behavior(TransactionBehavior::Immediate)
                     .map_err(sql_error!())?;
                 let mut changes = Vec::with_capacity(pending.len());
-                for (index, prepared) in &pending {
-                    let (principal, request) = &requests[*index];
-                    // A rejected CAS/id binding affects only this caller. Any
-                    // persistence failure instead aborts the entire group.
-                    tx.execute_batch("SAVEPOINT variable_write")
-                        .map_err(sql_error!())?;
-                    let change = Self::var_set_tx(&tx, principal, request, prepared, now);
-                    if let Err(error) = &change {
-                        if error.code == ErrorCode::Internal {
-                            return Err(error.clone());
-                        }
-                        tx.execute_batch("ROLLBACK TO variable_write")
-                            .map_err(sql_error!())?;
+                let mut audits = Vec::new();
+                let mut pending = pending.into_iter().peekable();
+                for (index, write) in writes.iter().enumerate() {
+                    // The audit lands before the item's own write and outside
+                    // its savepoint, so refused and retained attempts keep
+                    // their attempted-submission fact. An audit failure aborts
+                    // the group: a write must not commit without its audit.
+                    if let Some(audit) = &write.audit {
+                        let event = owner_submission_event_tx(
+                            &tx,
+                            &audit.method,
+                            audit.mutation_id.as_deref(),
+                            &audit.process,
+                            now,
+                        )?;
+                        audits.push((index, event));
                     }
-                    tx.execute_batch("RELEASE variable_write")
-                        .map_err(sql_error!())?;
-                    changes.push((*index, change));
+                    if pending
+                        .peek()
+                        .is_some_and(|(pending_index, _)| *pending_index == index)
+                    {
+                        let (_, prepared) = pending.next().expect("a peeked pending write exists");
+                        // A rejected CAS/id binding affects only this caller. Any
+                        // persistence failure instead aborts the entire group.
+                        tx.execute_batch("SAVEPOINT variable_write")
+                            .map_err(sql_error!())?;
+                        let change =
+                            Self::var_set_tx(&tx, &write.principal, &write.request, &prepared, now);
+                        if let Err(error) = &change {
+                            if error.code == ErrorCode::Internal {
+                                return Err(error.clone());
+                            }
+                            tx.execute_batch("ROLLBACK TO variable_write")
+                                .map_err(sql_error!())?;
+                        }
+                        tx.execute_batch("RELEASE variable_write")
+                            .map_err(sql_error!())?;
+                        changes.push((index, change));
+                    }
                 }
                 commit_transaction(tx, &self.write_faulted)?;
-                Ok(changes)
+                Ok((changes, audits))
             })();
             self.fault_on_persistence_error(&result);
             match result {
-                Ok(changes) => {
+                Ok((changes, audits)) => {
                     for (index, change) in changes {
-                        replies[index] = Some(change);
+                        replies[index] = Some(VarSetGroupOutcome {
+                            result: change,
+                            audit: None,
+                        });
+                    }
+                    for (index, event) in audits {
+                        replies[index]
+                            .as_mut()
+                            .expect("every audited item has an outcome")
+                            .audit = Some(event);
                     }
                 }
                 Err(error) => {
-                    for (index, _) in pending {
-                        replies[index] = Some(Err(error.clone()));
+                    for reply in replies.iter_mut().filter(|reply| reply.is_none()) {
+                        *reply = Some(VarSetGroupOutcome {
+                            result: Err(error.clone()),
+                            audit: None,
+                        });
                     }
                 }
             }
