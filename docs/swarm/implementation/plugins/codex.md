@@ -8,6 +8,8 @@
 
 **Verification.** Private Windows app-server probes with isolated Codex homes read back trusted session-only hook declarations on 0.172.0 and 0.173.0. On 2026-12-04 the 0.173.0 probe read back both hooks on start and after reopening and resuming the exact thread. A private Windows Task stand on 2026-12-04 observed Stop and automatic PostCompact tied to the bound thread and turn on 0.173.0. A Stop command timeout, a nonzero command exit, and disabled optional hooks all allowed the native turn to complete. The surface still lacks an authenticated invocation ID for Task Stop decisions. [0.172.0 release](https://github.com/openai/codex/releases/tag/rust-v0.172.0), [0.173.0 release](https://github.com/openai/codex/releases/tag/rust-v0.173.0)
 
+On Windows with Codex 0.174.0, route qualification reads the effective managed Stop and PostCompact handlers on an ephemeral thread. The Task Runtime checks the recorded configuration digest against its own thread on start and exact-session resume. The native continue command runs before its lifecycle observation is published. Duplicate summaries leave invocation count ambiguous. A missing or mismatched hook configuration leaves normal Task execution available. The Store projects hook diagnostics only for the current Runtime and authorized revision. [0.174.0 release](https://github.com/openai/codex/releases/tag/rust-v0.174.0), [0.174.0 hook notifications](https://github.com/openai/codex/blob/rust-v0.174.0/codex-rs/app-server-protocol/src/protocol/v2/hook.rs#L93-L148)
+
 ## Контракт API
 
 - describe публикует resume, steer, interrupt, hooks и inject_items только для закреплённой версии, где каждую возможность подтвердили.

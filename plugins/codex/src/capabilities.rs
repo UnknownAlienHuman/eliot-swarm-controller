@@ -95,6 +95,7 @@ pub fn declaration() -> HarnessCapabilities {
             &[
                 ("0.172.0", TaskHookSurface::CodexAppServer0172),
                 ("0.173.0", TaskHookSurface::CodexAppServer0173),
+                ("0.174.0", TaskHookSurface::CodexAppServer0174),
             ]
         } else {
             &[]
