@@ -1,10 +1,10 @@
 //! Retained project and local integration check diagnostics.
 
+use super::IntegrationLease;
 use super::{
     ARTIFACT_ROOT_ENV, ProcessCapture, ProcessFailure, ProcessLease, ProcessOutcome, TASK_BASE_ENV,
     local_process_command, run_check_process,
 };
-use crate::git_integration::IntegrationLease;
 use eliot_core::{Error, ErrorCode, Result, SecretPolicy};
 use std::{path::Path, sync::Arc, time::Duration};
 use tokio::sync::watch;

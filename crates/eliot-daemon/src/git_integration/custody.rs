@@ -1,5 +1,5 @@
 use super::{GitProbe, WorkspaceGit, path_text, unavailable, worktree_registered};
-use crate::platform::{OwnedChild, custody::AgentSpawnError, script_file::Directory};
+use crate::platform::script_file::Directory;
 use eliot_core::ErrorCode;
 use eliot_core::{Error, Result};
 use eliot_store::IntegrationCustody;
@@ -7,100 +7,7 @@ use std::{
     fs,
     io::{ErrorKind, Read},
     path::{Path, PathBuf},
-    sync::Arc,
 };
-
-#[derive(Clone)]
-pub(crate) struct IntegrationLease {
-    store: crate::rpc_latency::StoreHandle,
-    command_id: String,
-    task_step: bool,
-    #[cfg(windows)]
-    scratch_id: String,
-}
-
-impl IntegrationLease {
-    pub(super) fn for_record(
-        store: &crate::rpc_latency::StoreHandle,
-        record: &IntegrationCustody,
-    ) -> Self {
-        Self {
-            store: Arc::clone(store),
-            command_id: record.command_id.clone(),
-            task_step: false,
-            #[cfg(windows)]
-            scratch_id: record.scratch_id.clone(),
-        }
-    }
-
-    pub(crate) fn for_task_step(store: &crate::rpc_latency::StoreHandle, id: &str) -> Self {
-        Self {
-            store: Arc::clone(store),
-            command_id: id.to_owned(),
-            task_step: true,
-            #[cfg(windows)]
-            scratch_id: id.to_owned(),
-        }
-    }
-
-    #[expect(
-        clippy::disallowed_types,
-        reason = "Integration custody receives a configured command from the owned process runner"
-    )]
-    pub(crate) async fn spawn(
-        &self,
-        command: tokio::process::Command,
-    ) -> std::result::Result<OwnedChild, AgentSpawnError> {
-        let mut store = self.store.lock().await;
-        // An existing arm marker may describe an earlier, unproven spawn.
-        let armed = if self.task_step {
-            store.arm_task_integration_sender(&self.command_id)
-        } else {
-            store.arm_integration_process(&self.command_id)
-        };
-        armed.map_err(AgentSpawnError::Uncertain)?;
-        #[cfg(windows)]
-        {
-            OwnedChild::spawn_integration(command, &self.scratch_id, |identity| {
-                if self.task_step {
-                    store.record_task_integration_sender(&self.command_id, identity)
-                } else {
-                    store.record_integration_process(&self.command_id, identity)
-                }
-            })
-        }
-        #[cfg(not(windows))]
-        {
-            OwnedChild::spawn_report(command)
-        }
-    }
-
-    #[cfg(target_os = "linux")]
-    pub(crate) async fn record_process(&self, process: &eliot_core::ProcessIdentity) -> Result<()> {
-        let mut store = self.store.lock().await;
-        if self.task_step {
-            store.record_task_integration_sender(&self.command_id, process)
-        } else {
-            store.record_integration_process(&self.command_id, process)
-        }
-    }
-
-    pub(crate) async fn process_closed(&self) -> Result<()> {
-        let mut store = self.store.lock().await;
-        if self.task_step {
-            store.close_task_integration_sender(&self.command_id)
-        } else {
-            store.clear_integration_process(&self.command_id)
-        }
-    }
-
-    pub(super) async fn ref_pending(&self, pending: bool) -> Result<()> {
-        self.store
-            .lock()
-            .await
-            .mark_integration_ref_pending(&self.command_id, pending)
-    }
-}
 
 pub(super) struct Scratch {
     pub(super) root: PathBuf,
