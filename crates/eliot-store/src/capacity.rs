@@ -15,6 +15,8 @@ pub enum CapacityIdentity {
 
 const MIGRATION_BATCH_SIZE: i64 = 128;
 const RETAINED_PAGE_SIZE: i64 = 128;
+pub(super) const RESTART_RETAINED_RESERVATION: &str = "a.observe_only=0
+    AND a.state IN ('lost','stopped') AND a.capacity_generation=a.generation";
 
 // Both startup Resume and handoff must see these retained process losses.
 macro_rules! restart_loss_reasons {
@@ -737,12 +739,11 @@ impl Store {
         let after = after.map(parse_agent_id).transpose()?.unwrap_or(0);
         let mut statement = self
             .connection
-            .prepare(
-                "SELECT id, generation, custody_namespace FROM agents
-                 WHERE id > ?1 AND observe_only = 0 AND state IN ('lost', 'stopped')
-                   AND capacity_generation = generation
-                 ORDER BY id LIMIT ?2",
-            )
+            .prepare_cached(&format!(
+                "SELECT a.id, a.generation, a.custody_namespace FROM agents a
+                 WHERE a.id > ?1 AND {RESTART_RETAINED_RESERVATION}
+                 ORDER BY a.id LIMIT ?2"
+            ))
             .map_err(sql_error!())?;
         let agents = statement
             .query_map(params![after, RETAINED_PAGE_SIZE], |row| {

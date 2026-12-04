@@ -18,7 +18,9 @@ use eliot_core::{Error, Result, SecretPolicy};
 use eliot_store::RetainedGeneration;
 use std::{sync::Arc, time::Duration};
 
-const RECHECK: Duration = Duration::from_secs(2);
+const FAST_RECHECK: Duration = Duration::from_secs(2);
+const FAST_RECHECK_WINDOW: Duration = Duration::from_secs(30);
+const RETAINED_RECHECK: Duration = Duration::from_secs(60);
 
 /// Generations reconciled per batch. Below the Store page size so one page
 /// fans out to several batches; the fleet is never materialized.
@@ -133,12 +135,18 @@ pub(crate) async fn reconcile(
 /// so later passes also converge generations lost after startup. A failed
 /// page read is logged and retried on the next tick; it never ends the loop.
 pub(crate) async fn recheck(context: Reconcile, mut retry_resume: bool) {
+    let fast_until = tokio::time::Instant::now() + FAST_RECHECK_WINDOW;
     loop {
+        let delay = if tokio::time::Instant::now() + FAST_RECHECK <= fast_until {
+            FAST_RECHECK
+        } else {
+            RETAINED_RECHECK
+        };
         #[expect(
             clippy::disallowed_methods,
             reason = "This bounded wait is owned by the surrounding operation."
         )]
-        tokio::time::sleep(RECHECK).await;
+        tokio::time::sleep(delay).await;
         let reconciled = reconcile_pass(&context, false).await;
         retry_resume |= reconciled
             .as_ref()
