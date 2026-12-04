@@ -2938,6 +2938,16 @@ impl MusePlugin {
             // Shared runtime journal schema ({threadId, turnId}); see task.rs.
             let offered = json!({"threadId": session_id, "turnId": turn});
             let events = session.events.clone();
+            // Retain the shutdown receipt first (like Codex): restore
+            // requires a task_shutdown_interrupt notice naming this Stop
+            // scope alongside the journaled native interrupt.
+            events
+                .retain_task_event(
+                    "turn.notice",
+                    scope.op_id.clone(),
+                    json!({"code": "task_shutdown_interrupt", "turn_id": turn.clone(), "stop": scope}),
+                )
+                .await?;
             if source
                 .journal
                 .begin_task_interrupt(scope.op_id.clone(), scope.rev, &offered)
