@@ -136,17 +136,6 @@ pub struct AdhocLaunchDefaults {
     pub installed_profile_mcp: crate::McpPolicy,
 }
 
-/// Bounded metadata-only native integration inventory.
-pub type NativeAuthEnvironment = Vec<(std::ffi::OsString, std::ffi::OsString)>;
-
-#[derive(Clone, Copy, Debug)]
-pub struct NativeAuthInventory {
-    pub arguments: &'static [&'static str],
-    pub decode_ids: fn(&[u8]) -> Option<Vec<String>>,
-    /// Optional environment roots for an Owner login store owned by the harness.
-    pub environment: Option<fn(&std::path::Path) -> NativeAuthEnvironment>,
-}
-
 /// Reasoning effort accepted by an ad-hoc launch.
 #[derive(Clone, Copy, Debug)]
 pub enum AdhocEffort {
@@ -562,7 +551,6 @@ pub struct HarnessCapabilities {
     /// Exact executable versions eligible for effective Task hook readback.
     pub task_hook_surfaces: &'static [(&'static str, super::TaskHookSurface)],
     pub native_auth: Option<NativeAuthCapability>,
-    pub auth_inventory: Option<NativeAuthInventory>,
     /// How to freeze a launch without a saved profile and seed its installed preset.
     pub adhoc_launch: Option<AdhocLaunchDefaults>,
     /// `None` when the adapter has no ad-hoc effort mapping.
