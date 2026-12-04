@@ -318,6 +318,18 @@ pub(super) fn project_registrations_in(
                 ),
             ));
         }
+        if entry
+            .actions
+            .iter()
+            .any(|action| action.trim() == "git.publish")
+        {
+            return Err(core::Error::new(
+                ErrorCode::Unsupported,
+                format!(
+                    "project `{id}` still grants retired `git.publish` authority. Remove the grant after settling legacy publication and use the Task workflow merge Gate."
+                ),
+            ));
+        }
         if validate_profile_name(id).is_err() {
             return Err(config_error_at(
                 source,
@@ -361,7 +373,6 @@ pub(super) fn project_registrations_in(
                             | "send"
                             | "git.fetch"
                             | "git.integrate"
-                            | "git.publish"
                             | "steer"
                             | "inject"
                             | "interrupt"
