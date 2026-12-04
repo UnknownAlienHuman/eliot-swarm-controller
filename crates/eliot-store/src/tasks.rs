@@ -4735,7 +4735,6 @@ pub(super) fn record_report_gate_tx(
     tx: &Transaction<'_>,
     scope: &eliot_core::CommandScope,
     digest: &str,
-    workflow_rev: i64,
 ) -> Result<()> {
     let gate = json!({
         "id": ulid::Ulid::generate().to_string(),
@@ -4744,10 +4743,10 @@ pub(super) fn record_report_gate_tx(
         "rev": scope.rev,
         "gen": scope.r#gen,
         "subject": {"kind":"report","task_id":scope.task,"rev":scope.rev,"gen":scope.r#gen,"payload_digest":digest},
-        "workflow_rev": workflow_rev,
     });
     db!(tx.execute(
-        "UPDATE tasks SET gate_wait=json_set(?4,'$.policy_rev',policy_rev),prev_status='running'
+        "UPDATE tasks SET gate_wait=json_set(?4,'$.policy_rev',policy_rev,
+            '$.workflow_rev',COALESCE(workflow_rev,creation_workflow_rev)),prev_status='running'
          WHERE id=?1 AND rev=?2 AND gen=?3",
         params![scope.task, scope.rev, scope.r#gen, encode_json(&gate)?],
     ));

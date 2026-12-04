@@ -3341,10 +3341,14 @@ pub(super) mod runtime {
                 events.extend(super::analysis::resolve_review_stop_tx(tx, scope, now)?);
             }
             if stop_reason.as_deref() == Some("false_done") && transition.state.status == TaskStatus::Running {
-                let continuation = park.then(|| task_check_continuation_on(
-                    tx, &scope.task, format!("continue-{}",scope.op_id),
-                    "Swarm found no committed diff against the Workspace base. Commit the requested changes before submitting done again.".to_owned(),
-                )).transpose()?;
+                let continuation = park.then(|| {
+                    let detail = if task_summary(tx, &scope.task)?.kind == core::api::TaskKind::Report {
+                        super::super::check_runs::MISSING_REPORT_DETAIL
+                    } else {
+                        "Swarm found no committed diff against the Workspace base. Commit the requested changes before submitting done again."
+                    };
+                    task_check_continuation_on(tx, &scope.task, format!("continue-{}",scope.op_id), detail.to_owned())
+                }).transpose()?;
                 let next = reduce_task_execution(&transition.state, &TaskExecutionEvent::ContinueFalseDone {
                     scope: scope.clone(), continuation,
                 })?;
@@ -7139,14 +7143,6 @@ impl Store {
                 let task = task_summary(tx, &scope.task)?;
                 if request.no_change && task.kind != core::api::TaskKind::Change {
                     return Err(Error::invalid_field("no_change", "a change Task"));
-                }
-                if task.kind == core::api::TaskKind::Report
-                    && request
-                        .text
-                        .as_deref()
-                        .is_none_or(|text| text.trim().is_empty())
-                {
-                    return Err(Error::invalid_field("text", "nonblank report artifact"));
                 }
                 let sql = format!(
                     "SELECT EXISTS(SELECT 1 {} AND t.id=?1)",
