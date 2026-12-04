@@ -3618,9 +3618,11 @@ advertises the post-interrupt settlement window in `daemon.restart_status`,
 using the Stop phase budgets plus time for submission and readback. The CLI
 refreshes the lease while waiting, and the absolute lease deadline includes
 the settlement window and time to seal. If the update is cancelled or the
-preparation expires, the running daemon continues the same Stop readback. The
-`on_restart` policy applies to each proven Stop. The daemon and updater
-use the Resume ID retained with that Stop. If custody or the captured turn
+preparation expires, the running daemon continues the same Stop readback. A
+committed update records its preparation with the seal receipt. The replacement
+daemon reads those Stops and continues them even if the updater exits. The
+`on_restart` policy applies to each proven Stop. The daemon and updater use the
+Resume ID retained with that Stop. If custody or the captured turn
 remains unresolved, the owner Inbox has one Envelope with the Agent,
 original Stop ID, and readback action.
 

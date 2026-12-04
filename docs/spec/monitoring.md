@@ -469,9 +469,15 @@ verify Git and worktree identity again before native dispatch.
 A terminal Agent may resume its retained managed worktree after a local branch switch
 only when the exact registered path still belongs to that workspace, the repository
 and reciprocal Git registration still match, and the registry branch agrees with
-symbolic `HEAD`. A changed branch must be clean and have a successful native checkout
-in that exact workspace, paired by item, turn and generation with its start event.
-The Store accepts retained structured `git switch` facts from Codex and can also
+symbolic `HEAD`. A changed branch requires attribution to the preceding
+generation and a clean tracked state. Git-ignored `target/` can remain during
+this readback. Untracked and other ignored files still block it.
+With Git 2.54 or newer, the managed Agent's process environment registers a
+reference-transaction hook. It captures the committed HEAD target and matching
+reflog entry in the exact worktree's Git metadata. When Resume prepares the
+checkout after custody closes, the Store binds the observed branch to the
+applied start of that generation and retains it in the workspace outcome.
+The Store also accepts retained structured `git switch` facts from Codex and can
 read a literal Git command from a retained Codex shell receipt with an absolute
 working directory and a zero exit code. On Windows this includes a top-level
 switch in PowerShell after a literal `git fetch` and its exit-code guard. For a
@@ -489,14 +495,15 @@ OpenCode uses the native shell working directory and a verified local zero exit.
 Paths requiring shell expansion, alias resolution, or parent traversal fall
 outside this attribution grammar.
 The bounded HEAD reflog must contain a continuous sequence of switches or current-branch
-renames from the saved branch to the observed branch. Every transition must have
-its own native tool receipt in order and fall within that tool's start-to-completion
-window, allowing one second for reflog timestamp precision. The indexed lookup scopes
+renames from the saved branch to the observed branch. Each transition requires
+its own matched Git receipt or native tool receipt. Native receipts are matched
+in order within the tool's start-to-completion window, allowing one second for
+reflog timestamp precision. The indexed lookup scopes
 the preceding generation's starts from its retained start to the observed checkout
 window. Only matched candidates count toward the evidence limit. The prior branch is the branch in
 the preceding generation's durable ready outcome; the requested branch remains the
-frozen cleanup identity. Resume starts on the observed branch. Unrecognized shell
-syntax, background tools, and file hints cannot establish authorship. A matching different Agent bound to the same
+frozen cleanup identity. Resume starts on the observed branch. Native receipts
+require recognized shell syntax and foreground execution. A matching different Agent bound to the same
 worktree is named with its generation;
 OS Git changes without a matching native principal remain explicitly external or
 unattributed. A dirty checkout, detached or inconsistent HEAD, duplicate or incomplete

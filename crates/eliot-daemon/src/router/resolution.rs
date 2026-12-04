@@ -310,7 +310,7 @@ impl Router {
             (change, restart_ids)
         };
         for restart_id in restart_ids {
-            self.spawn_cancelled_update_recovery(Some(restart_id));
+            self.spawn_update_stop_recovery(Some(restart_id));
         }
         if change.value.applied {
             self.signal_progress();
