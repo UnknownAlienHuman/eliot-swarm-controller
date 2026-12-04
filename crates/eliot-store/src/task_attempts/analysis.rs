@@ -1052,15 +1052,18 @@ pub(crate) fn apply_review_gate_tx(
     now: i64,
 ) -> Result<Vec<Event>> {
     let task = &request.task_id;
-    let state = load_task_execution_state_on(tx, task)?;
+    let mut state = load_task_execution_state_on(tx, task)?;
     let stale = || {
         Error::new(
             ErrorCode::StaleSubject,
             "Review Gate no longer refers to the current result",
         )
     };
+    let legacy_report = state.held_reason.as_deref() == Some("gate")
+        && verdict_id.is_none()
+        && matches!(subject, TaskVerdictSubject::Report { .. });
     if state.status != TaskStatus::Held
-        || state.held_reason.as_deref() != Some("gate:accept_review")
+        || (!legacy_report && state.held_reason.as_deref() != Some("gate:accept_review"))
         || subject.coordinates() != (task.as_str(), state.rev, state.r#gen)
     {
         return Err(stale());
@@ -1074,6 +1077,10 @@ pub(crate) fn apply_review_gate_tx(
     let review = review_result_on(tx, &state)?;
     if review.subject != *subject {
         return Err(stale());
+    }
+    if legacy_report {
+        // Apply the canonical reducer transition to the verified legacy Gate.
+        state.held_reason = Some("gate:accept_review".to_owned());
     }
     if request.reject.is_none() {
         require_review_acceptance_on(tx, &review)?;

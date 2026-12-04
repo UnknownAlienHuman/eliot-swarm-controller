@@ -4836,7 +4836,10 @@ pub(super) fn review_task_gate_on(conn: &Connection, task: &str) -> Result<Optio
     let raw: Option<String> = db!(conn
         .query_row(
             "SELECT gate_wait FROM tasks WHERE id=?1 AND status='held'
-           AND held_reason='gate:accept_review' AND json_extract(gate_wait,'$.kind')='accept_review'
+           AND (held_reason='gate:accept_review' OR (held_reason='gate'
+                AND json_extract(gate_wait,'$.subject.kind')='report'
+                AND json_extract(gate_wait,'$.author_attempt_id') IS NULL))
+           AND json_extract(gate_wait,'$.kind')='accept_review'
            AND json_extract(gate_wait,'$.rev')=rev AND json_extract(gate_wait,'$.gen')=gen
            AND json_extract(gate_wait,'$.workflow_rev')=COALESCE(workflow_rev,creation_workflow_rev)
            AND COALESCE(json_extract(gate_wait,'$.policy_rev'),0)=COALESCE(policy_rev,0)",
