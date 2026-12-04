@@ -24,6 +24,12 @@ const CONTROL_LOG: &str = "control.log";
 const CONTROL_HEAD: &str = "control.head";
 const STORE_REPLACEMENT: &str = "store-replacement";
 pub const STORE_REPLACEMENT_PROTOCOL: u8 = 1;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum StoreReplacementReplay {
+    Legacy,
+    WithConfig,
+}
 const RUNTIME_RESTORE: &str = "runtime-restore";
 const BACKUP_MANIFEST_VERSION: u8 = 2;
 const MAX_BACKUP_MANIFEST_BYTES: u64 = 64 * 1024 * 1024;
@@ -372,6 +378,33 @@ pub(crate) fn copy_store_to_private_root(
     update_backup_path(target.path(), id)
 }
 
+pub fn verify_update_backup(root: &Path, id: &str) -> Result<()> {
+    let point = RuntimeRestorePoint::open(root, id.to_owned())?;
+    ConfigBackup::read_for_store(
+        &root.join(config_backup_name(id)),
+        &point.manifest.backup_hash,
+    )?;
+    Ok(())
+}
+
+pub fn complete_legacy_update_backup(
+    root: &Path,
+    id: &str,
+    previous: &DaemonInfo,
+    lock: &DaemonLock,
+) -> Result<()> {
+    let data = DataDir::open_existing(root)?;
+    data.check_lock(lock)?;
+    require_unpublished_candidate(root, previous)?;
+    let point = RuntimeRestorePoint::open(root, id.to_owned())?;
+    let config_path = root.join(config_backup_name(id));
+    if !existing_store_file(&config_path)? {
+        write_config_backup(root, id, &point.manifest.backup_hash)?;
+    }
+    ConfigBackup::read_for_store(&config_path, &point.manifest.backup_hash)?;
+    Ok(())
+}
+
 pub fn check_update_store_copy(path: &Path) -> Result<()> {
     let id = path
         .file_name()
@@ -403,10 +436,7 @@ pub(crate) fn create(root: &Path, id: &str, store: &Store) -> Result<()> {
                 "Store backup manifest exceeds its size limit",
             ));
         }
-        let config = ConfigBackup::capture(root, &manifest.backup_hash)?;
-        let config = serde_json::to_vec(&config)
-            .map_err(|_| restore_gap("could not encode the config.toml backup"))?;
-        replace_file_atomically(root, &config_backup_name(id), &config, true)?;
+        write_config_backup(root, id, &manifest.backup_hash)?;
         // Atomic publication of this fsynced manifest completes the backup.
         replace_file_atomically(root, &backup_manifest_name(id), &raw, true)
     })();
@@ -501,6 +531,13 @@ fn hash_reader(reader: impl Read, operation: &str) -> Result<String> {
 
 fn backup_manifest_name(id: &str) -> String {
     format!("control-backup-{id}.json")
+}
+
+fn write_config_backup(root: &Path, id: &str, store_hash: &str) -> Result<()> {
+    let config = ConfigBackup::capture(root, store_hash)?;
+    let bytes = serde_json::to_vec(&config)
+        .map_err(|_| restore_gap("could not encode the config.toml backup"))?;
+    replace_file_atomically(root, &config_backup_name(id), &bytes, true)
 }
 
 fn config_backup_name(id: &str) -> String {
@@ -1219,16 +1256,11 @@ pub fn restore_update_backup(
     id: &str,
     previous: &DaemonInfo,
     previous_release_sha256: &str,
-    previous_replacement_protocol: u8,
+    replay: StoreReplacementReplay,
     lock: &DaemonLock,
 ) -> Result<()> {
     let data = DataDir::open_existing(root)?;
     data.check_lock(lock)?;
-    if previous_replacement_protocol != STORE_REPLACEMENT_PROTOCOL {
-        return Err(restore_gap(
-            "previous release has not confirmed it can resume this Store replacement",
-        ));
-    }
     require_unpublished_candidate(root, previous)?;
     if !eliot_core::is_lowercase_hex(previous_release_sha256, 64) {
         return Err(restore_gap("previous release identity cannot be verified"));
@@ -1236,27 +1268,27 @@ pub fn restore_update_backup(
     let intent_path = root.join(STORE_REPLACEMENT);
     require_absent(&intent_path)?;
     require_absent(&root.join(RUNTIME_RESTORE))?;
-    let backup = update_backup_path(root, id)?;
-    validate_private_file(&backup)?;
-    let manifest = BackupControlManifest::read(&root.join(backup_manifest_name(id)))?;
-    if manifest.version != BACKUP_MANIFEST_VERSION || manifest.runtime_sources.is_none() {
-        return Err(restore_gap(
-            "Store backup lacks ordered Runtime restore evidence",
-        ));
-    }
+    let point = RuntimeRestorePoint::open(root, id.to_owned())?;
+    let (config, config_hash) = ConfigBackup::read_for_store(
+        &root.join(config_backup_name(id)),
+        &point.manifest.backup_hash,
+    )?;
+    let backup_hash = point.manifest.backup_hash.clone();
+    drop(point);
+    let config_backup_hash = match replay {
+        StoreReplacementReplay::WithConfig => Some(config_hash),
+        StoreReplacementReplay::Legacy => {
+            // The older executable can replay the Store swap after config is durable.
+            config.restore(root)?;
+            None
+        }
+    };
     let intent = StoreReplacement {
         id: id.to_owned(),
         previous: previous.clone(),
         previous_release_sha256: previous_release_sha256.to_owned(),
-        config_backup_hash: {
-            let path = root.join(config_backup_name(id));
-            if existing_store_file(&path)? {
-                Some(ConfigBackup::read_for_store(&path, &manifest.backup_hash)?.1)
-            } else {
-                None
-            }
-        },
-        backup_hash: manifest.backup_hash,
+        config_backup_hash,
+        backup_hash,
     };
     let bytes = serde_json::to_vec(&intent)
         .map_err(|_| restore_gap("could not encode Store replacement intent"))?;

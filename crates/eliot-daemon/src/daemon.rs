@@ -241,8 +241,7 @@ async fn run_with_update(
     #[cfg(windows)]
     drop(startup);
     if let Some(attempt) = attempt {
-        let backup = crate::update_backup::update_backup_path(data_dir.path(), attempt)?;
-        crate::platform::data_dir::validate_private_file(&backup)?;
+        crate::update_backup::verify_update_backup(data_dir.path(), attempt)?;
     }
     removed.extend(crate::skill::materialize(data_dir.path())?);
     // The log must be initialized before the periodic checks can report.
