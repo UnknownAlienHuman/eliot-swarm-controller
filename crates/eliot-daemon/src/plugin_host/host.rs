@@ -1874,7 +1874,13 @@ impl PluginHost {
             .expect("creating a journal returns a writer");
         let prepared_mcp =
             if let Some(layout) = HarnessCapabilities::of(&agent.harness).prepared_mcp_config {
-                match mcp_sources::prepare(layout, &agent, &target_environment, &instance_dir) {
+                match mcp_sources::prepare(
+                    layout,
+                    &agent.profile_snapshot,
+                    agent.workspace.as_deref().map(Path::new),
+                    &target_environment,
+                    &instance_dir,
+                ) {
                     Ok(config) => config,
                     Err(error) => {
                         remove_empty_instance_dir(&instance_dir);

@@ -3,8 +3,8 @@
 
 use super::{
     PluginEndpoint, PluginHost, RunningPlugin, TaskPluginEntry, TaskPluginProcess,
-    build_process_environment, diagnose_error, open_runtime_journal, prepend_controller_path,
-    source_secret_snapshot,
+    build_process_environment, diagnose_error, mcp_sources, open_runtime_journal,
+    prepend_controller_path, source_secret_snapshot,
 };
 use crate::common::now_ms;
 use crate::platform;
@@ -779,6 +779,25 @@ impl PluginHost {
                 "Task start was superseded before plugin spawn",
             ));
         }
+        let _prepared_mcp = if let Some(layout) =
+            eliot_core::api::HarnessCapabilities::of(harness).prepared_mcp_config
+        {
+            match mcp_sources::prepare(
+                layout,
+                &request.profile,
+                Some(&request.workspace),
+                &request.target_environment,
+                &instance_dir,
+            ) {
+                Ok(config) => config,
+                Err(error) => {
+                    super::remove_empty_instance_dir(&instance_dir);
+                    return Err(error.with_code(ErrorCode::NativeNotDispatched));
+                }
+            }
+        } else {
+            None
+        };
         let attempt_credential = self.issue_task_credential(&request.scope).await?;
         let startup = self.state.startup_gate.lock().await;
         if self

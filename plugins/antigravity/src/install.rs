@@ -161,10 +161,6 @@ async fn probe_task_route_capabilities(
     Ok(capabilities)
 }
 
-#[expect(
-    clippy::disallowed_types,
-    reason = "This helper kills and reaps the owned Antigravity capability probe."
-)]
 async fn kill_and_reap_probe(child: &mut tokio::process::Child) {
     let _ = child.start_kill();
     let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;

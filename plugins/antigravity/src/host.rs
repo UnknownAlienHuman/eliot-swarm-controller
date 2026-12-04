@@ -1,5 +1,8 @@
 use eliot_core::ErrorCode;
-use std::{collections::BTreeMap, path::PathBuf};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+};
 
 use eliot_core::{CommandScope, Error, Result, TaskAttemptStartParams, TaskNativeSession};
 use eliot_plugin::{
@@ -579,14 +582,18 @@ impl Plugin {
                     "Antigravity Agent start differs from its Runtime binding",
                 ));
             }
-            let journal = Journal::open(binding.path(&data_dir)?, binding.clone(), false)
-                .await?
-                .ok_or_else(|| {
-                    Error::new(
-                        ErrorCode::SourceIntegrity,
-                        "Antigravity Agent Runtime journal is missing",
-                    )
-                })?;
+            let journal = Journal::open(
+                binding.path(runtime_journal_root(initialized)?)?,
+                binding.clone(),
+                false,
+            )
+            .await?
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorCode::SourceIntegrity,
+                    "Antigravity Agent Runtime journal is missing",
+                )
+            })?;
             let daemon = self.daemon.clone().ok_or_else(|| {
                 Error::new(
                     ErrorCode::TransportClosed,
@@ -730,7 +737,7 @@ impl Plugin {
         })?;
         let (source, publisher) = task::TaskSource::open(
             params.scope.clone(),
-            &data_dir,
+            runtime_journal_root(initialized)?,
             initialized.credential.clone(),
             params.task_credential.clone(),
             peer.clone(),
@@ -849,4 +856,18 @@ impl Plugin {
             )),
         }
     }
+}
+
+fn runtime_journal_root(params: &InitializeParams) -> Result<&Path> {
+    params
+        .store_root
+        .as_deref()
+        .map(Path::new)
+        .filter(|path| path.is_absolute() && path.is_dir())
+        .ok_or_else(|| {
+            Error::new(
+                ErrorCode::SourceIntegrity,
+                "Antigravity Runtime store root is unavailable",
+            )
+        })
 }
