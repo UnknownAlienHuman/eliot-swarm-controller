@@ -286,7 +286,10 @@ pub struct WorkspaceBranchDrift {
     pub prior_generation_branch: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub native_from_branch: Option<String>,
-    /// Exact Codex completion event that proves this branch switch.
+    /// A committed Git HEAD ref transaction observed in the originating generation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_checkout: Option<WorkspaceGitCheckout>,
+    /// Exact native completion event that proves an older branch switch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub native_event_seq: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -297,6 +300,13 @@ pub struct WorkspaceBranchDrift {
     pub native_at_ms: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub native_started_at_ms: Option<i64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceGitCheckout {
+    pub start_command_id: String,
+    pub head: String,
+    pub at_ms: i64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

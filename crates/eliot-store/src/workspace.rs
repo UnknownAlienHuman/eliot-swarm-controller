@@ -316,12 +316,34 @@ fn checkout_directory(base: &str, directory: &str) -> Option<String> {
         .ok()
 }
 
-fn valid_native_branch_switch_evidence(
+fn valid_branch_switch_evidence(
     tx: &Transaction<'_>,
     agent: i64,
     drift: &core::WorkspaceBranchDrift,
     workspace: &str,
 ) -> Result<bool> {
+    if let Some(proof) = &drift.git_checkout {
+        validate_git_oid(&proof.head)?;
+        let Some(generation) = drift.native_generation else {
+            return Ok(false);
+        };
+        // The workspace manager matches the live checkout and its reflog to
+        // the receipt. Confirm the process that could have emitted the receipt.
+        return tx
+            .query_row(
+                "SELECT EXISTS (SELECT 1 FROM commands
+              WHERE id=?1 AND target=?2 AND generation=?3 AND state='applied'
+                AND verb IN ('launch','resume') AND created_at<=?4)",
+                params![
+                    proof.start_command_id,
+                    agent,
+                    generation,
+                    proof.at_ms.saturating_add(999)
+                ],
+                |row| row.get(0),
+            )
+            .map_err(sql_error!());
+    }
     let (
         Some(terminal_seq),
         Some(start_seq),
@@ -3328,7 +3350,7 @@ impl Store {
                                     && drift.native_generation.is_some_and(|generation| {
                                         generation <= command.command.generation.unwrap_or(-1)
                                     })
-                                    && valid_native_branch_switch_evidence(
+                                    && valid_branch_switch_evidence(
                                         &tx,
                                         agent_num,
                                         drift.as_ref(),

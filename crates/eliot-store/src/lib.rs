@@ -1819,7 +1819,7 @@ impl Store {
             }
             if lossless {
                 let prepare_id = required_string(semantic_payload, "restart_id")?;
-                restart_queue::seal(&tx, &prepare_id)?;
+                restart_events.push(restart_queue::seal(&tx, &prepare_id, now)?);
             }
             for (agent, generation) in native_sources {
                 let agent_num = parse_agent_id(agent)?;
