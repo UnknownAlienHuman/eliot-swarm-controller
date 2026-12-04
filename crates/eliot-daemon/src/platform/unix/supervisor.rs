@@ -738,16 +738,14 @@ async fn launch_runtime(
     let nonce = match read_record::<String>(&mut stream).await {
         Ok(nonce) if !nonce.is_empty() && nonce.len() <= 256 => nonce,
         _ => {
-            let _ = child.start_kill();
-            let _ = child.wait().await;
+            kill_failed_runtime_family(&mut child, pid).await;
             return Ok(None);
         }
     };
     let bootstrap: Bootstrap = match read_record(&mut stream).await {
         Ok(bootstrap) => bootstrap,
         Err(_) => {
-            let _ = child.start_kill();
-            let _ = child.wait().await;
+            kill_failed_runtime_family(&mut child, pid).await;
             return Ok(None);
         }
     };
@@ -771,6 +769,37 @@ async fn launch_runtime(
         .await
         .map_err(|error| io_error("flush Runtime bootstrap", error))?;
     Ok(Some(child))
+}
+
+/// Grace for confirming a failed Runtime launch's family is gone after its
+/// group kill. SIGKILLed members release sockets in milliseconds; members
+/// that outlive this window are unkillable.
+const GROUP_EMPTY_GRACE: Duration = Duration::from_secs(5);
+
+/// Kill a failed Runtime launch's whole family: birth-checked group SIGKILL
+/// first (grandchildren may hold socket resources unknown to later
+/// launches), then the direct child, then reap and wait boundedly for group
+/// emptiness. Best effort: the launch has already failed, so the caller
+/// still reports no Runtime either way.
+async fn kill_failed_runtime_family(child: &mut Child, pid: u32) {
+    if let Ok(group) = super::capture_process_group_identity(pid) {
+        let _ = super::terminate_process_group(&group);
+    }
+    let _ = child.start_kill();
+    let _ = child.wait().await;
+    let deadline = tokio::time::Instant::now() + GROUP_EMPTY_GRACE;
+    loop {
+        match super::recorded_process_group_empty(pid) {
+            Ok(true) => return,
+            _ if tokio::time::Instant::now() >= deadline => return,
+            _ => {
+                tokio::time::sleep_until(
+                    (tokio::time::Instant::now() + Duration::from_millis(50)).min(deadline),
+                )
+                .await;
+            }
+        }
+    }
 }
 
 fn socket_address(root: &Path) -> Result<SocketAddr> {
