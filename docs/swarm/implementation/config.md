@@ -68,7 +68,7 @@ Use the optional `profiles.<id>.process_requirements` table to require OS isolat
 For an explicit Claude shell environment requirement, set `require_shell_credential_protection = true` in the same table. See the [Claude Code adapter](plugins/claude-code.md#инварианты-безопасности) for the qualified version, OS and scope.
 
 **Донор:** Stage 6 qualification and launch sources are `crates/eliot-daemon/src/router/catalog.rs:143`, `crates/eliot-daemon/src/config.rs:1833` and `crates/eliot-daemon/src/plugin_host/host.rs:3932`.
-Stage 12 trigger format and acceptance are in `crates/eliot-core/src/api/definitions.rs:1426` and `crates/eliot-store/src/definitions.rs:302`. Admission and checkpoint settlement use `crates/eliot-store/src/trigger_checkpoints.rs:95`. Extension configuration uses `crates/eliot-store/src/definitions.rs` and `crates/eliot-daemon/src/config/settings.rs`.
+Stage 12 trigger format and acceptance are in `crates/eliot-core/src/api/definitions.rs:1426` and `crates/eliot-store/src/definitions.rs:302`. Admission and checkpoint settlement use `crates/eliot-store/src/trigger_checkpoints.rs:95`. Extension configuration uses `crates/eliot-store/src/definitions.rs` and `crates/eliot-daemon/src/config/settings.rs`. Project registrations live under `[projects.<id>]` (`FileConfig.projects`, `crates/eliot-daemon/src/config.rs:590`); entry fields are `ProjectEntry` (`crates/eliot-daemon/src/config/projects.rs:232-263`).
 | Grant | rev, principal=(iss, sub), projects, methods, expires_utc. Только owner изменяет; default deny для remote, local owner не требует Grant |
 
 Конкретная регистрация локального Project не требует App, ruleset, отдельного пользователя ОС, JWKS или сетевого фильтра. Doctor сообщает состояние каждой выбранной возможности; необязательная возможность со статусом unsupported не блокирует работу остальных. Hardened выбирается явно, с проверенной реализацией его ограничений на данной ОС ([security.md](security.md)).
@@ -99,7 +99,7 @@ pass_env = ["LANG"]            # необязательно, только име
 `config.edit` сохраняет снимок и квитанцию в Store. После COMMIT демон обновляет эти разделы config.toml. При неопределённом исходе экспорта повтор с тем же id возвращает исходную принятую ревизию и экспортирует текущую. После рестарта демон также экспортирует текущую ревизию. Прямые изменения экспортированных разделов не меняют авторизацию запуска.
 
 ```toml
-[project.eliot]
+[projects.eliot]
 path = "C:/work/eliot"          # пример; canonical common-dir проверяется на машине владельца
 main = "refs/heads/main"
 remote = "origin"              # имя remote; его URL может быть локальным bare-путём

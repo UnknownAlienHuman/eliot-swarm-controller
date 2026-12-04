@@ -48,7 +48,7 @@
 
 **Цель.** Один реестр операций и одна клиентская граница для CLI, MCP и Fluent.
 
-**Что появляется.** eliot-client, Checked/METHODS/ErrorCode в eliot-core, типизированные запросы/ответы, principals и remote-флаг, диспетчер и два MCP-инструмента; реестр владельцев таблиц.
+**Что появляется.** eliot-client, Checked/METHODS/ErrorCode в eliot-core, типизированные запросы/ответы, principals и remote-флаг, диспетчер и три MCP-инструмента; реестр владельцев таблиц.
 
 - [x] Перенести RPC, клиентское чтение каталога данных, caller identity checks, bounded startup-failure reading, process liveness и платформенные process-start helpers в eliot-client; daemon создаёт каталог/ACL и держит lock/listener. Сохранить redaction startup diagnostics. Общий auto-start, явный старт и операторские команды используют одни клиентские функции; CLI передаёт точный путь собственного swarm, desktop — соседнего swarm, а не собственного UI executable. Два первых запуска дают один демон.
 - [x] Перевести desktop, CLI и MCP на eliot-client; desktop не открывает Store, не запускает сервер внутри UI и не зависит от daemon/бинарного крейта. Явный перезапуск desktop остаётся stop → start. Все core DTO validators, достижимые клиентом, проверяют wire shape без глобальной регистрации; adapter inventory membership проверяется daemon-side. Неявная adapter-зависимость из core helper не должна паниковать в desktop.
