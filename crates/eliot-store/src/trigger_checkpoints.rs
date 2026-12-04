@@ -2,7 +2,8 @@
 
 use super::*;
 use eliot_core::api::{
-    MAX_TRIGGERS, OwnerWait, TriggerCheckpointView, TriggerFiringView, TriggersDefinition,
+    MAX_TRIGGERS, OwnerWait, TriggerCheckpointView, TriggerDefinition, TriggerFiringView,
+    TriggersDefinition,
 };
 
 pub(super) fn read(db: &Connection) -> Result<Vec<TriggerCheckpointView>> {
@@ -41,17 +42,68 @@ pub(super) fn accept_revision_tx(
     now: i64,
 ) -> Result<()> {
     let event_boundary = event_high_water(tx)?;
-    for checkpoint in read(tx)? {
-        if checkpoint.disabled_reason.is_some() {
-            coordination::sync_owner_wait_tx(tx, &wait_subject(&checkpoint.trigger_id), None, now)?;
+    // The revision this edit supersedes; absent on first accept, in which
+    // case every trigger below is new.
+    let prior = super::definitions::triggers_at_revision(tx, rev.saturating_sub(1))?;
+    let previous: std::collections::HashMap<&str, &TriggerDefinition> = prior
+        .as_ref()
+        .map(|accepted| {
+            accepted
+                .triggers
+                .iter()
+                .map(|trigger| (trigger.id.as_str(), trigger))
+                .collect()
+        })
+        .unwrap_or_default();
+    let checkpoints: std::collections::HashMap<String, TriggerCheckpointView> = read(tx)?
+        .into_iter()
+        .map(|checkpoint| (checkpoint.trigger_id.clone(), checkpoint))
+        .collect();
+    // Removed triggers retire; an in-flight firing still completes under its
+    // original revision, then the row deletes once pending drains below.
+    for (id, checkpoint) in &checkpoints {
+        if definition.triggers.iter().any(|trigger| &trigger.id == id) {
+            continue;
         }
+        if checkpoint.disabled_reason.is_some() {
+            coordination::sync_owner_wait_tx(tx, &wait_subject(id), None, now)?;
+        }
+        tx.execute(
+            "UPDATE trigger_checkpoints SET retired=1, disabled_reason=NULL WHERE trigger_id=?1",
+            params![id],
+        )
+        .map_err(sql_error!())?;
     }
-    tx.execute(
-        "UPDATE trigger_checkpoints SET retired=1, disabled_reason=NULL",
-        [],
-    )
-    .map_err(sql_error!())?;
     for trigger in &definition.triggers {
+        let unchanged = previous
+            .get(trigger.id.as_str())
+            .is_some_and(|prior| *prior == trigger)
+            && checkpoints.contains_key(&trigger.id);
+        if unchanged {
+            // The trigger definition is identical: preserve its cursor,
+            // refusal and exact pending identity, reconciling only the
+            // revision forward so the scheduler keeps matching this row.
+            // A pending firing keeps its id and cursor; bumping
+            // pending_revision with the row keeps its admission binding
+            // intact instead of stranding it as superseded.
+            tx.execute(
+                "UPDATE trigger_checkpoints SET revision=?2, enabled=?3, retired=0,
+                     pending_revision=CASE WHEN pending_id IS NOT NULL THEN ?2 END
+                 WHERE trigger_id=?1",
+                params![trigger.id, rev, trigger.enabled],
+            )
+            .map_err(sql_error!())?;
+            continue;
+        }
+        // New or changed definitions start fresh: reset the cursor, clear any
+        // refusal with its owner notice, and drop a pending firing selected
+        // under different trigger semantics.
+        if checkpoints
+            .get(&trigger.id)
+            .is_some_and(|checkpoint| checkpoint.disabled_reason.is_some())
+        {
+            coordination::sync_owner_wait_tx(tx, &wait_subject(&trigger.id), None, now)?;
+        }
         let cursor = if trigger.cron.is_some() {
             now
         } else {
@@ -61,7 +113,9 @@ pub(super) fn accept_revision_tx(
             "INSERT INTO trigger_checkpoints(trigger_id, revision, cursor, enabled)
              VALUES (?1, ?2, ?3, ?4)
              ON CONFLICT(trigger_id) DO UPDATE SET revision=excluded.revision,
-                 enabled=excluded.enabled, cursor=excluded.cursor, retired=0",
+                 enabled=excluded.enabled, cursor=excluded.cursor, retired=0,
+                 disabled_reason=NULL, pending_id=NULL, pending_revision=NULL,
+                 pending_cursor=NULL, pending_event_seq=NULL",
             params![trigger.id, rev, cursor, trigger.enabled],
         )
         .map_err(sql_error!())?;
