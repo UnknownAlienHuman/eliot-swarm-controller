@@ -3698,7 +3698,23 @@ impl CodexPlugin {
             .initialized
             .as_ref()
             .ok_or_else(|| not_initialized("Codex"))?;
-        let plan = validate_start_plan(&params, initialized)?;
+        let plan = match validate_start_plan(&params, initialized) {
+            Ok(plan) => plan,
+            // Plan validation precedes native spawn. The host can settle the
+            // refusal after proving this plugin exited.
+            Err(error) if params.resume_from.is_some() => {
+                return eliot_plugin::start_classification::start_failure(
+                    &params,
+                    "codex",
+                    "resume_preflight",
+                    eliot_plugin::start_classification::StartPoint::BeforeSpawn,
+                    error,
+                    None,
+                    None,
+                );
+            }
+            Err(error) => return Err(error),
+        };
         let session = self.spawn_owned_session(&plan, &params, peer).await?;
 
         self.dispatch_thread_start(session, params, plan).await
