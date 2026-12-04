@@ -19,6 +19,8 @@ use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+pub(crate) const MAX_CONFIG_BYTES: usize = 128 * 1024;
+
 pub(crate) fn unrepairable_root_acl(error: &Error) -> bool {
     matches!(
         error.failure_where.as_deref(),
