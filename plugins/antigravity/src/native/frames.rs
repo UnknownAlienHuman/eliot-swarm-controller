@@ -20,6 +20,7 @@ use std::{
     collections::HashMap,
     process::ExitStatus,
     sync::{Arc, Mutex as StdMutex},
+    time::Duration,
 };
 
 use eliot_core::{Error, ErrorCode, Result, SecretPolicy};
@@ -33,7 +34,7 @@ use eliot_plugin::{
 use serde_json::Value;
 use tokio::{
     sync::{mpsc, watch},
-    time::Instant,
+    time::{Instant, timeout_at},
 };
 
 const LABELS: NativeLabels = NativeLabels {
@@ -224,7 +225,21 @@ impl AgyProcess {
     /// The daemon's Job remains the sole force-custody path if this cannot be
     /// proven before the deadline.
     pub async fn close_gracefully(&mut self, deadline: Instant) -> Result<ExitStatus> {
-        let result = self.transport.close_gracefully(deadline, true).await;
+        let close = (Instant::now() + Duration::from_millis(500)).min(deadline);
+        let _ = self.transport.writer().shutdown_input(close).await;
+        let result = async {
+            let status = timeout_at(deadline, self.transport.wait_for_process_exit())
+                .await
+                .map_err(|_| {
+                    Error::new(
+                        ErrorCode::Unknown,
+                        "Antigravity graceful process exit could not be confirmed",
+                    )
+                })??;
+            self.transport.await_output_drained(deadline).await?;
+            Ok(status)
+        }
+        .await;
         if result.is_err()
             && self.transport.process_exit_observed()
             && matches!(
