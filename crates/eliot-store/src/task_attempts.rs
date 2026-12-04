@@ -7319,36 +7319,35 @@ impl Store {
         }
         let digest = canonical::digest(&payload)?;
         let principal = format!("attempt:{}", scope.attempt_id);
-        self.task_write(|tx| {
-            if let Some(previous) = super::tasks::replay::<TaskPlanAdmission>(
-                tx,
-                &request.id,
-                &principal,
-                "task.plan",
-                &digest,
-            )? {
-                if task_plan_replay_scope_on(tx, credential_digest, request)?.as_ref()
-                    != Some(scope)
-                {
-                    return Err(Error::new(
-                        ErrorCode::NotAllowed,
-                        "Task plan receipt belongs to another credential",
-                    ));
-                }
-                let event = insert_daemon_event(
-                    tx,
-                    now,
-                    "task.plan_replayed",
-                    "task",
-                    None,
-                    None,
-                    json!({"task_id":scope.task,"receipt":previous.receipt}),
-                )?;
-                return Ok(Change {
-                    value: previous.receipt,
-                    events: vec![event],
-                });
+        self.ensure_committed_reads()?;
+        if let Some(previous) = super::tasks::replay::<TaskPlanAdmission>(
+            &self.connection,
+            &request.id,
+            &principal,
+            "task.plan",
+            &digest,
+        )? {
+            if task_plan_replay_scope_on(&self.connection, credential_digest, request)?.as_ref()
+                != Some(scope)
+            {
+                return Err(Error::new(
+                    ErrorCode::NotAllowed,
+                    "Task plan receipt belongs to another credential",
+                ));
             }
+            // Replay evidence is optional. A failure to record it cannot undo the
+            // committed reply, and the Store's SQLite diagnostics report the failure.
+            let events = self
+                .record_task_plan_replay(&scope.task, &previous.receipt, now)
+                .unwrap_or_default()
+                .into_iter()
+                .collect();
+            return Ok(Change {
+                value: previous.receipt,
+                events,
+            });
+        }
+        self.task_write(|tx| {
             if Self::task_credential_scope_on(tx, credential_digest)? != *scope {
                 return Err(Error::new(
                     ErrorCode::NotAllowed,
@@ -7375,6 +7374,39 @@ impl Store {
                 events,
             })
         })
+    }
+
+    fn record_task_plan_replay(
+        &mut self,
+        task_id: &str,
+        receipt: &TaskPlanResponse,
+        now: i64,
+    ) -> Result<Option<Event>> {
+        // The accepted-pending reply and the single immutable terminal reply are
+        // the only possible responses for one proposal, so status identifies the reply.
+        let status = enum_text(receipt.status)?;
+        let seen: bool = db!(self.connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM events WHERE kind='task.plan_replayed'
+               AND json_extract(data,'$.receipt.plan_pending_id')=?1
+               AND json_extract(data,'$.receipt.status')=?2)",
+            params![receipt.plan_pending_id, status],
+            |row| row.get(0),
+        ));
+        if seen {
+            return Ok(None);
+        }
+        self.task_write(|tx| {
+            insert_daemon_event(
+                tx,
+                now,
+                "task.plan_replayed",
+                "task",
+                None,
+                None,
+                json!({"task_id":task_id,"receipt":receipt}),
+            )
+        })
+        .map(Some)
     }
 
     /// Read retained plan replies without exposing the proposal body or its credential binding.
@@ -7421,33 +7453,23 @@ impl Store {
                      WHERE kind='task.plan_replayed' AND seq>?1
                        AND json_extract(data,'$.task_id')=?2
                        AND json_extract(data,'$.receipt.plan_pending_id')=?3
-                     ORDER BY seq LIMIT ?4"
+                     ORDER BY seq"
                 ));
-                let rows = db!(query.query_map(
-                    params![after, task_id, id, QUERY_LIMIT],
-                    |row| Ok((
-                        row.get::<_, i64>(0)?,
-                        row.get::<_, i64>(1)?,
-                        row.get::<_, String>(2)?
-                    ))
-                ));
+                let rows = db!(query.query_map(params![after, task_id, id], |row| Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, String>(2)?
+                ))));
                 let mut replays = Vec::new();
-                let mut last_seq = None;
-                let mut next_after = None;
                 for row in rows {
                     let (seq, at_ms, raw) = db!(row);
-                    if replays.len() == PAGE {
-                        next_after = last_seq;
-                        break;
-                    }
                     replays.push(
                         json!({"seq":seq,"at_ms":at_ms,"receipt":decode_task_plan_reply(&raw,id)?}),
                     );
-                    last_seq = Some(seq);
                 }
                 Ok(json!({
                     "proposal_id":id, "created_at_ms":created_at,
-                    "initial":initial, "current":current, "replays":replays, "next_after":next_after
+                    "initial":initial, "current":current, "replays":replays, "next_after":null
                 }))
             }
         }
