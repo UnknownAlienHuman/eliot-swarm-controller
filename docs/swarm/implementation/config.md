@@ -61,6 +61,8 @@ The harness launch profile uses the existing named profile, executable selection
 
 Use the optional `profiles.<id>.process_requirements` table to require OS isolation, network isolation or detached custody. The flags are `require_os_isolation`, `require_network_isolation` and `require_detached_custody`. An unverified requirement is visible in selected-route qualification and refuses managed launch. Omit the table for the ordinary owner session.
 
+For an explicit Claude shell environment requirement, set `require_shell_credential_protection = true` in the same table. See the [Claude Code adapter](plugins/claude-code.md#инварианты-безопасности) for the qualified version, OS and scope.
+
 **Донор:** Stage 6 qualification and launch sources are `crates/eliot-daemon/src/router/catalog.rs:143`, `crates/eliot-daemon/src/config.rs:1833` and `crates/eliot-daemon/src/plugin_host/host.rs:3932`.
 | Grant | rev, principal=(iss, sub), projects, methods, expires_utc. Только owner изменяет; default deny для remote, local owner не требует Grant |
 

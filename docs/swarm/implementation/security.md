@@ -56,7 +56,7 @@ An explicitly selected hardened route requires evidence for its configured OS, n
 - Windows и Unix проверяют права каталога базы, журналов и временных рабочих каталогов. Родительская DACL/права каталога остаются защитой от других ОС-учёток, но не от процессов того же пользователя.
 - SecretScan uses Betterleaks v2 for local Git detection and disables provider validation and analysis. Detection covers the selected rules and Git range. Remote push protection and GitHub rulesets require separate configuration and verified readback. [Betterleaks v2.0.0-rc.16 scanning guide](https://github.com/betterleaks/betterleaks/blob/v2.0.0-rc.16/docs/scanning.md)
 - Для сети check runner: локальный режим допускает обычный исходящий доступ владельца; hardened режим может включить ОС-сетевое правило и отказывает, если правило недоступно. Не заявлять полную Windows/macOS сетевую изоляцию до теста.
-- Нативная Windows маска Claude Code и TLS proxy для других харнессов не подтверждены. macOS остаётся unsupported до отдельной квалификации.
+- Native Windows has no Claude Code shell sandbox. The explicit Claude shell environment denial qualifies on Linux only, with the exact executable, effective settings and namespace prerequisites checked. Credential files, TLS masking and other execution surfaces need their own qualification. [Claude adapter](plugins/claude-code.md), [vendor sandbox scope](https://code.claude.com/docs/en/sandboxing#what-runs-outside-the-sandbox).
 
 ## Отказы и диагностика
 
@@ -69,7 +69,7 @@ An explicitly selected hardened route requires evidence for its configured OS, n
 ## Внешние сведения и статус
 
 - Токены GitHub App имеют часовой срок и ограничиваются repositories/permissions, если эти параметры заданы в API ([GitHub Docs](https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/generating-an-installation-access-token-for-a-github-app)); локальный GitHub login не имеет этих же ограничений от Swarm.
-- Сетевое ограничение check runner вне Linux и нативный Windows credential mask не подтверждены. Запуск Swarm на macOS остаётся unsupported до отдельной квалификации.
+- Сетевое ограничение check runner вне Linux не подтверждено. Запуск Swarm на macOS остаётся unsupported до отдельной квалификации.
 
 ## Приёмка
 

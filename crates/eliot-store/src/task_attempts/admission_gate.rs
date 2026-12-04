@@ -392,7 +392,7 @@ impl Store {
         if workflow.gate.claim != "owner"
             || !gate_current_on(tx, &summary, rev, &gate)?
             || (request.reject.is_none()
-                && definitions::check_route_qualification(tx, &gate.qualification)?
+                && definitions::check_task_route_qualification(tx, &gate.qualification)?
                     != RouteQualificationStatus::Qualified)
         {
             return Err(Error::new(
@@ -1092,7 +1092,7 @@ pub(super) fn qualified_binding_matches(
         && target.process_profile_id == route.process_profile_id
         && target.process_profile_rev.as_deref() == Some(route.process_profile_rev.as_str())
         && qualification.version.as_deref() == Some(route.verified_version.as_str())
-        && definitions::check_route_qualification(conn, qualification)?
+        && definitions::check_task_route_qualification(conn, qualification)?
             == RouteQualificationStatus::Qualified)
 }
 
