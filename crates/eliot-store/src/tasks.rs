@@ -323,6 +323,8 @@ struct ControlRecord {
     dependency_gate: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     submission: Option<ControlSubmission>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    adoption_claim: Option<crate::TaskClaimInput>,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -1410,6 +1412,14 @@ impl Store {
                 LAUNCH_TASK_CREATE_METHOD => self
                     .admit_launch_task(decode_control_payload(&record)?, policy, secrets, record.at)
                     .map(|_| ()),
+                "task.adopt" => self.restore_external_task_adoption(
+                    &decode_control_payload(&record)?,
+                    record.adoption_claim.as_ref().ok_or_else(|| {
+                        control_error("Task adoption frame has no original claim evidence")
+                    })?,
+                    secrets,
+                    record.at,
+                ),
                 "task.edit" => self
                     .edit_task_with_dependency_gate(
                         "owner",
@@ -1860,6 +1870,7 @@ fn decode_control(raw: &str) -> Result<ControlRecord> {
         || record.after < record.before
         || record.payload.get("id").and_then(Value::as_str) != Some(&record.id)
         || canonical::digest(&record.payload)? != record.digest
+        || (record.method == "task.adopt") != record.adoption_claim.is_some()
         || record.submission.as_ref().is_some_and(|submission| {
             record.before == 0
                 || submission.data.get("method").and_then(Value::as_str)
@@ -1903,7 +1914,20 @@ pub(super) fn task_control_context(
     if principal != "owner" {
         return Ok(None);
     }
-    let context: Option<String> = if matches!(method, "task.create" | LAUNCH_TASK_CREATE_METHOD) {
+    let context: Option<String> = if method == "task.adopt" {
+        let project_id = payload["definition"]["project_id"]
+            .as_str()
+            .ok_or_else(|| control_error("Task adoption has no Project id"))?;
+        let project = super::projects::project_registration_tx(tx, project_id)?
+            .ok_or_else(|| Error::new(ErrorCode::NotFound, "Task Project is not registered"))?;
+        Some(encode_json(&(
+            accepted_task_workflow(tx)?,
+            project.id,
+            project.revision,
+            project.checkout,
+            project.repo_common_dir,
+        ))?)
+    } else if matches!(method, "task.create" | LAUNCH_TASK_CREATE_METHOD) {
         db!(tx
             .query_row(
                 "SELECT json_array(revision,definition) FROM accepted_definitions
@@ -1987,6 +2011,17 @@ pub(super) fn record_task_control_tx(
         })
         .transpose()?
         .filter(|entry| !secrets.contains_native_value(&entry.data));
+    let adoption_claim = (method == "task.adopt")
+        .then(|| Store::adoption_control_claim_on(tx, &id))
+        .transpose()?;
+    if let Some(claim) = &adoption_claim
+        && secrets.contains_native_value(&admission_response(claim)?)
+    {
+        return Err(Error::new(
+            ErrorCode::SecretInPayload,
+            "Task adoption claim contains a credential",
+        ));
+    }
     let record = ControlRecord {
         version: 1,
         seq: previous_seq
@@ -2008,6 +2043,7 @@ pub(super) fn record_task_control_tx(
                 .iter()
                 .any(|event| event.kind == "task.dependency_proposed"),
         submission,
+        adoption_claim,
     };
     let raw = encode_json(&record)?;
     if raw.len() > MAX_CONTROL_RECORD {

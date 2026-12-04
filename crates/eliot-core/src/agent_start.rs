@@ -20,6 +20,8 @@ pub struct TaskAttemptStartParams {
     pub task_data_scope: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub native_session: Option<TaskNativeSession>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub external_adoption: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task_hook_surface: Option<crate::api::definitions::TaskHookSurface>,
 }
@@ -42,6 +44,7 @@ impl TaskAttemptStartParams {
                 .native_session
                 .as_ref()
                 .is_some_and(|session| session.validate().is_err())
+            || (self.external_adoption && self.native_session.is_none())
         {
             return Err(crate::Error::new(
                 crate::ErrorCode::Invalid,
@@ -68,7 +71,7 @@ impl From<&crate::api::LimitsDefinition> for RuntimeDeadlines {
 }
 
 /// Exact native session binding retained before Task's first business turn.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, schemars::JsonSchema, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TaskNativeSession {
     pub native_scope: String,
