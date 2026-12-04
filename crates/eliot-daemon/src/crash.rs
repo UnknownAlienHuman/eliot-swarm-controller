@@ -31,6 +31,7 @@ use eliot_core::{
 use eliot_plugin::sync::LockExt;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock, TryLockError};
@@ -342,16 +343,22 @@ fn install_panic_hook_for(code: &'static str) {
             // The owned stderr pipe is the plugin's only crash channel.
             match PLUGIN_CRASH_NONCE.get() {
                 Some(nonce) => {
-                    eprintln!("{PLUGIN_CRASH_LINE} {nonce} {} {line}", std::process::id())
+                    let _ = writeln!(
+                        std::io::stderr().lock(),
+                        "{PLUGIN_CRASH_LINE} {nonce} {} {line}",
+                        std::process::id()
+                    );
                 }
-                None => eprintln!("{PLUGIN_CRASH_LINE} {line}"),
+                None => {
+                    let _ = writeln!(std::io::stderr().lock(), "{PLUGIN_CRASH_LINE} {line}");
+                }
             }
             return;
         }
         if let Some(dir) = CRASH_DIR.get() {
             write_marker(dir, &marker);
         }
-        eprintln!("{PLUGIN_CRASH_LINE} {line}");
+        let _ = writeln!(std::io::stderr().lock(), "{PLUGIN_CRASH_LINE} {line}");
     }));
 }
 
