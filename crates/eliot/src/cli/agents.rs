@@ -1464,7 +1464,7 @@ pub(crate) async fn swarm_digest(
     if to.trim().is_empty() {
         return Err(Failure::new(2, "swarm digest requires --to AGENT"));
     }
-    if ids.is_empty() || ids.len() > MAX_SWARM_WAIT_TARGETS {
+    if ids.len() > MAX_SWARM_WAIT_TARGETS {
         return Err(Failure::new(
             2,
             "swarm digest requires 1..=256 captured ids",
