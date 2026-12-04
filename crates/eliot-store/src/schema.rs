@@ -3730,13 +3730,18 @@ impl Store {
             )?;
         }
         if current < EXTERNAL_CALL_ID_RETENTION_VERSION {
+            let has_legacy_history = i64::from(current > 0);
             self.migrate_sql(
-                "CREATE TABLE external_call_id_policy (
+                &format!(
+                    "CREATE TABLE external_call_id_policy (
                      singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
                      expired_through_ms INTEGER NOT NULL
                  );
                  INSERT INTO external_call_id_policy(singleton, expired_through_ms)
-                 VALUES (1, CAST((julianday('now') - 2440587.5) * 86400000 AS INTEGER) - 86400001);",
+                 VALUES (1, CASE WHEN {has_legacy_history} = 1
+                            THEN CAST(unixepoch('subsec') * 1000 AS INTEGER) - {RETRY_WINDOW_MS}
+                            ELSE 0 END);"
+                ),
                 Some(EXTERNAL_CALL_ID_RETENTION_VERSION),
             )?;
         }
