@@ -485,12 +485,12 @@ fn task_turn_cost(
     if input < 0 || output < 0 {
         return Ok(None);
     }
-    let price: Option<String> = db!(conn.query_row(
-        "SELECT json_extract(entry.value,'$.price') FROM accepted_definitions d,json_each(d.definition,'$.route') entry
-         WHERE d.kind='routes' AND d.revision=?1 AND json_extract(entry.value,'$.id')=?2",
-        params![route.routes_rev,route.route_id], |row| row.get(0),
-    ).optional());
-    let Some(price) = price.and_then(|price| serde_json::from_str::<[f64; 2]>(&price).ok()) else {
+    let price = match definitions::route_at_binding(conn, route) {
+        Ok(route) => route.and_then(|route| serde_json::from_value::<[f64; 2]>(route.price).ok()),
+        Err(error) if definitions::is_definition_decode_failure(&error) => None,
+        Err(error) => return Err(error),
+    };
+    let Some(price) = price else {
         return Ok(None);
     };
     let cost = (input as f64 / 1_000_000.0) * price[0] + (output as f64 / 1_000_000.0) * price[1];
@@ -3897,7 +3897,7 @@ pub(super) mod runtime {
         pub fn rearm_task_planned_claims_on_boot(&mut self, now: i64) -> Result<usize> {
             self.task_write(|tx| {
             let attempts = tx.prepare_cached(
-                "SELECT a.task_id,a.gen,a.attempt_id,w.definition FROM task_attempts a
+                "SELECT a.task_id,a.gen,a.attempt_id,t.workflow_rev FROM task_attempts a
                  JOIN tasks t ON t.id=a.task_id AND t.current_attempt_id=a.attempt_id
                  JOIN accepted_definitions w ON w.kind='workflow' AND w.revision=t.workflow_rev
                  JOIN task_attempt_custody c ON c.attempt_id=a.attempt_id
@@ -3907,10 +3907,16 @@ pub(super) mod runtime {
                    AND EXISTS(SELECT 1 FROM task_runtime_intents i WHERE i.attempt_id=a.attempt_id AND i.kind='start' AND i.state='planned')
                    AND NOT EXISTS(SELECT 1 FROM task_runtime_intents i WHERE i.attempt_id=a.attempt_id AND i.kind='start' AND i.state!='planned')"
             ).map_err(sql_error!())?.query_map([now], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?, row.get::<_, String>(2)?, row.get::<_, String>(3)?))
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?, row.get::<_, String>(2)?, row.get::<_, i64>(3)?))
             }).map_err(sql_error!())?.collect::<rusqlite::Result<Vec<_>>>().map_err(sql_error!())?;
-            for (task, generation, attempt, workflow) in &attempts {
-                let workflow: core::api::WorkflowDefinition = decode_runtime_json(workflow)?;
+            let mut rearmed = 0;
+            for (task, generation, attempt, workflow_rev) in &attempts {
+                let workflow = match definitions::workflow_at_revision(tx, *workflow_rev) {
+                    Ok(Some(workflow)) => workflow,
+                    Ok(None) => continue,
+                    Err(error) if definitions::is_definition_decode_failure(&error) => continue,
+                    Err(error) => return Err(error),
+                };
                 let ttl = i64::try_from(workflow.limits.claim_ttl_min).map_err(|_| {
                     Error::new(ErrorCode::SourceIntegrity, "Task claim TTL exceeds Store range")
                 })?.saturating_mul(60_000);
@@ -3922,8 +3928,9 @@ pub(super) mod runtime {
                     "UPDATE task_attempt_custody SET claim_deadline_rearmed=1,updated_at=?4 WHERE task_id=?1 AND gen=?2 AND attempt_id=?3",
                     params![task, generation, attempt, now],
                 ).map_err(sql_error!())?;
+                rearmed += 1;
             }
-            Ok(attempts.len())
+            Ok(rearmed)
         })
         }
 
@@ -7693,12 +7700,11 @@ impl Store {
             }
             blockers.sort_by(|left,right| (left.reason as u8,&left.blocking_ids).cmp(&(right.reason as u8,&right.blocking_ids)));
             blockers.dedup_by(|left,right| left.reason==right.reason && left.blocking_ids==right.blocking_ids);
-            let workflow_row: Option<(i64,String)> = tx.query_row(
-                "SELECT revision,definition FROM accepted_definitions WHERE kind='workflow' ORDER BY revision DESC LIMIT 1",[],
-                |row|Ok((row.get(0)?,row.get(1)?))
-            ).optional().map_err(sql_error!())?;
-            let workflow_rev=workflow_row.as_ref().map(|(rev,_)|*rev);
-            let workflow = workflow_row.as_ref().and_then(|(_,raw)|serde_json::from_str::<eliot_core::api::WorkflowDefinition>(raw).ok());
+            let (workflow_rev, workflow) = match definitions::workflow_head(tx) {
+                Ok((rev, workflow)) => (Some(rev), workflow),
+                Err(error) if definitions::is_definition_decode_failure(&error) => (None, None),
+                Err(error) => return Err(error),
+            };
             if workflow.is_none() {
                 push_blocker(&mut blockers,ClaimBlockerReason::Definition,vec![input.task_id.clone()],
                     "Accepted workflow policy is unavailable",None);
@@ -7987,19 +7993,7 @@ enum TaskManagerAuthority {
 }
 
 fn manager_workflow_on(conn: &Connection) -> Result<(i64, WorkflowDefinition)> {
-    let (revision, raw): (i64, String) = db!(conn.query_row(
-        "SELECT revision,definition FROM accepted_definitions WHERE kind='workflow'
-         ORDER BY revision DESC LIMIT 1",
-        [],
-        |row| Ok((row.get(0)?, row.get(1)?)),
-    ));
-    let workflow = serde_json::from_str(&raw).map_err(|_| {
-        Error::new(
-            ErrorCode::SourceIntegrity,
-            "Accepted manager workflow is invalid",
-        )
-    })?;
-    Ok((revision, workflow))
+    tasks::budget_workflow(conn)
 }
 
 fn task_manager_authority_on(
