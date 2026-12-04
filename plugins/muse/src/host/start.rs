@@ -48,6 +48,7 @@ pub(super) struct PreparedStart {
 pub(super) fn prepare_profile(
     params: &AgentStartParams,
     initialized: &Initialized,
+    uses_task_source: bool,
 ) -> Result<PreparedStart> {
     if params.initial.is_some() {
         return Err(Error::new(
@@ -74,11 +75,13 @@ pub(super) fn prepare_profile(
             }
             error
         })?;
-    validate_source_plan(
-        "Muse",
-        &["session", "turn", "message", "tool", "request"],
-        params.source_plan.as_ref(),
-    )?;
+    if !uses_task_source {
+        validate_source_plan(
+            "Muse",
+            &["session", "turn", "message", "tool", "request"],
+            params.source_plan.as_ref(),
+        )?;
+    }
     let frozen_profile = params.profile.as_ref().ok_or_else(|| {
         Error::new(
             ErrorCode::ProfileError,

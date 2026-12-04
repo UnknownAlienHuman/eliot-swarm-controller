@@ -698,10 +698,10 @@ impl MusePlugin {
             )
             .await?;
         if result["state"] != "ready" {
-            return Err(Error::new(
-                ErrorCode::NativeReadback,
-                "Muse Task start did not prove a ready native session",
-            ));
+            let reason = result["reason"]
+                .as_str()
+                .unwrap_or("Muse Task start did not prove a ready native session");
+            return Err(Error::new(ErrorCode::NativeReadback, reason));
         }
         let native =
             json!({"native_scope": result["native_scope"], "native_ref": result["native_ref"]});
@@ -764,7 +764,7 @@ impl MusePlugin {
             .initialized
             .as_ref()
             .ok_or_else(|| not_initialized("Muse"))?;
-        start::prepare_profile(&params, initialized)?;
+        start::prepare_profile(&params, initialized, false)?;
         Ok(serde_json::json!({"validated": true}))
     }
 
@@ -898,7 +898,7 @@ impl MusePlugin {
             launch,
             mut secrets,
             model_hold_settings_path,
-        } = match start::prepare_profile(&params, initialized) {
+        } = match start::prepare_profile(&params, initialized, task.is_some()) {
             Ok(prepared) => prepared,
             Err(error) => {
                 return self.fail_start_preparation(&params, "prepare", error, None);
