@@ -336,6 +336,7 @@ pub struct ProfileEnvironment {
 pub struct FrozenStoreEnvironment {
     pub display_name: &'static str,
     pub selectors: &'static [&'static str],
+    pub state_selector: &'static str,
     pub account_identity_keys: &'static [(&'static str, &'static str)],
     pub private_directory: &'static str,
     pub guard_file: &'static str,

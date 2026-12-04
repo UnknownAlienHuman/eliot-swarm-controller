@@ -3760,23 +3760,16 @@ consistent SQLite snapshot into an offline stand and prints its directory.
 `status` and `ls` read the copied Store without a daemon. Launches, mutation,
 and daemon startup are rejected against this directory.
 
-The stand daemon fixes its Codex home at startup and creates `<stand>/codex-home`
-on first use. Stand Codex profiles use it for `CODEX_HOME` and
-`CODEX_SQLITE_HOME`, including native metadata readers. Stand custody overrides
-explicitly admitted home selectors so profiles can be imported without retaining
-access to the owner's native store. Windows process arguments and environment use
-ordinary paths, while store checks compare canonical paths. A linked home or config,
-or a retained binding to a different native store, refuses before starting a
-workspace setup command or app-server. Agents frozen without a stand home
-require a fresh launch. Stand setup copies no Codex configuration or credential
-files. Owner `agent.discover` and observe-only attachment and history read the
-verified private store. Model discovery, controlled launch and native archive
-use the verified store. The native CLI decides which providers can serve the
-request in that environment. An adopted Responses proxy, such as
-[OpenCodex](../harnesses/opencodex.md), can authenticate through its own
-credentials or an explicitly admitted client-key environment variable.
-The stand removes the private Codex files with its root after daemon exit.
-Ordinary daemons continue using their configured Codex home and authentication.
+The stand creates `<stand>/codex-home` on first use and pins the effective
+`CODEX_SQLITE_HOME` to this directory for
+launch, resume and native metadata reads. Direct profiles keep the Owner's
+`CODEX_HOME`, including the CLI default when unset. Adopted Responses proxy
+profiles also use the private `CODEX_HOME`. Windows process arguments use
+ordinary paths and store checks verify the bound roots before workspace setup
+or app-server startup. Retained sessions keep their original Codex home and
+SQLite binding. Codex v0.174.0 writes native rollouts under `CODEX_HOME/sessions`.
+In direct mode that path belongs to the Owner. Cleanup removes the stand's
+SQLite files and other stand-owned files after daemon exit.
 See [Codex project trust](../harnesses/codex.md#project-trust-on-private-stands).
 
 When run inside a managed Agent session with inherited credentials, omitting

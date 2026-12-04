@@ -346,15 +346,20 @@ pub(crate) fn verify_stand_native_route(
                     .is_ok_and(|path| crate::operator::data_dirs_match(&path, &home))
         })
     };
+    let adopted_proxy = profile["route_binding"].is_object();
     if profile["stand_native_store"] == true
         && native.selectors.iter().all(|&name| {
-            environment
-                .and_then(|env| env.get(name))
-                .is_some_and(matches_home)
+            let selected = environment.and_then(|env| env.get(name));
+            if adopted_proxy || name == native.state_selector {
+                selected.is_some_and(matches_home)
+            } else {
+                // Direct login uses the Owner's native home, including the CLI default.
+                selected.and_then(Value::as_str) == profile["pass_env_values"][name].as_str()
+            }
         })
-        && profile
-            .get("native_store_binding")
-            .is_none_or(|binding| matches_home(&binding["home"]) && matches_home(&binding["root"]))
+        && profile.get("native_store_binding").is_none_or(|binding| {
+            matches_home(&binding["root"]) && (!adopted_proxy || matches_home(&binding["home"]))
+        })
     {
         return Ok(());
     }
@@ -386,6 +391,7 @@ pub(crate) fn capture_native_store_inputs(
         None
     };
 
+    let adopted_proxy = profile["route_binding"].is_object();
     let names = profile["pass_env"].as_array_mut().ok_or_else(|| {
         core::Error::new(
             ErrorCode::Invalid,
@@ -415,9 +421,10 @@ pub(crate) fn capture_native_store_inputs(
         let selected = home
             .as_ref()
             .filter(|_| {
-                capabilities
-                    .frozen_store_environment
-                    .is_some_and(|native| native.selectors.contains(&selector))
+                capabilities.frozen_store_environment.is_some_and(|native| {
+                    native.selectors.contains(&selector)
+                        && (adopted_proxy || selector == native.state_selector)
+                })
             })
             .map(|path| core::display_path(&path.to_string_lossy()).into())
             .or_else(|| admitted_selector(names, selector).and_then(std::env::var_os));

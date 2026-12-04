@@ -2712,11 +2712,12 @@ fn qualification_credential_selector(
     let mut environment = serde_json::Map::new();
     if let Some(native) = capabilities.frozen_store_environment {
         for &selector in native.selectors {
-            let value = if let Some(root) = stand_home {
-                Some(root.join(native.private_directory).into_os_string())
-            } else {
-                std::env::var_os(selector)
-            };
+            let value = stand_home
+                .filter(|_| {
+                    profile["route_binding"].is_object() || selector == native.state_selector
+                })
+                .map(|root| root.join(native.private_directory).into_os_string())
+                .or_else(|| std::env::var_os(selector));
             if let Some(value) = value.and_then(|value| value.into_string().ok()) {
                 environment.insert(selector.to_owned(), Value::String(value));
             }

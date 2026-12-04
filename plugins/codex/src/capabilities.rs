@@ -205,13 +205,14 @@ pub fn declaration() -> HarnessCapabilities {
         frozen_store_environment: Some(eliot_core::api::harness::FrozenStoreEnvironment {
             display_name: "Codex",
             selectors: CODEX_PROXY_SELECTOR_ENV_NAMES,
+            state_selector: "CODEX_SQLITE_HOME",
             account_identity_keys: &[
                 ("codex_home", "CODEX_HOME"),
                 ("codex_sqlite_home", "CODEX_SQLITE_HOME"),
             ],
             private_directory: "codex-home",
             guard_file: "config.toml",
-            binding_refusal: "Codex on a private stand requires its stand-owned home and SQLite root; launch a fresh Agent if the retained store is outside the stand",
+            binding_refusal: "Codex on a private stand requires its stand-owned SQLite root and original home selection; launch a fresh Agent if the retained binding differs",
         }),
         native_discovery: true,
         resume_previous_turn: true,
