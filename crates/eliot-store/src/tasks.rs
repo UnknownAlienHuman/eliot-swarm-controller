@@ -3380,11 +3380,13 @@ fn budget_integrity() -> Error {
 }
 
 pub(super) fn budget_workflow(conn: &Connection) -> Result<(i64, WorkflowDefinition)> {
-    let (rev, raw): (i64, String) = db!(conn.query_row(
-        "SELECT revision,definition FROM accepted_definitions WHERE kind='workflow' ORDER BY revision DESC LIMIT 1",
-        [], |row| Ok((row.get(0)?, row.get(1)?)),
-    ));
-    Ok((rev, decode(&raw)?))
+    let (rev, workflow) = super::definitions::workflow_head(conn)?;
+    workflow.map(|workflow| (rev, workflow)).ok_or_else(|| {
+        Error::new(
+            ErrorCode::BadState,
+            "no accepted workflow; Owner can use workflow.edit",
+        )
+    })
 }
 
 pub(super) fn budget_balance(
@@ -3891,16 +3893,8 @@ pub(super) fn task_aggregate_review_on(
                 "Aggregate plan author route binding is invalid",
             )
         })?;
-    let author_family: Option<String> = db!(conn
-        .query_row(
-            "SELECT json_extract(r.value,'$.family')
-             FROM accepted_definitions d,json_each(d.definition,'$.route') r
-             WHERE d.kind='routes' AND d.revision=?1 AND json_extract(r.value,'$.id')=?2",
-            params![author_route.routes_rev, author_route.route_id],
-            |row| row.get(0),
-        )
-        .optional())
-    .flatten();
+    let author_family =
+        super::definitions::route_at_binding(conn, &author_route)?.map(|route| route.family);
     let candidate = TaskAggregateReview {
         task_id: task_id.to_owned(),
         rev,
