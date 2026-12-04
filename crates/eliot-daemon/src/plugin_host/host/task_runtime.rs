@@ -1677,13 +1677,30 @@ impl PluginHost {
             }
         };
         let target = target.ok_or_else(|| missing.clone())?;
-        let outcome = self.task_turn_evidence(&target).await?.ok_or(missing)?;
+        let outcome = match self.task_turn_evidence(&target).await {
+            Ok(outcome) => outcome,
+            Err(error)
+                if matches!(
+                    error.code,
+                    ErrorCode::Unavailable
+                        | ErrorCode::Timeout
+                        | ErrorCode::Cancelled
+                        | ErrorCode::Unsupported
+                ) =>
+            {
+                None
+            }
+            Err(error) => return Err(error),
+        };
+        if outcome.is_none() && runtime.is_none() {
+            return Err(missing);
+        }
         if let Some(event) = self
             .state
             .store
             .lock()
             .await
-            .record_task_terminal_readback(scope, exited, &target, outcome, now_ms())?
+            .record_task_terminal_after_exit(scope, exited, &target, outcome, now_ms())?
         {
             self.state.bus.publish(&[event]);
         }

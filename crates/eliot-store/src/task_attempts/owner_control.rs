@@ -274,9 +274,12 @@ fn resume_tx(
         );
     }
     if task_infra_custody_open_on(tx, task)? {
+        let blocker = task_infra_custody_blocker(tx, task)?;
         return Err(Error::new(
             ErrorCode::Busy,
-            "Task stop custody is unresolved. Swarm will keep checking it. Read the Task before retrying resume with the same id.",
+            format!(
+                "Task stop custody is unresolved ({blocker}). Swarm will keep checking it; retry resume with the same id after it settles."
+            ),
         ));
     }
 
@@ -401,6 +404,36 @@ fn resume_tx(
         false,
         events,
     )
+}
+
+fn task_infra_custody_blocker(tx: &Transaction<'_>, task: &str) -> Result<String> {
+    let blocker: Option<(String, Option<String>, Option<String>, Option<String>, String)> = db!(
+        tx.query_row(
+            "SELECT a.attempt_id,i.op_id,i.kind,i.state,a.status
+             FROM tasks t JOIN task_attempts a ON a.attempt_id=t.current_attempt_id AND a.task_id=t.id
+             LEFT JOIN task_runtime_intents i ON i.attempt_id=a.attempt_id
+               AND (i.state IN ('sending','unknown') OR (i.kind='stop' AND i.state='planned'))
+             WHERE t.id=?1
+             ORDER BY CASE WHEN i.op_id IS NOT NULL THEN 0 ELSE 1 END,
+                      i.created_at DESC,i.op_id DESC LIMIT 1",
+            [task],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+        )
+        .optional()
+    );
+    let Some((attempt, op_id, kind, state, attempt_state)) = blocker else {
+        return Ok("current Attempt custody evidence is incomplete".into());
+    };
+    if let Some(op_id) = op_id {
+        return Ok(format!(
+            "Attempt {attempt}, runtime operation {op_id} ({} {})",
+            kind.as_deref().unwrap_or("unknown kind"),
+            state.as_deref().unwrap_or("unknown state")
+        ));
+    }
+    Ok(format!(
+        "Attempt {attempt} (status {attempt_state}) has open custody without an unsettled runtime operation"
+    ))
 }
 
 fn outcome(
