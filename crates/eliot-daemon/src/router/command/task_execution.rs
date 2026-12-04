@@ -715,6 +715,28 @@ impl Router {
         if intent.attempt.route_binding.harness == cloud::HARNESS {
             return Ok(());
         }
+        if intent.is_unbound_restored_adoption_start() {
+            if crate::update_backup::restored_task_start_has_journal(
+                &self.inner.data_root,
+                &intent.scope,
+            )? {
+                return Err(Error::new(
+                    ErrorCode::ProcessCustodyUnproven,
+                    "Restored adoption has Runtime journal evidence without its original custody. Restore the matching Store backup or WAL.",
+                ));
+            }
+            let mut store = self.inner.store.lock().await;
+            let change = store.settle_task_launch_refused(
+                &intent.scope,
+                TaskLaunchRefusal::RestoredAdoption,
+                None,
+                NativeWorkEvidence::ConfirmedAbsent,
+                &operation_id(),
+                now_ms(),
+            )?;
+            self.publish_locked(&change.events);
+            return Ok(());
+        }
         #[cfg(not(any(windows, target_os = "linux")))]
         let _ = adopt;
         let mut readback_scope = None;
@@ -1271,7 +1293,9 @@ impl Router {
         TaskStartInputError,
     > {
         let resume_session = match (&intent.native_scope, &intent.native_ref) {
-            (None, None) => intent.external_adoption.clone(),
+            (None, None) if !intent.adopted_attempt || intent.external_adoption.is_some() => {
+                intent.external_adoption.clone()
+            }
             (Some(native_scope), Some(native_ref)) => {
                 let session = TaskNativeSession {
                     native_scope: native_scope.clone(),
@@ -1291,7 +1315,7 @@ impl Router {
         let task_md = self.task_card_for_intent(intent).await?;
         let (project, route) = {
             let store = self.inner.store.lock().await;
-            if intent.external_adoption.is_some() {
+            if intent.adopted_attempt {
                 store.require_task_adoption_project(&intent.scope)?;
             }
             let project = store
@@ -1921,6 +1945,8 @@ impl Router {
             initial_input,
             resume_session,
             external_adoption: intent.external_adoption.is_some(),
+            retained_adopted_workspace: intent.adopted_attempt
+                && intent.external_adoption.is_none(),
         })
     }
 
@@ -1949,13 +1975,16 @@ impl Router {
         let auth_process_exit = auth_exit
             .as_ref()
             .map(|(identity, observed_at_ms, _)| (identity, *observed_at_ms));
-        let refusal = if auth_process_exit.is_some() {
-            TaskLaunchRefusal::Provider(ProviderRestrictionKind::Auth)
-        } else if let Some(kind) = task_provider_launch_failure(error) {
-            TaskLaunchRefusal::Provider(kind)
-        } else {
-            refusal
-        };
+        let refusal =
+            if error.failure_where.as_deref() == Some(eliot_store::TASK_ADOPTION_PROJECT_DRIFT) {
+                TaskLaunchRefusal::AdoptionProject
+            } else if auth_process_exit.is_some() {
+                TaskLaunchRefusal::Provider(ProviderRestrictionKind::Auth)
+            } else if let Some(kind) = task_provider_launch_failure(error) {
+                TaskLaunchRefusal::Provider(kind)
+            } else {
+                refusal
+            };
         let mut store = self.inner.store.lock().await;
         let change = store.settle_task_launch_refused(
             scope,

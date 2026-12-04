@@ -49,6 +49,7 @@ pub(crate) struct TaskAttemptRuntime {
     /// Required to resume a previously recorded native session; never inferred.
     pub resume_session: Option<TaskNativeSession>,
     pub external_adoption: bool,
+    pub retained_adopted_workspace: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -991,6 +992,7 @@ impl PluginHost {
             task_hook_surface: request.qualification.task_hook_surface(),
             task_hook_config: request.qualification.task_hook_config,
             external_adoption: request.external_adoption,
+            retained_adopted_workspace: request.retained_adopted_workspace,
         };
         let native = self
             .retained_task_plugin(&request.scope)?
@@ -1033,7 +1035,9 @@ impl PluginHost {
             },
         };
         native_session.validate()?;
-        if request.external_adoption && request.resume_session.as_ref() != Some(&native_session) {
+        if (request.external_adoption || request.retained_adopted_workspace)
+            && request.resume_session.as_ref() != Some(&native_session)
+        {
             return Err(Error::new(
                 ErrorCode::SourceIntegrity,
                 "Task adoption returned a different native session",

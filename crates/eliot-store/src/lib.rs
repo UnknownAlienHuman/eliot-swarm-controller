@@ -448,13 +448,14 @@ pub(crate) mod task_attempts;
 mod task_integration;
 mod tasks;
 pub use task_attempts::{
-    RemoteProviderStateClass, TaskAnalysisAdmission, TaskAnalysisRoute, TaskClaimBlockerTransition,
-    TaskClaimCandidate, TaskClaimInput, TaskClaimOutcome, TaskCorrectionReadback,
-    TaskDetectorSteer, TaskDispatchState, TaskInfraProbe, TaskIntegrationRework, TaskIntentKind,
-    TaskIntentWork, TaskLaunchRefusal, TaskRemoteImportBinding, TaskRemoteRuntime,
-    TaskRuntimeIntent, TaskStopCallback, TaskStopDecision, TaskStopProof, TaskTerminalReadback,
-    TaskTurnAdmission, TaskTurnCapture, TaskWip, TaskWorkspaceCustody, TaskWorkspaceCustodyRow,
-    TaskWorkspaceHandoff, verdict_assignment_unavailable,
+    RemoteProviderStateClass, TASK_ADOPTION_PROJECT_DRIFT, TaskAnalysisAdmission,
+    TaskAnalysisRoute, TaskClaimBlockerTransition, TaskClaimCandidate, TaskClaimInput,
+    TaskClaimOutcome, TaskCorrectionReadback, TaskDetectorSteer, TaskDispatchState, TaskInfraProbe,
+    TaskIntegrationRework, TaskIntentKind, TaskIntentWork, TaskLaunchRefusal,
+    TaskRemoteImportBinding, TaskRemoteRuntime, TaskRuntimeIntent, TaskStopCallback,
+    TaskStopDecision, TaskStopProof, TaskTerminalReadback, TaskTurnAdmission, TaskTurnCapture,
+    TaskWip, TaskWorkspaceCustody, TaskWorkspaceCustodyRow, TaskWorkspaceHandoff,
+    verdict_assignment_unavailable,
 };
 pub use task_integration::{
     IntegrationOutcome, IntegrationPhase, IntegrationRebuildInput, TaskCleanupEffect,
