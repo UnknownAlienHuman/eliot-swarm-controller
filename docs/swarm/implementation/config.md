@@ -246,8 +246,9 @@ new daemon refuses cutover while it finds unresolved effects or active legacy
 automation configuration. Keep the legacy data and the previous executable
 available until the new configuration is accepted.
 
-Express scheduled Task creation as cron. Express event-driven Task creation and
-delivery to a fixed Agent as `on_event`, using supported equality filters.
+Use cron to schedule Task creation or delivery to a fixed Agent. Use `on_event`
+to admit either action on committed matching Events, with supported equality
+filters. Both use ordinary Task or mail admission.
 Move required check and review behavior to the accepted workflow and Project
 policy. Enter a folder's new cron schedule explicitly and keep its assignment
 key and required checks. Interval or one-shot timers, dynamic Rule actions
