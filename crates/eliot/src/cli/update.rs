@@ -590,7 +590,12 @@ async fn run_update(
         )
         .await);
     }
-    let startup_health = Box::pin(health::assess_update(&startup_path, previous_health)).await;
+    let startup_health = Box::pin(health::assess_update(
+        &startup_path,
+        previous_health,
+        &stopped,
+    ))
+    .await;
     let matching_refusal = startup_health.matching_refusal();
     let decision = match matching_refusal {
         Some(_) if startup_health.rollback_evidence_complete() => "rollback_requested",
@@ -740,6 +745,7 @@ struct StoppedAgent {
     turn: String,
     stop_id: String,
     resume_id: String,
+    stop_confirmed: bool,
 }
 
 struct StoreBackup<'a> {
@@ -1277,6 +1283,7 @@ async fn stop_active_turns(
                     turn,
                     stop_id: request.id.clone(),
                     resume_id,
+                    stop_confirmed: false,
                 },
                 request,
             )))
@@ -1307,8 +1314,11 @@ async fn stop_active_turns(
             _ => {}
         }
     }
-    let mut readbacks = stream::iter(&stopped[first..])
-        .map(|candidate| async move { read_update_stop(path, candidate, deadline, false).await })
+    let mut readbacks = stream::iter(&mut stopped[first..])
+        .map(|candidate| async move {
+            candidate.stop_confirmed = read_update_stop(path, candidate, deadline, false).await?;
+            Ok::<(), Failure>(())
+        })
         .buffer_unordered(UPDATE_READBACK_CONCURRENCY);
     while let Some(result) = readbacks.next().await {
         if let Err(error) = result {

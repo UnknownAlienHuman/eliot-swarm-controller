@@ -363,6 +363,16 @@ impl Journal {
         .await
     }
 
+    pub async fn proves_task_source(&self, binding: Binding, digest: [u8; 32]) -> Result<bool> {
+        self.access(move |state| {
+            Ok(state.binding == binding
+                && state.pending.values().any(|pending| {
+                    pending.digest == digest && matches!(&pending.batch, Batch::Task(_))
+                }))
+        })
+        .await
+    }
+
     pub async fn is_producer_source(&self, frame: u64) -> Result<bool> {
         self.access(move |state| {
             Ok(state

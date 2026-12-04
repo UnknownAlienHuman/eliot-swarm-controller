@@ -271,7 +271,7 @@ pub use switch::{
     SwitchRequest, SwitchResponse, SwitchWarning, SwitchWarningCode,
 };
 pub use usage::{
-    AgentUsageTurn, AttemptUsage, FirstCallInput, MAX_ASSIGNMENT_USAGE_PAGE,
+    AgentUsageTurn, AttemptUsage, AttemptUsageTotals, FirstCallInput, MAX_ASSIGNMENT_USAGE_PAGE,
     MAX_ATTEMPT_USAGE_TURNS, MAX_FIRST_CALL_TURNS, MAX_NATIVE_CHILD_TURN_MARKERS,
     MAX_USAGE_ATTEMPTS, MAX_USAGE_RECENT_TURNS, NativeChildTurnMarker, NativeChildUsageTurn,
     PROFILE_FIRST_CALL_WINDOW, ProfileFirstCallInput, ProfileNativeChildUsage,

@@ -360,6 +360,14 @@ impl Store {
         selected_for_task_on(&self.connection, task, project)
     }
 
+    pub fn select_initial_task_executor_route(
+        &self,
+        project: &str,
+    ) -> Result<Option<(i64, RouteDefinition)>> {
+        self.ensure_committed_reads()?;
+        selected_executor_route_on(&self.connection, project)
+    }
+
     pub fn select_task_executor_routes(
         &self,
         task: &str,
@@ -390,7 +398,13 @@ impl Store {
         if let Some((attempt, raw)) = prior {
             let binding = decode_runtime_json(&raw)?;
             if provider_holds::task_route_hold_on(&self.connection, &binding, None)?.is_some() {
-                return provider_fallback_routes_on(&self.connection, project, &attempt, "manager");
+                return Ok(provider_fallback_routes_on(
+                    &self.connection,
+                    project,
+                    &attempt,
+                    "manager",
+                )?
+                .candidates);
             }
         }
         Ok(
@@ -515,6 +529,12 @@ fn selected_routes_for_task_on(
             TaskGateState::Open | TaskGateState::Approved
         )
         && replacement.proposal == proposal
+        && replacement_current_on(
+            conn,
+            &task_summary(conn, task)?,
+            super::super::tasks::accepted_task_workflow(conn)?.0,
+            &replacement,
+        )?
         && let TaskGateSubject::ReplaceExecutor { route_binding, .. } = replacement.view.subject
     {
         let accepted = definitions::routes(conn)?;
@@ -531,7 +551,10 @@ fn selected_routes_for_task_on(
         }
         return Ok(vec![(route_binding.routes_rev, route)]);
     }
-    replacement_routes_for_proposal_on(conn, project, &proposal)
+    Ok(
+        provider_fallback_routes_on(conn, project, &proposal.prior_attempt_id, "executor")?
+            .candidates,
+    )
 }
 
 fn task_route_on_hold(conn: &Connection, route: &RouteDefinition) -> Result<bool> {
@@ -676,25 +699,10 @@ fn prior_executor_on(
     }))
 }
 
-fn replacement_route_on(
-    conn: &Connection,
-    project: &str,
-    proposal: &ReplacementProposal,
-) -> Result<Option<(i64, RouteDefinition)>> {
-    let ReplacementReason::Provider { .. } = &proposal.reason else {
-        return selected_executor_route_on(conn, project);
-    };
-    Ok(replacement_routes_for_proposal_on(conn, project, proposal)?
-        .into_iter()
-        .next())
-}
-
-fn replacement_routes_for_proposal_on(
-    conn: &Connection,
-    project: &str,
-    proposal: &ReplacementProposal,
-) -> Result<Vec<(i64, RouteDefinition)>> {
-    provider_fallback_routes_on(conn, project, &proposal.prior_attempt_id, "executor")
+#[derive(Default)]
+struct ProviderFallbackRoutes {
+    sources: Vec<RouteDefinition>,
+    candidates: Vec<(i64, RouteDefinition)>,
 }
 
 fn provider_fallback_routes_on(
@@ -702,13 +710,13 @@ fn provider_fallback_routes_on(
     project: &str,
     prior_attempt: &str,
     role: &str,
-) -> Result<Vec<(i64, RouteDefinition)>> {
+) -> Result<ProviderFallbackRoutes> {
     let accepted = definitions::routes(conn)?;
     let Some(routes) = accepted.definition else {
-        return Ok(Vec::new());
+        return Ok(ProviderFallbackRoutes::default());
     };
     let Some(project) = super::super::projects::project_registration_tx(conn, project)? else {
-        return Ok(Vec::new());
+        return Ok(ProviderFallbackRoutes::default());
     };
     let mut source_ids = Vec::new();
     let prior_attempts: Vec<(String, String)> = {
@@ -737,7 +745,7 @@ fn provider_fallback_routes_on(
             source_ids.push(route.route_id);
         }
     }
-    let mut candidates = Vec::new();
+    let mut fallback = ProviderFallbackRoutes::default();
     for source_id in source_ids {
         let Some(source) = routes.route.iter().find(|route| route.id == source_id) else {
             continue;
@@ -749,16 +757,20 @@ fn provider_fallback_routes_on(
             if !eligible_executor_route(route, &project.profiles)
                 || (role == "manager" && route.harness == "copilot")
                 || task_route_on_hold(conn, route)?
-                || candidates
+                || fallback
+                    .candidates
                     .iter()
-                    .any(|(_, current): &(i64, RouteDefinition)| current.id == route.id)
+                    .any(|(_, current)| current.id == route.id)
             {
                 continue;
             }
-            candidates.push((accepted.routes_rev, route.clone()));
+            fallback
+                .candidates
+                .push((accepted.routes_rev, route.clone()));
         }
+        fallback.sources.push(source.clone());
     }
-    Ok(candidates)
+    Ok(fallback)
 }
 
 fn eligible_executor_route(route: &RouteDefinition, profiles: &[String]) -> bool {
@@ -808,24 +820,7 @@ fn replacement_basis_on(
     let Some(route_basis) = route_basis_on(conn, &task.project_id, route, Some(proposal))? else {
         return Ok(None);
     };
-    let source = if matches!(proposal.reason, ReplacementReason::Provider { .. }) {
-        definitions::routes(conn)?.definition.and_then(|routes| {
-            routes
-                .route
-                .into_iter()
-                .find(|candidate| candidate.id == prior.route.route_id)
-        })
-    } else {
-        None
-    };
-    let basis = encode_json(&(
-        task.rev,
-        task.r#gen,
-        proposal,
-        prior.custody,
-        source,
-        route_basis,
-    ))?;
+    let basis = encode_json(&(task.rev, task.r#gen, proposal, prior.custody, route_basis))?;
     Ok(Some((
         core::task_revision_digest(basis.as_bytes()),
         prior.quarantined,
@@ -1109,7 +1104,7 @@ impl Store {
         if read_executor_gate_on(&self.connection, task)?.is_none()
             && (prior_executor_on(&self.connection, task, &proposal.prior_attempt_id)?.is_none()
                 || (!matches!(proposal.reason, ReplacementReason::Provider { .. })
-                    && replacement_route_on(&self.connection, &summary.project_id, &proposal)?
+                    && selected_executor_route_on(&self.connection, &summary.project_id)?
                         .is_none()))
         {
             return Ok(None);
@@ -1341,18 +1336,17 @@ fn route_basis_on(
     binding: &AcceptedRouteBinding,
     proposal: Option<&ReplacementProposal>,
 ) -> Result<Option<String>> {
-    let selected = match proposal {
-        Some(proposal) => {
-            let candidates = replacement_routes_for_proposal_on(conn, project, proposal)?;
-            let Some(route) = candidates
+    let (selected, provider_sources) = match proposal {
+        Some(proposal) if matches!(proposal.reason, ReplacementReason::Provider { .. }) => {
+            let fallback =
+                provider_fallback_routes_on(conn, project, &proposal.prior_attempt_id, "executor")?;
+            let selected = fallback
+                .candidates
                 .into_iter()
-                .find(|(_, route)| route.id == binding.route_id)
-            else {
-                return Ok(None);
-            };
-            Some(route)
+                .find(|(_, route)| route.id == binding.route_id);
+            (selected, Some(fallback.sources))
         }
-        None => selected_executor_route_on(conn, project)?,
+        _ => (selected_executor_route_on(conn, project)?, None),
     };
     let Some((_, route)) = selected else {
         return Ok(None);
@@ -1377,7 +1371,12 @@ fn route_basis_on(
         .filter_map(|id| routes.route.iter().find(|candidate| &candidate.id == id))
         .collect();
     let scope = binding.scope()?;
-    let basis = encode_json(&(&route, fallbacks, routes.account.get(&route.account), scope))?;
+    let route_policy = (&route, fallbacks, routes.account.get(&route.account), scope);
+    let basis = if let Some(sources) = provider_sources {
+        encode_json(&(route_policy, sources))?
+    } else {
+        encode_json(&route_policy)?
+    };
     Ok(Some(core::task_revision_digest(basis.as_bytes())))
 }
 

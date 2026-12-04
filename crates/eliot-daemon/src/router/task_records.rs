@@ -3,13 +3,13 @@ use super::*;
 use eliot_core::ErrorCode;
 use eliot_core::api::{
     BindingGetRequest, BindingGetResponse, BindingListRequest, BindingListResponse, SecretScanKey,
-    TaskCancelRequest, TaskControlResponse, TaskCreateRequest, TaskEditRequest,
-    TaskGateDecisionRequest, TaskGateGetRequest, TaskGateGetResponse, TaskGetRequest,
-    TaskGetResponse, TaskInfraFixedRequest, TaskInterruptRequest, TaskKind, TaskListRequest,
-    TaskListResponse, TaskManagerStartRequest, TaskManagerStartResponse, TaskMutationResponse,
-    TaskPlanRequest, TaskPlanResponse, TaskResult, TaskResumeRequest, TaskStatus, TaskSteerRequest,
-    TaskStopRequest, TaskTurnAction, TaskTurnControlGetRequest, TaskTurnControlReceipt,
-    TaskTurnControlState, task_plan_section,
+    TaskAdoptRequest, TaskAdoptResponse, TaskCancelRequest, TaskControlResponse, TaskCreateRequest,
+    TaskEditRequest, TaskGateDecisionRequest, TaskGateGetRequest, TaskGateGetResponse,
+    TaskGetRequest, TaskGetResponse, TaskInfraFixedRequest, TaskInterruptRequest, TaskKind,
+    TaskListRequest, TaskListResponse, TaskManagerStartRequest, TaskManagerStartResponse,
+    TaskMutationResponse, TaskPlanRequest, TaskPlanResponse, TaskResult, TaskResumeRequest,
+    TaskStatus, TaskSteerRequest, TaskStopRequest, TaskTurnAction, TaskTurnControlGetRequest,
+    TaskTurnControlReceipt, TaskTurnControlState, task_plan_section,
 };
 use eliot_store::{
     SecretScanOutcome, SecretScanWork, Store, TaskCheckStep, TaskCheckWork, TaskDoneObservation,
@@ -34,12 +34,14 @@ impl Router {
     ) -> Result<RpcReply<TaskMutationResponse>> {
         let request = params.decode()?;
         let policy = self.secret_policy_snapshot();
-        let mut store = self.inner.store.lock().await;
+        let mut store = self.inner.store.lock_owner_gate().await?;
         super::owner_inbox::check_binding(&store)?;
         self.flush_task_controls(&mut store)?;
-        let change =
-            store.decide_task_gate(&principal_name(principal), &request, &policy, now_ms())?;
+        let change = crate::rpc_latency::measure_admission(|| {
+            store.decide_task_gate(&principal_name(principal), &request, &policy, now_ms())
+        })?;
         self.flush_task_controls(&mut store)?;
+        crate::rpc_latency::record_owner_ack();
         self.publish_locked(&change.events);
         self.signal_launch_arbitration();
         task_reply(change.value)
@@ -96,6 +98,68 @@ impl Router {
         self.flush_task_controls(&mut store)?;
         crate::rpc_latency::record_owner_ack();
         self.publish_locked(&change.events);
+        task_reply(change.value)
+    }
+
+    pub(super) async fn task_adopt(
+        &self,
+        params: RpcParams<'_, TaskAdoptRequest>,
+        principal: &Principal,
+    ) -> Result<RpcReply<TaskAdoptResponse>> {
+        require_owner(principal)?;
+        let request = params.decode()?;
+        request.validate()?;
+        let principal = principal_name(principal);
+        let policy = self.secret_policy_snapshot();
+        let receipt = {
+            let mut store = self.inner.store.lock().await;
+            self.flush_task_controls(&mut store)?;
+            store.task_adoption_receipt(&principal, &request, &policy, now_ms())?
+        };
+        if let Some(receipt) = receipt {
+            return task_reply(receipt);
+        }
+        if self.inner.mode.load(Ordering::SeqCst) != MODE_OPEN {
+            return Err(Error::new(
+                ErrorCode::Unavailable,
+                "Daemon is shutting down",
+            ));
+        }
+        let scope_admission = self.task_scope_admission(&request.definition).await;
+        let (project, input) = match self.prepare_external_task_adoption(&request).await {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                let mut store = self.inner.store.lock().await;
+                self.flush_task_controls(&mut store)?;
+                let receipt =
+                    store.task_adoption_receipt(&principal, &request, &policy, now_ms())?;
+                return match receipt {
+                    Some(receipt) => task_reply(receipt),
+                    None => Err(error),
+                };
+            }
+        };
+        let mut store = self.inner.store.lock().await;
+        if self.inner.mode.load(Ordering::SeqCst) != MODE_OPEN {
+            return Err(Error::new(
+                ErrorCode::Unavailable,
+                "Daemon is shutting down",
+            ));
+        }
+        self.flush_task_controls(&mut store)?;
+        let change = store.adopt_external_task(
+            &principal,
+            &request,
+            &input,
+            &project,
+            scope_admission,
+            &policy,
+            now_ms(),
+        )?;
+        self.flush_task_controls(&mut store)?;
+        crate::rpc_latency::record_owner_ack();
+        self.publish_locked(&change.events);
+        self.signal_launch_arbitration();
         task_reply(change.value)
     }
 

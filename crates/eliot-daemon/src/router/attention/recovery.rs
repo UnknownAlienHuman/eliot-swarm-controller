@@ -261,6 +261,9 @@ fn readback(
         .or_else(|| turn["native_error"]["message"].as_str())
     {
         data["native_error"] = json!({"message": message});
+        if let Some(code) = turn["native_error"]["code"].as_str() {
+            data["native_error"]["code"] = json!(code);
+        }
     }
     Readback::Terminal(data)
 }

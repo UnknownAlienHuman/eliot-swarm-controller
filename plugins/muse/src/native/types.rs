@@ -399,6 +399,8 @@ pub(crate) struct NativeSessionCompactResult {
 pub struct NativeSessionResumeParams {
     pub command_id: String,
     pub session_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_roots: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

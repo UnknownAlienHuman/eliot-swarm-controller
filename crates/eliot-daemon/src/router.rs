@@ -1168,14 +1168,18 @@ impl Router {
         } else {
             None
         };
-        if let Some(process) = context.owner_process {
+        // var.set carries its audit in the var worker's group commit, so it
+        // crosses one queue instead of two. Attempts refused before the
+        // worker audit through the FIFO from the var.set handler.
+        if method != "var.set"
+            && let Some(process) = context.owner_process
+        {
             let mutation_id = params
                 .get("id")
                 .and_then(Value::as_str)
                 .filter(|id| ulid::Ulid::from_string(id).is_ok());
-            let batched = method == "var.set"
-                || (method == "command.submit"
-                    && params["verb"].as_str().is_some_and(is_user_event_verb));
+            let batched = method == "command.submit"
+                && params["verb"].as_str().is_some_and(is_user_event_verb);
             let result = if batched {
                 self.record_ready_owner_submission(method, mutation_id, process)
                     .await
@@ -1245,7 +1249,11 @@ impl Router {
         mutation_id: Option<&str>,
         process: &OwnerProcess,
     ) -> Result<()> {
-        let mut store = self.inner.store.lock().await;
+        let mut store = if method == "task.gate.decide" {
+            self.inner.store.lock_owner_gate().await?
+        } else {
+            self.inner.store.lock().await
+        };
         self.commit_owner_submission_locked(&mut store, method, mutation_id, process)
     }
 

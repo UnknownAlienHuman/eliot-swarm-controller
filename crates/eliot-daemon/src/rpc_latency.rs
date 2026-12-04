@@ -13,7 +13,7 @@ use std::{
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
-use tokio::sync::{Mutex as AsyncMutex, MutexGuard, TryLockError};
+use tokio::sync::{Mutex as AsyncMutex, MutexGuard, Semaphore, TryLockError};
 
 const WINDOW: Duration = Duration::from_secs(RPC_LATENCY_WINDOW_SECONDS);
 
@@ -25,6 +25,7 @@ tokio::task_local! {
 pub(crate) struct RequestTiming {
     ingress: Option<Instant>,
     pub(crate) wait: Duration,
+    last_acquire: Duration,
     pub(crate) admission: Option<StoreAdmissionTiming>,
 }
 
@@ -32,6 +33,7 @@ pub(crate) struct RequestTiming {
 pub(crate) struct StoreAdmissionTiming {
     ingress: Instant,
     writer_wait: Duration,
+    admission_writer_wait: Duration,
     ingress_to_commit: Duration,
     sqlite_commit: Duration,
     owner_ack: Option<Duration>,
@@ -81,14 +83,20 @@ pub(crate) fn measure_admission<T>(work: impl FnOnce() -> T) -> T {
     }
     let (result, commit) = eliot_store::observe_commit(work);
     if let Some(commit) = commit {
-        record_admission(commit, Duration::ZERO);
+        record_admission(commit, Duration::ZERO, last_acquire_wait());
     }
     result
 }
 
+/// Record one admission with both the cumulative request wait and the wait
+/// for the single writer acquisition that precedes this COMMIT. Grouped
+/// callers pass their worker boundary (queueing included); single
+/// acquisitions use the most recent lock wait, since no other acquisition
+/// can run between the committing guard and this call.
 pub(crate) fn record_admission(
     (committed, sqlite_commit): (Instant, Duration),
     worker_wait: Duration,
+    admission_writer_wait: Duration,
 ) {
     let _ = STORE_TIMING.try_with(|timing| {
         let mut sample = timing.get();
@@ -96,6 +104,7 @@ pub(crate) fn record_admission(
             sample.admission = Some(StoreAdmissionTiming {
                 ingress,
                 writer_wait: sample.wait + worker_wait,
+                admission_writer_wait,
                 ingress_to_commit: committed.saturating_duration_since(ingress),
                 sqlite_commit,
                 owner_ack: None,
@@ -103,6 +112,12 @@ pub(crate) fn record_admission(
             timing.set(sample);
         }
     });
+}
+
+fn last_acquire_wait() -> Duration {
+    STORE_TIMING
+        .try_with(|timing| timing.get().last_acquire)
+        .unwrap_or_default()
 }
 
 pub(crate) fn record_owner_ack() {
@@ -117,21 +132,54 @@ pub(crate) fn record_owner_ack() {
 
 pub(crate) type StoreHandle = Arc<StoreLock>;
 
-pub(crate) struct StoreLock(AsyncMutex<Store>);
+pub(crate) struct StoreLock {
+    writer: AsyncMutex<Store>,
+    ordinary_waiter: Semaphore,
+    owner_gate_waiters: Semaphore,
+}
 
 impl StoreLock {
     pub(crate) fn new(store: Store) -> Self {
-        Self(AsyncMutex::new(store))
+        Self {
+            writer: AsyncMutex::new(store),
+            ordinary_waiter: Semaphore::new(1),
+            owner_gate_waiters: Semaphore::new(8),
+        }
     }
 
     pub(crate) async fn lock(&self) -> MutexGuard<'_, Store> {
-        // Dropping a timed-out acquisition counts the wait it actually spent.
+        // Only one admitted ordinary waiter can be ahead of a reserved Gate
+        // write. Release this permit as soon as the writer is acquired.
         let _wait = STORE_TIMING.try_with(|_| StoreWait(Instant::now())).ok();
-        self.0.lock().await
+        let _waiting = self
+            .ordinary_waiter
+            .acquire()
+            .await
+            .expect("Store lane stays open");
+        self.writer.lock().await
+    }
+
+    pub(crate) async fn lock_owner_gate(&self) -> eliot_core::Result<MutexGuard<'_, Store>> {
+        let _waiting = self.owner_gate_waiters.try_acquire().map_err(|_| {
+            eliot_core::Error::new(
+                eliot_core::ErrorCode::Unavailable,
+                "Owner Gate admission is busy; retry the same decision ID",
+            )
+        })?;
+        let _wait = STORE_TIMING.try_with(|_| StoreWait(Instant::now())).ok();
+        Ok(self.writer.lock().await)
     }
 
     pub(crate) fn try_lock(&self) -> Result<MutexGuard<'_, Store>, TryLockError> {
-        self.0.try_lock()
+        let guard = self.writer.try_lock()?;
+        // An immediate acquisition waits for nothing; a failed one is not an
+        // acquisition at all and leaves the previous sample untouched.
+        let _ = STORE_TIMING.try_with(|timing| {
+            let mut sample = timing.get();
+            sample.last_acquire = Duration::ZERO;
+            timing.set(sample);
+        });
+        Ok(guard)
     }
 }
 
@@ -141,7 +189,9 @@ impl Drop for StoreWait {
     fn drop(&mut self) {
         let _ = STORE_TIMING.try_with(|timing| {
             let mut sample = timing.get();
-            sample.wait += self.0.elapsed();
+            let waited = self.0.elapsed();
+            sample.wait += waited;
+            sample.last_acquire = waited;
             timing.set(sample);
         });
     }
@@ -171,6 +221,9 @@ impl RpcLatencies {
         let mut admissions = self.admissions.lock_recover();
         let method = admissions.entry(method).or_default();
         method.writer_wait.record(sample.writer_wait);
+        method
+            .admission_writer_wait
+            .record(sample.admission_writer_wait);
         method.ingress_to_commit.record(sample.ingress_to_commit);
         method.sqlite_commit.record(sample.sqlite_commit);
         method.response_encode.record(response_encode);
@@ -259,6 +312,7 @@ impl RpcLatencies {
                 .map(|(&method, samples)| RpcStoreAdmissionLatency {
                     method: method.to_owned(),
                     writer_wait_us: samples.writer_wait.percentiles(),
+                    admission_writer_wait_us: samples.admission_writer_wait.percentiles(),
                     ingress_to_commit_us: samples.ingress_to_commit.percentiles(),
                     sqlite_commit_us: samples.sqlite_commit.percentiles(),
                     response_encode_us: samples.response_encode.percentiles(),
@@ -281,6 +335,7 @@ fn percentiles(sorted: &[u64]) -> RpcLatencyPercentiles {
 #[derive(Default)]
 struct AdmissionHistograms {
     writer_wait: Histogram,
+    admission_writer_wait: Histogram,
     ingress_to_commit: Histogram,
     sqlite_commit: Histogram,
     response_encode: Histogram,

@@ -1501,6 +1501,7 @@ async fn retain_task_notification(
         thread_id,
         turn_id,
         observed_at,
+        &source.runtime.secrets,
     )? {
         if event.kind == "turn.completed"
             && params["turn"]["status"] == "failed"
@@ -7066,15 +7067,22 @@ async fn read_owned_turn(
     if !terminal && status != "inProgress" {
         return Ok(None);
     }
-    let withheld_evidence = if status == "failed" {
-        turn.get("error")
-            .and_then(|error| {
-                serde_json::from_value::<super::native::types::NativeTurnError>(error.clone()).ok()
-            })
-            .and_then(|error| error.response_withheld_fact())
+    let turn_error = if status == "failed" {
+        turn.get("error").and_then(|error| {
+            serde_json::from_value::<super::native::types::NativeTurnError>(error.clone()).ok()
+        })
     } else {
         None
     };
+    let withheld_evidence = turn_error
+        .as_ref()
+        .and_then(|error| error.response_withheld_fact());
+    let mut diagnostics = json!({});
+    events::attach_native_error(
+        &mut diagnostics,
+        turn_error.as_ref(),
+        &SecretPolicy::new(secrets.iter().cloned()),
+    );
     let final_text = if terminal && withheld_evidence.is_none() {
         read_final_text(client, thread_id, turn_id, secrets).await?
     } else {
@@ -7086,6 +7094,7 @@ async fn read_owned_turn(
         status: Some(status.to_owned()),
         final_text,
         terminal,
+        native_error: diagnostics.get("native_error").cloned(),
         provider_response_withheld_evidence: withheld_evidence
             .as_ref()
             .map(|_| crate::native::types::WITHHELD_LEGACY_EVIDENCE),

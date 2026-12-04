@@ -9,7 +9,8 @@ use eliot_core::api::{
 };
 use eliot_core::{AttemptRole, CommandScope, Error, ErrorCode, Result};
 use eliot_store::{
-    RemoteProviderStateClass as State, TaskDispatchState, TaskRuntimeIntent, TaskStopProof,
+    RemoteProviderStateClass as State, TaskDispatchState, TaskLaunchRefusal, TaskRuntimeIntent,
+    TaskStopProof,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -93,7 +94,7 @@ impl Router {
             return self
                 .refuse_task_start(
                     scope,
-                    true,
+                    TaskLaunchRefusal::Other,
                     None,
                     &Error::new(
                         ErrorCode::Unsupported,
@@ -116,7 +117,8 @@ impl Router {
                 return Err(Error::new(
                     ErrorCode::Unsupported,
                     "Copilot qualification supports change Tasks only",
-                ));
+                )
+                .into());
             }
             let (_, project, prompt, _) = self.task_start_inputs(&intent).await?;
             let cloud = CloudProject::from_registration(&project)?;
@@ -132,15 +134,15 @@ impl Router {
                 return Err(Error::new(
                     ErrorCode::NotAllowed,
                     "The Task card exceeds the cloud prompt bound or contains a secret",
-                ));
+                )
+                .into());
             }
-            Ok::<_, Error>((project, prompt, cloud))
+            Ok::<_, super::TaskStartInputError>((project, prompt, cloud))
         }
         .await;
         let (project, prompt, cloud) = match ready {
             Ok(input) => input,
-            Err(error) if transient_admission_change(&error) => return Ok(()),
-            Err(error) => return self.refuse_task_start(scope, true, None, &error).await,
+            Err(failure) => return self.refuse_task_start_input(scope, failure).await,
         };
         if let Some(detail) = self
             .disk_reserve_blocker(Some(Path::new(&project.checkout)))
@@ -164,7 +166,9 @@ impl Router {
             if transient_admission_change(&error) {
                 return Ok(());
             }
-            return self.refuse_task_start(scope, false, None, &error).await;
+            return self
+                .refuse_task_start(scope, TaskLaunchRefusal::Other, None, &error)
+                .await;
         }
         let marker = format!(
             "swarm:{}:r{}:g{}:executor:{}",
@@ -184,7 +188,7 @@ impl Router {
                 return self
                     .refuse_task_start(
                         scope,
-                        true,
+                        TaskLaunchRefusal::Other,
                         None,
                         &Error::new(
                             ErrorCode::ProfileError,

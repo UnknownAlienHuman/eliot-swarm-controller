@@ -1049,6 +1049,12 @@ pub(crate) enum TaskCommand {
         )]
         definition_json: Option<String>,
     },
+    /// Admit a released Muse session using a JSON request with a retained adoption ID.
+    Adopt {
+        /// Read the complete request from FILE. Use - to read stdin.
+        #[arg(value_name = "FILE")]
+        request: PathBuf,
+    },
     /// Edit a ready, claimed, running, or held Task with a complete JSON definition.
     Edit {
         #[arg(long)]

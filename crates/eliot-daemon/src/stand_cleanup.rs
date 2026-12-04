@@ -1451,12 +1451,27 @@ pub fn check_nested_roots(root: &Path) -> Result<()> {
                 ),
             ));
         }
-        for contents in fs::read_dir(&dir).map_err(|error| {
-            Error::new(
-                ErrorCode::PlatformIo,
-                format!("inspect stand files: {error}"),
-            )
-        })? {
+        let contents = match fs::read_dir(&dir) {
+            Ok(contents) => contents,
+            // A descendant can disappear while the recursive scan is in
+            // progress (for example, a task workspace being cleaned up).
+            // It cannot contain a nested stand once it is gone. Keep the
+            // stand root itself strict so a missing or replaced target still
+            // fails closed.
+            Err(error) if dir != root && error.kind() == std::io::ErrorKind::NotFound => {
+                continue;
+            }
+            Err(error) => {
+                return Err(Error::new(
+                    ErrorCode::PlatformIo,
+                    format!(
+                        "inspect stand files at {}: {error}",
+                        eliot_core::display_path(&dir.to_string_lossy())
+                    ),
+                ));
+            }
+        };
+        for contents in contents {
             let entry = contents.map_err(|error| {
                 Error::new(
                     ErrorCode::PlatformIo,

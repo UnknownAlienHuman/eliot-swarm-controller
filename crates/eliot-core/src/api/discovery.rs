@@ -411,6 +411,9 @@ macro_rules! swarm_methods {
             TaskCreate: "task.create", $crate::api::TaskCreateRequest => $crate::api::TaskMutationResponse,
                 true, [Owner, RemoteManager], true, 30, direct task_create(request, principal, context),
                 "Commit a new Task definition under a registered Project. Retain the mutation ID for exact replay.", {"id":$crate::api::discovery::EXAMPLE_ID,"definition":{"project_id":"project-1","source_request":"Update the guide.","goal":"Document setup","criteria":["C1: Setup is documented"],"scope":["docs/**"],"kind":"change"}};
+            TaskAdopt: "task.adopt", $crate::api::TaskAdoptRequest => $crate::api::TaskAdoptResponse,
+                true, [Owner], false, 60, direct task_adopt(request, principal),
+                "Admit a released native session as the first Attempt of a direct Task. Replay this request with the same ID to recover the original start ID.", {"id":$crate::api::discovery::EXAMPLE_ID,"route_id":"local-executor","native":{"native_scope":"native:scope","native_ref":"019b070f-0000-7000-8000-000000000001"},"definition":{"project_id":"project-1","source_request":"Finish setup notes.","goal":"Report on setup","criteria":["C1: Include setup instructions"],"kind":"report"}};
             TaskEdit: "task.edit", $crate::api::TaskEditRequest => $crate::api::TaskMutationResponse,
                 true, [Owner], false, 30, direct task_edit(request, principal),
                 "Replace a ready, claimed, running, or held Task definition at its expected revision.", {"id":$crate::api::discovery::EXAMPLE_ID,"task_id":$crate::api::discovery::EXAMPLE_ID,"expected_rev":1,"definition":{"source_request":"Update the guide.","goal":"Document setup","criteria":["C1: Setup is documented"],"scope":["docs/**"],"kind":"change"}};
@@ -842,7 +845,7 @@ macro_rules! swarm_methods {
                 true, [Owner, Agent], false, 30, direct mail_ack(request, principal),
                 "Acknowledge 1..100 exact delivery ids in your mailbox.", {"id":$crate::api::discovery::EXAMPLE_ID,"deliveries":["previous-write/a1"]};
             VarSet: "var.set", $crate::api::VarSetRequest => $crate::api::VarSetResponse,
-                true, [Owner, Agent], false, 30, direct var_set(request, principal),
+                true, [Owner, Agent], false, 30, direct var_set(request, principal, owner_process),
                 "Set a shared variable, optionally using compare-and-swap.", {"id":$crate::api::discovery::EXAMPLE_ID,"key":"progress","value":"working","expect_version":0};
             VarGet: "var.get", $crate::api::VarGetRequest => $crate::api::VarGetResponse,
                 false, [Owner, Agent], false, 30, direct var_get(request, principal),
@@ -989,6 +992,7 @@ checked_requests! {
     super::BindingListRequest => super::BindingListResponse, BindingList;
     super::BindingGetRequest => super::BindingGetResponse, BindingGet;
     super::TaskCreateRequest => super::TaskMutationResponse, TaskCreate;
+    super::TaskAdoptRequest => super::TaskAdoptResponse, TaskAdopt;
     super::TaskEditRequest => super::TaskMutationResponse, TaskEdit;
     super::TaskCancelRequest => super::TaskMutationResponse, TaskCancel;
     super::TaskStopRequest => super::TaskControlResponse, TaskStop;

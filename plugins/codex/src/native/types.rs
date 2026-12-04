@@ -541,6 +541,8 @@ pub struct NativeTurnError {
     pub codex_error_info: Option<serde_json::Value>,
 }
 
+const CYBER_POLICY_ERROR: &str = "cyberPolicy";
+
 /// Exact `TurnError.message` text Codex 0.167.1 uses when a provider withholds
 /// a response for a session without an authorized hardware key. No structured
 /// `codexErrorInfo` variant is known for this hold, so this sentence is the
@@ -589,13 +591,24 @@ pub(crate) fn history_missing_tool_output(message: &str) -> bool {
 }
 
 impl NativeTurnError {
+    /// The Codex 0.174.0 schema defines this as a unit variant without a tier.
+    pub(crate) fn is_cyber_policy_refusal(&self) -> bool {
+        self.codex_error_info
+            .as_ref()
+            .and_then(serde_json::Value::as_str)
+            == Some(CYBER_POLICY_ERROR)
+    }
+
     /// Match only the required `TurnError.message` value from Codex's native
     /// terminal envelope.
     pub(crate) fn response_withheld_fact(&self) -> Option<ProviderResponseWithheldFact> {
+        if self.is_cyber_policy_refusal() {
+            return None;
+        }
         response_withheld_fact_from_message(&self.message)
     }
 
-    /// Installed codex-cli 0.167.1 CodexErrorInfo. HTTP status is forwarded
+    /// Recognized CodexErrorInfo variants. HTTP status is forwarded
     /// from upstream; sandbox/local protocol errors are not provider evidence.
     pub(crate) fn failure_origin(&self) -> eliot_core::FailureOrigin {
         use eliot_core::FailureOrigin;
@@ -606,6 +619,7 @@ impl NativeTurnError {
                     | "usageLimitExceeded"
                     | "unauthorized"
                     | "modelNotFound"
+                    | CYBER_POLICY_ERROR
                     | "serverOverloaded"
                     | "internalServerError"
             ),

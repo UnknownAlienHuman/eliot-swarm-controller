@@ -444,6 +444,28 @@ impl TaskExecutionState {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, JsonSchema, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskRouteWait {
+    Missing,
+    Qualification,
+}
+
+impl TaskRouteWait {
+    pub const fn reason(self) -> &'static str {
+        match self {
+            Self::Missing => "blocked:route_missing",
+            Self::Qualification => "blocked:route_qualification",
+        }
+    }
+
+    pub fn from_reason(reason: &str) -> Option<Self> {
+        [Self::Missing, Self::Qualification]
+            .into_iter()
+            .find(|wait| wait.reason() == reason)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, JsonSchema, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum TaskExecutionEvent {
@@ -531,6 +553,14 @@ pub enum TaskExecutionEvent {
     },
     ProviderTrialRefused {
         scope: CommandScope,
+    },
+    RetainedRouteBlocked {
+        scope: CommandScope,
+        wait: TaskRouteWait,
+    },
+    RetainedRouteRechecked {
+        scope: CommandScope,
+        provider_held: bool,
     },
     EnterAnalysis {
         scope: CommandScope,
@@ -751,6 +781,13 @@ pub enum TaskExecutionFact {
         scope: CommandScope,
         trial: bool,
     },
+    RetainedRouteBlocked {
+        scope: CommandScope,
+        wait: TaskRouteWait,
+    },
+    RetainedRouteContinued {
+        scope: CommandScope,
+    },
     LaunchFailed {
         scope: CommandScope,
         class: TaskLaunchFailureClass,
@@ -876,6 +913,9 @@ lifecycle_rules! {
         RESUME_AUTH: [Running] "resume_failed" ["auth_required"] => Some(TaskStatus::Held), "auth_required";
         RESUME_RETRY: [Running] "resume_failed" ["other_below_limit"] => Some(TaskStatus::Ready);
         RESUME_LIMIT: [Running] "resume_failed" ["other_at_limit"] => Some(TaskStatus::Held), "infra";
+        ROUTE_WAIT: [Running] "route_wait" ["retained_start_refused_before_dispatch"] => Some(TaskStatus::Held);
+        ROUTE_WAIT_CONTINUE: [Held] "route_qualified" ["retained_route_current"] => Some(TaskStatus::Running);
+        ROUTE_WAIT_PROVIDER: [Held] "route_provider_wait" ["retained_route_current_and_provider_held"] => Some(TaskStatus::Held), "provider";
         PROVIDER_HOLD: [Running] "provider_hold" ["active_route_hold"] => Some(TaskStatus::Held), "provider";
         PROVIDER_CONTINUE: [Held] "hold_lifted" ["provider_parked_attempt"] => Some(TaskStatus::Running);
         CLAIM_TTL_RETRY: [Claimed] "claim_ttl" ["below_limit"] => Some(TaskStatus::Ready);
@@ -939,6 +979,8 @@ lifecycle_rules! {
         ATTEMPT_PROVIDER_PARK: [Stopping,Lost] "park_confirmed" ["provider_and_spent"] => Some(AttemptStatus::Parked);
         ATTEMPT_OWNER_PARK: [Stopping,Lost] "park_confirmed" ["owner_pause_and_spent"] => Some(AttemptStatus::Parked);
         ATTEMPT_PROVIDER_RESUME: [Parked] "provider_continue" ["same_spent_attempt"] => Some(AttemptStatus::Starting);
+        ATTEMPT_ROUTE_WAIT: [Starting] "route_wait" ["retained_start_refused_before_dispatch"] => Some(AttemptStatus::Parked);
+        ATTEMPT_ROUTE_RESUME: [Parked] "route_qualified" ["retained_route_current"] => Some(AttemptStatus::Starting);
         ATTEMPT_PROVIDER_PROBE_ABSENT: [Starting] "provider_probe_refused" ["probe_effect_absent"] => Some(AttemptStatus::Parked);
         ATTEMPT_CANCEL_PARKED: [Parked] "cancel" ["parked_custody_is_closed"] => Some(AttemptStatus::Stopped);
         ATTEMPT_INFRA_RELEASE_PARK: [Parked] "infra_fixed" ["parked_fresh_claim"] => Some(AttemptStatus::Stopped);
@@ -1755,6 +1797,48 @@ pub fn reduce_task_execution(
             facts.push(TaskExecutionFact::ProviderHeld {
                 scope: scope.clone(),
             });
+        }
+        TaskExecutionEvent::RetainedRouteBlocked { scope, wait } => {
+            ROUTE_WAIT.apply_task(&mut state)?;
+            let attempt = current_attempt_mut(&mut state, scope)?;
+            ATTEMPT_ROUTE_WAIT.apply(&mut attempt.status)?;
+            state.held_reason = Some(wait.reason().into());
+            facts.push(TaskExecutionFact::RetainedRouteBlocked {
+                scope: scope.clone(),
+                wait: *wait,
+            });
+        }
+        TaskExecutionEvent::RetainedRouteRechecked {
+            scope,
+            provider_held,
+        } => {
+            if state
+                .held_reason
+                .as_deref()
+                .and_then(TaskRouteWait::from_reason)
+                .is_none()
+            {
+                return Err(invalid_transition(
+                    "route recheck requires a retained route wait",
+                ));
+            }
+            let attempt = current_attempt_mut(&mut state, scope)?;
+            if *provider_held {
+                ROUTE_WAIT_PROVIDER.apply_task(&mut state)?;
+                facts.push(TaskExecutionFact::ProviderHeld {
+                    scope: scope.clone(),
+                });
+            } else {
+                ATTEMPT_ROUTE_RESUME.apply(&mut attempt.status)?;
+                ROUTE_WAIT_CONTINUE.apply_task(&mut state)?;
+                state.held_reason = None;
+                intents.push(TaskExecutionIntent::Start {
+                    scope: scope.clone(),
+                });
+                facts.push(TaskExecutionFact::RetainedRouteContinued {
+                    scope: scope.clone(),
+                });
+            }
         }
         TaskExecutionEvent::EnterAnalysis { scope, stop_op_id } => {
             let attempt = current_attempt_mut(&mut state, scope)?;

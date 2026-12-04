@@ -305,7 +305,10 @@ pub(super) const NATIVE_CLIENT_INFO_NAME: &str = "eliot";
 
 /// Shared native `initialize` params for the launch path and the read-only
 /// model.list reader: identical client identity on both paths.
-pub(super) fn native_initialize_params(observe_models: bool) -> NativeInitializeParams {
+pub(super) fn native_initialize_params(
+    observe_models: bool,
+    extra_capability: Option<&str>,
+) -> NativeInitializeParams {
     NativeInitializeParams {
         client_info: NativeClientInfo {
             name: NATIVE_CLIENT_INFO_NAME.to_owned(),
@@ -318,7 +321,12 @@ pub(super) fn native_initialize_params(observe_models: bool) -> NativeInitialize
         capabilities: Some(NativeClientCapabilities {
             user_input_dialogs: Some(true),
             experimental_api: observe_models.then_some(true),
-            requested_capabilities: observe_models.then(|| vec!["rawLog".to_owned()]),
+            requested_capabilities: observe_models.then(|| {
+                std::iter::once("rawLog")
+                    .chain(extra_capability)
+                    .map(str::to_owned)
+                    .collect()
+            }),
         }),
     }
 }
@@ -641,6 +649,20 @@ impl MusePlugin {
         deadline: Instant,
     ) -> Result<Value> {
         if self
+            .initialized
+            .as_ref()
+            .is_some_and(|instance| instance.credential.is_empty())
+            && !matches!(
+                request.method.as_str(),
+                "discover.initialize" | "task.external_probe" | "shutdown"
+            )
+        {
+            return Err(Error::new(
+                ErrorCode::NotAllowed,
+                "The credentialless Muse reader only supports the external-session probe and shutdown",
+            ));
+        }
+        if self
             .binding
             .as_ref()
             .is_some_and(|binding| matches!(binding.scope, ExecutionScope::TaskAttempt { .. }))
@@ -652,7 +674,8 @@ impl MusePlugin {
             ));
         }
         let result = match request.method.as_str() {
-            "initialize" => self.initialize(&request.params),
+            "initialize" => self.initialize(&request.params, false),
+            "discover.initialize" => self.initialize(&request.params, true),
             "model.list" => self.model_list(&request.params).await,
             "quota.read" => self.quota_read(&request.params).await,
             "agent.validate_start" => self.validate_start(&request.params),
@@ -662,6 +685,7 @@ impl MusePlugin {
             "agent.snapshot" => Box::pin(self.snapshot(&request.params)).await,
             "agent.stop" => self.stop(&request.params, deadline).await,
             "task.start" => Box::pin(self.task_start(&request.params, client)).await,
+            "task.external_probe" => self.task_external_probe(&request.params).await,
             "task.start_readback"
             | "task.initial_send"
             | "task.initial_readback"
@@ -822,13 +846,18 @@ impl MusePlugin {
         Ok(native)
     }
 
-    fn initialize(&mut self, raw: &Value) -> Result<Value> {
+    fn initialize(&mut self, raw: &Value, reader: bool) -> Result<Value> {
         let params: InitializeParams = decode(raw, "Muse plugin initialize params are invalid")?;
         let protocol = params.select_protocol()?;
-        if !initialize_fields_valid(&params) {
+        let valid = if reader {
+            params.credential.is_empty() && !params.instance_dir.trim().is_empty()
+        } else {
+            initialize_fields_valid(&params)
+        };
+        if !valid {
             return Err(Error::new(
                 ErrorCode::Invalid,
-                "Muse plugin initialize requires a private instance directory, and credential",
+                "Muse plugin initialize requires a private instance directory and matching credential mode",
             ));
         }
         if let Some(existing) = &self.initialized {
@@ -1066,12 +1095,34 @@ impl MusePlugin {
         {
             return self.fail_start_preparation(&params, "register", error, native_pid);
         }
-        let mut host = match catalogue::CatalogueHost::from_started_native(native, true).await {
+        let workspace_proof = task
+            .as_ref()
+            .is_some_and(|task| task.params.external_adoption);
+        let initialize = native_initialize_params(true, workspace_proof.then_some("userShell"));
+        let mut host = match catalogue::CatalogueHost::from_started_native(native, initialize).await
+        {
             Ok(host) => host,
             Err(error) => {
                 return self.fail_start_preparation(&params, "catalogue", error, native_pid);
             }
         };
+        if workspace_proof
+            && !host
+                .identity
+                .granted_capabilities
+                .iter()
+                .any(|cap| cap == "userShell")
+        {
+            return self.fail_start_preparation(
+                &params,
+                "catalogue",
+                Error::new(
+                    ErrorCode::Unsupported,
+                    "Muse did not grant the adopted workspace proof capability",
+                ),
+                native_pid,
+            );
+        }
         let mut refresh_pid = None;
         if task.is_none()
             && requested_model.is_none()
@@ -1197,7 +1248,33 @@ impl MusePlugin {
 
         // Params encoding runs before any dispatch: an (unreachable in
         // practice) encoding failure is still proven-no-effect.
-        let native_operation = new_command_id();
+        let native_operation = task
+            .as_ref()
+            .filter(|task| task.params.external_adoption && resume_subject.is_some())
+            .map(|task| command_id_from_ulid(&task.params.scope.op_id))
+            .transpose()
+            .map_err(|_| {
+                Error::new(
+                    ErrorCode::Invalid,
+                    "Muse external adoption operation ID is not a ULID",
+                )
+            })?
+            .unwrap_or_else(new_command_id);
+        let adoption_workspace_root = task
+            .as_ref()
+            .filter(|task| task.params.external_adoption && resume_subject.is_some())
+            .map(|task| {
+                Path::new(&task.params.workspace)
+                    .canonicalize()
+                    .map(|path| path.to_string_lossy().into_owned())
+                    .map_err(|_| {
+                        Error::new(
+                            ErrorCode::NativeReadback,
+                            "Muse external Task workspace could not be canonicalized before resume",
+                        )
+                    })
+            })
+            .transpose()?;
         let fresh_native_ref = task
             .as_ref()
             .filter(|_| resume_subject.is_none())
@@ -1206,6 +1283,7 @@ impl MusePlugin {
             let native_params = NativeSessionResumeParams {
                 command_id: native_operation,
                 session_id: subject.native_ref.clone(),
+                workspace_roots: adoption_workspace_root.map(|root| vec![root]),
                 model_id: requested_model.clone(),
                 exclude_items: Some(true),
             };
@@ -1344,6 +1422,23 @@ impl MusePlugin {
                     "Muse session/resume did not prove the resumed session idle; no input was sent",
                 ));
             }
+            if let Some(task) = task
+                .as_ref()
+                .filter(|task| task.params.external_adoption)
+            {
+                let target = Path::new(&task.params.workspace).canonicalize().map_err(|_| {
+                    Error::new(
+                        ErrorCode::NativeReadback,
+                        "Muse external Task workspace could not be canonicalized after resume",
+                    )
+                })?;
+                verify_task_workspace_user_shell(
+                    &session.native_client,
+                    &resumed.session.session_id,
+                    &target,
+                )
+                .await?;
+            }
             (resumed.session, resumed.view_cursor)
         } else {
             let started = match serde_json::from_value::<NativeSessionStartResult>(
@@ -1457,11 +1552,18 @@ impl MusePlugin {
         let approval_verified = requested_approval
             .as_deref()
             .is_some_and(|approval| effective_approval.as_deref() == Some(approval));
+        let workspace_text = workspace.to_string_lossy();
+        let effective_root = if task.as_ref().is_some_and(|task| task.params.external_adoption) {
+            // The native working-directory proof has already settled this resume.
+            Some(workspace_text.as_ref())
+        } else {
+            native_session.workspace_root.as_deref()
+        };
         let effective = json!({
             "model": effective_model.clone(),
             "model_provider": native_session.provider_id.clone(),
             "model_verified": false,
-            "cwd": native_session.workspace_root.clone(),
+            "cwd": effective_root,
             "effort": initialized_native.effort.clone(),
             "effort_verified": effort_verified,
             "approval": effective_approval.clone(),
@@ -1478,8 +1580,6 @@ impl MusePlugin {
         );
         // The effective settings are checked BEFORE readiness: on any
         // mismatch no `session.ready` is published.
-        let workspace_text = workspace.to_string_lossy();
-        let reported_root = native_session.workspace_root.as_deref();
         let checks = [
             (
                 model_selected,
@@ -1488,10 +1588,10 @@ impl MusePlugin {
                 effective_model.as_deref(),
             ),
             (
-                reported_root.is_some_and(|root| paths_equal(Path::new(root), &workspace)),
+                effective_root.is_some_and(|root| paths_equal(Path::new(root), &workspace)),
                 "workspace root",
                 Some(workspace_text.as_ref()),
-                reported_root,
+                effective_root,
             ),
             (
                 effort_matches,
@@ -3282,6 +3382,277 @@ impl MusePlugin {
         Ok(json!({"models": models, "default": default_id}))
     }
 
+    /// Read-only proof of the exact external session and its released native lease.
+    async fn task_external_probe(&self, raw: &Value) -> Result<Value> {
+        #[cfg(not(windows))]
+        {
+            let _ = raw;
+            Err(Error::new(
+                ErrorCode::Unsupported,
+                "Muse external Task adoption is supported only on Windows",
+            ))
+        }
+        #[cfg(windows)]
+        {
+            #[derive(serde::Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct Probe {
+                profile: Value,
+                target_environment: Value,
+                workspace: String,
+                native: eliot_core::TaskNativeSession,
+                model: String,
+            }
+            let probe: Probe = decode(raw, "Muse external Task probe params are invalid")?;
+            probe.native.validate()?;
+            let initialized = self
+                .initialized
+                .as_ref()
+                .filter(|instance| instance.credential.is_empty())
+                .ok_or_else(|| {
+                    Error::new(
+                        ErrorCode::NotAllowed,
+                        "Muse external Task probe requires a credentialless reader",
+                    )
+                })?;
+            let workspace = Path::new(&probe.workspace).canonicalize().map_err(|_| {
+                Error::new(
+                    ErrorCode::NativeReadback,
+                    "Muse external Task workspace could not be canonicalized",
+                )
+            })?;
+            if !workspace.is_dir() {
+                return Err(Error::new(
+                    ErrorCode::NativeReadback,
+                    "Muse external Task workspace is not a directory",
+                ));
+            }
+            let snapshot = model_catalogue_profile(&probe.profile, false, "muse", "Muse", false)?;
+            let program = required_native_cmd(
+                snapshot,
+                "Muse external Task probe requires a discovered native cmd",
+            )?;
+            let environment = target_environment(
+                Some(&probe.target_environment),
+                snapshot.get("pass_env"),
+                "Muse",
+            )?;
+            let policy =
+                SecretPolicy::new(environment.secrets.iter().chain([&initialized.credential]));
+            let launch = NativeLaunch {
+                program: OsString::from(program),
+                args: vec![OsString::from("serve")],
+                cwd: workspace.clone(),
+                environment: environment.variables,
+            };
+            let mut native = NativeProcess::spawn(launch, policy).await?;
+            let client = native.client();
+            let deadline = Instant::now() + RPC_TIMEOUT;
+            let result = async {
+                let identity_value = client
+                    .call(
+                        "initialize",
+                        serde_json::to_value(native_initialize_params(true, Some("userShell"))).map_err(|_| {
+                            Error::new(
+                                ErrorCode::Internal,
+                                "Muse initialize params could not be encoded",
+                            )
+                        })?,
+                        deadline,
+                    )
+                    .await?;
+                let identity: crate::native::types::NativeInitializeResult =
+                    serde_json::from_value(identity_value.clone()).map_err(|_| {
+                        Error::new(
+                            ErrorCode::NativeReadback,
+                            "Muse initialize response was invalid",
+                        )
+                    })?;
+                if identity.schema.fingerprint.trim().is_empty()
+                    || identity_value
+                        .pointer("/serverInfo/version")
+                        .and_then(Value::as_str)
+                        != Some("1.4.25")
+                    || identity_value
+                        .get("experimentalApi")
+                        .and_then(Value::as_bool)
+                        != Some(true)
+                    || identity_value
+                        .get("sessionDurability")
+                        .and_then(Value::as_str)
+                        != Some("durable")
+                    || !identity
+                        .granted_capabilities
+                        .iter()
+                        .any(|capability| capability == "userShell")
+                {
+                    return Err(Error::new(
+                        ErrorCode::Unsupported,
+                        "Muse did not negotiate the qualified external adoption protocol and capabilities",
+                    ));
+                }
+                if probe.native.native_scope != muse_scope(&identity.muse_home) {
+                    return Err(Error::new(ErrorCode::NativeScopeUnverified, "Muse external session scope differs from the qualified route's native store"));
+                }
+                client.notify("initialized", None, deadline).await?;
+                let read_value =
+                    read_owned_session_value(&client, &probe.native.native_ref, deadline).await?;
+                let session_path = read_value
+                    .pointer("/session/path")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| {
+                        Error::new(
+                            ErrorCode::NativeReadback,
+                            "Muse session/read omitted the durable session path",
+                        )
+                    })?;
+                let reported_session_path = Path::new(session_path);
+                let session_path = reported_session_path.canonicalize().map_err(|_| {
+                    Error::new(
+                        ErrorCode::NativeReadback,
+                        "Muse external session path could not be canonicalized",
+                    )
+                })?;
+                let muse_home = Path::new(&identity.muse_home).canonicalize().map_err(|_| {
+                    Error::new(
+                        ErrorCode::NativeReadback,
+                        "Muse native data root could not be canonicalized",
+                    )
+                })?;
+                if !session_path.starts_with(&muse_home) || !session_path.is_file() {
+                    return Err(Error::new(
+                        ErrorCode::NativeReadback,
+                        "Muse external session path is outside the native data root",
+                    ));
+                }
+                if path_has_reparse_component(reported_session_path, &muse_home) {
+                    return Err(Error::new(
+                        ErrorCode::NativeReadback,
+                        "Muse external session path contains a reparse point",
+                    ));
+                }
+                let reported_lease_path = session_path.with_file_name(".session.lock");
+                let lease_path = reported_lease_path.canonicalize().map_err(|_| {
+                    Error::new(
+                        ErrorCode::NativeReadback,
+                        "Muse external session lease path could not be canonicalized",
+                    )
+                })?;
+                if !lease_path.starts_with(&muse_home)
+                    || !lease_path.is_file()
+                    || path_has_reparse_component(&reported_lease_path, &muse_home)
+                {
+                    return Err(Error::new(
+                        ErrorCode::NativeReadback,
+                        "Muse external session lease path is outside the trusted native data root",
+                    ));
+                }
+                let lease = std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(&lease_path)
+                    .map_err(|_| {
+                        Error::new(
+                            ErrorCode::NativeReadback,
+                            "Muse external session lease file could not be opened",
+                        )
+                    })?;
+                lease.try_lock().map_err(|error| {
+                    let detail = match error {
+                        std::fs::TryLockError::WouldBlock => {
+                            "Muse external session writer lease is still held"
+                        }
+                        _ => "Muse external session writer lease could not be verified",
+                    };
+                    Error::new(ErrorCode::CustodyUnproven, detail)
+                })?;
+                let locked_view = read_owned_session_value(&client, &probe.native.native_ref, deadline).await?;
+                if locked_view.pointer("/session/path").and_then(Value::as_str)
+                    .is_none_or(|path| Path::new(path) != reported_session_path)
+                {
+                    return Err(Error::new(
+                        ErrorCode::NativeReadback,
+                        "Muse external session path changed during the lease probe",
+                    ));
+                }
+                let read: NativeSessionReadResult =
+                    serde_json::from_value(locked_view).map_err(|_| {
+                        Error::new(
+                            ErrorCode::NativeReadback,
+                            "Muse external session readback was invalid",
+                        )
+                    })?;
+                if read.session.session_id != probe.native.native_ref
+                    || !matches!(read.session.provider_id.as_deref(), Some("meta" | "muse"))
+                    || read.session.model_id.as_deref() != Some(probe.model.as_str())
+                    || !read
+                        .session
+                        .workspace_root
+                        .as_deref()
+                        .is_some_and(|root| paths_equal(Path::new(root), &workspace))
+                    || read.history.unavailable_reason().is_some()
+                    || !matches!(read.session.status.as_str(), "idle" | "notLoaded")
+                    || read.session.active_turn_id.is_some()
+                {
+                    return Err(Error::new(
+                        ErrorCode::NativeReadback,
+                        "Muse external session does not match the exact idle Workspace and model",
+                    ));
+                }
+                if read.session.turn_count != Some(0) {
+                    let page = read_backward_page(&client, &probe.native.native_ref, None).await?;
+                    if !latest_native_turn_status_in_events(&page.events, &probe.native.native_ref)?
+                        .is_some_and(|(_, status)| {
+                            matches!(status.as_str(), "completed" | "failed" | "cancelled")
+                        })
+                    {
+                        return Err(Error::new(
+                            ErrorCode::NativeReadback,
+                            "Muse external session has no proven terminal turn",
+                        ));
+                    }
+                }
+                let pending: NativeApprovalListPendingResult = serde_json::from_value(
+                    client
+                        .call(
+                            "approval/listPending",
+                            serde_json::to_value(NativeApprovalListPendingParams {
+                                session_id: probe.native.native_ref.clone(),
+                            })
+                            .map_err(|_| {
+                                Error::new(
+                                    ErrorCode::Internal,
+                                    "Muse pending request params could not be encoded",
+                                )
+                            })?,
+                            deadline,
+                        )
+                        .await?,
+                )
+                .map_err(|_| {
+                    Error::new(
+                        ErrorCode::NativeReadback,
+                        "Muse pending request readback was invalid",
+                    )
+                })?;
+                if !pending.approvals.is_empty() || !pending.user_inputs.is_empty() {
+                    return Err(Error::new(
+                        ErrorCode::NativeReadback,
+                        "Muse external session has pending native requests",
+                    ));
+                }
+                Ok(Value::Null)
+            }
+            .await;
+            let close = native
+                .terminate(false, Instant::now() + std::time::Duration::from_secs(3))
+                .await;
+            result?;
+            close?;
+            Ok(json!({"released": true, "native": probe.native}))
+        }
+    }
+
     /// Read the subscription allowance through the dedicated metadata reader.
     async fn quota_read(&self, raw: &Value) -> Result<Value> {
         ensure_dedicated_reader(
@@ -3525,6 +3896,119 @@ async fn read_owned_session(
     session_id: &str,
 ) -> Result<NativeSessionReadResult> {
     read_owned_session_at(client, session_id, Instant::now() + RPC_TIMEOUT).await
+}
+
+/// Prove Muse actually relocated an adopted session before the Task's first
+/// business input. The userShell request is a fixed read-only path query; its
+/// durable completion must bind to this command and session exactly.
+async fn verify_task_workspace_user_shell(
+    client: &NativeClient,
+    session_id: &str,
+    workspace: &Path,
+) -> Result<()> {
+    const COMMAND: &str = "(Get-Location).ProviderPath";
+    const OUTPUT_LIMIT: usize = 4096;
+    let command_id = new_command_id();
+    let acknowledgement = client
+        .call(
+            "session/userShell",
+            json!({
+                "commandId": command_id,
+                "sessionId": session_id,
+                "commandText": COMMAND,
+            }),
+            Instant::now() + RPC_TIMEOUT,
+        )
+        .await?;
+    if acknowledgement.get("commandId").and_then(Value::as_str) != Some(command_id.as_str())
+        || acknowledgement.get("status").and_then(Value::as_str) != Some("accepted")
+    {
+        return Err(Error::new(
+            ErrorCode::NativeReadback,
+            "Muse did not acknowledge the exact external workspace proof command",
+        ));
+    }
+    let deadline = Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let page: NativeViewPageResult = serde_json::from_value(
+            client
+                .call(
+                    "view/page",
+                    serde_json::to_value(NativeViewPageParams {
+                        session_id: session_id.to_owned(),
+                        limit: 64,
+                        direction: Some("backward".to_owned()),
+                        cursor: None,
+                    })
+                    .map_err(|_| {
+                        Error::new(
+                            ErrorCode::Internal,
+                            "Muse workspace proof page params could not be encoded",
+                        )
+                    })?,
+                    deadline,
+                )
+                .await?,
+        )
+        .map_err(|_| {
+            Error::new(
+                ErrorCode::NativeReadback,
+                "Muse workspace proof page was invalid",
+            )
+        })?;
+        for event in page
+            .events
+            .iter()
+            .filter(|event| event.method == "item/completed")
+        {
+            let params = &event.params;
+            if params.get("sessionId").and_then(Value::as_str) != Some(session_id)
+                || params.pointer("/item/commandId").and_then(Value::as_str)
+                    != Some(command_id.as_str())
+            {
+                continue;
+            }
+            let item = params.get("item").ok_or_else(|| {
+                Error::new(
+                    ErrorCode::NativeReadback,
+                    "Muse workspace proof completion omitted its item",
+                )
+            })?;
+            let output = item
+                .get("visibleOutput")
+                .and_then(Value::as_str)
+                .ok_or_else(|| {
+                    Error::new(
+                        ErrorCode::NativeReadback,
+                        "Muse workspace proof completion omitted its output",
+                    )
+                })?;
+            if item.get("kind").and_then(Value::as_str) != Some("userShell")
+                || item.get("status").and_then(Value::as_str) != Some("completed")
+                || item.get("turnId") != Some(&Value::Null)
+                || item.get("commandText").and_then(Value::as_str) != Some(COMMAND)
+                || item.get("exitCode").and_then(Value::as_i64) != Some(0)
+                || output.len() > OUTPUT_LIMIT
+                || !paths_equal(Path::new(output.trim()), workspace)
+            {
+                return Err(Error::new(
+                    ErrorCode::NativeReadback,
+                    "Muse did not prove the adopted session working directory",
+                ));
+            }
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            return Err(Error::new(
+                ErrorCode::NativeReadback,
+                "Muse workspace proof command did not complete before its deadline",
+            ));
+        }
+        eliot_plugin::retry::wait_until(Some(
+            Instant::now() + std::time::Duration::from_millis(100),
+        ))
+        .await;
+    }
 }
 
 /// One backward `view/page` fetch. The page itself is in ascending order.
@@ -4094,6 +4578,25 @@ pub(crate) fn muse_scope(muse_home: &str) -> String {
     format!("muse-home:{hash:016x}")
 }
 
+#[cfg(windows)]
+fn path_has_reparse_component(path: &Path, root: &Path) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    let mut current = Some(path);
+    while let Some(component) = current {
+        let Ok(metadata) = std::fs::symlink_metadata(component) else {
+            return true;
+        };
+        if metadata.file_attributes() & 0x400 != 0 {
+            return true;
+        }
+        if component.canonicalize().ok().as_deref() == Some(root) {
+            return false;
+        }
+        current = component.parent();
+    }
+    true
+}
+
 /// Mint a caller-selected SS3.1.1 idempotency handle. A ULID and a UUIDv7
 /// share the same 48-bit unix-millisecond prefix, so setting the version and
 /// variant bits on fresh ULID bytes yields a valid UUIDv7 without a new
@@ -4111,6 +4614,21 @@ pub(crate) fn new_command_id() -> String {
         &hex[16..20],
         &hex[20..32]
     )
+}
+
+fn command_id_from_ulid(value: &str) -> std::result::Result<String, ulid::DecodeError> {
+    let mut bytes = ulid::Ulid::from_string(value)?.0.to_be_bytes();
+    bytes[6] = (bytes[6] & 0x0F) | 0x70;
+    bytes[8] = (bytes[8] & 0x3F) | 0x80;
+    let hex: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+    Ok(format!(
+        "{}-{}-{}-{}-{}",
+        &hex[0..8],
+        &hex[8..12],
+        &hex[12..16],
+        &hex[16..20],
+        &hex[20..32],
+    ))
 }
 
 fn muse_manifest() -> PluginManifest {

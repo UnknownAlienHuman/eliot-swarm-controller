@@ -213,7 +213,7 @@ pub fn prepare_console(
         },
         lpAttributeList: attributes.list(),
     };
-    if crate::startup::daemon_now_ms() >= u128::try_from(start_by_ms).unwrap_or_default() {
+    if crate::platform::daemon_now_ms() >= u128::try_from(start_by_ms).unwrap_or_default() {
         return Err(Error::new(
             ErrorCode::StaleItem,
             "console preparation deadline elapsed",
