@@ -530,6 +530,7 @@ struct OwedWork {
     commands: Vec<String>,
     /// More input is waiting than one transfer can carry.
     overflow: bool,
+    resume_blocker: Option<&'static str>,
 }
 
 pub(super) fn hold_is_current(tx: &Connection, agent: &Agent, held_since: i64) -> Result<bool> {
@@ -656,6 +657,28 @@ fn safe_failed_resume_predecessor(connection: &Connection, agent: &Agent) -> Res
     Ok(unfinished.then_some(previous))
 }
 
+fn session_lost_resume_blocker(
+    connection: &Connection,
+    agent: &Agent,
+) -> Result<Option<&'static str>> {
+    if !core::api::is_supported_harness(&agent.harness) {
+        return Ok(Some("The harness does not support Resume."));
+    }
+    if [&agent.native_scope, &agent.native_ref]
+        .iter()
+        .any(|value| value.as_deref().is_none_or(|value| value.trim().is_empty()))
+    {
+        return Ok(Some("No retained native session is bound to this Agent."));
+    }
+    if safe_failed_resume_predecessor(connection, agent)?.is_some() {
+        return Ok(Some(
+            "The native harness refused to reopen the retained session.",
+        ));
+    }
+    // Losing the Runtime is independent of losing its retained native session.
+    Ok(None)
+}
+
 /// The input a successor must carry, when this generation still owes work.
 fn owed_work(
     connection: &Connection,
@@ -689,6 +712,14 @@ fn owed_work(
             return Ok(None);
         }
     }
+    let resume_blocker = if reason == HandoffReason::SessionLost {
+        let Some(blocker) = session_lost_resume_blocker(connection, agent)? else {
+            return Ok(None);
+        };
+        Some(blocker)
+    } else {
+        None
+    };
     let mut statement = connection
         .prepare(
             "SELECT id FROM commands INDEXED BY commands_target
@@ -820,6 +851,7 @@ fn owed_work(
         task: task.unwrap_or_default(),
         commands,
         overflow,
+        resume_blocker,
     }))
 }
 
@@ -1299,8 +1331,15 @@ impl Store {
                     "task_command": request.task_command,
                     "reason": candidate.reason,
                     "kind": candidate.kind,
+                    "resume_blocker": owed.resume_blocker,
                 }),
             )?);
+            super::super::coordination::sync_owner_wait_tx(
+                &tx,
+                &format!("handoff:agent:{}:{}", agent.id, agent.generation),
+                None,
+                now,
+            )?;
             commit_transaction(tx, &self.write_faulted)?;
             Ok(Change {
                 value: Some(change.value),
@@ -1317,6 +1356,7 @@ impl Store {
         candidate: &AutomaticHandoff,
         message: &str,
         withheld_routes_blocked: bool,
+        fallback_empty: bool,
         now: i64,
     ) -> Result<Vec<Event>> {
         self.ensure_writer_healthy()?;
@@ -1326,11 +1366,44 @@ impl Store {
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(sql_error!())?;
             let source = parse_agent_id(&candidate.agent.id)?;
-            let waiting_turn = if candidate.reason == HandoffReason::SessionLost {
-                handoff::last_unfinished_turn(&tx, source, candidate.agent.generation)?
-            } else {
-                None
+            let Some(agent) = load_agent_by_num(&tx, source)?
+                .filter(|agent| agent.generation == candidate.agent.generation && !agent.archived)
+            else {
+                return Ok(Vec::new());
             };
+            let (waiting_turn, resume_blocker) = if candidate.reason == HandoffReason::SessionLost {
+                if !matches!(agent.state, AgentState::Lost | AgentState::Failed)
+                    || handoff::current_successor(&tx, source)?.is_some()
+                    || super::super::has_pending_resume_tx(&tx, source, agent.generation, "")?
+                {
+                    return Ok(Vec::new());
+                }
+                let Some(resume_blocker) = session_lost_resume_blocker(&tx, &agent)? else {
+                    return Ok(Vec::new());
+                };
+                (
+                    handoff::last_unfinished_turn(&tx, source, agent.generation)?,
+                    Some(resume_blocker),
+                )
+            } else {
+                (None, None)
+            };
+            if fallback_empty && let Some(resume_blocker) = resume_blocker {
+                let blocker = format!("handoff:agent:{}:{}", agent.id, agent.generation);
+                let wait = core::api::OwnerWait {
+                    reason: resume_blocker.to_owned(),
+                    next_step: format!(
+                        "The handoff for Agent {} is waiting because no fallback route is configured.",
+                        agent.id,
+                    ),
+                    next_at_ms: None,
+                    owner_action: Some(format!(
+                        "When the retained native session is available, resume Agent {} with `swarm resume {}`.",
+                        agent.id, agent.id
+                    )),
+                };
+                super::super::coordination::sync_owner_wait_tx(&tx, &blocker, Some(&wait), now)?;
+            }
             let event = insert_daemon_event(
                 &tx,
                 now,
@@ -1344,6 +1417,7 @@ impl Store {
                     "message": core::bound_chars(message, 512),
                     "withheld_routes_blocked": withheld_routes_blocked,
                     "waiting_turn": waiting_turn,
+                    "resume_blocker": resume_blocker,
                 }),
             )?;
             commit_transaction(tx, &self.write_faulted)?;

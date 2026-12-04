@@ -2447,13 +2447,23 @@ impl Store {
                     ));
                 }
             }
-            if !observed {
+            let resumed_from_generation = if !observed {
                 validate_resume_ready_subject_tx(
                     tx,
                     &projection,
                     agent_num,
                     batch.generation,
                     native_event,
+                )?
+            } else {
+                None
+            };
+            if let Some(old_generation) = resumed_from_generation {
+                super::coordination::sync_owner_wait_tx(
+                    tx,
+                    &format!("handoff:agent:a{agent_num}:{old_generation}"),
+                    None,
+                    now,
                 )?;
             }
             // The adapter's own terminal for a turn recovery settled

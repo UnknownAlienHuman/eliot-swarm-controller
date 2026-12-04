@@ -16,13 +16,14 @@ pub enum CapacityIdentity {
 const MIGRATION_BATCH_SIZE: i64 = 128;
 const RETAINED_PAGE_SIZE: i64 = 128;
 
-// Bind eligibility and the note to the same retained restart event.
+// Bind eligibility and the note to the same loss or clean exit. The prior
+// daemon can commit a drained root exit just before it stops.
 const RESTART_RESUME_EVENT: &str = r#"
     JOIN events restart ON restart.seq = (
         SELECT e.seq FROM events e
         WHERE e.agent = a.id AND e.generation = a.generation
           AND ((e.kind = 'agent.lost'
-                AND json_extract(e.data, '$.reason') = 'daemon_restart')
+                AND json_extract(e.data, '$.reason') IN ('daemon_restart', 'root_exited'))
             OR (e.kind = 'agent.stopped'
                 AND json_extract(e.data, '$.reason') = 'owned_exit_before_restart'))
         ORDER BY e.seq DESC LIMIT 1
@@ -77,7 +78,9 @@ fn restart_resume_base_eligibility() -> String {
         WHERE custody_event.agent = a.id
           AND custody_event.generation = a.generation
           AND custody_event.kind = 'capacity.released'
-          AND json_extract(custody_event.data, '$.reason') = 'restart_custody_closed'
+          AND json_extract(custody_event.data, '$.reason') IN (
+              'restart_custody_closed', 'owned_control_exit', 'owned_exit_os_closed'
+          )
           AND json_extract(custody_event.data, '$.orphan_possible') = 0
     )
     AND NOT EXISTS (

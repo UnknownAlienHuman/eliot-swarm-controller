@@ -783,7 +783,13 @@ impl Router {
                 return Err(error);
             };
             let mut store = self.inner.store.lock().await;
-            let events = store.record_handoff_waiting(candidate, &message, blocked, now_ms())?;
+            let events = store.record_handoff_waiting(
+                candidate,
+                &message,
+                blocked,
+                super::routing::handoff_fallback_empty(&error),
+                now_ms(),
+            )?;
             self.publish_locked(&events);
             return Ok(());
         }
