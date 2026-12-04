@@ -618,7 +618,7 @@ impl Router {
                 break;
             }
             for scope in intents {
-                if let Err(error) = self.recover_task_start(&scope).await
+                if let Err(error) = self.recover_task_start(&scope, true).await
                     && let Err(defer_error) = self
                         .defer_task_intent(
                             &scope,
@@ -642,24 +642,16 @@ impl Router {
         Ok(())
     }
 
-    async fn recover_task_start(&self, scope: &CommandScope) -> Result<()> {
+    async fn recover_task_start(&self, scope: &CommandScope, adopt: bool) -> Result<()> {
         let intent = {
             let store = self.inner.store.lock().await;
             store.ensure_task_control_durable()?;
             store.task_runtime_intent(scope)?
         };
         if let Some(intent) = intent {
-            self.reconcile_task_start(&intent).await?;
+            self.reconcile_task_start(&intent, adopt).await?;
         }
         Ok(())
-    }
-
-    async fn reconcile_task_start(&self, intent: &TaskRuntimeIntent) -> Result<()> {
-        if intent.attempt.route_binding.harness == cloud::HARNESS {
-            return Ok(());
-        }
-        self.reconcile_task_start_with_adoption(intent, cfg!(any(windows, target_os = "linux")))
-            .await
     }
 
     #[cfg(windows)]
@@ -686,8 +678,7 @@ impl Router {
                             .force_task_runtime_root(&intent)
                             .await?
                     {
-                        self.reconcile_task_start_with_adoption(&intent, false)
-                            .await?;
+                        self.reconcile_task_start(&intent, false).await?;
                     }
                     Ok(())
                 }
@@ -704,11 +695,10 @@ impl Router {
         }
     }
 
-    async fn reconcile_task_start_with_adoption(
-        &self,
-        intent: &TaskRuntimeIntent,
-        adopt: bool,
-    ) -> Result<()> {
+    async fn reconcile_task_start(&self, intent: &TaskRuntimeIntent, adopt: bool) -> Result<()> {
+        if intent.attempt.route_binding.harness == cloud::HARNESS {
+            return Ok(());
+        }
         #[cfg(not(any(windows, target_os = "linux")))]
         let _ = adopt;
         let mut readback_scope = None;
@@ -874,12 +864,26 @@ impl Router {
                 TaskIntentKind::Stop | TaskIntentKind::RevisionChanged => {
                     self.stop_cloud_runtime(&intent, shutdown).await
                 }
-                TaskIntentKind::Readback => self.recover_task_start(scope).await,
+                TaskIntentKind::Readback => self.recover_task_start(scope, true).await,
             };
+        }
+        if intent.intent_kind == TaskIntentKind::Stop
+            && let Some(proof) = &intent.recovery_exit
+        {
+            if !self
+                .inner
+                .store
+                .lock()
+                .await
+                .begin_task_stop(scope, now_ms())?
+            {
+                return Ok(());
+            }
+            return self.finish_local_task_stop(&intent, proof, shutdown).await;
         }
         match intent.intent_kind {
             TaskIntentKind::Start if intent.recovery_deferred => {
-                if let Err(error) = self.reconcile_task_start(&intent).await {
+                if let Err(error) = self.reconcile_task_start(&intent, true).await {
                     return self
                         .defer_task_intent(
                             &intent.scope,
@@ -903,7 +907,9 @@ impl Router {
                 {
                     return Ok(());
                 }
-                let error = match self.recover_task_start(&start).await {
+                // The committed Stop needs proof of closure. Reattaching the old
+                // Runtime would leave the Stop pending and its writer live.
+                let error = match self.recover_task_start(&start, false).await {
                     Err(error) => error,
                     Ok(()) => {
                         let store = self.inner.store.lock().await;
@@ -957,33 +963,14 @@ impl Router {
                         if receipt.scope == *scope
                             && receipt.state == TaskRuntimeState::Stopped =>
                     {
-                        let wip = match self
-                            .inner
-                            .workspaces
-                            .capture_stopped_task(&intent, &proof, shutdown)
-                            .await
-                        {
-                            Ok(wip) => wip,
-                            Err(error) => {
-                                return self
-                                    .defer_task_intent(
-                                        scope,
-                                        TaskIntentWork::Readback,
-                                        "task.stop_wip_unconfirmed",
-                                        &error,
-                                    )
-                                    .await;
-                            }
-                        };
-                        let mut store = self.inner.store.lock().await;
-                        let change =
-                            store.record_task_stop_proof(scope, &proof, wip.as_ref(), now_ms())?;
-                        self.publish_locked(&change.events);
-                        drop(store);
-                        if let TaskStopProof::ProcessExited { identity, .. } = &proof {
-                            self.inner.plugin_host.retire_task_plugin(scope, identity);
+                        if matches!(proof, TaskStopProof::ProcessExited { .. }) {
+                            self.inner
+                                .store
+                                .lock()
+                                .await
+                                .retain_task_stop_exit(scope, &proof)?;
                         }
-                        Ok(())
+                        self.finish_local_task_stop(&intent, &proof, shutdown).await
                     }
                     Ok(_) => Err(Error::new(
                         ErrorCode::SourceIntegrity,
@@ -1015,9 +1002,44 @@ impl Router {
                     }
                 }
             }
-            TaskIntentKind::Readback => self.reconcile_task_start(&intent).await,
+            TaskIntentKind::Readback => self.reconcile_task_start(&intent, true).await,
             TaskIntentKind::RevisionChanged => self.dispatch_task_revision(intent).await,
         }
+    }
+
+    async fn finish_local_task_stop(
+        &self,
+        intent: &TaskRuntimeIntent,
+        proof: &TaskStopProof,
+        shutdown: watch::Receiver<bool>,
+    ) -> Result<()> {
+        let scope = &intent.scope;
+        let wip = match self
+            .inner
+            .workspaces
+            .capture_stopped_task(intent, proof, shutdown)
+            .await
+        {
+            Ok(wip) => wip,
+            Err(error) => {
+                return self
+                    .defer_task_intent(
+                        scope,
+                        TaskIntentWork::Readback,
+                        "task.stop_wip_unconfirmed",
+                        &error,
+                    )
+                    .await;
+            }
+        };
+        let mut store = self.inner.store.lock().await;
+        let change = store.record_task_stop_proof(scope, proof, wip.as_ref(), now_ms())?;
+        self.publish_locked(&change.events);
+        drop(store);
+        if let TaskStopProof::ProcessExited { identity, .. } = proof {
+            self.inner.plugin_host.retire_task_plugin(scope, identity);
+        }
+        Ok(())
     }
 
     async fn cleanup_terminal_task_workspace(
@@ -1881,7 +1903,9 @@ impl Router {
         let Some(task) = self.inner.store.lock().await.ready_direct_task(task_id)? else {
             return Ok(());
         };
-        let input = self.task_claim_input(&task).await?;
+        let input = self
+            .task_claim_input(&task, Some(AttemptRole::Executor))
+            .await?;
         let mut store = self.inner.store.lock().await;
         store.ensure_task_control_durable()?;
         match store.claim_task(&input, now_ms()) {
@@ -1902,7 +1926,9 @@ impl Router {
         else {
             return Ok(());
         };
-        let input = self.task_claim_input(&task).await?;
+        let input = self
+            .task_claim_input(&task, Some(AttemptRole::Executor))
+            .await?;
         let events = self
             .inner
             .store
@@ -1920,7 +1946,7 @@ impl Router {
             self.publish_locked(&events);
             store.ready_task_manager(task_id, None)?
         };
-        let Some(task) = task else {
+        let Some((task, needs_owner)) = task else {
             return Ok(());
         };
         let request = TaskManagerStartRequest {
@@ -1928,7 +1954,10 @@ impl Router {
             task_id: task.task_id.clone(),
             expected_rev: task.rev,
         };
-        match self.submit_task_manager(None, &request, &task).await {
+        match self
+            .submit_task_manager(None, &request, &task, needs_owner)
+            .await
+        {
             Ok(_) => Ok(()),
             Err(error) if transient_admission_change(&error) => Ok(()),
             Err(error) => Err(error),
@@ -1941,7 +1970,7 @@ impl Router {
         request: &TaskManagerStartRequest,
     ) -> Result<TaskManagerStartResponse> {
         request.validate()?;
-        let task = {
+        let (task, needs_owner) = {
             let store = self.inner.store.lock().await;
             store.ensure_task_control_durable()?;
             if let Some(receipt) = store.task_manager_start_receipt(principal, request)? {
@@ -1961,7 +1990,7 @@ impl Router {
                 "Task revision changed before manager admission",
             ));
         }
-        self.submit_task_manager(Some(principal), request, &task)
+        self.submit_task_manager(Some(principal), request, &task, needs_owner)
             .await
     }
 
@@ -1970,8 +1999,11 @@ impl Router {
         principal: Option<&str>,
         request: &TaskManagerStartRequest,
         task: &TaskClaimCandidate,
+        needs_owner: bool,
     ) -> Result<TaskManagerStartResponse> {
-        let input = self.task_claim_input(task).await?;
+        let input = self
+            .task_claim_input(task, (!needs_owner).then_some(AttemptRole::Manager))
+            .await?;
         let mut store = self.inner.store.lock().await;
         store.ensure_task_control_durable()?;
         let change = store.admit_task_manager(principal, request, &input, now_ms())?;
@@ -1979,7 +2011,11 @@ impl Router {
         Ok(change.value)
     }
 
-    async fn task_claim_input(&self, task: &TaskClaimCandidate) -> Result<TaskClaimInput> {
+    async fn task_claim_input(
+        &self,
+        task: &TaskClaimCandidate,
+        role: Option<AttemptRole>,
+    ) -> Result<TaskClaimInput> {
         let mut input = TaskClaimInput {
             task_id: task.task_id.clone(),
             expected_rev: task.rev,
@@ -1988,6 +2024,9 @@ impl Router {
             route_binding: None,
             qualification_binding: None,
             external_blockers: Vec::new(),
+        };
+        let Some(role) = role else {
+            return Ok(input);
         };
         if let Some(detail) = self.project_disk_reserve_blocker(&task.project_id).await? {
             input.external_blockers.push(ClaimBlocker {
@@ -1998,12 +2037,14 @@ impl Router {
             });
             return Ok(input);
         }
-        let routes = self
-            .inner
-            .store
-            .lock()
-            .await
-            .select_task_manager_routes(&task.task_id, &task.project_id);
+        let routes = {
+            let store = self.inner.store.lock().await;
+            if role == AttemptRole::Manager {
+                store.select_task_manager_routes(&task.task_id, &task.project_id)
+            } else {
+                store.select_task_executor_routes(&task.task_id, &task.project_id)
+            }
+        };
         match routes {
             Ok(routes) if routes.is_empty() => {
                 let mut store = self.inner.store.lock().await;
@@ -2016,7 +2057,7 @@ impl Router {
                         retry_at_ms: None,
                         detail: Some(
                             "Save `swarm routes get` output to a TOML file. Set the route `id` to a \
-                             Task-capable local profile allowed by the Project, use its `harness`, set an \
+                             Task-capable native profile, or allow a Copilot route with `cloud:<id>` in the Project profiles. Use its `harness`, set an \
                              explicit `model` and an existing `account`, and omit `legacy_profile`. Give \
                              it the unique highest `priority`, or add it to the previous route's `fallback` \
                              for a provider replacement. Apply with `swarm routes edit <file> --expected-rev \
@@ -2111,13 +2152,62 @@ impl Router {
         }
     }
 
+    /// Enforce the adapter's Task-only shell prerequisites against the resolved
+    /// profile snapshot, mirroring the start-time refusal before a Task is
+    /// admitted: Task operations run through the native shell, so an explicit
+    /// `pass_agent_identity_to_shell = false` cannot serve Tasks on adapters
+    /// that require shell identity, and only declared Task-qualified
+    /// `permissions` values qualify where the adapter scopes them. A profile
+    /// the snapshot cannot resolve is left to the route doctor.
+    fn task_shell_prerequisite(
+        capabilities: &eliot_core::api::HarnessCapabilities,
+        snapshot: &Value,
+    ) -> Result<()> {
+        if capabilities.task_route_requires_shell_identity
+            && snapshot
+                .get("pass_agent_identity_to_shell")
+                .and_then(Value::as_bool)
+                == Some(false)
+        {
+            return Err(Error::new(
+                ErrorCode::ProfileError,
+                "Task routes require Attempt-scoped Swarm CLI access in the native shell",
+            ));
+        }
+        if let Some(allowed) = capabilities.task_route_qualified_permissions
+            && snapshot
+                .get("permissions")
+                .and_then(Value::as_str)
+                .is_none_or(|value| !allowed.contains(&value))
+        {
+            return Err(Error::new(
+                ErrorCode::ProfileError,
+                format!(
+                    "Task routes are qualified only for {} profiles",
+                    allowed.join(", ")
+                ),
+            ));
+        }
+        Ok(())
+    }
+
     /// Reinspect file and profile identity through the selected route doctor.
     /// Store rechecks the same binding again inside the admission transaction.
+    /// Adapters with Task shell prerequisites enforce them up front; ordinary
+    /// chat never flows through this Task-only path, and no permission
+    /// broadening is suggested here.
     pub(in crate::router) async fn task_route_qualification(
         &self,
         route: &RouteDefinition,
         requalify_stale: bool,
     ) -> Result<RouteQualificationBinding> {
+        let capabilities = eliot_core::api::HarnessCapabilities::of(&route.harness);
+        if (capabilities.task_route_requires_shell_identity
+            || capabilities.task_route_qualified_permissions.is_some())
+            && let Ok(snapshot) = self.resolve_profile_cached(route.qualification_profile())
+        {
+            Self::task_shell_prerequisite(&capabilities, &snapshot)?;
+        }
         let route_id = route.id.clone();
         let saved = self
             .inner

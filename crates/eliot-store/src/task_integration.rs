@@ -227,6 +227,15 @@ pub enum TaskPushAdmission {
     Settled(Vec<Event>),
 }
 
+pub enum TaskPublicationWork {
+    Step(Box<TaskIntegrationStep>),
+    Candidate {
+        task_id: String,
+        project_id: String,
+        common_dir: String,
+    },
+}
+
 pub struct TaskPushTarget<'a> {
     pub transport: &'a FrozenGitFetch,
     pub old_oid: &'a str,
@@ -240,9 +249,37 @@ enum CiReadback {
 }
 
 impl Store {
-    pub fn integration_candidates(&self) -> Result<Vec<(String, String, String)>> {
+    pub fn task_publication_work(&self, after: Option<&str>) -> Result<Vec<TaskPublicationWork>> {
         self.ensure_committed_reads()?;
-        publication_queue_heads(&self.connection, None)
+        let mut statement = db!(self.connection.prepare_cached(&format!(
+            "{PUBLICATION_QUEUE_HEADS}, work AS (
+                 SELECT common_dir,id AS operation_id,NULL AS project_id FROM integration_steps
+                 WHERE kind<>'cleanup' AND state IN ('planned','sending','unknown')
+                   AND NOT COALESCE(outcome='remote_unreadable' AND state<>'unknown',0)
+                 UNION ALL
+                 SELECT common_dir,task_id,project_id FROM queued_publications
+             )
+             SELECT common_dir,operation_id,project_id FROM work
+             ORDER BY (?1 IS NOT NULL AND common_dir<=?1),common_dir,operation_id LIMIT 32"
+        )));
+        let rows = db!(statement.query_map([after], |row| Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, Option<String>>(2)?,
+        ))));
+        rows.map(|row| {
+            let (common_dir, id, project_id) = row.map_err(sql_error!())?;
+            match project_id {
+                Some(project_id) => Ok(TaskPublicationWork::Candidate {
+                    task_id: id,
+                    project_id,
+                    common_dir,
+                }),
+                None => read_step(&self.connection, &id)
+                    .map(|step| TaskPublicationWork::Step(Box::new(step))),
+            }
+        })
+        .collect()
     }
 
     pub fn integration_candidate(&self, task: &str) -> Result<TaskPublicationCandidate> {
@@ -250,26 +287,19 @@ impl Store {
         current_candidate(&self.connection, task)
     }
 
-    pub fn integration_steps(
-        &self,
-        origin_recovery: bool,
-        now: i64,
-    ) -> Result<Vec<TaskIntegrationStep>> {
+    pub fn expired_origin_step(&self, now: i64) -> Result<Option<TaskIntegrationStep>> {
         self.ensure_committed_reads()?;
-        let mut statement = db!(self.connection.prepare_cached(
-            "SELECT id FROM integration_steps WHERE kind<>'cleanup' AND state IN ('planned','sending','unknown')
-               AND COALESCE(outcome='remote_unreadable' AND state<>'unknown',0)=?1
-               AND (NOT ?1 OR updated_at<=?2)
-             ORDER BY updated_at,id LIMIT ?3"
-        ));
         let due = now.saturating_sub(ORIGIN_RECOVERY_BACKOFF_MS);
-        let limit = if origin_recovery { 1 } else { 32 };
-        let rows = db!(
-            statement.query_map(params![origin_recovery, due, limit], |r| r
-                .get::<_, String>(0))
-        );
-        rows.map(|row| read_step(&self.connection, &row.map_err(sql_error!())?))
-            .collect()
+        let id: Option<String> = db!(self.connection.query_row(
+            "SELECT id FROM integration_steps WHERE kind<>'cleanup' AND state IN ('planned','sending')
+               AND outcome='remote_unreadable' AND updated_at<=?1
+             ORDER BY updated_at,id LIMIT 1",
+            [due],
+            |row| row.get(0),
+        ).optional());
+        id.as_deref()
+            .map(|id| read_step(&self.connection, id))
+            .transpose()
     }
 
     pub fn integration_step(&self, id: &str) -> Result<TaskIntegrationStep> {
@@ -281,18 +311,6 @@ impl Store {
         self.ensure_committed_reads()?;
         let summary = task_summary(&self.connection, &step.candidate.author.task)?;
         verify_publication_target(&self.connection, &summary.project_id, &step.transport)?;
-        if step.transport.hardened.is_some()
-            && matches!(
-                step.phase,
-                IntegrationPhase::BranchPlanned | IntegrationPhase::PrPlanned
-            )
-        {
-            return Err(Error::new(
-                ErrorCode::Unsupported,
-                "The hardened route authorizes direct main publication only",
-            )
-            .with_where("publication.hardened.forge_steps"));
-        }
         Ok(())
     }
 
@@ -456,7 +474,7 @@ impl Store {
             let task = &candidate.author.task;
             let state = load_task_execution_state_on(tx, task)?;
             if current_candidate(tx, task)? != *candidate
-                || publication_queue_heads(tx, Some(task))?.is_empty()
+                || !queued_publication_head_on(tx, task)?
                 || transport.advertised_oid != candidate.base
                 || transport.source_ref != "refs/heads/main"
             {
@@ -1437,6 +1455,11 @@ fn pr_plan(
     let head = owned_head(step)?;
     let outgoing = outgoing_on(step)?;
     if repository_id == 0
+        || step
+            .transport
+            .hardened
+            .as_ref()
+            .is_some_and(|binding| binding.policy.repository_id != repository_id)
         || last_branch_oid(conn, step, &format!("refs/heads/{head}"))?.as_deref() != Some(outgoing)
     {
         return Err(stale(
@@ -1958,30 +1981,29 @@ fn retry_rebuild_check(
     .map(Some)
 }
 
-fn publication_queue_heads(
-    conn: &Connection,
-    task: Option<&str>,
-) -> Result<Vec<(String, String, String)>> {
-    let mut statement = db!(conn.prepare_cached(
-        "WITH heads AS (
+const PUBLICATION_QUEUE_HEADS: &str = "WITH heads AS (
              SELECT p.repo_common_dir,MIN(t.queue_ticket) AS ticket
              FROM tasks t JOIN project_registrations p ON p.id=t.project_id
              WHERE t.status IN ('queued','review') AND t.queue_ticket>0
                AND json_extract(t.result,'$.kind')='change'
              GROUP BY p.repo_common_dir
-         )
-         SELECT t.id,t.project_id,p.repo_common_dir FROM tasks t
+         ), queued_publications AS (
+         SELECT t.id AS task_id,t.project_id,p.repo_common_dir AS common_dir FROM tasks t
          JOIN task_attempts a ON a.task_id=t.id AND a.attempt_id=t.current_attempt_id
          JOIN project_registrations p ON p.id=t.project_id
          JOIN heads h ON h.repo_common_dir=p.repo_common_dir AND h.ticket=t.queue_ticket
          WHERE t.status='queued' AND a.status IN ('parked','stopped')
-           AND (?1 IS NULL OR t.id=?1)
            AND NOT EXISTS(SELECT 1 FROM integration_steps s WHERE s.common_dir=p.repo_common_dir AND s.kind<>'cleanup'
                           AND s.state IN ('planned','sending','unknown'))
-         ORDER BY t.queue_ticket,t.id LIMIT 32"
-    ));
-    let rows = db!(statement.query_map([task], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))));
-    rows.collect::<rusqlite::Result<_>>().map_err(sql_error!())
+         )";
+
+fn queued_publication_head_on(conn: &Connection, task: &str) -> Result<bool> {
+    let mut statement = db!(conn.prepare_cached(&format!(
+        "{PUBLICATION_QUEUE_HEADS} SELECT EXISTS(SELECT 1 FROM queued_publications WHERE task_id=?1)"
+    )));
+    statement
+        .query_row([task], |row| row.get(0))
+        .map_err(sql_error!())
 }
 
 fn verify_admission(
@@ -2010,14 +2032,7 @@ fn verify_admission(
             "Publication is blocked by a dependency or owner control",
         ));
     }
-    let publication = verify_publication_target(conn, &summary.project_id, transport)?;
-    if publication.hardened.is_some() && publication.task_publication != TaskPublicationMode::Main {
-        return Err(Error::new(
-            ErrorCode::Unsupported,
-            "The hardened route authorizes direct main publication only",
-        )
-        .with_where("publication.hardened.forge_steps"));
-    }
+    verify_publication_target(conn, &summary.project_id, transport)?;
     let (workflow_rev, workflow) = accepted_task_workflow(conn)?;
     if workflow_rev != candidate.workflow_rev {
         let pinned = super::definitions::workflow_at_revision(conn, candidate.workflow_rev)?;
@@ -2093,6 +2108,13 @@ fn verify_publication_target(
             stale("Publication target or its registered authority changed")
                 .with_where("publication.target.registration"),
         );
+    }
+    if !publication.supports_hardened_task_publication() {
+        return Err(Error::new(
+            ErrorCode::Unsupported,
+            "Hardened Task publication requires main mode or pull-request mode with a GitHub CLI user",
+        )
+        .with_where("publication.hardened.forge_steps"));
     }
     Ok(publication.clone())
 }

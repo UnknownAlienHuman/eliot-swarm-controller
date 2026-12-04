@@ -4932,6 +4932,7 @@ impl Router {
             rpc_latency: Some(self.inner.rpc_latencies.report()),
             harnesses,
             profile_command_issues,
+            profile_cyber_access_program_issues: self.doctor_cyber_access_program_issues().await,
             profile_first_calls,
             profile_first_calls_truncated,
             profile_native_child_usage,

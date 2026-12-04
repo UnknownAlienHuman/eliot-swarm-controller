@@ -2072,7 +2072,9 @@ pub(super) mod runtime {
                      OR park.op_id GLOB 'verdict-stop-*' OR park.op_id GLOB 'edit-stop-*'
                      OR (i.state='applied' AND c.stop_proof_json IS NOT NULL
                        AND CASE WHEN json_valid(park.reason) THEN json_extract(park.reason,'$.reason')
-                                ELSE park.reason END = 'cancel'))
+                                ELSE park.reason END = 'cancel')
+                     OR CASE WHEN json_valid(park.reason)
+                             THEN json_extract(park.reason,'$.recovery_exit.kind') END = 'process_exited')
                    AND park.state IN ('planned','sending','unknown'))
                AND i.op_id=(SELECT newest.op_id FROM task_runtime_intents newest
                  WHERE newest.task_id=i.task_id AND newest.gen=i.gen
@@ -2914,6 +2916,14 @@ pub(super) mod runtime {
             if existing.is_some() || matches!(proof, TaskStopProof::ProcessExited { .. }) {
                 require_task_terminal_turn(tx, scope, None, [])?;
             }
+            let stop_reason = TaskIntentReason::read(tx.query_row(
+                "SELECT reason FROM task_runtime_intents WHERE op_id=?1",
+                [&scope.op_id], |row| row.get(0),
+            ).map_err(sql_error!())?)?;
+            if stop_reason.recovery_exit.as_ref().is_some_and(|retained| retained != proof) {
+                return Err(Error::new(ErrorCode::IdConflict,
+                    "Task stop proof does not match its retained process exit"));
+            }
             if let Some(existing) = &existing {
                 if *existing != encoded {
                     return Err(Error::new(ErrorCode::IdConflict, "Task Attempt already has different stop proof"));
@@ -2981,11 +2991,7 @@ pub(super) mod runtime {
                 params![scope.task, scope.r#gen, scope.attempt_id],
                 |row| row.get(0),
             ).map_err(sql_error!())?;
-            let stop_reason = TaskIntentReason::read(tx.query_row(
-                "SELECT reason FROM task_runtime_intents WHERE op_id=?1",
-                [&scope.op_id], |row| row.get(0),
-            ).map_err(sql_error!())?)?.reason;
-            let result_stop = matches!(stop_reason.as_deref(), Some("task_result" | "false_done"));
+            let result_stop = matches!(stop_reason.reason.as_deref(), Some("task_result" | "false_done"));
             let park = native_session
                 && result_stop && !matches!(state.status, TaskStatus::Ready | TaskStatus::Cancelled | TaskStatus::Done)
                 && state.current_attempt.as_ref().is_some_and(|attempt|
@@ -3019,13 +3025,13 @@ pub(super) mod runtime {
             retire_unknown_task_starts(tx, scope, now)?;
             events.extend(settle_parked_executor_budget_tx(tx, &scope.task, now)?);
             super::super::coordination::sync_owner_wait_tx(tx, &task_custody_wait_thread(scope), None, now)?;
-            if stop_reason.as_deref() == Some("analysis_verdict") {
+            if stop_reason.reason.as_deref() == Some("analysis_verdict") {
                 events.extend(super::analysis::resolve_analysis_stop_tx(tx,scope,now)?);
             }
-            if stop_reason.as_deref() == Some("review_verdict") {
+            if stop_reason.reason.as_deref() == Some("review_verdict") {
                 events.extend(super::analysis::resolve_review_stop_tx(tx, scope, now)?);
             }
-            if stop_reason.as_deref() == Some("false_done") && transition.state.status == TaskStatus::Running {
+            if stop_reason.reason.as_deref() == Some("false_done") && transition.state.status == TaskStatus::Running {
                 let continuation = park.then(|| {
                     let detail = if task_summary(tx, &scope.task)?.kind == core::api::TaskKind::Report {
                         super::super::check_runs::MISSING_REPORT_DETAIL
@@ -3270,6 +3276,63 @@ pub(super) mod runtime {
                     write_task_intent_reason_tx(tx, &readback.op_id, &reason)?;
                 }
                 Ok(())
+            })
+        }
+
+        /// Retain an exact Stop exit proof before WIP capture can fail.
+        /// This leaves custody open so the original Stop can finish normally.
+        pub fn retain_task_stop_exit(
+            &mut self,
+            scope: &CommandScope,
+            proof: &TaskStopProof,
+        ) -> Result<()> {
+            let TaskStopProof::ProcessExited { identity, .. } = proof else {
+                return Err(Error::new(
+                    ErrorCode::ProcessCustodyUnproven,
+                    "Task stop recovery requires a recorded process exit",
+                ));
+            };
+            scope.validate()?;
+            validate_process_identity(identity)?;
+            self.task_write(|tx| {
+                require_stop_receipt_state(tx, scope, &["sending"])?;
+                let stored: Option<ProcessIdentity> = tx
+                    .query_row(
+                        "SELECT process_identity_json FROM task_attempt_custody
+                     WHERE task_id=?1 AND gen=?2 AND attempt_id=?3",
+                        params![scope.task, scope.r#gen, scope.attempt_id],
+                        |row| row.get::<_, Option<String>>(0),
+                    )
+                    .map_err(sql_error!())?
+                    .as_deref()
+                    .map(decode_runtime_json)
+                    .transpose()?;
+                if stored.as_ref() != Some(identity) {
+                    return Err(Error::new(
+                        ErrorCode::Conflict,
+                        "Task stop exit does not match the recorded process",
+                    ));
+                }
+                require_task_terminal_turn(tx, scope, None, [])?;
+                let mut reason = TaskIntentReason::read(
+                    tx.query_row(
+                        "SELECT reason FROM task_runtime_intents WHERE op_id=?1",
+                        [&scope.op_id],
+                        |row| row.get(0),
+                    )
+                    .map_err(sql_error!())?,
+                )?;
+                match reason.recovery_exit.as_ref() {
+                    Some(retained) if retained == proof => Ok(()),
+                    Some(_) => Err(Error::new(
+                        ErrorCode::IdConflict,
+                        "Task stop already has different retained exit evidence",
+                    )),
+                    None => {
+                        reason.recovery_exit = Some(proof.clone());
+                        write_task_intent_reason_tx(tx, &scope.op_id, &reason)
+                    }
+                }
             })
         }
 
@@ -3717,7 +3780,7 @@ pub(super) mod runtime {
                    WHERE t.status='review' AND (a.status IN ('parked','stopped')
                      OR (a.status='lost' AND a.native_work='confirmed_absent'))
                  UNION SELECT t.id FROM tasks t WHERE {TASK_MANAGER_ELIGIBLE} AND t.plan_ready=0
-                   AND {TASK_MANAGER_AUTO}
+                   AND {TASK_MANAGER_AUTO_DUE}
                  UNION SELECT t.id FROM tasks t JOIN task_analysis_subjects s ON s.task_id=t.id
                    WHERE t.held_reason='analysis' AND s.closed_at IS NULL AND s.analyst_attempt_id IS NULL
                      AND COALESCE(json_extract(t.counters,'$.aux_restarts'),0)<3"
@@ -5016,7 +5079,8 @@ pub(super) fn owner_inbox_task_waits(
             AND json_extract(receipt.receipt,'$.task.status')='ready' THEN receipt.receipt END,
           a.attempt_id,a.gen,i.op_id,i.kind,i.state,
           COALESCE(i.updated_at,t.updated_at),i.reason,
-          CASE WHEN t.status='held' THEN COALESCE(t.held_reason,'provider')
+          CASE WHEN json_extract(manager.text,'$.reason')='gate:manager_claim' THEN 'gate:manager_claim'
+            WHEN t.status='held' THEN COALESCE(t.held_reason,'provider')
             WHEN t.status='running' AND h.task_probe_op IS NOT NULL THEN 'provider'
             WHEN t.status IN ('queued','review','integrating','checking') AND m.delivery_id IS NOT NULL
               THEN t.status END,
@@ -5029,7 +5093,9 @@ pub(super) fn owner_inbox_task_waits(
         LEFT JOIN messages manager ON manager.thread='task-manager:' || t.id
           AND manager.recipient=0 AND manager.owner_wait_closed_at IS NULL
           AND t.status='held' AND t.held_reason='children'
-          AND json_extract(t.counters,'$.aux_restarts')>=3
+          AND (json_extract(t.counters,'$.aux_restarts')>=3
+            OR (t.plan_ready=0 AND json_extract(manager.text,'$.reason')='gate:manager_claim'
+                AND {TASK_MANAGER_CLAIM_OWNER}))
         LEFT JOIN provider_holds h ON h.scope=t.provider_wait_scope
         LEFT JOIN task_admissions receipt ON t.status='ready' AND receipt.id=(
           SELECT a2.id FROM task_admissions a2 WHERE a2.task_id=t.id AND a2.method='task.claim'
@@ -7222,13 +7288,21 @@ impl Store {
         &self,
         task_id: &str,
         principal: Option<&str>,
-    ) -> Result<Option<TaskClaimCandidate>> {
+    ) -> Result<Option<(TaskClaimCandidate, bool)>> {
         self.ensure_committed_reads()?;
-        let candidate = manager_candidate_on(&self.connection, task_id, principal.is_some())?;
-        if let (Some(task), Some(principal)) = (&candidate, principal) {
-            task_manager_authority_on(&self.connection, principal, &task.project_id, 0)?;
-        }
-        Ok(candidate)
+        let Some(candidate) = manager_candidate_on(&self.connection, task_id, principal.is_some())?
+        else {
+            return Ok(None);
+        };
+        let (revision, workflow) = manager_workflow_on(&self.connection)?;
+        let authority = task_manager_authority_on(
+            &self.connection,
+            principal.unwrap_or(TASK_MANAGER_CONTROLLER),
+            &candidate.project_id,
+            revision,
+        )?;
+        let needs_owner = manager_claim_needs_owner(&workflow, &authority);
+        Ok(Some((candidate, needs_owner)))
     }
 
     pub fn settle_finished_task_manager(
@@ -7324,7 +7398,8 @@ impl Store {
             let mut events = Vec::new();
             let mut attempt = None;
             let route = input.route_binding.as_ref().zip(input.qualification_binding.as_ref());
-            if workflow.gate.claim == "owner" && !matches!(authority, TaskManagerAuthority::Owner) {
+            let needs_owner = manager_claim_needs_owner(&workflow, &authority);
+            if needs_owner {
                 blocker = Some(manager_blocker(ClaimBlockerReason::Definition, &candidate.task_id,
                     "The claim Gate requires an explicit Owner manager assignment"));
             } else if let Some((route, qualification)) = route {
@@ -7352,7 +7427,7 @@ impl Store {
                 blocker = Some(manager_blocker(ClaimBlockerReason::Definition, &candidate.project_id,
                     "The Task Project needs a qualified manager route"));
             }
-            sync_manager_admission_wait(tx, &candidate.task_id, blocker.as_ref(), now)?;
+            sync_manager_admission_wait(tx, &candidate.task_id, needs_owner, blocker.as_ref(), now)?;
             let response = TaskManagerStartResponse {
                 id: request.id.clone(), task_id: candidate.task_id, rev: state.rev, attempt, claim_blocker: blocker,
             };
@@ -7752,8 +7827,16 @@ const TASK_MANAGER_ELIGIBLE: &str = "
     AND NOT EXISTS(SELECT 1 FROM task_runtime_intents i WHERE i.task_id=t.id
         AND i.kind IN ('start','stop') AND i.state IN ('sending','unknown'))";
 
-const TASK_MANAGER_AUTO: &str = "COALESCE((SELECT json_extract(definition,'$.plan.manager')
-    FROM accepted_definitions WHERE kind='workflow' ORDER BY revision DESC LIMIT 1),'auto')='auto'";
+const TASK_MANAGER_CLAIM_OWNER: &str = "COALESCE((SELECT json_extract(definition,'$.gate.claim')
+    FROM accepted_definitions WHERE kind='workflow' ORDER BY revision DESC LIMIT 1),'auto')='owner'";
+
+const TASK_MANAGER_AUTO_DUE: &str = "COALESCE((
+    SELECT COALESCE(json_extract(definition,'$.plan.manager'),'auto')='auto'
+       AND (COALESCE(json_extract(definition,'$.gate.claim'),'auto')<>'owner'
+        OR NOT EXISTS(SELECT 1 FROM messages m
+            WHERE m.thread='task-manager:' || t.id AND m.recipient=0
+              AND m.owner_wait_closed_at IS NULL AND json_extract(m.text,'$.reason')='gate:manager_claim'))
+    FROM accepted_definitions WHERE kind='workflow' ORDER BY revision DESC LIMIT 1),1)";
 
 fn manager_candidate_on(
     conn: &Connection,
@@ -7763,7 +7846,7 @@ fn manager_candidate_on(
     conn.query_row(
         &format!(
             "SELECT t.id,t.project_id,t.rev FROM tasks t WHERE t.id=?1 AND {TASK_MANAGER_ELIGIBLE}
-            AND (?2 OR (t.plan_ready=0 AND {TASK_MANAGER_AUTO}))"
+            AND (?2 OR (t.plan_ready=0 AND {TASK_MANAGER_AUTO_DUE}))"
         ),
         params![task_id, explicit],
         |row| {
@@ -7797,6 +7880,13 @@ enum TaskManagerAuthority {
         epoch: i64,
         revision: i64,
     },
+}
+
+fn manager_claim_needs_owner(
+    workflow: &WorkflowDefinition,
+    authority: &TaskManagerAuthority,
+) -> bool {
+    workflow.gate.claim == "owner" && !matches!(authority, TaskManagerAuthority::Owner)
 }
 
 fn manager_workflow_on(conn: &Connection) -> Result<(i64, WorkflowDefinition)> {
@@ -7877,6 +7967,7 @@ pub(super) fn require_task_manager_authority(
                 && current.epoch == epoch
                 && current.revision == revision
                 && current.manager.as_ref() == Some(&manager)
+                && manager_workflow_on(conn)?.1.gate.claim == "auto"
         }
     };
     if !live {
@@ -7999,18 +8090,27 @@ fn admit_auxiliary_attempt_tx(
 fn sync_manager_admission_wait(
     tx: &Transaction<'_>,
     task: &str,
+    needs_owner: bool,
     blocker: Option<&ClaimBlocker>,
     now: i64,
 ) -> Result<()> {
-    let wait = blocker.map(|blocker| core::api::OwnerWait {
-        reason: blocker
-            .detail
-            .clone()
-            .unwrap_or_else(|| "Manager admission is waiting".into()),
-        next_step: blocker_next_step(blocker),
-        next_at_ms: blocker.retry_at_ms,
-        owner_action: blocker_owner_action(blocker.reason),
-    });
+    let wait = if needs_owner {
+        Some(super::tasks::task_owner_wait_on(
+            tx,
+            task,
+            "gate:manager_claim",
+        )?)
+    } else {
+        blocker.map(|blocker| core::api::OwnerWait {
+            reason: blocker
+                .detail
+                .clone()
+                .unwrap_or_else(|| "Manager admission is waiting".into()),
+            next_step: blocker_next_step(blocker),
+            next_at_ms: blocker.retry_at_ms,
+            owner_action: blocker_owner_action(blocker.reason),
+        })
+    };
     super::coordination::sync_owner_wait_tx(tx, &format!("task-manager:{task}"), wait.as_ref(), now)
 }
 

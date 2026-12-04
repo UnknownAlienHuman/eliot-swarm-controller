@@ -175,6 +175,8 @@ struct PendingSource {
 impl Journal {
     /// Verify the whole chain without truncation before repairing lost ACKs.
     /// The base lock excludes writers from the same chain throughout recovery.
+    /// For a pending source, the verifier may return no ACK only when it has
+    /// independently proved the publisher is closed. That frame stays intact.
     pub fn reconcile_restore(
         path: &Path,
         last_part: u64,
@@ -203,15 +205,15 @@ impl Journal {
         }
         let mut acknowledgements = Vec::new();
         for (&seq, pending) in &state.pending {
-            let ack = prove(
+            if let Some(ack) = prove(
                 &state.binding,
                 RestoreRecord::Source {
                     batch: &pending.batch,
                     range: None,
                 },
-            )?
-            .ok_or_else(|| integrity("Runtime restore is missing an exact source ACK"))?;
-            acknowledgements.push((seq, pending.digest, ack));
+            )? {
+                acknowledgements.push((seq, pending.digest, ack));
+            }
         }
         for (seq, digest, ack) in acknowledgements {
             state.append(ack_record(seq, digest, &ack))?;

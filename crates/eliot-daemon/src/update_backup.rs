@@ -35,6 +35,7 @@ const BACKUP_MANIFEST_VERSION: u8 = 2;
 const MAX_BACKUP_MANIFEST_BYTES: u64 = 64 * 1024 * 1024;
 const CONFIG_FILE: &str = "config.toml";
 const CONFIG_BACKUP_PREFIX: &str = "config.toml.update-";
+const LEGACY_CONFIG_BACKUP_PREFIX: &str = ".config.toml.update-";
 const MAX_CONFIG_BACKUP_BYTES: usize = MAX_CONFIG_BYTES * 6 + 1024;
 
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
@@ -381,6 +382,7 @@ pub(crate) fn copy_store_to_private_root(
 
 pub fn verify_update_backup(root: &Path, id: &str) -> Result<()> {
     let point = RuntimeRestorePoint::open(root, id.to_owned())?;
+    adopt_legacy_config_backup(root, id, &point.manifest.backup_hash)?;
     ConfigBackup::read_for_store(
         &root.join(config_backup_name(id)),
         &point.manifest.backup_hash,
@@ -405,6 +407,7 @@ pub fn complete_legacy_update_backup(
 ) -> Result<()> {
     verify_update_unpublished(root, previous, lock)?;
     let point = RuntimeRestorePoint::open(root, id.to_owned())?;
+    adopt_legacy_config_backup(root, id, &point.manifest.backup_hash)?;
     let config_path = root.join(config_backup_name(id));
     if !existing_store_file(&config_path)? {
         write_config_backup(root, id, &point.manifest.backup_hash)?;
@@ -552,6 +555,33 @@ fn config_backup_name(id: &str) -> String {
     format!("{CONFIG_BACKUP_PREFIX}{id}.json")
 }
 
+/// Dotted snapshot name sealed by releases before the rename. Adopted on
+/// read (validated, then moved to the current name), never written.
+fn legacy_config_backup_name(id: &str) -> String {
+    format!("{LEGACY_CONFIG_BACKUP_PREFIX}{id}.json")
+}
+
+/// Adopt a dotted config snapshot sealed before the rename: validate its
+/// bytes against the manifest hash, publish them under the current name,
+/// then remove the legacy file. Returns whether an adoption happened. A
+/// missing legacy file is not an error; an invalid one fails loud so a
+/// corrupt snapshot can never back a restore.
+fn adopt_legacy_config_backup(root: &Path, id: &str, store_hash: &str) -> Result<bool> {
+    if existing_store_file(&root.join(config_backup_name(id)))? {
+        return Ok(false);
+    }
+    let legacy = root.join(legacy_config_backup_name(id));
+    if !existing_store_file(&legacy)? {
+        return Ok(false);
+    }
+    let bytes = read_private_bytes(&legacy, MAX_CONFIG_BACKUP_BYTES)?;
+    ConfigBackup::decode(&bytes, store_hash)?;
+    replace_file_atomically(root, &config_backup_name(id), &bytes, true)?;
+    fs::remove_file(&legacy).map_err(|error| io_error("remove legacy config snapshot", error))?;
+    sync_directory(root)?;
+    Ok(true)
+}
+
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ConfigBackup {
@@ -589,7 +619,11 @@ impl ConfigBackup {
 
     fn read_for_store(path: &Path, store_hash: &str) -> Result<(Self, String)> {
         let bytes = read_private_bytes(path, MAX_CONFIG_BACKUP_BYTES)?;
-        let backup: Self = serde_json::from_slice(&bytes)
+        Self::decode(&bytes, store_hash)
+    }
+
+    fn decode(bytes: &[u8], store_hash: &str) -> Result<(Self, String)> {
+        let backup: Self = serde_json::from_slice(bytes)
             .map_err(|_| restore_gap("invalid config.toml rollback backup"))?;
         if backup.store_hash != store_hash
             || backup
@@ -606,7 +640,7 @@ impl ConfigBackup {
                 "config.toml backup does not match the retained Store backup",
             ));
         }
-        Ok((backup, eliot_core::task_revision_digest(&bytes)))
+        Ok((backup, eliot_core::task_revision_digest(bytes)))
     }
 
     fn restore(&self, root: &Path) -> Result<()> {
@@ -682,7 +716,8 @@ fn update_backup_manifest_id(name: &str) -> Option<&str> {
 }
 
 fn config_backup_id(name: &str) -> Option<&str> {
-    name.strip_prefix(CONFIG_BACKUP_PREFIX)?
+    name.strip_prefix(CONFIG_BACKUP_PREFIX)
+        .or_else(|| name.strip_prefix(LEGACY_CONFIG_BACKUP_PREFIX))?
         .strip_suffix(".json")
 }
 
@@ -783,7 +818,7 @@ fn recover_runtime_restore_inner(root: &Path, marker: &Path, store: &Store) -> R
                 "Legacy Task source has no ordered restore receipt",
             ))
         } else if let Some(last_part) = last_part {
-            retention::verify_restored_retirement(&plugins, &name, last_part, &id, &manifest)
+            retention::verify_restored_retirement(&plugins, &name, last_part, &id, &manifest, store)
                 .and_then(|retired| {
                     if retired {
                         return Ok(());
@@ -791,7 +826,6 @@ fn recover_runtime_restore_inner(root: &Path, marker: &Path, store: &Store) -> R
                     recover_runtime_journal(
                         &plugins.join(&name),
                         last_part,
-                        &sources,
                         manifest.event_high_water,
                         store,
                     )
@@ -827,11 +861,12 @@ fn recover_runtime_restore_inner(root: &Path, marker: &Path, store: &Store) -> R
 fn recover_runtime_journal(
     path: &Path,
     last_part: u64,
-    sources: &[RuntimeSourceWatermark],
     high_water: i64,
     store: &Store,
 ) -> Result<()> {
+    let retention_floor = store.retention_watermark()?;
     let mut start = None;
+    let mut closed = false;
     let mut identity = String::new();
     Journal::reconcile_restore(
         path,
@@ -845,11 +880,13 @@ fn recover_runtime_journal(
                         "journal filename differs from its binding ({identity})"
                     )));
                 }
-                start = prove_runtime_start(store, binding, &identity)?;
+                (start, closed) = restore_runtime_binding(store, binding, &identity)?;
                 Ok(None)
             }
             RestoreRecord::Command(command) => {
-                if !prove_runtime_command(store, binding, start.as_ref(), command, false)? {
+                if !closed
+                    && !prove_runtime_command(store, binding, start.as_ref(), command, false)?
+                {
                     return Err(restore_gap(format!(
                         "backup cannot prove original dispatch of {} ({identity}, operation {})",
                         command.method, command.op_id,
@@ -864,21 +901,93 @@ fn recover_runtime_journal(
                         "backup cannot prove source {source} batch {batch_id} at its original Store position ({identity})"
                     ))
                 };
-                let bound = has_runtime_watermark(sources, binding, source);
-                if !bound || range.is_some_and(|(_, last)| last > high_water) {
+                if range.is_some_and(|(_, last)| last > high_water) {
                     return Err(missing_receipt());
                 }
-                let ack = runtime_source_ack(store, start.as_ref(), batch)?
-                    .filter(|ack| {
-                        ack.last_seq <= high_water
-                            && range
-                                .is_none_or(|expected| expected == (ack.first_seq, ack.last_seq))
-                    })
-                    .ok_or_else(missing_receipt)?;
-                Ok(Some(ack))
+                if closed {
+                    // The backup already revoked this publisher and settled
+                    // process custody. Leave any unacknowledged frame intact.
+                    return Ok(None);
+                }
+                if let Some(ack) = runtime_source_ack(store, start.as_ref(), batch)?.filter(|ack| {
+                    ack.last_seq <= high_water
+                        && range.is_none_or(|expected| expected == (ack.first_seq, ack.last_seq))
+                }) {
+                    return Ok(Some(ack));
+                }
+                if let Some((first, last)) = range
+                    && first > 0
+                    && last <= retention_floor
+                    && store
+                        .read_retained_events(first - 1, 1, Some(last))?
+                        .is_empty()
+                {
+                    // The journal ACK identifies the original Store span.
+                    // A zero-event ACK cannot prove the source cursor at backup.
+                    return Ok(None);
+                }
+                Err(missing_receipt())
             }
         },
     )
+}
+
+fn restore_runtime_binding(
+    store: &Store,
+    binding: &Binding,
+    identity: &str,
+) -> Result<(Option<eliot_core::CommandScope>, bool)> {
+    use eliot_core::{AttemptStatus, ExecutionScope, NativeWorkEvidence};
+    if let ExecutionScope::AgentGeneration {
+        agent_id,
+        generation,
+    } = &binding.scope
+        && binding.start_rev.is_none()
+    {
+        let ended = store.get_agent(agent_id)?.is_some_and(|agent| {
+            agent.generation > *generation
+                || (agent.generation == *generation && agent.state.is_terminal())
+        });
+        let closed = ended && store.has_retired_runtime_custody(agent_id, *generation)?;
+        let start = store.generation_start_command(agent_id, *generation)?;
+        if start
+            .as_ref()
+            .is_some_and(|start| agent_start_matches(start, binding))
+            || (closed && start.is_none())
+        {
+            return Ok((None, closed));
+        }
+        return Err(restore_gap(format!(
+            "backup is missing the original start binding ({identity})"
+        )));
+    }
+    let start = prove_runtime_start(store, binding, identity)?;
+    let Some(intent) = start
+        .as_ref()
+        .map(|scope| store.task_runtime_intent(scope))
+        .transpose()?
+        .flatten()
+    else {
+        return Ok((start, false));
+    };
+    let closed = match intent.attempt.status {
+        AttemptStatus::Lost => intent.attempt.native_work == NativeWorkEvidence::ConfirmedAbsent,
+        AttemptStatus::Parked | AttemptStatus::Stopped => {
+            intent
+                .workspace
+                .is_some_and(|workspace| match workspace.stop_proof {
+                    Some(eliot_store::TaskStopProof::ProcessExited { identity, .. }) => {
+                        intent.process_identity.as_ref() == Some(&identity)
+                    }
+                    Some(eliot_store::TaskStopProof::ConfirmedAbsent { .. }) => {
+                        intent.attempt.native_work == NativeWorkEvidence::ConfirmedAbsent
+                    }
+                    None => false,
+                })
+        }
+        _ => false,
+    };
+    Ok((start, closed))
 }
 
 fn has_runtime_watermark(
@@ -958,13 +1067,7 @@ fn prove_runtime_start(
         ) => {
             if store
                 .generation_start_command(agent_id, *generation)?
-                .is_some_and(|start| {
-                    start.id == binding.start_op_id
-                        && !matches!(
-                            start.state,
-                            eliot_core::CommandState::Accepted | eliot_core::CommandState::Queued
-                        )
-                })
+                .is_some_and(|start| agent_start_matches(&start, binding))
             {
                 return Ok(None);
             }
@@ -996,6 +1099,14 @@ fn prove_runtime_start(
     Err(restore_gap(format!(
         "backup is missing the original start binding ({identity})"
     )))
+}
+
+fn agent_start_matches(start: &eliot_core::Command, binding: &Binding) -> bool {
+    start.id == binding.start_op_id
+        && !matches!(
+            start.state,
+            eliot_core::CommandState::Accepted | eliot_core::CommandState::Queued
+        )
 }
 
 fn prove_runtime_command(
@@ -1275,6 +1386,7 @@ pub fn restore_update_backup(
     require_absent(&intent_path)?;
     require_absent(&root.join(RUNTIME_RESTORE))?;
     let point = RuntimeRestorePoint::open(root, id.to_owned())?;
+    adopt_legacy_config_backup(root, id, &point.manifest.backup_hash)?;
     let (config, config_hash) = ConfigBackup::read_for_store(
         &root.join(config_backup_name(id)),
         &point.manifest.backup_hash,
@@ -1542,7 +1654,11 @@ pub fn discard_update_backup(root: &Path, id: &str) -> Result<()> {
             removed = true;
         }
     }
-    for name in [backup_manifest_name(id), config_backup_name(id)] {
+    for name in [
+        backup_manifest_name(id),
+        config_backup_name(id),
+        legacy_config_backup_name(id),
+    ] {
         let file = root.join(name);
         if existing_store_file(&file)? {
             validate_private_file(&file)?;
@@ -1651,7 +1767,11 @@ fn update_backup_bytes(root: &Path, id: &str) -> u64 {
                 .unwrap_or(0);
         }
     }
-    for name in [backup_manifest_name(id), config_backup_name(id)] {
+    for name in [
+        backup_manifest_name(id),
+        config_backup_name(id),
+        legacy_config_backup_name(id),
+    ] {
         bytes += fs::symlink_metadata(root.join(name))
             .map(|metadata| metadata.len())
             .unwrap_or(0);

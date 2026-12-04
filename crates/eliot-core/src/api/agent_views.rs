@@ -1459,6 +1459,16 @@ pub struct ProjectGitPublicationView {
     pub hardened: Option<HardenedGitHubPublication>,
 }
 
+impl ProjectGitPublicationView {
+    pub fn supports_hardened_task_publication(&self) -> bool {
+        self.hardened.as_ref().is_none_or(|policy| {
+            self.task_publication == TaskPublicationMode::Main
+                || (self.task_publication == TaskPublicationMode::PullRequest
+                    && policy.app.is_none())
+        })
+    }
+}
+
 #[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HardenedGitHubPublication {

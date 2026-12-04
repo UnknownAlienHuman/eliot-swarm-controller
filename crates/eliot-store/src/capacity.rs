@@ -706,6 +706,26 @@ impl Store {
         Ok(self.owned_exit_proof(agent, generation)?.is_complete())
     }
 
+    /// Durable release evidence survives pruning of exited process rows. An
+    /// open OS or native source still fences restore for this generation.
+    pub fn has_retired_runtime_custody(&self, agent: &str, generation: i64) -> Result<bool> {
+        self.ensure_committed_reads()?;
+        let agent = parse_agent_id(agent)?;
+        if !has_native_source_drain_tx(&self.connection, agent, generation)? {
+            return Ok(false);
+        }
+        let owner = format!("agent:{}#{generation}", format_agent_id(agent));
+        self.connection
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM source_state
+                      WHERE agent=?1 AND generation=?2 AND source='os' AND state='closed')
+                    AND NOT EXISTS(SELECT 1 FROM processes WHERE owner=?3 AND state<>'exited')",
+                params![agent, generation, owner],
+                |row| row.get(0),
+            )
+            .map_err(sql_error!())
+    }
+
     /// Bind recorded process exit to this Store's exact local Windows Job.
     /// The caller still has to verify the named Job and close the OS source.
     #[cfg(windows)]

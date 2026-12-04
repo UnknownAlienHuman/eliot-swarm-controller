@@ -129,7 +129,7 @@ struct GitProcessContext {
     environment: TransportEnvironment,
     helper: Option<FrozenSetupFile>,
     hardened: Option<eliot_core::api::HardenedGitHubBinding>,
-    hardened_receipt: Option<String>,
+    hardened_receipt: Option<(task_publication::hardened::Effect, String)>,
     protocol: String,
     binding: Option<GitProcessBinding>,
     integration_sender: Option<(
@@ -2128,26 +2128,27 @@ async fn run_owned_git(
             .is_some_and(|arg| matches!(arg.to_str(), Some("push" | "fetch" | "ls-remote")))
     {
         let sending = args.first().is_some_and(|arg| arg == "push");
-        let expected =
-            if sending {
-                if context.integration_sender.is_none() {
-                    return Err(not_allowed(
-                        "A hardened Git update requires journal ownership",
-                    ));
-                }
-                Some(context.hardened_receipt.as_deref().ok_or_else(|| {
-                    not_allowed("Hardened publication has no current qualification")
-                })?)
-            } else {
-                None
-            };
+        let (effect, expected) = if sending {
+            if context.integration_sender.is_none() {
+                return Err(not_allowed(
+                    "A hardened Git update requires journal ownership",
+                ));
+            }
+            let (effect, receipt) = context
+                .hardened_receipt
+                .as_ref()
+                .ok_or_else(|| not_allowed("Hardened publication has no current qualification"))?;
+            (*effect, Some(receipt.as_str()))
+        } else {
+            (task_publication::hardened::Effect::Main, None)
+        };
         let helper = task_publication::hardened::git_helper_argument()?;
         overrides.extend([
             ("credential.helper", helper),
             ("credential.useHttpPath", "true".to_owned()),
             ("http.followRedirects", "false".to_owned()),
         ]);
-        task_publication::hardened::bind_helper(&mut command, hardened, expected)?;
+        task_publication::hardened::bind_helper(&mut command, hardened, effect, expected)?;
     }
     command.env("GIT_CONFIG_COUNT", overrides.len().to_string());
     for (index, (key, value)) in overrides.iter().enumerate() {

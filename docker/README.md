@@ -22,7 +22,11 @@ and permissions: unsafe roots fail, and the image never silently chmods host dat
 Use `--init` to reap exited descendants. No privileged mode, Docker socket mount,
 host PID namespace or cgroup delegation is needed.
 
-For unattended startup, add `--restart unless-stopped` to `docker run`.
+For unattended startup, add `--restart on-failure:3` to `docker run`.
+An unlimited policy would silently rearm an exhausted start limit on every
+container restart; the bounded policy stops the container after its retries
+while still starting it after a host reboot. Never use `unless-stopped`
+here: a persistent failure would burn four more daemon starts per restart.
 The main command is an unprivileged supervisor. Killing the Swarm daemon inside
 the container leaves the supervisor, its Codex Runtimes and the loopback Agent
 MCP bridge running. The supervisor starts a replacement daemon within its limit
@@ -31,16 +35,18 @@ of four starts in four minutes. A committed
 Runtime protocol and Store schema match the image. Restarting the container boots
 the image binary. Use `docker stop eliot` to keep the container stopped.
 
-When the daemon exhausts the limit, the supervisor records the failure in the
-data volume and exits nonzero. Docker applies the container's configured restart
-policy. If the container stays down, read the reason and recovery action using
-the same data volume.
+When the daemon exhausts the limit, the supervisor retains one exhaustion
+record in the data volume and exits nonzero instead of minting a marker per
+restart cycle. Once the restart policy is spent the container stays down.
+Read the reason and recovery action using the same data volume:
 
 ```sh
 docker run --rm --mount source=eliot-data,target=/data,readonly eliot:linux status
 ```
 
-After a successful start, the incident appears in the Owner Inbox.
+Fix the cause, then rearm deliberately with `docker start eliot`.
+After a successful start, the single retained incident appears in the Owner
+Inbox.
 
 ## Frozen dependencies
 

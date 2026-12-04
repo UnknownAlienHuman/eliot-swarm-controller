@@ -9,10 +9,10 @@ use crate::{
         store_policy::ensure_store_pin_supported,
         types::{
             NativeClientInfo, NativeDiscoveryConfigReadResponse, NativeDiscoverySourceKind,
-            NativeDiscoveryStatus, NativeDiscoveryThread, NativeInitializeParams,
-            NativeInitializeResponse, NativeModelEntry, NativeModelListParams,
-            NativeModelListResponse, NativeThreadArchiveParams, NativeThreadListParams,
-            NativeThreadListResponse,
+            NativeDiscoveryStatus, NativeDiscoveryThread, NativeInitializeCapabilities,
+            NativeInitializeParams, NativeInitializeResponse, NativeModelEntry,
+            NativeModelListParams, NativeModelListResponse, NativeThreadArchiveParams,
+            NativeThreadListParams, NativeThreadListResponse,
         },
     },
     route::CodexRoute,
@@ -418,11 +418,21 @@ pub(crate) async fn list_models(
     route: &CodexRoute,
     metadata_secrets: &[String],
     diagnostic_secrets: &[String],
+    experimental_api: bool,
     deadline: Instant,
 ) -> Result<Vec<NativeModelEntry>> {
     let cwd = launch.cwd.clone();
     let (mut probe, drainer, _initialized) =
-        start_initialized_reader(launch, metadata_secrets, diagnostic_secrets, deadline).await?;
+        start_read_only_native(deadline, native_start_failed, || {
+            initialize_reader_attempt(
+                &launch,
+                metadata_secrets,
+                diagnostic_secrets,
+                experimental_api,
+                deadline,
+            )
+        })
+        .await?;
     let probe_result: Result<Vec<NativeModelEntry>> = async {
         let client = probe.client();
         route
@@ -1303,7 +1313,13 @@ pub(crate) async fn start_initialized_reader(
     deadline: Instant,
 ) -> Result<(NativeProcess, JoinHandle<()>, NativeInitializeResponse)> {
     start_read_only_native(deadline, native_start_failed, || {
-        initialize_reader_attempt(&launch, metadata_secrets, diagnostic_secrets, deadline)
+        initialize_reader_attempt(
+            &launch,
+            metadata_secrets,
+            diagnostic_secrets,
+            false,
+            deadline,
+        )
     })
     .await
 }
@@ -1312,6 +1328,7 @@ async fn initialize_reader_attempt(
     launch: &NativeLaunch,
     metadata_secrets: &[String],
     diagnostic_secrets: &[String],
+    experimental_api: bool,
     deadline: Instant,
 ) -> Result<StartupAttempt<(NativeProcess, JoinHandle<()>, NativeInitializeResponse)>> {
     let (mut native, drainer, native_frame_seen) =
@@ -1323,6 +1340,7 @@ async fn initialize_reader_attempt(
         &client,
         metadata_secrets,
         deadline,
+        experimental_api,
         &mut initialize_response_received,
         &mut initialize_request_failed,
     )
@@ -1454,6 +1472,7 @@ async fn initialize_reader(
     client: &NativeClient,
     secrets: &[String],
     deadline: Instant,
+    experimental_api: bool,
     response_received: &mut bool,
     request_failed: &mut bool,
 ) -> Result<NativeInitializeResponse> {
@@ -1463,7 +1482,9 @@ async fn initialize_reader(
             version: env!("CARGO_PKG_VERSION").to_owned(),
             title: Some("Eliot discovery".to_owned()),
         },
-        capabilities: None,
+        capabilities: experimental_api.then_some(NativeInitializeCapabilities {
+            experimental_api: true,
+        }),
     };
     let params = serde_json::to_value(init).map_err(|_| invalid_page())?;
     let initialized = match client.call("initialize", params, deadline).await {

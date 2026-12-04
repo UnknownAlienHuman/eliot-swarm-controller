@@ -565,6 +565,29 @@ impl PluginHost {
         workspace: Option<String>,
         deadline: Instant,
     ) -> Result<ModelCatalogue> {
+        self.read_models(profile, environment, workspace, deadline, false)
+            .await
+    }
+
+    pub(crate) async fn qualify_cyber_access_program(
+        &self,
+        profile: Value,
+        environment: Value,
+        deadline: Instant,
+    ) -> Result<()> {
+        self.read_models(profile, environment, None, deadline, true)
+            .await?;
+        Ok(())
+    }
+
+    async fn read_models(
+        &self,
+        profile: Value,
+        environment: Value,
+        workspace: Option<String>,
+        deadline: Instant,
+        qualify_cyber_access_program: bool,
+    ) -> Result<ModelCatalogue> {
         let Some(harness) = profile
             .get("harness")
             .and_then(Value::as_str)
@@ -581,6 +604,7 @@ impl PluginHost {
             profile,
             workspace,
             part: ModelListPart::Models,
+            qualify_cyber_access_program,
         };
         let slot = tokio::time::timeout_at(deadline, self.discovery_slot())
             .await

@@ -310,6 +310,13 @@ async fn run_update(
             "replacement binary changed during preflight",
         ));
     }
+    #[cfg(windows)]
+    eliot_client::platform::windows::preflight_update_daemon_executable(
+        &launch_binary,
+        &working_directory,
+        &[],
+    )
+    .map_err(Failure::for_read)?;
     check_same_daemon(&data_dir, &old)?;
     let before = agents(&data_dir).await?.into_values()
         .filter(|agent| !agent.state.is_terminal())

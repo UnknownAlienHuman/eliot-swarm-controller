@@ -458,7 +458,7 @@ pub use task_integration::{
     IntegrationOutcome, IntegrationPhase, IntegrationRebuildInput, TaskCleanupEffect,
     TaskCleanupStep, TaskExternalCiProbe, TaskExternalCiWork, TaskForgeIntent, TaskForgeOutcome,
     TaskIntegrationStep, TaskPrIntent, TaskPrReceipt, TaskPublicationCandidate,
-    TaskPublicationText, TaskPushAdmission, TaskPushTarget,
+    TaskPublicationText, TaskPublicationWork, TaskPushAdmission, TaskPushTarget,
 };
 pub use tasks::{TaskAggregateReview, TaskExport, TaskExportNotice};
 mod work_truth;
