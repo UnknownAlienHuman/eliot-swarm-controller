@@ -798,7 +798,6 @@ fn disk_usage_line(usage: &eliot_core::api::DiskUsageView) -> String {
 }
 
 pub(crate) async fn start_daemon(data_dir: &Path, json_output: bool) -> Result<u8, Failure> {
-    let start_ms = daemon_now_ms();
     #[cfg(windows)]
     let acl_problem = eliot_client::DataDir::open_existing(data_dir)
         .err()
@@ -810,7 +809,8 @@ pub(crate) async fn start_daemon(data_dir: &Path, json_output: bool) -> Result<u
     }
     let executable = std::env::current_exe()
         .map_err(|error| Failure::new(1, format!("cannot locate Eliot executable: {error}")))?;
-    eliot_client::startup::start_daemon_process(&executable, data_dir)
+    let start_ms = eliot_client::startup::start_daemon_process(&executable, data_dir)
+        .await
         .map_err(Failure::for_read)?;
     let log_path = data_dir.join("logs").join("daemon.log");
     if json_output {
