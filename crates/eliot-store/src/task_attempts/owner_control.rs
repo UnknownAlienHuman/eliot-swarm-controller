@@ -407,7 +407,7 @@ fn resume_tx(
 }
 
 fn task_infra_custody_blocker(tx: &Transaction<'_>, task: &str) -> Result<String> {
-    let blocker: Option<(String, Option<String>, Option<String>, Option<String>, String)> = db!(
+    let blocker = db!(
         tx.query_row(
             "SELECT a.attempt_id,i.op_id,i.kind,i.state,a.status
              FROM tasks t JOIN task_attempts a ON a.attempt_id=t.current_attempt_id AND a.task_id=t.id
@@ -417,23 +417,21 @@ fn task_infra_custody_blocker(tx: &Transaction<'_>, task: &str) -> Result<String
              ORDER BY CASE WHEN i.op_id IS NOT NULL THEN 0 ELSE 1 END,
                       i.created_at DESC,i.op_id DESC LIMIT 1",
             [task],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+            |row| {
+                let attempt: String = row.get(0)?;
+                if let Some(op_id) = row.get::<_, Option<String>>(1)? {
+                    let kind: String = row.get(2)?;
+                    let state: String = row.get(3)?;
+                    Ok(format!("Attempt {attempt}, runtime operation {op_id} ({kind} {state})"))
+                } else {
+                    let state: String = row.get(4)?;
+                    Ok(format!("Attempt {attempt} (status {state}) has open custody without an unsettled runtime operation"))
+                }
+            },
         )
         .optional()
     );
-    let Some((attempt, op_id, kind, state, attempt_state)) = blocker else {
-        return Ok("current Attempt custody evidence is incomplete".into());
-    };
-    if let Some(op_id) = op_id {
-        return Ok(format!(
-            "Attempt {attempt}, runtime operation {op_id} ({} {})",
-            kind.as_deref().unwrap_or("unknown kind"),
-            state.as_deref().unwrap_or("unknown state")
-        ));
-    }
-    Ok(format!(
-        "Attempt {attempt} (status {attempt_state}) has open custody without an unsettled runtime operation"
-    ))
+    Ok(blocker.unwrap_or_else(|| "current Attempt custody evidence is incomplete".into()))
 }
 
 fn outcome(
