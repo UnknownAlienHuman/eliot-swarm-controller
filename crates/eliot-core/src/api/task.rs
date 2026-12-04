@@ -397,7 +397,7 @@ pub struct TaskTurnCommand {
 impl TaskTurnCommand {
     pub fn validate(&self) -> Result<()> {
         validate_task_turn_scope(&self.scope)?;
-        validate_ulid(&self.runtime_id)?;
+        crate::validate_command_id(&self.runtime_id)?;
         validate_native_turn_id(&self.turn_id)?;
         if let TaskTurnAction::Steer { text } = &self.action {
             validate_task_steer_text(text)?;
