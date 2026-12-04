@@ -728,6 +728,15 @@ impl Router {
         } else {
             None
         };
+        let wip = match &proof {
+            Some(proof) => {
+                self.inner
+                    .workspaces
+                    .capture_stopped_task(intent, proof, self.run_cancellation_receiver())
+                    .await?
+            }
+            None => None,
+        };
         let proven = proof.is_some();
         let unproven = !proven && readback_scope.is_some();
         let mut store = self.inner.store.lock().await;
@@ -741,6 +750,7 @@ impl Router {
         let change = store.settle_task_start_recovery(
             &intent.scope,
             proof,
+            wip.as_ref(),
             &operation_id(),
             &operation_id(),
             now_ms(),
@@ -879,11 +889,38 @@ impl Router {
                         Some(&error),
                     );
                 }
-                let scope = intent.scope;
+                let scope = &intent.scope;
                 match self.inner.plugin_host.stop_task(scope.clone()).await {
-                    Ok(receipt)
-                        if receipt.scope == scope && receipt.state == TaskRuntimeState::Stopped =>
+                    Ok((receipt, proof))
+                        if receipt.scope == *scope
+                            && receipt.state == TaskRuntimeState::Stopped =>
                     {
+                        let wip = match self
+                            .inner
+                            .workspaces
+                            .capture_stopped_task(&intent, &proof, shutdown)
+                            .await
+                        {
+                            Ok(wip) => wip,
+                            Err(error) => {
+                                return self
+                                    .defer_task_intent(
+                                        scope,
+                                        TaskIntentWork::Readback,
+                                        "task.stop_wip_unconfirmed",
+                                        &error,
+                                    )
+                                    .await;
+                            }
+                        };
+                        let mut store = self.inner.store.lock().await;
+                        let change =
+                            store.record_task_stop_proof(scope, &proof, wip.as_ref(), now_ms())?;
+                        self.publish_locked(&change.events);
+                        drop(store);
+                        if let TaskStopProof::ProcessExited { identity, .. } = &proof {
+                            self.inner.plugin_host.retire_task_plugin(scope, identity);
+                        }
                         Ok(())
                     }
                     Ok(_) => Err(Error::new(
@@ -891,7 +928,7 @@ impl Router {
                         "Task stop receipt did not match its scope",
                     )),
                     Err(failure) => {
-                        if failure.receipt.scope != scope {
+                        if failure.receipt.scope != *scope {
                             return Err(Error::new(
                                 ErrorCode::SourceIntegrity,
                                 "Task stop failure did not match its scope",
@@ -900,14 +937,14 @@ impl Router {
                         if failure.receipt.state == TaskRuntimeState::CustodyRetained {
                             let mut store = self.inner.store.lock().await;
                             let events = store.mark_task_custody_unknown(
-                                &scope,
+                                scope,
                                 TaskIntentKind::Stop,
                                 now_ms(),
                             )?;
                             self.publish_locked(&events);
                         }
                         self.defer_task_intent(
-                            &scope,
+                            scope,
                             TaskIntentWork::Readback,
                             "task.stop_unconfirmed",
                             &failure.error,

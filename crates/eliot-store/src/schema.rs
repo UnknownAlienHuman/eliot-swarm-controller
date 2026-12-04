@@ -1,7 +1,7 @@
 use super::*;
 use eliot_core::ErrorCode;
 
-pub(super) const CURRENT_SCHEMA_VERSION: i64 = TRIGGERS_VERSION;
+pub(super) const CURRENT_SCHEMA_VERSION: i64 = TASK_STOP_WIP_VERSION;
 const HARNESS_CHECK_SCHEMA_VERSION: i64 = 112;
 const WORK_TRUTH_VERSION: i64 = 113;
 const WORK_TRUTH_INTENT_VERSION: i64 = 114;
@@ -73,6 +73,7 @@ const TASK_WORKSPACE_CLEANUP_VERSION: i64 = 180;
 const TASK_EXTERNAL_CI_RECEIPT_VERSION: i64 = 181;
 const SCOPED_CONFIG_VERSION: i64 = 182;
 const TRIGGERS_VERSION: i64 = 183;
+const TASK_STOP_WIP_VERSION: i64 = 184;
 
 fn has_restart_continuation_brief_column(connection: &Connection) -> Result<bool> {
     connection
@@ -3726,6 +3727,12 @@ impl Store {
                              AND (pending_event_seq IS NULL OR pending_event_seq = pending_cursor)))
                  ) WITHOUT ROWID;",
                 Some(TRIGGERS_VERSION),
+            )?;
+        }
+        if current < TASK_STOP_WIP_VERSION {
+            self.migrate_sql(
+                "ALTER TABLE task_runtime_intents ADD COLUMN wip_json TEXT;",
+                Some(TASK_STOP_WIP_VERSION),
             )?;
         }
         Ok(())

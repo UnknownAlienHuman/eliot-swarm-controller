@@ -1,9 +1,14 @@
 mod cleanup;
+mod wip;
 
 use super::*;
 use crate::git_actions::task_publication;
+use crate::git_monitor::{GitBinding, GitProbe};
 use eliot_core::{CommandScope, ProcessIdentity, api::ProjectRegistrationView};
-use eliot_store::{TaskIntegrationRework, TaskWorkspaceCustody, TaskWorkspaceHandoff};
+use eliot_store::{
+    TaskIntegrationRework, TaskRuntimeIntent, TaskStopProof, TaskWip, TaskWorkspaceCustody,
+    TaskWorkspaceHandoff,
+};
 
 pub(crate) struct TaskWorkspaceResult {
     pub commit: String,
@@ -13,6 +18,75 @@ pub(crate) struct TaskWorkspaceResult {
 }
 
 impl WorkspaceManager {
+    /// Capture after confirmed writer exit and source drain, while the stop
+    /// still fences reuse of this Workspace.
+    pub(crate) async fn capture_stopped_task(
+        &self,
+        intent: &TaskRuntimeIntent,
+        proof: &TaskStopProof,
+        shutdown: watch::Receiver<bool>,
+    ) -> Result<Option<TaskWip>> {
+        let (Some(workspace), TaskStopProof::ProcessExited { identity, .. }) =
+            (&intent.workspace, proof)
+        else {
+            return Ok(None);
+        };
+        if !workspace.ready || workspace.attempt.role != eliot_core::AttemptRole::Executor {
+            return Ok(None);
+        }
+        let input = workspace
+            .preparation
+            .as_ref()
+            .ok_or_else(wip_identity_changed)?;
+        prove_task_workspace_mutator_exit(&workspace.scope, workspace.workspace_process.as_ref())
+            .await?;
+        let (start, retained) = self
+            .inner
+            .store
+            .lock()
+            .await
+            .task_wip_source(&intent.scope, identity)?;
+        let wip = if let Some(wip) = retained {
+            wip
+        } else {
+            let secrets: Vec<_> = self.inner.secrets.lock_recover().iter().cloned().collect();
+            let Some(wip) = wip::prepare_task_wip(
+                &workspace.scope,
+                input,
+                workspace
+                    .comparison_base()
+                    .ok_or_else(wip_identity_changed)?,
+                &self.inner.data_root,
+                Arc::new(SecretPolicy::new(secrets)),
+                shutdown.clone(),
+            )
+            .await?
+            else {
+                return Ok(None);
+            };
+            self.inner
+                .store
+                .lock()
+                .await
+                .plan_task_wip(&start, identity, &wip)?;
+            wip
+        };
+        if *shutdown.borrow() {
+            return Err(problem(
+                ErrorCode::Unavailable,
+                "Task WIP retention deferred during shutdown",
+            ));
+        }
+        self.inner
+            .store
+            .lock()
+            .await
+            .ensure_task_control_durable()?;
+        let preparation = task_git_preparation(&workspace.scope, input.clone());
+        retain_task_wip(&preparation, &wip).await?;
+        Ok(Some(wip))
+    }
+
     pub(crate) async fn inspect_task_workspace_result(
         &self,
         scope: &CommandScope,
@@ -376,8 +450,6 @@ impl WorkspaceManager {
         registration: &ProjectRegistrationView,
         source: TaskWorkspaceCustody,
     ) -> Result<TaskWorkspaceHandoff> {
-        use crate::git_monitor::{GitBinding, GitProbe};
-
         let comparison_base = source
             .comparison_base()
             .ok_or_else(|| {
@@ -412,13 +484,19 @@ impl WorkspaceManager {
         }
         prove_task_workspace_mutator_exit(&source.scope, source.workspace_process.as_ref()).await?;
         let preparation = task_git_preparation(&source.scope, input);
-        let WorkspaceCreationOutcome::Verified { head: tip, .. } =
+        let WorkspaceCreationOutcome::Verified { head, .. } =
             git.inspect_retained(&preparation).await
         else {
             return Err(problem(
                 ErrorCode::Unavailable,
                 "Previous Task Workspace branch tip could not be verified for handoff",
             ));
+        };
+        let tip = if let Some(wip) = &source.wip {
+            require_task_wip(&preparation, wip, &head).await?;
+            wip.commit.clone()
+        } else {
+            head
         };
         let common = Path::new(&preparation.repo_common_dir);
         let ancestry = GitProbe::new()?
@@ -574,6 +652,111 @@ impl WorkspaceManager {
             }
         }
     }
+}
+
+fn wip_identity_changed() -> Error {
+    problem(
+        ErrorCode::IdentityChanged,
+        "Task WIP does not match its retained Workspace and commit",
+    )
+}
+
+async fn retain_task_wip(preparation: &WorkspacePreparation, wip: &TaskWip) -> Result<()> {
+    let git = WorkspaceGit::new()?;
+    let WorkspaceCreationOutcome::Verified { head, .. } = git.inspect_retained(preparation).await
+    else {
+        return Err(wip_identity_changed());
+    };
+    if head != wip.parent {
+        return Err(wip_identity_changed());
+    }
+    let reference = format!("refs/swarm/wip/{}", wip.commit);
+    let absent = "0".repeat(wip.commit.len());
+    // Write-once by exact OID. Even after a lost reply two senders cannot
+    // replace the ref. The authoritative read below decides the outcome.
+    if !task_wip_ref_matches(preparation, wip).await? {
+        let _ = task_wip_git(
+            preparation,
+            &["update-ref", "--no-deref", &reference, &wip.commit, &absent],
+        )
+        .await;
+    }
+    require_task_wip(preparation, wip, &head).await
+}
+
+async fn require_task_wip(
+    preparation: &WorkspacePreparation,
+    wip: &TaskWip,
+    head: &str,
+) -> Result<()> {
+    if head != wip.parent || !task_wip_ref_matches(preparation, wip).await? {
+        return Err(wip_identity_changed());
+    }
+    let output = task_wip_git(
+        preparation,
+        &[
+            "show",
+            "-s",
+            "--format=%P %T",
+            "--no-show-signature",
+            &wip.commit,
+            "--",
+        ],
+    )
+    .await?;
+    let expected = format!("{} {}", wip.parent, wip.scan.tree);
+    if output.code != 0
+        || !matches!(std::str::from_utf8(&output.stdout), Ok(fields) if fields.trim() == expected)
+    {
+        return Err(wip_identity_changed());
+    }
+    Ok(())
+}
+
+async fn task_wip_ref_matches(preparation: &WorkspacePreparation, wip: &TaskWip) -> Result<bool> {
+    let reference = format!("refs/swarm/wip/{}", wip.commit);
+    let output = task_wip_git(
+        preparation,
+        &[
+            "for-each-ref",
+            "--format=%(refname) %(objectname) %(symref)",
+            &reference,
+        ],
+    )
+    .await?;
+    if output.code != 0 {
+        return Err(problem(
+            ErrorCode::Unavailable,
+            "Task WIP ref readback failed",
+        ));
+    }
+    if output.stdout.is_empty() {
+        return Ok(false);
+    }
+    let expected = format!("{reference} {} ", wip.commit);
+    if !matches!(std::str::from_utf8(&output.stdout), Ok(entry) if entry.trim_end_matches(['\r', '\n']) == expected)
+    {
+        return Err(wip_identity_changed());
+    }
+    Ok(true)
+}
+
+async fn task_wip_git(
+    preparation: &WorkspacePreparation,
+    args: &[&str],
+) -> Result<crate::git_monitor::Captured> {
+    let common = Path::new(&preparation.repo_common_dir);
+    GitProbe::new()?
+        .workspace_command_bound(
+            Path::new(&preparation.repo_path),
+            args,
+            GitBinding {
+                git_dir: common,
+                common_dir: common,
+            },
+            Instant::now() + GIT_TIME,
+        )
+        .await
 }
 
 fn task_git_preparation(
