@@ -2626,7 +2626,14 @@ impl Router {
                             )
                         })??;
                     if let Some(commit) = receipt.commit {
-                        crate::rpc_latency::record_admission(commit, receipt.writer_wait);
+                        // The group leader boundary is this admission's writer
+                        // wait: queueing until the leader acquires the writer
+                        // for the group.
+                        crate::rpc_latency::record_admission(
+                            commit,
+                            receipt.writer_wait,
+                            receipt.writer_wait,
+                        );
                     }
                     return Ok(receipt.admission);
                 }
