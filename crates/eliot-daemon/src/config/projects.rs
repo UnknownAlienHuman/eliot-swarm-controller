@@ -38,12 +38,34 @@ pub(crate) struct ProjectRegistrationConfig {
     pub profiles: Vec<String>,
     pub actions: Vec<String>,
     pub git: Option<core::api::ProjectGitView>,
+    pub cloud_copilot: Option<ProjectCloudCopilot>,
     pub interpreters: BTreeMap<String, toml::Value>,
     pub run_env: Vec<String>,
     pub format: Vec<String>,
     pub policy: Option<ProjectPolicyConfig>,
     pub command_guards: Vec<ProjectCommandGuard>,
     pub workspace: ProjectWorkspaceMode,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ProjectCloudCopilot {
+    pub repository_id: u64,
+    pub credential: CopilotSecretRef,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub(crate) enum CopilotSecretRef {
+    Env { locator: String },
+}
+
+impl CopilotSecretRef {
+    pub(crate) fn locator(&self) -> &str {
+        match self {
+            Self::Env { locator } => locator,
+        }
+    }
 }
 
 /// The account home: USERPROFILE on Windows; HOME, else the passwd entry,
@@ -242,6 +264,8 @@ pub(super) struct ProjectEntry {
     #[serde(default)]
     git: Option<core::api::ProjectGitView>,
     #[serde(default)]
+    cloud_copilot: Option<ProjectCloudCopilot>,
+    #[serde(default)]
     interpreters: BTreeMap<String, toml::Value>,
     #[serde(default)]
     run_env: Vec<String>,
@@ -390,6 +414,26 @@ pub(super) fn project_registrations_in(
         if let Some(git) = &git {
             validate_project_git_config(git, source, offset, id)?;
         }
+        if let Some(cloud) = &entry.cloud_copilot {
+            let locator = cloud.credential.locator();
+            if cloud.repository_id == 0
+                || !locator.strip_prefix("ELIOT_SECRET_").is_some_and(|suffix| {
+                    !suffix.is_empty()
+                        && suffix.len() <= 80
+                        && suffix.bytes().all(|byte| {
+                            byte.is_ascii_uppercase() || byte.is_ascii_digit() || byte == b'_'
+                        })
+                })
+            {
+                return Err(config_error_at(
+                    source,
+                    offset,
+                    &format!("projects.{id}.cloud_copilot"),
+                    "requires a repository ID and a dedicated ELIOT_SECRET_ environment SecretRef",
+                    ErrorCode::ProfileError,
+                ));
+            }
+        }
         let interpreters = entry.interpreters.clone();
         let run_env = entry.run_env.clone();
         validate_project_command_guards(id, &entry.command_guards, source, offset)?;
@@ -400,6 +444,7 @@ pub(super) fn project_registrations_in(
             profiles,
             actions,
             git,
+            cloud_copilot: entry.cloud_copilot.clone(),
             interpreters,
             run_env,
             format,

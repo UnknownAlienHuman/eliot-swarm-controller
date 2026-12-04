@@ -1,5 +1,7 @@
 #![forbid(unsafe_code)]
 
+pub mod capabilities;
+
 use eliot_core::{CommandScope, Error, ErrorCode, Result};
 use eliot_plugin::{Peer, RpcRequest};
 use serde::Deserialize;
@@ -18,17 +20,25 @@ const MAX_PAGE_SIZE: usize = 25;
 const MAX_TASK_DETAILS: usize = 150;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const READBACK_TIMEOUT: Duration = Duration::from_secs(90);
+const RESPONSE_TIMEOUT: Duration = Duration::from_secs(120);
+const PROVIDER_TOKEN_ENV: &str = "ELIOT_COPILOT_PROVIDER_TOKEN";
+const GH_PROGRAM_ENV: &str = "ELIOT_COPILOT_GH_PROGRAM";
+
+struct ProviderAuth {
+    token: String,
+    gh_path: std::path::PathBuf,
+}
 
 pub async fn run() -> Result<()> {
     let mut peer = Peer::stdio();
     let client = peer.client();
-    let mut initialized = false;
+    let mut provider_auth = None;
 
     while let Some(request) = peer.next_request().await {
         let shutdown = request.method == "shutdown";
-        let result = dispatch(&request, &mut initialized).await;
+        let result = dispatch(&request, &mut provider_auth).await;
         if client
-            .respond(request.id, result, Instant::now() + REQUEST_TIMEOUT)
+            .respond(request.id, result, Instant::now() + RESPONSE_TIMEOUT)
             .await
             .is_err()
         {
@@ -48,7 +58,7 @@ pub async fn run() -> Result<()> {
     ))
 }
 
-async fn dispatch(request: &RpcRequest, initialized: &mut bool) -> Result<Value> {
+async fn dispatch(request: &RpcRequest, provider_auth: &mut Option<ProviderAuth>) -> Result<Value> {
     match request.method.as_str() {
         "initialize" => {
             if request.params["protocol"].as_str() != Some("eliot-plugin/1") {
@@ -57,7 +67,21 @@ async fn dispatch(request: &RpcRequest, initialized: &mut bool) -> Result<Value>
                     "Copilot plugin requires eliot-plugin/1",
                 ));
             }
-            *initialized = true;
+            let token = std::env::var(PROVIDER_TOKEN_ENV)
+                .ok()
+                .filter(|value| {
+                    !value.trim().is_empty()
+                        && value.len() <= 8_192
+                        && !value.chars().any(char::is_control)
+                })
+                .ok_or_else(|| {
+                    Error::new(
+                        ErrorCode::NotAllowed,
+                        "Copilot provider SecretRef is unavailable",
+                    )
+                })?;
+            let gh_path = resolve_gh_path()?;
+            *provider_auth = Some(ProviderAuth { token, gh_path });
             Ok(json!({
                 "protocol": "eliot-plugin/1",
                 "name": "copilot",
@@ -69,7 +93,7 @@ async fn dispatch(request: &RpcRequest, initialized: &mut bool) -> Result<Value>
             }))
         }
         "cloud.describe" => {
-            require_initialized(*initialized)?;
+            require_initialized(provider_auth)?;
             Ok(json!({
                 "vendor": "github-copilot-agent-tasks",
                 "api_version": API_VERSION,
@@ -88,25 +112,39 @@ async fn dispatch(request: &RpcRequest, initialized: &mut bool) -> Result<Value>
                     "webhook": {"implemented":false,"qualified":false},
                     "max_session_min": null
                 },
-                "credential": "GitHub CLI native login, user-to-server only",
+                "credential": "explicit provider SecretRef passed only to GitHub CLI child",
                 "required_repository_permission": "Agent tasks read/write"
             }))
         }
         "cloud.start" => {
-            require_initialized(*initialized)?;
+            let provider_auth = require_initialized(provider_auth)?;
             let params: StartRequest = decode(&request.params, "Invalid Copilot start")?;
             params.validate()?;
             let marker = params.marker();
-            if verify_repository(&params.binding).await.is_err() {
+            if verify_repository(provider_auth, &params.binding)
+                .await
+                .is_err()
+            {
                 return Ok(scoped_result(
                     &params.binding.scope,
                     json!({"state":"refused","marker":marker,"reason":"repository binding or default branch check failed"}),
                 ));
             }
-            match start_once(&params.binding, &params.prompt, &marker).await {
-                Ok(task) => Ok(scoped_result(
+            match start_once(provider_auth, &params.binding, &params.prompt, &marker).await {
+                Ok(task) => {
+                    let state = if task["state"].as_str() == Some("created_unresolved") {
+                        "created_unresolved"
+                    } else {
+                        "created"
+                    };
+                    Ok(scoped_result(
+                        &params.binding.scope,
+                        json!({"state":state,"marker":marker,"task":task}),
+                    ))
+                }
+                Err(error) if error.code == ErrorCode::NotAllowed => Ok(scoped_result(
                     &params.binding.scope,
-                    json!({"state":"created","marker":marker,"task":task}),
+                    json!({"state":"refused","marker":marker,"reason":error.message}),
                 )),
                 Err(_) => Ok(scoped_result(
                     &params.binding.scope,
@@ -115,11 +153,16 @@ async fn dispatch(request: &RpcRequest, initialized: &mut bool) -> Result<Value>
             }
         }
         "cloud.readback" => {
-            require_initialized(*initialized)?;
+            let provider_auth = require_initialized(provider_auth)?;
             let params: BoundRequest = decode(&request.params, "Invalid Copilot readback")?;
             params.validate()?;
             let marker = params.marker();
-            match timeout(READBACK_TIMEOUT, find_by_marker(&params, &marker)).await {
+            match timeout(
+                READBACK_TIMEOUT,
+                find_by_marker(provider_auth, &params, &marker),
+            )
+            .await
+            {
                 Err(_) => Ok(scoped_result(
                     &params.scope,
                     json!({"state":"unknown","marker":marker,"reason":"bounded marker search timed out"}),
@@ -143,10 +186,10 @@ async fn dispatch(request: &RpcRequest, initialized: &mut bool) -> Result<Value>
             }
         }
         "cloud.poll" => {
-            require_initialized(*initialized)?;
+            let provider_auth = require_initialized(provider_auth)?;
             let params: PollRequest = decode(&request.params, "Invalid Copilot poll")?;
             params.validate()?;
-            match poll_exact(&params).await {
+            match poll_exact(provider_auth, &params).await {
                 Ok(observation) => Ok(scoped_result(&params.binding.scope, observation)),
                 Err(_) => Ok(scoped_result(
                     &params.binding.scope,
@@ -155,7 +198,7 @@ async fn dispatch(request: &RpcRequest, initialized: &mut bool) -> Result<Value>
             }
         }
         "cloud.cancel" => {
-            require_initialized(*initialized)?;
+            require_initialized(provider_auth)?;
             let params: BoundRequest = decode(&request.params, "Invalid Copilot cancel")?;
             params.validate()?;
             Ok(scoped_result(
@@ -171,15 +214,13 @@ async fn dispatch(request: &RpcRequest, initialized: &mut bool) -> Result<Value>
     }
 }
 
-fn require_initialized(initialized: bool) -> Result<()> {
-    if initialized {
-        Ok(())
-    } else {
-        Err(Error::new(
+fn require_initialized(provider_auth: &Option<ProviderAuth>) -> Result<&ProviderAuth> {
+    provider_auth.as_ref().ok_or_else(|| {
+        Error::new(
             ErrorCode::BadState,
             "Copilot plugin must be initialized before use",
-        ))
-    }
+        )
+    })
 }
 
 fn decode<T: for<'de> Deserialize<'de>>(value: &Value, message: &str) -> Result<T> {
@@ -302,14 +343,19 @@ fn validate_provider_id(value: &str) -> Result<()> {
     }
 }
 
-async fn start_once(binding: &BoundRequest, prompt: &str, marker: &str) -> Result<Value> {
+async fn start_once(
+    auth: &ProviderAuth,
+    binding: &BoundRequest,
+    prompt: &str,
+    marker: &str,
+) -> Result<Value> {
     let body = json!({
         "prompt": format!("{marker}\n\n{prompt}"),
         "base_ref": "main",
         "create_pull_request": true
     });
     let path = agent_tasks_path(binding, None);
-    let created = gh_api("POST", &path, Some(body)).await?;
+    let created = gh_api(auth, "POST", &path, Some(body)).await?;
     let task_id = created["id"].as_str().ok_or_else(provider_unavailable)?;
     validate_provider_id(task_id)?;
     if created["repository"]["id"].as_u64() != Some(binding.repository_id) {
@@ -320,8 +366,8 @@ async fn start_once(binding: &BoundRequest, prompt: &str, marker: &str) -> Resul
     }
 
     let detail_path = agent_tasks_path(binding, Some(task_id));
-    let value = match gh_api("GET", &detail_path, None).await {
-        Ok(detail) => validate_task(binding, &detail, marker, task_id, None)
+    let value = match gh_api(auth, "GET", &detail_path, None).await {
+        Ok(detail) => validate_task(auth, binding, &detail, marker, task_id, None).await
             .unwrap_or_else(|_| {
                 json!({"state":"created_unresolved","task_id":task_id,"session_id":null,"marker":marker,"result_oid":null})
             }),
@@ -332,8 +378,8 @@ async fn start_once(binding: &BoundRequest, prompt: &str, marker: &str) -> Resul
     Ok(value)
 }
 
-async fn verify_repository(binding: &BoundRequest) -> Result<()> {
-    let repo = gh_api("GET", &binding.repo_path(), None).await?;
+async fn verify_repository(auth: &ProviderAuth, binding: &BoundRequest) -> Result<()> {
+    let repo = gh_api(auth, "GET", &binding.repo_path(), None).await?;
     let expected = format!("{}/{}", binding.owner, binding.repo);
     if repo["id"].as_u64() != Some(binding.repository_id)
         || repo["full_name"]
@@ -367,8 +413,12 @@ fn agent_tasks_path(binding: &BoundRequest, task_id: Option<&str>) -> String {
     }
 }
 
-async fn find_by_marker(binding: &BoundRequest, marker: &str) -> Result<MarkerSearch> {
-    verify_repository(binding).await?;
+async fn find_by_marker(
+    auth: &ProviderAuth,
+    binding: &BoundRequest,
+    marker: &str,
+) -> Result<MarkerSearch> {
+    verify_repository(auth, binding).await?;
     let mut candidates = BTreeSet::new();
     for archived in [false, true] {
         let mut reached_end = false;
@@ -377,7 +427,7 @@ async fn find_by_marker(binding: &BoundRequest, marker: &str) -> Result<MarkerSe
                 "{}?per_page={MAX_PAGE_SIZE}&page={page}&is_archived={archived}&sort=created_at&direction=asc",
                 agent_tasks_path(binding, None)
             );
-            let listing = gh_api("GET", &path, None).await?;
+            let listing = gh_api(auth, "GET", &path, None).await?;
             let rows = listing["tasks"]
                 .as_array()
                 .ok_or_else(provider_unavailable)?;
@@ -406,7 +456,7 @@ async fn find_by_marker(binding: &BoundRequest, marker: &str) -> Result<MarkerSe
     let mut duplicate_sessions = false;
     for task_id in candidates {
         let path = agent_tasks_path(binding, Some(&task_id));
-        let task = gh_api("GET", &path, None).await?;
+        let task = gh_api(auth, "GET", &path, None).await?;
         if task["id"].as_str() != Some(&task_id)
             || task["repository"]["id"].as_u64() != Some(binding.repository_id)
         {
@@ -416,7 +466,7 @@ async fn find_by_marker(binding: &BoundRequest, marker: &str) -> Result<MarkerSe
         if marker_count > 1 {
             duplicate_sessions = true;
         } else if marker_count == 1 {
-            matches.push(validate_task(binding, &task, marker, &task_id, None)?);
+            matches.push(validate_task(auth, binding, &task, marker, &task_id, None).await?);
         }
     }
 
@@ -444,21 +494,24 @@ fn exact_marker_count(task: &Value, marker: &str) -> Result<usize> {
         .count())
 }
 
-async fn poll_exact(request: &PollRequest) -> Result<Value> {
-    verify_repository(&request.binding).await?;
+async fn poll_exact(auth: &ProviderAuth, request: &PollRequest) -> Result<Value> {
+    verify_repository(auth, &request.binding).await?;
     let path = agent_tasks_path(&request.binding, Some(&request.task_id));
-    let task = gh_api("GET", &path, None).await?;
+    let task = gh_api(auth, "GET", &path, None).await?;
     let observation = validate_task(
+        auth,
         &request.binding,
         &task,
         &request.binding.marker(),
         &request.task_id,
         Some(&request.session_id),
-    )?;
+    )
+    .await?;
     Ok(observation)
 }
 
-fn validate_task(
+async fn validate_task(
+    auth: &ProviderAuth,
     binding: &BoundRequest,
     task: &Value,
     marker: &str,
@@ -504,7 +557,7 @@ fn validate_task(
     let (task_state, task_unmapped) = classify_state(raw_state);
     let raw_session_state = session["state"].as_str().ok_or_else(provider_unavailable)?;
     let (session_state, session_unmapped) = classify_state(raw_session_state);
-    let state = if task_state == session_state {
+    let mut state = if task_state == session_state {
         task_state
     } else {
         "active"
@@ -523,19 +576,100 @@ fn validate_task(
             })
             .collect::<Vec<_>>()
     });
+    let pull_requests = artifacts
+        .as_ref()
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| item["id"].as_u64())
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let mut result_oid = None;
+    let mut pull_request = None;
+    if state == "terminal_ok" && !pull_requests.is_empty() {
+        if pull_requests.len() != 1 || session["base_ref"].as_str() != Some("main") {
+            state = "terminal_result_unverified";
+        } else if let Some(branch) = session["head_ref"].as_str().filter(|value| safe_ref(value)) {
+            match read_terminal_pull_request(auth, binding, pull_requests[0], branch).await {
+                Ok((oid, number)) => {
+                    result_oid = Some(oid);
+                    pull_request = Some(number);
+                }
+                Err(_) => state = "terminal_result_unverified",
+            }
+        } else {
+            state = "terminal_result_unverified";
+        }
+    }
     Ok(json!({
         "state":state,
         "provider_state":if unmapped {"unmapped"} else {raw_state},
         "provider_state_unmapped":unmapped,
         "task_id":task_id,
         "session_id":observed_session,
+        "pull_request":pull_request,
         "head_ref":head_ref,
         "base_ref":session["base_ref"].as_str().filter(|value| safe_ref(value)),
         "artifacts":artifacts.unwrap_or_default(),
         "last_observation":task["updated_at"].as_str().filter(|value| value.len() <= 64 && !value.chars().any(char::is_control)),
-        "result_oid":null,
+        "result_oid":result_oid,
         "provider_cancel":false
     }))
+}
+
+async fn read_terminal_pull_request(
+    auth: &ProviderAuth,
+    binding: &BoundRequest,
+    artifact_id: u64,
+    expected_head_ref: &str,
+) -> Result<(String, u64)> {
+    if !expected_head_ref.starts_with("copilot/") {
+        return Err(provider_unavailable());
+    }
+    // The task artifact carries a numeric ID. Resolve its PR number against
+    // the exact provider branch and verify the artifact identity again on GET.
+    let list_path = format!(
+        "{}/pulls?state=open&base=main&head={}%3A{expected_head_ref}&per_page=2",
+        binding.repo_path(),
+        binding.owner
+    );
+    let listing = gh_api(auth, "GET", &list_path, None).await?;
+    let number = listing
+        .as_array()
+        .filter(|items| items.len() == 1)
+        .and_then(|items| items[0]["number"].as_u64())
+        .ok_or_else(provider_unavailable)?;
+    let path = format!("{}/pulls/{number}", binding.repo_path());
+    let pull = gh_api(auth, "GET", &path, None).await?;
+    if pull["number"].as_u64() != Some(number)
+        || (number != artifact_id && pull["id"].as_u64() != Some(artifact_id))
+        || pull["base"]["repo"]["id"].as_u64() != Some(binding.repository_id)
+        || pull["head"]["repo"]["id"].as_u64() != Some(binding.repository_id)
+        || pull["base"]["ref"].as_str() != Some("main")
+        || pull["base"]["repo"]["full_name"]
+            .as_str()
+            .is_none_or(|name| {
+                !name.eq_ignore_ascii_case(&format!("{}/{}", binding.owner, binding.repo))
+            })
+        || pull["head"]["repo"]["full_name"]
+            .as_str()
+            .is_none_or(|name| {
+                !name.eq_ignore_ascii_case(&format!("{}/{}", binding.owner, binding.repo))
+            })
+        || pull["head"]["ref"].as_str() != Some(expected_head_ref)
+        || pull["state"].as_str() != Some("open")
+        || pull["merged"].as_bool() != Some(false)
+    {
+        return Err(provider_unavailable());
+    }
+    let oid = pull["head"]["sha"]
+        .as_str()
+        .ok_or_else(provider_unavailable)?;
+    if !matches!(oid.len(), 40 | 64) || !oid.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(provider_unavailable());
+    }
+    Ok((oid.to_ascii_lowercase(), number))
 }
 
 fn validated_sessions<'a>(
@@ -586,7 +720,13 @@ fn classify_state(raw_state: &str) -> (&'static str, bool) {
 fn safe_ref(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= 255
-        && !value.chars().any(char::is_control)
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'.' | b'-' | b'_'))
+        && !value.contains("..")
+        && value
+            .split('/')
+            .all(|component| !component.is_empty() && !component.starts_with('.'))
         && !value.starts_with('-')
 }
 
@@ -604,11 +744,17 @@ fn provider_unavailable() -> Error {
     )
 }
 
-async fn gh_api(method: &str, path: &str, body: Option<Value>) -> Result<Value> {
-    let mut command = gh_command()?;
+async fn gh_api(
+    auth: &ProviderAuth,
+    method: &str,
+    path: &str,
+    body: Option<Value>,
+) -> Result<Value> {
+    let mut command = gh_command(auth)?;
     command.kill_on_drop(true);
     command
         .arg("api")
+        .arg("--include")
         .arg("--hostname")
         .arg("github.com")
         .arg("--method")
@@ -649,38 +795,68 @@ async fn gh_api(method: &str, path: &str, body: Option<Value>) -> Result<Value> 
     })
     .await
     .map_err(|_| provider_unavailable())??;
-    if !output.0.success() || output.1.len() > MAX_RESPONSE_BYTES {
+    if output.1.len() > MAX_RESPONSE_BYTES {
         return Err(provider_unavailable());
     }
-    serde_json::from_slice(&output.1).map_err(|_| provider_unavailable())
+    let text = std::str::from_utf8(&output.1).map_err(|_| provider_unavailable())?;
+    let (headers, body) = text
+        .split_once("\r\n\r\n")
+        .or_else(|| text.split_once("\n\n"))
+        .ok_or_else(provider_unavailable)?;
+    let mut status_line = headers
+        .lines()
+        .next()
+        .ok_or_else(provider_unavailable)?
+        .split_ascii_whitespace();
+    if !status_line
+        .next()
+        .is_some_and(|version| version.starts_with("HTTP/"))
+    {
+        return Err(provider_unavailable());
+    }
+    let status = status_line
+        .next()
+        .and_then(|value| value.parse::<u16>().ok())
+        .ok_or_else(provider_unavailable)?;
+    if method == "POST" && matches!(status, 400 | 401 | 403 | 404 | 422) {
+        return Err(Error::new(
+            ErrorCode::NotAllowed,
+            format!("GitHub refused Copilot create (HTTP {status})"),
+        ));
+    }
+    let expected_status = if method == "POST" { 201 } else { 200 };
+    if !output.0.success() || status != expected_status {
+        return Err(provider_unavailable());
+    }
+    serde_json::from_str(body).map_err(|_| provider_unavailable())
+}
+
+fn resolve_gh_path() -> Result<std::path::PathBuf> {
+    let value = std::env::var_os(GH_PROGRAM_ENV).ok_or_else(provider_unavailable)?;
+    let path = std::path::PathBuf::from(value);
+    if !path.is_absolute() || !path.is_file() {
+        return Err(provider_unavailable());
+    }
+    Ok(path)
 }
 
 #[expect(
     clippy::disallowed_methods,
-    reason = "The remote adapter invokes the installed GitHub CLI as its credential boundary."
+    reason = "This process uses the configured GitHub CLI for its provider API transport."
 )]
 #[expect(
     clippy::disallowed_types,
-    reason = "The provider transport owns the configured GitHub CLI invocation."
+    reason = "The provider process isolates an explicit token to one GitHub CLI child."
 )]
-fn gh_command() -> Result<Command> {
-    let search = std::env::var_os("PATH").ok_or_else(provider_unavailable)?;
-    let name = if cfg!(windows) { "gh.exe" } else { "gh" };
-    let path = std::env::split_paths(&search)
-        .filter(|directory| directory.is_absolute())
-        .map(|directory| directory.join(name))
-        .find(|candidate| candidate.is_file())
-        .ok_or_else(provider_unavailable)?;
-    let mut command = Command::new(path);
-    for name in [
-        "GH_TOKEN",
-        "GITHUB_TOKEN",
-        "GH_ENTERPRISE_TOKEN",
-        "GITHUB_ENTERPRISE_TOKEN",
-        "GH_HOST",
-        "GH_DEBUG",
-    ] {
-        command.env_remove(name);
+fn gh_command(auth: &ProviderAuth) -> Result<Command> {
+    let mut command = Command::new(&auth.gh_path);
+    command.env_clear();
+    command
+        .env("GH_TOKEN", &auth.token)
+        .env("GH_HOST", "github.com")
+        .env("GH_PROMPT_DISABLED", "1");
+    if let Some(system_root) = std::env::var_os("SystemRoot") {
+        command.env("SystemRoot", system_root);
     }
     Ok(command)
 }

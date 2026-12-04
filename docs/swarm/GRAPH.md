@@ -25,6 +25,7 @@
 | Определение Task/workflow/routes/triggers и его ревизия | API → Store; Git-экспортёр после COMMIT из export_pending | [store](implementation/store.md), [config](implementation/config.md) |
 | Команда runtime | controller записывает намерение в Store, runtime подтверждает по op_id | [automata](implementation/automata.md), [runtime](implementation/runtime.md) |
 | Remote ref/main | отдельный forge-процесс по допущенному IntegrationStep; local — текущий владелец, hardened — изолированная identity | [integrator](implementation/integrator.md), [github](implementation/plugins/github.md) |
+| Remote Runtime binding | Store Task Attempt owner; provider ref, marker and terminal evidence are fenced by the original Runtime start intent | [cloud agents](implementation/plugins/cloud-agents.md) |
 
 Outbox и export_pending — служебные записи атомарного перехода, не новые независимые сущности с собственной политикой. Store не вызывает Git или харнесс в транзакции. Grant и Route не требуют отдельного второго записываемого источника рядом с конфигурацией.
 

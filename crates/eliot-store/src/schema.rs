@@ -1,7 +1,7 @@
 use super::*;
 use eliot_core::ErrorCode;
 
-pub(super) const CURRENT_SCHEMA_VERSION: i64 = EXTERNAL_CALL_ID_RETENTION_VERSION;
+pub(super) const CURRENT_SCHEMA_VERSION: i64 = TASK_REMOTE_RUNTIME_VERSION;
 const HARNESS_CHECK_SCHEMA_VERSION: i64 = 112;
 const WORK_TRUTH_VERSION: i64 = 113;
 const WORK_TRUTH_INTENT_VERSION: i64 = 114;
@@ -77,6 +77,7 @@ const TASK_STOP_WIP_VERSION: i64 = 184;
 const REMOVE_RUNTIME_TIMERS_VERSION: i64 = 185;
 const EXTENSION_CONFIG_VERSION: i64 = 186;
 const EXTERNAL_CALL_ID_RETENTION_VERSION: i64 = 187;
+const TASK_REMOTE_RUNTIME_VERSION: i64 = 188;
 
 fn has_restart_continuation_brief_column(connection: &Connection) -> Result<bool> {
     connection
@@ -451,7 +452,7 @@ impl Store {
                  FROM task_attempts;
 
                  CREATE TABLE task_attempt_custody_new (
-                     task_id TEXT NOT NULL,
+                     swarm_task_id TEXT NOT NULL,
                      gen INTEGER NOT NULL,
                      attempt_id TEXT NOT NULL UNIQUE,
                      custody_namespace TEXT NOT NULL,
@@ -3795,6 +3796,46 @@ impl Store {
                             ELSE 0 END);"
                 ),
                 Some(EXTERNAL_CALL_ID_RETENTION_VERSION),
+            )?;
+        }
+        if current < TASK_REMOTE_RUNTIME_VERSION {
+            self.migrate_sql(
+                "CREATE TABLE task_remote_runtimes (
+                     op_id TEXT PRIMARY KEY,
+                     swarm_task_id TEXT NOT NULL,
+                     rev INTEGER NOT NULL,
+                     gen INTEGER NOT NULL,
+                     attempt_id TEXT NOT NULL,
+                     scope_json TEXT NOT NULL CHECK (json_valid(scope_json)),
+                     vendor TEXT NOT NULL,
+                     repository_owner TEXT NOT NULL,
+                     repository_name TEXT NOT NULL,
+                     repository_id INTEGER NOT NULL CHECK (repository_id > 0),
+                     credential_locator TEXT NOT NULL,
+                     account_id TEXT NOT NULL,
+                     launch_marker TEXT NOT NULL UNIQUE,
+                     task_id TEXT,
+                     session_id TEXT,
+                     poll_cursor INTEGER NOT NULL DEFAULT 0 CHECK (poll_cursor >= 0),
+                     last_observation TEXT,
+                     provider_state TEXT,
+                     state_class TEXT NOT NULL CHECK (state_class IN
+                         ('active','waiting_input','terminal_ok','terminal_fail','terminal_cancel','unknown')),
+                     orphan INTEGER NOT NULL DEFAULT 0 CHECK (orphan IN (0,1)),
+                     orphan_reason TEXT,
+                     terminal_id TEXT,
+                     next_poll_at_ms INTEGER NOT NULL,
+                     result_branch TEXT,
+                     result_oid TEXT,
+                     created_at_ms INTEGER NOT NULL,
+                     updated_at_ms INTEGER NOT NULL,
+                     UNIQUE (swarm_task_id,rev,gen,attempt_id),
+                     FOREIGN KEY (op_id) REFERENCES task_runtime_intents(op_id)
+                 ) WITHOUT ROWID;
+                 CREATE INDEX task_remote_runtime_due ON task_remote_runtimes(next_poll_at_ms,op_id)
+                     WHERE terminal_id IS NULL OR (state_class='terminal_ok' AND result_oid IS NULL AND orphan=0);
+                 CREATE INDEX task_remote_runtime_attempt ON task_remote_runtimes(swarm_task_id,gen,attempt_id,rev DESC);",
+                Some(TASK_REMOTE_RUNTIME_VERSION),
             )?;
         }
         Ok(())

@@ -167,9 +167,19 @@ impl Router {
             }
             store.selected_route(&request.route_id)?
         };
-        let verify_vendor = eliot_plugin::install::discovery_for(&route.harness)?
-            .version_identity
-            .and_then(|identity| identity.qualify_file);
+        if route.harness == "copilot" && !owner_qualification {
+            return Err(Error::new(
+                ErrorCode::ProfileError,
+                "the remote Copilot route requires an explicit Owner `swarm routes qualify`",
+            ));
+        }
+        let verify_vendor = if route.harness == "copilot" {
+            None
+        } else {
+            eliot_plugin::install::discovery_for(&route.harness)?
+                .version_identity
+                .and_then(|identity| identity.qualify_file)
+        };
         if verify_vendor.is_some() && !owner_qualification {
             return Err(Error::new(
                 ErrorCode::ProfileError,
@@ -454,6 +464,64 @@ impl Router {
         deadline: Instant,
     ) -> Result<(RouteQualificationTarget, Option<HarnessProcessProfile>)> {
         let profile = route.qualification_profile();
+        if route.harness == "copilot" {
+            if route.model != "copilot-default" {
+                return Err(Error::new(
+                    ErrorCode::ProfileError,
+                    "Copilot Task routes require the copilot-default model selector",
+                ));
+            }
+            let mut target = RouteQualificationTarget {
+                route_id: route.id.clone(),
+                harness: route.harness.clone(),
+                model: route.model.clone(),
+                account_id: route.account.clone(),
+                process_profile_id: profile.to_owned(),
+                process_profile_rev: Some(qualification_metadata_digest(&json!([
+                    "github-copilot-agent-tasks",
+                    "2026-03-10",
+                    route.model,
+                    route.account,
+                ]))?),
+                // Project CloudCopilot SecretRef applicability is checked at
+                // Task admission, where the registered Project is available.
+                credential_selector: Some(CredentialRouteSelector {
+                    identity: qualification_metadata_digest(&json!([
+                        "github-copilot-agent-tasks",
+                        route.account,
+                    ]))?,
+                    applicable: true,
+                }),
+                executable: None,
+                restrictions: Default::default(),
+            };
+            // Pin the adapter implementation, not a provider-side process. This
+            // identity is only used to invalidate qualification after a binary
+            // change; Task execution must route through the remote controller.
+            let executable = std::env::current_exe()
+                .ok()
+                .and_then(|path| std::fs::canonicalize(path).ok())
+                .and_then(|path| {
+                    let metadata = std::fs::metadata(&path).ok()?;
+                    let modified = metadata
+                        .modified()
+                        .ok()?
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .ok()?;
+                    Some(eliot_core::api::RouteExecutableIdentity {
+                        path: path.to_string_lossy().into_owned(),
+                        size: metadata.len(),
+                        modified: (modified.as_secs(), modified.subsec_nanos()),
+                        linux_file_revision: None,
+                        sha256: None,
+                    })
+                });
+            if let Some(mut identity) = executable {
+                crate::adhoc::record_executable_digest(&mut identity, deadline)?;
+                target.executable = Some(identity);
+            }
+            return Ok((target, None));
+        }
         let mut target = RouteQualificationTarget {
             route_id: route.id.clone(),
             harness: route.harness.clone(),
@@ -2604,6 +2672,16 @@ async fn check_selected_route(
     observed_version: &mut Option<String>,
 ) -> std::result::Result<(), RouteQualificationRefusal> {
     use RouteQualificationRefusal as Refusal;
+    if target.harness == "copilot" {
+        if target.process_profile_rev.is_none() {
+            return Err(Refusal::ProcessProfileUnavailable);
+        }
+        if target.executable.is_none() {
+            return Err(Refusal::ExecutableMissing);
+        }
+        *observed_version = Some("2026-03-10".to_owned());
+        return Ok(());
+    }
     let capabilities = HarnessCapabilities::of(&target.harness);
     if let Some(reason) = crate::config::unverified_process_restriction(target.restrictions) {
         return Err(reason);

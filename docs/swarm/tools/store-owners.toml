@@ -887,6 +887,12 @@ legacy_writers = []
 callers = ["src/plugin_host/host/task_runtime.rs", "src/router/command/task_execution.rs"]
 
 [[table]]
+name = "task_remote_runtimes"
+owner = "src/task_attempts/remote.rs"
+legacy_writers = []
+callers = ["src/router/command/task_execution/cloud.rs", "src/router/task_records.rs"]
+
+[[table]]
 name = "task_admissions"
 owner = "src/tasks.rs"
 legacy_writers = []

@@ -6829,3 +6829,12 @@ target = "plugins/cloud-agents.md"
 take = "Translate scoped cloud Runtime qualification requests into the GitHub Agent Tasks preview API."
 why = "Keep provider dispatch, exact marker search and state interpretation in the Copilot adapter."
 src = "checked"
+
+[[entry]]
+path = "crates/eliot-daemon/src/router/command/task_execution/cloud.rs"
+fate = "keep"
+stage = 11
+target = "plugins/cloud-agents.md"
+take = "Dispatch the existing scoped Task start to the isolated provider process and reconcile the original Runtime binding."
+why = "Cloud dispatch shares the Task controller and pauses on an unknown external effect."
+src = "checked"

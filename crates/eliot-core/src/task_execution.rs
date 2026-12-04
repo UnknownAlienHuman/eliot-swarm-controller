@@ -474,6 +474,21 @@ pub enum TaskExecutionEvent {
         result: TaskResultTransition,
         park_op_id: String,
     },
+    /// A remote provider has reached a terminal state and its spent Attempt is closed.
+    RemoteTerminal {
+        scope: CommandScope,
+    },
+    RemoteTerminalFailure {
+        scope: CommandScope,
+    },
+    RemoteOrphaned {
+        scope: CommandScope,
+        native_work: NativeWorkEvidence,
+    },
+    /// Admit a pinned change from a settled remote executor without reopening its Attempt.
+    RemoteResultSubmitted {
+        scope: CommandScope,
+    },
     ResultParked {
         scope: CommandScope,
     },
@@ -879,6 +894,8 @@ lifecycle_rules! {
         CLAIM_TTL_RETRY: [Claimed] "claim_ttl" ["below_limit"] => Some(TaskStatus::Ready);
         CLAIM_TTL_LIMIT: [Claimed] "claim_ttl" ["at_limit"] => Some(TaskStatus::Held), "infra";
         RESULT_CHANGE: [Running] "result_change" ["committed_diff"] => Some(TaskStatus::Checking);
+        REMOTE_TERMINAL_FAILURE_ANALYSIS: [Running] "cloud_terminal_failed" ["terminal_fail_or_cancel_analysis"] => Some(TaskStatus::Held), "analysis";
+        REMOTE_TERMINAL_FAILURE_BUDGET: [Running] "cloud_terminal_failed" ["terminal_fail_or_cancel_budget"] => Some(TaskStatus::Held), "budget";
         RESULT_MISSING: [Running] "result_change" ["false_done_below_limit"] => None;
         RESULT_MISSING_ANALYSIS: [Running] "result_change" ["false_done_analysis"] => Some(TaskStatus::Held), "analysis";
         RESULT_MISSING_BUDGET: [Running] "result_change" ["false_done_budget"] => Some(TaskStatus::Held), "budget";
@@ -941,6 +958,8 @@ lifecycle_rules! {
         ATTEMPT_RESUME_UNCERTAIN: [Starting] "resume_failed" ["native_work_not_proven_absent"] => Some(AttemptStatus::Stopping);
         ATTEMPT_STOP: [Starting,Running,Parked,Lost] "stop_requested" ["unconditional"] => Some(AttemptStatus::Stopping);
         ATTEMPT_EXIT: [Stopping] "stop_confirmed" ["no_retry"] => Some(AttemptStatus::Stopped);
+        ATTEMPT_REMOTE_TERMINAL: [Starting,Running,Stopping,Lost] "provider_terminal_result" ["provider_terminal"] => Some(AttemptStatus::Stopped);
+        ATTEMPT_REMOTE_ORPHAN: [Starting,Running,Stopping] "remote_orphaned" ["provider_custody_unknown"] => Some(AttemptStatus::Lost);
         ATTEMPT_RETRY: [Stopping,Lost] "stop_confirmed" ["same_attempt_retry"] => Some(AttemptStatus::Starting);
         ATTEMPT_PROVIDER_PARK: [Stopping,Lost] "park_confirmed" ["provider_and_spent"] => Some(AttemptStatus::Parked);
         ATTEMPT_OWNER_PARK: [Stopping,Lost] "park_confirmed" ["owner_pause_and_spent"] => Some(AttemptStatus::Parked);
@@ -1206,6 +1225,82 @@ pub fn reduce_task_execution(
                 scope: stop_scope(attempt, park_op_id.clone())?,
                 reason: reason.to_owned(),
             });
+        }
+        TaskExecutionEvent::RemoteTerminal { scope } => {
+            let attempt = validate_current_attempt(&state, scope)?;
+            if attempt.role != AttemptRole::Executor
+                || !matches!(
+                    attempt.status,
+                    AttemptStatus::Starting
+                        | AttemptStatus::Running
+                        | AttemptStatus::Stopping
+                        | AttemptStatus::Lost
+                )
+            {
+                return Err(invalid_transition(
+                    "remote terminal requires active executor custody",
+                ));
+            }
+            let attempt = current_attempt_mut(&mut state, scope)?;
+            attempt.native_work = NativeWorkEvidence::Observed;
+            attempt.budget_charge = BudgetCharge::Spent;
+            ATTEMPT_REMOTE_TERMINAL.apply(&mut attempt.status)?;
+            facts.push(TaskExecutionFact::StopConfirmed {
+                scope: scope.clone(),
+            });
+        }
+        TaskExecutionEvent::RemoteOrphaned { scope, native_work } => {
+            let attempt = validate_current_attempt(&state, scope)?;
+            if attempt.role != AttemptRole::Executor
+                || !matches!(
+                    attempt.status,
+                    AttemptStatus::Starting | AttemptStatus::Running | AttemptStatus::Stopping
+                )
+                || !matches!(
+                    native_work,
+                    NativeWorkEvidence::Unknown | NativeWorkEvidence::Observed
+                )
+            {
+                return Err(invalid_transition(
+                    "remote orphan requires uncertain executor custody",
+                ));
+            }
+            let attempt = current_attempt_mut(&mut state, scope)?;
+            attempt.native_work = *native_work;
+            if *native_work == NativeWorkEvidence::Observed {
+                attempt.budget_charge = BudgetCharge::Spent;
+            }
+            ATTEMPT_REMOTE_ORPHAN.apply(&mut attempt.status)?;
+        }
+        TaskExecutionEvent::RemoteResultSubmitted { scope } => {
+            let attempt = validate_current_attempt(&state, scope)?;
+            if state.status != TaskStatus::Running
+                || attempt.role != AttemptRole::Executor
+                || attempt.status != AttemptStatus::Stopped
+                || attempt.budget_charge != BudgetCharge::Spent
+            {
+                return Err(invalid_transition(
+                    "remote result requires the current stopped executor Attempt",
+                ));
+            }
+            RESULT_CHANGE.apply_task(&mut state)?;
+        }
+        TaskExecutionEvent::RemoteTerminalFailure { scope } => {
+            let attempt = validate_current_attempt(&state, scope)?;
+            if state.status != TaskStatus::Running
+                || attempt.role != AttemptRole::Executor
+                || attempt.status != AttemptStatus::Stopped
+                || attempt.budget_charge != BudgetCharge::Spent
+            {
+                return Err(invalid_transition(
+                    "remote terminal failure requires its stopped executor Attempt",
+                ));
+            }
+            if state.attempts_left > 0 {
+                REMOTE_TERMINAL_FAILURE_ANALYSIS.apply_task(&mut state)?;
+            } else {
+                REMOTE_TERMINAL_FAILURE_BUDGET.apply_task(&mut state)?;
+            }
         }
         TaskExecutionEvent::ResultParked { scope } => {
             let attempt = current_attempt_mut(&mut state, scope)?;
