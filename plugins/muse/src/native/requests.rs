@@ -657,17 +657,58 @@ fn resolve_choice<'a>(
         }
         return Ok(choice);
     }
-    let mut candidates = choices.iter().filter(|choice| compatible(&choice.decision));
-    match (candidates.next(), candidates.next()) {
-        (Some(only), None) => Ok(only),
-        (None, _) => Err(Error::new(
+    let compatible: Vec<&OfferedChoice> = choices
+        .iter()
+        .filter(|choice| compatible(&choice.decision))
+        .collect();
+    match compatible.as_slice() {
+        [] => Err(Error::new(
             ErrorCode::Invalid,
             format!("no approval choice is currently offered for {verb}"),
         )),
-        (Some(_), Some(_)) => Err(Error::new(
-            ErrorCode::Invalid,
-            format!("more than one approval choice is offered for {verb}; name choice_id"),
-        )),
+        [only] => Ok(*only),
+        // The owner inbox offers bare verbs without a choice id, and native
+        // offers routinely pair a one-shot choice with a session/policy
+        // variant. Rejecting here strands the decision: the same bare verb
+        // rejects identically on every retry while the native turn waits.
+        // Prefer the narrowest compatible scope so a bare verb always means
+        // "this once". Ties at the narrowest rank stay ambiguous.
+        many => {
+            let mut best = many[0];
+            let mut tied = false;
+            for choice in many[1..].iter().copied() {
+                let (rank, best_rank) = (
+                    choice_scope_rank(&choice.decision),
+                    choice_scope_rank(&best.decision),
+                );
+                if rank < best_rank {
+                    best = choice;
+                    tied = false;
+                } else if rank == best_rank {
+                    tied = true;
+                }
+            }
+            if tied {
+                Err(Error::new(
+                    ErrorCode::Invalid,
+                    format!("more than one approval choice is offered for {verb}; name choice_id"),
+                ))
+            } else {
+                Ok(best)
+            }
+        }
+    }
+}
+
+/// Narrowness rank for an approve/deny-compatible native decision: a bare
+/// verb decides the smallest scope offered (one-shot before session before
+/// policy amendment). Unknown decisions rank last and never win.
+fn choice_scope_rank(decision: &str) -> u8 {
+    match decision {
+        "approved" | "denied" => 0,
+        "approvedForSession" => 1,
+        "approvedPolicyAmendment" | "deniedPolicyAmendment" => 2,
+        _ => u8::MAX,
     }
 }
 
@@ -897,20 +938,23 @@ fn reply_to_user_input_cancel(
     command_id: &str,
     session_id: &str,
 ) -> Result<NativeReply> {
-    let args = args.as_object().ok_or_else(|| {
-        Error::new(
-            ErrorCode::Invalid,
-            "cancel reply args must be an object with only reason",
-        )
-    })?;
-    if args.keys().any(|key| key != "reason") {
+    // Deny commands arrive in the universal approve/deny shape
+    // ({choice_id?, feedback?}, enforced at admission): a bare inbox deny
+    // carries nulls. A cancel takes no choice; owner feedback, when given,
+    // travels as the native cancel reason.
+    let args = eliot_plugin::session::approval_reply_args(args)?;
+    if args
+        .get("choice_id")
+        .is_some_and(|choice_id| !choice_id.is_null())
+    {
         return Err(Error::new(
             ErrorCode::Invalid,
-            "cancel reply args must be an object with only reason",
+            "cancel reply takes no choice",
         ));
     }
-    let reason = match args.get("reason") {
+    let reason = match args.get("feedback") {
         None => None,
+        Some(Value::Null) => None,
         Some(Value::String(reason)) if !reason.is_empty() => Some(reason.clone()),
         Some(_) => {
             return Err(Error::new(
