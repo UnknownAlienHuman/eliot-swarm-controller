@@ -10030,7 +10030,29 @@ impl Store {
         ) = db!(self.connection.query_row(
             "SELECT d.definition, (SELECT json_group_array(json_object(
                      'task_id', c.id, 'rev', c.rev, 'status', c.status,
-                     'criteria', json_extract(member.value,'$.criteria')))
+                     'planned_rev', json_extract(member.value,'$.rev'),
+                     'criteria', json_extract(member.value,'$.criteria'),
+                     'terminal_event', json((
+                         SELECT json_object('seq', e.seq, 'kind', e.kind)
+                         FROM events e
+                         LEFT JOIN integration_steps step
+                             ON e.kind='task.step_merged'
+                             AND step.id=json_extract(e.data,'$.step_id') AND step.task_id=c.id
+                         WHERE e.source='daemon'
+                           AND e.kind IN ('task.done','task.step_merged','task.cancelled',
+                                          'task.integration_cancel_applied')
+                           AND COALESCE(json_extract(e.data,'$.task_id'),
+                                        json_extract(e.data,'$.scope.task'))=c.id
+                           AND ((c.status='cancelled'
+                                 AND e.kind IN ('task.cancelled','task.integration_cancel_applied'))
+                                OR (c.status='done' AND c.rev=json_extract(member.value,'$.rev')
+                                    AND ((e.kind='task.done'
+                                          AND COALESCE(json_extract(e.data,'$.scope.rev'),
+                                                       json_extract(e.data,'$.subject.rev'))=c.rev)
+                                         OR (e.kind='task.step_merged'
+                                             AND step.rev=c.rev AND step.gen=c.gen))))
+                         ORDER BY e.seq DESC LIMIT 1
+                     ))))
                  FROM json_each(t.children) member
                  JOIN tasks c ON c.id=json_extract(member.value,'$.task_id') AND c.parent=t.id),
                (SELECT json_extract(e.data,'$.verdict.request') FROM events e
