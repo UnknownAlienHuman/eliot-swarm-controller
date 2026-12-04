@@ -143,7 +143,7 @@ fn restart_resume_base_eligibility() -> String {
           )
           AND json_extract(custody_event.data, '$.orphan_possible') = 0
     ) OR (
-        {windows_owned_exit} AND ({clean_idle_session})
+        {windows_owned_exit}
         AND EXISTS (SELECT 1 FROM owned_exits owned
                     WHERE owned.agent = a.id AND owned.generation = a.generation)
         AND NOT EXISTS (
@@ -248,7 +248,7 @@ pub(super) fn startup_resume_pending(
     let query = format!(
         "SELECT EXISTS(SELECT 1 FROM agents a {RESTART_RESUME_EVENT}
          WHERE a.id = ?1 AND a.generation = ?2 AND restart.seq <= ?5
-           AND (NOT ?4 OR ({eligibility}
+           AND (NOT ?4 OR ({eligibility} AND {STARTUP_RESUME_UNDECIDED}
                AND (json_type(restart.data, '$.undelivered_send_id') IS NULL
                     OR ({RESTART_LINKED_LAUNCH_INPUT_VALID})))))"
     );
@@ -270,7 +270,7 @@ pub(super) fn startup_resume_pending(
 }
 
 pub(super) fn owner_stop_fences_restart_resume_tx(
-    tx: &Transaction<'_>,
+    tx: &Connection,
     agent: i64,
     generation: i64,
 ) -> Result<bool> {
@@ -282,6 +282,25 @@ pub(super) fn owner_stop_fences_restart_resume_tx(
         |row| row.get(0),
     )
     .map_err(sql_error!())
+}
+
+pub(super) fn restart_resume_blocked_on(
+    connection: &Connection,
+    agent: i64,
+    generation: i64,
+    after: i64,
+) -> Result<Option<Value>> {
+    let data = connection
+        .query_row(
+            "SELECT data FROM events INDEXED BY events_diagnose_resume_blocked
+             WHERE agent = ?1 AND generation = ?2 AND kind = 'agent.restart_resume_blocked'
+               AND seq > ?3 ORDER BY seq DESC LIMIT 1",
+            params![agent, generation, after],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()
+        .map_err(sql_error!())?;
+    data.as_deref().map(decode_json).transpose()
 }
 
 /// Check in the admission transaction, after the parent batch has settled.
@@ -358,10 +377,8 @@ pub(super) fn require_restart_resume_candidate_tx(
     }
     if restart_ancestor_fences_resume_tx(connection, agent_num)? {
         return Err(Error::new(
-            ErrorCode::BadState,
-            format!(
-                "a restart-affected ancestor must resume first. Run swarm show {agent} to identify its parent and resolve the ancestor's Resume"
-            ),
+            ErrorCode::Busy,
+            format!("restart Resume for {agent} is waiting for a restart-affected ancestor"),
         ));
     }
     let query = format!(
@@ -541,19 +558,7 @@ impl Store {
     /// seeking the partial index so an absent refusal proves nothing over
     /// the Agent's wider journal.
     pub fn restart_resume_blocked(&self, agent: &str, generation: i64) -> Result<Option<Value>> {
-        let agent = parse_agent_id(agent)?;
-        let data = self
-            .connection
-            .query_row(
-                "SELECT data FROM events INDEXED BY events_diagnose_resume_blocked
-             WHERE agent = ?1 AND generation = ?2 AND kind = 'agent.restart_resume_blocked'
-             ORDER BY seq DESC LIMIT 1",
-                params![agent, generation],
-                |row| row.get::<_, String>(0),
-            )
-            .optional()
-            .map_err(sql_error!())?;
-        data.as_deref().map(decode_json).transpose()
+        restart_resume_blocked_on(&self.connection, parse_agent_id(agent)?, generation, 0)
     }
 
     /// Name a Goal fence even when it excludes the Agent before scheduling.

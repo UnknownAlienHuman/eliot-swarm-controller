@@ -530,7 +530,7 @@ struct OwedWork {
     commands: Vec<String>,
     /// More input is waiting than one transfer can carry.
     overflow: bool,
-    resume_blocker: Option<&'static str>,
+    resume_blocker: Option<String>,
 }
 
 pub(super) fn hold_is_current(tx: &Connection, agent: &Agent, held_since: i64) -> Result<bool> {
@@ -657,20 +657,32 @@ fn safe_failed_resume_predecessor(connection: &Connection, agent: &Agent) -> Res
     Ok(unfinished.then_some(previous))
 }
 
-fn session_lost_resume_blocker(connection: &Connection, agent: &Agent) -> Result<&'static str> {
+fn session_lost_resume_blocker(
+    connection: &Connection,
+    agent: &Agent,
+    num: i64,
+    startup: Option<capacity::StartupRecovery>,
+) -> Result<String> {
+    if let Some(startup) = startup
+        && let Some(blocked) =
+            capacity::restart_resume_blocked_on(connection, num, agent.generation, startup.through)?
+        && let Some(message) = blocked.get("detail").and_then(Value::as_str)
+    {
+        return Ok(message.to_owned());
+    }
     if !core::api::is_supported_harness(&agent.harness) {
-        return Ok("The harness does not support Resume.");
+        return Ok("The harness does not support Resume.".to_owned());
     }
     if [&agent.native_scope, &agent.native_ref]
         .iter()
         .any(|value| value.as_deref().is_none_or(|value| value.trim().is_empty()))
     {
-        return Ok("No retained native session is bound to this Agent.");
+        return Ok("No retained native session is bound to this Agent.".to_owned());
     }
     if safe_failed_resume_predecessor(connection, agent)?.is_some() {
-        return Ok("The native harness refused to reopen the retained session.");
+        return Ok("The native harness refused to reopen the retained session.".to_owned());
     }
-    Ok("Automatic Resume is unavailable for this lost generation.")
+    Ok("Automatic Resume is unavailable for this lost generation.".to_owned())
 }
 
 /// The input a successor must carry, when this generation still owes work.
@@ -709,17 +721,26 @@ fn owed_work(
     }
     let resume_blocker = match reason {
         HandoffReason::SessionLost => {
-            if capacity::startup_resume_pending(
-                connection,
-                num,
-                agent.generation,
-                startup_recovery,
-            )? {
+            if capacity::owner_stop_fences_restart_resume_tx(connection, num, agent.generation)?
+                || capacity::startup_resume_pending(
+                    connection,
+                    num,
+                    agent.generation,
+                    startup_recovery,
+                )?
+            {
                 return Ok(None);
             }
-            Some(session_lost_resume_blocker(connection, agent)?)
+            Some(session_lost_resume_blocker(
+                connection,
+                agent,
+                num,
+                startup_recovery,
+            )?)
         }
-        HandoffReason::SessionBroken => Some("The native harness reported broken session history."),
+        HandoffReason::SessionBroken => {
+            Some("The native harness reported broken session history.".to_owned())
+        }
         _ => None,
     };
     let mut statement = connection
@@ -1432,7 +1453,7 @@ impl Store {
                     };
                     (
                         handoff::last_unfinished_turn(&tx, source, agent.generation)?,
-                        owed.resume_blocker.map(str::to_owned),
+                        owed.resume_blocker,
                     )
                 }
                 _ => (None, None),

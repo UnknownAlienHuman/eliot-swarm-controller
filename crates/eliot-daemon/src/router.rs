@@ -213,6 +213,22 @@ fn error_from_wire_code(code: &str, message: &str) -> Error {
     }
 }
 
+fn retry_restart_resume_admission(code: &ErrorCode) -> bool {
+    matches!(
+        code,
+        ErrorCode::Busy
+            | ErrorCode::Capacity
+            | ErrorCode::CapacityUnavailable
+            | ErrorCode::DaemonUpdateInProgress
+            | ErrorCode::Internal
+            | ErrorCode::PlatformIo
+            | ErrorCode::ProviderHeld
+            | ErrorCode::Timeout
+            | ErrorCode::Unavailable
+            | ErrorCode::Unknown
+    )
+}
+
 #[derive(Clone)]
 pub(crate) struct Router {
     inner: Arc<RouterInner>,
@@ -1673,18 +1689,7 @@ impl Router {
                             &candidate.agent,
                             candidate.generation,
                         );
-                        if matches!(
-                            error.code,
-                            ErrorCode::Busy
-                                | ErrorCode::Capacity
-                                | ErrorCode::CapacityUnavailable
-                                | ErrorCode::DaemonUpdateInProgress
-                                | ErrorCode::Internal
-                                | ErrorCode::PlatformIo
-                                | ErrorCode::Timeout
-                                | ErrorCode::Unavailable
-                                | ErrorCode::Unknown
-                        ) {
+                        if retry_restart_resume_admission(&error.code) {
                             retry_error.get_or_insert(error);
                         } else {
                             self.report_restart_resume_blocked(
@@ -1849,15 +1854,16 @@ impl Router {
         let policy = self.secret_policy_snapshot();
         let generation_field = generation.to_string();
         let fields = [("agent", agent), ("generation", generation_field.as_str())];
+        let detail = eliot_core::bound_chars(&error.message, 360);
         let message = format!(
             "Automatic resume for {} generation {} was blocked ({}). {}. Run swarm why {} to inspect the generation.",
             agent,
             generation,
             eliot_core::bound_chars(error.code.as_str(), 128),
-            eliot_core::bound_chars(&error.message, 360).trim_end_matches('.'),
+            detail.trim_end_matches('.'),
             agent
         );
-        let data = json!({"message": &message});
+        let data = json!({"message": &message, "detail": detail});
         let record: Result<bool> = {
             let mut store = self.inner.store.lock().await;
             (|| {
