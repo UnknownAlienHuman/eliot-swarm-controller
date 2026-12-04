@@ -886,5 +886,10 @@ fn gh_command(auth: &ProviderAuth) -> Command {
             command.env(variable, value);
         }
     }
+    // The forge child is spawned directly (not through the bounded native
+    // readers), so hide its console here; otherwise every provider API call
+    // flashes a window on a headless Windows daemon.
+    #[cfg(windows)]
+    eliot_plugin::native_cli::hide_console(&mut command);
     command
 }
