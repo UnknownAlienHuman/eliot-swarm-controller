@@ -2627,6 +2627,7 @@ mod cleanup {
             ));
         }
         let (state, outcome) = if request.reject.is_some() {
+            gate.view.state = TaskGateState::Rejected;
             ("cancelled", Some("gate_rejected"))
         } else {
             require_cleanup_workspace_tx(tx, &step)?;
