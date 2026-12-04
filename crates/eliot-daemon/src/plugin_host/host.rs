@@ -1710,9 +1710,24 @@ impl PluginHost {
         if HarnessCapabilities::of(&agent.harness).reader_executable_discovery {
             let cmd = agent.profile_snapshot["cmd"].as_str().unwrap_or("agy");
             let deadline = std::time::Instant::now() + crate::adhoc::DISCOVERY_BUDGET;
-            let (program, _) =
-                crate::adhoc::reader_executable(cmd, &agent.harness, deadline).await?;
-            agent.profile_snapshot["cmd"] = Value::String(program);
+            if crate::adhoc::uses_qualified_executable(&agent.harness) {
+                let candidate = crate::adhoc::resolve_qualified_executable(
+                    &self.state.store,
+                    Some(&agent.profile),
+                    &agent.harness,
+                    Some(cmd),
+                    deadline,
+                )
+                .await?;
+                crate::adhoc::write_profile_command_snapshot(
+                    &mut agent.profile_snapshot,
+                    candidate,
+                )?;
+            } else {
+                let (program, _) =
+                    crate::adhoc::reader_executable(cmd, &agent.harness, deadline).await?;
+                agent.profile_snapshot["cmd"] = Value::String(program);
+            }
         }
         let key = AgentKey {
             id: agent.id.clone(),
@@ -3288,6 +3303,23 @@ impl PluginHost {
                     "Agent generation has no recorded custody namespace",
                 ))
             })?;
+        if crate::adhoc::uses_qualified_executable(&agent.harness) {
+            let cmd = agent.profile_snapshot["cmd"].as_str().ok_or_else(|| {
+                AgentSpawnError::NotSpawned(Error::new(
+                    ErrorCode::ProfileError,
+                    "qualified Antigravity executable is missing",
+                ))
+            })?;
+            crate::adhoc::resolve_qualified_executable(
+                &self.state.store,
+                Some(&agent.profile),
+                &agent.harness,
+                Some(cmd),
+                std::time::Instant::now() + crate::adhoc::DISCOVERY_BUDGET,
+            )
+            .await
+            .map_err(AgentSpawnError::NotSpawned)?;
+        }
         let command = self
             .plugin_command(&agent.harness, Path::new(workspace), true)
             .map_err(AgentSpawnError::NotSpawned)?;

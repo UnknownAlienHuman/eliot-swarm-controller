@@ -689,6 +689,13 @@ impl PluginHost {
                     "Task start was superseded or its route qualification changed before spawn",
                 ));
             }
+            if crate::adhoc::uses_qualified_executable(harness) {
+                crate::adhoc::verify_qualified_executable(
+                    &request.executable,
+                    std::time::Instant::now() + crate::adhoc::DISCOVERY_BUDGET,
+                )
+                .await?;
+            }
             let built = build_process_environment(&request.profile)?;
             let mut supplied: Map<String, Value> = request
                 .target_environment
@@ -826,6 +833,13 @@ impl PluginHost {
                 ErrorCode::NativeNotDispatched,
                 "Task start was superseded before plugin spawn",
             ));
+        }
+        if crate::adhoc::uses_qualified_executable(harness) {
+            crate::adhoc::verify_qualified_executable(
+                &request.executable,
+                std::time::Instant::now() + crate::adhoc::DISCOVERY_BUDGET,
+            )
+            .await?;
         }
         let _prepared_mcp = if let Some(layout) =
             eliot_core::api::HarnessCapabilities::of(harness).prepared_mcp_config

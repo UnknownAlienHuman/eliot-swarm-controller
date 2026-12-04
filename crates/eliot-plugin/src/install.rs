@@ -183,10 +183,18 @@ pub enum InstallStrategy {
     NewestVerified,
 }
 
+pub type OwnerExecutableQualification =
+    fn(
+        core::api::RouteExecutableIdentity,
+        std::time::Instant,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = core::Result<()>> + Send>>;
+
 /// Adapter-owned file identity required before reading CLI version metadata.
 #[derive(Clone, Copy)]
 pub struct InstallIdentity {
-    pub matches_file: fn(&Path, std::time::Instant) -> bool,
+    pub matches_file: Option<fn(&Path, std::time::Instant) -> bool>,
+    /// Owner-authorized provenance check for a file without a local publisher proof.
+    pub qualify_file: Option<OwnerExecutableQualification>,
     pub refusal: &'static str,
 }
 

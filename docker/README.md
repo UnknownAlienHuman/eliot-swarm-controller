@@ -44,7 +44,7 @@ After a successful start, the incident appears in the Owner Inbox.
 
 ## Frozen dependencies
 
-Resolved from official sources on 2026-12-03. The Dockerfile pins the amd64 manifests and release assets from the sources below.
+Resolved from official sources on 2026-12-03. The Dockerfile pins the amd64 base images and fixed release assets from the sources below. Antigravity resolves the latest official Linux x64 manifest when its build stage runs.
 
 | Component | Version / digest |
 | --- | --- |
@@ -54,16 +54,18 @@ Resolved from official sources on 2026-12-03. The Dockerfile pins the amd64 mani
 | Claude Code | 2.1.335; [official versioned installer](https://code.claude.com/docs/en/setup#install-a-specific-version) |
 | OpenCode | 2.4.4; [official v2 installer](https://opencode.ai/v2/install) |
 | Muse | 1.4.25-R9361.1; [official Linux release manifest](https://lookaside.facebook.com/lookaside/muse/download/?channel=muse&version=1.4.25-R9361.1&file=manifest.json), SHA-256 checked |
-| Antigravity | 1.5.23; [official Linux installer manifest](https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/linux_amd64.json), frozen URL and SHA-512 checked |
+| Antigravity | Latest official Linux x64 release at build time; [official installer manifest](https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/linux_amd64.json), archive SHA-512 checked |
 | Betterleaks | v2.0.0-rc.16 (2026-11-27); [official Linux release](https://github.com/betterleaks/betterleaks/releases/tag/v2.0.0-rc.16), archive and `checksums.txt` pinned by SHA-256 |
 
 Muse and Antigravity both publish Linux builds. Their native payloads are installed
 directly using the vendor manifests, avoiding their moving launcher selection.
 Vendor software keeps its own license/terms; no donor application/source is imported.
-For Antigravity, update the Linux x64 payload pin in
-[`plugins/antigravity/src/install.rs`](../plugins/antigravity/src/install.rs)
-when updating the archive. Compute the payload size and SHA-256 from the
-`antigravity` member after verifying the archive against the vendor SHA-512.
+For a fresh Antigravity release in a Docker build, bypass the dedicated
+manifest and payload stage cache with `docker build --no-cache-filter antigravity`.
+The stage reads the latest manifest, verifies its SHA-512 archive digest, checks
+the reported CLI version, and exposes the official `antigravity` payload through
+`/usr/local/bin/agy`. The same verified current payload digest is checked during
+Owner route qualification and retained for later executable identity checks.
 Debian security packages come from the configured apt repository at build time;
 the base and harness pins do not make those packages byte reproducible.
 

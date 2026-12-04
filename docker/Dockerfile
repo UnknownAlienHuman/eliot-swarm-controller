@@ -40,12 +40,24 @@ RUN curl -fsSL 'https://lookaside.facebook.com/lookaside/muse/download/?channel=
     && echo 'c1b728fb9732503c5e1869e3ad2f2c9bdb5b2638fb4cf398d6e2c46aa6d8f94a  /usr/local/bin/muse' | sha256sum --check \
     && chmod 0755 /usr/local/bin/muse \
     && muse --version
-RUN curl -fsSL 'https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.23-4790387785728000/linux-x64/cli_linux_x64.tar.gz' -o /tmp/agy.tar.gz \
-    && echo 'cc4e39f1b45ea810ffebb0616d0d411202462429078fc95bd70ca944f6d9845c55b07c2a768107b19460aa8b7cdd83ec6894d050d43eba56dcee36414ca88397  /tmp/agy.tar.gz' | sha512sum --check \
+
+FROM runtime-base AS antigravity
+SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
+# Resolve the current official Linux x64 release. SHA-512 binds the downloaded
+# archive to Google's manifest before the one native payload is extracted.
+RUN curl -fsSL 'https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/linux_amd64.json' -o /tmp/agy-manifest.json \
+    && version=$(jq -er '.version | select(test("^[0-9]+\\.[0-9]+\\.[0-9]+$"))' /tmp/agy-manifest.json) \
+    && url=$(jq -er '.url | select(startswith("https://storage.googleapis.com/antigravity-public/antigravity-cli/"))' /tmp/agy-manifest.json) \
+    && checksum=$(jq -er '.sha512 | select(test("^[0-9a-f]{128}$"))' /tmp/agy-manifest.json) \
+    && [[ "$url" == "https://storage.googleapis.com/antigravity-public/antigravity-cli/${version}-"*/linux-x64/cli_linux_x64.tar.gz ]] \
+    && curl -fsSL "$url" -o /tmp/agy.tar.gz \
+    && printf '%s  %s\n' "$checksum" /tmp/agy.tar.gz | sha512sum --check --strict \
     && mkdir /opt/agy \
-    && tar -xzf /tmp/agy.tar.gz -C /opt/agy \
+    && tar -xzf /tmp/agy.tar.gz -C /opt/agy antigravity \
+    && test -x /opt/agy/antigravity \
+    && test "$(/opt/agy/antigravity --version)" = "$version" \
     && ln -s /opt/agy/antigravity /usr/local/bin/agy \
-    && agy --version
+    && rm /tmp/agy-manifest.json /tmp/agy.tar.gz
 
 FROM runtime-base AS scanner
 SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
@@ -69,6 +81,8 @@ RUN curl -fsSLO https://github.com/cli/cli/releases/download/v2.106.0/gh_2.106.0
 FROM runtime-base AS runtime
 COPY --from=harnesses /opt/ /opt/
 COPY --from=harnesses /usr/local/bin/ /usr/local/bin/
+COPY --from=antigravity /opt/agy/ /opt/agy/
+COPY --from=antigravity /usr/local/bin/agy /usr/local/bin/agy
 COPY --from=scanner /opt/betterleaks/ /opt/betterleaks/
 COPY --from=build /target/debug/swarm /usr/local/bin/swarm
 RUN ln -s /opt/betterleaks/betterleaks /usr/local/bin/betterleaks \

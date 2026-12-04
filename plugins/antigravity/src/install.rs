@@ -18,6 +18,23 @@ use std::{
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod provenance;
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+const CLI_FILE_IDENTITY: InstallIdentity = InstallIdentity {
+    matches_file: None,
+    qualify_file: Some(provenance::verify_latest_linux_cli),
+    refusal: "Antigravity on Linux x64 requires an Owner route qualification",
+};
+
+#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+const CLI_FILE_IDENTITY: InstallIdentity = InstallIdentity {
+    matches_file: Some(matches_cli_image),
+    qualify_file: None,
+    refusal: "executable did not establish Antigravity CLI identity and version",
+};
+
 /// Public command for the native ACP/model CLI.
 const CLI_STEM: &str = "agy";
 
@@ -207,10 +224,7 @@ pub fn discovery() -> InstallDiscovery {
         exe_stems: &["agy"],
         strategy: InstallStrategy::FirstExisting,
         cli_identity: Some(matches_cli_name),
-        version_identity: Some(InstallIdentity {
-            matches_file: matches_cli_image,
-            refusal: "executable did not establish Antigravity CLI identity and version",
-        }),
+        version_identity: Some(CLI_FILE_IDENTITY),
         allow_script_wrapper: false,
         ide_hint_subpath: Some(IDE_HINT_SUBPATH),
         timeout_label: None,
@@ -221,43 +235,6 @@ pub fn discovery() -> InstallDiscovery {
         ide_unsupported: Some(ide_unsupported_error),
         timeout_newer: None,
     }
-}
-
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-fn matches_cli_image(program: &Path, deadline: Instant) -> bool {
-    use sha2::{Digest, Sha256};
-    use std::io::Read;
-
-    // Exact `antigravity` payload from the SHA-512-verified Google Linux x64
-    // 1.5.23-4790387785728000 archive pinned in docker/Dockerfile.
-    const SIZE: u64 = 286_528_488;
-    const SHA256: [u8; 32] = [
-        0xdf, 0x8a, 0xbb, 0x2c, 0xbd, 0xec, 0x63, 0x53, 0x7f, 0xef, 0x6f, 0xf2, 0xdc, 0x4b, 0x9c,
-        0xc5, 0x79, 0x1b, 0x5d, 0xe7, 0x36, 0x30, 0xdf, 0xcc, 0x0e, 0x6c, 0x83, 0x33, 0x9d, 0x18,
-        0xd6, 0xc9,
-    ];
-    let Ok(file) = std::fs::File::open(program) else {
-        return false;
-    };
-    if !file
-        .metadata()
-        .is_ok_and(|meta| meta.is_file() && meta.len() == SIZE)
-    {
-        return false;
-    }
-    let mut file = file.take(SIZE + 1);
-    let mut buffer = [0; 64 * 1024];
-    let mut hash = Sha256::new();
-    while Instant::now() < deadline {
-        match file.read(&mut buffer) {
-            Ok(0) => {
-                return Instant::now() < deadline && hash.finalize().as_slice() == SHA256;
-            }
-            Ok(read) => hash.update(&buffer[..read]),
-            Err(_) => return false,
-        }
-    }
-    false
 }
 
 #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]

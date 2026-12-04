@@ -129,6 +129,18 @@ pub struct RouteExecutableIdentity {
     /// Linux device, inode and status-change time (seconds, nanoseconds).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub linux_file_revision: Option<(u64, u64, i64, i64)>,
+    /// SHA-256 of the executable accepted by an Owner qualification.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+}
+
+impl RouteExecutableIdentity {
+    pub fn file_revision_matches(&self, current: &Self) -> bool {
+        self.path == current.path
+            && self.size == current.size
+            && self.modified == current.modified
+            && self.linux_file_revision == current.linux_file_revision
+    }
 }
 
 /// Platform capabilities explicitly required by the Owner's launch profile.
@@ -236,6 +248,7 @@ pub enum RouteQualificationRefusal {
     ProcessProfileUnavailable,
     ExecutableMissing,
     VersionUnavailable,
+    ExecutableIdentityUnverified,
     VersionBelowMinimum { minimum: String },
     CapabilityMissing { capability: TaskRouteCapability },
     TaskRouteProbeUnverified,
@@ -256,6 +269,9 @@ impl RouteQualificationRefusal {
             Self::ProcessProfileUnavailable => "the selected process profile is unavailable".into(),
             Self::ExecutableMissing => "the selected executable is missing or unusable".into(),
             Self::VersionUnavailable => "the executable version could not be verified".into(),
+            Self::ExecutableIdentityUnverified => {
+                "the executable could not be verified against the current vendor release".into()
+            }
             Self::VersionBelowMinimum { minimum } => {
                 format!("the executable requires version {minimum} or later")
             }

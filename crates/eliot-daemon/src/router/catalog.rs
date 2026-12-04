@@ -81,7 +81,11 @@ impl Router {
                         .as_ref()
                         .map(|record| {
                             Ok(RouteQualificationBinding {
-                                target: router.route_qualification_target(&route, deadline)?,
+                                target: router.route_qualification_target(
+                                    &route,
+                                    record.binding.target.executable.as_ref(),
+                                    deadline,
+                                )?,
                                 version: record.binding.version.clone(),
                             })
                         })
@@ -108,6 +112,16 @@ impl Router {
                     ));
                 }
                 let status = match binding {
+                    Some(binding)
+                        if crate::adhoc::uses_qualified_executable(&binding.target.harness)
+                            && binding
+                                .target
+                                .executable
+                                .as_ref()
+                                .is_none_or(|file| file.sha256.is_none()) =>
+                    {
+                        RouteQualificationStatus::Stale
+                    }
                     Some(binding) => store.check_route_qualification(&binding)?,
                     None => RouteQualificationStatus::Stale,
                 };
@@ -129,7 +143,7 @@ impl Router {
     ) -> Result<RpcReply<RouteQualification>> {
         require_owner(principal)?;
         let request = params.decode()?;
-        let qualification = self.requalify_route(&request, None).await?;
+        let qualification = self.requalify_route(&request, None, true).await?;
         RpcReply::encode(qualification).map_err(|_| {
             Error::new(
                 ErrorCode::Internal,
@@ -144,6 +158,7 @@ impl Router {
         &self,
         request: &RouteQualifyRequest,
         task_id: Option<&str>,
+        owner_qualification: bool,
     ) -> Result<RouteQualification> {
         let route = {
             let store = self.inner.store.lock().await;
@@ -152,11 +167,26 @@ impl Router {
             }
             store.selected_route(&request.route_id)?
         };
+        let verify_vendor = eliot_plugin::install::discovery_for(&route.harness)?
+            .version_identity
+            .and_then(|identity| identity.qualify_file);
+        if verify_vendor.is_some() && !owner_qualification {
+            return Err(Error::new(
+                ErrorCode::ProfileError,
+                "the executable requires an explicit Owner `swarm routes qualify`",
+            ));
+        }
         let deadline = Instant::now() + crate::adhoc::DISCOVERY_BUDGET;
         let router = self.clone();
         let (route, target, process_profile) =
             crate::adhoc::blocking_discovery(deadline, move || {
-                let (target, process_profile) = router.inspect_route_profile(&route, deadline)?;
+                let (mut target, process_profile) =
+                    router.inspect_route_profile(&route, deadline)?;
+                if verify_vendor.is_some()
+                    && let Some(executable) = &mut target.executable
+                {
+                    crate::adhoc::record_executable_digest(executable, deadline)?;
+                }
                 Ok((route, target, process_profile))
             })
             .await??;
@@ -169,13 +199,14 @@ impl Router {
             }
         }
         let mut version = None;
-        let refusal = check_selected_route(&target, deadline, &mut version)
+        let refusal = check_selected_route(&target, verify_vendor, deadline, &mut version)
             .await
             .err();
         let router = self.clone();
         let readback_deadline = Instant::now() + crate::adhoc::DISCOVERY_BUDGET;
+        let executable = target.executable.clone();
         let current = crate::adhoc::blocking_discovery(readback_deadline, move || {
-            router.route_qualification_target(&route, readback_deadline)
+            router.route_qualification_target(&route, executable.as_ref(), readback_deadline)
         })
         .await??;
         if current != target {
@@ -211,10 +242,36 @@ impl Router {
     pub(crate) fn route_qualification_target(
         &self,
         route: &RouteDefinition,
+        qualified: Option<&eliot_core::api::RouteExecutableIdentity>,
         deadline: Instant,
     ) -> Result<RouteQualificationTarget> {
-        self.inspect_route_profile(route, deadline)
-            .map(|(target, _)| target)
+        let (mut target, _) = self.inspect_route_profile(route, deadline)?;
+        if let (Some(current), Some(qualified)) = (&mut target.executable, qualified)
+            && current.file_revision_matches(qualified)
+        {
+            current.sha256.clone_from(&qualified.sha256);
+        }
+        Ok(target)
+    }
+
+    pub(in crate::router) async fn resolve_launch_executable(
+        &self,
+        profile: &str,
+        harness: &str,
+        cmd: Option<&str>,
+        deadline: Instant,
+    ) -> Result<HarnessCandidate> {
+        if crate::adhoc::uses_qualified_executable(harness) {
+            return crate::adhoc::resolve_qualified_executable(
+                &self.inner.store,
+                Some(profile),
+                harness,
+                cmd,
+                deadline,
+            )
+            .await;
+        }
+        crate::adhoc::resolve_profile_command_until(profile, harness, cmd, deadline).await
     }
 
     /// Find a qualified replacement for the executable within the Agent's
@@ -266,9 +323,12 @@ impl Router {
         }
         let router = self.clone();
         let selected = route.clone();
+        let executable = retained
+            .as_ref()
+            .and_then(|record| record.binding.target.executable.clone());
         let deadline = Instant::now() + crate::adhoc::DISCOVERY_BUDGET;
         let target = crate::adhoc::blocking_discovery(deadline, move || {
-            router.route_qualification_target(&selected, deadline)
+            router.route_qualification_target(&selected, executable.as_ref(), deadline)
         })
         .await??;
         if target.executable.as_ref().is_some_and(|executable| {
@@ -284,7 +344,7 @@ impl Router {
                     id: ulid::Ulid::generate().to_string(),
                     route_id: route.id,
                 };
-                self.requalify_route(&request, None).await?
+                self.requalify_route(&request, None, false).await?
             }
             _ => return Ok(None),
         };
@@ -510,55 +570,83 @@ impl Router {
         require_owner(principal)?;
         let request: eliot_core::api::HarnessListRequest = params.decode()?;
         request.validate()?;
-        let response =
-            Self::harness_inventory(Instant::now() + crate::adhoc::DISCOVERY_BUDGET).await?;
+        let response = self
+            .harness_inventory(Instant::now() + crate::adhoc::DISCOVERY_BUDGET)
+            .await?;
         RpcReply::encode(response)
             .map_err(|_| Error::new(ErrorCode::Internal, "harness list could not be encoded"))
     }
 
-    async fn harness_inventory(deadline: Instant) -> Result<HarnessListResponse> {
+    async fn harness_inventory(&self, deadline: Instant) -> Result<HarnessListResponse> {
         // Filesystem presence plus bounded `--version` probes is blocking
         // work: run it on the blocking pool so slow native CLIs never stall
         // async command/event service. Ranked candidates are enumerated once
         // and reused for both the entry and candidate list.
-        let harnesses: Vec<HarnessEntry> = crate::adhoc::blocking_discovery(deadline, move || {
-            let mut harnesses = Vec::new();
-            for harness in SUPPORTED_HARNESSES {
-                let ranked = crate::adhoc::has_ranked_install_candidates(harness);
-                let ranked_candidates = if ranked {
-                    crate::adhoc::discover_ranked_candidates(harness, deadline)
-                } else {
-                    Vec::new()
-                };
-                let entry = if ranked {
-                    crate::adhoc::ranked_installation(harness, &ranked_candidates)
-                } else {
-                    crate::adhoc::harness_installation(harness, deadline)
-                };
-                let candidates = (!ranked_candidates.is_empty()).then_some(ranked_candidates);
-                harnesses.push(HarnessEntry {
-                    harness: (*harness).to_owned(),
-                    installed: entry
-                        .get("installed")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false),
-                    cmd: entry.get("cmd").and_then(Value::as_str).map(str::to_owned),
-                    version: entry
-                        .get("version")
-                        .and_then(Value::as_str)
-                        .map(str::to_owned),
-                    code: entry.get("code").and_then(Value::as_str).map(str::to_owned),
-                    error: entry
-                        .get("error")
-                        .and_then(Value::as_str)
-                        .map(str::to_owned),
-                    candidates,
-                    ui: HarnessCapabilities::for_harness(harness).map(harness_ui),
-                });
+        let mut harnesses: Vec<HarnessEntry> =
+            crate::adhoc::blocking_discovery(deadline, move || {
+                let mut harnesses = Vec::new();
+                for harness in SUPPORTED_HARNESSES {
+                    let ranked = crate::adhoc::has_ranked_install_candidates(harness);
+                    let ranked_candidates = if ranked {
+                        crate::adhoc::discover_ranked_candidates(harness, deadline)
+                    } else {
+                        Vec::new()
+                    };
+                    let entry = if ranked {
+                        crate::adhoc::ranked_installation(harness, &ranked_candidates)
+                    } else {
+                        crate::adhoc::harness_installation(harness, deadline)
+                    };
+                    let candidates = (!ranked_candidates.is_empty()).then_some(ranked_candidates);
+                    harnesses.push(HarnessEntry {
+                        harness: (*harness).to_owned(),
+                        installed: entry
+                            .get("installed")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false),
+                        cmd: entry.get("cmd").and_then(Value::as_str).map(str::to_owned),
+                        version: entry
+                            .get("version")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned),
+                        code: entry.get("code").and_then(Value::as_str).map(str::to_owned),
+                        error: entry
+                            .get("error")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned),
+                        candidates,
+                        ui: HarnessCapabilities::for_harness(harness).map(harness_ui),
+                    });
+                }
+                harnesses
+            })
+            .await?;
+        for entry in &mut harnesses {
+            if !crate::adhoc::uses_qualified_executable(&entry.harness) {
+                continue;
             }
-            harnesses
-        })
-        .await?;
+            match crate::adhoc::resolve_qualified_executable(
+                &self.inner.store,
+                None,
+                &entry.harness,
+                None,
+                deadline,
+            )
+            .await
+            {
+                Ok(candidate) => {
+                    entry.installed = true;
+                    entry.cmd = Some(candidate.cmd);
+                    entry.version = candidate.version;
+                    entry.error = None;
+                    entry.code = None;
+                }
+                Err(error) => {
+                    entry.error = Some(*error.message);
+                    entry.code = Some(error.code.as_str().to_owned());
+                }
+            }
+        }
         Ok(HarnessListResponse { harnesses })
     }
     /// Resolve a named profile or an ad-hoc snapshot with its discovered version.
@@ -587,7 +675,17 @@ impl Router {
             crate::adhoc::write_profile_command_snapshot(&mut snapshot, candidate)?;
             return Ok((Some(snapshot), name.to_owned(), None));
         }
-        let (cmd, discovered) = if !quota && crate::adhoc::has_ranked_install_candidates(harness) {
+        let (cmd, discovered) = if crate::adhoc::uses_qualified_executable(harness) {
+            let candidate = crate::adhoc::resolve_qualified_executable(
+                &self.inner.store,
+                None,
+                harness,
+                None,
+                deadline,
+            )
+            .await?;
+            (Some(candidate.cmd.clone()), Some(candidate))
+        } else if !quota && crate::adhoc::has_ranked_install_candidates(harness) {
             let resolve = crate::adhoc::ranked_reader_executable(harness, deadline);
             match self
                 .catalog_discovery(harness, CatalogDiscoverySource::Ranked, deadline, resolve)
@@ -645,6 +743,11 @@ impl Router {
         cmd: Option<&str>,
         deadline: Instant,
     ) -> Result<HarnessCandidate> {
+        if crate::adhoc::uses_qualified_executable(harness) {
+            return self
+                .resolve_launch_executable(label, harness, cmd, deadline)
+                .await;
+        }
         self.catalog_discovery(
             harness,
             CatalogDiscoverySource::Profile(label.to_owned(), cmd.map(str::to_owned)),
@@ -1013,6 +1116,17 @@ impl Router {
             };
             let (cmd, executable, version) = match discovered {
                 Some(candidate) => verify(candidate.cmd, candidate.version)?,
+                None if crate::adhoc::uses_qualified_executable(harness) => {
+                    let candidate = crate::adhoc::resolve_qualified_executable(
+                        &self.inner.store,
+                        Some(label),
+                        harness,
+                        Some(cmd),
+                        deadline,
+                    )
+                    .await?;
+                    verify(candidate.cmd, candidate.version)?
+                }
                 None => {
                     self.catalog_discovery(
                         harness,
@@ -1925,7 +2039,7 @@ impl Router {
         let discovery_deadline = tokio::time::Instant::from_std(deadline);
         let previous = self.cached_catalog(&key);
         let mut retained = false;
-        let harnesses = Self::harness_inventory(deadline).await?.harnesses;
+        let harnesses = self.harness_inventory(deadline).await?.harnesses;
         let mut models: Vec<ModelsCatalogEntry> = Vec::new();
         let mut failures: Vec<ModelsCatalogFailure> = Vec::new();
         let mut quotas = HashMap::new();
@@ -2485,6 +2599,7 @@ fn resume_executable_changed(agent: &Agent, binding: &RouteQualificationBinding)
 
 async fn check_selected_route(
     target: &RouteQualificationTarget,
+    verify_vendor: Option<eliot_plugin::install::OwnerExecutableQualification>,
     deadline: Instant,
     observed_version: &mut Option<String>,
 ) -> std::result::Result<(), RouteQualificationRefusal> {
@@ -2512,6 +2627,17 @@ async fn check_selected_route(
         .executable
         .as_ref()
         .ok_or(Refusal::ExecutableMissing)?;
+    if let Some(verify_vendor) = verify_vendor
+        && let Err(error) = verify_vendor(executable.clone(), deadline).await
+    {
+        crate::logging::record(
+            &eliot_core::SecretPolicy::default(),
+            "harness.executable_qualification",
+            &[],
+            Some(&error),
+        );
+        return Err(Refusal::ExecutableIdentityUnverified);
+    }
     let raw = crate::adhoc::profile_executable_version(executable, &target.harness, deadline)
         .await
         .ok()

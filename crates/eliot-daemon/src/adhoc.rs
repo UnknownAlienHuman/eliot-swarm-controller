@@ -896,6 +896,126 @@ pub(crate) fn profile_executable_identity(
     VersionKey::read(&cmd, None)?.identity()
 }
 
+pub(crate) fn uses_qualified_executable(harness: &str) -> bool {
+    discovery_for(harness).is_ok_and(|decl| {
+        decl.version_identity
+            .is_some_and(|identity| identity.qualify_file.is_some())
+    })
+}
+
+fn qualification_required() -> core::Error {
+    core::Error::new(
+        ErrorCode::ProfileError,
+        "the installed executable has no matching Owner qualification; run `swarm routes qualify` for its route",
+    )
+}
+
+pub(crate) async fn resolve_qualified_executable(
+    store: &crate::rpc_latency::StoreLock,
+    profile: Option<&str>,
+    harness: &str,
+    cmd: Option<&str>,
+    deadline: Instant,
+) -> core::Result<core::api::HarnessCandidate> {
+    let bindings = store.lock().await.qualified_executables(harness, profile)?;
+    let harness = harness.to_owned();
+    let pin = cmd.map(str::to_owned);
+    blocking_discovery(deadline, move || {
+        let mut current = profile_executable_identity(&harness, pin.as_deref(), deadline)
+            .ok_or_else(native_cmd_unavailable)?;
+        let binding = bindings
+            .into_iter()
+            .find(|binding| {
+                binding
+                    .target
+                    .executable
+                    .as_ref()
+                    .is_some_and(|saved| saved.file_revision_matches(&current))
+            })
+            .ok_or_else(qualification_required)?;
+        record_executable_digest(&mut current, deadline)?;
+        if Some(&current) != binding.target.executable.as_ref() {
+            return Err(qualification_required());
+        }
+        Ok(core::api::HarnessCandidate {
+            cmd: current.path,
+            version: binding.version,
+        })
+    })
+    .await?
+}
+
+pub(crate) async fn verify_qualified_executable(
+    executable: &core::api::RouteExecutableIdentity,
+    deadline: Instant,
+) -> core::Result<()> {
+    let mut observed = executable.clone();
+    let expected = executable
+        .sha256
+        .clone()
+        .ok_or_else(qualification_required)?;
+    blocking_discovery(deadline, move || {
+        record_executable_digest(&mut observed, deadline)?;
+        if observed.sha256.as_deref() != Some(expected.as_str()) {
+            return Err(qualification_required());
+        }
+        Ok(())
+    })
+    .await?
+}
+
+pub(crate) fn record_executable_digest(
+    executable: &mut core::api::RouteExecutableIdentity,
+    deadline: Instant,
+) -> core::Result<()> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+
+    const MAX_IMAGE_BYTES: u64 = 512 * 1024 * 1024;
+    let path = Path::new(&executable.path);
+    let canonical = path.canonicalize().map_err(|_| native_cmd_unavailable())?;
+    if canonical != path || executable.size > MAX_IMAGE_BYTES {
+        return Err(native_cmd_unavailable());
+    }
+    let read_identity = |metadata: &std::fs::Metadata| {
+        VersionKey::from_metadata(&executable.path, None, metadata).identity()
+    };
+    let matches = |metadata: &std::fs::Metadata| {
+        metadata.is_file()
+            && read_identity(metadata)
+                .is_some_and(|current| executable.file_revision_matches(&current))
+    };
+    let file = std::fs::File::open(path).map_err(|_| native_cmd_unavailable())?;
+    if !file.metadata().is_ok_and(|metadata| matches(&metadata)) {
+        return Err(qualification_required());
+    }
+    let mut reader = file.take(executable.size + 1);
+    let mut buffer = [0; 64 * 1024];
+    let mut hash = Sha256::new();
+    let mut bytes = 0;
+    loop {
+        discovery_remaining(deadline)?;
+        let len = reader
+            .read(&mut buffer)
+            .map_err(|_| native_cmd_unavailable())?;
+        if len == 0 {
+            break;
+        }
+        bytes += len as u64;
+        hash.update(&buffer[..len]);
+    }
+    if bytes != executable.size || !path.metadata().is_ok_and(|metadata| matches(&metadata)) {
+        return Err(qualification_required());
+    }
+    executable.sha256 = Some(
+        hash.finalize()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect(),
+    );
+    Ok(())
+}
+
 pub(crate) async fn profile_executable_version(
     executable: &core::api::RouteExecutableIdentity,
     harness: &str,
@@ -914,12 +1034,21 @@ fn executable_version(
     harness: &str,
     deadline: Instant,
 ) -> core::Result<Option<String>> {
-    let identity = || VersionKey::read(&executable.path, None).and_then(|key| key.identity());
-    if identity().as_ref() != Some(executable) {
+    let is_current = || {
+        VersionKey::read(&executable.path, None)
+            .and_then(|key| key.identity())
+            .is_some_and(|current| executable.file_revision_matches(&current))
+    };
+    if !is_current() {
         return Err(native_cmd_unavailable());
     }
-    let version = resolved_reader_version(&executable.path, harness, deadline)?;
-    if identity().as_ref() != Some(executable) {
+    let version = if uses_qualified_executable(harness) && executable.sha256.is_some() {
+        // The Owner's route doctor verified the same payload against its publisher.
+        probe_optional_native_version(&executable.path, None, deadline)?
+    } else {
+        resolved_reader_version(&executable.path, harness, deadline)?
+    };
+    if !is_current() {
         return Err(native_cmd_unavailable());
     }
     Ok(version)
@@ -1068,6 +1197,7 @@ impl VersionKey {
             size: self.size,
             modified: (modified.as_secs(), modified.subsec_nanos()),
             linux_file_revision: self.linux_file_revision,
+            sha256: None,
         })
     }
 
@@ -1091,15 +1221,23 @@ impl VersionKey {
 
     pub(crate) fn read(program: &str, verify: Option<&InstallDiscovery>) -> Option<Self> {
         let metadata = Path::new(program).metadata().ok()?;
-        Some(Self {
+        Some(Self::from_metadata(program, verify, &metadata))
+    }
+
+    fn from_metadata(
+        program: &str,
+        verify: Option<&InstallDiscovery>,
+        metadata: &std::fs::Metadata,
+    ) -> Self {
+        Self {
             program: program.to_owned(),
             modified: metadata.modified().ok(),
             size: metadata.len(),
-            linux_file_revision: linux_file_revision(&metadata),
+            linux_file_revision: linux_file_revision(metadata),
             adapter_verification: verify
                 .filter(|decl| decl.version_identity.is_some())
                 .map(|decl| decl.name),
-        })
+        }
     }
 }
 
@@ -1247,7 +1385,9 @@ fn probe_version_uncached(
     let program = &key.program;
     let identity = verify.and_then(|decl| decl.version_identity);
     if let Some(identity) = identity {
-        let verified = (identity.matches_file)(Path::new(program), deadline);
+        let verified = identity
+            .matches_file
+            .is_some_and(|matches| matches(Path::new(program), deadline));
         discovery_remaining(deadline)?;
         if !verified {
             return Ok(None);

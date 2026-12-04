@@ -36,6 +36,44 @@ impl Store {
         latest_qualification(&self.connection, route_id)
     }
 
+    /// Successful executable evidence belonging to currently accepted routes.
+    pub fn qualified_executables(
+        &self,
+        harness: &str,
+        profile: Option<&str>,
+    ) -> Result<Vec<RouteQualificationBinding>> {
+        self.ensure_committed_reads()?;
+        let routes = self.routes_definition()?.definition;
+        let mut bindings = Vec::new();
+        for route in routes
+            .into_iter()
+            .flat_map(|routes| routes.route)
+            .filter(|route| {
+                route.harness == harness
+                    && profile.is_none_or(|name| route.qualification_profile() == name)
+            })
+        {
+            if let Some(record) = latest_qualification(&self.connection, &route.id)?
+                && record.refusal.is_none()
+                && record.binding.target.matches_route(&route)
+                && record
+                    .binding
+                    .target
+                    .executable
+                    .as_ref()
+                    .is_some_and(|executable| {
+                        executable
+                            .sha256
+                            .as_deref()
+                            .is_some_and(|digest| eliot_core::is_lowercase_hex(digest, 64))
+                    })
+            {
+                bindings.push(record.binding);
+            }
+        }
+        Ok(bindings)
+    }
+
     pub fn check_route_qualification(
         &self,
         binding: &RouteQualificationBinding,

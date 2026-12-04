@@ -615,21 +615,24 @@ an explicit profile `cmd` is a saved pin. A missing pin never falls back to a
 different executable. An IDE-only install reports `unsupported`
 naming the IDE path with guidance to install `agy`: the IDE executable does
 not implement the native ACP/model CLI and is never launched for discovery.
-On Linux x64, discovery verifies the SHA-256 of the canonical executable
-against the payload extracted from the SHA-512-verified Google CLI `1.5.23`
-archive pinned in the [project Dockerfile](../../docker/Dockerfile). The
-[Google installer](https://antigravity.google/cli/install.sh), inspected
-2026-12-04, installs the archive's `antigravity` file as `agy`. The project
-image uses an `agy` symlink to that same file. Both layouts use the same file
-proof and a new release requires a new payload pin. The `1.5.23` ELF omits its
+On Linux x64, Owner route qualification resolves the current Google CLI
+manifest, checks the official archive's SHA-512, extracts its `antigravity`
+payload, and compares the selected canonical executable's SHA-256 with that
+payload. Google's [official installer](https://antigravity.google/cli/install.sh),
+inspected 2026-12-04, follows this manifest and checksum flow, then copies the
+archive member to the public `agy` path. The project image exposes the same
+payload through an `agy` symlink. Qualification records the verified digest,
+inode, and change time in the route executable identity. Later launches require
+that recorded identity. After an Antigravity update, the Owner qualifies the
+new executable against the current manifest. The Linux release ELF omits its
 Go module record.
 
 On Windows, discovery requires a PE console image and a valid
 Authenticode signature from Google LLC. Windows checks revocation across the
 whole chain using cached data without network retrieval. A Windows build may
 omit its Go module record.
-Windows checks the main module when a record exists. Platforms outside
-Windows and Linux x64 require the `agy` filename and matching Go module.
+Windows checks the main module when a record exists. Other platforms require
+the `agy` filename and matching Go module.
 After verifying the file,
 discovery reads bounded `--version` metadata from the executable's directory.
 The controlled launch performs ACP `initialize` under native process custody.

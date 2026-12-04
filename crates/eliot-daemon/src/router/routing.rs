@@ -895,7 +895,10 @@ impl Router {
             }
         } else {
             let cmd = snapshot["cmd"].as_str();
-            match crate::adhoc::resolve_profile_command_until(name, &harness, cmd, deadline).await {
+            match self
+                .resolve_launch_executable(name, &harness, cmd, deadline)
+                .await
+            {
                 Ok(candidate) => {
                     crate::adhoc::write_profile_command_snapshot(&mut snapshot, candidate)?;
                 }

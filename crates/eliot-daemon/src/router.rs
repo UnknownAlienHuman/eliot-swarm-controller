@@ -3172,6 +3172,7 @@ impl Router {
                     &self.inner.profile_cache,
                     &self.inner.data_root,
                     self.inner.stand_store_root.as_deref(),
+                    &self.inner.store,
                     &mut request,
                 )
                 .await
@@ -3779,6 +3780,17 @@ impl Router {
             // below.
             let install = eliot_plugin::install::discovery_for(&harness)?;
             let (cmd, selected_version) = match explicit_cmd.as_deref() {
+                selector if crate::adhoc::uses_qualified_executable(&harness) => {
+                    let candidate = self
+                        .resolve_launch_executable(
+                            &profile_name,
+                            &harness,
+                            selector,
+                            std::time::Instant::now() + crate::adhoc::DISCOVERY_BUDGET,
+                        )
+                        .await?;
+                    (Some(candidate.cmd), candidate.version)
+                }
                 Some(cmd)
                     if matches!(
                         install.strategy,
@@ -4059,7 +4071,13 @@ impl Router {
                 candidate.clone()
             } else {
                 let selector = snapshot.get("cmd").and_then(Value::as_str);
-                crate::adhoc::resolve_profile_command(&name, &harness, selector).await?
+                self.resolve_launch_executable(
+                    &name,
+                    &harness,
+                    selector,
+                    std::time::Instant::now() + crate::adhoc::DISCOVERY_BUDGET,
+                )
+                .await?
             };
             crate::adhoc::write_profile_command_snapshot(&mut snapshot, candidate)?;
         }
@@ -4398,12 +4416,14 @@ impl Router {
                 "harness does not match the selected profile",
             ));
         }
-        let candidate = crate::adhoc::resolve_profile_command(
-            &request.profile,
-            harness,
-            profile.get("cmd").and_then(Value::as_str),
-        )
-        .await?;
+        let candidate = self
+            .resolve_launch_executable(
+                &request.profile,
+                harness,
+                profile.get("cmd").and_then(Value::as_str),
+                std::time::Instant::now() + crate::adhoc::DISCOVERY_BUDGET,
+            )
+            .await?;
         crate::adhoc::write_profile_command_snapshot(&mut profile, candidate)?;
         crate::config::capture_observation_store_inputs(
             &mut profile,
@@ -7675,6 +7695,7 @@ async fn freeze_attach_profile(
     cache: &Mutex<crate::config::ProfileCache>,
     data_root: &std::path::Path,
     stand_store_root: Option<&std::path::Path>,
+    store: &crate::rpc_latency::StoreLock,
     request: &mut SubmitCommand,
 ) -> Result<()> {
     let profile_name = required_text(&request.args, "profile")?;
@@ -7686,12 +7707,19 @@ async fn freeze_attach_profile(
             "attach harness does not match the selected profile",
         ));
     }
-    let candidate = crate::adhoc::resolve_profile_command(
-        profile_name,
-        &harness,
-        snapshot.get("cmd").and_then(Value::as_str),
-    )
-    .await?;
+    let command = snapshot.get("cmd").and_then(Value::as_str);
+    let candidate = if crate::adhoc::uses_qualified_executable(&harness) {
+        crate::adhoc::resolve_qualified_executable(
+            store,
+            Some(profile_name),
+            &harness,
+            command,
+            std::time::Instant::now() + crate::adhoc::DISCOVERY_BUDGET,
+        )
+        .await?
+    } else {
+        crate::adhoc::resolve_profile_command(profile_name, &harness, command).await?
+    };
     crate::adhoc::write_profile_command_snapshot(&mut snapshot, candidate)?;
     crate::config::capture_observation_store_inputs(&mut snapshot, stand_store_root)?;
     install_frozen_profile(request, &harness, snapshot, true)
