@@ -60,6 +60,7 @@ pub(crate) async fn run_cleanup(
             scope,
             project,
             older_than,
+            retire_native_store,
             after,
         } => {
             let continuation = after
@@ -76,6 +77,7 @@ pub(crate) async fn run_cleanup(
                 },
                 project,
                 older_than,
+                retire_native_store,
                 continuation,
             };
             request.validate().map_err(Failure::for_read)?;

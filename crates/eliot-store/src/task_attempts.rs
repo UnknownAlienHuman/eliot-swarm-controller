@@ -1,9 +1,10 @@
 //! Durable Task Attempt execution, runtime outbox and recovery custody.
 
 use super::tasks::{
-    INFRA_TASK_CUSTODY_OPEN, LEGACY_LOCAL_INFRA_KIND, TASK_INFRA_PROBES,
-    TASK_INTEGRATION_RETRY_READY, TASK_LOCAL_INFRA_RETRIES, TaskAdmission, TaskAdmissionOutcome,
-    enum_text, insert_task_admission_tx, replay, task_summary,
+    CYBER_POLICY_ROUTE_WAIT, CYBER_POLICY_WAIT, INFRA_TASK_CUSTODY_OPEN, LEGACY_LOCAL_INFRA_KIND,
+    TASK_CYBER_POLICY_REFUSED, TASK_INFRA_PROBES, TASK_INTEGRATION_RETRY_READY,
+    TASK_LOCAL_INFRA_RETRIES, TaskAdmission, TaskAdmissionOutcome, enum_text,
+    insert_task_admission_tx, latest_task_cyber_policy_refusal_on, replay, task_summary,
 };
 use super::*;
 
@@ -30,34 +31,32 @@ use eliot_core::{
     TaskFactReceipt, TaskFactRequest, WorkspacePreparationInput,
     api::{
         ProjectRegistrationView, RouteExecutableIdentity, RouteQualificationBinding,
-        RouteQualificationStatus, TaskAdoptRequest, TaskAdoptResponse, TaskCancelRequest,
-        TaskCreateRequest, TaskDefinition, TaskEditRequest, TaskGateDecisionRequest,
-        TaskGateSubject, TaskGateView, TaskManagerStartRequest, TaskManagerStartResponse, TaskMode,
-        TaskMutationResponse, TaskPlanChild, TaskPlanRequest, TaskPlanResponse, TaskPlanSection,
-        TaskPlanStatus, TaskStatus, WorkflowDefinition,
+        RouteQualificationStatus, TaskAdoptRequest, TaskAdoptResponse, TaskAdoptionState,
+        TaskCancelRequest, TaskCreateRequest, TaskDefinition, TaskEditRequest,
+        TaskGateDecisionRequest, TaskGateSubject, TaskGateView, TaskManagerStartRequest,
+        TaskManagerStartResponse, TaskMode, TaskMutationResponse, TaskPlanChild, TaskPlanRequest,
+        TaskPlanResponse, TaskPlanSection, TaskPlanStatus, TaskStatus, WorkflowDefinition,
     },
     reduce_task_execution,
 };
 
-fn begin_remote_runtime_intent_tx(
-    tx: &Transaction<'_>,
-    scope: &CommandScope,
-    now: i64,
-) -> Result<bool> {
-    Ok(db!(tx.execute(
-        "UPDATE task_runtime_intents SET state='sending',updated_at=?2
-         WHERE op_id=?1 AND task_id=?3 AND rev=?4 AND gen=?5 AND attempt_id=?6
-           AND kind='start' AND state='planned' AND scope_json=?7",
-        params![
-            scope.op_id,
-            now,
-            scope.task,
-            scope.rev,
-            scope.r#gen,
-            scope.attempt_id,
-            encode_json(scope)?
-        ],
-    )) == 1)
+impl Store {
+    /// Project the Owner wait of a Task whose executor route set is empty.
+    /// A cyber-policy refusal names no Hold, so its wait is the Task's own.
+    pub fn activate_task_provider_wait(&mut self, task: &str, now: i64) -> Result<Vec<Event>> {
+        self.task_write(|tx| {
+            if let Some(refusal) = super::tasks::task_cyber_policy_wait_on(tx, task)? {
+                let wait = if refusal.r#final {
+                    CYBER_POLICY_WAIT
+                } else {
+                    CYBER_POLICY_ROUTE_WAIT
+                };
+                super::tasks::sync_task_wait_tx(tx, task, Some(wait), now)?;
+                return Ok(Vec::new());
+            }
+            provider_holds::activate_task_provider_wait_tx(tx, task, now)
+        })
+    }
 }
 
 fn settle_remote_start_intent_tx(
@@ -482,7 +481,7 @@ impl Store {
                         "Task Attempt usage has a negative wall charge",
                     )
                 })?;
-            let (turns, turns_truncated) = task_attempt_usage_turns(
+            let (totals, turns, turns_truncated) = task_attempt_usage_turns(
                 conn,
                 task_id,
                 generation,
@@ -497,6 +496,7 @@ impl Store {
                 generation,
                 wall_ms,
                 reservation_unresolved,
+                totals: Some(totals),
                 turns,
                 turns_truncated,
                 native_child_turns,
@@ -726,45 +726,54 @@ fn task_attempt_usage_turns(
     attempt: &str,
     route: &AcceptedRouteBinding,
     active_turn: Option<&str>,
-) -> Result<(Vec<core::api::UsageTurn>, bool)> {
-    use eliot_core::api::{MAX_ATTEMPT_USAGE_TURNS, TurnCounterTotals, UsageCost, UsageTurn};
+) -> Result<(
+    core::api::AttemptUsageTotals,
+    Vec<core::api::UsageTurn>,
+    bool,
+)> {
+    use super::usage::{TURN_COUNTERS, counter_totals, turn_counter};
+    use eliot_core::api::{
+        AttemptUsageTotals, MAX_ATTEMPT_USAGE_TURNS, TurnCounterTotals, UsageCost, UsageTurn,
+    };
     use eliot_core::{TurnOutcome, TurnState, TurnUsage};
 
     let mut query = db!(conn.prepare_cached(
-        "WITH receipts AS (
-             SELECT seq,kind,source,runtime_id,task_rev,data,json_extract(data,'$.turn_id') AS turn_id,
-                    json_extract(data,'$.scope.op_id') AS op_id
-             FROM events
-             WHERE task_id=?1 AND task_gen=?2 AND attempt_id=?3 AND family='turn'
-               AND ((source='runtime' AND native_id IS NOT NULL)
-                    OR (source IN ('native_readback','runtime_exit') AND kind='turn.completed')
-                    OR (source='daemon' AND kind='turn.unknown' AND json_extract(data,'$.reason')=?5))
-               AND kind IN ('turn.started','turn.completed','turn.unknown','turn.usage')
-               AND json_type(data,'$.turn_id')='text' AND json_extract(data,'$.turn_id')<>''
-         ), ranked AS (
-             SELECT *,ROW_NUMBER() OVER (PARTITION BY runtime_id,turn_id
+        "WITH ranked AS (
+             SELECT seq,ROW_NUMBER() OVER (PARTITION BY runtime_id,json_extract(data,'$.turn_id')
                  ORDER BY CASE WHEN kind='turn.completed' AND source='runtime' THEN 0
                                WHEN kind='turn.completed' THEN 1
                                WHEN kind='turn.unknown' THEN 2 ELSE 3 END,seq) AS rank
-             FROM receipts WHERE kind<>'turn.usage'
+             FROM events INDEXED BY events_task_turn_progress
+             WHERE task_id=?1 AND task_gen=?2 AND attempt_id=?3
+               AND task_id IS NOT NULL AND family IN ('turn','message','tool','request') AND family='turn'
+               AND ((source='runtime' AND native_id IS NOT NULL)
+                    OR (source IN ('native_readback','runtime_exit') AND kind='turn.completed')
+                    OR (source='daemon' AND kind='turn.unknown' AND json_extract(data,'$.reason')=?4))
+               AND kind IN ('turn.started','turn.completed','turn.unknown')
+               AND json_type(data,'$.turn_id')='text' AND json_extract(data,'$.turn_id')<>''
+         ), recent AS (
+             SELECT seq FROM ranked WHERE rank=1 ORDER BY seq DESC LIMIT ?5
          )
-         SELECT r.kind,r.turn_id,r.data,r.seq,r.runtime_id,r.task_rev,r.op_id,
-                EXISTS(SELECT 1 FROM receipts u WHERE u.kind='turn.usage'
-                   AND u.runtime_id=r.runtime_id AND u.task_rev=r.task_rev AND u.op_id=r.op_id
-                   AND u.turn_id=r.turn_id AND u.seq>r.seq)
-         FROM ranked r WHERE r.rank=1 ORDER BY r.seq DESC LIMIT ?4"
+         SELECT e.kind,json_extract(e.data,'$.turn_id'),e.data,e.seq,e.runtime_id,e.task_rev,
+                json_extract(e.data,'$.scope.op_id')
+         FROM recent JOIN events e USING(seq) ORDER BY e.seq DESC"
     ));
     let mut rows = db!(query.query(params![
         task,
         generation,
         attempt,
-        (MAX_ATTEMPT_USAGE_TURNS + 1) as i64,
         core::limits::NATIVE_PROGRESS_STALLED_REASON,
+        (MAX_ATTEMPT_USAGE_TURNS + 1) as i64,
     ]));
+    let mut totals = AttemptUsageTotals::default();
+    let mut sums = [0; TURN_COUNTERS];
+    let mut supplied = [0; TURN_COUNTERS];
     let mut turns = Vec::new();
+    let mut turns_truncated = false;
     while let Some(row) = db!(rows.next()) {
         if turns.len() == MAX_ATTEMPT_USAGE_TURNS {
-            return Ok((turns, true));
+            turns_truncated = true;
+            break;
         }
         let kind: String = db!(row.get(0));
         let turn_id: String = db!(row.get(1));
@@ -775,14 +784,16 @@ fn task_attempt_usage_turns(
             _ => TurnState::Unknown,
         };
         let mut usage: Option<TurnUsage> = serde_json::from_value(data["usage"].clone()).ok();
-        if db!(row.get::<_, bool>(7)) {
+        if let (Some(runtime_id), Some(source_revision), Some(op_id)) = (
+            db!(row.get::<_, Option<String>>(4)),
+            db!(row.get::<_, Option<i64>>(5)),
+            db!(row.get::<_, Option<String>>(6)),
+        ) {
             let terminal: i64 = db!(row.get(3));
-            let runtime_id: String = db!(row.get(4));
-            let source_revision: i64 = db!(row.get(5));
-            let op_id: String = db!(row.get(6));
             let mut reports = db!(conn.prepare_cached(
-                "SELECT json_extract(data,'$.usage') FROM events
+                "SELECT json_extract(data,'$.usage') FROM events INDEXED BY events_task_turn_progress
                  WHERE task_id=?1 AND task_gen=?2 AND attempt_id=?3 AND runtime_id=?4 AND native_id IS NOT NULL
+                   AND task_id IS NOT NULL AND family IN ('turn','message','tool','request')
                    AND source='runtime' AND family='turn' AND kind='turn.usage' AND seq>?5
                    AND task_rev=?6 AND json_extract(data,'$.scope.op_id')=?7
                    AND json_extract(data,'$.turn_id')=?8
@@ -812,6 +823,26 @@ fn task_attempt_usage_turns(
         {
             cost = UsageCost::Estimate { usd };
         }
+        if state == TurnState::Completed {
+            totals.terminal_turns += 1;
+            if let Some(usage) = &usage {
+                for index in 0..TURN_COUNTERS {
+                    if let Some(value) = turn_counter(usage, index).filter(|value| *value >= 0) {
+                        sums[index] += i128::from(value);
+                        supplied[index] += 1;
+                    }
+                }
+            }
+            match &cost {
+                UsageCost::Estimate { usd } => *totals.estimated_usd.get_or_insert(0.0) += usd,
+                UsageCost::Provider { amount, unit } if unit.eq_ignore_ascii_case("usd") => {
+                    *totals.billed_usd.get_or_insert(0.0) += amount;
+                }
+                _ => totals.unpriced_turns += 1,
+            }
+        } else if state == TurnState::Unknown {
+            totals.unresolved_turns += 1;
+        }
         let outcome = (state == TurnState::Completed).then(|| {
             data["outcome"]
                 .as_str()
@@ -836,7 +867,16 @@ fn task_attempt_usage_turns(
             cost,
         });
     }
-    Ok((turns, false))
+    totals.tokens = counter_totals(&sums, &supplied);
+    totals.usd_complete = totals.terminal_turns != 0
+        && totals.unpriced_turns == 0
+        && totals.unresolved_turns == 0
+        && totals.billed_usd.is_none_or(f64::is_finite)
+        && totals.estimated_usd.is_none_or(f64::is_finite);
+    totals.billed_usd = totals.billed_usd.filter(|usd| usd.is_finite());
+    totals.estimated_usd = totals.estimated_usd.filter(|usd| usd.is_finite());
+    totals.recent_only = turns_truncated;
+    Ok((totals, turns, turns_truncated))
 }
 
 fn task_native_child_turns(
@@ -1014,25 +1054,32 @@ pub(super) fn require_task_source_scope_on(
     runtime: &CommandScope,
     batch: &CommandScope,
 ) -> Result<()> {
-    if batch == runtime {
-        return Ok(());
-    }
-    let issue_matches: bool = db!(conn.query_row(
-        "SELECT EXISTS(
-             SELECT 1 FROM task_runtime_intents
-             WHERE op_id=?1 AND kind='revision_changed' AND state='applied'
-               AND source_runtime_id=?2 AND scope_json=?3
-         )",
-        params![batch.op_id, runtime.op_id, encode_json(batch)?],
-        |row| row.get(0),
-    ));
-    if !issue_matches {
+    if !task_source_scope_is_bound_on(conn, runtime, batch)? {
         return Err(Error::new(
             ErrorCode::SourceIntegrity,
             "Task native facts are not bound to a recorded start or revision intent",
         ));
     }
     Ok(())
+}
+
+fn task_source_scope_is_bound_on(
+    conn: &Connection,
+    runtime: &CommandScope,
+    scope: &CommandScope,
+) -> Result<bool> {
+    if scope == runtime {
+        return Ok(true);
+    }
+    Ok(db!(conn.query_row(
+        "SELECT EXISTS(
+             SELECT 1 FROM task_runtime_intents
+             WHERE op_id=?1 AND kind='revision_changed' AND state='applied'
+               AND source_runtime_id=?2 AND scope_json=?3
+         )",
+        params![scope.op_id, runtime.op_id, encode_json(scope)?],
+        |row| row.get(0),
+    )))
 }
 
 /// Identify the last admitted native turn using the retained Runtime identity.
@@ -1360,13 +1407,15 @@ pub(super) mod runtime {
                       WHERE s.task_id=i.task_id AND s.gen=i.gen AND s.attempt_id=i.attempt_id
                         AND s.kind='stop' AND s.state='confirmed_absent'
                       ORDER BY s.created_at DESC,s.op_id DESC LIMIT 1),
-                    (SELECT json_object('native_scope',ar.native_scope,'native_ref',ar.native_ref)
-                       FROM task_adoption_receipts ar
-                      WHERE ar.task_id=i.task_id AND ar.gen=i.gen AND ar.attempt_id=i.attempt_id LIMIT 1)
+                    CASE WHEN ar.start_op_id=i.op_id AND i.kind='start'
+                         THEN json_object('native_scope',ar.native_scope,'native_ref',ar.native_ref) END,
+                    ar.start_op_id IS NOT NULL
              FROM task_runtime_intents i
              JOIN tasks t ON t.id=i.task_id
              JOIN task_attempts a ON a.task_id=i.task_id AND a.gen=i.gen AND a.attempt_id=i.attempt_id
              JOIN task_attempt_custody c ON c.task_id=i.task_id AND c.gen=i.gen AND c.attempt_id=i.attempt_id
+             LEFT JOIN task_adoption_receipts ar ON ar.task_id=i.task_id
+                 AND ar.gen=i.gen AND ar.attempt_id=i.attempt_id
              LEFT JOIN export_pending w ON w.task_id=i.task_id AND w.rev=a.authorized_rev
              WHERE i.op_id=?1",
             [&scope.op_id],
@@ -1407,6 +1456,7 @@ pub(super) mod runtime {
                     row.get::<_, bool>(32)?,
                     row.get::<_, Option<String>>(33)?,
                     row.get::<_, Option<String>>(34)?,
+                    row.get::<_, bool>(35)?,
                 ))
             },
         )
@@ -1448,6 +1498,7 @@ pub(super) mod runtime {
             retained_resume,
             wip_json,
             external_adoption_json,
+            adopted_attempt,
         )) = row
         else {
             return Ok(None);
@@ -1562,6 +1613,7 @@ pub(super) mod runtime {
             native_ref,
             retained_resume,
             external_adoption,
+            adopted_attempt,
             turn_id,
             initial_turn_op_id: turn_start_op_id,
             initial_turn_state: turn_start_state
@@ -1586,56 +1638,49 @@ pub(super) mod runtime {
         }))
     }
 
-    pub(super) fn validate_remote_start_dispatch_on(
+    pub(super) fn begin_task_start_tx(
         tx: &Transaction<'_>,
-        scope: &CommandScope,
+        intent: &TaskRuntimeIntent,
+        qualification: &RouteQualificationBinding,
+        executable: &RouteExecutableIdentity,
         now: i64,
     ) -> Result<bool> {
-        let Some(intent) = load_task_runtime_intent_on(tx, scope)? else {
-            return Ok(false);
-        };
-        let (status, current_attempt, held_reason): (TaskStatus, Option<String>, Option<String>) = tx
-            .query_row(
-                "SELECT status,current_attempt_id,held_reason FROM tasks WHERE id=?1 AND rev=?2 AND gen=?3",
-                params![scope.task,scope.rev,scope.r#gen],
-                |row| Ok((read_runtime_enum_from_row(row,0)?,row.get(1)?,row.get(2)?)),
-            ).optional().map_err(sql_error!())?
-            .unwrap_or((TaskStatus::Cancelled,None,None));
-        if intent.intent_kind != TaskIntentKind::Start
-            || intent.dispatch_state != TaskDispatchState::Planned
-            || intent.scope != *scope
-            || intent.attempt.role != AttemptRole::Executor
-            || intent.attempt.route_binding.harness != "copilot"
-            || intent.attempt.status != AttemptStatus::Starting
-            || !intent
-                .attempt
-                .role
-                .matches_task(status, held_reason.as_deref())
-            || current_attempt.as_deref() != Some(scope.attempt_id.as_str())
-            || (status != TaskStatus::Running && intent.attempt.deadline_ms <= now)
-        {
+        if !task_start_authority_on(tx, intent, qualification, executable, now)? {
             return Ok(false);
         }
-        if !super::admission_gate::claim_sender_admitted_on(
-            tx,
-            scope,
-            &intent.attempt.route_binding,
-        )? {
+        let scope = &intent.scope;
+        let changed = tx
+            .execute(
+                "UPDATE task_runtime_intents SET state='sending',updated_at=?2
+             WHERE op_id=?1 AND kind='start' AND state='planned'",
+                params![scope.op_id, now],
+            )
+            .map_err(sql_error!())?;
+        if changed != 1 {
             return Ok(false);
         }
-        let (Some(qualification), Some(executable)) = (
-            intent.qualification_binding.as_ref(),
-            intent.qualified_executable.as_ref(),
-        ) else {
-            return Ok(false);
-        };
-        route_qualification_is_exact(
-            tx,
-            &intent.attempt.route_binding,
-            qualification,
-            executable,
-            scope,
-        )
+        let changed = tx
+            .execute(
+                "UPDATE task_attempt_custody SET qualified_executable_json=?4,updated_at=?5,
+                qualification_binding_json=?6
+             WHERE task_id=?1 AND gen=?2 AND attempt_id=?3",
+                params![
+                    scope.task,
+                    scope.r#gen,
+                    scope.attempt_id,
+                    encode_runtime_json(executable)?,
+                    now,
+                    encode_runtime_json(qualification)?,
+                ],
+            )
+            .map_err(sql_error!())?;
+        if changed != 1 {
+            return Err(Error::new(
+                ErrorCode::Conflict,
+                "Task qualification custody changed",
+            ));
+        }
+        Ok(true)
     }
 
     impl Store {
@@ -2143,40 +2188,7 @@ pub(super) mod runtime {
                 let Some(intent) = load_task_runtime_intent_on(tx, scope)? else {
                     return Ok(false);
                 };
-                if !task_start_authority_on(tx, &intent, qualification, executable, now)? {
-                    return Ok(false);
-                }
-                let changed = tx
-                    .execute(
-                        "UPDATE task_runtime_intents SET state='sending',updated_at=?2
-                     WHERE op_id=?1 AND kind='start' AND state='planned'",
-                        params![scope.op_id, now],
-                    )
-                    .map_err(sql_error!())?;
-                if changed != 1 {
-                    return Ok(false);
-                }
-                tx.execute(
-                    "UPDATE task_attempt_custody SET qualified_executable_json=?4,updated_at=?5,
-                        qualification_binding_json=?6
-                 WHERE task_id=?1 AND gen=?2 AND attempt_id=?3",
-                    params![
-                        scope.task,
-                        scope.r#gen,
-                        scope.attempt_id,
-                        encode_runtime_json(executable)?,
-                        now,
-                        encode_runtime_json(qualification)?,
-                    ],
-                )
-                .map_err(sql_error!())?;
-                if tx.changes() != 1 {
-                    return Err(Error::new(
-                        ErrorCode::Conflict,
-                        "Task qualification custody changed",
-                    ));
-                }
-                Ok(true)
+                begin_task_start_tx(tx, &intent, qualification, executable, now)
             })
         }
 
@@ -2224,7 +2236,7 @@ pub(super) mod runtime {
             if intent.attempt.role == AttemptRole::Manager {
                 require_task_manager_authority(&self.connection, &scope.task, &scope.attempt_id)?;
             }
-            if intent.external_adoption.is_some() {
+            if intent.adopted_attempt {
                 Self::require_task_adoption_project_on(&self.connection, scope)?;
             }
             route_qualification_is_exact(
@@ -2543,14 +2555,21 @@ pub(super) mod runtime {
             })
         }
 
-        pub fn mark_task_turn_unknown(&mut self, scope: &CommandScope, now: i64) -> Result<bool> {
+        pub fn mark_task_turn_unknown(
+            &mut self,
+            scope: &CommandScope,
+            turn_op_id: &str,
+            now: i64,
+        ) -> Result<bool> {
             scope.validate()?;
+            require_nonempty(turn_op_id, "Task turn operation ID")?;
             self.task_write(|tx| {
                 let changed = tx
                     .execute(
                         "UPDATE task_attempt_custody SET turn_start_state='unknown',updated_at=?4
-                     WHERE task_id=?1 AND gen=?2 AND attempt_id=?3 AND turn_start_state='sending'",
-                        params![scope.task, scope.r#gen, scope.attempt_id, now],
+                     WHERE task_id=?1 AND gen=?2 AND attempt_id=?3 AND turn_start_state='sending'
+                       AND turn_start_op_id=?5",
+                        params![scope.task, scope.r#gen, scope.attempt_id, now, turn_op_id],
                     )
                     .map_err(sql_error!())?;
                 Ok(changed == 1)
@@ -2708,7 +2727,11 @@ pub(super) mod runtime {
                 TaskLaunchRefusal::Provider(kind) => Some(kind),
                 _ => None,
             };
-            let allowed_states: &[&str] = if native_work == NativeWorkEvidence::ConfirmedAbsent {
+            let restored = refusal == TaskLaunchRefusal::RestoredAdoption;
+            let permanent = restored || refusal == TaskLaunchRefusal::AdoptionProject;
+            let allowed_states: &[&str] = if restored {
+                &["unknown"]
+            } else if native_work == NativeWorkEvidence::ConfirmedAbsent {
                 &["planned", "sending", "superseded"]
             } else {
                 &["sending", "unknown"]
@@ -2718,6 +2741,12 @@ pub(super) mod runtime {
                 Error::new(ErrorCode::NotFound, "Task start intent was not found")
             })?;
             let current_start_absent = native_work == NativeWorkEvidence::ConfirmedAbsent;
+            if restored && (!current_start_absent || !intent.is_unbound_restored_adoption_start()) {
+                return Err(Error::new(
+                    ErrorCode::ProcessCustodyUnproven,
+                    "Restored Task start no longer matches the unbound adoption",
+                ));
+            }
             if intent.dispatch_state == TaskDispatchState::Superseded {
                 return Ok(Change { value: false, events: Vec::new() });
             }
@@ -2833,6 +2862,18 @@ pub(super) mod runtime {
             }
             let state = load_task_execution_state_on(tx, &scope.task)?;
             let edited_start = scope.rev < intent.attempt.authorized_rev;
+            let initial_local_route = match refusal {
+                TaskLaunchRefusal::LocalRoute(wait)
+                    if state.status == TaskStatus::Claimed
+                        && intent.attempt.role == AttemptRole::Executor
+                        && intent.attempt.status == AttemptStatus::Starting
+                        && intent.dispatch_state == TaskDispatchState::Planned
+                        && native_work == NativeWorkEvidence::ConfirmedAbsent
+                        && intent.initial_turn_state.is_none()
+                        && !edited_start => Some(wait),
+                _ => None,
+            };
+            let adoption_wait = initial_local_route.filter(|_| intent.external_adoption.is_some());
             let events = if current_start_absent && edited_start {
                 if matches!(state.status, TaskStatus::Claimed | TaskStatus::Running)
                     && (state.status == TaskStatus::Running || now < intent.attempt.deadline_ms)
@@ -2884,24 +2925,28 @@ pub(super) mod runtime {
                     super::super::tasks::remember_review_hold_tx(tx, &scope.task)?;
                 }
                 let mut gate_events = Vec::new();
-                let gate_superseded = if state.status == TaskStatus::Claimed && intent.attempt.role == AttemptRole::Executor
-                    && intent.dispatch_state == TaskDispatchState::Planned && current_start_absent {
+                let gate_superseded = if !permanent
+                    && state.status == TaskStatus::Claimed && intent.attempt.role == AttemptRole::Executor
+                    && intent.dispatch_state == TaskDispatchState::Planned && current_start_absent
+                    && adoption_wait.is_none() {
                     super::admission_gate::supersede_unsent_start_tx(tx, &intent, now, &mut gate_events)?
                 } else { None };
-                let transition = reduce_task_execution(
-                    &state,
-                    &TaskExecutionEvent::LaunchRefused {
+                let initial_route_wait = initial_local_route.is_some() && gate_superseded.is_none();
+                let event = if initial_route_wait {
+                    TaskExecutionEvent::InitialRouteRefused { scope: scope.clone(), adoption_wait }
+                } else {
+                    TaskExecutionEvent::LaunchRefused {
                         scope: scope.clone(),
-                        route_failure: provider_failure.is_some()
-                            || (matches!(refusal, TaskLaunchRefusal::LocalRoute(_))
-                                && state.status == TaskStatus::Claimed && current_start_absent),
+                        permanent,
+                        route_failure: provider_failure.is_some(),
                         auth_required,
                         native_work,
                         stop_op_id: stop_op_id.to_owned(),
                         auxiliary_exhausted,
                         gate_superseded,
-                    },
-                )?;
+                    }
+                };
+                let transition = reduce_task_execution(&state, &event)?;
                 let mut events = Vec::new();
                 if gate_superseded.is_none()
                     && let Some(kind) = provider_failure
@@ -2919,10 +2964,14 @@ pub(super) mod runtime {
                 }
                 events.extend(persist_task_execution_transition_tx(tx, &transition, intent.qualification_binding.as_ref(), now)?);
                 events.extend(gate_events);
-                if provider_failure.is_some() && gate_superseded.is_none() {
+                if initial_route_wait || (provider_failure.is_some() && gate_superseded.is_none()) {
                     events
                 } else {
-                let message = if gate_superseded.is_some() {
+                let message = if restored {
+                    "The restored adoption had no dispatched Runtime. Review the original adoption receipt and its native session."
+                } else if refusal == TaskLaunchRefusal::AdoptionProject {
+                    "The Project registration changed after Task adoption. Review the accepted Project before restarting this Task."
+                } else if gate_superseded.is_some() {
                     "The approved executor basis changed before launch. Swarm will recheck admission before trying another start."
                 } else if transition.state.status == TaskStatus::Held {
                     "Repeated launch failures held the Task. Review its Workspace and launch configuration."
@@ -2952,7 +3001,7 @@ pub(super) mod runtime {
                 ],
             )
             .map_err(sql_error!())?;
-            if current_start_absent && intent.external_adoption.is_some() {
+            if current_start_absent && intent.external_adoption.is_some() && adoption_wait.is_none() {
                 tx.execute(
                     "UPDATE task_adoption_receipts SET state='refused',updated_at=?2
                      WHERE task_id=?1 AND gen=?3 AND attempt_id=?4
@@ -3097,6 +3146,9 @@ pub(super) mod runtime {
                  WHERE op_id=?1 AND kind='stop' AND state='sending'",
                 params![scope.op_id, now, stop_wip_json(tx, scope, proof, wip)?],
             ).map_err(sql_error!())?;
+            // The confirmed Stop proves this Attempt's process family exited;
+            // any surviving readback for it is moot, as in start recovery.
+            settle_task_readback_on(tx, scope, now)?;
             retire_unknown_task_starts(tx, scope, now)?;
             events.extend(settle_parked_executor_budget_tx(tx, &scope.task, now)?);
             super::super::coordination::sync_owner_wait_tx(tx, &task_custody_wait_thread(scope), None, now)?;
@@ -3559,6 +3611,7 @@ pub(super) mod runtime {
                     // Keep the previous Attempt charge and use the bounded resume failure path.
                     TaskExecutionEvent::LaunchRefused {
                         scope: start.clone(), route_failure: false,
+                         permanent: false,
                         auth_required: false,
                         native_work: intent.attempt.native_work, stop_op_id: stop_op_id.to_owned(),
                         auxiliary_exhausted: false,
@@ -3886,6 +3939,8 @@ pub(super) mod runtime {
                      UNION SELECT t.id FROM tasks t WHERE t.status='held'
                        AND ({LEGACY_LOCAL_INFRA_KIND}) IS NOT NULL
                        AND json_extract(t.counters,'$.infra_retry.rev') IS NOT t.rev
+                     UNION SELECT t.id FROM tasks t
+                          WHERE t.status='held' AND t.held_reason='children' AND t.plan_pending_id IS NOT NULL
                      UNION SELECT t.id FROM tasks t JOIN task_attempts a ON a.attempt_id=t.current_attempt_id
                           WHERE t.held_reason='children' AND a.role='manager' AND a.status='running'
                      UNION SELECT t.id FROM tasks t JOIN task_attempts a ON a.attempt_id=t.current_attempt_id
@@ -4280,7 +4335,7 @@ pub(super) mod runtime {
         if intent.attempt.role == AttemptRole::Manager {
             require_task_manager_authority(tx, &scope.task, &scope.attempt_id)?;
         }
-        if intent.external_adoption.is_some() {
+        if intent.adopted_attempt {
             Store::require_task_adoption_project_on(tx, scope)?;
         }
         if intent.attempt.role == AttemptRole::Executor
@@ -4569,10 +4624,15 @@ mod workspaces {
          FROM task_attempt_custody c
          WHERE c.workspace_json IS NOT NULL AND (c.task_id,c.gen,c.attempt_id)>(?1,?2,?3)
          ORDER BY c.task_id,c.gen,c.attempt_id LIMIT ?4",
-    ).map_err(sql_error!())?.query_map(params![task, generation, attempt, workspace_page_size(limit)?], |row| row.get::<_, String>(0))
+    ).map_err(sql_error!())?.query_map(params![task, generation, attempt, workspace_page_size(limit)?], |row| row.get::<_, Option<String>>(0))
         .map_err(sql_error!())?.collect::<rusqlite::Result<Vec<_>>>().map_err(sql_error!())?;
         scopes
             .into_iter()
+            // Reservation requires a planned start intent, so production rows
+            // always resolve; a reserved custody row without one was never
+            // dispatched and has no workspace to page. Skip it instead of
+            // failing offline readers such as stand cleanup.
+            .flatten()
             .map(|encoded| {
                 let scope = parse_workspace_scope(&encoded)?;
                 let intent =
@@ -4583,6 +4643,7 @@ mod workspaces {
                     scope,
                     custody,
                     attempt_status: intent.attempt.status,
+                    process_identity: intent.process_identity.clone(),
                 })
             })
             .collect()
@@ -4966,9 +5027,11 @@ pub struct TaskRuntimeIntent {
     pub native_ref: Option<String>,
     /// A new start against a settled Runtime and its retained session.
     pub retained_resume: bool,
-    /// This Attempt was admitted around a previously observed native session.
-    /// The marker follows every same-Attempt start/resume intent.
+    /// The external session selected for the original adoption start.
+    /// Continuation starts resume from the Attempt's retained custody.
     pub external_adoption: Option<core::TaskNativeSession>,
+    #[serde(default)]
+    pub adopted_attempt: bool,
     pub turn_id: Option<String>,
     pub initial_turn_op_id: Option<String>,
     pub initial_turn_state: Option<TaskDispatchState>,
@@ -4983,6 +5046,20 @@ pub struct TaskRuntimeIntent {
 }
 
 impl TaskRuntimeIntent {
+    /// An adoption replay can fence its original start before there is any
+    /// Workspace or custody. Ordinary dispatch requires a prepared Workspace.
+    pub fn is_unbound_restored_adoption_start(&self) -> bool {
+        self.intent_kind == TaskIntentKind::Start
+            && self.dispatch_state == TaskDispatchState::Unknown
+            && self.external_adoption.is_some()
+            && self.workspace.is_none()
+            && self.process_identity.is_none()
+            && self.native_scope.is_none()
+            && self.native_ref.is_none()
+            && self.initial_turn_op_id.is_none()
+            && self.attempt.native_work == NativeWorkEvidence::NotObserved
+    }
+
     pub fn accepts_start_qualification(&self, qualification: &RouteQualificationBinding) -> bool {
         let Some(previous) = &self.qualification_binding else {
             return false;
@@ -4993,18 +5070,29 @@ impl TaskRuntimeIntent {
                     qualification.target.executable.as_ref() == Some(executable)
                 });
         }
-        let mut target = qualification.target.clone();
-        target.executable.clone_from(&previous.target.executable);
-        target == previous.target
+        retained_route_matches(previous, qualification)
     }
+}
+
+fn retained_route_matches(
+    previous: &RouteQualificationBinding,
+    current: &RouteQualificationBinding,
+) -> bool {
+    let mut target = current.target.clone();
+    target.executable.clone_from(&previous.target.executable);
+    target == previous.target
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum TaskLaunchRefusal {
     Provider(core::ProviderRestrictionKind),
     LocalRoute(core::TaskRouteWait),
+    AdoptionProject,
+    RestoredAdoption,
     Other,
 }
+
+pub const TASK_ADOPTION_PROJECT_DRIFT: &str = "task.adoption.project_drift";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum TaskIntentWork {
@@ -5158,6 +5246,7 @@ pub struct TaskWorkspaceCustodyRow {
     pub project_id: String,
     pub attempt_status: AttemptStatus,
     pub custody: TaskWorkspaceCustody,
+    pub process_identity: Option<ProcessIdentity>,
 }
 
 /// Read one committed wait per Task, keyset ordered by Task id.
@@ -5181,6 +5270,8 @@ pub(super) fn owner_inbox_task_waits(
           a.attempt_id,a.gen,i.op_id,i.kind,i.state,
           COALESCE(i.updated_at,t.updated_at),i.reason,
           CASE WHEN json_extract(manager.text,'$.reason')='gate:manager_claim' THEN 'gate:manager_claim'
+            WHEN t.status='held' AND t.held_reason='provider' AND t.provider_wait_scope='cyber_policy'
+              THEN COALESCE(json_extract(m.text,'$.reason'),'cyber_policy_route')
             WHEN t.status='held' THEN COALESCE(t.held_reason,'provider')
             WHEN t.status='running' AND h.task_probe_op IS NOT NULL THEN 'provider'
             WHEN t.status IN ('queued','review','integrating','checking') AND m.delivery_id IS NOT NULL
@@ -5429,6 +5520,22 @@ pub(crate) fn load_task_execution_state_on(
     })
 }
 
+// Cancellation revokes sends that have not started, including on replay of a
+// stored child plan. Stop and readback still own custody.
+fn supersede_cancelled_task_dispatches_tx(
+    tx: &Transaction<'_>,
+    task: &str,
+    now: i64,
+) -> Result<()> {
+    db!(tx.execute(
+        "UPDATE task_runtime_intents SET state='superseded',updated_at=?2
+         WHERE task_id=?1 AND state='planned' AND kind IN ('start','revision_changed')
+           AND EXISTS (SELECT 1 FROM tasks WHERE id=?1 AND status='cancelled')",
+        params![task, now],
+    ));
+    Ok(())
+}
+
 pub(crate) fn persist_task_execution_transition_tx(
     tx: &Transaction<'_>,
     transition: &eliot_core::TaskExecutionTransition,
@@ -5438,6 +5545,9 @@ pub(crate) fn persist_task_execution_transition_tx(
     infra::observe_local_transition_tx(tx, transition, now)?;
     let manager_failed = record_manager_exit_tx(tx, transition, now)?;
     super::tasks::apply_task_execution_state_tx(tx, &transition.state, now)?;
+    if transition.state.status == TaskStatus::Cancelled {
+        supersede_cancelled_task_dispatches_tx(tx, &transition.state.task_id, now)?;
+    }
     corrections::supersede_revoked_corrections_tx(tx, &transition.state.task_id)?;
     if transition
         .state
@@ -6345,6 +6455,9 @@ impl Store {
                             events.extend(enter_task_provider_hold_tx(tx, &attempt, &scope, now)?);
                         }
                     }
+                    Some(provider_holds::TaskProviderTransition::CyberRefused { scope }) => {
+                        events.extend(enter_task_cyber_policy_tx(tx, &scope, turn, *seq, now)?);
+                    }
                     Some(provider_holds::TaskProviderTransition::AuxHeld { scope }) => {
                         let state = load_task_execution_state_on(tx, &scope.task)?;
                         let stop_op_id = format!("provider-stop-{}", scope.op_id);
@@ -6403,7 +6516,7 @@ impl Store {
                         AND a.task_id=t.id AND a.gen=t.gen AND a.authorized_rev=t.rev AND a.role='executor'
                      LEFT JOIN provider_holds h ON h.scope=t.provider_wait_scope
                      WHERE t.status='held' AND t.held_reason='provider'
-                       AND a.status='parked'
+                       AND a.status='parked' AND t.provider_wait_scope IS NOT ?3
                        AND (h.scope IS NULL OR (h.task_only=1
                          AND h.next_probe_at<=?1 AND h.task_probe_op IS NULL
                          AND h.state='held' AND h.probe_outcome_unknown=0))
@@ -6411,7 +6524,7 @@ impl Store {
                     )
                     .map_err(sql_error!())?;
                 stmt.query_map(
-                    params![now, crate::PROVIDER_PROBE_BATCH_LIMIT as i64],
+                    params![now, crate::PROVIDER_PROBE_BATCH_LIMIT as i64, CYBER_POLICY_WAIT],
                     |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?,
                               row.get::<_, Option<String>>(2)?, row.get::<_, Option<String>>(3)?)),
                 )
@@ -6540,15 +6653,26 @@ impl Store {
             let Some(intent) = retained_route_wait_on(tx, &refused.task)? else {
                 return Ok(Vec::new());
             };
+            let compatible = if intent.retained_resume {
+                intent.accepts_start_qualification(qualification)
+            } else {
+                intent
+                    .qualification_binding
+                    .as_ref()
+                    .is_some_and(|previous| {
+                        retained_route_matches(previous, qualification)
+                            && qualification.version == previous.version
+                    })
+            };
             if intent.scope != *refused
-                || !intent.accepts_start_qualification(qualification)
+                || !compatible
                 || crate::definitions::check_task_route_qualification(tx, qualification)?
                     != RouteQualificationStatus::Qualified
             {
                 return Ok(Vec::new());
             }
             let state = load_task_execution_state_on(tx, &refused.task)?;
-            continue_parked_task_tx(tx, &state, &intent.attempt, None, true, now)
+            continue_parked_task_tx(tx, &state, &intent.attempt, None, Some(qualification), now)
         })
     }
 }
@@ -6557,13 +6681,16 @@ fn retained_route_wait_on(conn: &Connection, task: &str) -> Result<Option<TaskRu
     let raw: Option<String> = db!(conn
         .query_row(
             "SELECT i.scope_json FROM tasks t
-             JOIN task_runtime_intents i ON i.task_id=t.id AND i.rev=t.rev AND i.gen=t.gen
+             JOIN task_runtime_intents i ON i.task_id=t.id AND i.gen=t.gen AND i.rev<=t.rev
                 AND i.attempt_id=t.current_attempt_id AND i.kind='start' AND i.state='refused'
-             JOIN task_attempts a ON a.attempt_id=i.attempt_id AND a.status='parked'
-                AND a.role='executor' AND a.native_work='observed'
+             JOIN task_attempts a ON a.task_id=t.id AND a.gen=t.gen AND a.attempt_id=i.attempt_id
+                AND a.authorized_rev=t.rev AND a.status='parked' AND a.role='executor'
              WHERE t.id=?1 AND t.status='held'
                 AND t.held_reason IN ('blocked:route_missing','blocked:route_qualification')
-             ORDER BY i.created_at DESC,i.op_id DESC LIMIT 1",
+                AND (a.native_work='observed' OR (a.native_work='confirmed_absent' AND EXISTS(
+                    SELECT 1 FROM task_adoption_receipts ar WHERE ar.task_id=t.id AND ar.gen=t.gen
+                      AND ar.attempt_id=a.attempt_id AND ar.state='admitted')))
+             ORDER BY i.rev DESC,i.created_at DESC,i.op_id DESC LIMIT 1",
             [task],
             |row| row.get(0),
         )
@@ -6573,7 +6700,67 @@ fn retained_route_wait_on(conn: &Connection, task: &str) -> Result<Option<TaskRu
     };
     let scope = runtime::decode_runtime_json(&raw)?;
     let intent = runtime::load_task_runtime_intent_on(conn, &scope)?;
-    Ok(intent.filter(|intent| intent.retained_resume))
+    Ok(intent.filter(|intent| {
+        intent.retained_resume
+            || (intent.external_adoption.is_some()
+                && intent.attempt.native_work == NativeWorkEvidence::ConfirmedAbsent
+                && intent.process_identity.is_none()
+                && intent.initial_turn_state.is_none())
+    }))
+}
+
+/// Stop the refused executor through the ordinary provider-hold transition,
+/// without a route Hold, and record the refusal with its one-hop decision.
+fn enter_task_cyber_policy_tx(
+    tx: &Transaction<'_>,
+    scope: &CommandScope,
+    turn: &provider_holds::TaskTurnOutcome,
+    turn_seq: i64,
+    now: i64,
+) -> Result<Vec<Event>> {
+    let state = load_task_execution_state_on(tx, &scope.task)?;
+    let Some(attempt) = state.current_attempt.as_ref().filter(|attempt| {
+        state.status == TaskStatus::Running
+            && attempt.status == AttemptStatus::Running
+            && scope.validate_for(attempt).is_ok()
+    }) else {
+        return Ok(Vec::new());
+    };
+    let rerouted = latest_task_cyber_policy_refusal_on(tx, &scope.task)?.is_some();
+    let message = turn
+        .cyber_policy_refusal()
+        .and_then(|error| error.message.as_deref())
+        .map(|message| core::bound_chars(message, 1024));
+    let mut events = vec![insert_daemon_event(
+        tx,
+        now,
+        TASK_CYBER_POLICY_REFUSED,
+        "task",
+        None,
+        None,
+        json!({
+            "task_id": scope.task,
+            "rev": scope.rev,
+            "gen": scope.r#gen,
+            "attempt_id": scope.attempt_id,
+            "turn_id": turn.turn_id(),
+            "turn_seq": turn_seq,
+            "route_id": attempt.route_binding.route_id,
+            "code": core::CYBER_POLICY_REFUSAL,
+            "message": message,
+            "final": rerouted,
+        }),
+    )?];
+    events.extend(enter_task_provider_hold_tx(
+        tx,
+        scope,
+        CYBER_POLICY_WAIT,
+        now,
+    )?);
+    if rerouted {
+        super::tasks::sync_task_wait_tx(tx, &scope.task, Some(CYBER_POLICY_WAIT), now)?;
+    }
+    Ok(events)
 }
 
 pub(super) fn continue_task_provider_tx(
@@ -6593,7 +6780,7 @@ pub(super) fn continue_task_provider_tx(
     {
         return Ok(Vec::new());
     }
-    continue_parked_task_tx(tx, &state, attempt, probe_hold, false, now)
+    continue_parked_task_tx(tx, &state, attempt, probe_hold, None, now)
 }
 
 fn continue_parked_task_tx(
@@ -6601,10 +6788,12 @@ fn continue_parked_task_tx(
     state: &core::TaskExecutionState,
     attempt: &TaskAttempt,
     probe_hold: Option<&str>,
-    local_route: bool,
+    route_qualification: Option<&RouteQualificationBinding>,
     now: i64,
 ) -> Result<Vec<Event>> {
     let task = state.task_id.as_str();
+    let adopted =
+        route_qualification.filter(|_| attempt.native_work == NativeWorkEvidence::ConfirmedAbsent);
     let route = attempt.route_binding.scope()?;
     let account = AcceptedRouteBinding::account_scope(&attempt.route_binding.account_id);
     let provider_hold: Option<String> = db!(tx
@@ -6616,16 +6805,16 @@ fn continue_parked_task_tx(
             |row| row.get(0)
         )
         .optional());
-    if !local_route && provider_hold.is_some() {
+    if provider_hold.is_some() && (route_qualification.is_none() || adopted.is_some()) {
         return Ok(Vec::new());
     }
     let blocked: bool = db!(tx.query_row(
-        "SELECT NOT EXISTS(SELECT 1 FROM task_attempt_custody
-            WHERE task_id=?1 AND attempt_id=?2 AND native_ref IS NOT NULL AND stop_proof_json IS NOT NULL)
+        "SELECT (NOT ?3 AND NOT EXISTS(SELECT 1 FROM task_attempt_custody
+            WHERE task_id=?1 AND attempt_id=?2 AND native_ref IS NOT NULL AND stop_proof_json IS NOT NULL))
           OR EXISTS(SELECT 1 FROM tasks t WHERE id=?1 AND EXISTS (
             SELECT 1 FROM json_each(t.depends) dep
             WHERE NOT EXISTS(SELECT 1 FROM tasks d WHERE d.id=dep.value AND d.status='done'))) ",
-        params![task, attempt.id],
+        params![task, attempt.id, adopted.is_some()],
         |row| row.get(0)
     ));
     if blocked {
@@ -6650,7 +6839,7 @@ fn continue_parked_task_tx(
         rev: state.rev,
         attempt_id: attempt.id.clone(),
     };
-    let event = if local_route {
+    let event = if route_qualification.is_some() {
         TaskExecutionEvent::RetainedRouteRechecked {
             scope: scope.clone(),
             provider_held: provider_hold.is_some(),
@@ -6670,6 +6859,26 @@ fn continue_parked_task_tx(
         None,
         now,
     )?);
+    if let Some(qualification) = adopted {
+        let (_, workflow) = super::tasks::accepted_task_workflow(tx)?;
+        let ttl = i64::try_from(workflow.limits.claim_ttl_min)
+            .map_err(|_| {
+                Error::new(
+                    ErrorCode::SourceIntegrity,
+                    "Task claim TTL exceeds Store range",
+                )
+            })?
+            .saturating_mul(60_000);
+        db!(tx.execute(
+            "UPDATE task_attempts SET deadline_ms=?3 WHERE task_id=?1 AND attempt_id=?2",
+            params![task, attempt.id, now.saturating_add(ttl)],
+        ));
+        db!(tx.execute(
+            "UPDATE task_attempt_custody SET qualification_binding_json=?3,qualified_executable_json=NULL
+             WHERE task_id=?1 AND attempt_id=?2",
+            params![task, attempt.id, encode_json(qualification)?],
+        ));
+    }
     if provider_hold.is_some() {
         return Ok(events);
     }
@@ -6745,9 +6954,9 @@ impl Store {
         secrets: &core::SecretPolicy,
         now: i64,
     ) -> Result<Change<TaskMutationResponse>> {
-        use super::tasks::{TaskAdmission, TaskAdmissionOutcome};
+        use super::tasks::TaskAdmissionOutcome;
         let admission =
-            TaskAdmission::prepare(principal, &request.id, "task.edit", request, secrets, now)?;
+            self.task_admission(principal, &request.id, "task.edit", request, secrets, now)?;
         self.ensure_committed_reads()?;
         if let Some(value) = admission.replay_on(&self.connection)? {
             return Ok(Change {
@@ -6895,6 +7104,14 @@ impl Store {
     pub fn task_source_runtime(&self, scope: &CommandScope) -> Result<Option<CommandScope>> {
         self.ensure_committed_reads()?;
         task_source_runtime_on(&self.connection, scope)
+    }
+
+    /// A frozen input uses the open start or a revision acknowledged by that same Runtime.
+    pub fn task_input_uses_current_source(&self, scope: &CommandScope) -> Result<bool> {
+        let Some(runtime) = self.task_source_runtime(scope)? else {
+            return Ok(false);
+        };
+        task_source_scope_is_bound_on(&self.connection, &runtime, scope)
     }
 
     pub fn prove_task_stop_turn<'a>(
@@ -7275,36 +7492,35 @@ impl Store {
         }
         let digest = canonical::digest(&payload)?;
         let principal = format!("attempt:{}", scope.attempt_id);
-        self.task_write(|tx| {
-            if let Some(previous) = super::tasks::replay::<TaskPlanAdmission>(
-                tx,
-                &request.id,
-                &principal,
-                "task.plan",
-                &digest,
-            )? {
-                if task_plan_replay_scope_on(tx, credential_digest, request)?.as_ref()
-                    != Some(scope)
-                {
-                    return Err(Error::new(
-                        ErrorCode::NotAllowed,
-                        "Task plan receipt belongs to another credential",
-                    ));
-                }
-                let event = insert_daemon_event(
-                    tx,
-                    now,
-                    "task.plan_replayed",
-                    "task",
-                    None,
-                    None,
-                    json!({"task_id":scope.task,"receipt":previous.receipt}),
-                )?;
-                return Ok(Change {
-                    value: previous.receipt,
-                    events: vec![event],
-                });
+        self.ensure_committed_reads()?;
+        if let Some(previous) = super::tasks::replay::<TaskPlanAdmission>(
+            &self.connection,
+            &request.id,
+            &principal,
+            "task.plan",
+            &digest,
+        )? {
+            if task_plan_replay_scope_on(&self.connection, credential_digest, request)?.as_ref()
+                != Some(scope)
+            {
+                return Err(Error::new(
+                    ErrorCode::NotAllowed,
+                    "Task plan receipt belongs to another credential",
+                ));
             }
+            // Replay evidence is optional. A failure to record it cannot undo the
+            // committed reply, and the Store's SQLite diagnostics report the failure.
+            let events = self
+                .record_task_plan_replay(&scope.task, &previous.receipt, now)
+                .unwrap_or_default()
+                .into_iter()
+                .collect();
+            return Ok(Change {
+                value: previous.receipt,
+                events,
+            });
+        }
+        self.task_write(|tx| {
             if Self::task_credential_scope_on(tx, credential_digest)? != *scope {
                 return Err(Error::new(
                     ErrorCode::NotAllowed,
@@ -7331,6 +7547,39 @@ impl Store {
                 events,
             })
         })
+    }
+
+    fn record_task_plan_replay(
+        &mut self,
+        task_id: &str,
+        receipt: &TaskPlanResponse,
+        now: i64,
+    ) -> Result<Option<Event>> {
+        // The accepted-pending reply and the single immutable terminal reply are
+        // the only possible responses for one proposal, so status identifies the reply.
+        let status = enum_text(receipt.status)?;
+        let seen: bool = db!(self.connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM events WHERE kind='task.plan_replayed'
+               AND json_extract(data,'$.receipt.plan_pending_id')=?1
+               AND json_extract(data,'$.receipt.status')=?2)",
+            params![receipt.plan_pending_id, status],
+            |row| row.get(0),
+        ));
+        if seen {
+            return Ok(None);
+        }
+        self.task_write(|tx| {
+            insert_daemon_event(
+                tx,
+                now,
+                "task.plan_replayed",
+                "task",
+                None,
+                None,
+                json!({"task_id":task_id,"receipt":receipt}),
+            )
+        })
+        .map(Some)
     }
 
     /// Read retained plan replies without exposing the proposal body or its credential binding.
@@ -7377,33 +7626,23 @@ impl Store {
                      WHERE kind='task.plan_replayed' AND seq>?1
                        AND json_extract(data,'$.task_id')=?2
                        AND json_extract(data,'$.receipt.plan_pending_id')=?3
-                     ORDER BY seq LIMIT ?4"
+                     ORDER BY seq"
                 ));
-                let rows = db!(query.query_map(
-                    params![after, task_id, id, QUERY_LIMIT],
-                    |row| Ok((
-                        row.get::<_, i64>(0)?,
-                        row.get::<_, i64>(1)?,
-                        row.get::<_, String>(2)?
-                    ))
-                ));
+                let rows = db!(query.query_map(params![after, task_id, id], |row| Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, String>(2)?
+                ))));
                 let mut replays = Vec::new();
-                let mut last_seq = None;
-                let mut next_after = None;
                 for row in rows {
                     let (seq, at_ms, raw) = db!(row);
-                    if replays.len() == PAGE {
-                        next_after = last_seq;
-                        break;
-                    }
                     replays.push(
                         json!({"seq":seq,"at_ms":at_ms,"receipt":decode_task_plan_reply(&raw,id)?}),
                     );
-                    last_seq = Some(seq);
                 }
                 Ok(json!({
                     "proposal_id":id, "created_at_ms":created_at,
-                    "initial":initial, "current":current, "replays":replays, "next_after":next_after
+                    "initial":initial, "current":current, "replays":replays, "next_after":null
                 }))
             }
         }
@@ -7432,6 +7671,8 @@ impl Store {
             ));
         }
         let digest = canonical::digest(&payload)?;
+        let remote = self.remote_fence();
+        super::tasks::RemoteFence::refuse_unfenced(principal)?;
         self.ensure_committed_reads()?;
         if let Some(value) = super::tasks::replay::<TaskMutationResponse>(
             &self.connection,
@@ -7459,6 +7700,28 @@ impl Store {
                 });
             }
             validate_id_age(&request.id, now)?;
+            let remote = remote
+                .map(|fence| {
+                    let scope = super::tasks::RemoteScope::Task(&payload);
+                    let project = fence.admit_tx(tx, "task.cancel", scope)?;
+                    Ok::<_, Error>((fence, project))
+                })
+                .transpose()?;
+            let control = match remote {
+                Some(_) => None,
+                None => {
+                    super::tasks::task_control_context(tx, principal, "task.cancel", &payload)?
+                }
+            };
+            let audit = |value: &TaskMutationResponse, pending: bool| {
+                remote
+                    .as_ref()
+                    .map(|(fence, project)| {
+                        let outcome = json!({"task_id": &value.task_id, "status": value.status, "pending": pending});
+                        fence.audit_tx(tx, now, &request.id, "task.cancel", project, outcome)
+                    })
+                    .transpose()
+            };
             let state = load_task_execution_state_on(tx, &request.task_id)?;
             if state.rev != request.expected_rev {
                 return Err(Error::new(
@@ -7499,8 +7762,6 @@ impl Store {
                     &value,
                     now,
                 )?;
-                let control =
-                    super::tasks::task_control_context(tx, principal, "task.cancel", &payload)?;
                 let event = insert_daemon_event(
                     tx,
                     now,
@@ -7522,13 +7783,11 @@ impl Store {
                     std::slice::from_ref(&event),
                     now,
                 )?;
-                return Ok(Change {
-                    value,
-                    events: vec![event],
-                });
+                let events = std::iter::once(event)
+                    .chain(audit(&value, true)?)
+                    .collect();
+                return Ok(Change { value, events });
             }
-            let control =
-                super::tasks::task_control_context(tx, principal, "task.cancel", &payload)?;
             let transition = reduce_task_execution(
                 &state,
                 &TaskExecutionEvent::Cancel {
@@ -7536,11 +7795,19 @@ impl Store {
                     stop_op_id: request.id.clone(),
                 },
             )?;
-            let events = if transition.state != state {
+            let mut events = if transition.state != state {
                 persist_task_execution_transition_tx(tx, &transition, None, now)?
             } else {
                 Vec::new()
             };
+            if transition.state.status == TaskStatus::Cancelled {
+                // A cancelled adoption never binds: release its pending session.
+                tx.execute(
+                    "DELETE FROM task_adoption_pending WHERE task_id=?1",
+                    [&request.task_id],
+                )
+                .map_err(sql_error!())?;
+            }
             let summary = super::tasks::task_summary(tx, &request.task_id)?;
             let value = TaskMutationResponse {
                 id: request.id.clone(),
@@ -7573,6 +7840,7 @@ impl Store {
                 &events,
                 now,
             )?;
+            events.extend(audit(&value, false)?);
             Ok(Change { value, events })
         })
     }
@@ -7609,12 +7877,15 @@ impl Store {
             return Ok(None);
         };
         let (revision, workflow) = manager_workflow_on(&self.connection)?;
-        let authority = task_manager_authority_on(
-            &self.connection,
-            principal.unwrap_or(TASK_MANAGER_CONTROLLER),
-            &candidate.project_id,
-            revision,
-        )?;
+        let authority = match self.remote_fence() {
+            Some(fence) => TaskManagerAuthority::remote(&fence),
+            None => task_manager_authority_on(
+                &self.connection,
+                principal.unwrap_or(TASK_MANAGER_CONTROLLER),
+                &candidate.project_id,
+                revision,
+            )?,
+        };
         let needs_owner = manager_claim_needs_owner(&workflow, &authority);
         Ok(Some((candidate, needs_owner)))
     }
@@ -7688,6 +7959,8 @@ impl Store {
         let digest = canonical::digest_serializable(request)?;
         let explicit = caller.is_some();
         let principal = caller.unwrap_or(TASK_MANAGER_CONTROLLER);
+        super::tasks::RemoteFence::refuse_unfenced(principal)?;
+        let remote = self.remote_fence();
         self.task_write(|tx| {
             if let Some(record) = super::tasks::replay::<TaskManagerAdmission>(
                 tx, &request.id, principal, "task.manager.start", &digest,
@@ -7695,6 +7968,12 @@ impl Store {
                 return Ok(Change { value: record.response, events: Vec::new() });
             }
             validate_id_age(&request.id, now)?;
+            let remote = remote.map(|fence| {
+                let payload = serde_json::to_value(request)
+                    .map_err(|_| Error::new(ErrorCode::Internal, "Manager assignment encoding failed"))?;
+                let project = fence.admit_tx(tx, "task.manager.start", super::tasks::RemoteScope::Task(&payload))?;
+                Ok::<_, Error>((fence, project))
+            }).transpose()?;
             if super::command_binding(tx, &request.id)?.is_some() || super::write_exists(tx, &request.id)? {
                 return Err(Error::new(ErrorCode::IdConflict, "Manager assignment id is already bound"));
             }
@@ -7707,7 +7986,10 @@ impl Store {
                 Error::new(ErrorCode::Conflict, "Task already has a manager or pending plan, or cannot start planning")
             })?;
             let (workflow_rev, workflow) = manager_workflow_on(tx)?;
-            let authority = task_manager_authority_on(tx, principal, &candidate.project_id, workflow_rev)?;
+            let authority = match &remote {
+                Some((fence, _)) => TaskManagerAuthority::remote(fence),
+                None => task_manager_authority_on(tx, principal, &candidate.project_id, workflow_rev)?,
+            };
             let mut blocker = input.external_blockers.first().cloned();
             let mut events = Vec::new();
             let mut attempt = None;
@@ -7751,6 +8033,10 @@ impl Store {
                     &TaskManagerAdmission { response: response.clone(), authority }, now,
                 )?;
             }
+            if let Some((fence, project)) = &remote {
+                let outcome = json!({"task_id": &response.task_id, "attempt_id": response.attempt.as_ref().map(|attempt| &attempt.id), "claim_blocked": response.claim_blocker.is_some()});
+                events.push(fence.audit_tx(tx, now, &request.id, "task.manager.start", project, outcome)?);
+            }
             Ok(Change { value: response, events })
         })
     }
@@ -7764,12 +8050,13 @@ impl Store {
         validate_ulid(&input.attempt_id)?;
         let digest = canonical::digest_serializable(input)?;
         self.ensure_committed_reads()?;
-        if let Some(value) = super::tasks::replay::<TaskClaimOutcome>(
+        if let Some(value) = super::tasks::replay_with(
             &self.connection,
             &input.op_id,
             "task-scheduler",
             "task.claim",
             &digest,
+            decode_legacy_task_claim_value,
         )? {
             return Ok(Change {
                 value,
@@ -7953,15 +8240,59 @@ impl Store {
                     ));
                 }
                 let claim_change = Self::claim_task_tx(tx, claim, now, &claim_digest)?;
-                let attempt = claim_change.value.attempt.as_ref().ok_or_else(|| {
-                    let detail = claim_change
-                        .value
-                        .claim_blocker
-                        .as_ref()
-                        .and_then(|blocker| blocker.detail.as_deref())
-                        .unwrap_or("Task claim admission is waiting for an Owner gate or blocker");
-                    Error::new(ErrorCode::Conflict, detail)
-                })?;
+                let Some(attempt) = claim_change.value.attempt.as_ref() else {
+                    // The claim opened an Owner gate instead of admitting an
+                    // Attempt: keep the Task, gate and session binding and
+                    // wait for approval. Anything else without an Attempt is
+                    // still a conflict.
+                    if Self::claim_task_gate_on(tx, &request.id)?.is_none() {
+                        let detail = claim_change
+                            .value
+                            .claim_blocker
+                            .as_ref()
+                            .and_then(|blocker| blocker.detail.as_deref())
+                            .unwrap_or(
+                                "Task claim admission is waiting for an Owner gate or blocker",
+                            );
+                        return Err(Error::new(ErrorCode::Conflict, detail));
+                    }
+                    let response = TaskAdoptResponse {
+                        id: request.id.clone(),
+                        task_id: request.id.clone(),
+                        attempt_id: None,
+                        start_id: None,
+                        state: TaskAdoptionState::Pending,
+                    };
+                    tx.execute(
+                        "INSERT INTO task_adoption_pending(
+                            adoption_id,task_id,request_digest,native_scope,native_ref,
+                            project_id,project_revision,project_checkout,project_common_dir,
+                            claim_input_json,created_at,updated_at
+                         ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?11)",
+                        params![
+                            request.id,
+                            request.id,
+                            request_digest,
+                            request.native.native_scope,
+                            request.native.native_ref,
+                            accepted_project.id,
+                            accepted_project.revision,
+                            accepted_project.checkout,
+                            accepted_project.repo_common_dir,
+                            encode_json(claim)?,
+                            now,
+                        ],
+                    )
+                    .map_err(sql_error!())?;
+                    return Ok(TaskAdmissionOutcome {
+                        task_id: created.task_id.clone(),
+                        receipt: super::tasks::admission_response(&response)?,
+                        response,
+                        event_kind: "task.adoption_pending",
+                        events: claim_change.events,
+                        requeue: false,
+                    });
+                };
                 if &attempt.route_binding != binding
                     || attempt.task != request.id
                     || attempt.r#gen != 1
@@ -7976,8 +8307,9 @@ impl Store {
                 let response = TaskAdoptResponse {
                     id: request.id.clone(),
                     task_id: request.id.clone(),
-                    attempt_id: attempt.id.clone(),
-                    start_id: claim.op_id.clone(),
+                    attempt_id: Some(attempt.id.clone()),
+                    start_id: Some(claim.op_id.clone()),
+                    state: TaskAdoptionState::Admitted,
                 };
                 tx.execute(
                     "INSERT INTO task_adoption_receipts(
@@ -7988,8 +8320,8 @@ impl Store {
                     params![
                         response.task_id,
                         attempt.r#gen,
-                        response.attempt_id,
-                        response.start_id,
+                        attempt.id,
+                        claim.op_id,
                         request_digest,
                         request.native.native_scope,
                         request.native.native_ref,
@@ -8012,19 +8344,21 @@ impl Store {
                 })
                 })?
             };
-            if restoring {
+            if restoring && change.value.state != TaskAdoptionState::Pending {
+                let (Some(start_id), Some(attempt_id)) =
+                    (change.value.start_id.as_deref(), change.value.attempt_id.as_deref())
+                else {
+                    return Err(Error::new(
+                        ErrorCode::SourceIntegrity,
+                        "Restored Task adoption has no bound start intent",
+                    ));
+                };
                 let changed = tx
                     .execute(
                         "UPDATE task_runtime_intents SET state='unknown',updated_at=?4
                          WHERE op_id=?1 AND task_id=?2 AND gen=?3 AND attempt_id=?5
                            AND kind='start' AND state IN ('planned','sending','unknown','applied')",
-                        params![
-                            change.value.start_id,
-                            request.id,
-                            1,
-                            now,
-                            change.value.attempt_id,
-                        ],
+                        params![start_id, request.id, 1, now, attempt_id,],
                     )
                     .map_err(sql_error!())?;
                 if changed != 1 {
@@ -8072,13 +8406,7 @@ impl Store {
         connection: &Connection,
         id: &str,
     ) -> Result<TaskClaimInput> {
-        let (task_id, generation, attempt_id, start_op_id, raw): (
-            String,
-            i64,
-            String,
-            String,
-            String,
-        ) = connection
+        let bound: Option<(String, i64, String, String, String)> = connection
             .query_row(
                 "SELECT task_id,gen,attempt_id,start_op_id,claim_input_json
                  FROM task_adoption_receipts WHERE adoption_id=?1",
@@ -8094,10 +8422,45 @@ impl Store {
                 },
             )
             .optional()
-            .map_err(sql_error!())?
-            .ok_or_else(|| {
-                Error::new(ErrorCode::NotFound, "Task adoption claim input is missing")
+            .map_err(sql_error!())?;
+        if let Some((task_id, generation, attempt_id, start_op_id, raw)) = bound {
+            let claim: TaskClaimInput = serde_json::from_str(&raw).map_err(|_| {
+                Error::new(
+                    ErrorCode::SourceIntegrity,
+                    "Stored Task adoption claim input is invalid",
+                )
             })?;
+            validate_ulid(&claim.op_id)?;
+            validate_ulid(&claim.attempt_id)?;
+            if claim.task_id != task_id
+                || claim.task_id != id
+                || claim.expected_rev != 1
+                || generation != 1
+                || claim.attempt_id != attempt_id
+                || claim.op_id != start_op_id
+                || claim.op_id == id
+            {
+                return Err(Error::new(
+                    ErrorCode::SourceIntegrity,
+                    "Stored Task adoption claim input has an invalid start binding",
+                ));
+            }
+            return Ok(claim);
+        }
+        let pending: Option<(String, String)> = connection
+            .query_row(
+                "SELECT task_id,claim_input_json FROM task_adoption_pending WHERE adoption_id=?1",
+                [id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(sql_error!())?;
+        let Some((task_id, raw)) = pending else {
+            return Err(Error::new(
+                ErrorCode::NotFound,
+                "Task adoption claim input is missing",
+            ));
+        };
         let claim: TaskClaimInput = serde_json::from_str(&raw).map_err(|_| {
             Error::new(
                 ErrorCode::SourceIntegrity,
@@ -8109,9 +8472,6 @@ impl Store {
         if claim.task_id != task_id
             || claim.task_id != id
             || claim.expected_rev != 1
-            || generation != 1
-            || claim.attempt_id != attempt_id
-            || claim.op_id != start_op_id
             || claim.op_id == id
         {
             return Err(Error::new(
@@ -8129,10 +8489,15 @@ impl Store {
     ) -> Result<Option<TaskAdoptResponse>> {
         let row = connection
             .query_row(
-                "SELECT request_digest,task_id,attempt_id,start_op_id
+                "SELECT request_digest,task_id,attempt_id,start_op_id,state
              FROM task_adoption_receipts WHERE adoption_id=?1",
                 [id],
                 |row| {
+                    let state: String = row.get(4)?;
+                    let state = match state.as_str() {
+                        "refused" => TaskAdoptionState::Refused,
+                        _ => TaskAdoptionState::Admitted,
+                    };
                     Ok((
                         row.get::<_, Vec<u8>>(0)?,
                         TaskAdoptResponse {
@@ -8140,6 +8505,7 @@ impl Store {
                             task_id: row.get(1)?,
                             attempt_id: row.get(2)?,
                             start_id: row.get(3)?,
+                            state,
                         },
                     ))
                 },
@@ -8147,7 +8513,31 @@ impl Store {
             .optional()
             .map_err(sql_error!())?;
         match row {
-            Some((prior, receipt)) if prior == digest => Ok(Some(receipt)),
+            Some((prior, receipt)) if prior == digest => return Ok(Some(receipt)),
+            Some(_) => {
+                return Err(Error::new(
+                    ErrorCode::IdConflict,
+                    "Task adoption ID is already bound to another request",
+                ));
+            }
+            None => {}
+        }
+        let pending: Option<(Vec<u8>, String)> = connection
+            .query_row(
+                "SELECT request_digest,task_id FROM task_adoption_pending WHERE adoption_id=?1",
+                [id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(sql_error!())?;
+        match pending {
+            Some((prior, task_id)) if prior == digest => Ok(Some(TaskAdoptResponse {
+                id: id.to_owned(),
+                task_id,
+                attempt_id: None,
+                start_id: None,
+                state: TaskAdoptionState::Pending,
+            })),
             Some(_) => Err(Error::new(
                 ErrorCode::IdConflict,
                 "Task adoption ID is already bound to another request",
@@ -8162,12 +8552,13 @@ impl Store {
         now: i64,
         digest: &[u8],
     ) -> Result<Change<TaskClaimOutcome>> {
-        if let Some(value) = super::tasks::replay::<TaskClaimOutcome>(
+        if let Some(value) = super::tasks::replay_with(
             tx,
             &input.op_id,
             "task-scheduler",
             "task.claim",
             digest,
+            decode_legacy_task_claim_value,
         )? {
             return Ok(Change {
                 value,
@@ -8605,6 +8996,11 @@ impl Store {
         } else {
             Vec::new()
         };
+        if transition.state.status == TaskStatus::Claimed
+            && let Some(attempt) = transition.state.current_attempt.as_ref()
+        {
+            Self::admit_pending_task_adoption_tx(tx, input, attempt.r#gen, now)?;
+        }
         super::tasks::insert_task_admission_tx(
             tx,
             &input.op_id,
@@ -8648,6 +9044,46 @@ impl Store {
         Ok(Change { value, events })
     }
 
+    /// Bind a gate-waiting adoption when its approval-time claim admits an
+    /// Attempt: move the pending row into the admitted receipts with the
+    /// real Attempt and start ids. No pending row means no adoption waits.
+    fn admit_pending_task_adoption_tx(
+        tx: &Transaction<'_>,
+        input: &TaskClaimInput,
+        r#gen: i64,
+        now: i64,
+    ) -> Result<()> {
+        let moved = tx
+            .execute(
+                "INSERT INTO task_adoption_receipts(
+                    task_id,gen,attempt_id,adoption_id,start_op_id,request_digest,native_scope,native_ref,
+                    project_id,project_revision,project_checkout,project_common_dir,
+                    claim_input_json,state,created_at,updated_at
+                 ) SELECT ?1,?2,?3,?1,?4,request_digest,native_scope,native_ref,
+                         project_id,project_revision,project_checkout,project_common_dir,
+                         ?5,'admitted',?6,?6
+                   FROM task_adoption_pending WHERE task_id=?1",
+                params![
+                    input.task_id,
+                    r#gen,
+                    input.attempt_id,
+                    input.op_id,
+                    encode_json(input)?,
+                    now,
+                ],
+            )
+            .map_err(sql_error!())?;
+        if moved == 0 {
+            return Ok(());
+        }
+        tx.execute(
+            "DELETE FROM task_adoption_pending WHERE task_id=?1",
+            [&input.task_id],
+        )
+        .map_err(sql_error!())?;
+        Ok(())
+    }
+
     fn require_external_session_unmanaged(
         connection: &Connection,
         native_scope: &str,
@@ -8657,7 +9093,10 @@ impl Store {
         .query_row(
             "SELECT EXISTS(SELECT 1 FROM agents WHERE native_scope=?1 AND native_ref=?2)
                 OR EXISTS(SELECT 1 FROM task_attempt_custody WHERE native_scope=?1 AND native_ref=?2)
-                OR EXISTS(SELECT 1 FROM task_adoption_receipts WHERE native_scope=?1 AND native_ref=?2)",
+                OR EXISTS(SELECT 1 FROM task_adoption_receipts WHERE native_scope=?1 AND native_ref=?2)
+                OR EXISTS(SELECT 1 FROM task_adoption_pending p JOIN tasks t ON t.id=p.task_id
+                          WHERE p.native_scope=?1 AND p.native_ref=?2
+                            AND t.status NOT IN ('done','cancelled'))",
             params![native_scope, native_ref],
             |row| row.get(0),
         )
@@ -8700,18 +9139,20 @@ impl Store {
         let current =
             super::projects::project_registration_tx(connection, &id)?.ok_or_else(|| {
                 Error::new(
-                    ErrorCode::StaleRevision,
+                    ErrorCode::NotAllowed,
                     "Adopted Task Project registration was removed",
                 )
+                .with_where(TASK_ADOPTION_PROJECT_DRIFT)
             })?;
         if current.revision != revision
             || current.checkout != checkout
             || current.repo_common_dir != common_dir
         {
             return Err(Error::new(
-                ErrorCode::StaleRevision,
+                ErrorCode::NotAllowed,
                 "Adopted Task Project registration changed before Workspace or runtime start",
-            ));
+            )
+            .with_where(TASK_ADOPTION_PROJECT_DRIFT));
         }
         Ok(())
     }
@@ -8839,7 +9280,15 @@ impl Store {
                  ORDER BY created_at DESC,id DESC LIMIT 1", [task_id], |row| row.get(0)
             ).optional().map_err(sql_error!())?;
                 receipt
-                    .and_then(|raw| serde_json::from_str::<TaskClaimOutcome>(&raw).ok())
+                    .as_deref()
+                    .map(decode_legacy_task_claim_outcome)
+                    .transpose()
+                    .map_err(|_| {
+                        Error::new(
+                            ErrorCode::SourceIntegrity,
+                            "stored Task claim receipt is invalid",
+                        )
+                    })?
                     .filter(|outcome| {
                         outcome.task.rev == rev && outcome.task.status == TaskStatus::Ready
                     })
@@ -8857,8 +9306,7 @@ const TASK_MANAGER_ELIGIBLE: &str = "
     t.status='held' AND t.held_reason='children' AND t.mode='aggregate'
     AND t.plan_pending_id IS NULL AND COALESCE(json_extract(t.counters,'$.aux_restarts'),0)<3
     AND NOT EXISTS(SELECT 1 FROM task_attempts a WHERE a.attempt_id=t.current_attempt_id
-        AND (a.budget_charge='reserved' OR (a.status<>'stopped'
-          AND (a.status<>'lost' OR a.native_work<>'confirmed_absent'))))
+        AND a.status<>'stopped' AND (a.status<>'lost' OR a.native_work<>'confirmed_absent'))
     AND NOT EXISTS(SELECT 1 FROM task_runtime_intents i WHERE i.task_id=t.id
         AND i.kind IN ('start','stop') AND i.state IN ('sending','unknown'))";
 
@@ -8915,6 +9363,20 @@ enum TaskManagerAuthority {
         epoch: i64,
         revision: i64,
     },
+    /// Delegated by a remote manager Grant; an Owner claim Gate still holds.
+    RemoteGrant {
+        identity_sha256: String,
+        revision: u64,
+    },
+}
+
+impl TaskManagerAuthority {
+    fn remote(fence: &super::tasks::RemoteFence) -> Self {
+        Self::RemoteGrant {
+            identity_sha256: fence.identity_sha256(),
+            revision: fence.grant_revision(),
+        }
+    }
 }
 
 fn manager_claim_needs_owner(
@@ -9003,6 +9465,9 @@ pub(super) fn require_task_manager_authority(
                 && current.revision == revision
                 && current.manager.as_ref() == Some(&manager)
                 && manager_workflow_on(conn)?.1.gate.claim == "auto"
+        }
+        TaskManagerAuthority::RemoteGrant { .. } => {
+            manager_workflow_on(conn)?.1.gate.claim == "auto"
         }
     };
     if !live {
@@ -9453,23 +9918,66 @@ fn latest_claim_blocker(
 fn decode_legacy_task_claim_outcome(
     raw: &str,
 ) -> std::result::Result<TaskClaimOutcome, serde_json::Error> {
-    let mut value: Value = serde_json::from_str(raw)?;
-    let retired_budget =
-        |blocker: &Value| blocker.get("reason").and_then(Value::as_str) == Some("budget");
-    if let Some(object) = value.as_object_mut() {
-        for key in ["claim_blocker", "blocker_transition", "new_blocker_notice"] {
-            if object.get(key).is_some_and(&retired_budget) {
-                object.insert(key.to_owned(), Value::Null);
-            }
-        }
-        if let Some(blockers) = object
-            .get_mut("claim_blockers")
-            .and_then(Value::as_array_mut)
+    serde_json::from_str(raw).and_then(decode_legacy_task_claim_value)
+}
+
+fn decode_legacy_task_claim_value(
+    mut value: Value,
+) -> std::result::Result<TaskClaimOutcome, serde_json::Error> {
+    let Some(receipt) = value.as_object_mut() else {
+        return serde_json::from_value(value);
+    };
+    // Pre-migration-193 receipts retain the old Attempt charge. Other values
+    // still fail the strict TaskAttempt decode.
+    if let Some(attempt) = receipt.get_mut("attempt").and_then(Value::as_object_mut)
+        && matches!(
+            attempt.get("budget_charge").and_then(Value::as_str),
+            Some("reserved" | "spent" | "released")
+        )
+    {
+        attempt.remove("budget_charge");
+    }
+    if receipt
+        .get("claim_blocker")
+        .is_some_and(retired_budget::<ClaimBlocker>)
+    {
+        receipt.insert("claim_blocker".to_owned(), Value::Null);
+    }
+    for key in ["blocker_transition", "new_blocker_notice"] {
+        if receipt
+            .get(key)
+            .is_some_and(retired_budget::<TaskClaimBlockerTransition>)
         {
-            blockers.retain(|blocker| !retired_budget(blocker));
+            receipt.insert(key.to_owned(), Value::Null);
+        }
+    }
+    if let Some(blockers) = receipt
+        .get_mut("claim_blockers")
+        .and_then(Value::as_array_mut)
+    {
+        blockers.retain(|blocker| !retired_budget::<ClaimBlocker>(blocker));
+    }
+    if let Some(facts) = receipt.get_mut("facts").and_then(Value::as_array_mut) {
+        for fact in facts {
+            if fact["kind"] == "claim_refused"
+                && let Some(blockers) = fact.get_mut("blockers").and_then(Value::as_array_mut)
+            {
+                blockers.retain(|blocker| !retired_budget::<ClaimBlocker>(blocker));
+            }
         }
     }
     serde_json::from_value(value)
+}
+
+fn retired_budget<T: serde::de::DeserializeOwned>(value: &Value) -> bool {
+    if value.get("reason").and_then(Value::as_str) != Some("budget") {
+        return false;
+    }
+    // Validate the old blocker shape using a current reason, then drop only
+    // the retired blocker. A malformed receipt still fails the typed read.
+    let mut probe = value.clone();
+    probe["reason"] = json!("definition");
+    serde_json::from_value::<T>(probe).is_ok()
 }
 
 fn same_blocker(previous: Option<&TaskClaimBlockerTransition>, next: &ClaimBlocker) -> bool {
@@ -9510,14 +10018,41 @@ fn blocker_owner_action(reason: ClaimBlockerReason) -> Option<String> {
 }
 
 impl Store {
-    /// Return the current plan's child outcomes and the exact prior review
-    /// findings as input to the next manager Attempt.
+    /// Return current child outcomes and any rejection of this Task revision
+    /// as input to the next manager Attempt.
     pub fn task_manager_plan_context(&self, scope: &CommandScope) -> Result<Value> {
         self.ensure_committed_reads()?;
-        let (children, rejected): (String, Option<String>) = db!(self.connection.query_row(
-            "SELECT (SELECT json_group_array(json_object(
+        let (definition, children, rejected_review, rejected_acceptance): (
+            String,
+            String,
+            Option<String>,
+            Option<String>,
+        ) = db!(self.connection.query_row(
+            "SELECT d.definition, (SELECT json_group_array(json_object(
                      'task_id', c.id, 'rev', c.rev, 'status', c.status,
-                     'criteria', json_extract(member.value,'$.criteria')))
+                     'planned_rev', json_extract(member.value,'$.rev'),
+                     'criteria', json_extract(member.value,'$.criteria'),
+                     'terminal_event', json((
+                         SELECT json_object('seq', e.seq, 'kind', e.kind)
+                         FROM events e
+                         LEFT JOIN integration_steps step
+                             ON e.kind='task.step_merged'
+                             AND step.id=json_extract(e.data,'$.step_id') AND step.task_id=c.id
+                         WHERE e.source='daemon'
+                           AND e.kind IN ('task.done','task.step_merged','task.cancelled',
+                                          'task.integration_cancel_applied')
+                           AND COALESCE(json_extract(e.data,'$.task_id'),
+                                        json_extract(e.data,'$.scope.task'))=c.id
+                           AND ((c.status='cancelled'
+                                 AND e.kind IN ('task.cancelled','task.integration_cancel_applied'))
+                                OR (c.status='done' AND c.rev=json_extract(member.value,'$.rev')
+                                    AND ((e.kind='task.done'
+                                          AND COALESCE(json_extract(e.data,'$.scope.rev'),
+                                                       json_extract(e.data,'$.subject.rev'))=c.rev)
+                                         OR (e.kind='task.step_merged'
+                                             AND step.rev=c.rev AND step.gen=c.gen))))
+                         ORDER BY e.seq DESC LIMIT 1
+                     ))))
                  FROM json_each(t.children) member
                  JOIN tasks c ON c.id=json_extract(member.value,'$.task_id') AND c.parent=t.id),
                (SELECT json_extract(e.data,'$.verdict.request') FROM events e
@@ -9526,13 +10061,22 @@ impl Store {
                    AND json_extract(e.data,'$.scope.rev')=t.rev
                    AND json_extract(e.data,'$.verdict.request.kind')='review'
                    AND json_extract(e.data,'$.verdict.request.verdict')='reject'
+                 ORDER BY e.seq DESC LIMIT 1),
+               (SELECT json_object('gate_id',v.id,'reason',json_extract(e.data,'$.reason'))
+                 FROM events e JOIN task_admissions v ON v.id=json_extract(e.data,'$.gate_id')
+                 WHERE e.kind='task.gate_rejected' AND v.method='task.verdict' AND v.task_id=t.id
+                   AND json_extract(e.data,'$.task_id')=t.id
+                   AND json_extract(e.data,'$.held_reason')='children'
+                   AND json_extract(v.receipt,'$.verdict.request.subject.rev')=t.rev
+                   AND json_extract(v.receipt,'$.verdict.request.subject.gen')=t.gen
                  ORDER BY e.seq DESC LIMIT 1)
              FROM tasks t JOIN task_attempts a ON a.attempt_id=t.current_attempt_id
+             JOIN export_pending d ON d.task_id=t.id AND d.rev=t.rev
              WHERE t.id=?1 AND t.rev=?2 AND t.gen=?3 AND t.held_reason='children'
                AND a.task_id=t.id AND a.gen=t.gen AND a.authorized_rev=t.rev
                AND a.attempt_id=?4 AND a.role='manager' AND a.status='starting'",
             params![scope.task, scope.rev, scope.r#gen, scope.attempt_id],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         ));
         let decode = |raw: &str| {
             serde_json::from_str::<Value>(raw).map_err(|_| {
@@ -9543,8 +10087,10 @@ impl Store {
             })
         };
         Ok(json!({
+            "definition": decode(&definition)?,
             "children": decode(&children)?,
-            "rejected_review": rejected.as_deref().map(decode).transpose()?,
+            "rejected_review": rejected_review.as_deref().map(decode).transpose()?,
+            "rejected_acceptance": rejected_acceptance.as_deref().map(decode).transpose()?,
         }))
     }
 
@@ -9851,7 +10397,7 @@ fn task_plan_author_drained_on(
             WHERE stop.op_id=?1 AND stop.task_id=?2 AND stop.rev=?3
               AND stop.gen=?4 AND stop.attempt_id=?5 AND stop.kind='stop'
               AND stop.state='confirmed_absent' AND a.role=?6
-              AND a.authorized_rev=stop.rev AND a.status='stopped' AND a.budget_charge<>'reserved'
+              AND a.authorized_rev=stop.rev AND a.status='stopped'
               AND a.native_work IN ('observed','confirmed_absent')
               AND (a.native_work='confirmed_absent' OR EXISTS (
                 SELECT 1 FROM task_runtime_intents settled
@@ -9863,8 +10409,7 @@ fn task_plan_author_drained_on(
                 SELECT 1 FROM task_runtime_intents turn
                 WHERE turn.task_id=stop.task_id AND turn.attempt_id=stop.attempt_id
                   AND turn.gen=stop.gen AND turn.kind IN ('start','resume')
-                  AND (turn.state IN ('sending','unknown')
-                       OR turn.budget_wall_ms IS NOT NULL OR turn.budget_unknown_usd<>0)
+                  AND turn.state IN ('sending','unknown')
               )
         )",
         params![
@@ -9886,7 +10431,11 @@ fn cancel_quiescent_plan_child_tx(
     now: i64,
 ) -> Result<Vec<Event>> {
     let state = load_task_execution_state_on(tx, child)?;
-    if matches!(state.status, TaskStatus::Done | TaskStatus::Cancelled) {
+    if state.status == TaskStatus::Cancelled {
+        supersede_cancelled_task_dispatches_tx(tx, child, now)?;
+        return Ok(Vec::new());
+    }
+    if state.status == TaskStatus::Done {
         return Ok(Vec::new());
     }
     let transition = reduce_task_execution(

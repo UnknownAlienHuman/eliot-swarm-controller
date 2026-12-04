@@ -29,6 +29,7 @@ impl ArtifactKind {
 }
 
 pub const MAX_CLEANUP_ITEMS: usize = 64;
+pub const SWARM_RETIRED_OPENCODE_STORE_PURPOSE: &str = "Swarm retired OpenCode store";
 
 #[derive(schemars::JsonSchema, Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ArtifactCapacityView {
@@ -193,6 +194,9 @@ pub struct CleanupPlanRequest {
     /// Unix epoch milliseconds, exclusive creation cutoff.
     #[serde(default)]
     pub older_than: Option<i64>,
+    /// Owner nomination of a retired OpenCode store by its archived Agent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retire_native_store: Option<String>,
     /// Opaque continuation token from a previous `cleanup.plan` response.
     /// It encodes the displayed-artifact cursor, bounded inventory cursor,
     /// consumed registration offsets and pinned snapshots. New tokens bind
@@ -207,6 +211,18 @@ pub struct CleanupPlanRequest {
 }
 impl CleanupPlanRequest {
     pub fn validate(&self) -> Result<()> {
+        if let Some(agent) = &self.retire_native_store {
+            crate::parse_agent_id(agent)?;
+            if self.scope != CleanupScope::All
+                || self.continuation.is_some()
+                || self.older_than.is_some()
+            {
+                return Err(Error::new(
+                    ErrorCode::Invalid,
+                    "native store retirement requires an unfiltered all-scope plan",
+                ));
+            }
+        }
         if self.older_than.is_some_and(|v| v < 0)
             || (self.scope == CleanupScope::Project
                 && self
@@ -560,6 +576,7 @@ impl CleanupApplyAllRequest {
             scope: self.scope,
             project: self.project.clone(),
             older_than: self.older_than,
+            retire_native_store: None,
             continuation: None,
         }
     }

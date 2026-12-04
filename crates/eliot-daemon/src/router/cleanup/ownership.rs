@@ -1,6 +1,13 @@
 use super::*;
 use crate::workspaces::require_managed_cleanup_path;
 use eliot_core::ErrorCode;
+use eliot_plugin::protocol::RetiredNativeStore;
+use eliot_plugin::session::paths_equal;
+
+pub(super) fn is_retired_opencode_store(artifact: &ArtifactView) -> bool {
+    artifact.kind == ArtifactKind::DataDir
+        && artifact.purpose == SWARM_RETIRED_OPENCODE_STORE_PURPOSE
+}
 
 pub(super) fn require_native_cleanup_ownership(
     store: &eliot_store::Store,
@@ -23,11 +30,115 @@ pub(super) fn require_native_cleanup_ownership(
 }
 
 impl Router {
+    pub(super) async fn register_retired_opencode_store(&self, id: &str) -> Result<()> {
+        if !cfg!(windows) {
+            return Err(Error::new(
+                ErrorCode::Unsupported,
+                "handle deletion is unavailable on this platform",
+            ));
+        }
+        let anchor = self
+            .inner
+            .store
+            .lock()
+            .await
+            .retired_native_store_anchor(id)?;
+        let path = self.retired_store_path(&anchor)?;
+        let identity = directory_identity(path.path())?;
+        path.require_identity(&identity)?;
+        let proof = self
+            .inner
+            .plugin_host
+            .verify_retired_native_store(&anchor)
+            .await?;
+        check_retired_store_proof(&anchor, &proof, &path)?;
+        self.inner.store.lock().await.record_retired_native_store(
+            ArtifactView {
+                id: ulid::Ulid::generate().to_string(),
+                agent: anchor.id.clone(),
+                generation: anchor.generation,
+                project: anchor.project.clone(),
+                tree: Vec::new(),
+                path: path.path().to_string_lossy().into_owned(),
+                kind: ArtifactKind::DataDir,
+                purpose: SWARM_RETIRED_OPENCODE_STORE_PURPOSE.to_owned(),
+                identity,
+                created_at: now_ms(),
+                expires_at: None,
+                state: "registered".to_owned(),
+                git: None,
+                reconciliation: None,
+            },
+            &anchor,
+        )
+    }
+
+    fn retired_store_path(&self, anchor: &Agent) -> Result<CleanupPath> {
+        let root = &self.inner.data_root;
+        let expected = if legacy_shared_store(anchor) {
+            root.join("native-login").join(&anchor.harness)
+        } else {
+            root.join("plugins")
+                .join(format!("{}-{}", anchor.harness, anchor.id))
+                .join("data")
+        };
+        let path = CleanupPath::open(&expected)?;
+        if !path.in_root(root)? {
+            return Err(Error::new(
+                ErrorCode::ArtifactRootForeign,
+                "retired store is outside this daemon's root",
+            ));
+        }
+        Ok(path)
+    }
+
+    pub(super) async fn recheck_retired_opencode_store(
+        &self,
+        artifact: &ArtifactView,
+    ) -> Result<Agent> {
+        let anchor = self
+            .inner
+            .store
+            .lock()
+            .await
+            .retired_native_store_anchor(&artifact.agent)?;
+        let path = self.retired_store_path(&anchor)?;
+        path.require_identity(&artifact.identity)?;
+        let proof = self
+            .inner
+            .plugin_host
+            .verify_retired_native_store(&anchor)
+            .await?;
+        check_retired_store_proof(&anchor, &proof, &path)?;
+        Ok(anchor)
+    }
+
     pub(super) async fn require_cleanup_ownership(
         &self,
         artifact: &ArtifactView,
     ) -> Result<Option<CleanupPath>> {
         let data_root = &self.inner.data_root;
+        if is_retired_opencode_store(artifact) {
+            let store = self.inner.store.lock().await;
+            let anchor = store.retired_native_store_anchor(&artifact.agent)?;
+            if anchor.generation != artifact.generation
+                || !store.artifact_registered_here(artifact)?
+            {
+                return Err(Error::new(
+                    ErrorCode::ArtifactRootForeign,
+                    "retired store has no matching local custody record",
+                ));
+            }
+            drop(store);
+            let path = self.retired_store_path(&anchor)?;
+            if !paths_equal(path.path(), Path::new(&artifact.path)) {
+                return Err(Error::new(
+                    ErrorCode::IdentityChanged,
+                    "retired store path changed",
+                ));
+            }
+            return Ok(Some(path));
+        }
         match artifact.kind {
             ArtifactKind::Worktree => {
                 return require_managed_cleanup_path(data_root, Path::new(&artifact.path))
@@ -85,4 +196,25 @@ impl Router {
             "artifact is outside this daemon's roots and has no local custody binding",
         ))
     }
+}
+
+fn check_retired_store_proof(
+    anchor: &Agent,
+    proof: &RetiredNativeStore,
+    path: &CleanupPath,
+) -> Result<()> {
+    if proof.shared != legacy_shared_store(anchor) || !paths_equal(path.path(), &proof.path) {
+        return Err(Error::new(
+            ErrorCode::NativeScopeUnverified,
+            "retired store proof resolved a different directory",
+        ));
+    }
+    Ok(())
+}
+
+fn legacy_shared_store(agent: &Agent) -> bool {
+    agent
+        .native_scope
+        .as_deref()
+        .is_some_and(|scope| scope.starts_with("opencode-login-store:"))
 }

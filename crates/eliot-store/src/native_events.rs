@@ -130,11 +130,13 @@ pub(super) fn agent_native_notices(
         {
             notice = None;
         }
-        let provider_origin = latest_turn_data
-            .as_ref()
-            .and_then(|data| data.get("origin"))
-            .and_then(Value::as_str)
-            == Some(core::FailureOrigin::Provider.as_str());
+        // A provider policy refusal is not an availability failure: its notice
+        // stays visible, including cyber codes recorded as `provider` by #1648.
+        let provider_origin = latest_turn_data.as_ref().is_some_and(|data| {
+            data.get("origin").and_then(Value::as_str)
+                == Some(core::FailureOrigin::Provider.as_str())
+                && data["native_error"]["code"] != core::CYBER_POLICY_REFUSAL
+        });
         notices.insert(
             (agent_num, generation),
             notice.map(|notice| NativeNoticeRead {

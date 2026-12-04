@@ -4,12 +4,14 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use eliot_core::{CommandScope, Error, Result, TaskAttemptStartParams, TaskNativeSession};
+use eliot_core::{
+    CommandScope, Error, Result, RuntimeDeadlines, TaskAttemptStartParams, TaskNativeSession,
+};
 use eliot_plugin::{
     AgentCommandParams, AgentCommandVerb, AgentSnapshotParams, AgentStartParams, AgentStopParams,
     InitializeParams, Peer, PeerClient, PluginManifest, RpcRequest,
     peer::journal::{self, Binding, Journal},
-    protocol::{ManifestFeatures, stream_sources},
+    protocol::{ManifestFeatures, PluginProtocolVersion, stream_sources},
     session::{
         decode, initialize_fields_valid, model_catalogue_profile, not_initialized,
         required_native_cmd, validate_binding, validate_identity,
@@ -30,10 +32,38 @@ use crate::{
 
 pub(crate) const TIMEOUT: Duration = Duration::from_secs(30);
 
+fn manifest(protocol: PluginProtocolVersion) -> PluginManifest {
+    PluginManifest::per_agent(
+        "antigravity",
+        env!("CARGO_PKG_VERSION"),
+        &[
+            "launch",
+            "resume",
+            "send",
+            "configure",
+            "steer",
+            "interrupt",
+            "approve",
+            "deny",
+            "stop",
+        ],
+        ManifestFeatures {
+            start_requires_input: false,
+            native_children: false,
+            discover: false,
+            observe: false,
+        },
+        BTreeMap::from([("controlled".into(), stream_sources(FAMILIES))]),
+        "none",
+    )
+    .with_protocol(protocol)
+}
+
 #[derive(Default)]
 struct Plugin {
     binding: Option<Binding>,
     daemon: Option<watch::Receiver<Option<PeerClient>>>,
+    deadlines: Option<watch::Sender<RuntimeDeadlines>>,
     initialized: Option<InitializeParams>,
     session: Option<Session>,
     task: Option<task::TaskRuntime>,
@@ -80,18 +110,25 @@ async fn run_attached(
     requests: mpsc::Receiver<(RpcRequest, PeerClient)>,
     daemon: Option<watch::Receiver<Option<PeerClient>>>,
 ) -> Result<()> {
+    let (deadlines, limits) = watch::channel(RuntimeDeadlines::from(
+        &eliot_core::api::LimitsDefinition::default(),
+    ));
     let mut plugin = Plugin {
         binding,
         daemon,
+        deadlines: Some(deadlines),
         ..Plugin::default()
     };
-    run_loop(&mut plugin, requests).await
+    run_loop(&mut plugin, requests, limits).await
 }
 
 async fn run_loop(
     plugin: &mut Plugin,
     mut requests: mpsc::Receiver<(RpcRequest, PeerClient)>,
+    limits: watch::Receiver<RuntimeDeadlines>,
 ) -> Result<()> {
+    let outage = watch_daemon_outage(plugin.daemon.clone(), limits);
+    tokio::pin!(outage);
     let (deferred_tx, mut deferred_rx) = mpsc::channel(16);
     let mut deferred_count = 0_usize;
     let mut shutdown_requested = false;
@@ -102,6 +139,7 @@ async fn run_loop(
     let mut pending_request = None;
     while !shutdown_requested || deferred_count > 0 {
         enum Next {
+            DaemonLost(Result<()>),
             NativeExit,
             Request(Option<(RpcRequest, PeerClient)>),
             Deferred(Option<DeferredCompletion>),
@@ -111,6 +149,7 @@ async fn run_loop(
         } else {
             tokio::select! {
                 biased;
+                result = &mut outage => Next::DaemonLost(result),
                 () = async {
                     match plugin.session.as_mut() {
                         Some(session) => session.wait_for_native_exit().await,
@@ -123,6 +162,42 @@ async fn run_loop(
             }
         };
         match next {
+            Next::DaemonLost(outage) => {
+                let until = Instant::now() + TIMEOUT;
+                let evidence = if outage.is_ok() {
+                    tokio::time::timeout_at(until, plugin.record_daemon_loss())
+                        .await
+                        .map_err(|_| {
+                            Error::new(
+                                ErrorCode::Unknown,
+                                "Antigravity daemon-loss evidence timed out",
+                            )
+                        })
+                        .and_then(|result| result)
+                } else {
+                    Ok(())
+                };
+                let session = plugin
+                    .session
+                    .as_mut()
+                    .or_else(|| plugin.task.as_mut().map(|task| &mut task.session));
+                if let Some(session) = session {
+                    tokio::time::timeout_at(until, session.terminate(true))
+                        .await
+                        .map_err(|_| {
+                            Error::new(
+                                ErrorCode::Unknown,
+                                "Antigravity daemon-loss cleanup timed out",
+                            )
+                        })??;
+                }
+                outage?;
+                evidence?;
+                return Err(Error::new(
+                    ErrorCode::TransportClosed,
+                    "Antigravity Runtime daemon-loss deadline elapsed",
+                ));
+            }
             Next::NativeExit => {
                 if let Some(session) = plugin.session.as_mut() {
                     native_retirement = session.retire_native_exit().await;
@@ -279,7 +354,88 @@ async fn run_loop(
     }
 }
 
+#[cfg(windows)]
+type ActiveClock = u64;
+#[cfg(not(windows))]
+type ActiveClock = std::time::Instant;
+
+async fn watch_daemon_outage(
+    daemon: Option<watch::Receiver<Option<PeerClient>>>,
+    mut limits: watch::Receiver<RuntimeDeadlines>,
+) -> Result<()> {
+    let Some(mut daemon) = daemon else {
+        return std::future::pending().await;
+    };
+    let mut lost_at: Option<ActiveClock> = None;
+    loop {
+        let bound = limits.borrow_and_update().daemon_loss_ms;
+        let wake = if daemon
+            .borrow_and_update()
+            .as_ref()
+            .is_some_and(|peer| !peer.is_retired())
+        {
+            lost_at = None;
+            None
+        } else {
+            #[cfg(windows)]
+            let now = match eliot_plugin::native_transport::process_birth_boundary() {
+                Ok(now) => now,
+                Err(error) => return Err(error),
+            };
+            #[cfg(not(windows))]
+            let now = std::time::Instant::now();
+            let since = *lost_at.get_or_insert(now);
+            #[cfg(windows)]
+            let elapsed = now.saturating_sub(since) / 10_000;
+            #[cfg(not(windows))]
+            let elapsed =
+                u64::try_from(now.saturating_duration_since(since).as_millis()).unwrap_or(u64::MAX);
+            if elapsed >= bound {
+                return Ok(());
+            }
+            let Some(deadline) = Instant::now().checked_add(Duration::from_millis(bound - elapsed))
+            else {
+                return Err(Error::new(
+                    ErrorCode::Invalid,
+                    "Antigravity Runtime daemon-loss bound exceeds the local timer range",
+                ));
+            };
+            Some(deadline)
+        };
+        tokio::select! {
+            changed = daemon.changed() => {
+                if changed.is_err() {
+                    return Err(Error::new(ErrorCode::TransportClosed, "Antigravity Runtime attachment monitor closed"));
+                }
+            }
+            _ = limits.changed() => {}
+            () = eliot_plugin::retry::wait_until(wake) => {}
+        }
+    }
+}
+
 impl Plugin {
+    async fn record_daemon_loss(&self) -> Result<()> {
+        if let (Some(binding), Some(initialized)) = (&self.binding, &self.initialized)
+            && let Some(journal) = Journal::open(
+                binding.path(runtime_journal_root(initialized)?)?,
+                binding.clone(),
+                false,
+            )
+            .await?
+        {
+            journal
+                .begin(
+                    binding.start_op_id.clone(),
+                    binding.start_rev,
+                    "runtime.deadline.daemon_loss",
+                    &json!({}),
+                )
+                .await?;
+        }
+        Ok(())
+    }
+
     async fn dispatch(
         &mut self,
         request: &RpcRequest,
@@ -289,11 +445,12 @@ impl Plugin {
             "initialize" => self
                 .initialize(&request.params)
                 .map(DispatchOutcome::Immediate),
-            "quota.read" => Ok(DispatchOutcome::Immediate(json!({
-                "status":"unsupported",
-                "note":"Antigravity has no verified read-only quota path",
-                "details":{},
-            }))),
+            "runtime.start_readback" => self
+                .runtime_start_readback(&request.params)
+                .map(DispatchOutcome::Immediate),
+            "quota.read" => crate::install::quota_read(&request.params)
+                .await
+                .map(DispatchOutcome::Immediate),
             "profile.store" => Err(Error::new(
                 ErrorCode::Unsupported,
                 "Antigravity exposes no verified metadata-only native-store readback",
@@ -301,6 +458,9 @@ impl Plugin {
             "model.list" => self
                 .model_list(&request.params)
                 .await
+                .map(DispatchOutcome::Immediate),
+            "agent.validate_start" => self
+                .validate_start(&request.params)
                 .map(DispatchOutcome::Immediate),
             "agent.start" => self
                 .start(&request.params, peer)
@@ -494,41 +654,69 @@ impl Plugin {
         } else {
             self.initialized = Some(params);
         }
-        let manifest = PluginManifest::per_agent(
-            "antigravity",
-            env!("CARGO_PKG_VERSION"),
-            &[
-                "launch",
-                "resume",
-                "send",
-                "configure",
-                "steer",
-                "interrupt",
-                "approve",
-                "deny",
-                "stop",
-            ],
-            ManifestFeatures {
-                start_requires_input: false,
-                native_children: false,
-                discover: false,
-                observe: false,
-            },
-            BTreeMap::from([("controlled".into(), stream_sources(FAMILIES))]),
-            "none",
-        );
-        serde_json::to_value(manifest.with_protocol(protocol))
+        serde_json::to_value(manifest(protocol))
             .map_err(|_| Error::new(ErrorCode::Internal, "Could not encode Antigravity manifest"))
     }
 
+    fn runtime_start_readback(&self, raw: &Value) -> Result<Value> {
+        let offered: Binding = decode(raw, "invalid Antigravity Runtime start readback")?;
+        if self.binding.as_ref() != Some(&offered) {
+            return Err(Error::new(
+                ErrorCode::ScopeMismatch,
+                "Antigravity Runtime readback differs from its original start binding",
+            ));
+        }
+        let Some(initialized) = &self.initialized else {
+            return Ok(Value::Null);
+        };
+        let session = self.session.as_ref().or_else(|| {
+            self.task
+                .as_ref()
+                .filter(|task| task.native.is_some())
+                .map(|task| &task.session)
+        });
+        let Some((native_scope, native_ref)) =
+            session.and_then(|session| session.runtime_start_identity(&offered.start_op_id))
+        else {
+            return Ok(Value::Null);
+        };
+        Ok(json!({
+            "native_scope": native_scope,
+            "native_ref": native_ref,
+            "instance_dir": initialized.instance_dir,
+            "manifest": manifest(initialized.select_protocol()?),
+        }))
+    }
+
+    fn validate_start(&self, raw: &Value) -> Result<Value> {
+        let params = agent_start_params(raw)?;
+        let initialized = self
+            .initialized
+            .as_ref()
+            .ok_or_else(|| not_initialized("Antigravity"))?;
+        // The owned reader shares the real hook directory's parent, so the
+        // retained minimal-mode namespace is checked without staging hooks.
+        let instance =
+            crate::session::without_verbatim_prefix(Path::new(&initialized.instance_dir));
+        let plan = crate::profile::Plan::new(&params, &initialized.credential, None, &instance)?;
+        crate::session::hook_helper_path()?;
+        plan.mcp_server_entry()?;
+        let program = Path::new(&plan.launch.program);
+        if !eliot_plugin::install::is_native_executable(program) {
+            return Err(Error::new(
+                ErrorCode::ProfileError,
+                "The pinned Antigravity CLI is unavailable or cannot execute",
+            )
+            .with_origin(
+                eliot_core::FailureOrigin::Swarm,
+                "local frozen profile validation",
+            ));
+        }
+        Ok(json!({"validated": true}))
+    }
+
     async fn start(&mut self, raw: &Value, peer: &PeerClient) -> Result<Value> {
-        let params: AgentStartParams = decode(raw, "Invalid Antigravity start")?;
-        validate_identity(
-            &params.agent_id,
-            params.generation,
-            &params.command_id,
-            "Antigravity",
-        )?;
+        let params = agent_start_params(raw)?;
         let initialized = self
             .initialized
             .as_ref()
@@ -606,11 +794,18 @@ impl Plugin {
         } else {
             None
         };
+        if let Some((sender, limits)) = self.deadlines.as_ref().zip(params.deadlines) {
+            sender.send_replace(limits);
+        }
         let hook_config =
             crate::session::stage_hook_config(&instance_dir, &workspace_path, &helper, &data_dir)
                 .map_err(|error| error.with_code(ErrorCode::NativeNotDispatched))?;
-        let plan =
-            crate::profile::Plan::new(&params, &credential, hooks.token(), hook_config.root())?;
+        let plan = crate::profile::Plan::new(
+            &params,
+            &credential,
+            Some(hooks.token()),
+            hook_config.root(),
+        )?;
         let mcp_config = crate::mcp::install(&plan, &instance_dir)
             .map_err(|error| error.with_code(ErrorCode::NativeNotDispatched))?;
         // Latch before creating a native conversation: this generation
@@ -635,7 +830,9 @@ impl Plugin {
                 if let Some((journal, daemon)) = runtime_binding {
                     session.bind_agent_journal(journal, daemon).await;
                 }
-                let result = session.start(&plan, peer, &credential).await;
+                let result = session
+                    .start(&plan, peer, &credential, params.owner_rules.as_deref())
+                    .await;
                 match result {
                     Err(error) if error.code == ErrorCode::NativeModelUnavailable => {
                         if session.terminate(true).await.is_ok() {
@@ -673,6 +870,9 @@ impl Plugin {
                 ErrorCode::ScopeMismatch,
                 "Antigravity Task start differs from its Runtime binding",
             ));
+        }
+        if let Some(sender) = &self.deadlines {
+            sender.send_replace(params.deadlines);
         }
         let digest = journal::digest(raw)?;
         if let Some(task) = &self.task {
@@ -779,7 +979,12 @@ impl Plugin {
         let task = self.task.as_mut().expect("Task Runtime was installed");
         let result = task
             .session
-            .start(&plan, peer, &params.task_credential)
+            .start(
+                &plan,
+                peer,
+                &params.task_credential,
+                agent_params.owner_rules.as_deref(),
+            )
             .await?;
         let native_scope = result
             .get("native_scope")
@@ -858,6 +1063,17 @@ impl Plugin {
             )),
         }
     }
+}
+
+fn agent_start_params(raw: &Value) -> Result<AgentStartParams> {
+    let params: AgentStartParams = decode(raw, "Invalid Antigravity start")?;
+    validate_identity(
+        &params.agent_id,
+        params.generation,
+        &params.command_id,
+        "Antigravity",
+    )?;
+    Ok(params)
 }
 
 fn runtime_journal_root(params: &InitializeParams) -> Result<&Path> {

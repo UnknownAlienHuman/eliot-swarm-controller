@@ -120,7 +120,7 @@ impl Router {
                 )
                 .into());
             }
-            let (_, project, prompt, _) = self.task_start_inputs(&intent).await?;
+            let (qualification, project, prompt, _) = self.task_start_inputs(&intent).await?;
             let cloud = CloudProject::from_registration(&project)?;
             qualify_cloud_policy(
                 &cloud.forge,
@@ -137,10 +137,10 @@ impl Router {
                 )
                 .into());
             }
-            Ok::<_, super::TaskStartInputError>((project, prompt, cloud))
+            Ok::<_, super::TaskStartInputError>((qualification, project, prompt, cloud))
         }
         .await;
-        let (project, prompt, cloud) = match ready {
+        let (qualification, project, prompt, cloud) = match ready {
             Ok(input) => input,
             Err(failure) => return self.refuse_task_start_input(scope, failure).await,
         };
@@ -183,22 +183,9 @@ impl Router {
             {
                 return Ok(());
             }
-            if !store.executor_start_gate_current(&intent)? {
-                drop(store);
-                return self
-                    .refuse_task_start(
-                        scope,
-                        TaskLaunchRefusal::Other,
-                        None,
-                        &Error::new(
-                            ErrorCode::ProfileError,
-                            "Executor Gate basis changed before cloud start",
-                        ),
-                    )
-                    .await;
-            }
             store.begin_remote_task_start(
                 scope,
+                &qualification,
                 VENDOR,
                 &cloud.owner,
                 &cloud.repository,
@@ -206,10 +193,17 @@ impl Router {
                 &cloud.forge_digest,
                 &marker,
                 now_ms(),
-            )?
+            )
         };
-        if !sending {
-            return Ok(());
+        match sending {
+            Ok(true) => {}
+            Ok(false) => return Ok(()),
+            Err(error) if matches!(error.code, ErrorCode::NotAllowed | ErrorCode::ProfileError) => {
+                return self
+                    .refuse_task_start(scope, TaskLaunchRefusal::Other, None, &error)
+                    .await;
+            }
+            Err(error) => return Err(error),
         }
         let reply = self
             .call_copilot(
@@ -351,7 +345,7 @@ impl Router {
     ) -> Result<()> {
         let now = now_ms();
         let mut store = self.inner.store.lock().await;
-        let changed = match observation {
+        match observation {
             Some(observed) => {
                 let state = match observed.state.as_str() {
                     "active" | "created_unresolved" => State::Active,
@@ -372,17 +366,18 @@ impl Router {
                     now.saturating_add(ACTIVE_POLL_MS),
                     now,
                 )?;
-                if state.is_terminal()
+                self.publish_locked(&changed.events);
+                if changed.value
+                    && state.is_terminal()
                     && let (Some(task), Some(session)) =
                         (observed.task_id.as_deref(), observed.session_id.as_deref())
                 {
-                    self.publish_locked(&changed.events);
                     let terminal_id = format!("{task}:{session}");
                     let result = observed
                         .head_ref
                         .as_deref()
                         .zip(observed.result_oid.as_deref());
-                    store.settle_remote_task_terminal(
+                    let settled = store.settle_remote_task_terminal(
                         scope,
                         task,
                         session,
@@ -391,24 +386,25 @@ impl Router {
                         result.map(|(branch, _)| branch),
                         result.map(|(_, oid)| oid),
                         now,
-                    )?
-                } else {
-                    changed
+                    )?;
+                    self.publish_locked(&settled.events);
                 }
             }
-            None => store.record_remote_task_observation(
-                scope,
-                None,
-                None,
-                cursor,
-                None,
-                Some(unknown_state),
-                State::Unknown,
-                now.saturating_add(UNCONFIRMED_POLL_MS),
-                now,
-            )?,
-        };
-        self.publish_locked(&changed.events);
+            None => {
+                let changed = store.record_remote_task_observation(
+                    scope,
+                    None,
+                    None,
+                    cursor,
+                    None,
+                    Some(unknown_state),
+                    State::Unknown,
+                    now.saturating_add(UNCONFIRMED_POLL_MS),
+                    now,
+                )?;
+                self.publish_locked(&changed.events);
+            }
+        }
         Ok(())
     }
 
@@ -501,7 +497,10 @@ fn drop_create_reply(scope: &CommandScope, reply: &Value) -> bool {
 }
 
 fn parse_observation(mut reply: Value) -> Option<Observation> {
-    if matches!(reply["state"].as_str(), Some("found" | "created")) {
+    if matches!(
+        reply["state"].as_str(),
+        Some("found" | "created" | "created_unresolved")
+    ) {
         reply = reply.get_mut("task")?.take();
     }
     let observation = serde_json::from_value::<Observation>(reply).ok()?;

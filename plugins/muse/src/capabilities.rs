@@ -1,8 +1,7 @@
 //! Muse native adapter capability declaration.
 
 use eliot_core::api::harness::{
-    AdhocEffort, LaunchDefaultPolicy, ModelReaderOptions, NativeAccessBounds, NativeAuthCapability,
-    NativeAuthCheck, NativeAuthCommand, NativeAuthInvocation, NativeAuthState, NativeQuotaReadback,
+    AdhocEffort, LaunchDefaultPolicy, ModelReaderOptions, NativeAccessBounds, NativeQuotaReadback,
     NativeRoute, ProfileCapabilities, ProfileFieldDeclaration, RetainedQuotaReadback,
 };
 use eliot_core::api::native_profile::{COMMON_EFFORTS, NativeSubagentsPolicy};
@@ -57,25 +56,9 @@ pub fn declaration() -> HarnessCapabilities {
         release_build_suffix: Some(is_release_build_suffix),
         catalogue_provider: eliot_core::api::harness::CatalogueProvider::Fixed("meta"),
         instruction_inventory: crate::instructions::INSTRUCTION_INVENTORY,
-        model_login_source: Some(eliot_core::api::harness::ModelLoginSource::Files {
-            root_env: "XDG_CONFIG_HOME",
-            default_root: ".config",
-            files: &["muse/auth.json", "muse/settings.json"],
-        }),
         model_catalogue_presentation: Some(
             crate::catalog_presentation::model_catalogue_presentation,
         ),
-        native_auth: Some(NativeAuthCapability {
-            login: Some(NativeAuthCommand {
-                resolve: || auth_command(&["login"]),
-            }),
-            signed_in_check: Some(NativeAuthCheck {
-                command: NativeAuthCommand {
-                    resolve: || auth_command(&["usage", "--json"]),
-                },
-                classify: classify_auth_status,
-            }),
-        }),
         native_route: NativeRoute::FixedCredential("ambient"),
         profile: ProfileCapabilities {
             fields: &[
@@ -191,60 +174,6 @@ fn is_release_build_suffix(suffix: &str) -> bool {
                 .into_iter()
                 .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))
         })
-}
-
-#[cfg(windows)]
-fn auth_command(args: &[&str]) -> Option<NativeAuthInvocation> {
-    use std::path::{Path, PathBuf};
-
-    let launcher = Path::new(crate::install::LAUNCHER_DIR).join(".muse-launcher.ps1");
-    // Calling the vendor's launcher directly preserves the subcommand position.
-    // The installed CMD shim prepends TUI flags to usage on some installations.
-    let powershell = [
-        ("ProgramFiles", r"PowerShell\7\pwsh.exe"),
-        (
-            "SystemRoot",
-            r"System32\WindowsPowerShell\v1.0\powershell.exe",
-        ),
-    ]
-    .into_iter()
-    .filter_map(|(root, exe)| Some(PathBuf::from(std::env::var_os(root)?).join(exe)))
-    .find(|path| path.is_absolute() && path.is_file())?;
-    if !launcher.is_file() {
-        return None;
-    }
-    let mut argv = vec![
-        "-NoProfile".into(),
-        "-File".into(),
-        launcher.into_os_string(),
-    ];
-    argv.extend(args.iter().copied().map(std::ffi::OsString::from));
-    Some((powershell, argv))
-}
-
-#[cfg(not(windows))]
-fn auth_command(args: &[&str]) -> Option<NativeAuthInvocation> {
-    let exe = eliot_plugin::install::find_on_path("muse").filter(|path| path.is_absolute())?;
-    Some((exe, args.iter().copied().map(Into::into).collect()))
-}
-
-fn classify_auth_status(code: Option<i32>, stdout: &[u8], stderr: &[u8]) -> NativeAuthState {
-    if code == Some(0)
-        && serde_json::from_slice::<Value>(stdout).is_ok_and(|value| value["allowance"].is_object())
-    {
-        return NativeAuthState::SignedIn;
-    }
-    if code == Some(1)
-        && [stdout, stderr].into_iter().any(|bytes| {
-            std::str::from_utf8(bytes).is_ok_and(|text| {
-                text.lines()
-                    .any(|line| line.trim().starts_with("muse usage: not logged in:"))
-            })
-        })
-    {
-        return NativeAuthState::SignedOut;
-    }
-    NativeAuthState::Unknown
 }
 
 fn native_access_bounds(snapshot: &Value) -> Option<NativeAccessBounds> {

@@ -194,6 +194,7 @@ impl Store {
                 project: project.to_owned(),
                 state: LaunchIntentState::Queued,
                 command_id: None,
+                task_id: None,
                 reason: None,
             };
             insert_receipt(&tx, &original.id, principal, METHOD, &digest, &view, now)?;
@@ -227,6 +228,25 @@ impl Store {
                 "launch intent was not found",
             ));
         };
+        if method == crate::tasks::LAUNCH_TASK_CREATE_METHOD
+            && owner == "owner"
+            && principal == owner
+        {
+            let project = self
+                .connection
+                .query_row("SELECT project_id FROM tasks WHERE id=?1", [id], |row| {
+                    row.get(0)
+                })
+                .map_err(sql_error!())?;
+            return Ok(LaunchIntentView {
+                id: id.to_owned(),
+                project,
+                state: LaunchIntentState::Admitted,
+                command_id: None,
+                task_id: Some(id.to_owned()),
+                reason: None,
+            });
+        }
         if method != METHOD {
             return Err(Error::new(
                 ErrorCode::NotFound,

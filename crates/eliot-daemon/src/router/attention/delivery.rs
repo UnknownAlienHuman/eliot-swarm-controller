@@ -277,18 +277,16 @@ pub(super) async fn send_notice(
     mail_id: &str,
     owner_id: &str,
 ) -> Result<()> {
-    let candidate = if report.reason == "children_unattended" {
-        Some(report.agent_id.as_str())
-    } else {
-        report.parent_agent.as_deref()
-    };
+    if report.reason == "children_unattended" {
+        return send_child_notice(router, report, mail_id, owner_id).await;
+    }
     let title = match report.phase {
         ReportPhase::Incident => "Agent attention",
         ReportPhase::Recovery => "Agent attention recovered",
     };
     route_notice(
         router,
-        candidate,
+        report.parent_agent.as_deref(),
         mail_id,
         owner_id,
         &report.incident_id,
@@ -296,6 +294,105 @@ pub(super) async fn send_notice(
         attention_summary(report),
     )
     .await
+}
+
+async fn send_child_notice(
+    router: &Router,
+    report: &AttentionReport,
+    mail_id: &str,
+    owner_id: &str,
+) -> Result<()> {
+    let (Some(suspicion_ms), ReportPhase::Incident) = (report.suspicion_window_ms, report.phase)
+    else {
+        return Ok(());
+    };
+    let mut store = router.inner.store.lock().await;
+    let thread = attention_thread(&report.incident_id);
+    if store.swarm_mail_receipt_matches_thread(mail_id, &thread)?
+        || store.attention_owner_notice_exists(&report.incident_id)?
+    {
+        return Ok(());
+    }
+    let Some(parent) = store.get_agent(&report.agent_id)? else {
+        return Ok(());
+    };
+    if parent.generation != report.generation {
+        return Ok(());
+    }
+    let now = super::now_ms();
+    let mut checks = Vec::new();
+    for (id, _) in &report.children.children {
+        let Some(generation) = store.native_child_generation(&parent.id, parent.generation, id)?
+        else {
+            continue;
+        };
+        let Some(child) = store.get_agent(id)? else {
+            continue;
+        };
+        if let Some(activity) = child.activity
+            && activity.needs_attention(now, suspicion_ms)
+        {
+            let state = if activity.state == eliot_core::NativeChildActivityState::Lost {
+                "observation lost"
+            } else {
+                "stalled"
+            };
+            let turn = child.active_turn.as_deref().filter(|id| {
+                id.bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+            });
+            let turn_option = turn.map_or_else(String::new, |id| format!(" --turn-id {id}"));
+            checks.push(format!(
+                "{id} ({state}). Read `swarm result {id} --generation {generation}{turn_option} --limit 1 --json`."
+            ));
+        }
+    }
+    if checks.is_empty() {
+        return Ok(());
+    }
+    let text = format!(
+        "Check {}'s native child turns.\n{}",
+        parent.id,
+        checks.join("\n")
+    );
+    if parent.observe_only
+        || !matches!(
+            parent.state,
+            AgentState::Idle | AgentState::Busy | AgentState::Waiting
+        )
+    {
+        drop(store);
+        return route_notice(
+            router,
+            None,
+            mail_id,
+            owner_id,
+            &report.incident_id,
+            "Agent attention",
+            text,
+        )
+        .await;
+    }
+    let request = MailSendRequest {
+        wake: true,
+        id: mail_id.to_owned(),
+        to: vec![parent.id],
+        mode: MailMode::Queue,
+        text,
+        thread: Some(thread),
+        reply_to_delivery: None,
+    };
+    request.validate()?;
+    // Admit under the same guard that proved the recipient and its child turns.
+    let change = router.mail_send_locked(
+        &mut store,
+        eliot_core::api::SWARM_MAIL_SENDER,
+        &request,
+        false,
+    )?;
+    drop(store);
+    router.mail_send_finish(&request, change).await?;
+    Ok(())
 }
 
 async fn route_notice(
@@ -404,12 +501,6 @@ fn attention_summary(report: &AttentionReport) -> String {
         match report.reason.as_str() {
             "no_code_progress" => format!("{agent} has made no code changes{elapsed}."),
             "no_progress" => format!("{agent} has shown no model progress{elapsed}."),
-            "children_unattended" => {
-                format!(
-                    "{agent} has {} unfinished children needing attention.",
-                    report.children.unfinished
-                )
-            }
             _ if report.agent_state == "lost" => format!("{agent} lost its native session."),
             _ => format!("{agent} has an unhealthy observation source."),
         }
@@ -442,9 +533,5 @@ fn attention_summary(report: &AttentionReport) -> String {
     } else {
         fact
     };
-    if report.reason == "children_unattended" {
-        format!("{fact} Can you check those child turns?")
-    } else {
-        format!("{fact} Can you check it with `swarm show {agent} --json`?")
-    }
+    format!("{fact} Can you check it with `swarm show {agent} --json`?")
 }

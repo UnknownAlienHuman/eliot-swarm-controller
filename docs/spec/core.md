@@ -318,13 +318,18 @@ turns across all generations, including history outside the recent-turn page.
 It points to `swarm cmd resolve` or `swarm turn resolve` for an exact Owner
 assertion. For historical stops, `swarm cmd settle-stopped` previews one page of
 unknown stop commands with committed ownership exit and reader drain. Run
-`swarm cmd settle-stopped --apply <review>` to settle that reviewed page as applied,
-mark proven current lost generations stopped, and mark any exact, still-unknown
-turn named by an Owner stop as interrupted.
+`swarm cmd settle-stopped --apply <review>` to settle that reviewed page as applied
+and mark proven current lost generations stopped.
 Use the same `--after` value on preview and apply when following a page's `next`
 cursor. The page also lists candidates awaiting proof. Start a new preview
 without `--after` after their process and reader evidence arrives. An effect
 whose outcome requires other evidence remains unknown.
+An exact restart custody receipt settles an unknown Stop through automatic
+command reconciliation. The Stop records the receipt sequence and reason.
+Its native turn keeps its existing outcome, including unknown. The historical
+review can also apply this receipt before automatic reconciliation runs.
+The receipt comes from [restart custody readback](../../crates/eliot-daemon/src/platform/custody.rs)
+and is consumed by [command reconciliation](../../crates/eliot-store/src/resolution/evidence.rs).
 An exact retained Antigravity interrupt or steer pre-write refusal can settle
 as rejected. Reconciliation recognizes the legacy stale-turn diagnostics
 emitted by the adapter's pre-write checks and records the refusal as evidence.
@@ -803,7 +808,8 @@ alphanumerics, dots and underscores, anything else folds to `_`, empty folds to
 `unknown`. `origin` names the layer at fault, never the messenger:
 `swarm` (our core, bus and plugin implementation), `harness` (the native harness), `harness_contract_mismatch`
 (the harness behaved differently from its documented protocol), `provider` (the
-model service), `environment` (OS, disk, network, credentials outside every
+model service), `provider_policy` (the model service refused the request under a
+usage policy), `environment` (OS, disk, network, credentials outside every
 adapter), or `unknown` with an evidence note saying what is missing. Structured
 signals only: a provider error classifies from status and machine-readable error
 codes, never from message text. Exit codes ride alongside (`exit_code`, plus an
@@ -818,6 +824,7 @@ codes, never from message text. Exit codes ride alongside (`exit_code`, plus an
 | Missing executable; OS, disk, network or external credential failure | `environment` |
 | Native harness refusal, including an unavailable model without upstream evidence | `harness` |
 | Structured upstream rate, quota, auth or model error | `provider` |
+| Structured provider usage-policy refusal of the request, such as Codex `cyberPolicy`; never an outage, Hold or breaker failure | `provider_policy` |
 | Observed contradiction of a documented harness protocol | `harness_contract_mismatch`, with `docs/harnesses/<h>.md#section` |
 | Insufficient evidence | `unknown`, stating the missing evidence |
 

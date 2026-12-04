@@ -66,7 +66,7 @@ impl Store {
     ) -> Result<Change<TaskTurnAdmission>> {
         request.validate()?;
         let admission =
-            TaskAdmission::prepare(principal, &request.id, "task.steer", request, secrets, now)?;
+            self.task_admission(principal, &request.id, "task.steer", request, secrets, now)?;
         self.admit_task_turn_control(
             principal,
             admission,
@@ -85,7 +85,7 @@ impl Store {
         now: i64,
     ) -> Result<Change<TaskTurnAdmission>> {
         request.validate()?;
-        let admission = TaskAdmission::prepare(
+        let admission = self.task_admission(
             principal,
             &request.id,
             "task.interrupt",
@@ -320,8 +320,8 @@ pub(super) fn retained_correction_on(
     scope: &CommandScope,
     binding: &core::TaskCorrectionBinding,
 ) -> Result<(String, i64)> {
-    let (receipt, digest, at): (String, Vec<u8>, i64) = db!(conn.query_row(
-        "SELECT receipt,digest,created_at FROM task_admissions WHERE id=?1 AND task_id=?2
+    let (receipt, digest, control_seq): (String, Vec<u8>, i64) = db!(conn.query_row(
+        "SELECT receipt,digest,control_seq FROM task_admissions WHERE id=?1 AND task_id=?2
            AND principal='owner' AND method='task.steer'",
         params![binding.envelope_id, scope.task],
         |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
@@ -334,7 +334,10 @@ pub(super) fn retained_correction_on(
     {
         return Err(invalid_receipt());
     }
-    Ok((admission.correction_text.ok_or_else(invalid_receipt)?, at))
+    Ok((
+        admission.correction_text.ok_or_else(invalid_receipt)?,
+        control_seq,
+    ))
 }
 
 fn invalid_receipt() -> Error {

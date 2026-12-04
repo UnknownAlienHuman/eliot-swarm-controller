@@ -114,6 +114,8 @@ pub enum HandoffReason {
     ProviderHold,
     /// The provider withheld a response from a failed Codex turn.
     ProviderResponseWithheld,
+    /// The provider refused a Codex turn under its structured cyber policy.
+    CyberPolicy,
     /// The source session was lost or failed.
     SessionLost,
     /// An exact native result established that the retained session is broken.
@@ -127,6 +129,7 @@ impl HandoffReason {
             Self::Routing => "routing",
             Self::ProviderHold => "provider_hold",
             Self::ProviderResponseWithheld => "provider_response_withheld",
+            Self::CyberPolicy => "cyber_policy",
             Self::SessionLost => "session_lost",
             Self::SessionBroken => "session_broken",
         }

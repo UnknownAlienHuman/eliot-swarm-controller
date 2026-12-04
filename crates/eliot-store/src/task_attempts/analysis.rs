@@ -1855,7 +1855,7 @@ pub(super) fn split_plan_drained_on(
             SELECT 1 FROM task_attempts a JOIN task_attempt_custody c
               ON c.task_id=a.task_id AND c.gen=a.gen AND c.attempt_id=a.attempt_id
             WHERE a.task_id=?1 AND a.attempt_id=?2 AND a.role IN ('executor','reviewer')
-              AND a.status IN ('parked','stopped') AND a.budget_charge<>'reserved'
+              AND a.status IN ('parked','stopped')
               AND c.stop_proof_json IS NOT NULL
               AND c.workspace_state IN ('not_reserved','ready','removed')
               AND (a.native_work='confirmed_absent' OR (a.native_work='observed' AND EXISTS(
@@ -1866,14 +1866,14 @@ pub(super) fn split_plan_drained_on(
         ) AND NOT EXISTS(
             SELECT 1 FROM task_attempts a WHERE a.task_id=?1 AND (
                 a.status IN ('starting','running','stopping')
-                OR (a.status='lost' AND a.native_work<>'confirmed_absent')
-                OR a.budget_charge='reserved')
+                OR (a.status='lost' AND a.native_work<>'confirmed_absent'))
         ) AND NOT EXISTS(
             SELECT 1 FROM task_runtime_intents i WHERE i.task_id=?1 AND (
-                i.state IN ('sending','unknown') OR i.budget_wall_ms IS NOT NULL
-                OR i.budget_unknown_usd<>0 OR (i.state='planned' AND i.kind IN ('start','resume','stop')))
+                i.state IN ('sending','unknown')
+                OR (i.state='planned' AND i.kind IN ('start','resume','stop')))
         )",
-        params![request.task_id, split.source_attempt_id], |row| row.get(0),
+        params![request.task_id, split.source_attempt_id],
+        |row| row.get(0),
     )))
 }
 

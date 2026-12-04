@@ -55,7 +55,7 @@ pub(super) fn hold_owner_wait(hold: &ProviderHold) -> core::api::OwnerWait {
             {
                 Some(match harness {
                     Some(harness) => format!(
-                        "Sign in to {harness} with `swarm auth login --harness {harness}`, or add another qualified route."
+                        "Sign in through {harness}, then retry the route or select another qualified route."
                     ),
                     None => "Sign in to the harness for this Hold, or add another qualified route.".to_owned(),
                 })
@@ -267,6 +267,39 @@ pub(super) struct TaskTurnOutcome {
     outcome: core::TurnOutcome,
     origin: Option<String>,
     provider_restriction: Option<ProviderRestriction>,
+    #[serde(default)]
+    native_error: Option<TaskNativeError>,
+}
+
+/// The bounded diagnostic the adapter attached to a failed native turn.
+#[derive(serde::Deserialize)]
+pub(super) struct TaskNativeError {
+    #[serde(default)]
+    pub(super) code: Option<String>,
+    #[serde(default)]
+    pub(super) message: Option<String>,
+}
+
+impl TaskTurnOutcome {
+    pub(super) fn turn_id(&self) -> &str {
+        &self.turn_id
+    }
+
+    /// Only the adapter's structured `cyber_policy` code qualifies; text never does.
+    pub(super) fn cyber_policy_refusal(&self) -> Option<&TaskNativeError> {
+        self.native_error.as_ref().filter(|error| {
+            self.outcome == core::TurnOutcome::Failure
+                && error.code.as_deref() == Some(core::CYBER_POLICY_REFUSAL)
+        })
+    }
+
+    /// A provider policy refusal classifies the request, not the route. A
+    /// cyber code recorded under the earlier `provider` origin is the same fact.
+    fn provider_policy_refusal(&self) -> bool {
+        self.outcome == core::TurnOutcome::Failure
+            && (self.origin.as_deref() == Some(core::FailureOrigin::ProviderPolicy.as_str())
+                || self.cyber_policy_refusal().is_some())
+    }
 }
 
 pub(super) enum TaskProviderTransition {
@@ -275,6 +308,11 @@ pub(super) enum TaskProviderTransition {
         attempts: Vec<core::CommandScope>,
     },
     AuxHeld {
+        scope: core::CommandScope,
+    },
+    /// A per-request cyber-policy refusal of the current executor turn. It
+    /// says nothing about the route's availability, so no Hold is written.
+    CyberRefused {
         scope: core::CommandScope,
     },
     ProbeSucceeded,
@@ -350,6 +388,7 @@ fn record_task_hold_tx(
         code: auth.and_then(|restriction| restriction.code.clone()),
         http_status: auth.and_then(|restriction| restriction.http_status),
         model_mismatch: None,
+        quota_model: None,
     };
     let until = auth
         .and_then(|restriction| restriction.retry_after)
@@ -613,6 +652,19 @@ pub(super) fn apply_task_turn_outcome_tx(
             events: Vec::new(),
         });
     }
+    if outcome.provider_policy_refusal() {
+        // Never an outage, Hold or breaker failure: other Tasks on this route
+        // stay unaffected. Auxiliary roles keep their ordinary failed-turn
+        // path; only an executor cyber refusal continues on a fallback.
+        return Ok(Change {
+            value: (current && outcome.cyber_policy_refusal().is_some()).then(|| {
+                TaskProviderTransition::CyberRefused {
+                    scope: scope.clone(),
+                }
+            }),
+            events: Vec::new(),
+        });
+    }
     let restriction = outcome.provider_restriction.as_ref().filter(|restriction| {
         outcome.origin.as_deref() == Some("provider")
             && matches!(
@@ -757,14 +809,6 @@ pub(super) fn activate_task_route_hold_wait_tx(
 }
 
 impl Store {
-    pub fn activate_task_provider_wait(
-        &mut self,
-        task: &str,
-        now: i64,
-    ) -> Result<Vec<core::Event>> {
-        self.task_write(|tx| activate_task_provider_wait_tx(tx, task, now))
-    }
-
     pub fn activate_task_manager_provider_wait(&mut self, task: &str, now: i64) -> Result<bool> {
         self.task_write(|tx| activate_task_manager_provider_wait_tx(tx, task, now))
     }
@@ -2399,9 +2443,20 @@ pub(super) fn terminal_tx(
         .as_ref()
         .filter(|(_, record)| record.command.probe)
         .map(|(id, _)| *id);
+    let quota_model = native_event
+        .data
+        .get("provider_quota_model")
+        .and_then(Value::as_str);
     if let Some(restriction) = &restriction
-        && let Some(event) =
-            record_restriction_tx(tx, agent, turn_id, restriction, None, probe_command, now)?
+        && let Some(event) = record_restriction_tx(
+            tx,
+            agent,
+            turn_id,
+            restriction,
+            RestrictionEvidence::QuotaModel(quota_model),
+            probe_command,
+            now,
+        )?
     {
         let reaction = core::AttentionStep {
             incident_id: format!("provider-refusal-{}", event.seq),
@@ -2615,7 +2670,20 @@ pub(super) fn model_mismatch_tx(
         code: Some("model_mismatch".to_owned()),
         http_status: None,
     };
-    record_restriction_tx(tx, agent, turn_id, &restriction, Some(mismatch), None, now)
+    record_restriction_tx(
+        tx,
+        agent,
+        turn_id,
+        &restriction,
+        RestrictionEvidence::ModelMismatch(mismatch),
+        None,
+        now,
+    )
+}
+
+enum RestrictionEvidence<'a> {
+    ModelMismatch(core::ProviderModelMismatch),
+    QuotaModel(Option<&'a str>),
 }
 
 fn record_restriction_tx(
@@ -2623,10 +2691,24 @@ fn record_restriction_tx(
     agent: &Agent,
     turn_id: &str,
     restriction: &ProviderRestriction,
-    model_mismatch: Option<core::ProviderModelMismatch>,
+    evidence: RestrictionEvidence<'_>,
     probe_command: Option<&str>,
     now: i64,
 ) -> Result<Option<core::Event>> {
+    let (model_mismatch, quota_model) = match evidence {
+        RestrictionEvidence::ModelMismatch(mismatch) => (Some(mismatch), None),
+        RestrictionEvidence::QuotaModel(model) => (
+            None,
+            model
+                .filter(|model| {
+                    restriction.kind == ProviderRestrictionKind::Quota
+                        && !model.trim().is_empty()
+                        && model.len() <= 256
+                        && !model.chars().any(char::is_control)
+                })
+                .map(str::to_owned),
+        ),
+    };
     let mut scope = if model_mismatch.is_some() {
         model_scope(tx, agent)?
     } else if let Some(binding) = route_binding(tx, agent)? {
@@ -2729,6 +2811,7 @@ fn record_restriction_tx(
             code: restriction.code.clone(),
             http_status: restriction.http_status,
             model_mismatch,
+            quota_model,
         }),
         retry_after,
         next_probe_at,

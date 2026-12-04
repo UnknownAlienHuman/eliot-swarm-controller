@@ -718,6 +718,8 @@ pub enum OwnerRulesDeliveryMethod {
     DeveloperInstructions,
     #[serde(rename = "claude_append_system_prompt_file")]
     AppendSystemPromptFile,
+    #[serde(rename = "antigravity_system_prompt_append")]
+    AntigravitySystemPromptAppend,
     #[serde(rename = "open_code_agents_file")]
     SessionInstructionsFile,
     #[default]

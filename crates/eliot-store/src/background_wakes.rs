@@ -1,9 +1,9 @@
 //! Durable persistence for automatic background-process wakes (#879, #881, #883).
 
 use super::{
-    Change, Error, Result, Store, admission, commit_transaction, context, format_agent_id,
-    load_agent_by_num, load_turn, parse_agent_id, process_record_from_row, validate_limit,
-    wakes::unique_wake_command_id,
+    Change, Error, Result, Store, admission, agent_has_active_stop_tx, commit_transaction, context,
+    format_agent_id, load_agent_by_num, load_turn, parse_agent_id, process_record_from_row,
+    validate_limit, wakes::unique_wake_command_id,
 };
 use eliot_core::ErrorCode;
 use eliot_core::limits::MAX_TOOL_COMMAND_BYTES;
@@ -991,24 +991,6 @@ fn background_wake_arm_eligible_tx(
     // wake loop guard (#903 item 3: any turn started by a wake that ran no
     // native tool arms no new wake).
     has_turn_tool_tx(connection, agent_num, generation, turn_id, None)
-}
-
-fn agent_has_active_stop_tx(
-    connection: &rusqlite::Connection,
-    agent_num: i64,
-    generation: i64,
-) -> Result<bool> {
-    connection
-        .query_row(
-            "SELECT EXISTS(
-                 SELECT 1 FROM commands INDEXED BY commands_target
-                 WHERE target = ?1 AND generation = ?2 AND verb = 'stop'
-                   AND state IN ('accepted', 'queued', 'dispatched', 'applied', 'unknown')
-             )",
-            params![agent_num, generation],
-            |row| row.get(0),
-        )
-        .map_err(sql_error!())
 }
 
 fn decode_record_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<BackgroundWakeRecord>> {

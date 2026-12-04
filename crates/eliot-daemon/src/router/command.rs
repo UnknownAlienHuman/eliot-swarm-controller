@@ -86,7 +86,7 @@ struct StartInputs {
 
 enum StartBinding {
     Launch(Agent, eliot_plugin::protocol::ProfileStoreResult),
-    Resume(Agent, RouteQualificationBinding),
+    Resume(Agent, Box<RouteQualificationBinding>),
 }
 
 impl Router {
@@ -1004,7 +1004,9 @@ impl Router {
             }
         } else if let Some(agent) = resume_agent {
             match self.qualified_resume_executable(&agent, true).await {
-                Ok(binding) => binding.map(|binding| StartBinding::Resume(agent, binding)),
+                Ok(binding) => {
+                    binding.map(|binding| StartBinding::Resume(agent, Box::new(binding)))
+                }
                 Err(error) => {
                     self.reject_undispatched_error(id, &error).await;
                     return None;

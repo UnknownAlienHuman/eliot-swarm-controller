@@ -121,6 +121,44 @@ impl Store {
             .and_then(|mut stmt| stmt.query_row(params![variables, agents], |row| row.get(0)))
             .map_err(sql_error!())
     }
+
+    /// True when every sequence in `(after, through]` was removed by a known
+    /// non-destructive compaction. Each tombstoned row duplicates a surviving
+    /// first reply already below the scanner, so skipping the hole loses no
+    /// firing. Any untombstoned sequence keeps the caller's gap hold.
+    pub fn event_compaction_covers(&self, after: i64, through: i64) -> Result<bool> {
+        if through <= after {
+            return Ok(true);
+        }
+        let tombstoned: i64 = self
+            .connection
+            .query_row(
+                "SELECT COUNT(*) FROM event_compaction_coverage WHERE seq > ?1 AND seq <= ?2",
+                params![after, through],
+                |row| row.get(0),
+            )
+            .map_err(sql_error!())?;
+        Ok(through
+            .checked_sub(after)
+            .is_some_and(|missing| tombstoned == missing))
+    }
+}
+
+/// Tombstone every sequence removed by a non-destructive compaction. Each
+/// removed row duplicates a surviving first reply already below the scanner,
+/// so the trigger scan may skip these holes without mistaking them for a
+/// restore gap.
+pub(super) fn record_event_compaction_tx(
+    tx: &Transaction<'_>,
+    predicate: &str,
+    params: impl rusqlite::Params,
+) -> rusqlite::Result<usize> {
+    tx.execute(
+        &format!(
+            "INSERT INTO event_compaction_coverage(seq) SELECT seq FROM events WHERE {predicate}"
+        ),
+        params,
+    )
 }
 
 /// Retain only the filter keys and highest removed sequence per key. The

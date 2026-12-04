@@ -484,7 +484,7 @@ impl Router {
                         reason,
                         kind,
                         held_since: None,
-                        withheld_event_seq: None,
+                        refusal_event_seq: None,
                     };
                     if let Ok(events) = store.record_handoff_waiting(
                         &candidate,

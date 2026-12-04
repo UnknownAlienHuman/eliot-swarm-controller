@@ -153,11 +153,15 @@ authenticated stable client, never a client argument.
 
 The sole profile `memory-text-v1` maps to fresh Claude Code 2.1.325 print mode with
 `claude-haiku-5-5`. Private `<data-root>/inference.json` contains only the absolute
-`claude_executable`; the owner provisions a private native OAuth login under
-`<data-root>/inference-native`. No API-key helper or vendor routing is inherited.
+`claude_executable`. Inference launches Claude with the Owner's normal native
+login context: the CLI resolves its usual user config root, or uses the
+Owner-configured `CLAUDE_CONFIG_DIR` when set. Swarm does not provision or
+inspect a login file, run an auth-status preflight, or offer a login flow.
+`inference.json` remains a fixed Claude executable route; API-key and alternate
+provider environment variables are not inherited by this one-shot service.
 The Swarm executable registers the Claude plugin's one-shot translator. It
-supplies the fixed arguments, native environment and result decoding. The
-daemon owns the private login boundary and process custody.
+supplies the fixed arguments, bounded native environment and result decoding;
+the daemon retains process custody and call artifacts.
 Use safe mode, empty built-in tools, MCP tools denied, settings sources empty, one
 turn, permission prompts disabled and no session persistence. Prompt goes to stdin.
 Set `CLAUDE_CODE_MAX_RETRIES=0`, `CLAUDE_CODE_NONSTREAMING_TIMEOUT_RETRIES=0` and
@@ -535,7 +539,7 @@ command id frozen at claim. The settled event's persisted `kind` is exactly
 | `rule.read/save/delete` | Owner-only rule source read, revision-guarded create or replace, and revision-guarded delete through the [rule file editor](automation.md#rule-file-editing) |
 | `profile.list` | owner-only sanitized configured-profile summaries with launch-time resolvability |
 | `harness.list/models/quota` | owner-only installed harness inventory with versions, per-harness read-only native catalogues and provider-supported quota readback; no model turn or inference |
-| `auth.login` | Owner-local request to queue or reopen one native harness sign-in. The typed response reports `queued`, `open`, `cooldown` or `unknown` and contains no credentials. |
+| `auth.login` | Owner-local compatibility method. Adapters without an interactive Swarm action return `unsupported`. |
 | `models.catalog` | Owner-only bounded, paginated search across installed harness catalogues. The [canonical response](../../crates/eliot-core/src/api/harness.rs) includes freshness and per-harness failures. Availability requires affirmative fresh native quota and complete hold readback. An unknown `after` cursor or a cursor whose listing is unavailable returns `invalid` and tells the caller to restart from the first page. A continuation never triggers discovery for a missing page. A first page can use private last-good metadata when its settings, installation, route and durable login identity still match. Restored metadata is stale and carries no cached quota. Refresh remains asynchronous. The [catalogue owner](../../crates/eliot-daemon/src/router/catalog.rs) handles background discovery and page availability. |
 | `models.catalog.watch` | Owner-only wait for a changed aggregate revision. A 20-second wait with no change returns a null revision. This read uses the settled in-memory revision and creates no discovery demand. |
 | `script.list/read/save` | Owner-only scripts under approved Run roots: cursor/encoded-byte-bounded list (one root scan per page; continue through empty pages until `next_cursor` is absent), verified-handle bounded read, and serialized revision-guarded replacement. Complete secret-bearing entries are withheld; raw and decoded TOML/JSON keys/values are checked. Saves never execute; external-writer conflict limits and editor environment are specified in [automation](automation.md#script-editing). DTOs/budgets: [`script_edit.rs`](../../crates/eliot-core/src/api/script_edit.rs). |
@@ -856,55 +860,12 @@ of failure or permission to replay the effect.
 
 ## Owner harness sign-in
 
-`swarm auth login --harness H` is an Owner-local `auth.login` call using
-[`AuthLoginRequest` and `AuthLoginResponse`](../../crates/eliot-core/src/api/auth_login.rs).
-The CLI sends `{harness: H, revision: null}` and prints the returned status, or the
-response DTO with `--json`. `queued`, `open`, `cooldown` and `unknown` describe
-request state. Vendor sign-in is established by the status probe. The CLI carries no credential and
-does not run a vendor command.
-
-The Owner inbox projects a `harness_auth` item for a sign-in action. Its `sign_in`
-choice names `auth.login` and is revision-bound to the displayed harness request.
-`owner.decide.bulk` excludes `sign_in`; an interactive credential action is never
-submitted as a generic batch recommendation. Without an interactive desktop session,
-the daemon keeps the work queued. The desktop claims the exact harness and revision,
-runs the vendor's native interactive flow in the Owner's desktop session, and reports
-the result through the bounded desktop sign-in DTOs. The CLI request itself never
-opens a headless vendor process or asserts that the desktop action completed.
-On Windows, `auth.desktop.poll`, `auth.desktop.claim` and `auth.desktop.report`
-require the interactive Swarm desktop: the peer basename must be
-`swarm-desktop.exe` in the active session. When the peer handle cannot be
-opened, the basename comes from a handle-free Toolhelp snapshot. A refusal
-keeps the wire-stable `not_allowed` message and logs once per peer pid with a
-15-minute re-log cap (`peer_pid`, plus `suppressed_refusals` when nonzero);
-the per-call `rpc.error` line is suppressed for these refusals. The desktop stops `auth.desktop.poll` for that data directory after a `not_allowed` refusal and asks again after the daemon restarts or the data directory changes.
-
-The daemon dispatches one automatic console per harness outage. The grant expires
-after 15 seconds. Store retains the claim across daemon restarts. An explicit request
-for open work reports `open`. A request inside the five-minute attempt cooldown
-reports `cooldown`. Another manual attempt is eligible only after five minutes have
-passed since the last claim and the prior launch is known closed or failed.
-The companion records the suspended console's PID and creation time before running
-it. An identical `Prepared` report for a live claim returns the committed
-receipt. The companion may retry that report while it still owns the same
-suspended process, then starts it only after a positive receipt. Recovery
-checks OS process identity outside the Store mutex. A live console keeps its claim.
-An expired claim with no confirmed result settles as `unknown` when the recorded
-process has exited or the desktop never recorded its process identity. Store preserves
-the attempt and any recorded identity, and reports the outcome to the Owner through
-the inbox and `x.user.notify`. Sign-in requests return `unknown` and leave dispatch
-blocked. An exact `Closed` or `Failed` report accepted before recovery establishes a
-known outcome. The Owner can complete an unknown attempt through the vendor. Swarm
-also publishes `x.user.notify` when the desktop confirms an unresolved console is
-open. A signed-in probe clears the inbox item and bound provider auth holds, then
-wakes launch arbitration.
-
-The native vendor handles the console, browser and credential storage. Swarm passes
-fixed argv and leaves the console streams with the vendor. It never collects passwords,
-codes, tokens or credential-file contents for sign-in. The status command runs in
-the same desktop context and returns only its classified result to the daemon.
-Each harness's supported command
-and explicit unsupported boundary is owned by the [plugin protocol](plugin-protocol.md#owner-sign-in).
+Owners use the selected harness's native sign-in. The launch or turn result
+preserves typed authentication errors the harness supplies. The Owner-local
+sign-in methods remain available for wire compatibility and return
+`unsupported` when the adapter offers no interactive Swarm action. Current
+adapters use their own sign-in. The Owner inbox removes unavailable sign-in
+choices from retained requests.
 
 ## Agent and daemon read views
 
@@ -1615,7 +1576,10 @@ A direct Owner CLI or Fluent launch with a compatible registered Git Project
 Goal returns the admitted Task receipt, including its `task_id`. Read and
 control it with `swarm task` or open its Fluent Task detail. The
 `command.submit` launch opts into this response with `args.task_intake` and
-returns the retained receipt in `outcome.task`.
+returns the retained receipt in `outcome.task`. The same Owner opt-in on
+`launch.enqueue` admits the Goal to the Task scheduler and returns an admitted
+intent with `task_id`. `launch.intent.get` recovers that receipt by the original
+launch ID. Previously queued Agent launches retain their exact command receipts.
 
 `swarm launch --queue` calls `launch.enqueue` with a mutation ID and ordinary launch
 arguments. `args.goal`, when present, is a partial Goal object. The Owner may
@@ -2339,6 +2303,10 @@ combined order. Apply rechecks the whole page in one Store transaction.
 Changed evidence returns `conflict`. Retrying the same write id and review
 returns the stored result. Settlement records the proven outcome without
 replaying the external effect.
+
+`restart_custody_seq` identifies the exact restart custody receipt for the Stop
+generation. It lets the daemon settle the Stop in the background or on apply
+while retaining the native turn result for separate readback.
 
 A proven stop entry may also carry `interrupt_fallback` for its exact linked
 Owner interrupt. It is eligible only when the retained `interrupt_stop` link
@@ -3799,24 +3767,16 @@ consistent SQLite snapshot into an offline stand and prints its directory.
 `status` and `ls` read the copied Store without a daemon. Launches, mutation,
 and daemon startup are rejected against this directory.
 
-The stand daemon fixes its Codex home at startup and creates `<stand>/codex-home`
-on first use. Stand Codex profiles use it for `CODEX_HOME` and
-`CODEX_SQLITE_HOME`, including native metadata readers. Stand custody overrides
-explicitly admitted home selectors so profiles can be imported without retaining
-access to the owner's native store. Windows process arguments and environment use
-ordinary paths, while store checks compare canonical paths. A linked home or config,
-or a retained binding to a different native store, refuses before starting a
-workspace setup command or app-server. Agents frozen without a stand home
-require a fresh launch. Stand setup copies no Codex configuration or credential
-files. Owner `agent.discover` and observe-only attachment and history read the
-verified private store without inference credentials. Quota, catalogue,
-profile-store and native archive operations still require an adopted proxy.
-Direct ChatGPT/OAuth profiles fail at controlled launch or route-bound admission with
-`stand_codex_login_unsupported`. An adopted Responses proxy, such as
-[OpenCodex](../harnesses/opencodex.md), can authenticate through its own
-credentials or an explicitly admitted client-key environment variable.
-The stand removes the private Codex files with its root after daemon exit.
-Ordinary daemons continue using their configured Codex home and authentication.
+The stand creates `<stand>/codex-home` on first use and pins the effective
+`CODEX_SQLITE_HOME` to this directory for
+launch, resume and native metadata reads. Direct profiles keep the Owner's
+`CODEX_HOME`, including the CLI default when unset. Adopted Responses proxy
+profiles also use the private `CODEX_HOME`. Windows process arguments use
+ordinary paths and store checks verify the bound roots before workspace setup
+or app-server startup. Retained sessions keep their original Codex home and
+SQLite binding. Codex v0.174.0 writes native rollouts under `CODEX_HOME/sessions`.
+In direct mode that path belongs to the Owner. Cleanup removes the stand's
+SQLite files and other stand-owned files after daemon exit.
 See [Codex project trust](../harnesses/codex.md#project-trust-on-private-stands).
 
 When run inside a managed Agent session with inherited credentials, omitting

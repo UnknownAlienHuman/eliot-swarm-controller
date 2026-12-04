@@ -1315,7 +1315,6 @@ fn is_supported_project_action(action: &str) -> bool {
             | "answer"
             | "git.fetch"
             | "git.integrate"
-            | "git.publish"
             | "notify"
             | "emit"
             | "mail.send"
