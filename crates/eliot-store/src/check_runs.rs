@@ -887,6 +887,16 @@ impl Store {
                 if changed != 1 {
                     return Ok(Vec::new());
                 }
+                if status == "error"
+                    && reason.as_deref() == Some(CHECK_INTERRUPTED)
+                    && state.status == TaskStatus::Checking
+                    && let Some(retry_id) = rearm_interrupted_initial_check_tx(tx, task, &work.result, run)?
+                {
+                    let event = insert_daemon_event(tx, now, "task.check_rearmed", "task", None, None, json!({
+                        "scope":scope, "interrupted_check_run_id":run.id, "check_run_id":retry_id,
+                    }))?;
+                    return Ok(vec![event]);
+                }
                 if status == "passed" && !run.last {
                     return Ok(Vec::new());
                 }
@@ -1501,6 +1511,95 @@ pub(super) fn enqueue_integration_checks(
             insert_check_run(tx, scope, subject, &check_id, &command, "integration")
         })
         .collect()
+}
+
+fn rearm_interrupted_initial_check_tx(
+    tx: &Transaction<'_>,
+    task: &str,
+    result: &TaskResult,
+    run: &TaskCheckRun,
+) -> Result<Option<String>> {
+    let mut replacement = result.clone();
+    let (scope, ids) = match &mut replacement {
+        TaskResult::Change {
+            scope,
+            check_run_ids: Some(ids),
+            ..
+        }
+        | TaskResult::NoChange {
+            scope,
+            check_run_ids: Some(ids),
+            ..
+        } => (scope, ids),
+        _ => return Ok(None),
+    };
+    // Only the original run can be re-armed automatically. A replacement has
+    // its own ID even when the environment binding changes the subject key.
+    if run.id != format!("{}-{}", scope.op_id, run.check_id) {
+        return Ok(None);
+    }
+    let Some(index) = ids.iter().position(|id| id == &run.id) else {
+        return Ok(None);
+    };
+    let Some(receipt) = run.local_receipt.as_deref() else {
+        return Ok(None);
+    };
+    if receipt.cleanup_pending
+        || !matches!(receipt.completed, Some(TaskCheckOutcome::Error(ref reason)) if reason == CHECK_INTERRUPTED)
+    {
+        return Ok(None);
+    }
+    validate_ulid(&receipt.job_id)?;
+    let detector: String = db!(tx.query_row(
+        "SELECT detector_fingerprint FROM check_runs WHERE id=?1",
+        [&run.id],
+        |row| row.get(0),
+    ));
+    let retry_scope = CommandScope {
+        op_id: format!("{}-restart-{}", scope.op_id, receipt.job_id),
+        ..scope.clone()
+    };
+    let retry_id = insert_check_run(
+        tx,
+        &retry_scope,
+        &check_result_subject(result),
+        &run.check_id,
+        &run.command,
+        &detector,
+    )?;
+    db!(tx.execute("UPDATE check_runs SET attempt_n=2 WHERE id=?1", [&retry_id],));
+    ids[index] = retry_id.clone();
+    replace_task_check_result_tx(tx, task, &replacement)?;
+    Ok(Some(retry_id))
+}
+
+fn check_result_subject(result: &TaskResult) -> serde_json::Value {
+    match result {
+        TaskResult::Change {
+            scope,
+            workflow_rev,
+            base,
+            tree,
+            commit,
+            ..
+        } => json!({
+            "task":scope.task,"rev":scope.rev,"gen":scope.r#gen,"attempt_id":scope.attempt_id,
+            "kind":"change","base":base,"tree":tree,"commit":commit,"payload_digest":null,"workflow_rev":workflow_rev,
+        }),
+        TaskResult::NoChange {
+            scope,
+            workflow_rev,
+            base_oid,
+            tree,
+            payload_digest,
+            ..
+        } => json!({
+            "task":scope.task,"rev":scope.rev,"gen":scope.r#gen,"attempt_id":scope.attempt_id,
+            "kind":"no_change","base":base_oid,"tree":tree,"commit":base_oid,
+            "payload_digest":payload_digest,"workflow_rev":workflow_rev,
+        }),
+        TaskResult::Report { .. } => Value::Null,
+    }
 }
 
 pub(super) fn retry_interrupted_integration_check_tx(
