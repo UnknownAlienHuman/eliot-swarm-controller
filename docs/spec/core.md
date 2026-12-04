@@ -803,7 +803,8 @@ alphanumerics, dots and underscores, anything else folds to `_`, empty folds to
 `unknown`. `origin` names the layer at fault, never the messenger:
 `swarm` (our core, bus and plugin implementation), `harness` (the native harness), `harness_contract_mismatch`
 (the harness behaved differently from its documented protocol), `provider` (the
-model service), `environment` (OS, disk, network, credentials outside every
+model service), `provider_policy` (the model service refused the request under a
+usage policy), `environment` (OS, disk, network, credentials outside every
 adapter), or `unknown` with an evidence note saying what is missing. Structured
 signals only: a provider error classifies from status and machine-readable error
 codes, never from message text. Exit codes ride alongside (`exit_code`, plus an
@@ -818,6 +819,7 @@ codes, never from message text. Exit codes ride alongside (`exit_code`, plus an
 | Missing executable; OS, disk, network or external credential failure | `environment` |
 | Native harness refusal, including an unavailable model without upstream evidence | `harness` |
 | Structured upstream rate, quota, auth or model error | `provider` |
+| Structured provider usage-policy refusal of the request, such as Codex `cyberPolicy`; never an outage, Hold or breaker failure | `provider_policy` |
 | Observed contradiction of a documented harness protocol | `harness_contract_mismatch`, with `docs/harnesses/<h>.md#section` |
 | Insufficient evidence | `unknown`, stating the missing evidence |
 

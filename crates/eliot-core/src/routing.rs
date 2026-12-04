@@ -85,6 +85,8 @@ pub enum RouteSkipReason {
     /// This task already received a withheld provider response on this route
     /// or profile.
     ProviderWithheld,
+    /// The provider refused this route's turn under its structured cyber policy.
+    CyberPolicy,
     /// A sandboxed candidate could not commit on this worktree's branch.
     CannotCommit,
     InvalidProfile,
@@ -107,6 +109,7 @@ impl RouteSkipReason {
             Self::Unauthorized => "not allowed here",
             Self::WiderAuthority => "authority wider than the source",
             Self::ProviderWithheld => "provider withheld a response on this route for this task",
+            Self::CyberPolicy => "provider refused the turn under its cyber policy",
             Self::CannotCommit => "its sandbox cannot commit on this branch",
             Self::InvalidProfile => "profile does not resolve",
             Self::HarnessCheckFailed => "harness self-check failed and awaits a later pass",
@@ -451,6 +454,10 @@ impl RouteBinding {
         Ok(())
     }
 }
+
+/// Diagnostic code an adapter attaches to `native_error.code` only from the
+/// provider's structured cyber-policy refusal, never from message text.
+pub const CYBER_POLICY_REFUSAL: &str = "cyber_policy";
 
 /// Structured provider restriction facts accepted from an exact native result.
 #[derive(schemars::JsonSchema, Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
