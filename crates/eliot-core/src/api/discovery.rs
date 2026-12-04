@@ -435,9 +435,6 @@ macro_rules! swarm_methods {
             TaskInfraFixed: "task.infra_fixed", $crate::api::TaskInfraFixedRequest => $crate::api::TaskMutationResponse,
                 true, [Owner], false, 30, direct task_infra_fixed(request, principal),
                 "Confirm that the recorded infrastructure hold was repaired at the expected Task revision.", {"id":$crate::api::discovery::EXAMPLE_ID,"task_id":$crate::api::discovery::EXAMPLE_ID,"expected_rev":1};
-            TaskBudgetApprove: "task.budget.approve", $crate::api::TaskBudgetApproveRequest => $crate::api::TaskMutationResponse,
-                true, [Owner], false, 30, direct task_budget_approve(request, principal),
-                "Approve an open owner budget-extension Gate at its expected Task revision.", {"id":$crate::api::discovery::EXAMPLE_ID,"task_id":$crate::api::discovery::EXAMPLE_ID,"expected_rev":1,"gate_id":"01ARZ3NDEKTSV4RRFFQ69G5FAV"};
             TaskGateGet: "task.gate.get", $crate::api::TaskGateGetRequest => $crate::api::TaskGateGetResponse,
                 false, [Owner], false, 30, direct task_gate_get(request),
                 "Read the active owner Gate and its exact subject.", {"task_id":"01ARZ3NDEKTSV4RRFFQ69G5FAV"};
@@ -455,10 +452,7 @@ macro_rules! swarm_methods {
                 "Admit the bounded manager Attempt for an aggregate Task.", {"id":$crate::api::discovery::EXAMPLE_ID,"task_id":$crate::api::discovery::EXAMPLE_ID,"expected_rev":1};
             TaskPlan: "task.plan", $crate::api::TaskPlanRequest => $crate::api::TaskPlanResponse,
                 true, [Attempt], false, 30, direct task_plan(request, principal),
-                "Submit the manager's complete next-child plan for an aggregate Task.", {"id":$crate::api::discovery::EXAMPLE_ID,"task_id":$crate::api::discovery::EXAMPLE_ID,"rev":1,"gen":0,"attempt_id":$crate::api::discovery::EXAMPLE_ID,"full_next_child_set":[{"kind":"retained","task_id":"01ARZ3NDEKTSV4RRFFQ69G5GAV","expected_rev":1,"criteria":["C1"],"allocation":null}]};
-            TaskBudgetGet: "task.budget.get", $crate::api::TaskBudgetGetRequest => $crate::api::TaskBudgetView,
-                false, [Owner], false, 30, direct task_budget_get(request),
-                "Read the current durable budget state for one Task.", {"task_id":$crate::api::discovery::EXAMPLE_ID};
+                "Submit the manager's complete next-child plan for an aggregate Task.", {"id":$crate::api::discovery::EXAMPLE_ID,"task_id":$crate::api::discovery::EXAMPLE_ID,"rev":1,"gen":0,"attempt_id":$crate::api::discovery::EXAMPLE_ID,"full_next_child_set":[{"kind":"retained","task_id":"01ARZ3NDEKTSV4RRFFQ69G5GAV","expected_rev":1,"criteria":["C1"]}]};
             TaskDone: "task.done", $crate::TaskFactRequest => $crate::TaskFactReceipt,
                 true, [Attempt], false, 30, direct task_fact(request, principal, name),
                 "Record a completion submission for the authenticated Task Attempt.", {"id":$crate::api::discovery::EXAMPLE_ID};
@@ -1003,14 +997,12 @@ checked_requests! {
     super::TaskInterruptRequest => super::TaskTurnControlReceipt, TaskInterrupt;
     super::TaskTurnControlGetRequest => super::TaskTurnControlReceipt, TaskTurnControlGet;
     super::TaskInfraFixedRequest => super::TaskMutationResponse, TaskInfraFixed;
-    super::TaskBudgetApproveRequest => super::TaskMutationResponse, TaskBudgetApprove;
     super::TaskGateGetRequest => super::TaskGateGetResponse, TaskGateGet;
     super::TaskGateDecisionRequest => super::TaskMutationResponse, TaskGateDecide;
     super::TaskListRequest => super::TaskListResponse, TaskList;
     super::TaskGetRequest => super::TaskGetResponse, TaskGet;
     super::TaskManagerStartRequest => super::TaskManagerStartResponse, TaskManagerStart;
     super::TaskPlanRequest => super::TaskPlanResponse, TaskPlan;
-    super::TaskBudgetGetRequest => super::TaskBudgetView, TaskBudgetGet;
     super::ClaimListRequest => super::ClaimListResponse, ClaimList;
     super::MailInboxRequest => super::MailInboxResponse, MailInbox;
     super::GoalSetRequest => super::GoalView, GoalSet;

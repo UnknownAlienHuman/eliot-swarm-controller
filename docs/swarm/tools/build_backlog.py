@@ -33,9 +33,6 @@ DONE = {0: ["AGENTS.md под правила раздела 1",
 FIRST = {0: "удалить plugins/claude/src/quota.rs (читает учётные данные Claude) — первым, до остального"}
 
 OPEN = {
-    3: ["Какой из лимитов порции (attempts_left, wall_left_min, usd_left) вызывает budget_exhausted и как списывается расход при usd_left = unknown: инвариант запрещает считать неизвестное нулём, но правило списания не записано.",
-        "Как продолжается работа после budget_extended из running: в переходах Attempt нет stopped → running; записать, что это новый Runtime того же Attempt через resume (как при lost) или новый Attempt.",
-        "Куда возвращается held(budget), пришедший из integrating через pending: prev после исхода шага не определён."],
     4: ["origin_at_old: таблица IntegrationStep ведёт шаг в failed; записать, что дальше — новый шаг той же очереди или возврат Task в queued.",
         "Сеть без ответа после sending: классы исхода говорят «повтор с backoff», таблица — unknown; записать, что после sending всегда unknown и чтение origin, а backoff — только до sending."],
     8: ["Определить «отпечаток» для детектора прогресса (дерево коммита, ветка, что исключается) и ключ исхода проверок.",

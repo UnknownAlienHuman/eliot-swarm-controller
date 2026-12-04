@@ -2,15 +2,15 @@
 
 use super::*;
 use eliot_core::AcceptedRouteBinding;
-use eliot_core::api::{
-    BudgetDefinition, NATIVE_DEFAULT_ROUTE_MODEL, ReviewDefinition, RouteDefinition,
-    RouteQualification, RouteQualificationBinding, RouteQualificationStatus,
-    RouteQualificationTarget, RouteQualifyRequest, RoutesDefinition, RoutesEditRequest,
-    RoutesGetResponse, TriggerDefinition, TriggersDefinition, TriggersEditRequest,
-    TriggersEditResponse, TriggersGetResponse, WorkflowDefinition, WorkflowEditRequest,
-    WorkflowGetResponse, default_legacy_account_id, default_legacy_profile_account_id,
-};
 use eliot_core::api::{ConfigEditRequest, ConfigGetResponse, ExtensionConfig};
+use eliot_core::api::{
+    NATIVE_DEFAULT_ROUTE_MODEL, ReviewDefinition, RouteDefinition, RouteQualification,
+    RouteQualificationBinding, RouteQualificationStatus, RouteQualificationTarget,
+    RouteQualifyRequest, RoutesDefinition, RoutesEditRequest, RoutesGetResponse, TriggerDefinition,
+    TriggersDefinition, TriggersEditRequest, TriggersEditResponse, TriggersGetResponse,
+    WorkflowDefinition, WorkflowEditRequest, WorkflowGetResponse, default_legacy_account_id,
+    default_legacy_profile_account_id,
+};
 use serde::{Serialize, de::DeserializeOwned};
 
 const ROUTES: &str = "routes";
@@ -23,7 +23,6 @@ const QUALIFY_ROUTE: &str = "routes.qualify";
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AcceptedWorkflowPolicy {
     pub workflow_rev: i64,
-    pub budget: BudgetDefinition,
     pub review: ReviewDefinition,
 }
 
@@ -294,7 +293,6 @@ impl Store {
         })?;
         Ok(AcceptedWorkflowPolicy {
             workflow_rev,
-            budget: definition.budget,
             review: definition.review,
         })
     }

@@ -50,10 +50,9 @@ REDUCER_LABEL = re.compile(r"\s*<!-- reducer: ([a-z][a-z_0-9]*) -->\s*$")
 COUNTERS_HEADING = "Счётчики Task"
 TASK_GATE_KINDS = {
     "claim", "accept_review", "merge", "replace_executor",
-    "budget_extend", "dependency", "analysis_verdict",
+    "dependency", "analysis_verdict",
 }
 VERDICT_KINDS = {"continue", "edit", "mark_hard", "replace", "restart_clean", "split", "cancel"}
-NON_COUNTER_NUMERIC_FIELDS = {"attempts_left"}
 
 # Only the following named guard dimensions are interpreted by the partition
 # checks. Free-form prose is never treated as a machine-proven predicate.
@@ -73,7 +72,6 @@ FINITE_DOMAINS: dict[str, tuple[str, ...]] = {
     "verdict": tuple(sorted(VERDICT_KINDS)),
     "pending.edit": ("false", "true"),
     "pending.cancel": ("false", "true"),
-    "pending.budget": ("false", "true"),
     "pending.owner_stop": ("false", "true"),
 }
 
@@ -208,12 +206,12 @@ def _enum_values(value: str, known: set[str]) -> set[str]:
 
 
 def pending_constraints(guard: str, allow_implicit: bool = False) -> dict[str, str] | None:
-    """Read only the four named pending bits; prose outside them is not parsed."""
+    """Read only the three named pending bits; prose outside them is not parsed."""
     text = clean(guard).lower()
     if "pending" not in text and not allow_implicit:
         return None
     result: dict[str, str] = {}
-    keys = ("edit", "cancel", "budget", "owner_stop")
+    keys = ("edit", "cancel", "owner_stop")
     if "pending пуст" in text:
         result.update({key: "false" for key in keys})
     for match in re.finditer(r"не содержит(?:\s+ни)?\s+([^;]+)", text):
@@ -228,21 +226,17 @@ def pending_constraints(guard: str, allow_implicit: bool = False) -> dict[str, s
         result["owner_stop"] = "false"
     if allow_implicit:
         for match in re.finditer(
-            r"\b(?:нет|не)\s+((?:edit|cancel|budget|owner_stop)(?:(?:/|,|\s+и\s+|\s+или\s+)(?:edit|cancel|budget|owner_stop))*)",
+            r"\b(?:нет|не)\s+((?:edit|cancel|owner_stop)(?:(?:/|,|\s+и\s+|\s+или\s+)(?:edit|cancel|owner_stop))*)",
             text,
         ):
-            result.update({key: "false" for key in re.findall(r"edit|cancel|budget|owner_stop", match.group(1))})
-        for key in ("edit", "cancel", "budget", "owner_stop"):
+            result.update({key: "false" for key in re.findall(r"edit|cancel|owner_stop", match.group(1))})
+        for key in ("edit", "cancel", "owner_stop"):
             if re.search(rf"\b(?:нет|не)\s+{key}\b", text):
                 result[key] = "false"
             if re.search(rf"\b{key}\s+(?:есть|присутствует)\b", text):
                 result[key] = "true"
             if re.search(rf"\b{key}\s+отсутствует\b", text):
                 result[key] = "false"
-    if "budget присутствует" in text:
-        result["budget"] = "true"
-    if "budget отсутствует" in text:
-        result["budget"] = "false"
     return result or None
 
 
@@ -432,7 +426,7 @@ def check_pending_partition(pair: tuple[str, str], guards: list[str], problems: 
     if pair[1] not in {"step_rejected", "step_lease_lost", "step_cancelled", "reconcile_absent", "pending_cancel"}:
         return
     specs = [explicit_guard(guard) for guard in guards]
-    pending_keys = ("edit", "cancel", "budget", "owner_stop")
+    pending_keys = ("edit", "cancel", "owner_stop")
     parsed = [pending_constraints(guard, allow_implicit=pair[1] == "reconcile_absent") or {} for guard in guards]
     if not any(item for item in parsed):
         return
@@ -580,7 +574,7 @@ def contract_text_check(md: str, problems: list[str]) -> None:
             "false_done", "review_rejects", "stop_blocks", "replacements",
             "launch_failures", "aux_restarts",
             "no_progress_turns", "no_progress", "restarts_10min",
-            "cant", "auto_extends",
+            "cant",
         ],
     }
     for heading, terms in required.items():
@@ -643,7 +637,6 @@ def check_counters(
         "no_progress": ("доказанном прогрессе", "gen+1"),
         "restarts_10min": ("скользящем 10-минутном окне",),
         "cant": ("иной тип blocked", "прогресс"),
-        "auto_extends": ("не сбрасывается", "ручное продление не увеличивает"),
     }
     for row in rows:
         name = clean(row.get("Счётчик", "")).lower()
@@ -661,7 +654,7 @@ def check_counters(
         for row in rows_as_dicts(table)
     )
     for field, _, _ in NUMERIC_GUARD.findall(clean(guard_text)):
-        if field not in declared and field not in NON_COUNTER_NUMERIC_FIELDS and field != "CheckRun.error_retries":
+        if field not in declared and field != "CheckRun.error_retries":
             problems.append(f"числовой guard ссылается на неописанный счётчик: {field}")
     return declared
 

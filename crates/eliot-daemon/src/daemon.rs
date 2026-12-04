@@ -214,6 +214,10 @@ async fn run_with_update(
     agent_mcp_url: Option<String>,
 ) -> Result<()> {
     eliot_core::api::HarnessCapabilities::require_registered()?;
+    #[cfg(windows)]
+    if eliot_client::platform::windows::current_process_in_job()? {
+        return Err(Error::windows_nested_job());
+    }
     // Refuse before any state is created: process birth identity, custody
     // signals and the socket length limit exist only for Linux and Windows.
     if cfg!(not(any(windows, target_os = "linux"))) {
@@ -946,8 +950,13 @@ async fn spawn_workers(
     let mut capacity_recheck = JoinSet::new();
     // Serialize the initial resume pass and later custody passes so their
     // batches cannot add to each other's concurrency limit.
+    let update_attempt = attempt.map(str::to_owned);
     capacity_recheck.spawn(async move {
-        if let Err(error) = capacity.router.recover_accepted_commands().await {
+        if let Err(error) = capacity
+            .router
+            .recover_accepted_commands(update_attempt.as_deref())
+            .await
+        {
             logging::record(
                 &capacity.policy,
                 "daemon.command_recovery_failed",

@@ -1819,7 +1819,7 @@ impl Store {
             }
             if lossless {
                 let prepare_id = required_string(semantic_payload, "restart_id")?;
-                restart_queue::seal(&tx, &prepare_id)?;
+                restart_events.push(restart_queue::seal(&tx, &prepare_id, now)?);
             }
             for (agent, generation) in native_sources {
                 let agent_num = parse_agent_id(agent)?;
@@ -6815,6 +6815,25 @@ fn insert_daemon_event_input(tx: &Transaction<'_>, event: DaemonEventInput<'_>) 
             data: event.data,
         },
     )
+}
+
+fn record_retired_task_control_boundary_tx(
+    tx: &Transaction<'_>,
+    seq: i64,
+    at: i64,
+    task: &str,
+    operation: &str,
+) -> Result<()> {
+    db!(tx.execute(
+        "INSERT INTO events(seq,ts,kind,family,source,data)
+         VALUES (?1,?2,'task.budget_control_retired','task','daemon',?3)",
+        params![
+            seq,
+            at,
+            encode_json(&json!({"task_id":task,"operation_id":operation}))?
+        ],
+    ));
+    Ok(())
 }
 
 fn insert_daemon_command_event(

@@ -536,6 +536,7 @@ pub enum ProviderRestrictionKind {
     ModelRemoved,
     ModelMismatch,
     Breaker,
+    Outage,
 }
 
 impl ProviderRestrictionKind {
@@ -547,6 +548,7 @@ impl ProviderRestrictionKind {
             Self::ModelRemoved => "model_removed",
             Self::ModelMismatch => "model_mismatch",
             Self::Breaker => "breaker",
+            Self::Outage => "outage",
         }
     }
 }
@@ -751,6 +753,7 @@ impl ProviderHold {
                         | ProviderRestrictionKind::Quota
                         | ProviderRestrictionKind::Breaker
                         | ProviderRestrictionKind::Auth
+                        | ProviderRestrictionKind::Outage
                 ))
             || self.probe_command.as_ref().is_some_and(|command| {
                 command.trim().is_empty()
