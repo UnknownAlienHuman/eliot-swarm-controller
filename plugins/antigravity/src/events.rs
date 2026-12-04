@@ -248,12 +248,12 @@ struct PendingNativeRequest {
 }
 
 impl PendingNativeRequest {
-    fn begin_cancel(&mut self, command_id: &str) -> Option<Value> {
+    fn begin_refusal(&mut self, command_id: Option<&str>) -> Option<Value> {
         if self.reply_state != NativeReplyState::Available {
             return None;
         }
         self.reply_state = NativeReplyState::Writing;
-        self.reply_command_id = Some(command_id.to_owned());
+        self.reply_command_id = command_id.map(str::to_owned);
         Some(self.native_id.clone())
     }
 }
@@ -1507,6 +1507,7 @@ impl State {
         }
         let publication = self
             .publish_permission_request(
+                client,
                 data,
                 PendingNativeRequest {
                     turn_id: turn_id.clone(),
@@ -1554,6 +1555,7 @@ impl State {
 
     async fn publish_permission_request(
         &mut self,
+        client: &AgyClient,
         mut data: Value,
         entry: PendingNativeRequest,
     ) -> Result<()> {
@@ -1585,10 +1587,33 @@ impl State {
         // The session and pending binding were validated before publication.
         // A native ask is itself evidence that AGY accepted this input.
         self.associate().await?;
-        self.source()
-            .commit_event("request.opened", native_event, data)
+        let refusal = self
+            .source()
+            .commit_request_event(native_event, data)
             .await?;
-        self.pending_requests.insert(request_id, entry);
+        if refusal.as_ref().is_some_and(|refusal| {
+            refusal.agent_id != self.agent
+                || refusal.generation != self.generation
+                || refusal.request_id != request_id
+                || refusal.turn_id != entry.turn_id
+        }) {
+            return Err(Error::new(
+                ErrorCode::SourceIntegrity,
+                "Antigravity guard refusal did not bind to its exact permission request",
+            ));
+        }
+        let outcome = refusal.map(|_| {
+            entry.options.iter()
+                .find(|option| option.kind == PermissionOptionKind::RejectOnce)
+                .map_or_else(cancelled_permission_outcome, |option| {
+                    json!({"outcome": {"outcome": "selected", "optionId": option.option_id}})
+                })
+        });
+        self.pending_requests.insert(request_id.clone(), entry);
+        if let Some(outcome) = outcome {
+            self.answer_pending_refusal(client, &request_id, None, outcome)
+                .await?;
+        }
         Ok(())
     }
 
@@ -1882,58 +1907,61 @@ impl State {
             .map(|(id, _)| id.clone())
             .collect();
         for request_id in ids {
-            let Some(entry) = self.pending_requests.get_mut(&request_id) else {
-                continue;
-            };
-            let turn = entry.turn_id.clone();
-            let Some(native_id) = entry.begin_cancel(command_id) else {
-                continue;
-            };
-            match client
-                .respond_permission(
-                    native_id,
+            let _ = self
+                .answer_pending_refusal(
+                    client,
+                    &request_id,
+                    Some(command_id),
                     cancelled_permission_outcome(),
-                    Instant::now() + EVENT_DEADLINE,
                 )
-                .await
-            {
-                Ok(()) => {
-                    let data = json!({
-                        "request_id": request_id,
-                        "turn_id": turn,
-                    });
-                    match request_event_id(&request_id, "request.closed", "agy", "Antigravity") {
-                        Ok(native_event) => {
-                            if self
-                                .source()
-                                .commit_event("request.closed", native_event, data)
-                                .await
-                                .is_ok()
-                            {
-                                self.pending_requests.remove(&request_id);
-                                continue;
-                            }
-                            self.retain_unknown_reply(&request_id, command_id);
-                        }
-                        Err(_) => self.retain_unknown_reply(&request_id, command_id),
-                    }
+                .await;
+        }
+    }
+
+    async fn answer_pending_refusal(
+        &mut self,
+        client: &AgyClient,
+        request_id: &str,
+        command_id: Option<&str>,
+        outcome: Value,
+    ) -> Result<()> {
+        let event_id = request_event_id(request_id, "request.closed", "agy", "Antigravity")?;
+        let Some(entry) = self.pending_requests.get_mut(request_id) else {
+            return Ok(());
+        };
+        let Some(native_id) = entry.begin_refusal(command_id) else {
+            return Ok(());
+        };
+        let data = json!({"request_id": request_id, "turn_id": entry.turn_id});
+        let result = match client
+            .respond_permission(native_id, outcome, Instant::now() + EVENT_DEADLINE)
+            .await
+        {
+            Ok(()) => {
+                self.source()
+                    .commit_event("request.closed", event_id, data)
+                    .await
+            }
+            Err(error) => {
+                if let Some(entry) = self.pending_requests.get_mut(request_id)
+                    && matches!(
+                        error.code,
+                        ErrorCode::NativeNotDispatched | ErrorCode::FrameTooLarge
+                    )
+                {
+                    entry.reply_state = NativeReplyState::Available;
+                    entry.reply_command_id = None;
+                    return Err(error);
                 }
                 Err(error)
-                    if matches!(
-                        error.code.as_str(),
-                        "native_not_dispatched" | "frame_too_large"
-                    ) =>
-                {
-                    if let Some(entry) = self.pending_requests.get_mut(&request_id)
-                        && entry.reply_state == NativeReplyState::Writing
-                    {
-                        entry.reply_state = NativeReplyState::Available;
-                        entry.reply_command_id = None;
-                    }
-                }
-                Err(_) => self.retain_unknown_reply(&request_id, command_id),
             }
+        };
+        if result.is_ok() {
+            self.pending_requests.remove(request_id);
+        } else if let Some(entry) = self.pending_requests.get_mut(request_id) {
+            entry.reply_state = NativeReplyState::Unknown;
         }
+        result
     }
 
     /// Close every retained ask of one finished turn (or of the stopped
