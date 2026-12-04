@@ -4624,10 +4624,15 @@ mod workspaces {
          FROM task_attempt_custody c
          WHERE c.workspace_json IS NOT NULL AND (c.task_id,c.gen,c.attempt_id)>(?1,?2,?3)
          ORDER BY c.task_id,c.gen,c.attempt_id LIMIT ?4",
-    ).map_err(sql_error!())?.query_map(params![task, generation, attempt, workspace_page_size(limit)?], |row| row.get::<_, String>(0))
+    ).map_err(sql_error!())?.query_map(params![task, generation, attempt, workspace_page_size(limit)?], |row| row.get::<_, Option<String>>(0))
         .map_err(sql_error!())?.collect::<rusqlite::Result<Vec<_>>>().map_err(sql_error!())?;
         scopes
             .into_iter()
+            // Reservation requires a planned start intent, so production rows
+            // always resolve; a reserved custody row without one was never
+            // dispatched and has no workspace to page. Skip it instead of
+            // failing offline readers such as stand cleanup.
+            .flatten()
             .map(|encoded| {
                 let scope = parse_workspace_scope(&encoded)?;
                 let intent =
@@ -4638,6 +4643,7 @@ mod workspaces {
                     scope,
                     custody,
                     attempt_status: intent.attempt.status,
+                    process_identity: intent.process_identity.clone(),
                 })
             })
             .collect()
@@ -5240,6 +5246,7 @@ pub struct TaskWorkspaceCustodyRow {
     pub project_id: String,
     pub attempt_status: AttemptStatus,
     pub custody: TaskWorkspaceCustody,
+    pub process_identity: Option<ProcessIdentity>,
 }
 
 /// Read one committed wait per Task, keyset ordered by Task id.
