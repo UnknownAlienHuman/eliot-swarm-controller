@@ -615,13 +615,22 @@ an explicit profile `cmd` is a saved pin. A missing pin never falls back to a
 different executable. An IDE-only install reports `unsupported`
 naming the IDE path with guidance to install `agy`: the IDE executable does
 not implement the native ACP/model CLI and is never launched for discovery.
-Install discovery requires the `agy` filename and reads the executable's Go
-build-info record. On Windows it requires a PE console image and a valid
+On Linux x64, discovery verifies the SHA-256 of the canonical executable
+against the payload extracted from the SHA-512-verified Google CLI `1.5.23`
+archive pinned in the [project Dockerfile](../../docker/Dockerfile). The
+[Google installer](https://antigravity.google/cli/install.sh), inspected
+2026-12-04, installs the archive's `antigravity` file as `agy`. The project
+image uses an `agy` symlink to that same file. Both layouts use the same file
+proof and a new release requires a new payload pin. The `1.5.23` ELF omits its
+Go module record.
+
+On Windows, discovery requires a PE console image and a valid
 Authenticode signature from Google LLC. Windows checks revocation across the
 whole chain using cached data without network retrieval. A Windows build may
 omit its Go module record.
-When a module record exists, the main module must match on every platform.
-Other platforms require that module record. After verifying the file,
+Windows checks the main module when a record exists. Platforms outside
+Windows and Linux x64 require the `agy` filename and matching Go module.
+After verifying the file,
 discovery reads bounded `--version` metadata from the executable's directory.
 The controlled launch performs ACP `initialize` under native process custody.
 `swarm models --harness antigravity` returns the live

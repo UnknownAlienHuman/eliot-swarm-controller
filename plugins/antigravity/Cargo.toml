@@ -16,3 +16,6 @@ serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 ulid.workspace = true
+
+[target.'cfg(all(target_os = "linux", target_arch = "x86_64"))'.dependencies]
+sha2.workspace = true

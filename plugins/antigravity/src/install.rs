@@ -6,8 +6,8 @@ use eliot_core as core;
 use eliot_core::ErrorCode;
 use eliot_core::api::{RouteExecutableIdentity, TaskRouteCapability};
 use eliot_plugin::install::{
-    InstallDiscovery, InstallIdentity, InstallStrategy, find_on_path, is_script_wrapper,
-    local_roots,
+    InstallDiscovery, InstallIdentity, InstallStrategy, cli_identity_matches, find_on_path,
+    is_script_wrapper, linux_file_revision, local_roots,
 };
 use std::{
     future::Future,
@@ -18,8 +18,16 @@ use std::{
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-/// Required CLI file stem: only `agy` implements the native ACP/model CLI.
-pub const CLI_STEM: &str = "agy";
+/// Public command for the native ACP/model CLI.
+const CLI_STEM: &str = "agy";
+
+pub(crate) fn matches_cli_name(cmd: &str) -> bool {
+    cli_identity_matches(cmd, CLI_STEM)
+        // Linux bundles may expose the original archive entry as the canonical path.
+        || (cfg!(all(target_os = "linux", target_arch = "x86_64"))
+            && Path::new(cmd).is_absolute()
+            && Path::new(cmd).file_name().is_some_and(|name| name == "antigravity"))
+}
 
 /// Local-roots-relative IDE subpath, named for guidance only when no CLI is
 /// found. The IDE is never returned, executed or version-probed.
@@ -181,6 +189,7 @@ fn route_executable_matches(executable: &RouteExecutableIdentity) -> bool {
         && metadata.is_file()
         && metadata.len() == executable.size
         && (modified.as_secs(), modified.subsec_nanos()) == executable.modified
+        && linux_file_revision(&metadata) == executable.linux_file_revision
 }
 
 fn task_route_probe_error() -> core::Error {
@@ -197,7 +206,7 @@ pub fn discovery() -> InstallDiscovery {
         model_hold_revision: None,
         exe_stems: &["agy"],
         strategy: InstallStrategy::FirstExisting,
-        cli_identity: Some(CLI_STEM),
+        cli_identity: Some(matches_cli_name),
         version_identity: Some(InstallIdentity {
             matches_file: matches_cli_image,
             refusal: "executable did not establish Antigravity CLI identity and version",
@@ -214,12 +223,51 @@ pub fn discovery() -> InstallDiscovery {
     }
 }
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn matches_cli_image(program: &Path, deadline: Instant) -> bool {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+
+    // Exact `antigravity` payload from the SHA-512-verified Google Linux x64
+    // 1.5.23-4790387785728000 archive pinned in docker/Dockerfile.
+    const SIZE: u64 = 286_528_488;
+    const SHA256: [u8; 32] = [
+        0xdf, 0x8a, 0xbb, 0x2c, 0xbd, 0xec, 0x63, 0x53, 0x7f, 0xef, 0x6f, 0xf2, 0xdc, 0x4b, 0x9c,
+        0xc5, 0x79, 0x1b, 0x5d, 0xe7, 0x36, 0x30, 0xdf, 0xcc, 0x0e, 0x6c, 0x83, 0x33, 0x9d, 0x18,
+        0xd6, 0xc9,
+    ];
+    let Ok(file) = std::fs::File::open(program) else {
+        return false;
+    };
+    if !file
+        .metadata()
+        .is_ok_and(|meta| meta.is_file() && meta.len() == SIZE)
+    {
+        return false;
+    }
+    let mut file = file.take(SIZE + 1);
+    let mut buffer = [0; 64 * 1024];
+    let mut hash = Sha256::new();
+    while Instant::now() < deadline {
+        match file.read(&mut buffer) {
+            Ok(0) => {
+                return Instant::now() < deadline && hash.finalize().as_slice() == SHA256;
+            }
+            Ok(read) => hash.update(&buffer[..read]),
+            Err(_) => return false,
+        }
+    }
+    false
+}
+
+#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
 fn matches_cli_image(program: &Path, deadline: Instant) -> bool {
     verify_cli_image(program, deadline).is_some()
 }
 
 /// Verify the installed console image without running it. Some Windows vendor
 /// builds omit the Go module record, so authenticate the publisher there.
+#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
 fn verify_cli_image(program: &Path, deadline: Instant) -> Option<()> {
     use object::{BinaryFormat, Object, ObjectSection, ReadRef, SectionFlags, read::ReadCache};
     let file = std::fs::File::open(program).ok()?;
@@ -290,6 +338,7 @@ fn is_windows_console<'data>(image: &object::File<'data, impl object::ReadRef<'d
     subsystem == object::pe::IMAGE_SUBSYSTEM_WINDOWS_CUI
 }
 
+#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
 fn matches_main_module(module: &[u8]) -> bool {
     // Go's cmd/go/internal/modload frames the tab-separated module records.
     let Some(module) = module
@@ -307,6 +356,7 @@ fn matches_main_module(module: &[u8]) -> bool {
     })
 }
 
+#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
 fn take_go_build_string(input: &[u8]) -> Option<(&[u8], &[u8])> {
     let mut len = 0;
     // The caller caps the whole buffer to 1 MiB, so four base-128 bytes suffice.

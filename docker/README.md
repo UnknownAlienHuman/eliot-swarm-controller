@@ -60,6 +60,10 @@ Resolved from official sources on 2026-12-03. The Dockerfile pins the amd64 mani
 Muse and Antigravity both publish Linux builds. Their native payloads are installed
 directly using the vendor manifests, avoiding their moving launcher selection.
 Vendor software keeps its own license/terms; no donor application/source is imported.
+For Antigravity, update the Linux x64 payload pin in
+[`plugins/antigravity/src/install.rs`](../plugins/antigravity/src/install.rs)
+when updating the archive. Compute the payload size and SHA-256 from the
+`antigravity` member after verifying the archive against the vendor SHA-512.
 Debian security packages come from the configured apt repository at build time;
 the base and harness pins do not make those packages byte reproducible.
 

@@ -55,7 +55,7 @@ pub fn declaration() -> HarnessCapabilities {
                 ..Default::default()
             },
             command_refusal: Some(|cmd| {
-                (!eliot_plugin::install::cli_identity_matches(cmd, crate::install::CLI_STEM)).then_some(
+                (!crate::install::matches_cli_name(cmd)).then_some(
                 "must name the native `agy` CLI, not the Antigravity IDE executable (which does not implement the ACP/model CLI and is never launched); install the `agy` CLI and put it on PATH",
             )
             }),

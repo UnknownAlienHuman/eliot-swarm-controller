@@ -126,6 +126,9 @@ pub struct RouteExecutableIdentity {
     pub path: String,
     pub size: u64,
     pub modified: (u64, u32),
+    /// Linux device, inode and status-change time (seconds, nanoseconds).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub linux_file_revision: Option<(u64, u64, i64, i64)>,
 }
 
 /// Platform capabilities explicitly required by the Owner's launch profile.

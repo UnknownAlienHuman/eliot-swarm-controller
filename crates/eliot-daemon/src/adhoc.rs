@@ -17,8 +17,8 @@ use core::api::harness::{AdhocAccess, AdhocModel, HarnessCapabilities, ProfileCa
 use eliot_core as core;
 use eliot_core::ErrorCode;
 use eliot_plugin::install::{
-    InstallDiscovery, InstallStrategy, cli_identity_matches, discovery_for, find_on_path,
-    is_native_executable, is_script_wrapper, local_roots, native_exe_name, parse_cli_version,
+    InstallDiscovery, InstallStrategy, discovery_for, find_on_path, is_native_executable,
+    is_script_wrapper, linux_file_revision, local_roots, native_exe_name, parse_cli_version,
     path_search_dirs, probe_candidate_paths_with,
 };
 use eliot_plugin::session::split_provider_model;
@@ -789,13 +789,12 @@ pub(crate) fn ranked_installation(
         installation_error(harness, error)
     }
 }
-/// Resolve and check the exact executable before any probe. An IDE symlink
-/// cannot pass the CLI name check on its resolved target.
+/// Resolve the target once for the adapter's file proof and subsequent probes.
 fn resolve_native_executable(cmd: &str, harness: &str) -> core::Result<String> {
     let decl = discovery_for(harness)?;
     let identity = decl.cli_identity;
-    if let Some(stem) = identity
-        && !cli_identity_matches(cmd, stem)
+    if let Some(matches_name) = identity
+        && !matches_name(cmd)
     {
         return Err(decl
             .ide_unsupported
@@ -817,8 +816,8 @@ fn resolve_native_executable(cmd: &str, harness: &str) -> core::Result<String> {
         return Err(native_cmd_unavailable());
     };
     let canonical = std::fs::canonicalize(&path).map_err(|_| native_cmd_unavailable())?;
-    if let Some(stem) = identity
-        && !cli_identity_matches(&canonical.to_string_lossy(), stem)
+    if let Some(matches_name) = identity
+        && !matches_name(&canonical.to_string_lossy())
     {
         return Err(decl
             .ide_unsupported
@@ -1056,6 +1055,8 @@ pub(crate) struct VersionKey {
     program: String,
     modified: Option<std::time::SystemTime>,
     size: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    linux_file_revision: Option<(u64, u64, i64, i64)>,
     adapter_verification: Option<&'static str>,
 }
 
@@ -1066,6 +1067,7 @@ impl VersionKey {
             path: self.program,
             size: self.size,
             modified: (modified.as_secs(), modified.subsec_nanos()),
+            linux_file_revision: self.linux_file_revision,
         })
     }
 
@@ -1082,7 +1084,9 @@ impl VersionKey {
         let Ok(metadata) = Path::new(&self.program).metadata() else {
             return false;
         };
-        self.modified == metadata.modified().ok() && self.size == metadata.len()
+        self.modified == metadata.modified().ok()
+            && self.size == metadata.len()
+            && self.linux_file_revision == linux_file_revision(&metadata)
     }
 
     pub(crate) fn read(program: &str, verify: Option<&InstallDiscovery>) -> Option<Self> {
@@ -1091,6 +1095,7 @@ impl VersionKey {
             program: program.to_owned(),
             modified: metadata.modified().ok(),
             size: metadata.len(),
+            linux_file_revision: linux_file_revision(&metadata),
             adapter_verification: verify
                 .filter(|decl| decl.version_identity.is_some())
                 .map(|decl| decl.name),
@@ -1150,7 +1155,7 @@ fn probe_native_version(
         VersionProbeRole::Leader(probe) => probe,
         VersionProbeRole::Follower(probe) => return version_inflight_wait(&probe, deadline),
     };
-    let result = probe_version_uncached(program, verify, deadline);
+    let result = probe_version_uncached(&key, verify, deadline);
     // A caller that used up its own budget should not suppress a later probe.
     // The version command's own timeout still backs off.
     let caller_timed_out = result
@@ -1235,16 +1240,20 @@ fn version_inflight_finish(
 }
 
 fn probe_version_uncached(
-    program: &str,
+    key: &VersionKey,
     verify: Option<&InstallDiscovery>,
     deadline: Instant,
 ) -> VersionResult {
+    let program = &key.program;
     let identity = verify.and_then(|decl| decl.version_identity);
     if let Some(identity) = identity {
         let verified = (identity.matches_file)(Path::new(program), deadline);
         discovery_remaining(deadline)?;
         if !verified {
             return Ok(None);
+        }
+        if !key.is_current() {
+            return Err(native_cmd_unavailable());
         }
     }
     crate::logging::record(
