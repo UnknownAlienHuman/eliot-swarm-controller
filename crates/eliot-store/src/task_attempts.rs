@@ -6351,6 +6351,50 @@ impl Store {
     }
 }
 
+impl Store {
+    /// Hold the retained route after the attached adapter proved the input was
+    /// refused before dispatch. There is no native turn to settle.
+    pub fn hold_task_provider_auth(
+        &mut self,
+        scope: &CommandScope,
+        now: i64,
+    ) -> Result<Vec<Event>> {
+        if self.task_runtime_intent(scope)?.is_some_and(|intent| {
+            intent.intent_kind == TaskIntentKind::Start
+                && intent.dispatch_state == TaskDispatchState::Sending
+                && intent.attempt.status == AttemptStatus::Starting
+        }) {
+            return self
+                .settle_task_launch_refused(
+                    scope,
+                    Some(core::ProviderRestrictionKind::Auth),
+                    None,
+                    NativeWorkEvidence::Unknown,
+                    &Ulid::generate().to_string(),
+                    now,
+                )
+                .map(|change| change.events);
+        }
+        self.task_write(|tx| {
+            let state = load_task_execution_state_on(tx, &scope.task)?;
+            let Some(attempt) = state.current_attempt.as_ref().filter(|attempt| {
+                scope.validate_for(attempt).is_ok() && attempt.status == AttemptStatus::Running
+            }) else {
+                return Ok(Vec::new());
+            };
+            let hold = provider_holds::record_task_launch_hold_tx(
+                tx,
+                &attempt.route_binding,
+                core::ProviderRestrictionKind::Auth,
+                now,
+            )?;
+            let mut events = hold.events;
+            events.extend(enter_task_provider_hold_tx(tx, scope, &hold.value, now)?);
+            Ok(events)
+        })
+    }
+}
+
 pub(super) fn enter_task_provider_hold_tx(
     tx: &Transaction<'_>,
     scope: &CommandScope,
