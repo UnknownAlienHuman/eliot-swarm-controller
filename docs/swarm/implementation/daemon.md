@@ -79,6 +79,8 @@ GitHub для claim не нужен: определения и состояни�
 
 Если остановку нельзя подтвердить, соответствующий Workspace остаётся в quarantine; новый Task executor получает отдельное место от согласованного SHA. Новое поколение любого scope не разрешает повторить неизвестный внешний эффект старого. Для remote вместо PID сверяется external_ref; отсутствие API отмены даёт orphan, а не фиктивную остановку.
 
+The Owner Inbox shows retained restart capacity on the exact stopped or lost Agent generation and links to its inspection. The daemon rechecks every two seconds for up to 30 seconds, then switches to one-minute rechecks. Release still requires the existing closure and source-drain evidence for that generation. The Inbox item disappears when the reservation is released or transferred.
+
 ## Сверка вместо доверия
 
 Watch — сигнал перечитать, а не журнал. Controller держит очередь ключей Task с дедупликацией, читает Store при старте, после отставания и по ближайшему дедлайну. Нет общего actor-фреймворка поверх tokio.
