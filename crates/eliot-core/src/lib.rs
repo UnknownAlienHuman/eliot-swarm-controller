@@ -105,6 +105,7 @@ pub use observe::{
     harness_doc_section, merge_heavy_episodes, normalize_harness_version, resolve_heavy_category,
     same_harness_version, split_unix_cmdline, split_windows_command_line, unwrap_shell_command,
 };
+pub(crate) use presentation::fenced_untrusted_len;
 pub use presentation::{
     count_words, elapsed_milliseconds_words, fence_untrusted_prefix, fence_untrusted_text,
     origin_words, parse_elapsed_duration, parse_rfc3339_epoch_nanos, parse_rfc3339_timestamp_ms,
@@ -115,6 +116,7 @@ pub use restart::{
     CONTINUE_FROM_STOP_ARG, RESTART_PRINCIPAL, UPDATE_STOP_PREPARATION_ARG, UPDATE_STOP_RESUME_ARG,
     format_restart_interrupted_turn_note_body,
 };
+pub(crate) use routing::validate_provider_scope;
 pub use routing::{
     AcceptedRouteBinding, CapacityScope, MAX_AUTOMATIC_PROVIDER_PROBES,
     MAX_PROVIDER_RESET_HORIZON_MS, PROVIDER_LAUNCH_OVERRIDE_FIELDS, PROVIDER_MODEL_UNNAMED,

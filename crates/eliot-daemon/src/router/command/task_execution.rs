@@ -1475,6 +1475,12 @@ impl Router {
         if intent.dispatch_state == eliot_store::TaskDispatchState::Planned {
             match self.inner.plugin_host.apply_task_revision(&params).await {
                 Ok(ack) => self.settle_task_revision(&params, Some(ack)).await,
+                Err(error) if eliot_core::api::harness::is_codex_account_fence(&error) => {
+                    let mut store = self.inner.store.lock().await;
+                    let events = store.hold_task_provider_auth(&scope, now_ms())?;
+                    self.publish_locked(&events);
+                    Ok(())
+                }
                 Err(error) => {
                     self.defer_task_intent(
                         &scope,
@@ -1572,6 +1578,7 @@ impl Router {
             .await
         {
             Ok(turn_id) => turn_id,
+            Err(error) if eliot_core::api::harness::is_codex_account_fence(&error) => return Ok(()),
             Err(error) => {
                 self.inner
                     .store
