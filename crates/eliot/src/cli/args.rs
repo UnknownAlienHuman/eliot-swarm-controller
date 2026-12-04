@@ -225,6 +225,8 @@ pub(crate) enum CliCommand {
     Events(EventsArgs),
     /// Wait for a frozen set of child commands/turns with all/any semantics.
     Wait(WaitArgs),
+    /// Schedule one input to yourself when a completion file exists, then end the turn (Agent only).
+    Wake(WakeArgs),
     /// Register a durable completion digest delivering one coalesced parent mailbox result.
     Digest(DigestArgs),
     /// Move one Agent subtree, or all children, to another manager (Owner only).
@@ -297,6 +299,9 @@ pub(crate) enum CleanupCommand {
         project: Option<String>,
         #[arg(long)]
         older_than: Option<i64>,
+        /// Verify and record the retired legacy OpenCode store of this archived Agent. Owner only.
+        #[arg(long, value_name = "AGENT")]
+        retire_native_store: Option<String>,
         /// Continue a truncated listing with the opaque token from the
         /// previous plan response. Legacy JSON text and continuation
         /// objects are accepted; the emitted token is PowerShell-safe.
@@ -1597,6 +1602,16 @@ pub(crate) struct WaitArgs {
     /// End the wait when the calling Agent receives new mail.
     #[arg(long)]
     pub(crate) mail: bool,
+}
+
+#[derive(Args)]
+pub(crate) struct WakeArgs {
+    /// Regular file relative to this Agent's managed worktree.
+    #[arg(long, value_name = "PATH")]
+    pub(crate) file: String,
+    /// Expire if the work has not finished within this many seconds.
+    #[arg(long, default_value_t = eliot_core::api::DEFAULT_AGENT_WAKE_TIMEOUT_SECS)]
+    pub(crate) timeout_seconds: u64,
 }
 
 #[derive(Args)]

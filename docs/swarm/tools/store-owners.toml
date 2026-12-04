@@ -326,6 +326,12 @@ legacy_writers = []
 callers = ["src/plugin_host/host.rs", "src/router/cleanup/ownership.rs"]
 
 [[table]]
+name = "event_compaction_coverage"
+owner = "src/event_coverage.rs"
+legacy_writers = []
+callers = ["src/router/triggers.rs"]
+
+[[table]]
 name = "event_prune_coverage"
 owner = "src/event_coverage.rs"
 legacy_writers = []
@@ -906,6 +912,12 @@ callers = ["src/router/task_records.rs", "src/router/folder_intake.rs"]
 
 [[table]]
 name = "task_adoption_receipts"
+owner = "src/task_attempts.rs"
+legacy_writers = []
+callers = ["src/router/task_records.rs", "src/router/command/task_execution.rs"]
+
+[[table]]
+name = "task_adoption_pending"
 owner = "src/task_attempts.rs"
 legacy_writers = []
 callers = ["src/router/task_records.rs", "src/router/command/task_execution.rs"]

@@ -1809,13 +1809,13 @@ impl PluginHost {
                         "Store did not commit the generation credential before plugin start",
                     )
                 })?;
-            let receipt = if HarnessCapabilities::of(&agent.harness).owner_rules_delivery
-                != eliot_core::api::OwnerRulesDeliveryMethod::FirstInput
-            {
-                store.get_agent_owner_rules_delivery(&agent.id)?
-            } else {
-                None
-            };
+            let delivery = HarnessCapabilities::of(&agent.harness).owner_rules_delivery;
+            let receipt = store
+                .get_agent_owner_rules_delivery(&agent.id)?
+                .filter(|receipt| {
+                    delivery != eliot_core::api::OwnerRulesDeliveryMethod::FirstInput
+                        && receipt.method == delivery
+                });
             (token, receipt)
         };
         let owner_rules = owner_rules_receipt

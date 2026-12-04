@@ -59,10 +59,10 @@ pub const HARNESS_CHECK_RETRY_SECS: i64 = 60;
 pub const HARNESS_CHECK_MAX_ATTEMPTS: i64 = 2;
 
 /// Prompt for the scenario's tool-call turn: read-only, no file writes.
-pub const HARNESS_CHECK_TOOL_PROMPT: &str = "Use the built-in Glob tool (or equivalent read-only file listing tool) to list entries in the current directory, then reply with exactly CHECK-OK. Do not use a shell, ask for approval, or modify files.";
+pub const HARNESS_CHECK_TOOL_PROMPT: &str = "Use a built-in read-only tool to list files in the current directory. If there is no listing tool, invoke the built-in view_file or equivalent to try reading README.md in the current directory. An empty listing or a file-not-found tool response is fine. After the tool call, reply with exactly CHECK-OK. Do not use a shell, ask for approval, or modify files.";
 
 /// Follow-up text for the scenario's steer step.
-pub const HARNESS_CHECK_STEER_TEXT: &str = "Steer check: acknowledge with exactly STEER-OK.";
+pub const HARNESS_CHECK_STEER_TEXT: &str = "Steer check: finish the original read-only tool call if it has not run yet, then reply with exactly STEER-OK.";
 
 /// Follow-up text for the scenario's resume step.
 pub const HARNESS_CHECK_RESUME_TEXT: &str = "Resume check: reply with exactly RESUME-OK.";
@@ -76,6 +76,11 @@ pub const MAX_HARNESS_CHECK_ERROR_BYTES: usize = 1024;
 /// Rank explicit free and known cheap model families by whole model-id tokens.
 pub fn cheapest_model_rank(model: &str) -> Option<(u8, usize)> {
     let id = model.trim().rsplit('/').next()?;
+    // Antigravity's free-tier Gemini 4 successor to Flash. Select only
+    // the explicitly configured low reasoning variant for unattended checks.
+    if id.eq_ignore_ascii_case("gemini-4-hydrogen-low") {
+        return Some((3, id.len()));
+    }
     id.split(|ch: char| !ch.is_ascii_alphanumeric())
         .filter_map(|token| {
             ["free", "haiku", "mini", "flash", "nano"]

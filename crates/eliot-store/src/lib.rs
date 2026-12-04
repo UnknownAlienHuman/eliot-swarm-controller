@@ -433,9 +433,10 @@ mod source_handoff;
 mod source_install;
 mod switch;
 pub use switch::{
-    AutomaticHandoff, HANDOFF_QUEUED, HANDOFF_SETTLED, HANDOFF_WAITING, PROVIDER_SWITCH_QUEUED,
-    PROVIDER_SWITCH_SETTLED, PreparedSwitchBrief, SwitchContinuation, SwitchLaunchCheckout,
-    SwitchLiveCheckout, SwitchReservation, SwitchWork,
+    AutomaticHandoff, HANDOFF_QUEUED, HANDOFF_SETTLED, HANDOFF_WAITING,
+    PROVIDER_CYBER_POLICY_REFUSED, PROVIDER_SWITCH_QUEUED, PROVIDER_SWITCH_SETTLED,
+    PreparedSwitchBrief, SwitchContinuation, SwitchLaunchCheckout, SwitchLiveCheckout,
+    SwitchReservation, SwitchWork,
 };
 mod check_runs;
 mod swarm_usage;
@@ -448,13 +449,14 @@ pub(crate) mod task_attempts;
 mod task_integration;
 mod tasks;
 pub use task_attempts::{
-    RemoteProviderStateClass, TaskAnalysisAdmission, TaskAnalysisRoute, TaskClaimBlockerTransition,
-    TaskClaimCandidate, TaskClaimInput, TaskClaimOutcome, TaskCorrectionReadback,
-    TaskDetectorSteer, TaskDispatchState, TaskInfraProbe, TaskIntegrationRework, TaskIntentKind,
-    TaskIntentWork, TaskLaunchRefusal, TaskRemoteImportBinding, TaskRemoteRuntime,
-    TaskRuntimeIntent, TaskStopCallback, TaskStopDecision, TaskStopProof, TaskTerminalReadback,
-    TaskTurnAdmission, TaskTurnCapture, TaskWip, TaskWorkspaceCustody, TaskWorkspaceCustodyRow,
-    TaskWorkspaceHandoff, verdict_assignment_unavailable,
+    RemoteProviderStateClass, TASK_ADOPTION_PROJECT_DRIFT, TaskAnalysisAdmission,
+    TaskAnalysisRoute, TaskClaimBlockerTransition, TaskClaimCandidate, TaskClaimInput,
+    TaskClaimOutcome, TaskCorrectionReadback, TaskDetectorSteer, TaskDispatchState, TaskInfraProbe,
+    TaskIntegrationRework, TaskIntentKind, TaskIntentWork, TaskLaunchRefusal,
+    TaskRemoteImportBinding, TaskRemoteRuntime, TaskRuntimeIntent, TaskStopCallback,
+    TaskStopDecision, TaskStopProof, TaskTerminalReadback, TaskTurnAdmission, TaskTurnCapture,
+    TaskWip, TaskWorkspaceCustody, TaskWorkspaceCustodyRow, TaskWorkspaceHandoff,
+    verdict_assignment_unavailable,
 };
 pub use task_integration::{
     IntegrationOutcome, IntegrationPhase, IntegrationRebuildInput, TaskCleanupEffect,
@@ -462,7 +464,10 @@ pub use task_integration::{
     TaskIntegrationStep, TaskPrIntent, TaskPrReceipt, TaskPublicationCandidate,
     TaskPublicationText, TaskPublicationWork, TaskPushAdmission, TaskPushTarget,
 };
-pub use tasks::{TaskAggregateReview, TaskExport, TaskExportNotice};
+pub use tasks::{
+    TASK_CYBER_POLICY_REFUSED, TaskAggregateReview, TaskCyberPolicyRefusal, TaskExport,
+    TaskExportNotice,
+};
 mod work_truth;
 pub use work_truth::{CheckpointRestoreIntent, GIT_CHECKPOINT, HandoffTaskBinding, JournalTurn};
 mod turn_recovery;
@@ -817,6 +822,8 @@ pub struct Store {
     capacity_policy: Option<std::sync::Arc<capacity::PolicyLoader>>,
     remote_manager_policy: Option<std::sync::Arc<remote_managers::PolicyLoader>>,
     remote_access_grant_policy: Option<std::sync::Arc<tasks::RemoteAccessGrantLoader>>,
+    /// Armed only for one synchronous remote manager mutation.
+    remote_fence: Option<tasks::RemoteFence>,
     /// Live readback watermark, including unchanged probes. This is not a
     /// durable heartbeat; committed Git views and HEAD transitions fence restart.
     git_observed_at: BTreeMap<String, i64>,
@@ -990,6 +997,7 @@ impl Store {
             capacity_policy: None,
             remote_manager_policy: None,
             remote_access_grant_policy: None,
+            remote_fence: None,
             git_observed_at: BTreeMap::new(),
         })
     }
@@ -1084,6 +1092,7 @@ impl Store {
             capacity_policy: None,
             remote_manager_policy: None,
             remote_access_grant_policy: None,
+            remote_fence: None,
         };
         store.migrate()?;
         store.bind_custody_namespace(path)?;
@@ -8063,6 +8072,24 @@ fn has_pending_send_input(
 
 /// Unknown command or turn fencing notice presentation; shared by the
 /// notice claim gate and mail admission revalidation.
+fn agent_has_active_stop_tx(
+    connection: &Connection,
+    agent_num: i64,
+    generation: i64,
+) -> Result<bool> {
+    connection
+        .query_row(
+            "SELECT EXISTS(
+                 SELECT 1 FROM commands INDEXED BY commands_target
+                 WHERE target = ?1 AND generation = ?2 AND verb = 'stop'
+                   AND state IN ('accepted', 'queued', 'dispatched', 'applied', 'unknown')
+             )",
+            params![agent_num, generation],
+            |row| row.get(0),
+        )
+        .map_err(sql_error!())
+}
+
 fn has_unknown_gate(connection: &Connection, agent_num: i64) -> Result<bool> {
     let unknown_command: bool = connection
         .query_row(

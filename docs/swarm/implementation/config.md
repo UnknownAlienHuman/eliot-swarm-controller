@@ -22,11 +22,9 @@
 
 **Статус.** Значения стартовые, допущение.
 
-### Переход настроек квоты на этапе 0
+### Вывод настроек квоты из употребления
 
-До введения Account на этапе 2 действуют прежние `quota_unknown` и `quota_reserve_percent`. Для харнесса без capability чтения квоты загрузка конфигурации отклоняет `quota_unknown = "hold"` и явно заданный `quota_reserve_percent`: «этот харнесс не предоставляет чтение квоты; quota_unknown=hold и quota_reserve_percent недоступны, уберите эти поля». Проверка применяется к исходному файлу и owner API/overlay до принятия изменения. Пустая квота у поддерживающего readback харнесса — другой случай: его настроенная политика сохраняется.
-
-Неявные defaults (`admit` и резерв по умолчанию) допустимы и не обещают действующего резерва подписки там, где квота не читается. Присутствие поля сохраняется отдельно от его effective value: явное значение, совпавшее с default, всё равно явное; сохранение прочих настроек не превращает отсутствующий параметр в явный. На этапе 2 обе настройки заменяются явным резервом Account по общему контракту маршрутизации: это число свободных слотов владельца, не процент подписки. Этап 2 не обещает появление readback у каждого харнесса и не возвращает чтение credential-файлов.
+Ключи `quota_unknown` и `quota_reserve_percent` выведены из употребления: парсер принимает и игнорирует их как legacy, settings API вычищает их из профилей. Резерв задаётся полем `reserve` аккаунта в routes — числом свободных слотов владельца, не процентом подписки. Этап 2 не обещал появление readback у каждого харнесса и не возвращал чтение credential-файлов.
 
 ---
 
@@ -68,7 +66,7 @@ Use the optional `profiles.<id>.process_requirements` table to require OS isolat
 For an explicit Claude shell environment requirement, set `require_shell_credential_protection = true` in the same table. See the [Claude Code adapter](plugins/claude-code.md#инварианты-безопасности) for the qualified version, OS and scope.
 
 **Донор:** Stage 6 qualification and launch sources are `crates/eliot-daemon/src/router/catalog.rs:143`, `crates/eliot-daemon/src/config.rs:1833` and `crates/eliot-daemon/src/plugin_host/host.rs:3932`.
-Stage 12 trigger format and acceptance are in `crates/eliot-core/src/api/definitions.rs:1426` and `crates/eliot-store/src/definitions.rs:302`. Admission and checkpoint settlement use `crates/eliot-store/src/trigger_checkpoints.rs:95`. Extension configuration uses `crates/eliot-store/src/definitions.rs` and `crates/eliot-daemon/src/config/settings.rs`. Project registrations live under `[projects.<id>]` (`FileConfig.projects`, `crates/eliot-daemon/src/config.rs:590`); entry fields are `ProjectEntry` (`crates/eliot-daemon/src/config/projects.rs:232-263`).
+Stage 12 trigger format and acceptance are in `crates/eliot-core/src/api/definitions.rs:1426` and `crates/eliot-store/src/definitions.rs:302`. Admission and checkpoint settlement use `crates/eliot-store/src/trigger_checkpoints.rs:95`. Extension configuration uses `crates/eliot-store/src/definitions.rs` and `crates/eliot-daemon/src/config/settings.rs`. Project registrations live under `[projects.<id>]` (`FileConfig.projects`, `crates/eliot-daemon/src/config.rs:590`); entry fields are `ProjectEntry` (`crates/eliot-daemon/src/config/projects.rs:232-263`). Retired quota keys are ignored legacy fields (`crates/eliot-daemon/src/config.rs:1693-1696`) stripped by settings (`crates/eliot-daemon/src/config/settings.rs:948`); the live reserve is `AccountDefinition.reserve` (`crates/eliot-core/src/api/definitions.rs:676-680`).
 | Grant | rev, principal=(iss, sub), projects, methods, expires_utc. Только owner изменяет; default deny для remote, local owner не требует Grant |
 
 Конкретная регистрация локального Project не требует App, ruleset, отдельного пользователя ОС, JWKS или сетевого фильтра. Doctor сообщает состояние каждой выбранной возможности; необязательная возможность со статусом unsupported не блокирует работу остальных. Hardened выбирается явно, с проверенной реализацией его ограничений на данной ОС ([security.md](security.md)).
@@ -101,10 +99,8 @@ pass_env = ["LANG"]            # необязательно, только име
 ```toml
 [projects.eliot]
 path = "C:/work/eliot"          # пример; canonical common-dir проверяется на машине владельца
-main = "refs/heads/main"
-remote = "origin"              # имя remote; его URL может быть локальным bare-путём
-workflow = "default"
-security_mode = "local"
+profiles = ["sol", "muse"]      # пример; имена из раздела profiles
+actions = ["launch", "send"]
 
 [cloud_mcp]                     # по умолчанию выключен; независим от local/hardened Project
  enabled = false
@@ -123,14 +119,14 @@ security_mode = "local"
 issuer = "https://<Access team name>.cloudflareaccess.com"
 subject = "<стабильный sub пользователя>"
 projects = ["<registered test project ID>"]
-methods = ["api.methods", "api.help", "task.get", "task.list", "task.create"]
+methods = ["api.methods", "api.help", "task.list", "task.get", "task.create"]  # любое подмножество набора менеджера
 rev = 1
 expires_utc = "2027-01-01T00:00:00Z"
 ```
 
 По умолчанию `tunnel_config_source = "local"`. Swarm пишет локальный ingress для защищённого Access hostname на `127.0.0.1` и возвращает 404 для остальных hostname. Порт по умолчанию — 3617. Нулевой порт позволяет выбрать свободный порт и передать его в ingress после запуска origin. Супервизор передаёт cloudflared путь к файлу credentials и явно включает нормализацию ingress. Значения Access остаются в локальной конфигурации владельца.
 
-Смена или отзыв Grant требует новой ревизии. Для отзыва можно очистить `methods` и увеличить `rev`; полный отзыв также удаляет запись. Discovery использует явно разрешённые `api.methods` и `api.help`. Доступные методы Task ограничивает реестр METHODS. Включение и настройки ingress требуют перезапуска процесса; правки Grant действуют со следующего вызова.
+Смена или отзыв Grant требует новой ревизии. Для отзыва можно очистить `methods` и увеличить `rev`; полный отзыв также удаляет запись. Discovery использует явно разрешённые `api.methods` и `api.help`. Grant may list any subset of the [manager set](remote-mcp.md#набор-менеджера); the registry refuses other methods. Включение и настройки ingress требуют перезапуска процесса; правки Grant действуют со следующего вызова.
 
 Проверки — просто команды в workflow.toml, без Rust-кода на каждый линтер. Там же гейты ручного режима и сроки (значения стартовые). workflow.toml настраивает поддерживаемый конвейер (проверки, роли, gates); произвольно программировать любой граф работы он не умеет, и это отдельная функция со своей ценой.
 
@@ -261,7 +257,10 @@ an expected revision and a mutation ID.
 The config revision guards replacement of the full definition. A trigger
 keeps its definition revision, cursor and pending ID when an edit leaves that
 trigger unchanged. Before preparing a pending action again, the scheduler
-reads the firing's ordinary admission receipt by ID.
+reads the firing's ordinary admission receipt by ID. Sequences removed by a
+recorded non-destructive compaction are proven-removed history rather than a
+source gap: the scheduler skips them while scanning and holds the revision
+only on an unproven hole.
 
 Идентичность срабатывания — (trigger id, ревизия, плановое время UTC) для cron или (trigger id, ревизия, Event.seq) для события; из неё получается устойчивый admission id. Scheduler хранит в Store курсор и не больше одного pending firing на trigger id. Правка сохраняет прежний pending с исходной ревизией и источником. До отправки pending сохраняется. Обычный Task или Envelope, его admission receipt и продвижение курсора фиксируются одной транзакцией Store. Окончательный отказ продвигает курсор при закрытии pending. После принятия действие принадлежит обычной Task/Delivery. Её последующая предметная неудача не отключает trigger.
 

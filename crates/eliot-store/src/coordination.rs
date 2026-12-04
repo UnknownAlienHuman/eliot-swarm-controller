@@ -1783,6 +1783,7 @@ impl Store {
         let sender = &prepared.sender;
         let payload_digest = &prepared.payload_digest;
         let allow_digest_id = matches!(kind, MailSendKind::Digest);
+        let remote = self.remote_fence();
         // Public-write guards (command-namespace conflict, retained binding,
         // write-id age) stay here. The row effect below is shared with the
         // rule-child commit path, which never touches the public write-id
@@ -1954,7 +1955,13 @@ impl Store {
             thread: request.thread.clone(),
             reply_to_delivery: request.reply_to_delivery.clone(),
         };
-        let (value, events) = Self::mail_effect_tx_with_sender(
+        let remote = remote
+            .map(|fence| {
+                let project = fence.admit_recipients_tx(&tx, MAIL_SEND_METHOD, &request.to)?;
+                Ok::<_, Error>((fence, project))
+            })
+            .transpose()?;
+        let (value, mut events) = Self::mail_effect_tx_with_sender(
             &tx,
             (sender, service_sender, request.wake),
             &definition,
@@ -1964,6 +1971,17 @@ impl Store {
             now,
         )?;
         request.validate_response(&value)?;
+        if let Some((fence, project)) = remote {
+            let outcome = json!({"deliveries": value.deliveries.len()});
+            events.push(fence.audit_tx(
+                &tx,
+                now,
+                &request.id,
+                MAIL_SEND_METHOD,
+                &project,
+                outcome,
+            )?);
+        }
         if digest_exempt {
             retain_write_tx_allow_digest(
                 &tx,

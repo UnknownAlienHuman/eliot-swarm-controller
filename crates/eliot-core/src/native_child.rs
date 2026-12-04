@@ -26,6 +26,20 @@ pub struct NativeChildActivity {
     pub last_progress_at: Option<i64>,
 }
 
+impl NativeChildActivity {
+    pub fn needs_attention(&self, now: i64, suspicion_ms: i64) -> bool {
+        self.has_open_turn
+            && match self.state {
+                NativeChildActivityState::Lost => true,
+                NativeChildActivityState::Running => self
+                    .last_progress_at
+                    .and_then(|at| now.checked_sub(at))
+                    .is_some_and(|age| age >= suspicion_ms),
+                _ => false,
+            }
+    }
+}
+
 /// Observation stream families currently implemented for each supported native-child harness.
 pub fn native_child_families_for_harness(harness: &str) -> Option<&'static [&'static str]> {
     let families = crate::api::HarnessCapabilities::for_harness(harness)?.native_child_families;

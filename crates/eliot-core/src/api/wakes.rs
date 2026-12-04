@@ -146,6 +146,17 @@ pub struct AgentWakeRequest {
 }
 
 impl AgentWakeRequest {
+    pub fn validate_response(&self, response: &AgentWakeResponse) -> Result<()> {
+        response.validate()?;
+        if response.id != self.id {
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "agent wake acknowledgement names another operation",
+            ));
+        }
+        Ok(())
+    }
+
     pub fn validate(&self) -> Result<()> {
         if self.id.trim().is_empty()
             || self.id.len() > MAX_AGENT_WAKE_ID_BYTES

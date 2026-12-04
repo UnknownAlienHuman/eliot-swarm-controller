@@ -2066,7 +2066,7 @@ pub(crate) async fn plan_external_git(
         return Err(Error::new(ErrorCode::NotAllowed, message));
     }
     let (workspaces, _) = load_external_workspaces(stand_root)?;
-    require_task_workspace_custody_closed(&workspaces)?;
+    require_task_workspace_custody_closed(stand_root, &workspaces)?;
     if workspaces.is_empty() {
         return Ok(());
     }
@@ -2150,7 +2150,7 @@ async fn cleanup_stand_external_git_with_policy(
     require_merged: bool,
 ) -> Result<StandExternalCleanupReport> {
     let (task_workspaces, _) = load_external_workspaces(stand_root)?;
-    require_task_workspace_custody_closed(&task_workspaces)?;
+    require_task_workspace_custody_closed(stand_root, &task_workspaces)?;
     if let Some(pending) = registration.pending_write_guard.clone() {
         WorktreeWriteGuard::recover(Path::new(&pending.worktree_path), &pending.journal)?;
         registration.pending_write_guard = None;
@@ -2158,7 +2158,7 @@ async fn cleanup_stand_external_git_with_policy(
     }
     let unusable = unusable_worktree_records(registry, registry_file)?;
     let (workspaces, skipped_foreign_workspaces) = load_external_workspaces(stand_root)?;
-    require_task_workspace_custody_closed(&workspaces)?;
+    require_task_workspace_custody_closed(stand_root, &workspaces)?;
     let mut report = StandExternalCleanupReport {
         skipped_foreign_workspaces,
         ..StandExternalCleanupReport::default()
@@ -2773,17 +2773,136 @@ fn task_workspace_custody_closed(workspace: &StandWorkspaceRecord) -> bool {
         }
 }
 
-fn require_task_workspace_custody_closed(workspaces: &[StandWorkspaceRecord]) -> Result<()> {
-    if workspaces
-        .iter()
-        .any(|workspace| !task_workspace_custody_closed(workspace))
-    {
-        return Err(Error::new(
-            ErrorCode::StandCustodyUnsettled,
-            "stand has unsettled Task Workspace custody",
-        ));
+fn require_task_workspace_custody_closed(
+    stand_root: &Path,
+    workspaces: &[StandWorkspaceRecord],
+) -> Result<()> {
+    for workspace in workspaces {
+        if task_workspace_custody_closed(workspace) {
+            continue;
+        }
+        if offline_custody_process_free(workspace)? {
+            continue;
+        }
+        return Err(unsettled_custody_error(stand_root, workspace));
     }
     Ok(())
+}
+
+/// Offline settlement for teardown-only paths, which all run with the stand
+/// daemon proven dead. A terminal Attempt whose workspace reached a settled
+/// state with no pending cleanup and no live recorded process cannot be
+/// written anymore; the missing stop receipt alone must not retain the stand.
+fn offline_custody_process_free(workspace: &StandWorkspaceRecord) -> Result<bool> {
+    let Some(custody) = workspace.task_custody.as_ref() else {
+        return Ok(true);
+    };
+    if workspace.task_cleanup_pending
+        || !matches!(
+            workspace.task_attempt_status,
+            Some(eliot_core::AttemptStatus::Stopped | eliot_core::AttemptStatus::Parked)
+        )
+        || !matches!(
+            (custody.state.as_str(), custody.ready),
+            ("ready", true) | ("removed", _)
+        )
+    {
+        return Ok(false);
+    }
+    for identity in [&custody.workspace_process, &workspace.task_process_identity]
+        .into_iter()
+        .flatten()
+    {
+        match recorded_process_live(identity) {
+            Ok(false) => {}
+            // A live or unreadable process record keeps the fence; the error
+            // path below names it precisely.
+            Ok(true) | Err(_) => return Ok(false),
+        }
+    }
+    Ok(true)
+}
+
+fn recorded_process_live(identity: &eliot_core::ProcessIdentity) -> Result<bool> {
+    #[cfg(windows)]
+    {
+        eliot_client::platform::windows::recorded_process_alive(identity.pid, identity.start_time)
+    }
+    #[cfg(not(windows))]
+    {
+        eliot_client::platform::linux_process::recorded_process_alive(
+            identity.pid,
+            identity.start_time,
+        )
+    }
+}
+
+fn unsettled_custody_error(stand_root: &Path, workspace: &StandWorkspaceRecord) -> Error {
+    let mut reasons = Vec::new();
+    let mut live_pid = None;
+    if let Some(custody) = workspace.task_custody.as_ref() {
+        if workspace.task_cleanup_pending {
+            reasons.push("cleanup still pending".to_owned());
+        }
+        match workspace.task_attempt_status {
+            Some(eliot_core::AttemptStatus::Stopped | eliot_core::AttemptStatus::Parked) => {}
+            other => reasons.push(format!("attempt status {other:?} is not terminal")),
+        }
+        match (custody.state.as_str(), custody.ready) {
+            ("ready", true) | ("removed", _) => {}
+            (state, _) => reasons.push(format!("workspace state {state} is not settled")),
+        }
+        for identity in [&custody.workspace_process, &workspace.task_process_identity]
+            .into_iter()
+            .flatten()
+        {
+            match recorded_process_live(identity) {
+                Ok(true) => {
+                    live_pid = Some(identity.pid);
+                    reasons.push(format!("recorded process {} is still alive", identity.pid));
+                }
+                Ok(false) => {}
+                Err(error) => reasons.push(format!(
+                    "recorded process {} liveness unknown: {}",
+                    identity.pid, error.message
+                )),
+            }
+        }
+        if reasons.is_empty() {
+            reasons.push("stop receipt missing while a writer may still be recorded".to_owned());
+        }
+    }
+    let root = eliot_core::display_path(&stand_root.display().to_string());
+    let recovery = match live_pid {
+        Some(pid) => {
+            let kill = if cfg!(windows) {
+                format!("taskkill /PID {pid} /F")
+            } else {
+                format!("kill {pid}")
+            };
+            format!("stop that process with `{kill}`, then retry `swarm stand down \"{root}\"`")
+        }
+        None => format!(
+            "restart the stand daemon to reconcile Task custody, then retry `swarm stand down \"{root}\"`"
+        ),
+    };
+    let scope = workspace
+        .task_custody
+        .as_ref()
+        .map(|custody| {
+            format!(
+                "task {} attempt {}",
+                custody.scope.task, custody.scope.attempt_id
+            )
+        })
+        .unwrap_or_else(|| "unscoped workspace".to_owned());
+    Error::new(
+        ErrorCode::StandCustodyUnsettled,
+        format!(
+            "stand workspace custody unsettled for {scope}: {}. {recovery}.",
+            reasons.join("; ")
+        ),
+    )
 }
 
 fn unregistered_worktree() -> Error {
@@ -2878,7 +2997,7 @@ fn require_stand_cleanup_custody_closed(stand_root: &Path) -> Result<()> {
     }
     // Foreign workspace rows belong to the source Store. The stand never acts on them.
     let (workspaces, _) = load_stand_workspaces(stand_root, &store_path)?;
-    require_task_workspace_custody_closed(&workspaces)?;
+    require_task_workspace_custody_closed(stand_root, &workspaces)?;
     if workspaces
         .iter()
         .any(|entry| entry.preparation.phase == eliot_core::WorkspacePhase::Unknown)

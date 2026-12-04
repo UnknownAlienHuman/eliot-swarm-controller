@@ -385,6 +385,7 @@ pub(super) fn admit_send_member(
 ) -> Result<()> {
     provider_holds::require_model_unheld(tx, agent)?;
     let agent_num = parse_agent_id(&agent.id)?;
+    super::wakes::require_wake_send_scope(tx, &request.id, principal, agent_num, agent.generation)?;
     if agent.archived {
         return Err(Error::new(
             ErrorCode::BadState,
@@ -523,6 +524,7 @@ pub(super) fn admit_stop_member(
         ),
         json!({"command_id": request.id, "verb": "stop"}),
     )?);
+    super::wakes::cancel_unsubmitted_wakes_on_stop(tx, agent_num, agent.generation, now)?;
     Ok(())
 }
 

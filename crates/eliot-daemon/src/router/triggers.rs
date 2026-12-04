@@ -128,11 +128,25 @@ impl Router {
                 return Ok(());
             }
             let events = store.read_events(checkpoint.cursor, EVENT_PAGE, Some(bounds.hi))?;
+            if events.is_empty() {
+                // A fully compacted tail is proven-removed duplicates, not lost
+                // history: wait for new events without holding the revision.
+                if store.event_compaction_covers(checkpoint.cursor, bounds.hi)? {
+                    return Ok(());
+                }
+                return store.hold_trigger_event_gap(checkpoint, now_ms());
+            }
             let mut through = checkpoint.cursor;
             let mut matched = false;
             for event in &events {
                 if through.checked_add(1) != Some(event.seq) {
-                    break;
+                    // Skip a proven compaction hole; any unproven gap still holds.
+                    let Some(gap_end) = event.seq.checked_sub(1) else {
+                        break;
+                    };
+                    if !store.event_compaction_covers(through, gap_end)? {
+                        break;
+                    }
                 }
                 through = event.seq;
                 if event_matches(subscription, event) {

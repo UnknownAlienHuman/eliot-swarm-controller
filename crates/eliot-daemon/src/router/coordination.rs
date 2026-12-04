@@ -116,7 +116,7 @@ impl Router {
         params: RpcParams<'_, MailSendRequest>,
         principal: &Principal,
     ) -> Result<RpcReply<MailSendResponse>> {
-        let _request = params.decode_with(|raw| {
+        let request = params.decode_with(|raw| {
             decode_coordination_request(
                 raw,
                 &self.inner.secrets,
@@ -124,9 +124,23 @@ impl Router {
                 MailSendRequest::validate,
             )
         })?;
-        let response = self
-            .mail_send_from(params.as_value(), &principal_name(principal))
-            .await?;
+        let response = match principal {
+            // A remote manager's mail is Owner mail inside its Grant fence;
+            // the Store checks every recipient's Project.
+            Principal::RemoteAccess(..) => {
+                let change = {
+                    let mut store = self.inner.store.lock().await;
+                    super::auth::store_as(&mut store, principal, |store, name| {
+                        self.mail_send_locked(store, name, &request, false)
+                    })?
+                };
+                self.mail_send_finish(&request, change).await?
+            }
+            _ => {
+                self.mail_send_from(params.as_value(), &principal_name(principal))
+                    .await?
+            }
+        };
         RpcReply::encode(response)
             .map_err(|_| Error::new(ErrorCode::Internal, "mail delivery could not be encoded"))
     }
@@ -207,7 +221,11 @@ impl Router {
                 MailInboxRequest::validate,
             )
         })?;
-        let name = principal_name(principal);
+        // A remote manager reads a granted Agent's mailbox as the Owner.
+        let name = match principal {
+            Principal::RemoteAccess(..) => "owner".to_owned(),
+            _ => principal_name(principal),
+        };
         // An Agent reads its own mailbox (it may omit `agent`); the owner
         // names it. The long-poll wakes on bodyless deliveries to it and the
         // page itself applies the `thread`/`reply_to` selection.
