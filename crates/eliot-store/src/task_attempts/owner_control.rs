@@ -49,7 +49,7 @@ impl Store {
     ) -> Result<Change<TaskControlResponse>> {
         request.validate()?;
         let admission =
-            owner_admission(principal, &request.id, "task.stop", request, secrets, now)?;
+            self.owner_admission(principal, &request.id, "task.stop", request, secrets, now)?;
         self.apply_owner_task_control(admission, |tx| stop_tx(tx, request, now))
     }
 
@@ -62,7 +62,7 @@ impl Store {
     ) -> Result<Change<TaskControlResponse>> {
         request.validate()?;
         let admission =
-            owner_admission(principal, &request.id, "task.resume", request, secrets, now)?;
+            self.owner_admission(principal, &request.id, "task.resume", request, secrets, now)?;
         self.apply_owner_task_control(admission, |tx| resume_tx(tx, request, now))
     }
 
@@ -80,23 +80,24 @@ impl Store {
         }
         self.task_write(|tx| admission.commit_with(tx, |tx, _| apply(tx)))
     }
-}
 
-fn owner_admission<'a>(
-    principal: &'a str,
-    id: &'a str,
-    method: &'static str,
-    request: &impl serde::Serialize,
-    secrets: &'a core::SecretPolicy,
-    now: i64,
-) -> Result<TaskAdmission<'a>> {
-    if principal != "owner" {
-        return Err(Error::new(
-            ErrorCode::NotAllowed,
-            "Only the Owner can pause or resume a Task",
-        ));
+    fn owner_admission<'a>(
+        &self,
+        principal: &'a str,
+        id: &'a str,
+        method: &'static str,
+        request: &impl serde::Serialize,
+        secrets: &'a core::SecretPolicy,
+        now: i64,
+    ) -> Result<TaskAdmission<'a>> {
+        if principal != "owner" {
+            return Err(Error::new(
+                ErrorCode::NotAllowed,
+                "Only the Owner can pause or resume a Task",
+            ));
+        }
+        self.task_admission(principal, id, method, request, secrets, now)
     }
-    TaskAdmission::prepare(principal, id, method, request, secrets, now)
 }
 
 fn current_control_state(tx: &Transaction<'_>, task: &str, rev: i64) -> Result<TaskExecutionState> {

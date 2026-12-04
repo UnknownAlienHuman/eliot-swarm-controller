@@ -536,8 +536,15 @@ fn run_tool_definition() -> Tool {
         }))
         .unwrap_or_default(),
     );
-    Tool::new(RUN_TOOL, RUN_DESCRIPTION, schema)
-        .with_annotations(ToolAnnotations::new().read_only(false).open_world(false))
+    // One tool reaches task.cancel and task.stop, so it is destructive. An
+    // omitted mutation id mints a fresh one, so it is not idempotent.
+    Tool::new(RUN_TOOL, RUN_DESCRIPTION, schema).with_annotations(
+        ToolAnnotations::new()
+            .read_only(false)
+            .destructive(true)
+            .idempotent(false)
+            .open_world(false),
+    )
 }
 
 fn verified_remote(

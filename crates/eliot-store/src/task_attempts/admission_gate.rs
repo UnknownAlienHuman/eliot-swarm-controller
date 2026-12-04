@@ -3,10 +3,9 @@
 use super::runtime::decode_runtime_json;
 use super::*;
 use crate::tasks::{
-    TASK_GATE_DECIDE, TaskAdmission, TaskAdmissionOutcome, admission_response,
-    dependency_task_gate_on, open_task_gate_on, require_open_task_gate,
-    set_executor_replacement_authority_tx, set_task_gate_wait_tx, stale_task_gate, task_gate_event,
-    task_gate_policy_revision,
+    TASK_GATE_DECIDE, TaskAdmissionOutcome, admission_response, dependency_task_gate_on,
+    open_task_gate_on, require_open_task_gate, set_executor_replacement_authority_tx,
+    set_task_gate_wait_tx, stale_task_gate, task_gate_event, task_gate_policy_revision,
 };
 use eliot_core::api::{
     HarnessCapabilities, RouteDefinition, TaskGateDecisionRequest, TaskGateGetRequest,
@@ -42,7 +41,10 @@ impl Store {
                 "Gate decisions require Owner authority",
             ));
         }
-        let admission = TaskAdmission::prepare(
+        // A remote manager decides review, analysis and dependency Gates.
+        // Claim binds an Owner route; merge publishes main; cleanup deletes.
+        let remote = self.remote_fence().is_some();
+        let admission = self.task_admission(
             principal,
             &request.id,
             TASK_GATE_DECIDE,
@@ -60,14 +62,22 @@ impl Store {
         self.task_write(|tx| {
             admission.commit_with(tx, |tx, _| {
                 let mut events = Vec::new();
-                let cleanup = Self::decide_cleanup_task_gate_tx(tx, request, now)?;
+                let cleanup = !remote && Self::decide_cleanup_task_gate_tx(tx, request, now)?;
                 if !cleanup
                     && !decide_verdict_gate_tx(tx, request, now, &mut events)?
                     && !decide_dependency_gate_tx(tx, request, now)?
-                    && !Self::decide_claim_task_gate_tx(tx, request, now, &mut events)?
-                    && !Self::decide_merge_task_gate_tx(tx, request, now)?
+                    && (remote
+                        || !Self::decide_claim_task_gate_tx(tx, request, now, &mut events)?
+                            && !Self::decide_merge_task_gate_tx(tx, request, now)?)
                 {
-                    return Err(stale_task_gate());
+                    return Err(if remote {
+                        Error::new(
+                            ErrorCode::NotAllowed,
+                            "A remote manager decides only current review, analysis and dependency Gates",
+                        )
+                    } else {
+                        stale_task_gate()
+                    });
                 }
                 let response = gate_decision_response(tx, request)?;
                 Ok(TaskAdmissionOutcome {
