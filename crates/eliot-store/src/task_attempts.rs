@@ -3550,6 +3550,14 @@ mod workspaces {
             workspace_predecessor(&self.connection, &intent)
         }
 
+        pub fn task_integration_rework(
+            &self,
+            scope: &CommandScope,
+        ) -> Result<Option<TaskIntegrationRework>> {
+            self.ensure_committed_reads()?;
+            task_integration_rework_on(&self.connection, scope)
+        }
+
         pub fn reserve_task_workspace(
             &mut self,
             scope: &CommandScope,
@@ -3577,7 +3585,17 @@ mod workspaces {
             }
             let predecessor = workspace_predecessor(tx, &intent)?;
             match (predecessor.as_ref(), handoff) {
-                (None, None) => {}
+                (None, None) => {
+                    if intent.attempt.role == AttemptRole::Executor
+                        && let Some(rework) = task_integration_rework_on(tx, scope)?
+                        && (input.base_oid != rework.rejected_commit
+                            || core::workspace_path_key(&input.repo_common_dir)
+                                != core::workspace_path_key(&rework.common_dir))
+                    {
+                        return Err(Error::new(ErrorCode::SourceIntegrity,
+                            "Task Workspace must retain the rejected Candidate"));
+                    }
+                }
                 (Some(source), Some(handoff))
                     if source.scope == handoff.source
                         && source.attempt.authorized_rev == handoff.source_revision
@@ -4010,6 +4028,78 @@ pub(crate) struct StoredTaskWorkspace {
     pub(crate) preparation: WorkspacePreparationInput,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) handoff: Option<TaskWorkspaceHandoff>,
+}
+
+/// The rejected Candidate and the main commit its next executor must integrate.
+pub struct TaskIntegrationRework {
+    pub rejected_commit: String,
+    pub required_base: String,
+    pub(crate) original_base: String,
+    pub(crate) common_dir: String,
+}
+
+pub(super) fn task_integration_rework_on(
+    conn: &Connection,
+    scope: &CommandScope,
+) -> Result<Option<TaskIntegrationRework>> {
+    scope.validate()?;
+    let row: Option<(i64, String, String, String, String, bool)> = db!(conn
+        .query_row(
+            "SELECT s.gen, s.common_dir, s.observed_oid, json_extract(s.input,'$.base'),
+                    json_extract(s.input,'$.commit'),
+                    COALESCE(json_extract(s.input,'$.author.task')=s.task_id
+                        AND json_extract(s.input,'$.author.rev')=s.rev
+                        AND json_extract(s.input,'$.author.gen')=s.gen, 0)
+             FROM integration_steps s JOIN tasks t ON t.id=s.task_id AND t.rev=s.rev
+             JOIN task_attempts a ON a.task_id=t.id AND a.gen=t.gen AND a.authorized_rev=t.rev
+             WHERE s.task_id=?1 AND s.rev=?2 AND s.gen<?3 AND t.gen=?3
+               AND a.attempt_id=?4 AND a.role='executor'
+               AND s.kind='merge_test' AND s.state='failed' AND s.outcome='rejected'
+               AND s.observed_oid IS NOT NULL
+             ORDER BY s.gen DESC, s.updated_at DESC, s.id DESC LIMIT 1",
+            params![scope.task, scope.rev, scope.r#gen, scope.attempt_id],
+            |row| Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+                row.get(5)?
+            )),
+        )
+        .optional());
+    let Some((
+        generation,
+        common_dir,
+        required_base,
+        original_base,
+        rejected_commit,
+        matches_scope,
+    )) = row
+    else {
+        return Ok(None);
+    };
+    if analysis::restart_clean_applied_on(conn, scope, generation)? {
+        return Ok(None);
+    }
+    if !matches_scope
+        || [&original_base, &rejected_commit, &required_base]
+            .into_iter()
+            .any(|oid| !core::api::is_git_oid(oid) || oid.len() != required_base.len())
+    {
+        return Err(Error::new(
+            ErrorCode::SourceIntegrity,
+            "Rejected merge test is missing its exact Candidate and main OIDs",
+        ));
+    }
+    Ok(
+        (original_base != required_base).then_some(TaskIntegrationRework {
+            rejected_commit,
+            original_base,
+            required_base,
+            common_dir,
+        }),
+    )
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

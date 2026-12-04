@@ -3,12 +3,13 @@ mod cleanup;
 use super::*;
 use crate::git_actions::task_publication;
 use eliot_core::{CommandScope, ProcessIdentity, api::ProjectRegistrationView};
-use eliot_store::{TaskWorkspaceCustody, TaskWorkspaceHandoff};
+use eliot_store::{TaskIntegrationRework, TaskWorkspaceCustody, TaskWorkspaceHandoff};
 
 pub(crate) struct TaskWorkspaceResult {
     pub commit: String,
     pub tree: String,
     pub paths: Vec<String>,
+    pub rework_complete: bool,
 }
 
 impl WorkspaceManager {
@@ -18,6 +19,7 @@ impl WorkspaceManager {
         role: eliot_core::AttemptRole,
         input: &WorkspacePreparationInput,
         require_clean: bool,
+        rework: Option<&TaskIntegrationRework>,
     ) -> Result<TaskWorkspaceResult> {
         use crate::git_monitor::GitProbe;
 
@@ -68,13 +70,48 @@ impl WorkspaceManager {
                 "Task result tree could not be resolved",
             ));
         }
-        let paths = git
-            .scope_committed(&state.root, &input.base_oid, &commit)
-            .await?;
+        let rework_complete = if let Some(rework) = rework {
+            if input.base_oid != rework.required_base {
+                return Err(problem(
+                    ErrorCode::IdentityChanged,
+                    "Task result comparison base differs from the rejected merge test",
+                ));
+            }
+            if commit == rework.rejected_commit {
+                false
+            } else {
+                let ancestry = git
+                    .workspace_command(
+                        &state.root,
+                        &["merge-base", "--is-ancestor", &input.base_oid, &commit],
+                        Instant::now() + CLEANUP_TIME,
+                    )
+                    .await?;
+                match ancestry.code {
+                    0 => true,
+                    1 => false,
+                    _ => {
+                        return Err(problem(
+                            ErrorCode::Unavailable,
+                            "Git could not verify that the Task includes the required publication base",
+                        ));
+                    }
+                }
+            }
+        } else {
+            true
+        };
+        let paths = if rework_complete {
+            git.scope_committed(&state.root, &input.base_oid, &commit)
+                .await?
+        } else {
+            Vec::new()
+        };
         Ok(TaskWorkspaceResult {
             commit,
             tree: tree_oid.to_owned(),
             paths,
+            rework_complete,
         })
     }
 
@@ -158,16 +195,29 @@ impl WorkspaceManager {
             } else {
                 None
             };
+            // A retired predecessor's worktree may be gone. Its rejected
+            // integration Candidate is still a committed, scoped seed.
+            let rejected = if handoff.is_none() && role == eliot_core::AttemptRole::Executor {
+                self.inner
+                    .store
+                    .lock()
+                    .await
+                    .task_integration_rework(scope)?
+            } else {
+                None
+            };
+            let seed = handoff
+                .as_ref()
+                .map(|handoff| handoff.tip.as_str())
+                .or_else(|| {
+                    rejected
+                        .as_ref()
+                        .map(|rework| rework.rejected_commit.as_str())
+                });
             let frozen = self
-                .freeze_task_workspace(
-                    &git,
-                    scope,
-                    role,
-                    registration,
-                    handoff.as_ref().map(|handoff| handoff.tip.as_str()),
-                )
+                .freeze_task_workspace(&git, scope, role, registration, seed)
                 .await?;
-            let base_oid = if handoff.is_some() {
+            let base_oid = if seed.is_some() {
                 frozen.base_oid
             } else {
                 let (task, _) = self.inner.store.lock().await.task_definition(&scope.task)?;
