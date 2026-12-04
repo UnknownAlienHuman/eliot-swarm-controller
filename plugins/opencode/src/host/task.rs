@@ -365,12 +365,12 @@ impl TaskSession {
         }
     }
 
-    pub(super) fn runtime_start_readback(&self, initialized: Option<&Initialized>) -> Value {
+    pub(super) fn runtime_start_readback(&self, initialized: &Initialized) -> Value {
         json!({
             "native_scope": self.native.native_scope,
             "native_ref": self.native.native_ref,
-            "instance_dir": initialized.map(|instance| &instance.instance_dir),
-            "manifest": opencode_manifest(),
+            "instance_dir": initialized.instance_dir,
+            "manifest": opencode_manifest().with_protocol(initialized.protocol),
         })
     }
 

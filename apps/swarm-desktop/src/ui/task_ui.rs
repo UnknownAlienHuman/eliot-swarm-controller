@@ -2,10 +2,12 @@
 
 use super::*;
 use eliot_core::{
-    AcceptedRouteBinding, AttemptRole, AttemptStatus, NativeWorkEvidence,
+    AcceptedRouteBinding, AttemptRole, AttemptStatus, ErrorCode, NativeWorkEvidence,
     api::{
         OwnerAction, OwnerDecideRequest, OwnerInboxItemRef, TaskGateState, TaskGateSubject,
-        TaskGateView, TaskGetResponse, TaskStatus, TaskStopStatus,
+        TaskGateView, TaskGetResponse, TaskInterruptRequest, TaskStatus, TaskSteerRequest,
+        TaskStopStatus, TaskTurnAction, TaskTurnControlGetRequest, TaskTurnControlReceipt,
+        TaskTurnControlState,
     },
 };
 
@@ -18,6 +20,44 @@ pub(super) enum TaskMsg {
     Input(String),
     Apply,
     CloseDecision,
+    TurnText(String, String),
+    ControlTurn(TurnTarget, TaskTurnAction),
+    RetryTurnControl(String, String),
+    ReadTurnReceipt,
+    TurnReceipt(
+        String,
+        String,
+        bool,
+        Box<MutationResult<TaskTurnControlReceipt>>,
+    ),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct TurnTarget {
+    task: String,
+    rev: i64,
+    generation: i64,
+    attempt: String,
+}
+
+struct TurnOperation {
+    id: String,
+    target: TurnTarget,
+    action: TaskTurnAction,
+    busy: bool,
+    awaiting_receipt: bool,
+    receipt: Option<TaskTurnControlReceipt>,
+    error: Option<String>,
+}
+
+impl TurnOperation {
+    fn blocks_control(&self) -> bool {
+        self.busy || self.awaiting_receipt
+    }
+
+    fn can_retry(&self) -> bool {
+        !self.busy && self.awaiting_receipt && self.receipt.is_none()
+    }
 }
 
 struct TaskDraft {
@@ -36,6 +76,27 @@ pub(super) struct TaskState {
     error: Option<String>,
     draft: Option<TaskDraft>,
     pub(super) decision_open: bool,
+    turn_text: String,
+    turn_operations: HashMap<String, TurnOperation>,
+}
+
+impl TaskState {
+    fn turn_target(&self) -> Option<TurnTarget> {
+        let snapshot = self.snapshot.as_ref()?;
+        let task = &snapshot.task;
+        let attempt = snapshot.attempt.as_ref()?;
+        (attempt.status == AttemptStatus::Running
+            && attempt.authorized_rev == task.rev
+            && attempt
+                .role
+                .matches_task(task.status, task.held_reason.as_deref()))
+        .then(|| TurnTarget {
+            task: task.task_id.clone(),
+            rev: task.rev,
+            generation: attempt.r#gen,
+            attempt: attempt.id.clone(),
+        })
+    }
 }
 
 impl DesktopApp {
@@ -61,6 +122,7 @@ impl DesktopApp {
             self.task = TaskState {
                 id,
                 seq: self.task.seq,
+                turn_operations: std::mem::take(&mut self.task.turn_operations),
                 ..TaskState::default()
             };
         }
@@ -91,6 +153,14 @@ impl DesktopApp {
             TaskMsg::Refresh => {
                 self.read_task_detail(context);
                 self.read_pending_decisions(context);
+                if self
+                    .task
+                    .turn_operations
+                    .get(&self.task.id)
+                    .is_some_and(|op| op.awaiting_receipt)
+                {
+                    self.read_task_turn_receipt(context);
+                }
             }
             TaskMsg::Choose(item, action) => {
                 if !self.task_has_choice(&item, &action)
@@ -155,6 +225,90 @@ impl DesktopApp {
                 self.submit_task_choice(item, choice, args, context);
             }
             TaskMsg::CloseDecision => self.task.decision_open = false,
+            TaskMsg::TurnText(id, text) => {
+                if id == self.task.id {
+                    self.task.turn_text = text;
+                }
+            }
+            TaskMsg::ControlTurn(target, action) => self.control_task_turn(target, action, context),
+            TaskMsg::RetryTurnControl(task, id) => {
+                if task == self.task.id
+                    && let Some(operation) = self.task.turn_operations.get(&task)
+                    && operation.id == id
+                    && operation.can_retry()
+                    && let Ok(data_dir) = self.data_dir.clone()
+                {
+                    self.send_task_turn_control(data_dir, &task, context);
+                }
+            }
+            TaskMsg::ReadTurnReceipt => self.read_task_turn_receipt(context),
+            TaskMsg::TurnReceipt(task, id, readback, result) => {
+                let Some(operation) = self
+                    .task
+                    .turn_operations
+                    .get_mut(&task)
+                    .filter(|op| op.id == id)
+                else {
+                    return;
+                };
+                operation.busy = false;
+                match *result {
+                    Ok(receipt) => {
+                        if task == self.task.id
+                            && let TaskTurnAction::Steer { text } = &operation.action
+                            && *text == self.task.turn_text
+                            && matches!(
+                                receipt.state,
+                                TaskTurnControlState::Applied | TaskTurnControlState::Queued
+                            )
+                        {
+                            self.task.turn_text.clear();
+                        }
+                        operation.awaiting_receipt = matches!(
+                            receipt.state,
+                            TaskTurnControlState::Unknown | TaskTurnControlState::Queued
+                        );
+                        operation.receipt = Some(receipt);
+                        operation.error = None;
+                    }
+                    Err(error) => {
+                        if !readback && operation.awaiting_receipt {
+                            // Store replay precedes the age check. An expired
+                            // same-ID retry cannot admit a new operation.
+                            operation.awaiting_receipt = error.code != ErrorCode::IdExpired;
+                        } else if !readback {
+                            operation.awaiting_receipt = error.failure_where.as_deref()
+                                != Some("client.rpc.before_send")
+                                && !matches!(
+                                    error.code,
+                                    ErrorCode::Invalid
+                                        | ErrorCode::NotAllowed
+                                        | ErrorCode::Unsupported
+                                        | ErrorCode::SecretInPayload
+                                        | ErrorCode::FrameTooLarge
+                                        | ErrorCode::IdConflict
+                                        | ErrorCode::IdExpired
+                                        | ErrorCode::StaleRevision
+                                        | ErrorCode::StaleGeneration
+                                        | ErrorCode::StaleTurn
+                                );
+                        }
+                        operation.error = Some(
+                            if readback
+                                && operation.awaiting_receipt
+                                && error.code == ErrorCode::NotFound
+                            {
+                                "No receipt yet. You can retry the original operation.".into()
+                            } else {
+                                error.user_message()
+                            },
+                        );
+                    }
+                }
+                if !readback && task == self.task.id && self.main == Main::Task {
+                    self.read_task_detail(context);
+                }
+            }
 
             TaskMsg::Loaded(seq, result) if seq == self.task.seq => {
                 self.task.reading = false;
@@ -169,6 +323,125 @@ impl DesktopApp {
             }
             TaskMsg::Loaded(..) => {}
         }
+    }
+
+    fn control_task_turn(
+        &mut self,
+        target: TurnTarget,
+        action: TaskTurnAction,
+        context: &ComponentContext<Self>,
+    ) {
+        if self.task.reading
+            || self.task.error.is_some()
+            || self.task.turn_target().as_ref() != Some(&target)
+            || self
+                .task
+                .turn_operations
+                .get(&target.task)
+                .is_some_and(TurnOperation::blocks_control)
+        {
+            return;
+        }
+        let Ok(data_dir) = self.data_dir.clone() else {
+            return;
+        };
+        let task_id = target.task.clone();
+        self.task.turn_operations.insert(
+            task_id.clone(),
+            TurnOperation {
+                id: client::new_mutation_id(),
+                target,
+                action,
+                busy: false,
+                awaiting_receipt: false,
+                receipt: None,
+                error: None,
+            },
+        );
+        self.send_task_turn_control(data_dir, &task_id, context);
+    }
+
+    fn send_task_turn_control(
+        &mut self,
+        data_dir: std::path::PathBuf,
+        task_id: &str,
+        context: &ComponentContext<Self>,
+    ) {
+        let Some(operation) = self.task.turn_operations.get_mut(task_id) else {
+            return;
+        };
+        operation.busy = true;
+        let id = operation.id.clone();
+        let target = operation.target.clone();
+        let action = operation.action.clone();
+        let _task = context.spawn_background(move |_| {
+            let result = client::block_on(async {
+                match action {
+                    TaskTurnAction::Steer { text } => {
+                        client::call(
+                            &data_dir,
+                            &TaskSteerRequest {
+                                id: id.clone(),
+                                task_id: target.task.clone(),
+                                expected_rev: target.rev,
+                                r#gen: target.generation,
+                                attempt_id: target.attempt,
+                                text,
+                            },
+                        )
+                        .await
+                    }
+                    TaskTurnAction::Interrupt => {
+                        client::call(
+                            &data_dir,
+                            &TaskInterruptRequest {
+                                id: id.clone(),
+                                task_id: target.task.clone(),
+                                expected_rev: target.rev,
+                                r#gen: target.generation,
+                                attempt_id: target.attempt,
+                            },
+                        )
+                        .await
+                    }
+                }
+            });
+            Message::Shell(ShellMsg::Task(TaskMsg::TurnReceipt(
+                target.task,
+                id,
+                false,
+                Box::new(result),
+            )))
+        });
+    }
+
+    fn read_task_turn_receipt(&mut self, context: &ComponentContext<Self>) {
+        let Ok(data_dir) = self.data_dir.clone() else {
+            return;
+        };
+        let task_id = self.task.id.clone();
+        let Some(operation) = self
+            .task
+            .turn_operations
+            .get_mut(&task_id)
+            .filter(|op| !op.busy)
+        else {
+            return;
+        };
+        let request = TaskTurnControlGetRequest {
+            task_id,
+            op_id: operation.id.clone(),
+        };
+        operation.busy = true;
+        let _task = context.spawn_background(move |_| {
+            let result = client::block_on(client::call(&data_dir, &request));
+            Message::Shell(ShellMsg::Task(TaskMsg::TurnReceipt(
+                request.task_id,
+                request.op_id,
+                true,
+                Box::new(result),
+            )))
+        });
     }
 
     fn task_has_choice(&self, item: &OwnerInboxItemRef, action: &OwnerAction) -> bool {
@@ -311,6 +584,9 @@ impl DesktopApp {
                 page_ui::read_failed(error, "Retry", !state.reading, refresh),
             ));
         }
+        if let Some(turn_controls) = self.task_turn_view(context) {
+            items.push(KeyedView::new("turn-controls", turn_controls));
+        }
         if let Some(snapshot) = &state.snapshot {
             if let Some(enabled) = self.pending_task_read_enabled(&state.id) {
                 items.push(KeyedView::new(
@@ -371,6 +647,117 @@ impl DesktopApp {
             items.push(KeyedView::new("loading", page_ui::quiet("Reading Task…")));
         }
         page_ui::page("Task detail", tokens::page::WIDTH, items)
+    }
+
+    fn task_turn_view(&self, context: &mut ViewContext<Self>) -> Option<View> {
+        let state = &self.task;
+        let operation = state.turn_operations.get(&state.id);
+        let mut rows = Vec::new();
+        if let Some(target) = state.turn_target() {
+            let enabled = !state.reading
+                && state.error.is_none()
+                && !operation.is_some_and(TurnOperation::blocks_control);
+            let task_id = state.id.clone();
+            rows.push(KeyedView::new(
+                "steer-text",
+                controls::field()
+                    .header(controls::secondary("Steer Task turn"))
+                    .automation_name("Steer Task turn")
+                    .is_enabled(enabled)
+                    .text(state.turn_text.clone())
+                    .on_text_changed(crate::views::text_edits(context.callback(move |text| {
+                        Message::Shell(ShellMsg::Task(TaskMsg::TurnText(task_id.clone(), text)))
+                    }))),
+            ));
+            rows.push(KeyedView::new(
+                "steer",
+                controls::outlined()
+                    .is_enabled(
+                        enabled
+                            && !state.turn_text.trim().is_empty()
+                            && state.turn_text.len() <= eliot_core::limits::MAX_TEXT_BYTES,
+                    )
+                    .on_click(context.message(Message::Shell(ShellMsg::Task(
+                        TaskMsg::ControlTurn(
+                            target.clone(),
+                            TaskTurnAction::Steer {
+                                text: state.turn_text.clone(),
+                            },
+                        ),
+                    ))))
+                    .content(controls::label("Steer turn")),
+            ));
+            rows.push(KeyedView::new(
+                "interrupt",
+                controls::outlined()
+                    .is_enabled(enabled)
+                    .on_click(context.message(Message::Shell(ShellMsg::Task(
+                        TaskMsg::ControlTurn(target, TaskTurnAction::Interrupt),
+                    ))))
+                    .content(controls::label("Interrupt turn")),
+            ));
+        }
+        if let Some(operation) = operation {
+            let status = match &operation.receipt {
+                Some(receipt) => match receipt.state {
+                    TaskTurnControlState::Applied => "Applied",
+                    TaskTurnControlState::Queued => "Queued for an eligible turn",
+                    TaskTurnControlState::Refused => "Refused",
+                    TaskTurnControlState::Unsupported => "Unsupported by the current harness",
+                    TaskTurnControlState::Unknown => "Outcome unknown",
+                },
+                None if operation.busy => "Waiting for receipt",
+                None if operation.awaiting_receipt => "Outcome unknown",
+                None => "Refused",
+            };
+            let label = if matches!(operation.action, TaskTurnAction::Steer { .. }) {
+                "Steer"
+            } else {
+                "Interrupt"
+            };
+            rows.push(kv(
+                "operation",
+                "Turn control",
+                &format!("{label} · {status}"),
+            ));
+            rows.push(kv("control-id", "Operation ID", &operation.id));
+            if let Some(receipt) = &operation.receipt {
+                rows.push(kv("turn-id", "Native turn ID", &receipt.turn_id));
+                if let Some(outcome) = receipt.terminal_outcome {
+                    rows.push(kv(
+                        "turn-outcome",
+                        "Turn outcome",
+                        &eliot_core::reason_words(outcome.as_str()),
+                    ));
+                }
+            }
+            if let Some(error) = &operation.error {
+                rows.push(KeyedView::new("receipt-error", wrapped(error)));
+            }
+            if operation.can_retry() {
+                rows.push(KeyedView::new(
+                    "retry-turn-control",
+                    controls::outlined()
+                        .on_click(context.message(Message::Shell(ShellMsg::Task(
+                            TaskMsg::RetryTurnControl(state.id.clone(), operation.id.clone()),
+                        ))))
+                        .content(controls::label("Retry original operation")),
+                ));
+            }
+            if operation.awaiting_receipt || operation.receipt.is_some() {
+                rows.push(KeyedView::new(
+                    "read-receipt",
+                    controls::outlined()
+                        .is_enabled(!operation.busy)
+                        .on_click(
+                            context
+                                .message(Message::Shell(ShellMsg::Task(TaskMsg::ReadTurnReceipt))),
+                        )
+                        .content(controls::label("Read turn receipt")),
+                ));
+            }
+        }
+        (!rows.is_empty()).then(|| page_ui::panel(tokens::spacing::SM, rows))
     }
 }
 

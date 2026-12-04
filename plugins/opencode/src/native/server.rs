@@ -573,7 +573,7 @@ impl OwnedServer {
                 context,
                 &login_database,
                 retained,
-                super::login::has_environment_references(launch.frozen_pass_env.as_ref()),
+                launch.frozen_pass_env.as_ref(),
                 envelope,
             )
             .await
@@ -673,7 +673,7 @@ impl OwnedServer {
             // same Job owns retirement after a failed start.
             .kill_on_drop(false);
         #[cfg(windows)]
-        eliot_plugin::native_cli::detach_from_console(&mut command);
+        eliot_plugin::native_cli::hide_console(&mut command);
         #[cfg(windows)]
         let runtime_child = eliot_plugin::native_transport::spawn_runtime_child(&mut command);
         #[cfg(not(windows))]
@@ -914,6 +914,8 @@ impl OwnedServer {
             reason = "This launches OpenCode's retained native server session."
         )]
         let mut command = Command::new(&launch.program);
+        #[cfg(windows)]
+        eliot_plugin::native_cli::hide_console(&mut command);
         apply_environment(&mut command, &launch.environment, false);
         apply_store_roots(&mut command, &config_root, &data_dir, database);
         command

@@ -224,10 +224,12 @@ pub(crate) fn is_reportable(item: &OwnerInboxItem, now: i64, confirmed: &StuckSt
         // The startup probe-recovery attempt already establishes the wait for
         // a fenced unknown artifact; a second sample would delay the alert.
         || item.reason == super::owner_inbox::PROBE_RECOVERY_NEEDS_OWNER
+        || item.reason == super::owner_inbox::RESTART_CAPACITY_NEEDS_OWNER
         // Capacity has already been checked by the journal that fenced the source.
         || item.reason == super::coordination::RUNTIME_JOURNAL_WAIT_REASON
-        // Committed incidents and disk holds already establish the wait.
+        // Committed incidents, handoff waits and disk holds establish the wait.
         || ((super::coordination::is_daemon_incident_subject(&item.subject)
+            || item.subject.starts_with("handoff:agent:")
             || item.subject.starts_with("disk-reserve:"))
             && item.envelope.is_some())
         || confirmed.get(&item.subject).is_some_and(|state| {
@@ -470,6 +472,7 @@ impl Store {
                         // startup recovery attempt; a second liveness sample only
                         // duplicates the daemon log line.
                         && item.reason != super::owner_inbox::PROBE_RECOVERY_NEEDS_OWNER
+                        && item.reason != super::owner_inbox::RESTART_CAPACITY_NEEDS_OWNER
                         && item.reason != super::coordination::RUNTIME_JOURNAL_WAIT_REASON
                 })
                 .map(|item| {

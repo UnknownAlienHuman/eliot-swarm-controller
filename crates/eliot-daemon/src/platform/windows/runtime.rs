@@ -319,7 +319,7 @@ where
     let driver = serve_attachments(server, &endpoint, &bootstrap, &hello, &request, &connection);
     let adapter = eliot_plugin::native_transport::with_runtime_spawner(
         Box::new(move |command| {
-            crate::platform::custody::spawn_windows_job_child(command, &job, true, |_| Ok(()))
+            crate::platform::custody::spawn_windows_job_child(command, &job, |_| Ok(()))
                 .map_err(crate::platform::custody::AgentSpawnError::into_error)
         }),
         run(hello.binding.clone(), receive, watch),
@@ -337,9 +337,8 @@ pub(crate) fn is_retained_runtime(identity: &ProcessIdentity) -> bool {
         || identity.host_boot_id.starts_with("windows-wmi-last-boot:")
 }
 
-/// A live PID with different birth evidence is an ambiguity, not exit proof.
-/// A missing PID or a signalled handle to the same birth proves root exit
-/// without relying on the boot timestamp, which can change on a clock step.
+/// A missing PID, a reused PID, or a signalled handle to the same birth proves
+/// root exit. Callers must also verify the Runtime-owned Job for family exit.
 pub(crate) fn retained_root_alive(identity: &ProcessIdentity) -> Result<bool> {
     use eliot_client::platform::windows::{
         filetime_ticks, observed_process_state, open_observed_process,
@@ -351,10 +350,7 @@ pub(crate) fn retained_root_alive(identity: &ProcessIdentity) -> Result<bool> {
         Err(error) => return Err(error),
     };
     if filetime_ticks(birth) != identity.start_time {
-        return Err(custody_error(
-            ErrorCode::ProcessIdentity,
-            "Retained Runtime PID now has a different process birth",
-        ));
+        return Ok(false);
     }
     if observed_process_state(&handle)? == ProcessState::Exited {
         return Ok(false);

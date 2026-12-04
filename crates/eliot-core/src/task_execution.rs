@@ -276,6 +276,26 @@ pub enum TaskDetectorAction {
 }
 
 impl TaskDetectorCounters {
+    pub fn observe_stop_progress(
+        &mut self,
+        previous: Option<&TaskTurnSnapshot>,
+        current: &TaskTurnSnapshot,
+    ) {
+        if previous.is_some_and(|previous| {
+            previous.fingerprint != current.fingerprint && previous.check_key != current.check_key
+        }) {
+            self.stop_blocks = 0;
+        }
+    }
+
+    pub fn commit_stop_block(&mut self) -> bool {
+        if self.stop_blocks >= 3 {
+            return false;
+        }
+        self.stop_blocks += 1;
+        true
+    }
+
     pub fn observe_turn(
         &mut self,
         previous: Option<&TaskTurnSnapshot>,
@@ -287,10 +307,6 @@ impl TaskDetectorCounters {
             self.no_progress = 0;
         }
         let (previous, snapshot) = previous.zip(snapshot)?;
-        if previous.fingerprint != snapshot.fingerprint && previous.check_key != snapshot.check_key
-        {
-            self.stop_blocks = 0;
-        }
         if previous != snapshot {
             self.no_progress_turns = 0;
             self.no_progress = 0;
@@ -473,6 +489,21 @@ pub enum TaskExecutionEvent {
         scope: CommandScope,
         result: TaskResultTransition,
         park_op_id: String,
+    },
+    /// A remote provider has reached a terminal state and its spent Attempt is closed.
+    RemoteTerminal {
+        scope: CommandScope,
+    },
+    RemoteTerminalFailure {
+        scope: CommandScope,
+    },
+    RemoteOrphaned {
+        scope: CommandScope,
+        native_work: NativeWorkEvidence,
+    },
+    /// Admit a pinned change from a settled remote executor without reopening its Attempt.
+    RemoteResultSubmitted {
+        scope: CommandScope,
     },
     ResultParked {
         scope: CommandScope,
@@ -660,7 +691,8 @@ pub enum TaskResultTransition {
     Change,
     NoChange,
     MissingChange,
-    Report { review: bool },
+    MissingReport,
+    Report,
     ReportOwnerGate,
     Unavailable,
 }
@@ -879,12 +911,13 @@ lifecycle_rules! {
         CLAIM_TTL_RETRY: [Claimed] "claim_ttl" ["below_limit"] => Some(TaskStatus::Ready);
         CLAIM_TTL_LIMIT: [Claimed] "claim_ttl" ["at_limit"] => Some(TaskStatus::Held), "infra";
         RESULT_CHANGE: [Running] "result_change" ["committed_diff"] => Some(TaskStatus::Checking);
+        REMOTE_TERMINAL_FAILURE_ANALYSIS: [Running] "cloud_terminal_failed" ["terminal_fail_or_cancel_analysis"] => Some(TaskStatus::Held), "analysis";
+        REMOTE_TERMINAL_FAILURE_BUDGET: [Running] "cloud_terminal_failed" ["terminal_fail_or_cancel_budget"] => Some(TaskStatus::Held), "budget";
         RESULT_MISSING: [Running] "result_change" ["false_done_below_limit"] => None;
         RESULT_MISSING_ANALYSIS: [Running] "result_change" ["false_done_analysis"] => Some(TaskStatus::Held), "analysis";
         RESULT_MISSING_BUDGET: [Running] "result_change" ["false_done_budget"] => Some(TaskStatus::Held), "budget";
         RESULT_REPORT_REVIEW: [Running] "result_report" ["review_required"] => Some(TaskStatus::Review);
-        RESULT_REPORT_DONE: [Running] "result_report" ["review_disabled"] => Some(TaskStatus::Done);
-        RESULT_REPORT_GATE: [Running] "report_acceptance_wait" ["owner_gate"] => Some(TaskStatus::Held), "gate";
+        RESULT_REPORT_GATE: [Running] "result_report" ["review_disabled"] => Some(TaskStatus::Held), "gate:accept_review";
         RESULT_UNAVAILABLE: [Running] "result_unavailable" ["unreadable_subject"] => Some(TaskStatus::Held), "infra";
         CHECK_GREEN_QUEUE: [Checking] "checks_green" ["review_disabled"] => Some(TaskStatus::Queued);
         CHECK_GREEN_REVIEW: [Checking] "checks_green" ["review_required"] => Some(TaskStatus::Review);
@@ -941,6 +974,8 @@ lifecycle_rules! {
         ATTEMPT_RESUME_UNCERTAIN: [Starting] "resume_failed" ["native_work_not_proven_absent"] => Some(AttemptStatus::Stopping);
         ATTEMPT_STOP: [Starting,Running,Parked,Lost] "stop_requested" ["unconditional"] => Some(AttemptStatus::Stopping);
         ATTEMPT_EXIT: [Stopping] "stop_confirmed" ["no_retry"] => Some(AttemptStatus::Stopped);
+        ATTEMPT_REMOTE_TERMINAL: [Starting,Running,Stopping,Lost] "provider_terminal_result" ["provider_terminal"] => Some(AttemptStatus::Stopped);
+        ATTEMPT_REMOTE_ORPHAN: [Starting,Running,Stopping] "remote_orphaned" ["provider_custody_unknown"] => Some(AttemptStatus::Lost);
         ATTEMPT_RETRY: [Stopping,Lost] "stop_confirmed" ["same_attempt_retry"] => Some(AttemptStatus::Starting);
         ATTEMPT_PROVIDER_PARK: [Stopping,Lost] "park_confirmed" ["provider_and_spent"] => Some(AttemptStatus::Parked);
         ATTEMPT_OWNER_PARK: [Stopping,Lost] "park_confirmed" ["owner_pause_and_spent"] => Some(AttemptStatus::Parked);
@@ -1179,11 +1214,10 @@ pub fn reduce_task_execution(
             }
             let rule = match result {
                 TaskResultTransition::Change | TaskResultTransition::NoChange => RESULT_CHANGE,
-                TaskResultTransition::Report { review: true } => RESULT_REPORT_REVIEW,
-                TaskResultTransition::Report { review: false } => RESULT_REPORT_DONE,
+                TaskResultTransition::Report => RESULT_REPORT_REVIEW,
                 TaskResultTransition::ReportOwnerGate => RESULT_REPORT_GATE,
                 TaskResultTransition::Unavailable => RESULT_UNAVAILABLE,
-                TaskResultTransition::MissingChange => {
+                TaskResultTransition::MissingChange | TaskResultTransition::MissingReport => {
                     state.false_done = state.false_done.saturating_add(1);
                     if state.false_done < 2 {
                         RESULT_MISSING
@@ -1195,9 +1229,16 @@ pub fn reduce_task_execution(
                 }
             };
             rule.apply_task(&mut state)?;
+            if matches!(
+                result,
+                TaskResultTransition::Report | TaskResultTransition::ReportOwnerGate
+            ) {
+                state.false_done = 0;
+            }
             let reason = match result {
-                TaskResultTransition::MissingChange => "false_done",
-                TaskResultTransition::Report { review: false } => "report_accepted",
+                TaskResultTransition::MissingChange | TaskResultTransition::MissingReport => {
+                    "false_done"
+                }
                 _ => "task_result",
             };
             let attempt = current_attempt_mut(&mut state, scope)?;
@@ -1206,6 +1247,82 @@ pub fn reduce_task_execution(
                 scope: stop_scope(attempt, park_op_id.clone())?,
                 reason: reason.to_owned(),
             });
+        }
+        TaskExecutionEvent::RemoteTerminal { scope } => {
+            let attempt = validate_current_attempt(&state, scope)?;
+            if attempt.role != AttemptRole::Executor
+                || !matches!(
+                    attempt.status,
+                    AttemptStatus::Starting
+                        | AttemptStatus::Running
+                        | AttemptStatus::Stopping
+                        | AttemptStatus::Lost
+                )
+            {
+                return Err(invalid_transition(
+                    "remote terminal requires active executor custody",
+                ));
+            }
+            let attempt = current_attempt_mut(&mut state, scope)?;
+            attempt.native_work = NativeWorkEvidence::Observed;
+            attempt.budget_charge = BudgetCharge::Spent;
+            ATTEMPT_REMOTE_TERMINAL.apply(&mut attempt.status)?;
+            facts.push(TaskExecutionFact::StopConfirmed {
+                scope: scope.clone(),
+            });
+        }
+        TaskExecutionEvent::RemoteOrphaned { scope, native_work } => {
+            let attempt = validate_current_attempt(&state, scope)?;
+            if attempt.role != AttemptRole::Executor
+                || !matches!(
+                    attempt.status,
+                    AttemptStatus::Starting | AttemptStatus::Running | AttemptStatus::Stopping
+                )
+                || !matches!(
+                    native_work,
+                    NativeWorkEvidence::Unknown | NativeWorkEvidence::Observed
+                )
+            {
+                return Err(invalid_transition(
+                    "remote orphan requires uncertain executor custody",
+                ));
+            }
+            let attempt = current_attempt_mut(&mut state, scope)?;
+            attempt.native_work = *native_work;
+            if *native_work == NativeWorkEvidence::Observed {
+                attempt.budget_charge = BudgetCharge::Spent;
+            }
+            ATTEMPT_REMOTE_ORPHAN.apply(&mut attempt.status)?;
+        }
+        TaskExecutionEvent::RemoteResultSubmitted { scope } => {
+            let attempt = validate_current_attempt(&state, scope)?;
+            if state.status != TaskStatus::Running
+                || attempt.role != AttemptRole::Executor
+                || attempt.status != AttemptStatus::Stopped
+                || attempt.budget_charge != BudgetCharge::Spent
+            {
+                return Err(invalid_transition(
+                    "remote result requires the current stopped executor Attempt",
+                ));
+            }
+            RESULT_CHANGE.apply_task(&mut state)?;
+        }
+        TaskExecutionEvent::RemoteTerminalFailure { scope } => {
+            let attempt = validate_current_attempt(&state, scope)?;
+            if state.status != TaskStatus::Running
+                || attempt.role != AttemptRole::Executor
+                || attempt.status != AttemptStatus::Stopped
+                || attempt.budget_charge != BudgetCharge::Spent
+            {
+                return Err(invalid_transition(
+                    "remote terminal failure requires its stopped executor Attempt",
+                ));
+            }
+            if state.attempts_left > 0 {
+                REMOTE_TERMINAL_FAILURE_ANALYSIS.apply_task(&mut state)?;
+            } else {
+                REMOTE_TERMINAL_FAILURE_BUDGET.apply_task(&mut state)?;
+            }
         }
         TaskExecutionEvent::ResultParked { scope } => {
             let attempt = current_attempt_mut(&mut state, scope)?;

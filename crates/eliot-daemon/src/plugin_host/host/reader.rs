@@ -329,7 +329,9 @@ impl ReaderTransport {
             .call(
                 method,
                 json!({
-                    "protocol": "eliot-plugin/1", "credential": self.credential,
+                    "protocol": eliot_plugin::protocol::PLUGIN_PROTOCOL,
+                    "protocol_range": eliot_plugin::protocol::PLUGIN_PROTOCOL_RANGE,
+                    "credential": self.credential,
                     "instance_dir": self.instance_dir.to_string_lossy(),
                     "store_root": self.store_root.to_string_lossy(),
                     "config": {"harness": harness},
@@ -337,16 +339,7 @@ impl ReaderTransport {
                 until,
             )
             .await?;
-        let manifest: PluginManifest = serde_json::from_value(value)
-            .map_err(|_| Error::new(ErrorCode::Unsupported, "invalid reader manifest"))?;
-        if manifest.protocol != "eliot-plugin/1" || manifest.name != harness || !manifest.available
-        {
-            return Err(Error::new(
-                ErrorCode::Unsupported,
-                "plugin does not support the requested reader",
-            ));
-        }
-        Ok(manifest)
+        super::compatible_manifest(value, harness)
     }
 
     pub(super) async fn observe_os(

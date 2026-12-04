@@ -1,11 +1,10 @@
-//! Observations from the bounded, continue-only Task hooks on Codex 0.172.0.
+//! Observations from the bounded, continue-only Task hooks on Codex app-server.
 //!
 //! App-server owns the command deadline and the native reply. Its authenticated
 //! child transport carries completed-hook metadata to the Task Runtime.
 
 use std::time::Duration;
 
-use eliot_core::api::TaskHookSurface;
 use serde_json::{Map, Value, json};
 use tokio::time::Instant;
 
@@ -20,6 +19,7 @@ struct Hook {
     config_name: &'static str,
     event_name: &'static str,
     key_event: &'static str,
+    run_event: &'static str,
     hash: &'static str,
 }
 
@@ -30,12 +30,14 @@ const HOOKS: [Hook; 2] = [
         config_name: "Stop",
         event_name: "stop",
         key_event: "stop",
+        run_event: "stop",
         hash: "sha256:e4c87bd00ce738f9ad5438a1fe6b3311e72dd1c86bd81d786cb6b01ef0f7a91d",
     },
     Hook {
         config_name: "PostCompact",
         event_name: "postCompact",
         key_event: "post_compact",
+        run_event: "post-compact",
         hash: "sha256:5e1a294627ded5dc5934e72355a7ded953597c0e4abf2b2435f049a80ac3dd98",
     },
 ];
@@ -44,12 +46,13 @@ impl Hook {
     fn key(&self) -> String {
         format!("{SOURCE}:{}:0:0", self.key_event)
     }
+
+    fn run_id(&self, display_order: i64) -> String {
+        format!("{}:{display_order}:{SOURCE}", self.run_event)
+    }
 }
 
-pub(crate) fn configure(surface: Option<TaskHookSurface>, request: &mut Value) {
-    if surface != Some(TaskHookSurface::CodexAppServer0172) {
-        return;
-    }
+pub(crate) fn configure(request: &mut Value) {
     let mut hooks = Map::new();
     let mut state = Map::new();
     for hook in &HOOKS {
@@ -64,16 +67,20 @@ pub(crate) fn configure(surface: Option<TaskHookSurface>, request: &mut Value) {
 }
 
 pub(crate) struct TaskHooks {
-    orders: [Option<i64>; HOOKS.len()],
+    handlers: [Option<HandlerBinding>; HOOKS.len()],
     observations: Vec<Observation>,
     compacted: bool,
     incomplete: bool,
 }
 
+struct HandlerBinding {
+    display_order: i64,
+    run_id: String,
+}
+
 struct Observation {
     event: usize,
     turn: String,
-    id: String,
     started_at: i64,
     status: &'static str,
 }
@@ -81,7 +88,7 @@ struct Observation {
 impl TaskHooks {
     pub(crate) async fn read(client: &NativeClient, thread_id: &str) -> Self {
         let mut result = Self {
-            orders: [None; HOOKS.len()],
+            handlers: [const { None }; HOOKS.len()],
             observations: Vec::new(),
             compacted: false,
             incomplete: false,
@@ -119,8 +126,12 @@ impl TaskHooks {
                 && hook["trustStatus"] == "trusted"
                 && hook["currentHash"] == expected.hash
                 && hook["timeoutSec"].as_u64() == Some(TIMEOUT_SECS)
+                && let Some(display_order) = hook["displayOrder"].as_i64()
             {
-                result.orders[index] = hook["displayOrder"].as_i64();
+                result.handlers[index] = Some(HandlerBinding {
+                    display_order,
+                    run_id: expected.run_id(display_order),
+                });
             }
         }
         result
@@ -146,17 +157,14 @@ impl TaskHooks {
         }
         let Some(event) = HOOKS.iter().enumerate().position(|(index, hook)| {
             run["eventName"] == hook.event_name
-                && self.orders[index].is_some()
-                && run["displayOrder"].as_i64() == self.orders[index]
+                && self.handlers[index].as_ref().is_some_and(|handler| {
+                    run["displayOrder"].as_i64() == Some(handler.display_order)
+                        && run["id"] == handler.run_id
+                })
         }) else {
             return;
         };
-        let (Some(id), Some(started_at)) = (
-            run["id"]
-                .as_str()
-                .filter(|id| !id.is_empty() && id.len() <= 512),
-            run["startedAt"].as_i64().filter(|at| *at >= 0),
-        ) else {
+        let Some(started_at) = run["startedAt"].as_i64().filter(|at| *at >= 0) else {
             return;
         };
         let status = match run["status"].as_str() {
@@ -164,13 +172,10 @@ impl TaskHooks {
             Some("failed") if timed_out(run) => "timed_out",
             _ => "failed",
         };
-        // 0.172.0 identifies the handler, not each invocation. Timestamp and
-        // ID can collapse repeats for diagnostics only. They authorize nothing.
+        // The native ID identifies the handler. A timestamp can collapse
+        // repeated summaries for diagnostics only.
         if let Some(prior) = self.observations.iter().find(|prior| {
-            prior.event == event
-                && prior.turn == turn
-                && prior.id == id
-                && prior.started_at == started_at
+            prior.event == event && prior.turn == turn && prior.started_at == started_at
         }) {
             self.incomplete |= prior.status != status;
             return;
@@ -182,7 +187,6 @@ impl TaskHooks {
         self.observations.push(Observation {
             event,
             turn: turn.to_owned(),
-            id: id.to_owned(),
             started_at,
             status,
         });
@@ -208,7 +212,7 @@ impl TaskHooks {
                 } else {
                     self.compacted
                 };
-                let status = if self.orders[index].is_none() {
+                let status = if self.handlers[index].is_none() {
                     "unqualified"
                 } else if !callbacks.is_empty() {
                     "observed"
@@ -225,7 +229,13 @@ impl TaskHooks {
             .collect();
         self.observations.clear();
         self.compacted = false;
-        json!({"events": results, "incomplete": std::mem::take(&mut self.incomplete)})
+        // App-server lifecycle notifications carry a handler ID. The native
+        // command continues without asking Store for a per-invocation decision.
+        json!({
+            "events": results,
+            "stop_decision": "unqualified_invocation_identity",
+            "incomplete": std::mem::take(&mut self.incomplete)
+        })
     }
 }
 

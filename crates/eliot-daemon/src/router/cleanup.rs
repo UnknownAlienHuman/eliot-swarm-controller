@@ -27,6 +27,8 @@ const CLEANUP_ABSENCE_OBSERVATION_BUDGET: Duration = Duration::from_secs(25);
 const CLEANUP_PLAN_MAX_PREFLIGHT: Duration = Duration::from_secs(15);
 const PREFLIGHT_UNMEASURED: &str = "preflight_unmeasured";
 const MAX_REPORTED_CLEANUP_OBSERVATIONS: usize = 4096;
+const TRANSIENT_SCRATCH_RETRIES: u32 = 1;
+const TRANSIENT_SCRATCH_RETRY_DELAY: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Copy)]
 enum CleanupApplyMode<'a> {
@@ -169,6 +171,8 @@ pub(super) struct AutomaticCleanupState {
     runtime_retention_after: Option<String>,
     terminal_scratch_after: Option<String>,
     terminal_scratch_done: HashSet<(String, i64)>,
+    #[cfg(windows)]
+    terminal_scratch_refusals: HashMap<(String, i64), TerminalScratchRefusal>,
 }
 
 impl AutomaticCleanupState {
@@ -2488,6 +2492,10 @@ impl Router {
             let mut state = self.inner.automatic_cleanup.lock_recover();
             if workspaces.is_empty() {
                 state.terminal_scratch_after = None;
+                #[cfg(windows)]
+                state
+                    .terminal_scratch_refusals
+                    .retain(|_, refusal| std::mem::take(&mut refusal.seen));
             }
             workspaces
         };
@@ -2518,15 +2526,42 @@ impl Router {
             {
                 continue;
             }
-            // One bounded Git preflight per scheduler tick. The cursor advances
-            // even when custody is uncertain, so an older paused workspace
-            // cannot starve later terminal worktrees.
-            match self
-                .inner
-                .workspaces
-                .reclaim_terminal_scratch(&workspace)
-                .await
+            #[cfg(windows)]
             {
+                let mut state = self.inner.automatic_cleanup.lock_recover();
+                if let Some(refusal) = state.terminal_scratch_refusals.get_mut(&key) {
+                    refusal.seen = true;
+                    if !refusal.changed(&workspace) {
+                        continue;
+                    }
+                    state.terminal_scratch_refusals.remove(&key);
+                }
+            }
+            #[cfg(windows)]
+            let observation = TerminalScratchRefusal::observe(&self.inner.data_root, &workspace);
+            // One bounded Git preflight per scheduler tick, plus one retry for
+            // transient preflight failures. A slow scan writes nothing, so a
+            // retried worktree may already be healthy; the cursor advances even
+            // when custody is uncertain, so an older paused workspace cannot
+            // starve later terminal worktrees.
+            let mut attempts = 0;
+            let outcome = loop {
+                attempts += 1;
+                let outcome = self
+                    .inner
+                    .workspaces
+                    .reclaim_terminal_scratch(&workspace)
+                    .await;
+                let retry = attempts <= TRANSIENT_SCRATCH_RETRIES
+                    && outcome
+                        .as_ref()
+                        .is_err_and(|error| error.code == ErrorCode::Unavailable);
+                if !retry {
+                    break outcome;
+                }
+                tokio::time::sleep_until(Instant::now() + TRANSIENT_SCRATCH_RETRY_DELAY).await;
+            };
+            match outcome {
                 Ok(Some(_)) => {
                     let mut state = self.inner.automatic_cleanup.lock_recover();
                     state.terminal_scratch_done.insert(key);
@@ -2538,12 +2573,25 @@ impl Router {
                     }
                 }
                 Ok(None) => {}
-                Err(error) => crate::logging::record(
-                    &self.secret_policy_snapshot(),
-                    "daemon.terminal_workspace_scratch_cleanup_failed",
-                    &[("agent", &workspace.agent)],
-                    Some(&error),
-                ),
+                Err(error) => {
+                    // Transient preflight failures stay out of the refusal map
+                    // even after the retry: only proven persistent refusals earn
+                    // change-based suppression.
+                    #[cfg(windows)]
+                    if error.code != ErrorCode::Unavailable {
+                        self.inner
+                            .automatic_cleanup
+                            .lock_recover()
+                            .terminal_scratch_refusals
+                            .insert(key, observation);
+                    }
+                    crate::logging::record(
+                        &self.secret_policy_snapshot(),
+                        "daemon.terminal_workspace_scratch_cleanup_failed",
+                        &[("agent", &workspace.agent)],
+                        Some(&error),
+                    );
+                }
             }
             return Ok(());
         }
@@ -4333,6 +4381,69 @@ impl Router {
         Ok(!heads.stdout.is_empty())
     }
 }
+
+#[cfg(windows)]
+struct TerminalScratchRefusal {
+    seen: bool,
+    workspace_update: i64,
+    root_stamp: Option<(u64, u64, u32)>,
+    dot_git_stamp: Option<(u64, u64, u32)>,
+    worktree: Option<crate::platform::windows::DirectoryChange>,
+    git_admin: Option<crate::platform::windows::DirectoryChange>,
+}
+
+#[cfg(windows)]
+impl TerminalScratchRefusal {
+    fn observe(data_root: &Path, workspace: &eliot_core::WorkspacePreparation) -> Self {
+        use crate::platform::windows::DirectoryChange;
+
+        let root = Path::new(&workspace.worktree_path);
+        let worktree = crate::workspaces::require_managed_cleanup_path(data_root, root)
+            .ok()
+            .and_then(|()| DirectoryChange::watch(root));
+        let git_admin = worktree.as_ref().and_then(|_| {
+            let common = Path::new(&workspace.repo_common_dir);
+            let admin = crate::workspace_git::linked_watch_admin(root, common)?;
+            DirectoryChange::watch(&admin)
+        });
+        Self {
+            seen: true,
+            workspace_update: workspace.updated_at,
+            root_stamp: Self::stamp(root),
+            dot_git_stamp: Self::stamp(&root.join(".git")),
+            worktree,
+            git_admin,
+        }
+    }
+
+    fn changed(&self, workspace: &eliot_core::WorkspacePreparation) -> bool {
+        use crate::platform::windows::DirectoryChange;
+
+        let root = Path::new(&workspace.worktree_path);
+        self.workspace_update != workspace.updated_at
+            || self.worktree.as_ref().is_some_and(DirectoryChange::changed)
+            || self
+                .git_admin
+                .as_ref()
+                .is_some_and(DirectoryChange::changed)
+            || self.root_stamp != Self::stamp(root)
+            || self.dot_git_stamp != Self::stamp(&root.join(".git"))
+    }
+
+    // Windows subtree notifications omit the watched directory's own metadata.
+    // The stamps also detect an absent or unavailable root being restored.
+    fn stamp(path: &Path) -> Option<(u64, u64, u32)> {
+        use std::os::windows::fs::MetadataExt;
+
+        let metadata = std::fs::symlink_metadata(path).ok()?;
+        Some((
+            metadata.creation_time(),
+            metadata.last_write_time(),
+            metadata.file_attributes(),
+        ))
+    }
+}
+
 /// Ordered project ids of one verdict band, in traversal order. The
 /// continuation pins these so a reclassified project (same settings
 /// revision, different verdict) is detected instead of skipped or repeated.

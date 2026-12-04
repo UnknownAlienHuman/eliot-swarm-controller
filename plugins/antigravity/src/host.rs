@@ -467,10 +467,11 @@ impl Plugin {
 
     fn initialize(&mut self, raw: &Value) -> Result<Value> {
         let params: InitializeParams = decode(raw, "Invalid Antigravity initialization")?;
+        let protocol = params.select_protocol()?;
         if !initialize_fields_valid(&params) {
             return Err(Error::new(
                 ErrorCode::Invalid,
-                "Antigravity requires protocol, private instance directory and credential",
+                "Antigravity requires a private instance directory and credential",
             ));
         }
         let instance_dir = PathBuf::from(&params.instance_dir);
@@ -481,7 +482,8 @@ impl Plugin {
             ));
         }
         if let Some(existing) = &self.initialized {
-            if existing.instance_dir != params.instance_dir
+            if existing.select_protocol()? != protocol
+                || existing.instance_dir != params.instance_dir
                 || existing.credential != params.credential
             {
                 return Err(Error::new(
@@ -515,7 +517,7 @@ impl Plugin {
             BTreeMap::from([("controlled".into(), stream_sources(FAMILIES))]),
             "none",
         );
-        serde_json::to_value(manifest)
+        serde_json::to_value(manifest.with_protocol(protocol))
             .map_err(|_| Error::new(ErrorCode::Internal, "Could not encode Antigravity manifest"))
     }
 

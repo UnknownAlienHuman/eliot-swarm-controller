@@ -113,14 +113,24 @@ pub(super) fn handoff_waiting_message(
 }
 
 fn automatic_fallback(routing: crate::config::RoutingConfig) -> Result<Vec<String>> {
-    let reason = if !routing.auto_handoff() {
-        "Automatic handoff is disabled"
-    } else if routing.handoff_fallback.is_empty() {
-        "routing.handoff_fallback is empty"
-    } else {
-        return Ok(routing.handoff_fallback);
-    };
-    Err(Error::new(ErrorCode::HandoffUnavailable, reason))
+    if !routing.auto_handoff() {
+        return Err(Error::new(
+            ErrorCode::HandoffUnavailable,
+            "Automatic handoff is disabled",
+        ));
+    }
+    if routing.handoff_fallback.is_empty() {
+        return Err(Error::new(
+            ErrorCode::HandoffUnavailable,
+            "routing.handoff_fallback is empty",
+        )
+        .with_where("routing.handoff_fallback.empty"));
+    }
+    Ok(routing.handoff_fallback)
+}
+
+pub(super) fn handoff_fallback_empty(error: &Error) -> bool {
+    error.failure_where.as_deref() == Some("routing.handoff_fallback.empty")
 }
 
 fn withheld_role(source: &Agent) -> Option<&str> {
@@ -201,6 +211,7 @@ impl Router {
         let mut candidates = Vec::new();
         for route in routes.route.into_iter().filter(|route| {
             route.legacy_profile.is_none()
+                && route.harness != "copilot"
                 && eliot_core::api::HarnessCapabilities::of(&route.harness)
                     .task_route_minimum
                     .is_some()

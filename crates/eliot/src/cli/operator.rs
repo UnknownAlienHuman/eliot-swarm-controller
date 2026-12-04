@@ -79,17 +79,9 @@ pub(super) async fn stand_owner_call_typed<P: Serialize + ?Sized, R: Deserialize
         eliot_client::client_call_with_owner_credential(&canonical, method, payload, &token)
             .await?;
     if !value.is_object() {
-        return Err(CoreError::new(
-            ErrorCode::Unknown,
-            "daemon returned a malformed typed result",
-        ));
+        return Err(eliot_client::unreadable_daemon_result(method));
     }
-    serde_json::from_value(value).map_err(|_| {
-        CoreError::new(
-            ErrorCode::Unknown,
-            "daemon returned a malformed typed result",
-        )
-    })
+    serde_json::from_value(value).map_err(|_| eliot_client::unreadable_daemon_result(method))
 }
 
 pub(super) async fn stop_and_drain_stand(

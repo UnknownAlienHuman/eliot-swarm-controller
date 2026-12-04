@@ -2,24 +2,28 @@
 
 use super::definitions::workflow_at_revision;
 use super::task_attempts::{
-    TaskIntegrationRework, enter_task_analysis_tx, load_task_execution_state_on,
-    persist_task_execution_transition_tx, persist_task_result_transition_tx,
-    task_check_continuation_on, task_integration_rework_on,
+    TaskIntegrationRework, enter_task_analysis_tx, load_remote_runtime_on,
+    load_task_execution_state_on, persist_task_execution_transition_tx,
+    persist_task_result_transition_tx, task_check_continuation_on, task_integration_rework_on,
 };
 use super::tasks::{
-    PENDING_TASK_DONE, bind_task_secret_scan_tx, budget_workflow, open_budget_gate_tx,
-    record_report_gate_tx, record_task_queue_ticket_tx, settle_task_submission_tx, task_summary,
+    PENDING_TASK_DONE, bind_task_secret_scan_tx, open_budget_gate_tx, record_report_gate_tx,
+    record_task_queue_ticket_tx, replace_task_check_result_tx, settle_task_submission_tx,
+    task_result_on, task_summary,
 };
 use super::*;
 use eliot_core::api::{
-    ProjectPolicyCheck, SecretScanKey, TaskKind, TaskReportScope, TaskResult, TaskStatus,
+    CheckEvidence, ProjectPolicyCheck, SecretScanKey, TaskKind, TaskReportScope, TaskResult,
+    TaskStatus,
 };
 use eliot_core::{
     AttemptStatus, CommandScope, TaskCheckTransition, TaskExecutionEvent, TaskFactRequest,
     TaskResultTransition, WorkspacePreparationInput, reduce_task_execution,
 };
+use std::num::NonZeroU64;
 
 const CURRENT_DONE: &str = "AND t.status='running' AND a.status='running'";
+pub(super) const MISSING_REPORT_DETAIL: &str = "Swarm found no report content in this submission. Submit the complete report that addresses the Task criteria in task.done text. Include the findings themselves so Swarm can retain them as the report artifact.";
 
 const READY_CHECK: &str = "
     FROM tasks t JOIN task_attempts a ON a.attempt_id=t.current_attempt_id
@@ -83,6 +87,7 @@ pub enum TaskDoneObservation {
         verification_rejection: Option<String>,
     },
     MissingChange(String),
+    MissingReport,
     Report,
     Unavailable(String),
 }
@@ -97,6 +102,7 @@ pub struct TaskCheckRun {
     pub local_receipt: Option<Box<TaskCheckReceipt>>,
     pub output_limit: u64,
     pub shared_cargo: bool,
+    pub evidence: Option<CheckEvidence>,
     last: bool,
 }
 
@@ -134,6 +140,8 @@ pub struct TaskCheckWork {
 pub enum TaskCheckOutcome {
     Passed {
         output_digest: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cargo_tests_passed: Option<NonZeroU64>,
     },
     Failed {
         exit_code: i32,
@@ -158,6 +166,158 @@ pub enum SecretScanWork {
 }
 
 impl Store {
+    /// Admit a verified provider commit as the current Attempt's Candidate.
+    /// The provider terminal receipt and the already-passed scan are both
+    /// rechecked before the result and required checks enter the ordinary lane.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "These fields are the complete pinned cloud result receipt."
+    )]
+    pub fn record_remote_task_result(
+        &mut self,
+        scope: &CommandScope,
+        vendor: &str,
+        repository_id: u64,
+        task_id: &str,
+        session_id: &str,
+        terminal_id: &str,
+        branch: &str,
+        oid: &str,
+        base: &str,
+        tree: &str,
+        commit: &str,
+        detector_fingerprint: &str,
+        verification_rejection: Option<&str>,
+        scan_key: &SecretScanKey,
+        now: i64,
+    ) -> Result<Change<bool>> {
+        scope.validate()?;
+        if !core::api::is_git_oid(oid)
+            || oid != commit
+            || !core::api::is_git_oid(base)
+            || !core::api::is_git_oid(tree)
+            || scan_key.base != base
+            || scan_key.tree != tree
+            || scan_key.tip != commit
+        {
+            return Err(Error::new(
+                ErrorCode::SourceIntegrity,
+                "Cloud Candidate is not bound to its pinned commit and scan",
+            ));
+        }
+        let _binding = self.authorize_task_remote_import(
+            scope,
+            vendor,
+            repository_id,
+            task_id,
+            session_id,
+            terminal_id,
+            branch,
+            oid,
+        )?;
+        self.ensure_task_control_durable()?;
+        self.task_write(|tx| {
+            let Some(provider_binding) = load_remote_runtime_on(tx, scope)? else {
+                return Err(Error::new(ErrorCode::ScopeMismatch, "Remote terminal receipt disappeared before Candidate admission"));
+            };
+            if provider_binding.vendor != vendor
+                || provider_binding.repository_id != repository_id
+                || provider_binding.task_id.as_deref() != Some(task_id)
+                || provider_binding.session_id.as_deref() != Some(session_id)
+                || provider_binding.terminal_id.as_deref() != Some(terminal_id)
+                || provider_binding.result_branch.as_deref() != Some(branch)
+                || provider_binding.result_oid.as_deref() != Some(oid)
+                || provider_binding.state_class != crate::RemoteProviderStateClass::TerminalOk
+                || provider_binding.orphan
+            {
+                return Err(Error::new(ErrorCode::ScopeMismatch, "Remote terminal receipt changed before Candidate admission"));
+            }
+            let state = load_task_execution_state_on(tx, &scope.task)?;
+            if !scope_is_current(&state, scope) || state.status != TaskStatus::Running
+                || !state.current_attempt.as_ref().is_some_and(|attempt| {
+                    attempt.role == eliot_core::AttemptRole::Executor
+                        && attempt.status == AttemptStatus::Stopped
+                        && attempt.budget_charge == eliot_core::BudgetCharge::Spent
+                })
+            {
+                if let Some(existing) = task_result_on(tx, &scope.task)?
+                    && matches!(existing, TaskResult::Change { scope: ref existing_scope, commit: ref existing_commit, .. }
+                        if existing_scope == scope && existing_commit == commit)
+                {
+                    return Ok(Change { value: false, events: Vec::new() });
+                }
+                return Ok(Change { value: false, events: Vec::new() });
+            }
+            let receipt = clean_secret_scan_receipt_on(tx, scan_key)?;
+            if receipt.is_none() {
+                return Err(Error::new(ErrorCode::NotAllowed, "Cloud Candidate requires a passed secret scan receipt"));
+            }
+            let task = task_summary(tx, &scope.task)?;
+            if task.kind != TaskKind::Change {
+                return Err(Error::new(ErrorCode::SourceIntegrity, "Cloud result is not a change Task"));
+            }
+            if let Some(rework) = task_integration_rework_on(tx, scope)?
+                && (base != rework.required_base || commit == rework.rejected_commit)
+            {
+                return Err(Error::new(ErrorCode::SourceIntegrity, "Cloud Candidate does not satisfy the rejected integration base"));
+            }
+            let workflow_rev = db!(tx.query_row(
+                "SELECT COALESCE(workflow_rev,creation_workflow_rev) FROM tasks WHERE id=?1",
+                [&scope.task], |row| row.get::<_, i64>(0),
+            ));
+            let subject = json!({
+                "task":scope.task,"rev":scope.rev,"gen":scope.r#gen,"attempt_id":scope.attempt_id,
+                "kind":"change","base":base,"tree":tree,"commit":commit,
+                "workflow_rev":workflow_rev,
+            });
+            let required = if let Some(finding) = verification_rejection {
+                Err(Error::new(ErrorCode::SourceIntegrity, finding))
+            } else {
+                required_result_checks(tx, &scope.task, workflow_rev)
+            };
+            let checks = match required {
+                Ok(checks) => checks,
+                Err(error) if matches!(error.code, ErrorCode::Unsupported | ErrorCode::SourceIntegrity) => {
+                    let result_transition = reduce_task_execution(&state, &TaskExecutionEvent::RemoteResultSubmitted { scope: scope.clone() })?;
+                    let check_transition = reduce_task_execution(&result_transition.state, &TaskExecutionEvent::ChecksSettled {
+                        scope: scope.clone(), outcome: eliot_core::TaskCheckTransition::Red, continuation: None,
+                    })?;
+                    let mut events = persist_task_result_transition_tx(tx, &result_transition, now)?;
+                    events.push(insert_daemon_event(tx, now, "task.remote_result_rejected", "task", None, None, json!({
+                        "scope":scope,"provider":vendor,"repository_id":repository_id,"task_id":task_id,
+                        "session_id":session_id,"terminal_id":terminal_id,"branch":branch,"oid":oid,
+                        "base":base,"tree":tree,"detail":error.message,
+                    }))?);
+                    events.extend(persist_task_result_transition_tx(tx, &check_transition, now)?);
+                    events.sort_unstable_by_key(|event| event.seq);
+                    return Ok(Change { value: false, events });
+                }
+                Err(error) => return Err(error),
+            };
+            let mut check_run_ids = Vec::with_capacity(checks.len());
+            for (check_id, command) in checks {
+                check_run_ids.push(insert_check_run(tx, scope, &subject, &check_id, &command, detector_fingerprint)?);
+            }
+            let result = TaskResult::Change {
+                scope: scope.clone(), base: base.to_owned(), tree: tree.to_owned(), commit: commit.to_owned(),
+                workflow_rev, check_run_ids: Some(check_run_ids), check_run_id: None, secret_scan: Some(Box::new(scan_key.clone())),
+            };
+            let transition = reduce_task_execution(&state, &TaskExecutionEvent::RemoteResultSubmitted { scope: scope.clone() })?;
+            if transition.state.status != TaskStatus::Checking {
+                return Err(Error::new(ErrorCode::SourceIntegrity, "Remote Candidate did not enter ordinary checking"));
+            }
+            replace_task_check_result_tx(tx, &scope.task, &result)?;
+            let mut events = persist_task_result_transition_tx(tx, &transition, now)?;
+            events.push(insert_daemon_event(tx, now, "task.result_change", "task", None, None, json!({
+                "scope":scope,"source":vendor,"vendor":vendor,"repository_id":repository_id,
+                "provider_task_id":task_id,"provider_session_id":session_id,"terminal_id":terminal_id,
+                "branch":branch,"base":base,"tree":tree,"oid":oid,
+            }))?);
+            events.sort_unstable_by_key(|event| event.seq);
+            Ok(Change { value: true, events })
+        })
+    }
+
     /// Resolve the same required check set used by Task result admission.
     pub fn required_task_checks_for_workflow(
         &self,
@@ -173,11 +333,20 @@ impl Store {
             "SELECT t.id {PENDING_TASK_DONE} {CURRENT_DONE}
              UNION SELECT t.id {READY_CHECK}
              UNION SELECT t.id {STALE_CHECK}
-             UNION SELECT r.task_id {SUPERSEDED_CHECK_WRITER}"
+             UNION SELECT r.task_id {SUPERSEDED_CHECK_WRITER}
+             UNION SELECT t.id FROM tasks t JOIN task_remote_runtimes rr ON rr.swarm_task_id=t.id
+             WHERE t.status='running' AND t.result IS NULL AND rr.terminal_id IS NOT NULL
+               AND rr.state_class='terminal_ok' AND rr.orphan=0
+               AND rr.result_branch IS NOT NULL AND rr.result_oid IS NOT NULL"
         );
         let mut statement = db!(self.connection.prepare_cached(&sql));
         let rows = db!(statement.query_map([], |row| row.get(0)));
-        rows.collect::<rusqlite::Result<_>>().map_err(sql_error!())
+        let mut keys = rows
+            .collect::<rusqlite::Result<Vec<String>>>()
+            .map_err(sql_error!())?;
+        keys.sort();
+        keys.dedup();
+        Ok(keys)
     }
 
     pub fn has_task_result_work(&self, task: &str) -> Result<bool> {
@@ -186,11 +355,51 @@ impl Store {
             "SELECT EXISTS(SELECT 1 {PENDING_TASK_DONE} {CURRENT_DONE} AND t.id=?1
              UNION ALL SELECT 1 {READY_CHECK} AND t.id=?1
              UNION ALL SELECT 1 {STALE_CHECK} AND t.id=?1
-             UNION ALL SELECT 1 {SUPERSEDED_CHECK_WRITER} AND r.task_id=?1)"
+             UNION ALL SELECT 1 {SUPERSEDED_CHECK_WRITER} AND r.task_id=?1
+             UNION ALL SELECT 1 FROM tasks t JOIN task_remote_runtimes rr ON rr.swarm_task_id=t.id
+               WHERE t.id=?1 AND t.status='running' AND t.result IS NULL AND rr.terminal_id IS NOT NULL
+                 AND rr.state_class='terminal_ok' AND rr.orphan=0
+                 AND rr.result_branch IS NOT NULL AND rr.result_oid IS NOT NULL)"
         );
         Ok(db!(self
             .connection
             .query_row(&sql, [task], |row| row.get(0))))
+    }
+
+    /// Return an authorized, immutable provider result awaiting Candidate
+    /// admission for this task. Existing Candidates are excluded so ordinary
+    /// checks and review retain priority after import.
+    pub fn pending_remote_task_import(
+        &self,
+        task: &str,
+    ) -> Result<Option<TaskRemoteImportBinding>> {
+        let Some(runtime) = self.next_task_remote_import(task)? else {
+            return Ok(None);
+        };
+        let scope = &runtime.scope;
+        let (Some(task_id), Some(session_id), Some(terminal_id), Some(branch), Some(oid)) = (
+            runtime.task_id.as_deref(),
+            runtime.session_id.as_deref(),
+            runtime.terminal_id.as_deref(),
+            runtime.result_branch.as_deref(),
+            runtime.result_oid.as_deref(),
+        ) else {
+            return Err(Error::new(
+                ErrorCode::SourceIntegrity,
+                "Pending Remote result receipt is incomplete",
+            ));
+        };
+        let binding = self.authorize_task_remote_import(
+            scope,
+            &runtime.vendor,
+            runtime.repository_id,
+            task_id,
+            session_id,
+            terminal_id,
+            branch,
+            oid,
+        )?;
+        Ok(Some(binding))
     }
 
     pub fn superseded_check_writer(&self, task: &str) -> Result<Option<TaskCheckRun>> {
@@ -222,6 +431,7 @@ impl Store {
                 running: true,
                 output_limit: 0,
                 shared_cargo: false,
+                evidence: None,
                 last: false,
             })
         })
@@ -344,16 +554,18 @@ impl Store {
                 TaskDoneObservation::MissingChange(detail) if task.kind == TaskKind::Change => {
                     (TaskResultTransition::MissingChange, "task.false_done", Some(detail))
                 }
+                TaskDoneObservation::MissingReport if task.kind == TaskKind::Report => {
+                    (TaskResultTransition::MissingReport, "task.false_done", Some(MISSING_REPORT_DETAIL.to_owned()))
+                }
                 TaskDoneObservation::Report if task.kind == TaskKind::Report => {
                     let artifact = submission.request.text.as_ref().filter(|text| !text.trim().is_empty())
                         .ok_or_else(|| Error::new(ErrorCode::SourceIntegrity, "Task report has no stored artifact"))?;
                     let payload_digest = core::task_revision_digest(artifact.as_bytes());
-                    let (workflow_rev, workflow) = budget_workflow(tx)?;
-                    let disposition = if !task.review && workflow.gate.accept_review == "owner" {
-                        record_report_gate_tx(tx, scope, &payload_digest, workflow_rev)?;
-                        TaskResultTransition::ReportOwnerGate
+                    let disposition = if task.review {
+                        TaskResultTransition::Report
                     } else {
-                        TaskResultTransition::Report { review: task.review }
+                        record_report_gate_tx(tx, scope, &payload_digest)?;
+                        TaskResultTransition::ReportOwnerGate
                     };
                     result = Some(TaskResult::Report { scope: TaskReportScope::Attempt(scope.clone()), artifact: artifact.clone(), payload_digest });
                     (disposition, "task.result_report", None)
@@ -377,11 +589,6 @@ impl Store {
                 events.extend(enter_task_analysis_tx(tx, scope, &event, now)?);
             }
             events.push(event);
-            if transition.state.status == TaskStatus::Done {
-                events.push(insert_daemon_event(tx, now, "task.done", "task", None, None, json!({
-                    "scope":scope,"submission_seq":submission.seq,"kind":"report",
-                }))?);
-            }
             events.sort_unstable_by_key(|event| event.seq);
             Ok(events)
         })
@@ -501,7 +708,7 @@ impl Store {
     ) -> Result<()> {
         self.write_local_check_receipt(run, |receipt| {
             if receipt.completed.is_none() {
-                receipt.completed = Some(require_output_evidence(outcome));
+                receipt.completed = Some(require_check_evidence(run, outcome));
             }
             Ok(())
         })?;
@@ -627,9 +834,10 @@ impl Store {
             };
             let (run, outcome) = match (work.step, completed) {
                 (TaskCheckStep::Run(current), Some((run, outcome))) if same_check(&current, run) => {
-                    (Some(current), require_output_evidence(outcome))
+                    let outcome = require_check_evidence(&current, outcome);
+                    (Some(current), outcome)
                 }
-                (TaskCheckStep::Empty, None) if force_review || scan.is_some() => (None, TaskCheckOutcome::Passed { output_digest: None }),
+                (TaskCheckStep::Empty, None) if force_review || scan.is_some() => (None, TaskCheckOutcome::Passed { output_digest: None, cargo_tests_passed: None }),
                 (TaskCheckStep::Rejected(detail), None) if scan.is_none() => (None, TaskCheckOutcome::Rejected(detail)),
                 (TaskCheckStep::Missing(reason), None) if scan.is_none() => (None, TaskCheckOutcome::Error(reason)),
                 _ => return Ok(Vec::new()),
@@ -637,7 +845,7 @@ impl Store {
             let state = load_task_execution_state_on(tx, task)?;
             let task_summary = task_summary(tx, task)?;
             let (status, exit_code, findings, reason, output_digest, disposition, event_kind) = match outcome {
-                TaskCheckOutcome::Passed { output_digest } => (
+                TaskCheckOutcome::Passed { output_digest, .. } => (
                     "passed", Some(0), None, None, output_digest,
                     if run.is_some() && !task_summary.review && !force_review { TaskCheckTransition::GreenQueue } else { TaskCheckTransition::GreenReview },
                     "task.checks_green",
@@ -903,6 +1111,12 @@ fn scan_scope_is_ready(state: &core::TaskExecutionState) -> bool {
                 AttemptStatus::Parked | AttemptStatus::Stopped
             )
         })
+        || state.status == TaskStatus::Running
+            && state.current_attempt.as_ref().is_some_and(|attempt| {
+                attempt.role == eliot_core::AttemptRole::Executor
+                    && attempt.status == AttemptStatus::Stopped
+                    && attempt.budget_charge == eliot_core::BudgetCharge::Spent
+            })
 }
 
 fn secret_scan_subject_key(key: &SecretScanKey) -> Result<String> {
@@ -1322,8 +1536,8 @@ pub(super) fn settle_integration_check_tx(
     now: i64,
 ) -> Result<bool> {
     let (status, exit_code, findings, reason, output_digest) =
-        match require_output_evidence(outcome) {
-            TaskCheckOutcome::Passed { output_digest } => {
+        match require_check_evidence(run, outcome) {
+            TaskCheckOutcome::Passed { output_digest, .. } => {
                 ("passed", Some(0), None, None, output_digest)
             }
             TaskCheckOutcome::Failed {
@@ -1348,12 +1562,18 @@ pub(super) fn settle_integration_check_tx(
     Ok(changed == 1)
 }
 
-fn require_output_evidence(outcome: TaskCheckOutcome) -> TaskCheckOutcome {
+fn require_check_evidence(run: &TaskCheckRun, outcome: TaskCheckOutcome) -> TaskCheckOutcome {
     match outcome {
-        TaskCheckOutcome::Passed { ref output_digest }
-            if !output_digest.as_deref().is_some_and(valid_output_digest) =>
-        {
+        TaskCheckOutcome::Passed {
+            ref output_digest, ..
+        } if !output_digest.as_deref().is_some_and(valid_output_digest) => {
             TaskCheckOutcome::Error("The check has no complete output evidence.".to_owned())
+        }
+        TaskCheckOutcome::Passed {
+            cargo_tests_passed: None,
+            ..
+        } if run.evidence == Some(CheckEvidence::CargoTests) => {
+            TaskCheckOutcome::Error("The required Cargo test evidence is missing.".to_owned())
         }
         _ => outcome,
     }
@@ -1514,12 +1734,12 @@ fn read_required_run(
                             "CheckRun workflow revision is missing",
                         )
                     })?;
+                    let definition = workflow.checks.get(&check_id);
                     next = Some(TaskCheckRun {
                         id: id.clone(),
-                        shared_cargo: workflow
-                            .checks
-                            .get(&check_id)
+                        shared_cargo: definition
                             .is_some_and(|check| check.exclusive.as_deref() == Some("cargo")),
+                        evidence: definition.and_then(|check| check.evidence),
                         check_id,
                         subject_key,
                         command: decode(&command)?,

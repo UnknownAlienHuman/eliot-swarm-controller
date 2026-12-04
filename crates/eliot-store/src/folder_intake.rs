@@ -3,7 +3,7 @@
 use super::*;
 use eliot_core::api::{
     TaskCreateRequest, TaskMutationResponse, TriggerAction, TriggerFolderIntakeRequest,
-    TriggerFolderSource, TriggersDefinition,
+    TriggerFolderSource,
 };
 use serde::{Deserialize, Serialize};
 
@@ -210,22 +210,8 @@ fn accepted_folder_trigger_on(
             "folder trigger is waiting for an earlier revision's firing",
         ));
     }
-    let encoded: String = tx
-        .query_row(
-            "SELECT definition FROM accepted_definitions
-             WHERE kind='triggers' AND revision=?1",
-            [revision],
-            |row| row.get(0),
-        )
-        .optional()
-        .map_err(sql_error!())?
+    let definition = definitions::triggers_at_revision(tx, revision)?
         .ok_or_else(|| Error::new(ErrorCode::StaleRevision, "folder trigger revision expired"))?;
-    let definition: TriggersDefinition = serde_json::from_str(&encoded).map_err(|_| {
-        Error::new(
-            ErrorCode::SourceIntegrity,
-            "accepted triggers are unreadable",
-        )
-    })?;
     let trigger = definition
         .triggers
         .into_iter()

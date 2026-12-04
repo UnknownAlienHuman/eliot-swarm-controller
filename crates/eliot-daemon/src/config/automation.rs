@@ -9,7 +9,6 @@ use std::{collections::BTreeMap, path::Path};
 /// Legacy Run grants are parsed only so startup can report an explicit
 /// migration blocker before dispatch starts.
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
-#[serde(deny_unknown_fields)]
 pub(crate) struct RunGrantConfig {
     #[serde(default)]
     pub(crate) interpreters: BTreeMap<String, toml::Value>,
@@ -18,7 +17,6 @@ pub(crate) struct RunGrantConfig {
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
-#[serde(deny_unknown_fields)]
 pub(crate) struct AutomationConfig {
     #[serde(default = "default_max_event_backlog")]
     pub(crate) max_event_backlog: i64,
@@ -39,7 +37,7 @@ pub(crate) struct AutomationConfig {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub(crate) struct GitBaseNoticeConfig {
     pub(crate) enabled: bool,
     pub(crate) wake: bool,
@@ -56,7 +54,6 @@ impl Default for GitBaseNoticeConfig {
 
 /// Settings-owned identity and bounds for a routing-aware backlog assignment.
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
 pub(crate) struct AssignmentConfig {
     pub(crate) folder: String,
     pub(crate) workspace: String,

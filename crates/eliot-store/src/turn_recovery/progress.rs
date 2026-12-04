@@ -1,7 +1,10 @@
 //! Commits stall evidence against the exact turn and its last native fact.
 
 use super::*;
-use eliot_core::{CommandScope, api::OwnerWait};
+use eliot_core::{
+    AttemptRole, AttemptStatus, CommandScope,
+    api::{OwnerWait, TaskStatus},
+};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NativeTurnProgress {
@@ -122,7 +125,7 @@ impl Store {
                 },
                 scope,
                 &runtime.op_id,
-                true,
+                scope.rev == task_attempts::load_task_execution_state_on(tx, &scope.task)?.rev,
             )?;
             record_stall_wait(
                 tx,
@@ -183,10 +186,12 @@ fn task_turn_progress_on(
     if task_attempts::task_source_runtime_on(conn, runtime)?.as_ref() != Some(runtime) {
         return Ok(None);
     }
-    let open: Option<(String, String, i64)> = conn.query_row(
-        "WITH started AS MATERIALIZED (
+    let open: Option<(String, String, i64)> = conn
+        .query_row(
+            "WITH started AS MATERIALIZED (
              SELECT json_extract(data,'$.turn_id') AS turn_id,
-                    json_extract(data,'$.scope') AS scope, seq
+                    json_extract(data,'$.scope') AS scope,
+                    json_extract(data,'$.scope.op_id') AS op_id, task_rev, seq
              FROM events INDEXED BY events_task_turn_progress
              WHERE task_id=?1 AND task_gen=?2 AND attempt_id=?3 AND runtime_id=?4
                  AND family IN ('turn','message','tool','request') AND kind='turn.started'
@@ -197,7 +202,9 @@ fn task_turn_progress_on(
              SELECT seq FROM events INDEXED BY events_task_turn_progress
              WHERE task_id=?1 AND task_gen=?2 AND attempt_id=?3 AND runtime_id=?4
                  AND family IN ('turn','message','tool','request') AND native_id IS NOT NULL
-                 AND current=1 AND seq>=started.seq AND json_extract(data,'$.turn_id')=started.turn_id
+                 AND seq>=started.seq AND task_rev=started.task_rev
+                 AND json_extract(data,'$.scope.op_id')=started.op_id
+                 AND json_extract(data,'$.turn_id')=started.turn_id
              ORDER BY seq DESC LIMIT 1
          ) FROM started WHERE NOT EXISTS (
              SELECT 1 FROM events INDEXED BY events_task_turn_progress
@@ -205,25 +212,30 @@ fn task_turn_progress_on(
                  AND family IN ('turn','message','tool','request')
                  AND kind IN ('turn.completed','turn.unknown') AND seq>started.seq
                  AND json_extract(data,'$.turn_id')=started.turn_id
-                 AND json_extract(data,'$.scope')=started.scope
+                 AND task_rev=started.task_rev AND json_extract(data,'$.scope.op_id')=started.op_id
          )",
-        params![runtime.task, runtime.r#gen, runtime.attempt_id, runtime.op_id],
-        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-    ).optional().map_err(sql_error!())?;
+            params![
+                runtime.task,
+                runtime.r#gen,
+                runtime.attempt_id,
+                runtime.op_id
+            ],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()
+        .map_err(sql_error!())?;
     let Some((turn_id, scope, native_seq)) = open else {
         return Ok(None);
     };
     let scope: CommandScope = tasks::decode(&scope)?;
     match task_attempts::require_current_task_scope_on(conn, &scope) {
         Ok(()) => {}
-        Err(error)
-            if matches!(
-                error.code,
-                ErrorCode::StaleRevision | ErrorCode::StaleGeneration
-            ) =>
-        {
-            return Ok(None);
+        Err(error) if error.code == ErrorCode::StaleRevision => {
+            if !retained_running_turn_on(conn, runtime, &scope)? {
+                return Ok(None);
+            }
         }
+        Err(error) if error.code == ErrorCode::StaleGeneration => return Ok(None),
         Err(error) => return Err(error),
     }
     Ok(Some(NativeTurnProgress {
@@ -232,6 +244,42 @@ fn task_turn_progress_on(
         command_id: None,
         task_scope: Some(scope),
     }))
+}
+
+/// A retained native turn remains observable after an edit advances the Task
+/// revision. This predicate is local to progress/stall observation: business
+/// input and result admission continue using the strict current-scope check.
+fn retained_running_turn_on(
+    conn: &Connection,
+    runtime: &CommandScope,
+    scope: &CommandScope,
+) -> Result<bool> {
+    if scope.task != runtime.task
+        || scope.r#gen != runtime.r#gen
+        || scope.attempt_id != runtime.attempt_id
+    {
+        return Ok(false);
+    }
+    // A turn may have been started after a committed revision_changed intent.
+    // Its scope is authenticated against this retained runtime by the same
+    // validator used for native source batches; its op_id need not be the
+    // runtime's original start op_id.
+    match task_attempts::require_task_source_scope_on(conn, runtime, scope) {
+        Ok(()) => {}
+        Err(error) if error.code == ErrorCode::SourceIntegrity => return Ok(false),
+        Err(error) => return Err(error),
+    }
+    let state = task_attempts::load_task_execution_state_on(conn, &runtime.task)?;
+    let Some(attempt) = state.current_attempt.as_ref() else {
+        return Ok(false);
+    };
+    Ok(state.status == TaskStatus::Running
+        && state.r#gen == scope.r#gen
+        && attempt.role == AttemptRole::Executor
+        && attempt.status == AttemptStatus::Running
+        && attempt.authorized_rev == state.rev
+        && scope.rev < attempt.authorized_rev
+        && scope.validate_owner(attempt).is_ok())
 }
 
 pub(super) fn record_stall_wait(

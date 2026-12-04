@@ -24,6 +24,8 @@ use tokio::task::JoinSet;
 use tokio::time::{Instant, sleep_until};
 use ulid::Ulid;
 
+mod cloud;
+
 const BATCH: usize = 32;
 const DISPATCH_LIMIT: usize = 4;
 const WAKE_RECOVERY_INTERVAL: Duration = Duration::from_secs(30);
@@ -32,6 +34,7 @@ const TASK_INITIAL_INPUT: &str = "Read .swarm/task.md and carry out the task in 
 #[derive(Clone)]
 enum TaskDispatch {
     Runtime(CommandScope),
+    CloudPoll(CommandScope),
     Result(String),
     Analysis(String),
     Cleanup(String),
@@ -42,7 +45,7 @@ enum TaskDispatch {
 impl TaskDispatch {
     fn task(&self) -> &str {
         match self {
-            Self::Runtime(scope) => &scope.task,
+            Self::Runtime(scope) | Self::CloudPoll(scope) => &scope.task,
             Self::Result(task)
             | Self::Analysis(task)
             | Self::Cleanup(task)
@@ -130,6 +133,7 @@ impl Router {
                             cursor = self.rebuild_task_queue(&mut queue).await?;
                             deferred.clear();
                         }
+                        self.queue_due_cloud_tasks(&mut queue).await?;
                         recovery_at = Instant::now() + WAKE_RECOVERY_INTERVAL;
                     }
                     if let Some((key, at)) = deadline && at <= now_ms() {
@@ -178,6 +182,7 @@ impl Router {
                             let worker = workers.spawn(async move {
                                 match work {
                                     TaskDispatch::Runtime(scope) => router.dispatch_task_intent(&scope, check_shutdown).await,
+                                    TaskDispatch::CloudPoll(scope) => router.poll_cloud_runtime(&scope, check_shutdown).await,
                                     TaskDispatch::Result(task) => router.drive_task_result(&task, check_shutdown).await,
                                     TaskDispatch::Analysis(task) => router.claim_task_analyst(&task, check_shutdown).await,
                                     TaskDispatch::Cleanup(task) => router.cleanup_terminal_task_workspace(&task, check_shutdown).await,
@@ -208,7 +213,7 @@ impl Router {
                         }
                         (TaskDispatch::Steer(steer),Ok(())) => queue.push(steer.scope.task),
                         (TaskDispatch::InfraProbe(_),Ok(())) => {}
-                        (TaskDispatch::Runtime(scope),Ok(())) => {
+                        (TaskDispatch::Runtime(scope) | TaskDispatch::CloudPoll(scope),Ok(())) => {
                             if self.inner.store.lock().await.has_task_result_work(&scope.task)? {
                                 queue.push(scope.task);
                             }
@@ -219,6 +224,9 @@ impl Router {
                             ).await {
                                 self.defer_task_reconcile(&scope.task, &defer_error, &mut deferred).await?;
                             }
+                        }
+                        (TaskDispatch::CloudPoll(scope),Err(error)) => {
+                            self.defer_task_reconcile(&scope.task, &error, &mut deferred).await?;
                         }
                         (TaskDispatch::Result(task) | TaskDispatch::Analysis(task) | TaskDispatch::Cleanup(task) | TaskDispatch::InfraProbe(task),Err(error)) => {
                             self.defer_task_reconcile(&task, &error, &mut deferred).await?;
@@ -248,7 +256,18 @@ impl Router {
         for key in store.task_result_work_keys()? {
             queue.push(key);
         }
+        for runtime in store.due_remote_task_runtimes(now_ms(), BATCH)? {
+            queue.push(runtime.scope.task);
+        }
         Ok(cursor)
+    }
+
+    async fn queue_due_cloud_tasks(&self, queue: &mut TaskQueue) -> Result<()> {
+        let store = self.inner.store.lock().await;
+        for runtime in store.due_remote_task_runtimes(now_ms(), BATCH)? {
+            queue.push(runtime.scope.task);
+        }
+        Ok(())
     }
 
     async fn queue_ready_tasks(&self, queue: &mut TaskQueue) -> Result<()> {
@@ -298,6 +317,9 @@ impl Router {
             let store = self.inner.store.lock().await;
             if let Some(scope) = store.next_task_runtime_intent(task_id, now_ms())? {
                 return Ok(Some(TaskDispatch::Runtime(scope)));
+            }
+            if let Some(runtime) = store.next_remote_task_runtime(task_id, now_ms())? {
+                return Ok(Some(TaskDispatch::CloudPoll(runtime.scope)));
             }
             if store.has_task_result_work(task_id)? {
                 return Ok(Some(TaskDispatch::Result(task_id.to_owned())));
@@ -635,6 +657,9 @@ impl Router {
     }
 
     async fn reconcile_task_start(&self, intent: &TaskRuntimeIntent) -> Result<()> {
+        if intent.attempt.route_binding.harness == cloud::HARNESS {
+            return Ok(());
+        }
         self.reconcile_task_start_with_adoption(intent, cfg!(any(windows, target_os = "linux")))
             .await
     }
@@ -697,46 +722,62 @@ impl Router {
                 store.plan_task_start_readback(&intent.scope, &operation_id(), now_ms())?
             };
             readback_scope = Some(readback.scope.clone());
-            #[cfg(any(windows, target_os = "linux"))]
-            if adopt {
+            if let Some(proof) = &readback.recovery_exit {
+                Some(proof.clone())
+            } else {
+                #[cfg(any(windows, target_os = "linux"))]
+                if adopt {
+                    match self
+                        .inner
+                        .plugin_host
+                        .adopt_task_runtime(intent, &readback.scope)
+                        .await
+                    {
+                        Ok(Some(events)) => {
+                            self.publish_locked(&events);
+                            return Ok(());
+                        }
+                        Ok(None) => {}
+                        Err(error) => readback_error = Some(error),
+                    }
+                }
                 match self
                     .inner
                     .plugin_host
-                    .adopt_task_runtime(intent, &readback.scope)
+                    .recover_task_custody(&readback, &intent.scope)
                     .await
                 {
-                    Ok(Some(events)) => {
-                        self.publish_locked(&events);
-                        return Ok(());
-                    }
-                    Ok(None) => {}
-                    Err(error) => readback_error = Some(error),
-                }
-            }
-            match self
-                .inner
-                .plugin_host
-                .recover_task_custody(&readback, &intent.scope)
-                .await
-            {
-                Ok(receipt)
-                    if receipt.scope == readback.scope
-                        && receipt.state == TaskRuntimeState::Stopped =>
-                {
-                    receipt
-                        .process
-                        .map(|identity| TaskStopProof::ProcessExited {
+                    Ok(receipt)
+                        if receipt.scope == readback.scope
+                            && receipt.state == TaskRuntimeState::Stopped =>
+                    {
+                        let identity = receipt.process.ok_or_else(|| {
+                            Error::new(
+                                ErrorCode::SourceIntegrity,
+                                "Task recovery receipt omitted its process identity",
+                            )
+                        })?;
+                        let proof = TaskStopProof::ProcessExited {
                             identity,
                             exit_code: receipt.exit_code,
                             observed_at_ms: now_ms(),
-                        })
-                }
-                Ok(_) => None,
-                Err(error) => {
-                    if readback_error.is_none() {
-                        readback_error = Some(error);
+                        };
+                        self.inner
+                            .store
+                            .lock()
+                            .await
+                            .record_task_start_recovery_exit(
+                                &intent.scope,
+                                &readback.scope,
+                                &proof,
+                            )?;
+                        Some(proof)
                     }
-                    None
+                    Ok(_) => None,
+                    Err(error) => {
+                        readback_error = Some(error);
+                        None
+                    }
                 }
             }
         } else {
@@ -829,6 +870,15 @@ impl Router {
                 }
             }
         };
+        if intent.attempt.route_binding.harness == cloud::HARNESS {
+            return match intent.intent_kind {
+                TaskIntentKind::Start => self.dispatch_cloud_start(intent, shutdown).await,
+                TaskIntentKind::Stop | TaskIntentKind::RevisionChanged => {
+                    self.stop_cloud_runtime(&intent, shutdown).await
+                }
+                TaskIntentKind::Readback => self.recover_task_start(scope).await,
+            };
+        }
         match intent.intent_kind {
             TaskIntentKind::Start if intent.recovery_deferred => {
                 if let Err(error) = self.reconcile_task_start(&intent).await {
@@ -2040,7 +2090,8 @@ impl Router {
             .route_qualification(&route_id)?;
         let deadline = std::time::Instant::now() + crate::adhoc::DISCOVERY_BUDGET;
         let router = self.clone();
-        let needs_owner = crate::adhoc::uses_qualified_executable(&route.harness);
+        let needs_owner = route.harness == cloud::HARNESS
+            || crate::adhoc::uses_qualified_executable(&route.harness);
         let executable = saved
             .as_ref()
             .and_then(|record| record.binding.target.executable.clone());
@@ -2180,6 +2231,7 @@ fn shared_task_wake(event: &Event) -> bool {
             event.kind.as_str(),
             "task.route_qualified"
                 | "task.launch_failed"
+                | "task.remote_terminal"
                 | "task.stop_confirmed"
                 | "task.custody_reaped"
                 | "claim.changed"

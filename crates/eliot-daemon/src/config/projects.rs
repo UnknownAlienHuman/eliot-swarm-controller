@@ -232,7 +232,6 @@ fn validate_chats_root(root: &Path, protected: &[PathBuf]) -> core::Result<PathB
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 pub(super) struct ProjectEntry {
     path: String,
     #[serde(default)]

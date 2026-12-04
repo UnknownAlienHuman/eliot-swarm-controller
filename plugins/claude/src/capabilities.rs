@@ -44,6 +44,10 @@ pub fn declaration() -> HarnessCapabilities {
             }),
         }),
         native_route: NativeRoute::FixedCredential("claude-cli-oauth"),
+        // Claude uses daemon-owned custody pending detached Runtime
+        // qualification. After restart, recovery may load the retained
+        // session in a new process once the old family has exited.
+        detached_runtime: false,
         profile: ProfileCapabilities {
             fields: &[
                 ProfileFieldDeclaration {
@@ -161,7 +165,6 @@ pub fn declaration() -> HarnessCapabilities {
         configure_session_mode: ConfigureSessionMode::WhenModelPresent,
         configure_requires_idle_turn: true,
         executable_stems: &["claude"],
-        windows_detached_stdio: true,
         version_prefixes: &["claude-code", "claude"],
         legacy_result_status: Some(legacy_result_outcome),
         input_token_accounting: InputTokenAccounting::ExcludesCacheWrites,

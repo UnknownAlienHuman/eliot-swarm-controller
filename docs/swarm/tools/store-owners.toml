@@ -869,6 +869,12 @@ legacy_writers = []
 callers = ["src/router/command/task_execution.rs"]
 
 [[table]]
+name = "task_stop_callbacks"
+owner = "src/task_attempts/detector.rs"
+legacy_writers = []
+callers = []
+
+[[table]]
 name = "task_detector_steers"
 owner = "src/task_attempts/detector.rs"
 legacy_writers = []
@@ -885,6 +891,12 @@ name = "task_runtime_intents"
 owner = "src/task_attempts.rs"
 legacy_writers = []
 callers = ["src/plugin_host/host/task_runtime.rs", "src/router/command/task_execution.rs"]
+
+[[table]]
+name = "task_remote_runtimes"
+owner = "src/task_attempts/remote.rs"
+legacy_writers = []
+callers = ["src/router/command/task_execution/cloud.rs", "src/router/task_records.rs"]
 
 [[table]]
 name = "task_admissions"

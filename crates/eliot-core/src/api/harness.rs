@@ -26,8 +26,15 @@ pub mod profile_blocks;
 
 pub use super::instructions::{ProjectInstructionRead, UserInstructionFiles};
 
-/// The native harness adapters the controller supports.
-pub const SUPPORTED_HARNESSES: &[&str] = &["codex", "claude", "muse", "opencode", "antigravity"];
+/// The native and remote execution adapters the controller supports.
+pub const SUPPORTED_HARNESSES: &[&str] = &[
+    "codex",
+    "claude",
+    "muse",
+    "opencode",
+    "antigravity",
+    "copilot",
+];
 
 /// How `configure` switches the live native session before Store records an overlay.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -545,7 +552,8 @@ pub struct HarnessCapabilities {
     pub launch_capabilities: Option<super::HarnessLaunchCapabilities>,
     /// Exact version and bounded OS prerequisite probe for shell credential denial.
     pub shell_credential_protection: Option<(&'static str, ShellCredentialProbe)>,
-    pub task_hook_surface: Option<(&'static str, super::TaskHookSurface)>,
+    /// Exact executable versions eligible for effective Task hook readback.
+    pub task_hook_surfaces: &'static [(&'static str, super::TaskHookSurface)],
     pub native_auth: Option<NativeAuthCapability>,
     pub auth_inventory: Option<NativeAuthInventory>,
     /// How to freeze a launch without a saved profile and seed its installed preset.
@@ -625,9 +633,6 @@ pub struct HarnessCapabilities {
     pub native_child_history_refusal: Option<&'static str>,
     /// Process executable stems owned by this harness runtime.
     pub executable_stems: &'static [&'static str],
-    /// The controlled Windows plugin and native agent communicate over pipes
-    /// and do not require an inherited console.
-    pub windows_detached_stdio: bool,
     /// This adapter can run in a separately owned Runtime on qualified platforms.
     pub detached_runtime: bool,
     /// Product prefixes stripped when normalizing `--version` strings.

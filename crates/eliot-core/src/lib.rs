@@ -2573,6 +2573,9 @@ fn bound_invalid_param_schema(schema: serde_json::Value) -> serde_json::Value {
     }
 }
 
+/// Failure location for retrying the same operation while the Store recovers.
+pub const STORE_WRITER_RECOVERING: &str = "store.writer_recovering";
+
 impl Error {
     /// A bounded, schema-owned field path and expectation; never a rejected value.
     pub fn invalid_field(field: impl Into<String>, expected: impl Into<String>) -> Self {

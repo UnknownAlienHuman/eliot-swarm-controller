@@ -1,8 +1,9 @@
 //! Freezes detector evidence with the native completion and owns its outbox.
 
-use super::*;
+use super::{runtime::require_native_key, *};
 use eliot_core::{TaskDetectorAction, TaskDetectorCounters, TaskTurnSnapshot};
 use std::path::PathBuf;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 /// F is supplied by the daemon's Git port for an exact admitted turn.
 pub struct TaskTurnCapture {
@@ -10,6 +11,28 @@ pub struct TaskTurnCapture {
     pub turn_op_id: String,
     pub fingerprint: String,
     pub project_check_required: bool,
+}
+
+/// A native invocation admitted by an adapter with qualified retry identity.
+/// The transport supplies the Runtime and authorized scope, not hook input.
+#[derive(Serialize)]
+pub struct TaskStopCallback {
+    pub runtime: CommandScope,
+    pub scope: CommandScope,
+    pub session: core::TaskNativeSession,
+    pub turn_id: String,
+    pub invocation_id: String,
+    pub deadline_ms: i64,
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+pub enum TaskStopDecision {
+    Continue,
+    Block {
+        check_run_id: String,
+        correction: String,
+    },
 }
 
 #[derive(Clone)]
@@ -21,6 +44,137 @@ pub struct TaskDetectorSteer {
 }
 
 impl Store {
+    /// Only a qualified, live callback can request a decision. The adapter
+    /// must still apply any returned block within the original native deadline.
+    pub fn decide_task_stop_callback(
+        &mut self,
+        callback: &TaskStopCallback,
+        live_until: Instant,
+        capture: Option<&TaskTurnCapture>,
+    ) -> Result<Change<TaskStopDecision>> {
+        let digest = stop_callback_digest(callback)?;
+        let continue_without_write = || Change {
+            value: TaskStopDecision::Continue,
+            events: Vec::new(),
+        };
+        let mut change = self.task_write(|tx| {
+            let previous = retained_stop_decision(tx, callback, &digest)?;
+            if !stop_callback_live(callback, live_until) || !current_stop_turn(tx, callback)? {
+                return Ok(continue_without_write());
+            }
+            if let Some(value) = previous {
+                return Ok(Change {
+                    value,
+                    events: Vec::new(),
+                });
+            }
+            let scope = &callback.scope;
+            let evidence = if let Some(capture) = capture
+                && capture.turn_id == callback.turn_id
+                && capture_boundary_on(tx, &callback.runtime, scope, &callback.turn_id)?
+                    .is_some_and(|(op_id, _, _)| op_id == capture.turn_op_id)
+            {
+                task_check_evidence_on(
+                    tx,
+                    scope,
+                    &capture.fingerprint,
+                    capture.project_check_required,
+                )?
+                .map(|(check_key, correction)| {
+                    (
+                        TaskTurnSnapshot {
+                            fingerprint: capture.fingerprint.clone(),
+                            check_key,
+                        },
+                        correction,
+                    )
+                })
+            } else {
+                None
+            };
+            let mut counters = read_detector_counters(tx, &scope.task)?;
+            let mut decision = TaskStopDecision::Continue;
+            let mut snapshot = None;
+            if let Some((current, correction)) = evidence {
+                if counters.stop_blocks != 0 {
+                    let previous = previous_stop_snapshot(tx, scope, i64::MAX)?;
+                    counters.observe_stop_progress(previous.as_ref(), &current);
+                }
+                if let Some((check_run_id, correction)) = correction
+                    && counters.commit_stop_block()
+                {
+                    decision = TaskStopDecision::Block {
+                        check_run_id,
+                        correction,
+                    };
+                }
+                snapshot = Some(current);
+            }
+            if !stop_callback_live(callback, live_until) {
+                return Ok(continue_without_write());
+            }
+            let blocked = matches!(decision, TaskStopDecision::Block { .. });
+            let event = insert_daemon_event(
+                tx,
+                stop_now_ms(),
+                "task.stop_callback",
+                "task",
+                None,
+                None,
+                json!({
+                    "scope":scope, "runtime_id":callback.runtime.op_id,
+                    "turn_id":callback.turn_id, "invocation_id":callback.invocation_id,
+                    "blocked":blocked, "stop_blocks":counters.stop_blocks,
+                }),
+            )?;
+            db!(tx.execute(
+                "INSERT INTO task_stop_callbacks(runtime_id,callback_id,task_id,attempt_id,
+                     rev,gen,turn_id,deadline_ms,digest,snapshot,decision,event_seq)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
+                params![
+                    callback.runtime.op_id,
+                    callback.invocation_id,
+                    scope.task,
+                    scope.attempt_id,
+                    scope.rev,
+                    scope.r#gen,
+                    callback.turn_id,
+                    callback.deadline_ms,
+                    digest,
+                    snapshot.as_ref().map(encode_json).transpose()?,
+                    encode_json(&decision)?,
+                    event.seq
+                ],
+            ));
+            if snapshot.is_some() {
+                super::super::tasks::set_task_detector_counters_tx(tx, scope, counters)?;
+            }
+            if !stop_callback_live(callback, live_until) {
+                return Err(Error::new(
+                    ErrorCode::Busy,
+                    "Task Stop callback deadline elapsed",
+                ));
+            }
+            Ok(Change {
+                value: decision,
+                events: vec![event],
+            })
+        })?;
+        if !stop_callback_live(callback, live_until) {
+            change.value = TaskStopDecision::Continue;
+        }
+        Ok(change)
+    }
+
+    /// Historical readback never grants permission to apply a native reply.
+    pub fn read_task_stop_callback(
+        &self,
+        callback: &TaskStopCallback,
+    ) -> Result<Option<TaskStopDecision>> {
+        self.ensure_committed_reads()?;
+        retained_stop_decision(&self.connection, callback, &stop_callback_digest(callback)?)
+    }
+
     pub fn task_turn_capture_boundary(
         &self,
         runtime: &CommandScope,
@@ -201,6 +355,120 @@ fn capture_boundary_on(
     ).optional().map_err(sql_error!())
 }
 
+fn stop_callback_digest(callback: &TaskStopCallback) -> Result<Vec<u8>> {
+    callback.scope.validate()?;
+    callback.runtime.validate()?;
+    callback.session.validate()?;
+    require_native_key(&callback.invocation_id, "stop invocation id")?;
+    require_native_key(&callback.turn_id, "turn id")?;
+    if callback.runtime.execution_scope() != callback.scope.execution_scope()
+        || callback.deadline_ms <= 0
+    {
+        return Err(Error::new(
+            ErrorCode::ScopeMismatch,
+            "Invalid Task Stop callback binding",
+        ));
+    }
+    canonical::digest(&json!(callback))
+}
+
+fn stop_now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|duration| i64::try_from(duration.as_millis()).ok())
+        .unwrap_or(i64::MAX)
+}
+
+fn stop_callback_live(callback: &TaskStopCallback, until: Instant) -> bool {
+    let remaining_ms = callback.deadline_ms.saturating_sub(stop_now_ms());
+    (1..=2_000).contains(&remaining_ms) && Instant::now() < until
+}
+
+fn current_stop_turn(conn: &Connection, callback: &TaskStopCallback) -> Result<bool> {
+    let scope = &callback.scope;
+    if task_source_runtime_on(conn, scope)?.as_ref() != Some(&callback.runtime) {
+        return Ok(false);
+    }
+    Ok(db!(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM tasks t
+           JOIN task_attempts a ON a.attempt_id=t.current_attempt_id
+           JOIN task_attempt_custody c ON c.attempt_id=a.attempt_id
+           JOIN task_runtime_intents r ON r.attempt_id=a.attempt_id
+         WHERE t.id=?1 AND t.rev=?2 AND t.gen=?3 AND a.attempt_id=?4 AND a.authorized_rev=t.rev
+           AND t.status='running' AND a.role='executor' AND a.status='running'
+           AND c.turn_id=?5 AND c.turn_start_state='applied'
+           AND c.native_scope=?6 AND c.native_ref=?7
+           AND r.scope_json=?8 AND r.kind IN ('start','revision_changed') AND r.state='applied'
+           AND NOT EXISTS(SELECT 1 FROM events e WHERE e.runtime_id=?9 AND e.task_id=t.id
+               AND e.attempt_id=a.attempt_id AND e.task_gen=t.gen
+               AND e.source='runtime' AND e.kind='turn.completed'
+               AND json_extract(e.data,'$.turn_id')=c.turn_id))",
+        params![
+            scope.task,
+            scope.rev,
+            scope.r#gen,
+            scope.attempt_id,
+            callback.turn_id,
+            callback.session.native_scope,
+            callback.session.native_ref,
+            encode_json(scope)?,
+            callback.runtime.op_id,
+        ],
+        |row| row.get(0),
+    )))
+}
+
+fn retained_stop_decision(
+    conn: &Connection,
+    callback: &TaskStopCallback,
+    digest: &[u8],
+) -> Result<Option<TaskStopDecision>> {
+    let row: Option<(Vec<u8>, String)> = db!(conn.query_row(
+        "SELECT digest,decision FROM task_stop_callbacks WHERE runtime_id=?1 AND callback_id=?2",
+        params![callback.runtime.op_id, callback.invocation_id],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    ).optional());
+    let Some((retained_digest, decision)) = row else {
+        return Ok(None);
+    };
+    if retained_digest != digest {
+        return Err(Error::new(
+            ErrorCode::IdConflict,
+            "Task Stop callback binding changed",
+        ));
+    }
+    serde_json::from_str(&decision).map(Some).map_err(|_| {
+        Error::new(
+            ErrorCode::SourceIntegrity,
+            "Invalid retained Task Stop outcome",
+        )
+    })
+}
+
+fn previous_stop_snapshot(
+    conn: &Connection,
+    scope: &CommandScope,
+    before: i64,
+) -> Result<Option<TaskTurnSnapshot>> {
+    let snapshot: Option<String> = db!(conn
+        .query_row(
+            "SELECT snapshot FROM (
+             SELECT snapshot,source_seq AS seq FROM task_counter_observations
+              WHERE task_id=?1 AND gen=?2 AND rev=?3 AND source_seq<?4
+                AND applied=1 AND snapshot IS NOT NULL
+             UNION ALL
+             SELECT snapshot,event_seq AS seq FROM task_stop_callbacks
+              WHERE task_id=?1 AND gen=?2 AND rev=?3 AND event_seq<?4
+                AND snapshot IS NOT NULL
+         ) ORDER BY seq DESC LIMIT 1",
+            params![scope.task, scope.r#gen, scope.rev, before],
+            |row| row.get(0),
+        )
+        .optional());
+    snapshot.as_deref().map(decode_snapshot).transpose()
+}
+
 pub(in crate::task_attempts) fn read_detector_counters(
     conn: &Connection,
     task_id: &str,
@@ -262,13 +530,13 @@ pub(crate) fn record_task_turn_observation_tx(
         && capture_boundary_on(tx, runtime, scope, turn_id)?
             .is_some_and(|(op_id, _, _)| capture.turn_op_id == op_id)
     {
-        task_check_key_on(
+        task_check_evidence_on(
             tx,
             scope,
             &capture.fingerprint,
             capture.project_check_required,
         )?
-        .map(|check_key| TaskTurnSnapshot {
+        .map(|(check_key, _)| TaskTurnSnapshot {
             fingerprint: capture.fingerprint.clone(),
             check_key,
         })
@@ -288,6 +556,12 @@ pub(crate) fn record_task_turn_observation_tx(
             )
             .optional());
         let previous = previous.as_deref().map(decode_snapshot).transpose()?;
+        if let Some(snapshot) = snapshot.as_ref()
+            && counters.stop_blocks != 0
+        {
+            let last_stop_snapshot = previous_stop_snapshot(tx, scope, event.seq)?;
+            counters.observe_stop_progress(last_stop_snapshot.as_ref(), snapshot);
+        }
         counters.observe_turn(previous.as_ref(), snapshot.as_ref(), false)
     } else {
         None
@@ -369,25 +643,25 @@ fn decode_snapshot(encoded: &str) -> Result<TaskTurnSnapshot> {
     })
 }
 
-fn task_check_key_on(
+type CheckEvidence = (String, Option<(String, String)>);
+
+fn task_check_evidence_on(
     conn: &Connection,
     scope: &CommandScope,
     fingerprint: &str,
     project_check_required: bool,
-) -> Result<Option<String>> {
-    let workflow: String = db!(conn.query_row(
-        "SELECT w.definition FROM tasks t JOIN accepted_definitions w ON w.kind='workflow'
-         AND w.revision=COALESCE(t.workflow_rev,t.creation_workflow_rev) WHERE t.id=?1 AND t.rev=?2",
-        params![scope.task,scope.rev],
+) -> Result<Option<CheckEvidence>> {
+    let workflow_rev: i64 = db!(conn.query_row(
+        "SELECT COALESCE(workflow_rev,creation_workflow_rev) FROM tasks WHERE id=?1 AND rev=?2",
+        params![scope.task, scope.rev],
         |row| row.get(0),
     ));
-    let workflow: core::api::WorkflowDefinition =
-        serde_json::from_str(&workflow).map_err(|_| {
-            Error::new(
-                ErrorCode::SourceIntegrity,
-                "Stored Task workflow is invalid",
-            )
-        })?;
+    let workflow = definitions::workflow_at_revision(conn, workflow_rev)?.ok_or_else(|| {
+        Error::new(
+            ErrorCode::SourceIntegrity,
+            "Stored Task workflow is missing",
+        )
+    })?;
     let mut keys: std::collections::BTreeMap<String, (String, Option<i32>, Option<String>)> =
         workflow
             .checks
@@ -401,14 +675,25 @@ fn task_check_key_on(
         );
     }
     let mut rows = db!(conn.prepare_cached(
-        "SELECT check_id,status,exit_code,output_digest FROM (
-             SELECT check_id,status,exit_code,output_digest,
+        "SELECT check_id,status,exit_code,output_digest,id,
+                CASE WHEN attempt_id=?5 AND status='failed' AND exit_code IS NOT NULL
+                      AND length(CAST(findings AS BLOB))<=?6 THEN findings END
+         FROM (
+             SELECT id,attempt_id,check_id,status,exit_code,output_digest,findings,
                ROW_NUMBER() OVER (PARTITION BY check_id ORDER BY finished_at DESC,started_at DESC,id DESC) AS latest
              FROM check_runs WHERE task_id=?1 AND rev=?2 AND gen=?3 AND detector_fingerprint=?4
                AND status<>'superseded'
          ) WHERE latest=1 ORDER BY check_id",
     ));
-    let mut rows = db!(rows.query(params![scope.task, scope.rev, scope.r#gen, fingerprint]));
+    let mut rows = db!(rows.query(params![
+        scope.task,
+        scope.rev,
+        scope.r#gen,
+        fingerprint,
+        scope.attempt_id,
+        core::limits::MAX_TEXT_BYTES as i64,
+    ]));
+    let mut correction = None;
     while let Some(row) = db!(rows.next()) {
         let id: String = db!(row.get(0));
         let status: String = db!(row.get(1));
@@ -421,11 +706,17 @@ fn task_check_key_on(
         if output.is_none() {
             return Ok(None);
         }
+        if correction.is_none()
+            && let Some(findings) = db!(row.get::<_, Option<String>>(5))
+            && !findings.trim().is_empty()
+        {
+            correction = Some((db!(row.get(4)), findings));
+        }
         keys.insert(id, (status, exit_code, output));
     }
     let checks = keys
         .into_iter()
         .map(|(id, (status, exit_code, output))| (id, status, exit_code, output))
         .collect::<Vec<_>>();
-    encode_json(&checks).map(Some)
+    encode_json(&checks).map(|check_key| Some((check_key, correction)))
 }

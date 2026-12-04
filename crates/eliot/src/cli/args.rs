@@ -534,6 +534,15 @@ pub(crate) struct DiscoverArgs {
     pub(crate) after: Option<String>,
     #[arg(long)]
     pub(crate) archived: bool,
+    /// Recheck this session on the selected inventory page for Task adoption.
+    #[arg(long, value_name = "NATIVE_REF", requires_all = ["scope", "project", "route"])]
+    pub(crate) check_adoption: Option<String>,
+    /// Registered Project for the read-only adoption preflight.
+    #[arg(long, value_name = "PROJECT", requires = "check_adoption")]
+    pub(crate) project: Option<String>,
+    /// Accepted Task route for the read-only adoption preflight.
+    #[arg(long, value_name = "ROUTE", requires = "check_adoption")]
+    pub(crate) route: Option<String>,
     #[command(flatten)]
     pub(crate) page: PageArgs,
 }
@@ -2500,6 +2509,9 @@ pub(crate) enum PluginCommand {
     /// Internal Antigravity plugin entry point (hidden).
     #[command(hide = true)]
     Antigravity,
+    /// Internal GitHub Copilot qualification plugin entry point (hidden).
+    #[command(hide = true)]
+    Copilot,
     /// Internal Antigravity command-hook entry point (hidden).
     #[command(name = "antigravity-hook", hide = true)]
     AntigravityHook,

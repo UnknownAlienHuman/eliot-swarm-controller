@@ -563,6 +563,7 @@ pub(crate) struct SendAssociation {
     pub turn_id: String,
     pub context: Vec<ContextItem>,
     pub effort: Option<String>,
+    pub corrections: Option<eliot_core::TaskInputCorrections>,
 }
 
 struct EventProcessor {
@@ -688,6 +689,29 @@ impl EventHandle {
                 )
             })?
             .start_turn_clock()
+    }
+
+    pub(crate) async fn retain_task_turn_correction(
+        &self,
+        session_id: &str,
+        command_id: &str,
+        turn_id: &str,
+        input: &eliot_core::TaskInputCorrections,
+    ) -> Result<()> {
+        let source = self.task.as_ref().ok_or_else(|| {
+            Error::new(
+                ErrorCode::ScopeMismatch,
+                "Muse events do not belong to a Task Attempt",
+            )
+        })?;
+        let native_id = event_id(session_id, turn_id, turn_id, "turn.started")?;
+        source
+            .retain_turn_correction(
+                native_id,
+                json!({"command_id":command_id, "turn_id":turn_id}),
+                input,
+            )
+            .await
     }
 
     pub(crate) async fn wait_for_terminal(&self, turn: &str, deadline: Instant) -> bool {
@@ -1682,6 +1706,7 @@ impl EventProcessor {
             turn_id,
             context,
             effort,
+            corrections,
         } = send;
         if !self.status.ready
             || self.status.session_id.is_none()
@@ -1732,7 +1757,19 @@ impl EventProcessor {
         if !context.is_empty() {
             data["context_outcomes"] = json!(next_input_outcomes(&context, &command_id));
         }
-        self.commit_event("turn.started", native_id, data).await?;
+        if let Some(input) = corrections {
+            let source = self.task.as_ref().ok_or_else(|| {
+                Error::new(
+                    ErrorCode::ScopeMismatch,
+                    "Muse correction has no Task event source",
+                )
+            })?;
+            source
+                .retain_turn_correction(native_id, data, &input)
+                .await?;
+        } else {
+            self.commit_event("turn.started", native_id, data).await?;
+        }
         self.pending_native_starts.remove(&native_command_id);
         self.messages = TurnMessages::default();
         self.flush_buffer().await?;
@@ -2885,10 +2922,18 @@ impl EventProcessor {
             if !self.gap_reported {
                 self.record_coverage_gap(
                     "Muse frame names the retained unknown turn; it stays unknown for Owner resolution",
-                    &["session", "turn", "message", "tool", "request"],
+                    &["turn", "message", "tool", "request"],
                 )
                 .await?;
             }
+            return Ok(());
+        }
+        if is_owned_subagent_presentation(&method, &params, self.status.session_id.as_deref()) {
+            // Muse emits subagent transcript items in the parent's retained
+            // session. Their turnId can name an earlier parent turn when a
+            // late child notification arrives; the workflow item owns child
+            // lifecycle and attribution, so these presentation frames must
+            // not be rebound to the currently active parent turn.
             return Ok(());
         }
         if is_workflow_item_frame(&method, &params) {
@@ -5145,6 +5190,47 @@ impl EventProcessor {
         };
         (source, &mut self.messages)
     }
+}
+
+/// Return true only for a well-formed subagent transcript item from this
+/// exact owned session. Workflow items carry the authoritative child
+/// lifecycle; this secondary presentation view is safe to ignore even when
+/// its parent turn has already ended.
+fn is_owned_subagent_presentation(
+    method: &str,
+    params: &Value,
+    owned_session_id: Option<&str>,
+) -> bool {
+    if !matches!(method, "item/started" | "item/updated" | "item/completed")
+        || params.pointer("/item/kind").and_then(Value::as_str) != Some("subagent")
+    {
+        return false;
+    }
+    let Some(owned_session_id) = owned_session_id else {
+        return false;
+    };
+    let Ok(NativeItemStartedNotification {
+        session_id, item, ..
+    }) = serde_json::from_value(params.clone())
+    else {
+        return false;
+    };
+    session_id == owned_session_id
+        && !item.item_id.trim().is_empty()
+        && item.revision > 0
+        && !item.status.trim().is_empty()
+        && item
+            .turn_id
+            .as_deref()
+            .is_some_and(|turn_id| !turn_id.trim().is_empty())
+        && params
+            .pointer("/item/subagentId")
+            .and_then(Value::as_str)
+            .is_some_and(|value| !value.trim().is_empty())
+        && params
+            .pointer("/item/workflowRunId")
+            .and_then(Value::as_str)
+            .is_some_and(|value| !value.trim().is_empty())
 }
 
 async fn run(

@@ -18,6 +18,115 @@ pub(crate) struct TaskWorkspaceResult {
 }
 
 impl WorkspaceManager {
+    /// Pin an authenticated cloud result into the registered Project's shared
+    /// object database without checking it out into an executor Workspace.
+    pub(crate) async fn pin_cloud_task_result(
+        &self,
+        scope: &CommandScope,
+        input: &WorkspacePreparationInput,
+        oid: &str,
+    ) -> Result<TaskWorkspaceResult> {
+        if !eliot_core::api::is_git_oid(oid) || input.base_oid.is_empty() {
+            return Err(problem(
+                ErrorCode::SourceIntegrity,
+                "Cloud result has an invalid pinned OID",
+            ));
+        }
+        scope.validate()?;
+        let reference = format!("refs/swarm/cloud/{}-g{}", scope.task, scope.r#gen);
+        let root = Path::new(&input.repo_path);
+        let git = GitProbe::new()?;
+        let deadline = Instant::now() + CLEANUP_TIME;
+        let resolved = git
+            .workspace_command(
+                root,
+                &["rev-parse", "--verify", &format!("{oid}^{{commit}}")],
+                deadline,
+            )
+            .await?;
+        if resolved.code != 0 || String::from_utf8_lossy(&resolved.stdout).trim() != oid {
+            return Err(problem(
+                ErrorCode::SourceIntegrity,
+                "Pinned cloud result commit is unavailable in the registered Project",
+            ));
+        }
+        let existing = git
+            .workspace_command(
+                root,
+                &["rev-parse", "--verify", &format!("{reference}^{{commit}}")],
+                deadline,
+            )
+            .await?;
+        if existing.code == 0 {
+            if String::from_utf8_lossy(&existing.stdout).trim() != oid {
+                return Err(problem(
+                    ErrorCode::Conflict,
+                    "Cloud result ref is already pinned to a different OID",
+                ));
+            }
+        } else {
+            let created = git
+                .workspace_command(root, &["update-ref", &reference, oid, ""], deadline)
+                .await?;
+            if created.code != 0 {
+                let reread = git
+                    .workspace_command(
+                        root,
+                        &["rev-parse", "--verify", &format!("{reference}^{{commit}}")],
+                        deadline,
+                    )
+                    .await?;
+                if reread.code != 0 || String::from_utf8_lossy(&reread.stdout).trim() != oid {
+                    return Err(problem(
+                        ErrorCode::Conflict,
+                        "Cloud result ref could not be safely pinned",
+                    ));
+                }
+            }
+        }
+        let tree_ref = format!("{oid}^{{tree}}");
+        let tree_output = git
+            .workspace_command(root, &["rev-parse", "--verify", &tree_ref], deadline)
+            .await?;
+        let tree = String::from_utf8_lossy(&tree_output.stdout)
+            .trim()
+            .to_owned();
+        if tree_output.code != 0 || !eliot_core::api::is_git_oid(&tree) {
+            return Err(problem(
+                ErrorCode::SourceIntegrity,
+                "Cloud result tree could not be resolved",
+            ));
+        }
+        let ancestry = git
+            .workspace_command(
+                root,
+                &["merge-base", "--is-ancestor", &input.base_oid, oid],
+                deadline,
+            )
+            .await?;
+        let rework_complete = match ancestry.code {
+            0 => true,
+            1 => false,
+            _ => {
+                return Err(problem(
+                    ErrorCode::Unavailable,
+                    "Git could not verify the cloud result base",
+                ));
+            }
+        };
+        let paths = if rework_complete {
+            git.scope_committed(root, &input.base_oid, oid).await?
+        } else {
+            Vec::new()
+        };
+        Ok(TaskWorkspaceResult {
+            commit: oid.to_owned(),
+            tree,
+            paths,
+            rework_complete,
+        })
+    }
+
     /// Capture after confirmed writer exit and source drain, while the stop
     /// still fences reuse of this Workspace.
     pub(crate) async fn capture_stopped_task(

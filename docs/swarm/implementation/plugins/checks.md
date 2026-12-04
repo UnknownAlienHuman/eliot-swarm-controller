@@ -30,6 +30,7 @@ artifact = "subject.commit"
 - CheckRun действителен только для ключа {base, tree, workflow_revision, command_revision, environment}. Новый candidate/revision/gen делает старый результат superseded.
 - The runner hashes the same allowlisted environment snapshot it gives the local process. The Store
   records that binding before execution. Secret scans and project checks use separate CheckRun kinds.
+- An accepted `[checks.<id>]` can set `evidence = "cargo_tests"`. Both Task check phases then require exit code zero and a plain libtest summary on stdout with at least one passed test and zero failures. A compile-only, all-zero or missing summary leaves the Gate closed. The run receipt retains the positive count with its output digest. Use the standard libtest output, for example `cargo test -p eliot-core -- --color never`. With no evidence selector, the check uses its exit status and complete output.
 - Both Task phases use a disposable checkout of the frozen commit and a per-run temporary directory. The local CheckRun receipt binds the deadline, supervisor custody and completion to the existing run. Recovery reads the receipt, waits for any original process family to settle, and keeps the Gate closed when a result cannot be recovered.
 - A CI CheckRun binds the repository, exact prepared outgoing OID, required check or status identity, accepted workflow revision and configured producer. The check writer records the evidence for the current subject. Local checks remain independently required.
 

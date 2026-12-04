@@ -105,6 +105,8 @@ async fn probe_task_route_capabilities(
         reason = "This statement starts the owned Antigravity capability probe."
     )]
     let mut command = tokio::process::Command::new(&executable.path);
+    #[cfg(windows)]
+    eliot_plugin::native_cli::hide_console(&mut command);
     command
         .arg("acp")
         .current_dir(std::env::temp_dir())

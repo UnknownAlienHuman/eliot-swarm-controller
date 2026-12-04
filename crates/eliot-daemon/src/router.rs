@@ -213,6 +213,22 @@ fn error_from_wire_code(code: &str, message: &str) -> Error {
     }
 }
 
+fn retry_restart_resume_admission(code: &ErrorCode) -> bool {
+    matches!(
+        code,
+        ErrorCode::Busy
+            | ErrorCode::Capacity
+            | ErrorCode::CapacityUnavailable
+            | ErrorCode::DaemonUpdateInProgress
+            | ErrorCode::Internal
+            | ErrorCode::PlatformIo
+            | ErrorCode::ProviderHeld
+            | ErrorCode::Timeout
+            | ErrorCode::Unavailable
+            | ErrorCode::Unknown
+    )
+}
+
 #[derive(Clone)]
 pub(crate) struct Router {
     inner: Arc<RouterInner>,
@@ -304,7 +320,7 @@ struct RouterInner {
     attention: crate::config::AttentionConfig,
     attention_threshold_cache: Mutex<attention::ThresholdCache>,
     background_wake_max_wait_ms: i64,
-    /// Automatic handoff covers only sessions lost since this daemon started.
+    /// Ordinary live-loss handoff starts at this daemon's startup time.
     started_at_ms: i64,
     owner_token: String,
     cloud_mcp_credential: OnceLock<String>,
@@ -1615,6 +1631,19 @@ impl Router {
         self.inner.plugin_host.recover_agent_journals().await
     }
 
+    #[cfg(any(windows, target_os = "linux"))]
+    pub(crate) async fn reap_refused_runtime(
+        &self,
+        generation: &eliot_store::RetainedGeneration,
+        exit_proven: bool,
+        allow_stop: bool,
+    ) -> Result<bool> {
+        self.inner
+            .plugin_host
+            .reap_refused_runtime(generation, exit_proven, allow_stop)
+            .await
+    }
+
     pub(crate) async fn recover_accepted_commands(&self) -> Result<()> {
         let mut after = None;
         loop {
@@ -1662,6 +1691,7 @@ impl Router {
             return Ok(());
         }
         let mut after = None;
+        let mut retry_error = None;
         loop {
             let candidates = {
                 let store = self.inner.store.lock().await;
@@ -1682,18 +1712,34 @@ impl Router {
                 self.note_update_boot_request(&candidate.agent, candidate.generation)
                     .await;
                 match self.prepare_restart_resume(&candidate).await {
-                    Some(admission)
+                    Ok(admission)
                         if admission.is_new && command_needs_worker(&admission.command) =>
                     {
                         let target = Some((candidate.agent, candidate.generation));
                         self.queue_boot_resume(&mut workers, &admission, target)
                             .await?;
                     }
-                    Some(_) | None => {
+                    Ok(_) => {
                         self.note_update_boot_not_dispatched(
                             &candidate.agent,
                             candidate.generation,
                         );
+                    }
+                    Err(error) => {
+                        self.note_update_boot_not_dispatched(
+                            &candidate.agent,
+                            candidate.generation,
+                        );
+                        if retry_restart_resume_admission(&error.code) {
+                            retry_error.get_or_insert(error);
+                        } else {
+                            self.report_restart_resume_blocked(
+                                &candidate.agent,
+                                candidate.generation,
+                                error,
+                            )
+                            .await;
+                        }
                     }
                 }
             }
@@ -1701,7 +1747,7 @@ impl Router {
             tokio::task::yield_now().await;
         }
         self.signal_progress();
-        Ok(())
+        retry_error.map_or(Ok(()), Err)
     }
 
     async fn queue_boot_resume(
@@ -1791,41 +1837,24 @@ impl Router {
     async fn prepare_restart_resume(
         &self,
         candidate: &RestartResumeCandidate,
-    ) -> Option<Admission> {
+    ) -> Result<Admission> {
         if candidate.interrupted && candidate.undelivered_send_text.is_some() {
-            self.report_restart_resume_blocked(
-                &candidate.agent,
-                candidate.generation,
-                Error::new(
-                    ErrorCode::BadState,
-                    "restart has both an interrupted turn and an undelivered launch input",
-                ),
-            )
-            .await;
-            return None;
+            return Err(Error::new(
+                ErrorCode::BadState,
+                "restart has both an interrupted turn and an undelivered launch input",
+            ));
         }
         let id = ulid::Ulid::generate().to_string();
         let args = if candidate.interrupted {
-            match self
+            let text = self
                 .continuation_brief(
                     &candidate.agent,
                     candidate.generation,
                     candidate.turn_id.as_deref(),
                     &id,
                 )
-                .await
-            {
-                Ok(text) => json!({"text": text}),
-                Err(error) => {
-                    self.report_restart_resume_blocked(
-                        &candidate.agent,
-                        candidate.generation,
-                        error,
-                    )
-                    .await;
-                    return None;
-                }
-            }
+                .await?;
+            json!({"text": text})
         } else if let Some(text) = candidate.undelivered_send_text.as_deref() {
             json!({"text": text})
         } else {
@@ -1843,49 +1872,21 @@ impl Router {
             probe: false,
             trusted_review_labels: None,
         };
-        let prepared = match self.prepare_submission(request, &Principal::Owner).await {
-            Ok(prepared) => prepared,
-            Err(error) => {
-                self.report_restart_resume_blocked(&candidate.agent, candidate.generation, error)
-                    .await;
-                return None;
-            }
-        };
+        let prepared = self.prepare_submission(request, &Principal::Owner).await?;
         let PreparedSubmission { request, workspace } = prepared;
         if workspace.is_some() {
-            let error = Error::new(
+            return Err(Error::new(
                 ErrorCode::Unsupported,
                 "automatic restart Resume cannot prepare a workspace",
-            );
-            self.report_restart_resume_blocked(&candidate.agent, candidate.generation, error)
-                .await;
-            return None;
+            ));
         }
-        let result = {
-            let mut store = self.inner.store.lock().await;
-            match self.check_command_admission_mode("resume") {
-                Err(error) => Err(error),
-                Ok(()) => {
-                    match store.submit_restart_resume(request, candidate.interrupted, now_ms()) {
-                        Ok(admission) => {
-                            if !admission.events.is_empty() {
-                                self.publish_locked(&admission.events);
-                            }
-                            Ok(admission)
-                        }
-                        Err(error) => Err(error),
-                    }
-                }
-            }
-        };
-        match result {
-            Ok(admission) => Some(admission),
-            Err(error) => {
-                self.report_restart_resume_blocked(&candidate.agent, candidate.generation, error)
-                    .await;
-                None
-            }
+        let mut store = self.inner.store.lock().await;
+        self.check_command_admission_mode("resume")?;
+        let admission = store.submit_restart_resume(request, candidate.interrupted, now_ms())?;
+        if !admission.events.is_empty() {
+            self.publish_locked(&admission.events);
         }
+        Ok(admission)
     }
 
     async fn report_restart_resume_blocked(&self, agent: &str, generation: i64, error: Error) {
@@ -1894,26 +1895,23 @@ impl Router {
         let policy = self.secret_policy_snapshot();
         let generation_field = generation.to_string();
         let fields = [("agent", agent), ("generation", generation_field.as_str())];
+        let detail = eliot_core::bound_chars(&error.message, 360);
         let message = format!(
-            "Automatic resume for {} generation {} was blocked ({}). {}. When resolved, run swarm resume {}.",
+            "Automatic resume for {} generation {} was blocked ({}). {}. Run swarm why {} to inspect the generation.",
             agent,
             generation,
             eliot_core::bound_chars(error.code.as_str(), 128),
-            eliot_core::bound_chars(&error.message, 360).trim_end_matches('.'),
+            detail.trim_end_matches('.'),
             agent
         );
-        let data = json!({"message": &message});
+        let data = json!({"message": &message, "detail": detail});
         let record: Result<bool> = {
             let mut store = self.inner.store.lock().await;
             (|| {
                 let Some(current) = store.get_agent(agent)? else {
                     return Ok(false);
                 };
-                if current.generation != generation
-                    || !current.is_terminal()
-                    || current.archived
-                    || store.restart_resume_blocked(agent, generation)?.as_ref() == Some(&data)
-                {
+                if current.generation != generation || !current.is_terminal() || current.archived {
                     return Ok(false);
                 }
                 let event = store.commit_observe_event(
@@ -3805,10 +3803,16 @@ impl Router {
         {
             return Err(Error::new(ErrorCode::Invalid, "base requires worktree"));
         }
-        if self
+        let retained_profile = self
             .freeze_launch_profile(principal, request, routing)
-            .await?
-        {
+            .await?;
+        if request.args["profile_snapshot"]["harness"] == "copilot" {
+            return Err(Error::new(
+                ErrorCode::Unsupported,
+                "Copilot is available only as a remote Task executor",
+            ));
+        }
+        if retained_profile {
             self.freeze_project_command_guards(request).await?;
             return retained_preparation(&request.args);
         }
@@ -4815,8 +4819,8 @@ impl Router {
             .plugin_host
             .discover(
                 profile,
-                request.native_scope,
-                request.cursor,
+                request.native_scope.clone(),
+                request.cursor.clone(),
                 request.archived,
                 request.limit,
             )
@@ -4827,8 +4831,107 @@ impl Router {
                 "plugin returned an invalid discovery page",
             )
         })?;
+        if let Some(selection) = &request.adoption_preflight {
+            request.validate_response(&page)?;
+            self.check_external_session_adoption(&request.profile, &page, selection)
+                .await?;
+        }
         RpcReply::encode(page)
             .map_err(|_| Error::new(ErrorCode::Internal, "discovery page could not be encoded"))
+    }
+
+    async fn check_external_session_adoption(
+        &self,
+        profile: &str,
+        page: &DiscoverPage,
+        selection: &eliot_core::api::ExternalSessionAdoptionPreflight,
+    ) -> Result<()> {
+        let subject = page
+            .subjects
+            .iter()
+            .find(|subject| subject.native_ref == selection.native_ref)
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorCode::NotFound,
+                    "The selected session is absent from the reread page. Refresh the inventory.",
+                )
+            })?;
+        let (project, route, qualified) = {
+            let store = self.inner.store.lock().await;
+            let project = store
+                .get_project_registration("owner", &selection.project_id)?
+                .ok_or_else(|| {
+                    Error::new(
+                        ErrorCode::NotFound,
+                        "The selected Project is not registered",
+                    )
+                })?;
+            let route = store.selected_route(&selection.route_id)?;
+            let qualified = if let Some(qualification) = store.route_qualification(&route.id)? {
+                store.check_route_qualification(&qualification.binding)?
+                    == eliot_core::api::RouteQualificationStatus::Qualified
+            } else {
+                false
+            };
+            (project, route, qualified)
+        };
+        if route.harness != page.harness
+            || route.legacy_profile.is_some()
+            || route.qualification_profile() != profile
+            || eliot_core::api::HarnessCapabilities::of(&route.harness)
+                .task_route_minimum
+                .is_none()
+            || (!project.profiles.is_empty()
+                && !project.profiles.iter().any(|name| name == profile))
+        {
+            return Err(Error::new(
+                ErrorCode::ScopeMismatch,
+                "The selected Task route does not match the discovery profile and Project policy",
+            ));
+        }
+        if !qualified {
+            return Err(Error::new(
+                ErrorCode::ProfileError,
+                "The selected Task route needs a current Owner qualification",
+            ));
+        }
+        let workspace = subject.workspace.as_deref().ok_or_else(|| {
+            Error::new(
+                ErrorCode::ScopeMismatch,
+                "The selected session has no reported workspace",
+            )
+        })?;
+        crate::automation::verify_project_registration(&self.inner.data_root, &project).await?;
+        let mut projects = [project];
+        self.project_git_readbacks(&mut projects, true, true).await;
+        let [project] = projects;
+        let key = eliot_core::workspace_path_key(workspace);
+        if key != eliot_core::workspace_path_key(&project.checkout)
+            && !project
+                .checkouts
+                .iter()
+                .any(|checkout| key == eliot_core::workspace_path_key(&checkout.path))
+        {
+            return Err(Error::new(
+                ErrorCode::ScopeMismatch,
+                "The selected session workspace is not a verified checkout of the Project",
+            ));
+        }
+        if subject.ephemeral == Some(true) {
+            return Err(Error::new(
+                ErrorCode::Unsupported,
+                "An ephemeral session has no durable session to adopt",
+            ));
+        }
+        let detail = match subject.state.as_str() {
+            "busy" | "waiting" => {
+                "The native reader reports active work or pending input in the selected session."
+            }
+            _ => {
+                "The native reader cannot prove that the selected session's writer has stopped. Task admission requires evidence of writer release."
+            }
+        };
+        Err(Error::new(ErrorCode::CustodyUnproven, detail).with_where("task.adopt.custody"))
     }
 
     /// Fleet heavy-work readback over a window: closed `activity.heavy`

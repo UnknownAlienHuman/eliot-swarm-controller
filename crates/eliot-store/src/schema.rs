@@ -1,7 +1,7 @@
 use super::*;
 use eliot_core::ErrorCode;
 
-pub(super) const CURRENT_SCHEMA_VERSION: i64 = EXTERNAL_CALL_ID_RETENTION_VERSION;
+pub(super) const CURRENT_SCHEMA_VERSION: i64 = REPAIR_STRINGIFIED_ROUTES_VERSION;
 const HARNESS_CHECK_SCHEMA_VERSION: i64 = 112;
 const WORK_TRUTH_VERSION: i64 = 113;
 const WORK_TRUTH_INTENT_VERSION: i64 = 114;
@@ -77,6 +77,49 @@ const TASK_STOP_WIP_VERSION: i64 = 184;
 const REMOVE_RUNTIME_TIMERS_VERSION: i64 = 185;
 const EXTENSION_CONFIG_VERSION: i64 = 186;
 const EXTERNAL_CALL_ID_RETENTION_VERSION: i64 = 187;
+const TASK_REMOTE_RUNTIME_VERSION: i64 = 188;
+const TASK_REMOTE_FORGE_BINDING_VERSION: i64 = 189;
+const TASK_STOP_CALLBACKS_VERSION: i64 = 190;
+const DEFINITION_CODEC_VERSION: i64 = 191;
+const REPAIR_STRINGIFIED_ROUTES_VERSION: i64 = 192;
+
+pub(super) fn validate_read_only_schema(connection: &Connection) -> Result<()> {
+    let has_versions: bool = connection
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema
+                 WHERE type='table' AND name='schema_migrations'
+                   AND EXISTS(SELECT 1 FROM pragma_table_info('schema_migrations')
+                               WHERE name='version'))",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(sql_error!())?;
+    let version: Option<i64> = if has_versions {
+        connection
+            .query_row(
+                "SELECT CASE WHEN typeof(MAX(version))='integer' THEN MAX(version) END
+                 FROM schema_migrations",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(sql_error!())?
+    } else {
+        None
+    };
+    match version {
+        Some(version) if (1..=CURRENT_SCHEMA_VERSION).contains(&version) => Ok(()),
+        Some(version) if version > CURRENT_SCHEMA_VERSION => Err(Error::new(
+            ErrorCode::Unsupported,
+            format!(
+                "Store schema {version} is newer than this release supports ({CURRENT_SCHEMA_VERSION}). Use a release that supports schema {version} or select a compatible Store backup."
+            ),
+        ).with_where("store.open_read_only.schema")),
+        _ => Err(Error::new(
+            ErrorCode::InvalidStore,
+            "Read-only Store open requires a valid recorded schema version. Select an initialized Store or run its normal migration with a compatible release before retrying."
+        ).with_where("store.open_read_only.schema")),
+    }
+}
 
 fn has_restart_continuation_brief_column(connection: &Connection) -> Result<bool> {
     connection
@@ -451,7 +494,7 @@ impl Store {
                  FROM task_attempts;
 
                  CREATE TABLE task_attempt_custody_new (
-                     task_id TEXT NOT NULL,
+                     swarm_task_id TEXT NOT NULL,
                      gen INTEGER NOT NULL,
                      attempt_id TEXT NOT NULL UNIQUE,
                      custody_namespace TEXT NOT NULL,
@@ -3751,7 +3794,9 @@ impl Store {
                                                 ORDER BY CAST(route.key AS INTEGER))
                         FROM json_each(saved.definition,'$.route') AS route
                     )))
-                    WHERE kind='routes' AND json_type(definition,'$.route')='array';
+                    WHERE kind='routes' AND json_type(definition,'$.route')='array'
+                      AND NOT EXISTS (SELECT 1 FROM json_each(definition,'$.route') AS entry
+                                      WHERE entry.type='text' AND NOT json_valid(entry.value));
                  UPDATE tasks SET counters=json_remove(counters,'$.silence','$.turn_deadlines','$.tool_deadlines');
                  CREATE INDEX events_task_turn_progress ON events(task_id,task_gen,attempt_id,runtime_id,seq DESC)
                     WHERE task_id IS NOT NULL AND family IN ('turn','message','tool','request');",
@@ -3795,6 +3840,97 @@ impl Store {
                             ELSE 0 END);"
                 ),
                 Some(EXTERNAL_CALL_ID_RETENTION_VERSION),
+            )?;
+        }
+        if current < TASK_REMOTE_RUNTIME_VERSION {
+            self.migrate_sql(
+                "CREATE TABLE task_remote_runtimes (
+                     op_id TEXT PRIMARY KEY,
+                     swarm_task_id TEXT NOT NULL,
+                     rev INTEGER NOT NULL,
+                     gen INTEGER NOT NULL,
+                     attempt_id TEXT NOT NULL,
+                     scope_json TEXT NOT NULL CHECK (json_valid(scope_json)),
+                     vendor TEXT NOT NULL,
+                     repository_owner TEXT NOT NULL,
+                     repository_name TEXT NOT NULL,
+                     repository_id INTEGER NOT NULL CHECK (repository_id > 0),
+                     credential_locator TEXT NOT NULL,
+                     account_id TEXT NOT NULL,
+                     launch_marker TEXT NOT NULL UNIQUE,
+                     task_id TEXT,
+                     session_id TEXT,
+                     poll_cursor INTEGER NOT NULL DEFAULT 0 CHECK (poll_cursor >= 0),
+                     last_observation TEXT,
+                     provider_state TEXT,
+                     state_class TEXT NOT NULL CHECK (state_class IN
+                         ('active','waiting_input','terminal_ok','terminal_fail','terminal_cancel','unknown')),
+                     orphan INTEGER NOT NULL DEFAULT 0 CHECK (orphan IN (0,1)),
+                     orphan_reason TEXT,
+                     terminal_id TEXT,
+                     next_poll_at_ms INTEGER NOT NULL,
+                     result_branch TEXT,
+                     result_oid TEXT,
+                     created_at_ms INTEGER NOT NULL,
+                     updated_at_ms INTEGER NOT NULL,
+                     UNIQUE (swarm_task_id,rev,gen,attempt_id),
+                     FOREIGN KEY (op_id) REFERENCES task_runtime_intents(op_id)
+                 ) WITHOUT ROWID;
+                 CREATE INDEX task_remote_runtime_due ON task_remote_runtimes(next_poll_at_ms,op_id)
+                     WHERE terminal_id IS NULL OR (state_class='terminal_ok' AND result_oid IS NULL AND orphan=0);
+                 CREATE INDEX task_remote_runtime_attempt ON task_remote_runtimes(swarm_task_id,gen,attempt_id,rev DESC);",
+                Some(TASK_REMOTE_RUNTIME_VERSION),
+            )?;
+        }
+        if current < TASK_REMOTE_FORGE_BINDING_VERSION {
+            self.migrate_sql(
+                "ALTER TABLE task_remote_runtimes
+                     RENAME COLUMN credential_locator TO forge_binding;
+                 UPDATE task_remote_runtimes
+                 SET forge_binding = 'legacy-credential-ref:' || forge_binding;",
+                Some(TASK_REMOTE_FORGE_BINDING_VERSION),
+            )?;
+        }
+        if current < TASK_STOP_CALLBACKS_VERSION {
+            self.migrate_sql(
+                "CREATE TABLE task_stop_callbacks (
+                     runtime_id TEXT NOT NULL,
+                     callback_id TEXT NOT NULL,
+                     task_id TEXT NOT NULL REFERENCES tasks(id),
+                     attempt_id TEXT NOT NULL REFERENCES task_attempts(attempt_id),
+                     rev INTEGER NOT NULL,
+                     gen INTEGER NOT NULL,
+                     turn_id TEXT NOT NULL,
+                     deadline_ms INTEGER NOT NULL,
+                     digest BLOB NOT NULL,
+                     snapshot TEXT CHECK (snapshot IS NULL OR json_valid(snapshot)),
+                     decision TEXT NOT NULL CHECK (json_valid(decision)),
+                     event_seq INTEGER NOT NULL UNIQUE,
+                     PRIMARY KEY (runtime_id, callback_id)
+                 ) WITHOUT ROWID;
+                 CREATE INDEX task_stop_callbacks_baseline
+                     ON task_stop_callbacks(task_id,rev,gen,event_seq DESC)
+                     WHERE snapshot IS NOT NULL;",
+                Some(TASK_STOP_CALLBACKS_VERSION),
+            )?;
+        }
+        if current < DEFINITION_CODEC_VERSION {
+            self.migrate_sql(
+                "ALTER TABLE accepted_definitions ADD COLUMN codec_version INTEGER NOT NULL
+                     DEFAULT 0 CHECK (codec_version >= 0);",
+                Some(DEFINITION_CODEC_VERSION),
+            )?;
+        }
+        if current < REPAIR_STRINGIFIED_ROUTES_VERSION {
+            // The original migration 185 stored the route array as JSON text.
+            self.migrate_sql(
+                "UPDATE accepted_definitions
+                    SET definition=json_set(definition,'$.route',json(json_extract(definition,'$.route')))
+                    WHERE kind='routes' AND json_type(definition,'$.route')='text'
+                      AND CASE WHEN json_valid(json_extract(definition,'$.route'))
+                          THEN json_type(json_extract(definition,'$.route'))='array'
+                          ELSE 0 END;",
+                Some(REPAIR_STRINGIFIED_ROUTES_VERSION),
             )?;
         }
         Ok(())

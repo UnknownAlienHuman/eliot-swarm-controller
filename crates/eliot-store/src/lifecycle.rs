@@ -2001,13 +2001,7 @@ pub(super) fn transition_lost_tx(
     // producer's own classification when it recorded one, else the fallback
     // for this reason. A failed start on a missing external credential keeps
     // its `environment` origin instead of being retyped as Agent software.
-    let mut data = json!({"agent_id": agent.id, "reason": reason});
-    if matches!(
-        reason,
-        core::DAEMON_RESTART_REASON | core::PLUGIN_ROOT_EXITED_REASON
-    ) {
-        data["previous_state"] = json!(agent.state);
-    }
+    let mut data = json!({"agent_id": agent.id, "reason": reason, "previous_state": agent.state});
     if reason == core::DAEMON_RESTART_REASON {
         data["undelivered_input"] = json!(restart_undelivered_input);
         if let Some(send_id) = undelivered_launch_send_id {
