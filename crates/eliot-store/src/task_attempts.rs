@@ -264,12 +264,7 @@ pub(super) fn settle_task_budget_receipt_tx(
     {
         return Ok(None);
     }
-    settle_task_budget_values_tx(tx, scope, event.seq, &event.data, None, now)
-}
-
-struct ParkedWallEstimate {
-    start_at_ms: i64,
-    exit_observed_at_ms: i64,
+    settle_task_budget_values_tx(tx, scope, event.seq, &event.data, now)
 }
 
 fn settle_task_budget_values_tx(
@@ -277,31 +272,24 @@ fn settle_task_budget_values_tx(
     scope: &CommandScope,
     receipt_seq: i64,
     data: &Value,
-    estimate: Option<ParkedWallEstimate>,
     now: i64,
 ) -> Result<Option<Event>> {
-    let receipt: Option<(String, bool)> = db!(tx
+    let route: Option<String> = db!(tx
         .query_row(
-            "SELECT a.route_binding_json,EXISTS(SELECT 1 FROM events prior
-                  WHERE prior.kind='task.budget_charged' AND json_extract(prior.data,'$.receipt_seq')=?3)
+            "SELECT a.route_binding_json
          FROM task_runtime_intents i JOIN task_attempts a ON a.task_id=i.task_id
            AND a.gen=i.gen AND a.attempt_id=i.attempt_id
          WHERE i.op_id=?1 AND i.scope_json=?2
            AND NOT EXISTS(SELECT 1 FROM events prior
-                  WHERE prior.kind='task.budget_charged' AND json_extract(prior.data,'$.receipt_seq')=?3
-                    AND (NOT ?4 OR json_type(prior.data,'$.wall_estimate')='object'))",
-            params![scope.op_id, encode_json(scope)?, receipt_seq, estimate.is_some()],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+                  WHERE prior.kind='task.budget_charged' AND json_extract(prior.data,'$.receipt_seq')=?3)",
+            params![scope.op_id, encode_json(scope)?, receipt_seq],
+            |row| row.get(0),
         )
         .optional());
-    let Some((route, prior_receipt)) = receipt else {
+    let Some(route) = route else {
         return Ok(None);
     };
     let elapsed = measured_task_elapsed(data);
-    let estimated_wall = estimate
-        .as_ref()
-        .map(|estimate| estimate.exit_observed_at_ms - estimate.start_at_ms);
-    let wall_charge = elapsed.or(estimated_wall);
     let usage = data
         .get("usage")
         .and_then(|usage| serde_json::from_value::<core::TurnUsage>(usage.clone()).ok());
@@ -312,8 +300,7 @@ fn settle_task_budget_values_tx(
         )
     })?;
     let cost = task_turn_cost(tx, &route, usage.as_ref())?;
-    let unresolved = wall_charge.is_none() || cost.is_none();
-    let cost_charge = if prior_receipt { None } else { cost };
+    let unresolved = elapsed.is_none() || cost.is_none();
     db!(tx.execute(
         "UPDATE task_runtime_intents SET budget_terminal_seq=?2,budget_unknown_usd=?3
          WHERE op_id=?1 AND COALESCE(budget_terminal_seq,0)<=?2",
@@ -326,22 +313,8 @@ fn settle_task_budget_values_tx(
          WHERE task_id=?1 AND gen=?2 AND attempt_id=?3 AND budget_charge='reserved'",
         params![scope.task, scope.r#gen, scope.attempt_id, now],
     ));
-    let wall_estimate = estimate
-        .as_ref()
-        .zip(wall_charge)
-        .map(|(estimate, charged_ms)| {
-            json!({
-                "reason": "missing_terminal_elapsed",
-                "start_at_ms": estimate.start_at_ms,
-                "exit_observed_at_ms": estimate.exit_observed_at_ms,
-                "charged_ms": charged_ms,
-            })
-        });
-    let mut charge = json!({"task_id":scope.task,"scope":scope,"receipt_seq":receipt_seq,
-        "active_elapsed_ms":elapsed,"usd":cost_charge,"reservation_unresolved":unresolved});
-    if let Some(wall_estimate) = wall_estimate {
-        charge["wall_estimate"] = wall_estimate;
-    }
+    let charge = json!({"task_id":scope.task,"scope":scope,"receipt_seq":receipt_seq,
+        "active_elapsed_ms":elapsed,"usd":cost,"reservation_unresolved":unresolved});
     insert_daemon_event(tx, now, "task.budget_charged", "task", None, None, charge).map(Some)
 }
 
@@ -355,18 +328,14 @@ struct ParkedExecutorBudgetReceipt {
     scope: CommandScope,
     seq: i64,
     data: Value,
-    estimate: Option<ParkedWallEstimate>,
 }
 
 fn parked_executor_budget_receipt_on(
     conn: &Connection,
     task_id: &str,
 ) -> Result<Option<ParkedExecutorBudgetReceipt>> {
-    let row: Option<(String, i64, String, i64, Option<i64>)> = db!(conn.query_row(
-        // The immutable dispatch intent is the retained start bound for an estimate.
-        "SELECT i.scope_json,e.seq,e.data,i.created_at,
-                CASE WHEN json_type(c.stop_proof_json,'$.observed_at_ms')='integer'
-                     THEN json_extract(c.stop_proof_json,'$.observed_at_ms') END
+    let row: Option<(String, i64, String)> = db!(conn.query_row(
+        "SELECT i.scope_json,e.seq,e.data
          FROM task_attempts a
          JOIN task_attempt_custody c ON c.task_id=a.task_id AND c.gen=a.gen AND c.attempt_id=a.attempt_id
          JOIN task_runtime_intents i ON i.task_id=a.task_id AND i.gen=a.gen AND i.attempt_id=a.attempt_id
@@ -380,25 +349,19 @@ fn parked_executor_budget_receipt_on(
          AND ((e.source='runtime'
                  AND json_type(e.data,'$.active_elapsed_ms')='integer'
                  AND json_extract(e.data,'$.active_elapsed_ms')>=0
-                 AND NOT EXISTS (SELECT 1 FROM events charged
-                     WHERE charged.kind='task.budget_charged'
-                       AND json_extract(charged.data,'$.receipt_seq')=e.seq))
+               )
                OR (e.source IN ('runtime','native_readback')
-                   AND COALESCE(json_type(e.data,'$.active_elapsed_ms'),'null')='null'
-                   AND json_extract(c.stop_proof_json,'$.kind')='process_exited'
-                   AND json_type(c.stop_proof_json,'$.observed_at_ms')='integer'
-                   AND i.created_at>0 AND json_extract(c.stop_proof_json,'$.observed_at_ms')>i.created_at
-                   AND NOT EXISTS (SELECT 1 FROM events charged
-                       WHERE charged.kind='task.budget_charged' AND charged.seq>e.seq
-                         AND json_extract(charged.data,'$.receipt_seq')=e.seq
-                         AND json_type(charged.data,'$.wall_estimate')='object')))
+                   AND COALESCE(json_type(e.data,'$.active_elapsed_ms'),'null')='null'))
+           AND NOT EXISTS (SELECT 1 FROM events charged
+               WHERE charged.kind='task.budget_charged'
+                 AND json_extract(charged.data,'$.receipt_seq')=e.seq)
            AND e.runtime_id=(SELECT start.op_id FROM task_runtime_intents start
                WHERE start.task_id=i.task_id AND start.gen=i.gen AND start.attempt_id=i.attempt_id
                  AND start.kind='start' ORDER BY start.created_at DESC,start.rev DESC,start.op_id DESC LIMIT 1)
          ORDER BY COALESCE(json_type(e.data,'$.active_elapsed_ms'),'null')='integer' DESC,e.seq DESC LIMIT 1",
-        [task_id], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get(4)?)),
+        [task_id], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?)),
     ).optional());
-    row.map(|(scope, seq, data, start_at_ms, exit_observed_at_ms)| {
+    row.map(|(scope, seq, data)| {
         let scope: CommandScope = runtime::decode_runtime_json(&scope)?;
         let data = decode_json(&data)?;
         if serde_json::from_value::<CommandScope>(data["scope"].clone())
@@ -411,18 +374,7 @@ fn parked_executor_budget_receipt_on(
                 "Parked executor elapsed receipt changed its scope",
             ));
         }
-        let estimate = exit_observed_at_ms
-            .filter(|_| measured_task_elapsed(&data).is_none())
-            .map(|exit_observed_at_ms| ParkedWallEstimate {
-                start_at_ms,
-                exit_observed_at_ms,
-            });
-        Ok(ParkedExecutorBudgetReceipt {
-            scope,
-            seq,
-            data,
-            estimate,
-        })
+        Ok(ParkedExecutorBudgetReceipt { scope, seq, data })
     })
     .transpose()
 }
@@ -440,7 +392,6 @@ fn settle_parked_executor_budget_tx(
         &receipt.scope,
         receipt.seq,
         &receipt.data,
-        receipt.estimate,
         now,
     )
 }
@@ -500,8 +451,6 @@ impl Store {
                     (SELECT SUM(CASE
                          WHEN json_type(e.data,'$.active_elapsed_ms')='integer'
                              THEN json_extract(e.data,'$.active_elapsed_ms')
-                         WHEN json_type(e.data,'$.wall_estimate.charged_ms')='integer'
-                             THEN json_extract(e.data,'$.wall_estimate.charged_ms')
                          ELSE NULL END)
                      FROM events e
                      WHERE e.kind='task.budget_charged'
