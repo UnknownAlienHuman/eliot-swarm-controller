@@ -63,6 +63,12 @@ mod oneshot_job {
         handle: HANDLE,
     }
 
+    // The Job handle is uniquely owned: it is never duplicated or shared
+    // between threads, and no handle operation runs concurrently (assign and
+    // resume complete before the guard is held across await; only CloseHandle
+    // runs on drop). Moving ownership between threads is therefore safe.
+    unsafe impl Send for OneShotJob {}
+
     impl OneShotJob {
         fn new() -> io::Result<Self> {
             // SAFETY: null attributes request default security for an unnamed
