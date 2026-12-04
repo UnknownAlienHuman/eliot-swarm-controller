@@ -38,6 +38,13 @@ impl Router {
         let mut running = HashMap::new();
         let mut next_check = Instant::now();
         self.note_worker_task_running(Self::TASK_PUBLICATION);
+        let recovered = self
+            .inner
+            .store
+            .lock()
+            .await
+            .recover_held_rebuilds(now_ms())?;
+        self.publish_locked(&recovered);
         while !*shutdown.borrow() {
             tokio::select! {
                 changed = shutdown.changed() => {
@@ -406,12 +413,13 @@ impl Router {
             && run.running
         {
             if let Some(outcome) = self.recover_frozen_check(run).await? {
-                self.inner.store.lock().await.settle_integration_check(
+                let events = self.inner.store.lock().await.settle_integration_check(
                     &step.id,
                     run,
                     outcome,
                     now_ms(),
                 )?;
+                self.publish_locked(&events);
             }
             return Ok(());
         }
@@ -459,12 +467,13 @@ impl Router {
                 else {
                     return Ok(());
                 };
-                self.inner.store.lock().await.settle_integration_check(
+                let events = self.inner.store.lock().await.settle_integration_check(
                     &step.id,
                     &run,
                     outcome,
                     now_ms(),
                 )?;
+                self.publish_locked(&events);
             }
             TaskCheckStep::Empty => {
                 let events = self.inner.store.lock().await.finish_integration_rebuild(
@@ -484,14 +493,17 @@ impl Router {
                 )
                 .await?;
             }
-            TaskCheckStep::Missing(_) => {
-                self.finish_publication(
-                    step,
+            TaskCheckStep::Missing(detail) => {
+                let detail = self.secret_policy_snapshot().redact_bounded(&detail, 4096);
+                let events = self.inner.store.lock().await.settle_task_integration(
+                    &step.id,
                     IntegrationOutcome::Unexpected,
                     Some(&rebuild.base),
-                    true,
-                )
-                .await?;
+                    Some(&detail),
+                    now_ms(),
+                )?;
+                self.publish_locked(&events);
+                self.cleanup_publication_view(&step.id);
             }
         }
         Ok(())
@@ -1387,6 +1399,7 @@ impl Router {
             &step.id,
             outcome,
             observed,
+            None,
             now_ms(),
         )?;
         self.publish_locked(&events);

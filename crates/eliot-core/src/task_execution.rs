@@ -456,6 +456,7 @@ pub enum TaskExecutionEvent {
         aux_restarts: u32,
     },
     IntegrationStarted,
+    IntegrationChecksRecovered,
     MergeGateRejected {
         resume: Option<(TaskAttempt, TaskCheckContinuation)>,
     },
@@ -904,6 +905,7 @@ lifecycle_rules! {
         INTEGRATION_START: [Queued] "queue_turn" ["unconditional"] => Some(TaskStatus::Integrating);
         INTEGRATION_UNKNOWN: [Integrating] "step_unknown" ["unconditional"] => Some(TaskStatus::Held), "integration_unknown";
         INTEGRATION_STEP_RECONCILED: [Held] "reconcile_step" ["forge_receipt"] => Some(TaskStatus::Integrating);
+        INTEGRATION_CHECKS_RECOVERED: [Held] "rebuild_check_recovered" ["settled_check_custody"] => Some(TaskStatus::Integrating);
         INTEGRATION_UNEXPECTED: [Integrating] "step_unexpected" ["unconditional"] => Some(TaskStatus::Held), "integration_unexpected";
         INTEGRATION_RETRY_EXHAUSTED: [Integrating] "step_not_sent_exhausted" ["unconditional"] => Some(TaskStatus::Held), "integration_failed";
         FALSE_DONE_RESUME: [Running] "continue_false_done" ["resumable"] => None;
@@ -1027,6 +1029,15 @@ pub fn reduce_task_execution(
                     state.status = TaskStatus::Ready;
                 }
             }
+        }
+        TaskExecutionEvent::IntegrationChecksRecovered => {
+            if state.held_reason.as_deref() != Some("integration_unexpected") {
+                return Err(invalid_transition(
+                    "Task has no interrupted rebuild check hold",
+                ));
+            }
+            INTEGRATION_CHECKS_RECOVERED.apply_task(&mut state)?;
+            state.held_reason = None;
         }
         TaskExecutionEvent::IntegrationSettled { outcome } => {
             let reconciling = state.status == TaskStatus::Held
