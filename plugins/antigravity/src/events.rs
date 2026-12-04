@@ -13,8 +13,7 @@ use eliot_core::{
 use eliot_plugin::{
     CommitSink, MAX_EVENT_BYTES, MAX_FRAME_BYTES, PeerClient,
     native_transport::{
-        NativeStreamFault, ProcessBirthIdentity, StreamState, process_birth_boundary,
-        process_birth_identity,
+        NativeStreamFault, ProcessBirthIdentity, StreamState, process_birth_identity,
     },
     protocol::{HookEvent, HookResponse},
     session::{
@@ -111,16 +110,20 @@ fn quota_warning_error() -> Value {
 }
 
 fn stop_outcome(reason: &str, has_error: bool) -> TurnOutcome {
-    if has_error || reason.eq_ignore_ascii_case("error") {
+    if has_error {
         return TurnOutcome::Failure;
     }
-    if ["no_tool_call", "model_stop", "max_steps_exceeded"]
-        .iter()
-        .any(|known| reason.eq_ignore_ascii_case(known))
-    {
-        TurnOutcome::Success
-    } else {
-        TurnOutcome::Unknown
+    match reason.to_ascii_uppercase().as_str() {
+        "NO_TOOL_CALL" | "MODEL_STOP" => TurnOutcome::Success,
+        "USER_CANCELED" => TurnOutcome::Interrupted,
+        "ERROR"
+        | "MAX_STEPS_EXCEEDED"
+        | "MAX_INVOCATIONS"
+        | "MAX_FORCED_INVOCATIONS"
+        | "MAX_TOKEN_BUDGET_EXCEEDED" => TurnOutcome::Failure,
+        // A custom hook or injected response may end execution without
+        // establishing whether the work completed.
+        _ => TurnOutcome::Unknown,
     }
 }
 
@@ -1009,7 +1012,10 @@ impl State {
                 terminal: true,
             });
             self.unknown_native_turn = None;
-            self.record_settlement(target.turn_id.clone(), false);
+            self.record_settlement(
+                target.turn_id.clone(),
+                stop.outcome == TurnOutcome::Interrupted,
+            );
             return self.commit_turn_session_usage(&target.turn_id).await;
         }
         self.settle_native_stop(target.turn_id, stop).await
@@ -1092,7 +1098,7 @@ impl State {
         if let Some(last) = self.last_turn.as_mut() {
             last.final_text = final_text;
         }
-        self.record_settlement(turn_id, false);
+        self.record_settlement(turn_id, outcome == TurnOutcome::Interrupted);
         self.pending = None;
         self.unknown_native_turn = None;
         session_usage
@@ -1197,6 +1203,7 @@ impl State {
         command: String,
         turn: String,
         manual_compaction_requested: bool,
+        opened_at: u64,
     ) -> Result<oneshot::Receiver<Result<()>>> {
         if self.source_unknown || self.failure.is_some() {
             return Err(Error::new(
@@ -1222,7 +1229,6 @@ impl State {
                 "Antigravity has one outstanding input",
             ));
         }
-        let opened_at = process_birth_boundary()?;
         let (reply, result) = oneshot::channel();
         self.pending = Some(Pending {
             command: Some(command),
@@ -2200,8 +2206,14 @@ impl State {
                 // not enough to attribute a compaction fact.
                 Ok(())
             }
-            // Bookkeeping: neither input acknowledgement nor assistant output.
-            AcpUpdate::ThoughtChunk | AcpUpdate::UserChunk | AcpUpdate::Ignored => Ok(()),
+            AcpUpdate::ThoughtChunk => {
+                if self.pending.is_some() {
+                    self.associate().await?;
+                }
+                Ok(())
+            }
+            // User replay and bookkeeping cannot acknowledge an input.
+            AcpUpdate::UserChunk | AcpUpdate::Ignored => Ok(()),
             AcpUpdate::SessionUsage {
                 used,
                 size,
@@ -3326,6 +3338,7 @@ async fn handle_hook_callback(
     } else {
         None
     };
+    let native_execution_open = opened.is_some();
     binding = opened.or(binding);
     let Some(binding) = binding else {
         let _ = callback.respond(HookOutput::empty()).await;
@@ -3334,6 +3347,7 @@ async fn handle_hook_callback(
     let live_binding = {
         let mut state = state.lock().await;
         if origin_is_live && state.hook_binding_is_live(&binding) {
+            state.associate().await?;
             if state.checkpoints.is_none()
                 && let Some(path) = callback.input().transcript_path.as_deref()
                 && let Some(root) = state.checkpoint_root.as_deref()
@@ -3436,6 +3450,15 @@ async fn handle_hook_callback(
             )));
         }
         return Ok(());
+    }
+    // The native runner waits for this first hook's response. Give its
+    // later Stop helper a strictly newer birth clock even on a coarse tick.
+    if native_execution_open {
+        crate::session::await_newer_hook_tick(
+            binding.prompt_opened_at,
+            Instant::now() + Duration::from_millis(100),
+        )
+        .await?;
     }
     if callback.respond(output).await.is_err() {
         if let Some(steer) = steer {

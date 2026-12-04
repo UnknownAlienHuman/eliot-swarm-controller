@@ -12,6 +12,7 @@ use eliot_plugin::{
     MAX_FRAME_BYTES, MAX_TEXT_BYTES, PeerClient,
     acp::{ClientInfo, InitializeParams as AcpInitialize, SessionLoadParams, SessionNewParams},
     event_actor::wait_for_status,
+    native_transport::process_birth_boundary,
     session::{
         ModelSelection, interrupt_settlement_outcome, native_no_write, register_native_process,
         unknown_snapshot, with_claimed_context, with_context_points,
@@ -46,6 +47,22 @@ const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
 /// with its own cause instead of racing to a joint timeout that reports
 /// an empty diagnostic snapshot.
 const SEND_TIMEOUT: Duration = Duration::from_secs(25);
+/// Leave room for the daemon to settle the response within its 10 s bound.
+const INTERRUPT_TIMEOUT: Duration = Duration::from_secs(8);
+
+pub(crate) async fn await_newer_hook_tick(opened_at: u64, until: Instant) -> Result<()> {
+    while process_birth_boundary()? <= opened_at {
+        let now = Instant::now();
+        if now >= until {
+            return Err(Error::new(
+                ErrorCode::Timeout,
+                "Antigravity could not establish a new hook birth tick",
+            ));
+        }
+        eliot_plugin::retry::wait_until(Some((now + Duration::from_millis(2)).min(until))).await;
+    }
+    Ok(())
+}
 
 fn admit_cancel(state: &events::State, turn_id: &str, owner_control: bool) -> Result<()> {
     if !owner_control && (state.source_unknown || state.batch_unknown) {
@@ -948,8 +965,22 @@ impl Session {
                 )
                 .with_where("plugin.antigravity.send.prepare")
             })?;
+            let opened_at = process_birth_boundary().map_err(send_preparation_error)?;
+            // A newly launched native helper must be strictly newer even when
+            // the OS exposes process births in coarse clock ticks.
+            await_newer_hook_tick(
+                opened_at,
+                (Instant::now() + Duration::from_millis(100)).min(deadline),
+            )
+            .await
+            .map_err(send_preparation_error)?;
             let association = state
-                .prepare(op_id.to_owned(), turn.clone(), manual_compaction_requested)
+                .prepare(
+                    op_id.to_owned(),
+                    turn.clone(),
+                    manual_compaction_requested,
+                    opened_at,
+                )
                 .map_err(send_preparation_error)?;
             state.attach_context(op_id, context.to_vec())?;
             // Transfer the fence before I/O. A slow event commit must not
@@ -1120,9 +1151,15 @@ impl Session {
         bound_turn: Option<&str>,
         owner_control: bool,
     ) -> Result<Value> {
+        let until = Instant::now() + INTERRUPT_TIMEOUT;
         let bound_turn = bound_turn.filter(|id| !id.is_empty());
         let (turn_id, mut settlement) = {
-            let state = self.state.lock().await;
+            let state = timeout_at(until, self.state.lock()).await.map_err(|_| {
+                Error::new(
+                    ErrorCode::NativeNotDispatched,
+                    "Antigravity interrupt preparation timed out",
+                )
+            })?;
             if state.stopped || self.native.transport.process_exit_observed() {
                 return Err(Error::new(
                     ErrorCode::NativeNotDispatched,
@@ -1150,9 +1187,17 @@ impl Session {
         }
         // Re-check the exact turn under the same lock discipline as send:
         // a turn that ended since the first check was never interrupted.
-        let dispatched = self
-            .cancel_turn(op_id, turn_id, owner_control, Instant::now() + TIMEOUT)
-            .await;
+        let dispatched = timeout_at(
+            until,
+            self.cancel_turn(op_id, turn_id, owner_control, until),
+        )
+        .await
+        .map_err(|_| {
+            Error::new(
+                ErrorCode::Unknown,
+                "Antigravity interrupt dispatch timed out",
+            )
+        })?;
         match dispatched {
             Ok(()) => {
                 // Per the ACP cancellation contract, answer every pending
@@ -1165,18 +1210,23 @@ impl Session {
                 // for the prompt task's actual settlement of this exact
                 // turn: only `cancelled` proves the interrupt; natural
                 // completion, failure, or no settlement stay unknown.
-                let deadline = Instant::now() + TIMEOUT;
-                let cancelled = wait_for_status(&mut settlement, deadline, |current| {
+                let cancelled = wait_for_status(&mut settlement, until, |current| {
                     current.as_ref().and_then(|(settled_turn, cancelled)| {
                         (settled_turn == turn_id).then_some(*cancelled)
                     })
                 })
                 .await;
                 if cancelled.is_none() {
-                    let mut state = self.state.lock().await;
-                    if let Err(error) = state.settle_unanswered_cancel(turn_id).await {
-                        state.lose(&error.message).await;
-                    }
+                    // Retain the original cancellation even if the Store is
+                    // slow. The event owner may still receive the late reply.
+                    let settle_until = until + Duration::from_secs(1);
+                    let _ = timeout_at(settle_until, async {
+                        let mut state = self.state.lock().await;
+                        if let Err(error) = state.settle_unanswered_cancel(turn_id).await {
+                            state.lose(&error.message).await;
+                        }
+                    })
+                    .await;
                 }
                 let mut outcome =
                     interrupt_settlement_outcome("Antigravity", op_id, turn_id, cancelled)?;

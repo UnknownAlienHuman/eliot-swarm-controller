@@ -62,7 +62,7 @@ pub const HARNESS_CHECK_MAX_ATTEMPTS: i64 = 2;
 pub const HARNESS_CHECK_TOOL_PROMPT: &str = "Use the built-in Glob tool (or equivalent read-only file listing tool) to list entries in the current directory, then reply with exactly CHECK-OK. Do not use a shell, ask for approval, or modify files.";
 
 /// Follow-up text for the scenario's steer step.
-pub const HARNESS_CHECK_STEER_TEXT: &str = "Steer check: acknowledge with exactly STEER-OK.";
+pub const HARNESS_CHECK_STEER_TEXT: &str = "Steer check: finish the original read-only tool call if it has not run yet, then reply with exactly STEER-OK.";
 
 /// Follow-up text for the scenario's resume step.
 pub const HARNESS_CHECK_RESUME_TEXT: &str = "Resume check: reply with exactly RESUME-OK.";
