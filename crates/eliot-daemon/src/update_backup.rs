@@ -34,6 +34,7 @@ const RUNTIME_RESTORE: &str = "runtime-restore";
 const BACKUP_MANIFEST_VERSION: u8 = 2;
 const MAX_BACKUP_MANIFEST_BYTES: u64 = 64 * 1024 * 1024;
 const CONFIG_FILE: &str = "config.toml";
+const CONFIG_BACKUP_PREFIX: &str = "config.toml.update-";
 const MAX_CONFIG_BACKUP_BYTES: usize = MAX_CONFIG_BYTES * 6 + 1024;
 
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
@@ -548,7 +549,7 @@ fn write_config_backup(root: &Path, id: &str, store_hash: &str) -> Result<()> {
 }
 
 fn config_backup_name(id: &str) -> String {
-    format!("config.toml.update-{id}.json")
+    format!("{CONFIG_BACKUP_PREFIX}{id}.json")
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -681,7 +682,7 @@ fn update_backup_manifest_id(name: &str) -> Option<&str> {
 }
 
 fn config_backup_id(name: &str) -> Option<&str> {
-    name.strip_prefix(".config.toml.update-")?
+    name.strip_prefix(CONFIG_BACKUP_PREFIX)?
         .strip_suffix(".json")
 }
 
