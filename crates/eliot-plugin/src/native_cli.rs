@@ -25,17 +25,14 @@ use tokio::{io::AsyncReadExt, time::Instant};
 
 use crate::{harness_diagnostic, native_lifecycle::kill_and_reap, spawn_stderr};
 
-/// Start a child with redirected standard streams without allocating a Windows console.
+/// Give a Windows console child an invisible console that its tools can inherit.
 #[cfg(windows)]
 #[expect(
     clippy::disallowed_types,
     reason = "This helper configures console creation for the caller's owned process."
 )]
-pub fn detach_from_console(command: &mut Command) {
-    use std::os::windows::process::CommandExt;
-    command
-        .as_std_mut()
-        .creation_flags(windows_sys::Win32::System::Threading::DETACHED_PROCESS);
+pub fn hide_console(command: &mut Command) {
+    command.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
 }
 
 /// Enable controller-owned HTTP only when the exact Agent credential is
@@ -181,7 +178,10 @@ async fn read_bounded_output(
         .stderr(stderr)
         .kill_on_drop(true);
     #[cfg(windows)]
-    let runtime_child = crate::native_transport::spawn_runtime_child(&mut command);
+    let runtime_child = {
+        hide_console(&mut command);
+        crate::native_transport::spawn_runtime_child(&mut command)
+    };
     #[cfg(not(windows))]
     let runtime_child: Option<Result<tokio::process::Child>> = None;
     let launched = match runtime_child {

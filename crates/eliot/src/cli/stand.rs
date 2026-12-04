@@ -964,6 +964,8 @@ async fn git(workspace: &Path, args: &[&str]) -> Result<(), Failure> {
         reason = "This helper invokes Git while assembling the private QA stand."
     )]
     let mut command = tokio::process::Command::new("git");
+    #[cfg(windows)]
+    eliot_plugin::native_cli::hide_console(&mut command);
     for (name, _) in std::env::vars_os() {
         if name
             .to_string_lossy()

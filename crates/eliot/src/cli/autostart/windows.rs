@@ -263,6 +263,7 @@ pub(in crate::cli) async fn run_scheduled_daemon(data_dir: &Path) -> Result<u8, 
             reason = "The Windows scheduled action owns this foreground daemon child."
         )]
         let mut command = Command::new(&executable);
+        eliot_plugin::native_cli::hide_console(&mut command);
         let child = command
             .arg("--data-dir")
             .arg(&root)
@@ -454,8 +455,23 @@ fn canonical_action(
             "the current Swarm executable is unavailable",
         ));
     }
-    let arguments = daemon_arguments(&root)?;
-    Ok((root, executable, arguments))
+    let arguments = daemon_arguments(&executable, &root)?;
+    let console_host = conhost_executable()?;
+    Ok((root, console_host, arguments))
+}
+
+fn conhost_executable() -> Result<PathBuf, Failure> {
+    let system_root = std::env::var_os("SystemRoot")
+        .or_else(|| std::env::var_os("WINDIR"))
+        .ok_or_else(|| Failure::new(1, "Windows system directory is unavailable"))?;
+    let executable = PathBuf::from(system_root)
+        .join("System32")
+        .join("conhost.exe");
+    let executable = canonical_path(&executable, "Windows console host")?;
+    if !executable.is_file() {
+        return Err(Failure::new(1, "Windows console host is unavailable"));
+    }
+    Ok(executable)
 }
 
 fn data_dir_failure(error: eliot_core::Error) -> Failure {
@@ -499,18 +515,31 @@ fn validate_task_path(path: &Path, label: &str) -> Result<PathBuf, Failure> {
     Ok(path.to_path_buf())
 }
 
-fn daemon_arguments(root: &Path) -> Result<String, Failure> {
+fn daemon_arguments(executable: &Path, root: &Path) -> Result<String, Failure> {
+    let executable = executable.to_str().ok_or_else(|| {
+        Failure::new(
+            2,
+            "Swarm executable cannot be represented losslessly for Task Scheduler",
+        )
+    })?;
     let root = root.to_str().ok_or_else(|| {
         Failure::new(
             2,
             "data directory cannot be represented losslessly for Task Scheduler",
         )
     })?;
-    let arguments = ["--data-dir", root, "daemon", "run-scheduled-daemon"]
-        .iter()
-        .map(|argument| quote_windows_argument(argument))
-        .collect::<Vec<_>>()
-        .join(" ");
+    let arguments = [
+        "--headless",
+        executable,
+        "--data-dir",
+        root,
+        "daemon",
+        "run-scheduled-daemon",
+    ]
+    .iter()
+    .map(|argument| quote_windows_argument(argument))
+    .collect::<Vec<_>>()
+    .join(" ");
     if arguments.encode_utf16().count() >= 32_767 {
         return Err(Failure::new(
             2,
@@ -564,6 +593,7 @@ async fn run_task_scheduler(
         reason = "This command invokes PowerShell for the requested autostart action."
     )]
     let mut command = Command::new(powershell);
+    eliot_plugin::native_cli::hide_console(&mut command);
     command
         .args([
             "-NoLogo",

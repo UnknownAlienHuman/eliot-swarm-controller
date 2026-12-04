@@ -51,6 +51,9 @@ const OUTPUT_BYTES: usize = 128 * 1024;
 const CLEANUP_TIME: Duration = Duration::from_secs(5);
 const CANCEL_TIME: Duration = Duration::from_secs(15);
 const GIT_TIME: Duration = Duration::from_secs(60);
+// Each directory requires another Git confirmation before the delete.
+#[cfg(windows)]
+const MAX_SCRATCH_RECLAIM_DIRECTORIES_PER_PASS: usize = 8;
 const PAGE_SIZE: usize = 100;
 
 use crate::rpc_latency::StoreHandle;
@@ -1132,8 +1135,14 @@ impl WorkspaceManager {
             .await?;
         let mut reclaimed = 0_u64;
         let mut first_error = None;
-        for directory in &scan.directories {
+        for (index, directory) in scan.directories.iter().enumerate() {
             if self.inner.startup_closed.load(Ordering::SeqCst) {
+                return Ok(None);
+            }
+            if index == MAX_SCRATCH_RECLAIM_DIRECTORIES_PER_PASS {
+                if let Some(error) = first_error {
+                    return Err(error);
+                }
                 return Ok(None);
             }
             let directory = directory.clone();

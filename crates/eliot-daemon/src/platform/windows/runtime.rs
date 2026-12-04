@@ -319,7 +319,7 @@ where
     let driver = serve_attachments(server, &endpoint, &bootstrap, &hello, &request, &connection);
     let adapter = eliot_plugin::native_transport::with_runtime_spawner(
         Box::new(move |command| {
-            crate::platform::custody::spawn_windows_job_child(command, &job, true, |_| Ok(()))
+            crate::platform::custody::spawn_windows_job_child(command, &job, |_| Ok(()))
                 .map_err(crate::platform::custody::AgentSpawnError::into_error)
         }),
         run(hello.binding.clone(), receive, watch),

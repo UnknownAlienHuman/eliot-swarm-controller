@@ -79,6 +79,51 @@ use windows_sys::Win32::System::Threading::{
     QueryFullProcessImageNameW, TerminateProcess, WaitForSingleObject,
 };
 
+/// A one-shot directory change observation. Waiting with a zero timeout
+/// checks the entire subtree without starting a polling thread.
+pub(crate) struct DirectoryChange(usize);
+
+impl DirectoryChange {
+    pub(crate) fn watch(path: &Path) -> Option<Self> {
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_NOTIFY_CHANGE_ATTRIBUTES, FILE_NOTIFY_CHANGE_DIR_NAME,
+            FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE,
+            FILE_NOTIFY_CHANGE_SECURITY, FILE_NOTIFY_CHANGE_SIZE, FindFirstChangeNotificationW,
+        };
+
+        check_no_reparse_components(path).ok()?;
+        let path = verbatim_file_path(path);
+        // SAFETY: path is absolute and NUL-terminated for the duration of the call.
+        let handle = unsafe {
+            FindFirstChangeNotificationW(
+                path.as_ptr(),
+                1,
+                FILE_NOTIFY_CHANGE_ATTRIBUTES
+                    | FILE_NOTIFY_CHANGE_DIR_NAME
+                    | FILE_NOTIFY_CHANGE_FILE_NAME
+                    | FILE_NOTIFY_CHANGE_LAST_WRITE
+                    | FILE_NOTIFY_CHANGE_SECURITY
+                    | FILE_NOTIFY_CHANGE_SIZE,
+            )
+        };
+        (handle != INVALID_HANDLE_VALUE).then(|| Self(handle as usize))
+    }
+
+    pub(crate) fn changed(&self) -> bool {
+        // SAFETY: this wrapper owns the notification handle until drop.
+        unsafe { WaitForSingleObject(self.0 as HANDLE, 0) != WAIT_TIMEOUT }
+    }
+}
+
+impl Drop for DirectoryChange {
+    fn drop(&mut self) {
+        use windows_sys::Win32::Storage::FileSystem::FindCloseChangeNotification;
+
+        // SAFETY: only this wrapper owns the live notification handle.
+        unsafe { FindCloseChangeNotification(self.0 as HANDLE) };
+    }
+}
+
 /// Shared by the daemon process itself and stand teardown, including when
 /// the last directory disposition has already made the root absent.
 pub(crate) fn acquire_start_removal_event(data_dir: &Path) -> Result<OwnedHandle> {

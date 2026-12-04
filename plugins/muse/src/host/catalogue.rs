@@ -413,6 +413,8 @@ fn refresh_command(launch: &NativeLaunch, instance_dir: &Path) -> Command {
         reason = "This statement constructs an owned Muse catalogue process."
     )]
     let mut command = Command::new(&launch.program);
+    #[cfg(windows)]
+    eliot_plugin::native_cli::hide_console(&mut command);
     command
         .args(["exec", "--list-models"])
         .current_dir(instance_dir)

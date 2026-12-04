@@ -1980,6 +1980,8 @@ fn release_command(binary: &Path) -> tokio::process::Command {
         reason = "This statement constructs the owned release inspection process."
     )]
     let mut command = tokio::process::Command::new(binary);
+    #[cfg(windows)]
+    eliot_plugin::native_cli::hide_console(&mut command);
     for (name, _) in std::env::vars_os() {
         if name.to_string_lossy().starts_with("ELIOT_") {
             command.env_remove(name);

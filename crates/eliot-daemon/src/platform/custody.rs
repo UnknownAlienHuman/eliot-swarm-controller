@@ -705,7 +705,6 @@ impl OwnedChild {
         namespace: &str,
         agent: &str,
         generation: i64,
-        windows_detached_stdio: bool,
     ) -> std::result::Result<Self, AgentSpawnError> {
         #[cfg(windows)]
         {
@@ -714,13 +713,12 @@ impl OwnedChild {
                 command,
                 super::windows::Job::new_named_kill_on_close(&name)
                     .map_err(AgentSpawnError::NotSpawned)?,
-                windows_detached_stdio,
                 |_| Ok(()),
             )
         }
         #[cfg(not(windows))]
         {
-            let _ = (namespace, agent, generation, windows_detached_stdio);
+            let _ = (namespace, agent, generation);
             Self::spawn(command).map_err(AgentSpawnError::NotSpawned)
         }
     }
@@ -734,7 +732,7 @@ impl OwnedChild {
         command: Command,
         job: super::windows::Job,
     ) -> std::result::Result<Self, AgentSpawnError> {
-        Self::spawn_in_job_checked(command, job, false, |_| Ok(()))
+        Self::spawn_in_job_checked(command, job, |_| Ok(()))
     }
 
     #[cfg(windows)]
@@ -750,7 +748,7 @@ impl OwnedChild {
         let name = agent_custody_name("integration", scratch_id, 1);
         let job = super::windows::Job::new_named_kill_on_close(&name)
             .map_err(AgentSpawnError::NotSpawned)?;
-        Self::spawn_in_job_checked(command, job, false, |child| {
+        Self::spawn_in_job_checked(command, job, |child| {
             let pid = child.id().ok_or_else(|| {
                 Error::new(
                     ErrorCode::ProcessIdentity,
@@ -773,11 +771,10 @@ impl OwnedChild {
     fn spawn_in_job_checked(
         command: Command,
         job: super::windows::Job,
-        detached_stdio: bool,
         before_resume: impl FnOnce(&Child) -> Result<()>,
     ) -> std::result::Result<Self, AgentSpawnError> {
         let mut command = command;
-        let child = spawn_windows_job_child(&mut command, &job, detached_stdio, before_resume)?;
+        let child = spawn_windows_job_child(&mut command, &job, before_resume)?;
         Ok(Self {
             windows: WindowsChild::Owned {
                 job,
@@ -998,22 +995,16 @@ impl OwnedChild {
 pub(super) fn spawn_windows_job_child(
     command: &mut Command,
     job: &super::windows::Job,
-    detached_stdio: bool,
     before_resume: impl FnOnce(&Child) -> Result<()>,
 ) -> std::result::Result<Child, AgentSpawnError> {
     use std::os::windows::process::CommandExt;
-    use windows_sys::Win32::System::Threading::{
-        CREATE_NO_WINDOW, CREATE_SUSPENDED, DETACHED_PROCESS,
-    };
+    use windows_sys::Win32::System::Threading::{CREATE_NO_WINDOW, CREATE_SUSPENDED};
 
-    let console = if detached_stdio {
-        DETACHED_PROCESS
-    } else {
-        CREATE_NO_WINDOW
-    };
+    // Give the child a windowless console that its own tools can inherit.
+    // DETACHED_PROCESS would leave those descendants without a console.
     command
         .as_std_mut()
-        .creation_flags(CREATE_SUSPENDED | console);
+        .creation_flags(CREATE_SUSPENDED | CREATE_NO_WINDOW);
     let mut child = command
         .spawn()
         .map_err(|error| spawn_io_error("spawn suspended child", error))?;

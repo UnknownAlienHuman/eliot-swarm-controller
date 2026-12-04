@@ -46,13 +46,13 @@ use windows_sys::Win32::Storage::FileSystem::{
     GetFileInformationByHandle, GetFileType, OPEN_EXISTING, READ_CONTROL, WRITE_DAC,
 };
 use windows_sys::Win32::System::Console::{
-    GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
+    GetConsoleCP, GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
 };
 use windows_sys::Win32::System::JobObjects::IsProcessInJob;
 use windows_sys::Win32::System::Pipes::WaitNamedPipeW;
 use windows_sys::Win32::System::Threading::{
-    CREATE_BREAKAWAY_FROM_JOB, CREATE_NEW_PROCESS_GROUP, CreateEventW, CreateProcessW,
-    DETACHED_PROCESS, GetCurrentProcess, GetProcessTimes, OpenProcess, OpenProcessToken,
+    CREATE_BREAKAWAY_FROM_JOB, CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW, CreateEventW,
+    CreateProcessW, GetCurrentProcess, GetProcessTimes, OpenProcess, OpenProcessToken,
     PROCESS_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, STARTUPINFOW,
     WaitForSingleObject,
 };
@@ -196,7 +196,7 @@ pub fn start_background_daemon_executable(executable: &Path, data_dir: &Path) ->
                 null(),
                 null(),
                 0,
-                DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | job_flags,
+                CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP | job_flags,
                 null(),
                 null(),
                 &startup,
@@ -269,6 +269,14 @@ pub fn run_foreground_executable(
         ..STARTUPINFOW::default()
     };
     let mut process = PROCESS_INFORMATION::default();
+    // Interactive extensions keep the caller's console. A consoleless caller
+    // gives the extension a windowless console and still forwards its streams.
+    // SAFETY: GetConsoleCP takes no arguments and returns zero without a console.
+    let console_flags = if unsafe { GetConsoleCP() } == 0 {
+        CREATE_NO_WINDOW
+    } else {
+        0
+    };
     // SAFETY: application, argv, directory and the double-NUL environment are
     // live UTF-16 buffers. The stdio duplicates allow inheritance by the child.
     let created = unsafe {
@@ -278,7 +286,7 @@ pub fn run_foreground_executable(
             null(),
             null(),
             1,
-            CREATE_UNICODE_ENVIRONMENT,
+            CREATE_UNICODE_ENVIRONMENT | console_flags,
             env_block.as_ptr().cast(),
             directory.as_ref().map_or(null(), |path| path.as_ptr()),
             &startup,

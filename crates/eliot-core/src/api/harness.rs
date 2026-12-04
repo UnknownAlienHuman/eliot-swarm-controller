@@ -632,9 +632,6 @@ pub struct HarnessCapabilities {
     pub native_child_history_refusal: Option<&'static str>,
     /// Process executable stems owned by this harness runtime.
     pub executable_stems: &'static [&'static str],
-    /// The controlled Windows plugin and native agent communicate over pipes
-    /// and do not require an inherited console.
-    pub windows_detached_stdio: bool,
     /// This adapter can run in a separately owned Runtime on qualified platforms.
     pub detached_runtime: bool,
     /// Product prefixes stripped when normalizing `--version` strings.
