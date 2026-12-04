@@ -9,7 +9,7 @@ use eliot_plugin::{
     AgentCommandParams, AgentCommandVerb, AgentSnapshotParams, AgentStartParams, AgentStopParams,
     InitializeParams, Peer, PeerClient, PluginManifest, RpcRequest,
     peer::journal::{self, Binding, Journal},
-    protocol::{ManifestFeatures, stream_sources},
+    protocol::{ManifestFeatures, PluginProtocolVersion, stream_sources},
     session::{
         decode, initialize_fields_valid, model_catalogue_profile, not_initialized,
         required_native_cmd, validate_binding, validate_identity,
@@ -29,6 +29,33 @@ use crate::{
 };
 
 pub(crate) const TIMEOUT: Duration = Duration::from_secs(30);
+
+fn manifest(protocol: PluginProtocolVersion) -> PluginManifest {
+    PluginManifest::per_agent(
+        "antigravity",
+        env!("CARGO_PKG_VERSION"),
+        &[
+            "launch",
+            "resume",
+            "send",
+            "configure",
+            "steer",
+            "interrupt",
+            "approve",
+            "deny",
+            "stop",
+        ],
+        ManifestFeatures {
+            start_requires_input: false,
+            native_children: false,
+            discover: false,
+            observe: false,
+        },
+        BTreeMap::from([("controlled".into(), stream_sources(FAMILIES))]),
+        "none",
+    )
+    .with_protocol(protocol)
+}
 
 #[derive(Default)]
 struct Plugin {
@@ -289,6 +316,9 @@ impl Plugin {
             "initialize" => self
                 .initialize(&request.params)
                 .map(DispatchOutcome::Immediate),
+            "runtime.start_readback" => self
+                .runtime_start_readback(&request.params)
+                .map(DispatchOutcome::Immediate),
             "quota.read" => Ok(DispatchOutcome::Immediate(json!({
                 "status":"unsupported",
                 "note":"Antigravity has no verified read-only quota path",
@@ -494,31 +524,38 @@ impl Plugin {
         } else {
             self.initialized = Some(params);
         }
-        let manifest = PluginManifest::per_agent(
-            "antigravity",
-            env!("CARGO_PKG_VERSION"),
-            &[
-                "launch",
-                "resume",
-                "send",
-                "configure",
-                "steer",
-                "interrupt",
-                "approve",
-                "deny",
-                "stop",
-            ],
-            ManifestFeatures {
-                start_requires_input: false,
-                native_children: false,
-                discover: false,
-                observe: false,
-            },
-            BTreeMap::from([("controlled".into(), stream_sources(FAMILIES))]),
-            "none",
-        );
-        serde_json::to_value(manifest.with_protocol(protocol))
+        serde_json::to_value(manifest(protocol))
             .map_err(|_| Error::new(ErrorCode::Internal, "Could not encode Antigravity manifest"))
+    }
+
+    fn runtime_start_readback(&self, raw: &Value) -> Result<Value> {
+        let offered: Binding = decode(raw, "invalid Antigravity Runtime start readback")?;
+        if self.binding.as_ref() != Some(&offered) {
+            return Err(Error::new(
+                ErrorCode::ScopeMismatch,
+                "Antigravity Runtime readback differs from its original start binding",
+            ));
+        }
+        let Some(initialized) = &self.initialized else {
+            return Ok(Value::Null);
+        };
+        let session = self.session.as_ref().or_else(|| {
+            self.task
+                .as_ref()
+                .filter(|task| task.native.is_some())
+                .map(|task| &task.session)
+        });
+        let Some((native_scope, native_ref)) =
+            session.and_then(|session| session.runtime_start_identity(&offered.start_op_id))
+        else {
+            return Ok(Value::Null);
+        };
+        Ok(json!({
+            "native_scope": native_scope,
+            "native_ref": native_ref,
+            "instance_dir": initialized.instance_dir,
+            "manifest": manifest(initialized.select_protocol()?),
+        }))
     }
 
     async fn start(&mut self, raw: &Value, peer: &PeerClient) -> Result<Value> {
