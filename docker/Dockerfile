@@ -56,7 +56,6 @@ RUN curl -fsSL 'https://antigravity-cli-auto-updater-974169037036.us-central1.ru
     && tar -xzf /tmp/agy.tar.gz -C /opt/agy antigravity \
     && test -x /opt/agy/antigravity \
     && test "$(/opt/agy/antigravity --version)" = "$version" \
-    && ln -s /opt/agy/antigravity /usr/local/bin/agy \
     && rm /tmp/agy-manifest.json /tmp/agy.tar.gz
 
 FROM runtime-base AS scanner
@@ -82,10 +81,10 @@ FROM runtime-base AS runtime
 COPY --from=harnesses /opt/ /opt/
 COPY --from=harnesses /usr/local/bin/ /usr/local/bin/
 COPY --from=antigravity /opt/agy/ /opt/agy/
-COPY --from=antigravity /usr/local/bin/agy /usr/local/bin/agy
 COPY --from=scanner /opt/betterleaks/ /opt/betterleaks/
 COPY --from=build /target/debug/swarm /usr/local/bin/swarm
-RUN ln -s /opt/betterleaks/betterleaks /usr/local/bin/betterleaks \
+RUN ln -s /opt/agy/antigravity /usr/local/bin/agy \
+    && ln -s /opt/betterleaks/betterleaks /usr/local/bin/betterleaks \
     && useradd --uid 10001 --create-home swarm \
     && install -d -m 0700 -o 10001 -g 10001 /data /workspace \
        /home/swarm/.codex /home/swarm/.claude /home/swarm/.local \
