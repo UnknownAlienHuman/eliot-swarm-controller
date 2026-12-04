@@ -1053,13 +1053,11 @@ impl Router {
                         .request
                         .text
                         .as_deref()
-                        .is_some_and(|text| !text.trim().is_empty())
+                        .is_some_and(has_report_content)
                     {
                         TaskDoneObservation::Report
                     } else {
-                        TaskDoneObservation::Unavailable(
-                            "The report submission has no artifact.".to_owned(),
-                        )
+                        TaskDoneObservation::MissingReport
                     },
                 );
             }
@@ -1387,6 +1385,33 @@ impl Router {
         RpcReply::encode(response)
             .map_err(|_| Error::new(ErrorCode::Internal, "binding.get response encoding failed"))
     }
+}
+
+fn has_report_content(text: &str) -> bool {
+    // Only recognize whole references and completion notices. A finding can be
+    // short or contain links and paths; criteria are evaluated during review.
+    static POINTER_ONLY: std::sync::LazyLock<regex::RegexSet> = std::sync::LazyLock::new(|| {
+        regex::RegexSet::new([
+            r"(?i)^(?:done|completed?|(?:the )?(?:(?:full|audit|review) )?(?:report|findings|results|audit)(?: (?:is |was )?(?:completed?|attached))?):?$",
+            r"(?i)^(?:please )?(?:see|refer to) (?:the )?(?:attached (?:report|findings)|(?:report|findings) (?:above|below|in (?:the )?(?:chat|thread)))$",
+            concat!(
+                r"(?i)^(?:(?:the )?(?:(?:full|audit) )?(?:report|findings|results) (?:(?:has |have )?been |was |were )?(?:sent|shared|posted|delivered)",
+                r"|(?:i )?(?:sent|shared|posted|delivered)(?: (?:the )?(?:(?:full|audit) )?(?:report|findings|results))?)",
+                r" (?:to|with|in) (?:the )?(?:parent(?: agent| task)?|manager|chat|thread)$",
+            ),
+            concat!(
+                r"(?i)^(?:(?:please )?(?:see|refer to) |(?:the )?(?:(?:full|audit) )?(?:report|findings|results)(?: *: *| (?:(?:is |was )?(?:saved|written|available) )?(?:in|at|to) ))?",
+                r"(?:!?\[[^\]]*\]\([^()]+\)|<?(?:https?://|file://)[^\s>]+>?|`[^`]+\.(?:md|txt|pdf|html?|json|csv|log)`|[^\s`]+\.(?:md|txt|pdf|html?|json|csv|log))$",
+            ),
+        ])
+        .expect("report pointer patterns are valid")
+    });
+    text.lines().flat_map(|line| line.split(". ")).any(|line| {
+        let line = line
+            .trim_matches([' ', '\t', '#', '*', '-', '_', '>', '.', '!'])
+            .trim();
+        !line.is_empty() && !POINTER_ONLY.is_match(line)
+    })
 }
 
 fn task_reply<T: serde::Serialize>(value: T) -> Result<RpcReply<T>> {
