@@ -745,11 +745,18 @@ impl Store {
             "SELECT id FROM agents WHERE {MANAGED} AND state IN ('starting','idle','busy','waiting')
              ORDER BY id LIMIT ?1"
         );
+        // D41: a removed worktree leaves nothing to resume or validate, so a
+        // pruned Agent must never be its harness reuse sample: probing it
+        // refuses with profile_error and fails startup health for a healthy
+        // terminal state. Agents without a managed worktree row stay eligible;
+        // the adapter still guards their start plan.
         let sample_sql = format!(
             "SELECT id FROM (
                SELECT id, row_number() OVER(PARTITION BY harness ORDER BY
                  (native_scope IS NOT NULL AND native_ref IS NOT NULL) DESC, updated_at DESC, id DESC) AS rank
                FROM agents WHERE {MANAGED}
+                 AND NOT EXISTS (SELECT 1 FROM workspaces w
+                                 WHERE w.agent = agents.id AND w.phase = 'removed')
              ) WHERE rank=1 ORDER BY id LIMIT ?1"
         );
         let read = |sql: &str, limit: usize| {
