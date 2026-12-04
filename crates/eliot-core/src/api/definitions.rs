@@ -1312,8 +1312,13 @@ pub struct LimitsDefinition {
     pub review_ttl_min: u64,
     #[serde(default = "default_integrate_ttl")]
     pub integrate_ttl_min: u64,
-    #[serde(default = "default_held_ttl")]
-    pub held_ttl_min: u64,
+    /// Removed `held_ttl_min` setting, retained only so stored workflow
+    /// definitions that still carry the key keep decoding under
+    /// `deny_unknown_fields`. Never read, never written: Tasks have no
+    /// wall-clock limits.
+    #[serde(default, skip_serializing)]
+    #[schemars(skip)]
+    _held_ttl_min: Option<u64>,
     #[serde(default = "default_disk_reserve")]
     pub disk_reserve_mb: u64,
 }
@@ -1332,9 +1337,6 @@ fn default_review_ttl() -> u64 {
 fn default_integrate_ttl() -> u64 {
     30
 }
-fn default_held_ttl() -> u64 {
-    240
-}
 fn default_disk_reserve() -> u64 {
     256
 }
@@ -1347,7 +1349,7 @@ impl Default for LimitsDefinition {
             check_output_max_mib: default_check_output(),
             review_ttl_min: default_review_ttl(),
             integrate_ttl_min: default_integrate_ttl(),
-            held_ttl_min: default_held_ttl(),
+            _held_ttl_min: None,
             disk_reserve_mb: default_disk_reserve(),
         }
     }
@@ -1360,7 +1362,6 @@ impl LimitsDefinition {
             self.check_ttl_min,
             self.review_ttl_min,
             self.integrate_ttl_min,
-            self.held_ttl_min,
         ];
         if minutes
             .iter()

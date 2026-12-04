@@ -177,7 +177,6 @@ check_ttl_min = 30
 check_output_max_mib = 64 # суммарный очищенный stdout+stderr одной проверки; превышение — error
 review_ttl_min = 120
 integrate_ttl_min = 30
-held_ttl_min = 240
 disk_reserve_mb = 256     # минимальный резерв тома; 5% — только предупреждение
 ```
 
