@@ -1539,6 +1539,31 @@ fn default_task_section() -> String {
     "task.md".to_owned()
 }
 
+#[derive(Clone, Copy, Debug)]
+pub enum TaskPlanSection<'a> {
+    Proposals { after: Option<&'a str> },
+    Proposal { id: &'a str, after: i64 },
+}
+
+/// The plan section pages proposal summaries by ULID and replay receipts by Event sequence.
+pub fn task_plan_section(section: &str) -> Option<TaskPlanSection<'_>> {
+    if section == "plan" {
+        return Some(TaskPlanSection::Proposals { after: None });
+    }
+    let selector = section.strip_prefix("plan:")?;
+    if let Some(after) = selector.strip_prefix("after:") {
+        validate_ulid(after).ok()?;
+        return Some(TaskPlanSection::Proposals { after: Some(after) });
+    }
+    let (id, after) = if let Some((id, after)) = selector.split_once(':') {
+        (id, after.parse().ok()?)
+    } else {
+        (selector, 0)
+    };
+    validate_ulid(id).ok()?;
+    (after >= 0).then_some(TaskPlanSection::Proposal { id, after })
+}
+
 pub fn task_definition_source_index(section: &str) -> Option<usize> {
     let index = section.strip_prefix("source:")?;
     let number: usize = index.parse().ok()?;
@@ -1882,7 +1907,8 @@ impl TaskGetRequest {
                 | "checks"
                 | "result"
                 | "sources"
-        ) || task_definition_source_index(&self.section).is_some() && self.rev.is_some())
+        ) || task_plan_section(&self.section).is_some()
+            || task_definition_source_index(&self.section).is_some() && self.rev.is_some())
             || self.rev.is_some_and(|rev| rev < 1)
             || self
                 .content_digest
