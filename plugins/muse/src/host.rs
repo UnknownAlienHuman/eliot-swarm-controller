@@ -1440,7 +1440,7 @@ impl MusePlugin {
             "Muse",
         )?;
         match &params.verb {
-            AgentCommandVerb::Send => self.send_command(params, deadline).await,
+            AgentCommandVerb::Send => self.send_command(params, None, deadline).await,
             AgentCommandVerb::Configure => self.configure_command(params).await,
             AgentCommandVerb::Compact => self.compact_command(params, deadline).await,
             AgentCommandVerb::Steer => self.steer_command(params).await,
@@ -1846,6 +1846,7 @@ impl MusePlugin {
     async fn send_command(
         &mut self,
         params: AgentCommandParams,
+        task_send: Option<task::TaskInputSend<'_>>,
         deadline: Instant,
     ) -> Result<Value> {
         let session = self
@@ -1983,7 +1984,14 @@ impl MusePlugin {
         // fresh turn this derives the turn id, and the ack authoritatively
         // confirms it. A lost reply leaves the outcome unknown; the input is
         // never written a second time under another id.
-        let native_command_id = new_command_id();
+        let (native_command_id, corrections, correction_texts) = match task_send {
+            Some(send) => (
+                send.input.native_command_id.clone(),
+                send.input.corrections.clone(),
+                send.correction_texts,
+            ),
+            None => (new_command_id(), None, Vec::new()),
+        };
         // A retained `configure` effort overlay rides the per-turn field
         // the installed schema accepts; without one the frozen session
         // value applies unchanged. The retained selector is the expected
@@ -2050,10 +2058,13 @@ impl MusePlugin {
             session.session_id.clone().ok_or_else(|| {
                 Error::new(ErrorCode::Unknown, "Muse session identity is unresolved")
             })?,
-            vec![NativeTurnInputPart {
-                part_type: "text".to_owned(),
-                text: Some(combined),
-            }],
+            std::iter::once(combined)
+                .chain(correction_texts)
+                .map(|text| NativeTurnInputPart {
+                    part_type: "text".to_owned(),
+                    text: Some(text),
+                })
+                .collect(),
             effort.clone(),
         );
         let encoded = serde_json::to_value(turn_params).map_err(|_| {
@@ -2123,13 +2134,17 @@ impl MusePlugin {
                 if let Some(turn) = observed {
                     return Self::associate_sent_turn(
                         session,
-                        params,
-                        command_id,
-                        native_command_id,
-                        turn,
+                        SendAssociation {
+                            command_id,
+                            native_command_id,
+                            turn_id: turn,
+                            context: params.context,
+                            effort: sent_effort,
+                            corrections,
+                        },
                         false,
+                        params.config_revision,
                         effort,
-                        sent_effort,
                     )
                     .await;
                 }
@@ -2190,46 +2205,32 @@ impl MusePlugin {
             };
         Self::associate_sent_turn(
             session,
-            params,
-            command_id,
-            native_command_id,
-            started.turn_id,
+            SendAssociation {
+                command_id,
+                native_command_id,
+                turn_id: started.turn_id,
+                context: params.context,
+                effort: sent_effort,
+                corrections,
+            },
             started.disposition == "queued",
+            params.config_revision,
             effort,
-            sent_effort,
         )
         .await
     }
 
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "Association retains both command identities and exact effort and queue evidence."
-    )]
     async fn associate_sent_turn(
         session: &mut AgentSession,
-        params: AgentCommandParams,
-        command_id: String,
-        native_command_id: String,
-        turn_id: String,
+        send: SendAssociation,
         native_queued: bool,
+        config_revision: Option<i64>,
         effort: Option<String>,
-        sent_effort: Option<String>,
     ) -> Result<Value> {
-        session.current_turn = Some((command_id.clone(), turn_id.clone()));
-        let associated = match session
-            .events
-            .associate_turn(
-                SendAssociation {
-                    command_id,
-                    native_command_id: native_command_id.clone(),
-                    turn_id: turn_id.clone(),
-                    context: params.context,
-                    effort: sent_effort,
-                },
-                native_queued,
-            )
-            .await
-        {
+        let native_command_id = send.native_command_id.clone();
+        let turn_id = send.turn_id.clone();
+        session.current_turn = Some((send.command_id.clone(), turn_id.clone()));
+        let associated = match session.events.associate_turn(send, native_queued).await {
             Ok(associated) => associated,
             Err(_) => {
                 let _ = session.events.unknown_turn_start(native_command_id).await;
@@ -2248,7 +2249,7 @@ impl MusePlugin {
         // alongside the native turn association. Unchanged without one.
         let state = if associated { "applied" } else { "queued" };
         let mut result = json!({"state": state, "turn_id": turn_id});
-        if let Some(revision) = params.config_revision {
+        if let Some(revision) = config_revision {
             result["config_revision"] = json!(revision);
             result["effort"] = json!(effort);
         }

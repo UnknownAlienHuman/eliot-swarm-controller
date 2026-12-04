@@ -24,10 +24,10 @@ use eliot_core::{
     Agent, Command, CommandState, UPDATE_STOP_PREPARATION_ARG, UPDATE_STOP_RESUME_ARG,
 };
 use eliot_daemon::operator::{
-    RESTART_CONTINUATION_BRIEF_SCHEMA, binary_sha256, continue_after_restart,
-    copy_store_for_update_check, discard_update_backup, lock_offline, lock_transition,
-    record_update_health_decision, replacement_data_dir, restore_update_backup, running_binary,
-    update_backup_path,
+    RESTART_CONTINUATION_BRIEF_SCHEMA, STORE_REPLACEMENT_PROTOCOL, binary_sha256,
+    continue_after_restart, copy_rollback_store_for_update_check, copy_store_for_update_check,
+    discard_update_backup, lock_offline, lock_transition, record_update_health_decision,
+    replacement_data_dir, restore_update_backup, running_binary, update_backup_path,
 };
 use futures_util::{StreamExt, stream};
 use serde_json::{Value, json};
@@ -280,7 +280,7 @@ async fn run_update(
         .transpose()?;
     check_same_daemon(&data_dir, &old)?;
     let startup_path = replacement_data_dir(&data_dir, &old).map_err(Failure::for_read)?;
-    preflight_store(&startup_path, &launch_binary).await?;
+    preflight_store(&startup_path, &launch_binary, None).await?;
     if binary_sha256(&launch_binary).map_err(Failure::for_read)? != sha256 {
         return Err(Failure::new(
             2,
@@ -1615,23 +1615,44 @@ async fn rollback(
         // Do not race a surviving candidate or open a second writer.
         let offline = lock_offline(path).map_err(Failure::for_read)?;
         if matches!(store, RollbackStore::Unpublished) {
-            // Store migration happens before publication. Check a fresh copy
-            // under the offline fence before replacing any committed data.
-            preflight_store(path, previous.binary)
+            let prior = release_info(previous.binary)
+                .await
+                .map_err(|error| rollback_preflight_failure(ErrorCode::Unsupported, error.message))?;
+            if prior.store_replacement_protocol != STORE_REPLACEMENT_PROTOCOL {
+                return Err(rollback_preflight_failure(
+                    ErrorCode::Unsupported,
+                    "The previous release cannot confirm it can resume an interrupted Store replacement. Keep the backup and use a release that supports rollback recovery.",
+                ));
+            }
+            preflight_store(path, previous.binary, Some(backup.id))
                 .await
                 .map_err(|error| {
-                    Failure::for_read(
-                        eliot_core::Error::new(
-                            ErrorCode::InvalidStore,
-                            format!(
-                                "previous release cannot safely open the current Store: {}",
-                                error.message
-                            ),
+                    rollback_preflight_failure(
+                        ErrorCode::InvalidStore,
+                        format!(
+                            "previous release cannot safely open the retained rollback backup: {}",
+                            error.message
                         )
-                        .with_where("update.rollback.preflight"),
                     )
                 })?;
-            restore_update_backup(path, backup.id, previous.daemon, previous.sha256, &offline)
+            #[cfg(target_os = "linux")]
+            if previous.supervised {
+                eliot_daemon::verify_container_rollback_release(path, backup.id, previous.sha256)
+                    .await
+                    .map_err(|error| rollback_preflight_failure(
+                        error.code,
+                        format!("The container supervisor could not verify the rollback executable: {}", error.message),
+                    ))?;
+            }
+            if binary_sha256(previous.binary).map_err(Failure::for_read)? != previous.sha256 {
+                return Err(rollback_preflight_failure(
+                    ErrorCode::Conflict, "The previous release binary changed during rollback preflight.",
+                ));
+            }
+            restore_update_backup(
+                path, backup.id, previous.daemon, previous.sha256,
+                prior.store_replacement_protocol, &offline,
+            )
                 .map_err(|error| {
                     Failure::for_read(error.with_where("update.rollback.store_replacement"))
                 })?;
@@ -1641,7 +1662,8 @@ async fn rollback(
         #[cfg(target_os = "linux")]
         if previous.supervised {
             let since = eliot_client::startup::daemon_now_ms();
-            let pid = eliot_daemon::rollback_container_update(path, backup.id)
+            let verified_hash = store_restored.then_some(previous.sha256);
+            let pid = eliot_daemon::rollback_container_update(path, backup.id, verified_hash)
                 .await
                 .map_err(Failure::for_read)?;
             let old = published.unwrap_or(previous.daemon);
@@ -1665,11 +1687,11 @@ async fn rollback(
             .and_then(|error| error.failure_where.as_deref())
     });
     let restore_pending = restore_location == Some("update.rollback.store_replacement");
-    let incompatible_current_store = restore_location == Some("update.rollback.preflight");
+    let rollback_preflight_failed = restore_location == Some("update.rollback.preflight");
     let (state, pid, rollback_error) = match restored {
         Ok(pid) => ("rolled_back", Some(pid), None),
         Err(error) => (
-            if restore_pending || incompatible_current_store {
+            if restore_pending || rollback_preflight_failed {
                 "recovery_required"
             } else if candidate_state == "alive" || error.code.as_deref() == Some("rollback_held") {
                 "rollback_held"
@@ -1710,7 +1732,7 @@ async fn rollback(
         "agents_after": if pid.is_some() { observe_agents(path, &agents_at_update.before).await } else { Value::Null },
         "continuation": if restore_pending {
             "preserve the restore evidence and restart the previously verified release to reconcile a pending Store replacement"
-        } else if incompatible_current_store {
+        } else if rollback_preflight_failed {
             "start the candidate release on the retained Store and inspect its startup log"
         } else if state == "rollback_held" {
             "unconfirmed candidate is held for settlement"
@@ -1907,18 +1929,30 @@ struct ReleaseInfo {
     #[serde(default)]
     backup_update: bool,
     #[serde(default)]
+    store_replacement_protocol: u8,
+    #[serde(default)]
     update_readiness_v1: bool,
     #[cfg(target_os = "linux")]
     #[serde(default)]
     container_runtime_protocol: u8,
 }
 
-async fn preflight_store(root: &Path, binary: &Path) -> Result<(), Failure> {
+fn rollback_preflight_failure(code: ErrorCode, message: impl Into<String>) -> Failure {
+    Failure::for_read(eliot_core::Error::new(code, message).with_where("update.rollback.preflight"))
+}
+
+async fn preflight_store(
+    root: &Path,
+    binary: &Path,
+    rollback_backup: Option<&str>,
+) -> Result<(), Failure> {
     let id = mutation_id(None)?;
     let snapshot_root = root.to_owned();
     let snapshot_id = id.clone();
-    let snapshot = tokio::task::spawn_blocking(move || {
-        copy_store_for_update_check(&snapshot_root, &snapshot_id)
+    let rollback_backup = rollback_backup.map(str::to_owned);
+    let snapshot = tokio::task::spawn_blocking(move || match rollback_backup {
+        Some(backup) => copy_rollback_store_for_update_check(&snapshot_root, &backup, &snapshot_id),
+        None => copy_store_for_update_check(&snapshot_root, &snapshot_id),
     })
     .await
     .map_err(|error| Failure::new(4, format!("Store copy worker failed: {error}")))?

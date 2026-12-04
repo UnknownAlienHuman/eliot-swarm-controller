@@ -793,6 +793,25 @@ pub(super) fn folder_task_create_receipt_on(
 }
 
 impl Store {
+    /// Clear display/control pointers left by completed Tasks with settled reviewers.
+    /// Verdict receipts and exact Attempt and custody records retain their identities.
+    pub fn retire_completed_review_assignments(&mut self) -> Result<()> {
+        self.task_write(|tx| {
+            db!(tx.execute(
+                "UPDATE tasks AS t SET current_attempt_id=NULL
+                 WHERE t.status='done' AND t.current_attempt_id IS NOT NULL
+                   AND EXISTS (SELECT 1 FROM task_attempts a
+                     JOIN task_attempt_custody c ON c.task_id=a.task_id AND c.gen=a.gen AND c.attempt_id=a.attempt_id
+                     WHERE a.task_id=t.id AND a.gen=t.gen AND a.attempt_id=t.current_attempt_id
+                       AND a.role='reviewer' AND a.status='stopped' AND c.stop_proof_json IS NOT NULL)
+                   AND NOT EXISTS (SELECT 1 FROM task_runtime_intents i
+                     WHERE i.attempt_id=t.current_attempt_id AND i.state IN ('planned','sending','unknown'))",
+                [],
+            ));
+            Ok(())
+        })
+    }
+
     pub fn release_expired_integration_review_reservations(
         &mut self,
         now: i64,
@@ -3380,11 +3399,13 @@ fn budget_integrity() -> Error {
 }
 
 pub(super) fn budget_workflow(conn: &Connection) -> Result<(i64, WorkflowDefinition)> {
-    let (rev, raw): (i64, String) = db!(conn.query_row(
-        "SELECT revision,definition FROM accepted_definitions WHERE kind='workflow' ORDER BY revision DESC LIMIT 1",
-        [], |row| Ok((row.get(0)?, row.get(1)?)),
-    ));
-    Ok((rev, decode(&raw)?))
+    let (rev, workflow) = super::definitions::workflow_head(conn)?;
+    workflow.map(|workflow| (rev, workflow)).ok_or_else(|| {
+        Error::new(
+            ErrorCode::BadState,
+            "no accepted workflow; Owner can use workflow.edit",
+        )
+    })
 }
 
 pub(super) fn budget_balance(
@@ -3691,6 +3712,11 @@ pub(super) fn apply_task_execution_state_tx(
     let current_attempt = state
         .current_attempt
         .as_ref()
+        .filter(|attempt| {
+            !(state.status == TaskStatus::Done
+                && attempt.role == eliot_core::AttemptRole::Reviewer
+                && attempt.status == eliot_core::AttemptStatus::Stopped)
+        })
         .map(|attempt| attempt.id.as_str());
     let changed = db!(tx.execute(
         "UPDATE tasks SET status=?2,gen=?3,attempts_left=?4,
@@ -3891,16 +3917,8 @@ pub(super) fn task_aggregate_review_on(
                 "Aggregate plan author route binding is invalid",
             )
         })?;
-    let author_family: Option<String> = db!(conn
-        .query_row(
-            "SELECT json_extract(r.value,'$.family')
-             FROM accepted_definitions d,json_each(d.definition,'$.route') r
-             WHERE d.kind='routes' AND d.revision=?1 AND json_extract(r.value,'$.id')=?2",
-            params![author_route.routes_rev, author_route.route_id],
-            |row| row.get(0),
-        )
-        .optional())
-    .flatten();
+    let author_family =
+        super::definitions::route_at_binding(conn, &author_route)?.map(|route| route.family);
     let candidate = TaskAggregateReview {
         task_id: task_id.to_owned(),
         rev,
@@ -4741,7 +4759,6 @@ pub(super) fn record_report_gate_tx(
     tx: &Transaction<'_>,
     scope: &eliot_core::CommandScope,
     digest: &str,
-    workflow_rev: i64,
 ) -> Result<()> {
     let gate = json!({
         "id": ulid::Ulid::generate().to_string(),
@@ -4750,10 +4767,10 @@ pub(super) fn record_report_gate_tx(
         "rev": scope.rev,
         "gen": scope.r#gen,
         "subject": {"kind":"report","task_id":scope.task,"rev":scope.rev,"gen":scope.r#gen,"payload_digest":digest},
-        "workflow_rev": workflow_rev,
     });
     db!(tx.execute(
-        "UPDATE tasks SET gate_wait=json_set(?4,'$.policy_rev',policy_rev),prev_status='running'
+        "UPDATE tasks SET gate_wait=json_set(?4,'$.policy_rev',policy_rev,
+            '$.workflow_rev',COALESCE(workflow_rev,creation_workflow_rev)),prev_status='running'
          WHERE id=?1 AND rev=?2 AND gen=?3",
         params![scope.task, scope.rev, scope.r#gen, encode_json(&gate)?],
     ));
@@ -4842,7 +4859,10 @@ pub(super) fn review_task_gate_on(conn: &Connection, task: &str) -> Result<Optio
     let raw: Option<String> = db!(conn
         .query_row(
             "SELECT gate_wait FROM tasks WHERE id=?1 AND status='held'
-           AND held_reason='gate:accept_review' AND json_extract(gate_wait,'$.kind')='accept_review'
+           AND (held_reason='gate:accept_review' OR (held_reason='gate'
+                AND json_extract(gate_wait,'$.subject.kind')='report'
+                AND json_extract(gate_wait,'$.author_attempt_id') IS NULL))
+           AND json_extract(gate_wait,'$.kind')='accept_review'
            AND json_extract(gate_wait,'$.rev')=rev AND json_extract(gate_wait,'$.gen')=gen
            AND json_extract(gate_wait,'$.workflow_rev')=COALESCE(workflow_rev,creation_workflow_rev)
            AND COALESCE(json_extract(gate_wait,'$.policy_rev'),0)=COALESCE(policy_rev,0)",

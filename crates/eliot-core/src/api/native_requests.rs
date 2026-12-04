@@ -45,6 +45,17 @@ pub struct AgentDiscoverRequest {
     )]
     #[schemars(range(min = 1, max = 1000))]
     pub limit: usize,
+    /// Recheck one selected row for Task adoption without writing to the Store.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adoption_preflight: Option<ExternalSessionAdoptionPreflight>,
+}
+
+#[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExternalSessionAdoptionPreflight {
+    pub native_ref: String,
+    pub project_id: String,
+    pub route_id: String,
 }
 
 impl AgentDiscoverRequest {
@@ -56,6 +67,7 @@ impl AgentDiscoverRequest {
             cursor: None,
             archived: false,
             limit: super::DEFAULT_LIMIT,
+            adoption_preflight: None,
         }
     }
 
@@ -80,6 +92,35 @@ impl AgentDiscoverRequest {
                 ErrorCode::Invalid,
                 "invalid discovery scope or cursor",
             ));
+        }
+        if let Some(selection) = &self.adoption_preflight {
+            if self.native_scope.is_none() {
+                return Err(Error::new(
+                    ErrorCode::Invalid,
+                    "adoption preflight requires the native scope of the selected page",
+                ));
+            }
+            for (field, value, max) in [
+                (
+                    "adoption_preflight.native_ref",
+                    selection.native_ref.as_str(),
+                    512,
+                ),
+                (
+                    "adoption_preflight.project_id",
+                    selection.project_id.as_str(),
+                    256,
+                ),
+                (
+                    "adoption_preflight.route_id",
+                    selection.route_id.as_str(),
+                    256,
+                ),
+            ] {
+                if !bounded_text(value, max) || value.trim().is_empty() {
+                    return Err(Error::invalid_field(field, "nonblank bounded text"));
+                }
+            }
         }
         validate_limit(self.limit)
     }

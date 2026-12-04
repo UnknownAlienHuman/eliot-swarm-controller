@@ -3,11 +3,7 @@ use eliot_core::ErrorCode;
 use eliot_store::{MissingWork, WorkCommitRequest};
 
 impl GitProbe {
-    pub(crate) async fn verify_work_commit(
-        &self,
-        work: &MissingWork,
-        request: &WorkCommitRequest,
-    ) -> Result<String> {
+    pub(crate) fn check_work_commit_request(request: &WorkCommitRequest) -> Result<()> {
         if !is_git_oid(&request.commit)
             || !["refs/heads/", "refs/remotes/"]
                 .iter()
@@ -18,16 +14,23 @@ impl GitProbe {
                 "commit must be a full Git object ID and retained_ref a full branch ref",
             ));
         }
-        let (_, common) = crate::workspace_git::WorkspaceGit::new()?
-            .repository_identity(&work.repo)
-            .await?;
-        if Path::new(&common) != Path::new(&work.common_dir) {
+        Ok(())
+    }
+
+    pub(crate) async fn verify_work_commit(
+        &self,
+        work: &MissingWork,
+        request: &WorkCommitRequest,
+        common: &str,
+    ) -> Result<String> {
+        Self::check_work_commit_request(request)?;
+        if Path::new(common) != Path::new(&work.common_dir) {
             return Err(Error::new(
                 ErrorCode::SourceIntegrity,
                 "repository identity differs from the removed worktree record",
             ));
         }
-        let root = Path::new(&common);
+        let root = Path::new(common);
         let binding = GitBinding {
             git_dir: root,
             common_dir: root,

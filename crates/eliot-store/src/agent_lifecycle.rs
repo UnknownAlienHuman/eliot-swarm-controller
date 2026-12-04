@@ -422,8 +422,8 @@ impl Store {
             tx.rollback().map_err(sql_error!(@ "ROLLBACK"))?;
             Ok((None, current))
         })();
+        self.fault_on_persistence_error(&outcome);
         if outcome.is_err() && !self.connection.is_autocommit() {
-            self.write_faulted.set(true);
             return Err(Error::new(
                 ErrorCode::Unknown,
                 "Agent delete inspection rollback could not be verified",
@@ -458,8 +458,8 @@ impl Store {
         }
         self.ensure_writer_healthy()?;
         let outcome = self.reserve_agent_delete_inner(id, agent, expected, now, &payload);
+        self.fault_on_persistence_error(&outcome);
         if outcome.is_err() && !self.connection.is_autocommit() {
-            self.write_faulted.set(true);
             return Err(Error::new(
                 ErrorCode::Unknown,
                 "Agent delete reservation rollback could not be verified",
@@ -528,8 +528,8 @@ impl Store {
         }
         self.ensure_writer_healthy()?;
         let outcome = self.finish_agent_delete_inner(id, agent, expected, now, &payload);
+        self.fault_on_persistence_error(&outcome);
         if outcome.is_err() && !self.connection.is_autocommit() {
-            self.write_faulted.set(true);
             return Err(Error::new(
                 ErrorCode::Unknown,
                 "Agent deletion rollback could not be verified",
@@ -595,7 +595,7 @@ impl Store {
             if tx.is_autocommit()
                 && error.sqlite_error_code() != Some(rusqlite::ErrorCode::ConstraintViolation)
             {
-                self.write_faulted.set(true);
+                self.write_faulted.defer_recovery();
                 return Err(sql_error!(error, "COMMIT").with_code(ErrorCode::Unknown));
             }
             return Err(delete_sql_error(error, sql_site!("COMMIT")));
@@ -621,8 +621,8 @@ impl Store {
         }
         self.ensure_writer_healthy()?;
         let outcome = self.fail_agent_delete_inner(id, agent, error, &payload);
+        self.fault_on_persistence_error(&outcome);
         if outcome.is_err() && !self.connection.is_autocommit() {
-            self.write_faulted.set(true);
             return Err(Error::new(
                 ErrorCode::Unknown,
                 "Agent delete refusal rollback could not be verified",

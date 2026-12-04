@@ -9,6 +9,7 @@ use eliot_core::api::{
     TaskPlanRequest,
     discovery::{Method, MethodHandler, MethodPrincipal},
 };
+use eliot_core::rpc::{DAEMON_RPC_PROTOCOL, DAEMON_RPC_PROTOCOL_FIELD, LEGACY_DAEMON_RPC_PROTOCOL};
 use eliot_core::{Command, Error, Result, SubmitCommand};
 use eliot_plugin::sync::LockExt;
 use serde_json::Value;
@@ -26,6 +27,21 @@ impl Router {
                 "daemon params must contain an authentication envelope",
             )
         })?;
+        let protocol = match envelope.remove(DAEMON_RPC_PROTOCOL_FIELD) {
+            None => LEGACY_DAEMON_RPC_PROTOCOL,
+            Some(value) => value.as_u64().ok_or_else(|| {
+                Error::new(
+                    ErrorCode::Invalid,
+                    "Daemon RPC protocol must be a positive integer",
+                )
+            })?,
+        };
+        if protocol != DAEMON_RPC_PROTOCOL {
+            return Err(Error::new(
+                ErrorCode::Unsupported,
+                format!("CLI RPC protocol {protocol} differs from daemon protocol {DAEMON_RPC_PROTOCOL}. Use the CLI from the running daemon's release."),
+            ).with_where("daemon.rpc.protocol"));
+        }
         let auth = envelope.remove("_auth").ok_or_else(|| {
             Error::new(ErrorCode::NotAllowed, "daemon call is missing credentials")
         })?;
@@ -81,39 +97,44 @@ impl Router {
                 } else {
                     None
                 };
-                let current = self
-                    .inner
-                    .store
-                    .lock()
-                    .await
-                    .task_credential_scope(&digest)
-                    .and_then(|scope| {
-                        if self.inner.plugin_host.controls_task_attempt(&scope) {
-                            Ok(scope)
-                        } else {
-                            Err(Error::new(
-                                ErrorCode::StaleGeneration,
-                                "Task Attempt has no live Runtime",
-                            ))
-                        }
-                    });
                 let scope = match verdict_replay {
                     Some(scope) => scope,
-                    None => match current {
-                        Ok(scope) => scope,
-                        Err(error) if method == "task.plan" => {
-                            let request =
-                                serde_json::from_value::<TaskPlanRequest>(payload.clone())
-                                    .map_err(|_| error.clone())?;
-                            self.inner
-                                .store
-                                .lock()
-                                .await
-                                .task_plan_replay_scope(&digest, &request)?
-                                .ok_or(error)?
+                    None => {
+                        let current = {
+                            let store = self.inner.store.lock().await;
+                            if method == "task.verdict" {
+                                store.task_verdict_scope(&digest)
+                            } else {
+                                store.task_credential_scope(&digest)
+                            }
+                        };
+                        match current.and_then(|scope| {
+                            if self.inner.plugin_host.controls_task_attempt(&scope) {
+                                Ok(scope)
+                            } else if method == "task.verdict" {
+                                Err(eliot_store::verdict_assignment_unavailable())
+                            } else {
+                                Err(Error::new(
+                                    ErrorCode::StaleGeneration,
+                                    "Task Attempt has no live Runtime",
+                                ))
+                            }
+                        }) {
+                            Ok(scope) => scope,
+                            Err(error) if method == "task.plan" => {
+                                let request =
+                                    serde_json::from_value::<TaskPlanRequest>(payload.clone())
+                                        .map_err(|_| error.clone())?;
+                                self.inner
+                                    .store
+                                    .lock()
+                                    .await
+                                    .task_plan_replay_scope(&digest, &request)?
+                                    .ok_or(error)?
+                            }
+                            Err(error) => return Err(error),
                         }
-                        Err(error) => return Err(error),
-                    },
+                    }
                 };
                 self.inner
                     .secrets

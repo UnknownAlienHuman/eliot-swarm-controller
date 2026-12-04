@@ -56,7 +56,6 @@ impl ProviderHoldsRequest {
 }
 
 #[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct ProviderHoldsResponse {
     pub holds: Vec<ProviderHold>,
     #[serde(deserialize_with = "nullable")]

@@ -1555,31 +1555,16 @@ fn admit_worktree_remove_tx(
     Ok(())
 }
 
-/// Admit one `resume`: terminal-state and native-subject checks, then the
-/// resumed generation with optional linked input. Returns the linked id.
-#[allow(
-    clippy::too_many_arguments,
-    reason = "The admission inputs include whether the Owner explicitly requested Resume."
-)]
-fn admit_resume_tx(
+/// Source checks shared with an Owner wait that offers a plain Resume.
+pub(super) fn require_resume_admission_tx(
     tx: &Transaction<'_>,
-    principal: &str,
+    agent: &Agent,
     request: &SubmitCommand,
-    payload_digest: &[u8],
-    continuation_text: Option<&str>,
     explicit_owner_resume: bool,
-    now: i64,
-    events: &mut Vec<Event>,
-) -> Result<Option<String>> {
-    let target = request
-        .target
-        .as_deref()
-        .ok_or_else(|| Error::new(ErrorCode::Invalid, "resume requires an Agent target"))?;
-    let agent_num = parse_agent_id(target)?;
-    let agent = load_agent_by_num(tx, agent_num)?
-        .ok_or_else(|| Error::new(ErrorCode::NotFound, format!("Agent {target} was not found")))?;
-    super::native_session_failure::require_usable(tx, &agent)?;
-    provider_holds::require_model_unheld(tx, &agent)?;
+) -> Result<()> {
+    let agent_num = parse_agent_id(&agent.id)?;
+    super::native_session_failure::require_usable(tx, agent)?;
+    provider_holds::require_model_unheld(tx, agent)?;
     if agent.archived && !explicit_owner_resume {
         return Err(Error::new(
             ErrorCode::BadState,
@@ -1589,7 +1574,7 @@ fn admit_resume_tx(
     handoff::require_not_handed_off(tx, agent_num)?;
     switch::require_no_active_checkout_switch(tx, agent_num)?;
     switch::require_checkout_owner_tx(tx, agent.workspace.as_deref(), Some(agent_num))?;
-    cleanup::require_no_cleanup_attempt(tx, &agent)?;
+    cleanup::require_no_cleanup_attempt(tx, agent)?;
     if let Some(path) = &agent.workspace {
         workspace::require_managed_path_ready(tx, path)?;
         work_truth::require_no_checkpoint_restore(tx, path)?;
@@ -1645,6 +1630,32 @@ fn admit_resume_tx(
             "resume requires a retained native_scope and native_ref",
         ));
     }
+    Ok(())
+}
+
+/// Admit one `resume` and optional linked input. Returns the linked id.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "The admission inputs include whether the Owner explicitly requested Resume."
+)]
+fn admit_resume_tx(
+    tx: &Transaction<'_>,
+    principal: &str,
+    request: &SubmitCommand,
+    payload_digest: &[u8],
+    continuation_text: Option<&str>,
+    explicit_owner_resume: bool,
+    now: i64,
+    events: &mut Vec<Event>,
+) -> Result<Option<String>> {
+    let target = request
+        .target
+        .as_deref()
+        .ok_or_else(|| Error::new(ErrorCode::Invalid, "resume requires an Agent target"))?;
+    let agent_num = parse_agent_id(target)?;
+    let agent = load_agent_by_num(tx, agent_num)?
+        .ok_or_else(|| Error::new(ErrorCode::NotFound, format!("Agent {target} was not found")))?;
+    require_resume_admission_tx(tx, &agent, request, explicit_owner_resume)?;
     if continuation_text.is_none()
         && request
             .args

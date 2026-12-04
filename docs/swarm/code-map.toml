@@ -2117,6 +2117,15 @@ why = "Файл — транспорт читателей; его шапка (re
 src = "checked"
 
 [[entry]]
+path = "crates/eliot-daemon/src/plugin_host/host/runtime_retirement.rs"
+fate = "keep"
+stage = 6
+target = "runtime.md"
+take = "Persist and recheck exact refused Runtime retirement until confirmed exit and journal settlement."
+why = "Retains refused detached Runtime retirement across daemon restarts and settles it through the existing generation custody recheck."
+src = "checked"
+
+[[entry]]
 path = "crates/eliot-daemon/src/plugin_host/host/source_handoff.rs"
 fate = "keep"
 stage = 6

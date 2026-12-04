@@ -12,10 +12,14 @@ pub(crate) use eliot_client::data_dir::{read_private_bytes, validate_private_fil
 use eliot_client::{DaemonInfo, ForeignDataDirAce, resolve_data_dir};
 use eliot_core::ErrorCode;
 use eliot_core::{Error, Result};
+use serde::{Deserialize, Serialize};
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+pub(crate) const MAX_CONFIG_BYTES: usize = 128 * 1024;
 
 pub(crate) fn unrepairable_root_acl(error: &Error) -> bool {
     matches!(
@@ -137,6 +141,17 @@ pub(crate) fn repair_existing_managed_dir_acl(path: &Path) -> Result<Vec<Foreign
 const DAEMON_LOCK_FILE: &str = "daemon.lock";
 const MAX_SELECTED_ROOT_BYTES: usize = 32 * 1024;
 
+pub(crate) const NEW_STORE_RETENTION_CONFIG: &str = "
+[daemon.retention]
+events_days = 30
+processes_seconds = 86400
+commands_days = 90
+mail_days = 90
+
+[automation]
+auto_cleanup = true
+";
+
 /// Private local state used by the daemon and offline operators.
 pub struct DataDir {
     path: PathBuf,
@@ -186,7 +201,7 @@ impl DataDir {
         let mut file = create_new_private_file(&temporary)
             .map_err(|error| io_error("create retention configuration", error))?;
         let result = (|| {
-            file.write_all(crate::config::NEW_STORE_RETENTION_CONFIG.as_bytes())
+            file.write_all(NEW_STORE_RETENTION_CONFIG.as_bytes())
                 .and_then(|()| file.sync_all())
                 .map_err(|error| io_error("write retention configuration", error))?;
             drop(file);
@@ -347,6 +362,7 @@ impl DataDir {
                 process_birth,
                 endpoint: endpoint.to_owned(),
                 diagnostic_version: diagnostic_version.to_owned(),
+                rpc_protocol: Some(eliot_core::rpc::DAEMON_RPC_PROTOCOL),
             };
             let bytes = serde_json::to_vec_pretty(&info)
                 .map_err(|error| Error::new(ErrorCode::DaemonMetadata, error.to_string()))?;
@@ -929,4 +945,197 @@ pub(crate) fn sync_directory(path: &Path) -> Result<()> {
         let _ = path;
         Ok(())
     }
+}
+
+pub(crate) const MAX_MARKERS_PER_CODE: usize = 64;
+const MAX_RESTART_FAILURE_BYTES: usize = 512;
+const RESTART_FAILURE_PREFIX: &str = "daemon.restart-exhausted-";
+
+/// Marker directory under the data root. Private to the data directory,
+/// like the daemon log.
+pub fn crash_dir(data_root: &Path) -> PathBuf {
+    data_root.join("crashes")
+}
+
+pub struct DaemonRestartLimit {
+    pub burst: u32,
+    pub interval: Duration,
+}
+
+pub const DAEMON_RESTART_LIMIT: DaemonRestartLimit = DaemonRestartLimit {
+    burst: 4,
+    interval: Duration::from_secs(4 * 60),
+};
+
+impl DaemonRestartLimit {
+    pub fn retry_delay(&self) -> Duration {
+        self.interval / self.burst
+    }
+}
+
+/// An external supervisor's start window. It counts attempts to start the
+/// daemon, including a launch that fails before a process exists.
+#[derive(Default)]
+pub struct DaemonRestartBudget {
+    window: Option<(Instant, u32)>,
+}
+
+impl DaemonRestartBudget {
+    pub fn record_start(&mut self) {
+        if let Some((first, starts)) = &mut self.window
+            && first.elapsed() < DAEMON_RESTART_LIMIT.interval
+        {
+            *starts = starts.saturating_add(1);
+        } else {
+            self.window = Some((Instant::now(), 1));
+        }
+    }
+
+    pub fn exhausted(&self) -> bool {
+        self.window.is_some_and(|(first, starts)| {
+            first.elapsed() < DAEMON_RESTART_LIMIT.interval && starts >= DAEMON_RESTART_LIMIT.burst
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RestartManager {
+    Systemd,
+    WindowsTaskScheduler,
+    ContainerSupervisor,
+}
+
+impl RestartManager {
+    pub fn reason(self) -> &'static str {
+        match self {
+            Self::Systemd => {
+                "The user systemd manager rejected the Swarm daemon start (start-limit-hit)."
+            }
+            Self::WindowsTaskScheduler => {
+                "The Windows scheduled action exhausted its Swarm daemon starts."
+            }
+            Self::ContainerSupervisor => {
+                "The container supervisor exhausted its Swarm daemon starts."
+            }
+        }
+    }
+
+    pub fn recovery_action(self) -> &'static str {
+        match self {
+            Self::Systemd => {
+                "Review the Swarm user unit in the journal, correct the failure, then reset its failed state and start it."
+            }
+            Self::WindowsTaskScheduler => {
+                "Review the daemon log and the Swarm task in Task Scheduler, correct the failure, then run the task again."
+            }
+            Self::ContainerSupervisor => {
+                "Review the container logs, correct the failure, then start the container."
+            }
+        }
+    }
+}
+
+/// Evidence from an external manager. Only a stable identity, time and a
+/// fixed reason enter the crash record. Native logs and paths stay local.
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RestartFailure {
+    pub id: String,
+    pub manager: RestartManager,
+    pub occurred_at: i64,
+}
+
+pub(crate) fn restart_failure_name(id: ulid::Ulid) -> String {
+    format!("{RESTART_FAILURE_PREFIX}{id}.json")
+}
+
+pub fn record_restart_failure(
+    data_root: &Path,
+    id: ulid::Ulid,
+    manager: RestartManager,
+) -> eliot_core::Result<()> {
+    eliot_client::data_dir::validate_private_root(data_root)?;
+    let dir = crash_dir(data_root);
+    ensure_private_root(&dir)?;
+    let name = restart_failure_name(id);
+    if dir
+        .join(&name)
+        .try_exists()
+        .map_err(|_| restart_evidence_error())?
+    {
+        return Ok(());
+    }
+    if restart_failure_ids(data_root)?.len() == MAX_MARKERS_PER_CODE {
+        return Err(eliot_core::Error::new(
+            ErrorCode::SourceIntegrity,
+            "Unimported daemon restart evidence has reached its file limit",
+        ));
+    }
+    let marker = RestartFailure {
+        id: id.to_string(),
+        manager,
+        occurred_at: now_ms(),
+    };
+    let bytes = serde_json::to_vec(&marker).map_err(|_| restart_evidence_error())?;
+    replace_private_file(&dir, &name, &bytes)
+}
+
+pub(crate) fn restart_evidence_error() -> eliot_core::Error {
+    eliot_core::Error::new(
+        ErrorCode::SourceIntegrity,
+        "Daemon restart evidence is unavailable",
+    )
+}
+
+fn restart_failure_ids(data_root: &Path) -> eliot_core::Result<Vec<ulid::Ulid>> {
+    let dir = crash_dir(data_root);
+    match std::fs::symlink_metadata(&dir) {
+        Ok(_) => eliot_client::data_dir::validate_private_root(&dir)?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(_) => return Err(restart_evidence_error()),
+    }
+    let mut ids = Vec::new();
+    for entry in std::fs::read_dir(dir).map_err(|_| restart_evidence_error())? {
+        let entry = entry.map_err(|_| restart_evidence_error())?;
+        let name = entry.file_name();
+        if let Some(id) = name.to_str().and_then(|name| {
+            let id = name
+                .strip_prefix(RESTART_FAILURE_PREFIX)?
+                .strip_suffix(".json")?;
+            ulid::Ulid::from_string(id)
+                .ok()
+                .filter(|parsed| parsed.to_string() == id)
+        }) {
+            ids.push(id);
+            if ids.len() == MAX_MARKERS_PER_CODE {
+                break;
+            }
+        }
+    }
+    Ok(ids)
+}
+
+pub fn restart_failures(data_root: &Path) -> eliot_core::Result<Vec<RestartFailure>> {
+    let dir = crash_dir(data_root);
+    let mut records = Vec::new();
+    for id in restart_failure_ids(data_root)? {
+        let path = dir.join(restart_failure_name(id));
+        let record = read_private_bytes(&path, MAX_RESTART_FAILURE_BYTES)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<RestartFailure>(&bytes).ok())
+            .filter(|record| record.id == id.to_string() && record.occurred_at > 0);
+        if let Some(record) = record {
+            records.push(record);
+        }
+    }
+    records.sort_by_key(|record| record.occurred_at);
+    Ok(records)
+}
+
+pub(crate) fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis().min(i64::MAX as u128) as i64)
+        .unwrap_or(0)
 }

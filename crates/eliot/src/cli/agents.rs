@@ -18,9 +18,10 @@ use eliot_core::ErrorCode;
 use eliot_core::api::harness::{QuotaUsageOrigin, RECOMMENDED_QUOTA_RESERVE_PERCENT};
 use eliot_core::api::{
     AgentDiscoverRequest, AgentGetRequest, AgentGetResponse, CommandGetRequest, DiscoverPage,
-    HarnessListRequest, HarnessListResponse, HarnessModelsRequest, HarnessModelsResponse,
-    HarnessQuotaRequest, HarnessQuotaResponse, MAX_SWARM_WAIT_TARGETS, SwarmDigestRequest,
-    SwarmDigestResponse, SwarmWaitRequest, SwarmWaitResponse, WaitTurnRef,
+    ExternalSessionAdoptionPreflight, HarnessListRequest, HarnessListResponse,
+    HarnessModelsRequest, HarnessModelsResponse, HarnessQuotaRequest, HarnessQuotaResponse,
+    MAX_SWARM_WAIT_TARGETS, SwarmDigestRequest, SwarmDigestResponse, SwarmWaitRequest,
+    SwarmWaitResponse, WaitTurnRef,
 };
 use eliot_core::{
     CommandText, ConfigureCommandArgs, InjectArgs, InjectPoint, ResumeCommandArgs, StopCommandArgs,
@@ -41,12 +42,31 @@ pub(crate) async fn run_discover(
         scope,
         after,
         archived,
+        check_adoption,
+        project,
+        route,
         page: PageArgs { limit },
     }: DiscoverArgs,
     data_dir: PathBuf,
     json_output: bool,
 ) -> Result<u8, Failure> {
     validate_limit(limit)?;
+    let adoption_preflight = match (check_adoption, project, route) {
+        (Some(native_ref), Some(project_id), Some(route_id)) => {
+            Some(ExternalSessionAdoptionPreflight {
+                native_ref,
+                project_id,
+                route_id,
+            })
+        }
+        (None, None, None) => None,
+        _ => {
+            return Err(Failure::new(
+                2,
+                "adoption preflight requires --check-adoption, --project and --route",
+            ));
+        }
+    };
     let params = AgentDiscoverRequest {
         profile,
         harness,
@@ -54,6 +74,7 @@ pub(crate) async fn run_discover(
         cursor: after,
         archived,
         limit,
+        adoption_preflight,
     };
     read_and_print!(
         &data_dir,

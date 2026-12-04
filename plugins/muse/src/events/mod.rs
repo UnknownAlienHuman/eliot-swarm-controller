@@ -563,6 +563,7 @@ pub(crate) struct SendAssociation {
     pub turn_id: String,
     pub context: Vec<ContextItem>,
     pub effort: Option<String>,
+    pub corrections: Option<eliot_core::TaskInputCorrections>,
 }
 
 struct EventProcessor {
@@ -688,6 +689,29 @@ impl EventHandle {
                 )
             })?
             .start_turn_clock()
+    }
+
+    pub(crate) async fn retain_task_turn_correction(
+        &self,
+        session_id: &str,
+        command_id: &str,
+        turn_id: &str,
+        input: &eliot_core::TaskInputCorrections,
+    ) -> Result<()> {
+        let source = self.task.as_ref().ok_or_else(|| {
+            Error::new(
+                ErrorCode::ScopeMismatch,
+                "Muse events do not belong to a Task Attempt",
+            )
+        })?;
+        let native_id = event_id(session_id, turn_id, turn_id, "turn.started")?;
+        source
+            .retain_turn_correction(
+                native_id,
+                json!({"command_id":command_id, "turn_id":turn_id}),
+                input,
+            )
+            .await
     }
 
     pub(crate) async fn wait_for_terminal(&self, turn: &str, deadline: Instant) -> bool {
@@ -1682,6 +1706,7 @@ impl EventProcessor {
             turn_id,
             context,
             effort,
+            corrections,
         } = send;
         if !self.status.ready
             || self.status.session_id.is_none()
@@ -1732,7 +1757,19 @@ impl EventProcessor {
         if !context.is_empty() {
             data["context_outcomes"] = json!(next_input_outcomes(&context, &command_id));
         }
-        self.commit_event("turn.started", native_id, data).await?;
+        if let Some(input) = corrections {
+            let source = self.task.as_ref().ok_or_else(|| {
+                Error::new(
+                    ErrorCode::ScopeMismatch,
+                    "Muse correction has no Task event source",
+                )
+            })?;
+            source
+                .retain_turn_correction(native_id, data, &input)
+                .await?;
+        } else {
+            self.commit_event("turn.started", native_id, data).await?;
+        }
         self.pending_native_starts.remove(&native_command_id);
         self.messages = TurnMessages::default();
         self.flush_buffer().await?;
