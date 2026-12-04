@@ -6,7 +6,7 @@
 
 **Вход/выход.** Общие команды [README.md](README.md); внешний профиль использует agy acp. Runtime kind = local.
 
-**Статус проверки.** Windows, 04.12.2026, Antigravity CLI `1.5.23`. Нативная ACP-проба согласовала v1 и `loadSession`, открыла сессию с `gemini-4-neon` и загрузила тот же ID в новом процессе после закрытия. Эта проба проверяет протокол запуска и загрузки. Квалификация Scoped Runtime требует отдельного прогона на приватном стенде.
+**Статус проверки.** Windows, 04.12.2026, Antigravity CLI `1.5.23`, `gemini-4-neon`, Swarm `6b93f916b`. На приватном стенде doctor подтвердил закреплённый исполняемый файл и ревизию профиля. AgentGeneration и TaskAttempt завершили нативный prompt, получили `cancelled` на точном прерывании и загрузили исходный ID сессии после остановки. Проверка в Linux-образе остаётся открытой.
 
 ## Контракт API
 
@@ -31,6 +31,7 @@
 - Google объявил, что Antigravity CLI заменяет Gemini CLI для подписок Google AI Pro и Ultra с 2026-06-18; Enterprise Code Assist сохраняет Gemini CLI. Источник: https://developers.googleblog.com/an-important-update-transitioning-gemini-cli-to-antigravity-cli/, проверено 2026-12-01.
 - Документация Antigravity hooks указывает default timeout 30 секунд и Stop decision: continue возвращает агента в цикл, иные значения разрешают остановку; onFailure не найдено. Источник: https://antigravity.google/docs/hooks?tab=cli, сверено 2026-12-01. Версия CLI и фактический запуск не проверялись.
 - ACP v1 требует `loadSession` до `session/load`. `session/cancel` отправляет уведомление, а исходный ответ `session/prompt` подтверждает прерывание через `stopReason`. [Session Setup](https://agentclientprotocol.com/protocol/v1/session-setup), [Prompt Turn](https://agentclientprotocol.com/protocol/v1/prompt-turn), сверено 04.12.2026.
+- В Windows-прогоне после `turn.started` завершили только принадлежащий стенду процесс ACP в исходном AgentGeneration. Для операции сохранились один `turn.started`, ни одного `turn.completed` и потеря источника. Прерывание Task сначала вернуло неопределённый исход. `task turn-control` по исходному ID прочитал `applied` с `interrupted` для того же хода. Task возобновил тот же Attempt и native ID в новом Runtime после одобрения бюджетного Gate. Стенд удалён через `stand down`.
 
 ## Приёмка
 
