@@ -3,22 +3,20 @@
 //! One server per Agent generation, on loopback, under the existing process
 //! custody: the plugin process runs inside the generation's Windows Job, so
 //! the server child (spawned directly, never through a `.cmd` wrapper) and
-//! anything it spawns die with the generation. The server never sees the
-//! owner's global config or data (verified on the installed v2.2.7
-//! server). Authentication is a generated per-generation `OPENCODE_PASSWORD`;
+//! anything it spawns die with the generation. The server uses a generated
+//! config and, for native login, the local Swarm installation's OpenCode
+//! database. Authentication is a generated per-generation `OPENCODE_PASSWORD`;
 //! a preset password also suppresses the `server password` stdout line.
 //! The child inherits the daemon-allowlisted plugin environment plus the
 //! shared target environment, exactly like the Codex/Muse stdio servers
 //! (`native_stdio.rs`): there is no third allowlist here.
 //!
 //! Store layout: the generated `opencode.jsonc` is per generation (under the
-//! plugin instance directory), but the session store (`XDG_DATA_HOME`) is
-//! per Agent — `opencode-{agent_id}` next to the instance directories — so
-//! a resumed generation serves the exact retained native session instead of
-//! an empty store. Generations of one Agent never run concurrently (the old
-//! one is terminal before resume), so one server owns the store at a time;
-//! a stale server from a lost generation can only idle (its plugin is dead)
-//! and the resume preflight refuses a non-idle retained session.
+//! plugin instance directory), and `XDG_DATA_HOME` is per Agent. Sessions
+//! using an environment credential or local provider keep their per-Agent
+//! database. Sessions using native login share the same OpenCode database
+//! as the standalone sign-in command. The retained scope binds both the
+//! Agent and the database choice for exact resume and archive.
 
 use eliot_core::ErrorCode;
 use std::{
@@ -51,7 +49,7 @@ use tokio::{
 use super::{apply_environment, apply_store_roots};
 use crate::native::{
     client::{OpenCodeHttp, server_native_directory},
-    login::{IntegrationSelector, require_selected_login},
+    login::{IntegrationSelector, SessionStore, select_store},
     models::ReaderContext,
 };
 
@@ -321,6 +319,7 @@ pub struct ServerLaunch {
     pub instance_dir: PathBuf,
     pub store_root: PathBuf,
     pub agent_id: String,
+    pub retained_scope: Option<String>,
     pub environment: Vec<(OsString, OsString)>,
     pub model: Option<String>,
     pub(crate) auth: Option<IntegrationSelector>,
@@ -355,6 +354,7 @@ pub struct ArchiveServerLaunch {
     pub instance_dir: PathBuf,
     pub store_root: PathBuf,
     pub agent_id: String,
+    pub native_scope: String,
     pub environment: Vec<(OsString, OsString)>,
 }
 
@@ -366,7 +366,7 @@ pub struct OwnedServer {
     diagnostic_policy: std::sync::Arc<SecretPolicy>,
     http: OpenCodeHttp,
     config_dir: PathBuf,
-    data_dir: PathBuf,
+    native_scope: String,
 }
 
 impl OwnedServer {
@@ -398,6 +398,18 @@ impl OwnedServer {
         let config_root = launch.instance_dir.join("config");
         let config_dir = config_root.join("opencode");
         let data_dir = stable_store_dir(&launch.store_root, &launch.agent_id)?;
+        let retained = launch
+            .retained_scope
+            .as_deref()
+            .map(|scope| SessionStore::retained(scope, &data_dir))
+            .transpose()?;
+        let login_database = crate::native_login_database(&launch.swarm_data_dir);
+        if retained == Some(SessionStore::Login) && !login_database.is_file() {
+            return Err(Error::new(
+                ErrorCode::NativeScopeUnverified,
+                "OpenCode retained session login database is unavailable",
+            ));
+        }
         std::fs::create_dir_all(&config_dir).map_err(|error| {
             Error::new(
                 ErrorCode::NativeSpawn,
@@ -541,10 +553,7 @@ impl OwnedServer {
             }
         }
         drop(prepare_timing);
-        // Prove the selected connection in the same store and provider
-        // environment that the owned server will use. Retained native logins
-        // stay in their original store. Fresh stores use the approved env.
-        if launch.local_provider.is_none() {
+        let store = if launch.local_provider.is_none() {
             let auth = launch.auth.as_ref().ok_or_else(|| {
                 Error::new(
                     ErrorCode::ProfileError,
@@ -555,18 +564,34 @@ impl OwnedServer {
                 workspace: &native_directory,
                 environment: &launch.environment,
                 xdg: Some((&config_root, &data_dir)),
+                database: None,
                 local_provider: false,
             };
-            require_selected_login(&launch.program, auth, &context, envelope)
-                .await
-                .map_err(|error| {
-                    eliot_plugin::session::classify_start_failure(
-                        error.with_where("plugin.opencode.start.auth_list"),
-                        "opencode",
-                        "auth_list",
-                    )
-                })?;
-        }
+            select_store(
+                &launch.program,
+                auth,
+                context,
+                &login_database,
+                retained,
+                super::login::has_environment_references(launch.frozen_pass_env.as_ref()),
+                envelope,
+            )
+            .await
+            .map_err(|error| {
+                eliot_plugin::session::classify_start_failure(
+                    error.with_where("plugin.opencode.start.auth_list"),
+                    "opencode",
+                    "auth_list",
+                )
+            })?
+        } else if retained == Some(SessionStore::Login) {
+            return Err(Error::new(
+                ErrorCode::NativeScopeUnverified,
+                "OpenCode local provider cannot resume a native-login session",
+            ));
+        } else {
+            SessionStore::Isolated
+        };
 
         // Reserve a loopback port, then hand it to the server. A transient
         // bind race resolves as a spawn/readiness failure with no process
@@ -626,7 +651,12 @@ impl OwnedServer {
             &launch.environment,
             launch.local_provider.is_some(),
         );
-        apply_store_roots(&mut command, &config_root, &data_dir);
+        apply_store_roots(
+            &mut command,
+            &config_root,
+            &data_dir,
+            store.database(&login_database),
+        );
         command
             .arg("serve")
             .arg("--hostname")
@@ -703,7 +733,7 @@ impl OwnedServer {
             diagnostic_policy: capture,
             http,
             config_dir,
-            data_dir,
+            native_scope: store.scope(&data_dir),
         };
         // Readiness shares the start envelope: a loaded cold start gets the
         // full 60 s bound, but the whole launch still answers inside the
@@ -825,12 +855,13 @@ impl OwnedServer {
         let config_root = launch.instance_dir.join("config");
         let config_dir = config_root.join("opencode");
         let data_dir = stable_store_dir(&launch.store_root, &launch.agent_id)?;
-        // The retained store must already exist: the reader never creates a
-        // fresh store a delete could then be pointed at.
-        if !data_dir.is_dir() {
+        let store = SessionStore::retained(&launch.native_scope, &data_dir)?;
+        let login_database = super::login::database_for_store_root(&launch.store_root)?;
+        let database = store.database(&login_database);
+        if database.is_some_and(|path| !path.is_file()) {
             return Err(Error::new(
-                ErrorCode::NativeSpawn,
-                "OpenCode archive reader has no retained per-Agent store",
+                ErrorCode::NativeScopeUnverified,
+                "OpenCode archive reader has no retained login database",
             ));
         }
         std::fs::create_dir_all(&config_dir).map_err(|error| {
@@ -884,7 +915,7 @@ impl OwnedServer {
         )]
         let mut command = Command::new(&launch.program);
         apply_environment(&mut command, &launch.environment, false);
-        apply_store_roots(&mut command, &config_root, &data_dir);
+        apply_store_roots(&mut command, &config_root, &data_dir, database);
         command
             .arg("serve")
             .arg("--hostname")
@@ -937,7 +968,7 @@ impl OwnedServer {
             diagnostic_policy: capture,
             http,
             config_dir,
-            data_dir,
+            native_scope: store.scope(&data_dir),
         };
         let ready_deadline = (Instant::now() + NATIVE_READINESS_BUDGET).min(envelope);
         if let Err(error) = server.await_ready(ready_deadline).await {
@@ -953,8 +984,8 @@ impl OwnedServer {
         &self.http
     }
 
-    pub fn data_dir(&self) -> &Path {
-        &self.data_dir
+    pub fn native_scope(&self) -> &str {
+        &self.native_scope
     }
 
     pub fn stderr_snapshot(&self) -> eliot_core::StderrSnapshot {

@@ -109,9 +109,9 @@ pub(super) fn window_changes(tx: &Connection, from: i64, through: i64) -> eliot_
           OR EXISTS(SELECT 1 FROM commands INDEXED BY autonomy_activity_commands_window
                  WHERE verb = 'steer' AND created_at BETWEEN ?1 AND ?2)",
     ))
-    .map_err(crate::sql_error)?
+    .map_err(sql_error!())?
     .query_row(params![from, through], |row| row.get(0))
-    .map_err(crate::sql_error)
+    .map_err(sql_error!())
 }
 
 fn read_work_in_git(
@@ -137,12 +137,12 @@ fn read_work_in_git(
                AND json_extract(data, '$.trigger') = 'turn_end'
              ORDER BY ts, seq LIMIT ?3",
         )
-        .map_err(crate::sql_error)?;
+        .map_err(sql_error!())?;
     let rows = statement
         .query_map(params![since, until, INPUT_PROBE_ROWS], |row| {
             Ok((row.get::<_, Option<String>>(0)?, row.get::<_, i64>(1)?))
         })
-        .map_err(crate::sql_error)?;
+        .map_err(sql_error!())?;
     let mut truncated = false;
     for (index, row) in rows.enumerate() {
         if index == MAX_INPUT_ROWS {
@@ -150,7 +150,7 @@ fn read_work_in_git(
             break;
         }
         counts.turns += 1;
-        let (state, withheld) = row.map_err(crate::sql_error)?;
+        let (state, withheld) = row.map_err(sql_error!())?;
         if state.as_deref() == Some("snapshot") {
             counts.snapshots += 1;
         }
@@ -169,12 +169,12 @@ fn read_work_in_git(
                AND json_extract(data, '$.state') = 'applied'
              ORDER BY ts, seq LIMIT ?3",
         )
-        .map_err(crate::sql_error)?;
+        .map_err(sql_error!())?;
     let rows = statement
         .query_map(params![since, until, INPUT_PROBE_ROWS], |row| {
             row.get::<_, Option<String>>(0)
         })
-        .map_err(crate::sql_error)?;
+        .map_err(sql_error!())?;
     for (index, row) in rows.enumerate() {
         if index == MAX_INPUT_ROWS {
             truncated = true;
@@ -182,7 +182,7 @@ fn read_work_in_git(
         }
         counts.handoffs += 1;
         if matches!(
-            row.map_err(crate::sql_error)?.as_deref(),
+            row.map_err(sql_error!())?.as_deref(),
             Some("provider_hold" | "session_lost")
         ) {
             counts.automatic_handoffs += 1;
@@ -212,12 +212,12 @@ fn read_steer(
              WHERE verb = 'steer' AND created_at BETWEEN ?1 AND ?2
              ORDER BY created_at, id LIMIT ?3",
         )
-        .map_err(crate::sql_error)?;
+        .map_err(sql_error!())?;
     let rows = statement
         .query_map(params![since, until, INPUT_PROBE_ROWS], |row| {
             Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?))
         })
-        .map_err(crate::sql_error)?;
+        .map_err(sql_error!())?;
     let mut counts = AutonomySteer {
         manual: 0,
         swarm: 0,
@@ -229,7 +229,7 @@ fn read_steer(
             add_cap_reason(&mut reasons, "steer commands");
             break;
         }
-        let (principal, rule) = row.map_err(crate::sql_error)?;
+        let (principal, rule) = row.map_err(sql_error!())?;
         if rule || principal.starts_with("project:") || principal == SWARM_MAIL_SENDER {
             counts.swarm += 1;
         } else if principal == "owner" || principal.starts_with("agent:") {
@@ -263,7 +263,7 @@ fn read_shell_activity(
             " AND e.ts BETWEEN ?1 AND ?2
              ORDER BY e.ts, e.seq LIMIT ?3",
         ))
-        .map_err(crate::sql_error)?;
+        .map_err(sql_error!())?;
     let rows = statement
         .query_map(params![since, until, INPUT_PROBE_ROWS], |row| {
             Ok((
@@ -273,7 +273,7 @@ fn read_shell_activity(
                 row.get::<_, bool>(3)?,
             ))
         })
-        .map_err(crate::sql_error)?;
+        .map_err(sql_error!())?;
     let mut manual = 0;
     let mut waits = 0;
     let mut load_check = tx
@@ -283,7 +283,7 @@ fn read_shell_activity(
          WHERE c.verb = 'launch' AND c.target = ?1
          ORDER BY c.created_at, c.id LIMIT 1",
         )
-        .map_err(crate::sql_error)?;
+        .map_err(sql_error!())?;
     // The frozen launch check is repeated for every shell start it
     // produces. Decode it once per Agent instead of once per retained event.
     let mut project_checks = HashMap::new();
@@ -295,14 +295,14 @@ fn read_shell_activity(
             add_cap_reason(&mut reasons, "shell tool starts");
             break;
         }
-        let (agent, tool, command, truncated) = row.map_err(crate::sql_error)?;
+        let (agent, tool, command, truncated) = row.map_err(sql_error!())?;
         let check = match project_checks.entry(agent) {
             std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
             std::collections::hash_map::Entry::Vacant(entry) => {
                 let argv: Option<String> = load_check
                     .query_row([agent], |row| row.get(0))
                     .optional()
-                    .map_err(crate::sql_error)?
+                    .map_err(sql_error!())?
                     .flatten();
                 entry.insert(argv.and_then(|argv| serde_json::from_str::<Vec<String>>(&argv).ok()))
             }
@@ -340,7 +340,7 @@ fn read_shell_activity(
          )",
         params![since, until, INPUT_PROBE_ROWS],
         |row| Ok((row.get::<_, i64>(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get::<_, i64>(5)?)),
-    ).map_err(crate::sql_error)?;
+    ).map_err(sql_error!())?;
     let goal_overflow = examined == INPUT_PROBE_ROWS;
     let mut outcome_reasons = Vec::new();
     if goal_overflow {
@@ -423,7 +423,7 @@ fn bounded_count(
         .query_row(sql, params![since, until, INPUT_PROBE_ROWS], |row| {
             Ok((row.get(0)?, row.get(1)?))
         })
-        .map_err(crate::sql_error)?;
+        .map_err(sql_error!())?;
     Ok((as_count(matching), examined == INPUT_PROBE_ROWS))
 }
 
@@ -500,7 +500,7 @@ fn read_executor_swarm(
              LEFT JOIN profile_probe AS p ON 1 = 1
              ORDER BY p.profile",
         ), manager = manager))
-        .map_err(crate::sql_error)?;
+        .map_err(sql_error!())?;
     let rows = statement
         .query_map(
             params![
@@ -522,7 +522,7 @@ fn read_executor_swarm(
                 ))
             },
         )
-        .map_err(crate::sql_error)?;
+        .map_err(sql_error!())?;
 
     let mut profiles = Vec::new();
     let mut turns_truncated = false;
@@ -530,7 +530,7 @@ fn read_executor_swarm(
     let mut profiles_truncated = false;
     for row in rows {
         let (profile, executors, called_swarm, turns_over, calls_over, profiles_over) =
-            row.map_err(crate::sql_error)?;
+            row.map_err(sql_error!())?;
         turns_truncated = turns_over != 0;
         calls_truncated = calls_over != 0;
         profiles_truncated = profiles_over != 0;

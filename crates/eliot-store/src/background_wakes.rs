@@ -2,8 +2,8 @@
 
 use super::{
     Change, Error, Result, Store, admission, commit_transaction, context, format_agent_id,
-    load_agent_by_num, load_turn, parse_agent_id, process_record_from_row, sql_error,
-    validate_limit, wakes::unique_wake_command_id,
+    load_agent_by_num, load_turn, parse_agent_id, process_record_from_row, validate_limit,
+    wakes::unique_wake_command_id,
 };
 use eliot_core::ErrorCode;
 use eliot_core::limits::MAX_TOOL_COMMAND_BYTES;
@@ -140,7 +140,7 @@ impl Store {
                  WHERE e.kind = ?1 AND c.principal = ?2
                  ORDER BY e.seq DESC LIMIT ?4",
             )
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let rows = declared
             .query_map(
                 params![
@@ -156,9 +156,9 @@ impl Store {
                     ))
                 },
             )
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         for row in rows {
-            let (pid, command) = row.map_err(sql_error)?;
+            let (pid, command) = row.map_err(sql_error!())?;
             if let Some(pid) = pid
                 .and_then(|pid| u32::try_from(pid).ok())
                 .filter(|pid| *pid > 0)
@@ -199,7 +199,7 @@ impl Store {
                    AND length(trim(json_extract(data, '$.item_id'))) > 0
                  ORDER BY seq DESC LIMIT ?4"
             );
-            let mut statement = self.connection.prepare(&sql).map_err(sql_error)?;
+            let mut statement = self.connection.prepare(&sql).map_err(sql_error!())?;
             let rows = statement
                 .query_map(
                     params![agent_num, generation, turn_id, MAX_TOOL_WINDOWS],
@@ -214,8 +214,8 @@ impl Store {
                         })
                     },
                 )
-                .map_err(sql_error)?;
-            rows.collect::<rusqlite::Result<_>>().map_err(sql_error)
+                .map_err(sql_error!())?;
+            rows.collect::<rusqlite::Result<_>>().map_err(sql_error!())
         };
         let completed: HashMap<String, (i64, bool)> = read_tool_times("tool.completed")?
             .into_iter()
@@ -234,15 +234,15 @@ impl Store {
                    AND json_extract(data, '$.turn_id') = ?3
                    AND json_type(data, '$.item_id') = 'text'",
             )
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let ended: HashMap<String, i64> = ended_tasks
             .query_map(
                 params![agent_num, generation, turn_id, MAX_ENDED_TASK_SCAN_ROWS],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
-            .map_err(sql_error)?
+            .map_err(sql_error!())?
             .collect::<rusqlite::Result<_>>()
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         context.tool_windows = read_tool_times("tool.started")?
             .into_iter()
             .map(|start| {
@@ -278,7 +278,7 @@ impl Store {
                 "SELECT host_boot_id, pid, start_time FROM background_process_wakes
                  WHERE agent = ?1 AND generation = ?2 LIMIT ?3",
             )
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let rows = woken
             .query_map(
                 params![agent_num, generation, MAX_DECLARATION_SCAN_ROWS],
@@ -290,9 +290,9 @@ impl Store {
                     ))
                 },
             )
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         for row in rows {
-            let (host_boot_id, pid, start_time) = row.map_err(sql_error)?;
+            let (host_boot_id, pid, start_time) = row.map_err(sql_error!())?;
             if let (Ok(pid), Ok(start_time)) = (u32::try_from(pid), u64::try_from(start_time)) {
                 context.woken.insert(ProcessIdentity {
                     host_boot_id,
@@ -334,7 +334,7 @@ impl Store {
                 |row| row.get(0),
             )
             .optional()
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         Ok(tail
             .flatten()
             .map(|tail| tail.trim().to_owned())
@@ -386,7 +386,7 @@ impl Store {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         if !background_wake_arm_eligible_tx(&tx, agent_num, input.generation, &input.turn_id)? {
             return Ok(None);
         }
@@ -411,7 +411,7 @@ impl Store {
                 process_record_from_row,
             )
             .optional()
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let Some(proc_row) = proc_row else {
             return Ok(None);
         };
@@ -437,7 +437,7 @@ impl Store {
                 ],
                 |row| row.get(0),
             )
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         if already_woken {
             return Ok(None);
         }
@@ -448,7 +448,7 @@ impl Store {
                 [],
                 |row| row.get(0),
             )
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         if active >= MAX_ACTIVE_BACKGROUND_WAKES {
             return Err(Error::new(
                 ErrorCode::Capacity,
@@ -484,7 +484,7 @@ impl Store {
                 },
             ],
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
         commit_transaction(tx, &self.write_faulted)?;
         Ok(Some(BackgroundWakeRecord {
             id,
@@ -533,7 +533,7 @@ impl Store {
                 decode_record_row,
             )
             .optional()
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         row.map(|record| {
             let record = record?;
             let view = AgentBackgroundWakeView {
@@ -586,18 +586,18 @@ impl Store {
                      ORDER BY created_at, id LIMIT ?3"
                 }
             })
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let rows = match after {
             None => stmt
                 .query_map([limit as i64], decode_record_row)
-                .map_err(sql_error)?,
+                .map_err(sql_error!())?,
             Some((created_at, id)) => stmt
                 .query_map(params![created_at, id, limit as i64], decode_record_row)
-                .map_err(sql_error)?,
+                .map_err(sql_error!())?,
         };
         let mut records = Vec::new();
         for row in rows {
-            records.push(row.map_err(sql_error)??);
+            records.push(row.map_err(sql_error!())??);
         }
         Ok(records)
     }
@@ -640,7 +640,7 @@ impl Store {
                     generation
                 ],
             )
-            .map_err(sql_error);
+            .map_err(sql_error!());
         self.fault_on_persistence_error(&result);
         result.map(|changed| changed == 1)
     }
@@ -668,7 +668,7 @@ impl Store {
                    AND state IN ('delivering', 'delivery_pending')",
                 params![verb, id, generation, command_id],
             )
-            .map_err(sql_error);
+            .map_err(sql_error!());
         self.fault_on_persistence_error(&result);
         result.map(|changed| changed == 1)
     }
@@ -684,7 +684,7 @@ impl Store {
             let tx = self
                 .connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             let attempts: Option<i64> = tx
                 .query_row(
                     "SELECT delivery_attempts FROM background_process_wakes
@@ -693,7 +693,7 @@ impl Store {
                     |row| row.get(0),
                 )
                 .optional()
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             let Some(attempts) = attempts else {
                 return Ok(false);
             };
@@ -708,7 +708,7 @@ impl Store {
                      WHERE id = ?3 AND generation = ?4 AND state = 'delivering'",
                     params![next_attempt, now, id, generation],
                 )
-                .map_err(sql_error)?
+                .map_err(sql_error!())?
             } else {
                 let delay_ms = 500_i64.saturating_mul(1_i64 << attempts.min(6)).min(30_000);
                 tx.execute(
@@ -717,7 +717,7 @@ impl Store {
                      WHERE id = ?3 AND generation = ?4 AND state = 'delivering'",
                     params![next_attempt, now.saturating_add(delay_ms), id, generation],
                 )
-                .map_err(sql_error)?
+                .map_err(sql_error!())?
             };
             commit_transaction(tx, &self.write_faulted)?;
             Ok(changed == 1)
@@ -754,7 +754,7 @@ impl Store {
                    AND state IN ('waiting', 'delivering', 'delivery_pending')",
                 params![final_state, now, id, generation, command_id],
             )
-            .map_err(sql_error);
+            .map_err(sql_error!());
         self.fault_on_persistence_error(&result);
         result.map(|changed| changed == 1)
     }
@@ -775,7 +775,7 @@ impl Store {
             let tx = self
                 .connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             let agent = load_agent_by_num(&tx, agent_num)?
                 .ok_or_else(|| Error::new(ErrorCode::BadState, "wake target Agent is absent"))?;
             if agent.generation != wake.generation
@@ -828,7 +828,7 @@ impl Store {
                  WHERE id = ?1 AND generation = ?2 AND state IN ('delivering', 'delivery_pending')",
                 params![wake.id, wake.generation],
             )
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
             commit_transaction(tx, &self.write_faulted)?;
             Ok(Change {
                 value: active_turn_cmd,
@@ -854,7 +854,7 @@ impl Store {
                  )",
                 params![cutoff, limit as i64],
             )
-            .map_err(sql_error);
+            .map_err(sql_error!());
         self.fault_on_persistence_error(&result);
         result
     }
@@ -887,7 +887,7 @@ fn has_turn_tool_tx(
             params![agent_num, generation, turn_id, item_id],
             |row| row.get(0),
         )
-        .map_err(sql_error)
+        .map_err(sql_error!())
 }
 
 /// Whether the completing turn is eligible for automatic background-process wake arming.
@@ -926,7 +926,7 @@ fn background_wake_arm_eligible_tx(
             params![agent_num, generation, turn_id, turn.started_at.unwrap_or(0)],
             |row| row.get(0),
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     if newer_turn {
         return Ok(false);
     }
@@ -953,7 +953,7 @@ fn background_wake_arm_eligible_tx(
             params![agent_num, generation, turn_id, turn.started_at],
             |row| row.get(0),
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     if interrupted {
         return Ok(false);
     }
@@ -968,7 +968,7 @@ fn background_wake_arm_eligible_tx(
             params![agent_num, generation, turn_id],
             |row| row.get(0),
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     if manual_wake_open {
         return Ok(false);
     }
@@ -982,7 +982,7 @@ fn background_wake_arm_eligible_tx(
             params![agent_num, generation, turn_id],
             |row| row.get(0),
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     if auto_wake_open {
         return Ok(false);
     }
@@ -1008,7 +1008,7 @@ fn agent_has_active_stop_tx(
             params![agent_num, generation],
             |row| row.get(0),
         )
-        .map_err(sql_error)
+        .map_err(sql_error!())
 }
 
 fn decode_record_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<BackgroundWakeRecord>> {

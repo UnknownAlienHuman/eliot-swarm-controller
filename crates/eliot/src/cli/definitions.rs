@@ -3,13 +3,18 @@ use std::{fs::File, io::Read, path::Path};
 
 use eliot_core::api::{
     RouteQualification, RouteQualifyRequest, RoutesDefinition, RoutesEditRequest, RoutesGetRequest,
-    RoutesGetResponse, RoutesQualificationRequest, RoutesQualificationResponse, WorkflowDefinition,
-    WorkflowEditRequest, WorkflowGetRequest, WorkflowGetResponse,
+    RoutesGetResponse, RoutesQualificationRequest, RoutesQualificationResponse, TriggersDefinition,
+    TriggersEditRequest, TriggersEditResponse, TriggersGetRequest, TriggersGetResponse,
+    WorkflowDefinition, WorkflowEditRequest, WorkflowGetRequest, WorkflowGetResponse,
 };
+use eliot_core::{Error, ErrorCode};
 
 use super::{
-    args::{DefinitionsArgs, DefinitionsCommand, RoutesArgs, RoutesCommand},
-    support::{Failure, mutation_id, print_value},
+    args::{
+        DefinitionsArgs, DefinitionsCommand, RoutesArgs, RoutesCommand, TriggersArgs,
+        TriggersCommand,
+    },
+    support::{Failure, load_text, mutation_id, print_value},
 };
 
 const MAX_DEFINITION_BYTES: usize = 128 * 1024;
@@ -127,6 +132,101 @@ pub(crate) async fn run_workflow(
             print_value(
                 &serde_json::to_value(response)
                     .map_err(|_| Failure::new(4, "invalid workflow response"))?,
+                json_output,
+            );
+        }
+    }
+    Ok(0)
+}
+
+pub(crate) async fn run_triggers(
+    args: TriggersArgs,
+    data_dir: impl AsRef<Path>,
+    json_output: bool,
+    id: Option<String>,
+) -> Result<u8, Failure> {
+    match args.command {
+        TriggersCommand::Get => {
+            let request = TriggersGetRequest {};
+            let response: TriggersGetResponse =
+                crate::cli::support::call_typed(data_dir.as_ref(), "triggers.get", &request)
+                    .await
+                    .map_err(Failure::for_read)?;
+            if json_output {
+                print_value(
+                    &serde_json::to_value(&response)
+                        .map_err(|_| Failure::new(4, "invalid triggers response"))?,
+                    true,
+                );
+            } else {
+                let mut text = format!("# --expected-rev {}\n", response.triggers_rev);
+                if let Some(definition) = &response.definition {
+                    text.push_str(
+                        &definition
+                            .to_toml()
+                            .map_err(|_| Failure::new(4, "invalid triggers response"))?,
+                    );
+                }
+                text.push_str(&format!(
+                    "\n# checkpoints: {}\n",
+                    response.checkpoints.len()
+                ));
+                for checkpoint in response.checkpoints {
+                    text.push_str(&format!(
+                        "# {} rev={} cursor={} pending={} disabled={}\n",
+                        checkpoint.trigger_id,
+                        checkpoint.revision,
+                        checkpoint.cursor,
+                        checkpoint
+                            .pending
+                            .as_ref()
+                            .map_or("none", |p| p.id.as_str()),
+                        checkpoint.disabled_reason.as_deref().unwrap_or("none")
+                    ));
+                }
+                super::render::multiline(&text, false);
+            }
+        }
+        TriggersCommand::Edit {
+            file,
+            inline,
+            expected_rev,
+        } => {
+            let source = if let Some(inline) = inline {
+                inline
+            } else {
+                read_toml(file.as_deref().expect("clap requires FILE or --inline"))?
+            };
+            let directory = file
+                .as_deref()
+                .and_then(Path::parent)
+                .filter(|path| !path.as_os_str().is_empty())
+                .unwrap_or(Path::new("."));
+            let definition = TriggersDefinition::from_toml(&source, |template| {
+                let path = directory.join(template);
+                let raw = load_text(None, Some(&path))
+                    .map_err(|error| Error::new(ErrorCode::Invalid, error.message))?
+                    .ok_or_else(|| Error::new(ErrorCode::Invalid, "trigger template is missing"))?;
+                serde_json::from_str(&raw).map_err(|_| {
+                    Error::new(
+                        ErrorCode::Invalid,
+                        "trigger template must contain TaskDefinition JSON",
+                    )
+                })
+            })
+            .map_err(|error| Failure::new(2, error.to_string()))?;
+            let request = TriggersEditRequest {
+                id: mutation_id(id)?,
+                expected_rev,
+                definition,
+            };
+            let response: TriggersEditResponse =
+                crate::cli::support::call_typed(data_dir.as_ref(), "triggers.edit", &request)
+                    .await
+                    .map_err(Failure::for_mutation)?;
+            print_value(
+                &serde_json::to_value(response)
+                    .map_err(|_| Failure::new(4, "invalid triggers edit response"))?,
                 json_output,
             );
         }

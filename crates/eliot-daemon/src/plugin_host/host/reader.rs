@@ -49,6 +49,13 @@ pub(super) struct ReaderOpen {
     pub cleanup_confirmed: bool,
 }
 
+#[derive(Clone, Copy)]
+enum ReaderPurpose {
+    Metadata,
+    Observation,
+    ExternalDiscovery,
+}
+
 impl ReaderOpen {
     fn failed_spawn(error: Error) -> Self {
         Self {
@@ -67,9 +74,16 @@ impl PluginHost {
         environment: &Value,
         observation: &Agent,
     ) -> Result<ReaderTransport> {
-        self.open_reader_with_policy(key, harness, profile, environment, Some(observation), true)
-            .await
-            .result
+        self.open_reader_with_policy(
+            key,
+            harness,
+            profile,
+            environment,
+            Some(observation),
+            ReaderPurpose::Observation,
+        )
+        .await
+        .result
     }
 
     pub(super) async fn open_reader_with_cleanup(
@@ -80,23 +94,49 @@ impl PluginHost {
         environment: &Value,
         observation: Option<&Agent>,
     ) -> ReaderOpen {
-        self.open_reader_with_policy(key, harness, profile, environment, observation, false)
-            .await
+        self.open_reader_with_policy(
+            key,
+            harness,
+            profile,
+            environment,
+            observation,
+            ReaderPurpose::Metadata,
+        )
+        .await
     }
 
-    pub(super) async fn open_reader_with_policy(
+    pub(super) async fn open_discovery_reader(
+        &self,
+        key: &AgentKey,
+        harness: &str,
+        profile: &Value,
+        environment: &Value,
+    ) -> ReaderOpen {
+        self.open_reader_with_policy(
+            key,
+            harness,
+            profile,
+            environment,
+            None,
+            ReaderPurpose::ExternalDiscovery,
+        )
+        .await
+    }
+
+    async fn open_reader_with_policy(
         &self,
         key: &AgentKey,
         harness: &str,
         profile: &Value,
         environment: &Value,
         observation: Option<&Agent>,
-        observing: bool,
+        purpose: ReaderPurpose,
     ) -> ReaderOpen {
-        let verify_policy = if observing {
-            crate::config::verify_stand_observation_store
-        } else {
-            crate::config::verify_stand_native_route
+        let verify_policy = match purpose {
+            ReaderPurpose::Observation | ReaderPurpose::ExternalDiscovery => {
+                crate::config::verify_stand_observation_store
+            }
+            ReaderPurpose::Metadata => crate::config::verify_stand_native_route,
         };
         if let Err(error) = verify_policy(
             self.state.stand_store_root.as_deref(),
@@ -109,7 +149,15 @@ impl PluginHost {
                 cleanup_confirmed: true,
             };
         }
-        let (instance_dir, credential) = match self.create_instance_dir(key) {
+        let credentialless_discovery = matches!(purpose, ReaderPurpose::ExternalDiscovery);
+        let instance = if credentialless_discovery {
+            self.create_discovery_instance_dir(key)
+                .map(|instance_dir| (instance_dir, None))
+        } else {
+            self.create_instance_dir(key)
+                .map(|(instance_dir, credential)| (instance_dir, Some(credential)))
+        };
+        let (instance_dir, credential) = match instance {
             Ok(instance) => instance,
             Err(error) => {
                 return ReaderOpen {
@@ -118,7 +166,10 @@ impl PluginHost {
                 };
             }
         };
-        let known = vec![self.state.owner_token.clone(), credential.clone()];
+        let mut known = vec![self.state.owner_token.clone()];
+        if let Some(credential) = &credential {
+            known.push(credential.clone());
+        }
         let secrets = source_secret_snapshot(profile, environment, known.clone());
         let metadata_secrets = metadata_secret_snapshot(profile, environment, known);
         let mut child = match self.spawn_plugin_process(harness, &instance_dir, observation) {
@@ -174,7 +225,7 @@ impl PluginHost {
         let stderr = spawn_stderr(stderr, Arc::new(SecretPolicy::new(secrets.iter())));
         let mut connection = PluginConnection::new(stdout, stdin);
         let client = connection.client();
-        let requests = if let Some(agent) = observation {
+        let requests = if let (Some(agent), Some(credential)) = (observation, &credential) {
             tokio::spawn(serve_plugin_requests(
                 connection,
                 EventSource {
@@ -209,14 +260,16 @@ impl PluginHost {
                 }
             })
         };
-        self.state.secrets.lock_recover().insert(credential.clone());
+        if let Some(credential) = &credential {
+            self.state.secrets.lock_recover().insert(credential.clone());
+        }
         ReaderOpen {
             result: Ok(ReaderTransport {
                 child,
                 client,
                 secrets,
                 metadata_secrets,
-                credential,
+                credential: credential.unwrap_or_default(),
                 instance_dir,
                 model_catalogue_dir: None,
                 store_root: self.state.data_root.join("plugins"),
@@ -266,10 +319,15 @@ impl ReaderTransport {
         harness: &str,
         until: Instant,
     ) -> Result<PluginManifest> {
+        let method = if self.credential.is_empty() {
+            "discover.initialize"
+        } else {
+            "initialize"
+        };
         let value = self
             .client
             .call(
-                "initialize",
+                method,
                 json!({
                     "protocol": "eliot-plugin/1", "credential": self.credential,
                     "instance_dir": self.instance_dir.to_string_lossy(),
@@ -389,7 +447,9 @@ impl ReaderTransport {
             .stderr
             .finish(bounded_deadline(close_until, RPC_GRACE))
             .await;
-        host.remove_plugin_secret(&self.credential);
+        if !self.credential.is_empty() {
+            host.remove_plugin_secret(&self.credential);
+        }
         let removed = self.model_catalogue_dir.as_deref().is_none_or(|dir| {
             reaped && empty && remove_model_catalogue_dir(&self.instance_dir, dir)
         });

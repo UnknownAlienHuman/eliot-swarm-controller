@@ -261,7 +261,7 @@ fn for_each_scoped_usage_turn(
                                AND t.generation = json_extract(p.value, '$[1]')
              CROSS JOIN agents a ON a.id = t.agent"
         ))
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     let rows = statement
         .query_map([encode_json(&pairs)?], |row| {
             Ok(ScopedUsageTurn {
@@ -280,9 +280,9 @@ fn for_each_scoped_usage_turn(
                 manager: row.get(12)?,
             })
         })
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     for row in rows {
-        visit(row.map_err(sql_error)?)?;
+        visit(row.map_err(sql_error!())?)?;
     }
     Ok(())
 }
@@ -422,7 +422,7 @@ fn quota_turn_origin(connection: &Connection, command_id: &str) -> Result<QuotaO
                 ))
             },
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     if commands_seen == 0 {
         return Ok(QuotaOriginKind::Unattributed);
     }
@@ -458,15 +458,15 @@ fn resolve_project_usage(
          WHERE a.project = ?1 AND {} ORDER BY a.id LIMIT ?2",
             overview::member_sql("a", 3, 4, 5),
         ))
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     let mut agents = statement
         .query_map(
             params![project, bound.saturating_add(1), root, scope, slf],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
-        .map_err(sql_error)?
+        .map_err(sql_error!())?
         .collect::<rusqlite::Result<Vec<_>>>()
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     let truncated = agents.len() as i64 > bound;
     agents.truncate(bound.max(0) as usize);
     let mut scope = resolve_agent_scope(conn, agents)?;
@@ -506,14 +506,14 @@ fn retained_generations(conn: &Connection, nums: &[i64]) -> Result<Vec<(i64, i64
         let sql = format!(
             "SELECT agent, generation FROM {table} WHERE agent IN ({placeholders}) GROUP BY agent, generation"
         );
-        let mut statement = conn.prepare_cached(&sql).map_err(sql_error)?;
+        let mut statement = conn.prepare_cached(&sql).map_err(sql_error!())?;
         let rows = statement
             .query_map(params_from_iter(nums.iter()), |row| {
                 Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
             })
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         for row in rows {
-            pairs.insert(row.map_err(sql_error)?);
+            pairs.insert(row.map_err(sql_error!())?);
         }
     }
     Ok(pairs.into_iter().collect())
@@ -541,7 +541,7 @@ impl Store {
                        AND scope.generation = r.parent_generation
                  GROUP BY r.parent, r.parent_generation, r.parent_turn_id",
             )
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let rows = statement
             .query_map([encoded_pairs.as_str()], |row| {
                 Ok((
@@ -551,10 +551,10 @@ impl Store {
                     row.get::<_, i64>(3)?,
                 ))
             })
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let mut bindings = NativeChildBindings::default();
         for row in rows {
-            let (parent, generation, turn_id, child_count) = row.map_err(sql_error)?;
+            let (parent, generation, turn_id, child_count) = row.map_err(sql_error!())?;
             let child_count = usize::try_from(child_count)
                 .map_err(|_| Error::new(ErrorCode::Internal, "native-child count is invalid"))?;
             if let Some(turn_id) = turn_id {
@@ -578,12 +578,14 @@ impl Store {
                ON CAST(json_extract(scope.value, '$[0]') AS INTEGER) = r.child
              ORDER BY r.child",
             )
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let rows = statement
             .query_map([encoded_pairs.as_str()], |row| row.get::<_, i64>(0))
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         for row in rows {
-            bindings.registered_children.insert(row.map_err(sql_error)?);
+            bindings
+                .registered_children
+                .insert(row.map_err(sql_error!())?);
         }
         Ok(bindings)
     }
@@ -596,11 +598,11 @@ impl Store {
         let total_changes = self
             .connection
             .query_row("SELECT total_changes()", [], |row| row.get(0))
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let data_version = self
             .connection
             .query_row("PRAGMA data_version", [], |row| row.get(0))
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         Ok((total_changes, data_version))
     }
 
@@ -689,14 +691,14 @@ impl Store {
              SELECT a.id, a.generation FROM native n JOIN agents a ON a.id = n.id
              ORDER BY a.id LIMIT ?3",
             )
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         statement
             .query_map(params![parent, generation, limit], |row| {
                 Ok((row.get(0)?, row.get(1)?))
             })
-            .map_err(sql_error)?
+            .map_err(sql_error!())?
             .collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(sql_error)
+            .map_err(sql_error!())
     }
 
     /// Summarize retained usage for already-authorized (agent, generation)
@@ -744,7 +746,7 @@ impl Store {
                     params_from_iter(agent_ids.iter()),
                     |row| row.get(0),
                 )
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             for_each_scoped_usage_turn(&self.connection, pairs, true, |row| {
                 let ScopedUsageTurn {
                     agent,
@@ -936,7 +938,7 @@ impl Store {
                     params![harness, profile_name, snapshot_json, identity],
                     |row| row.get(0),
                 )
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             let older_generations_excluded: i64 = self
                 .connection
                 .query_row(
@@ -950,7 +952,7 @@ impl Store {
                     params![harness, profile_name, snapshot_json, identity],
                     |row| row.get(0),
                 )
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             (
                 agents_matched.max(0) as usize,
                 older_generations_excluded != 0,
@@ -1036,7 +1038,7 @@ impl Store {
                           ORDER BY t.insertion_seq DESC, t.agent, t.turn_id
                           LIMIT ?7"
                     ))
-                    .map_err(sql_error)?;
+                    .map_err(sql_error!())?;
                 let rows = statement
                     .query_map(
                         params![
@@ -1059,10 +1061,10 @@ impl Store {
                             })
                         },
                     )
-                    .map_err(sql_error)?;
+                    .map_err(sql_error!())?;
                 let mut turns = Vec::new();
                 for row in rows {
-                    turns.push(row.map_err(sql_error)?);
+                    turns.push(row.map_err(sql_error!())?);
                 }
                 turns
             };
@@ -1181,37 +1183,37 @@ impl Store {
                       AND a.origin = 'eliot'
                  ORDER BY t.sequence DESC",
             )
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let mut rows = statement
             .query(params![PROFILE_FIRST_CALL_WINDOW as i64 + 1])
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let mut examined = 0;
         let mut truncated = false;
         let mut by_first_call = BTreeMap::new();
         let mut pairs = BTreeSet::new();
         let mut samples = Vec::new();
-        while let Some(row) = rows.next().map_err(sql_error)? {
+        while let Some(row) = rows.next().map_err(sql_error!())? {
             if examined == PROFILE_FIRST_CALL_WINDOW {
                 truncated = true;
                 break;
             }
             examined += 1;
-            if row.get::<_, String>(7).map_err(sql_error)? != "completed" {
+            if row.get::<_, String>(7).map_err(sql_error!())? != "completed" {
                 continue;
             }
             let (Some(profile), Some(harness)) = (
-                row.get::<_, Option<String>>(0).map_err(sql_error)?,
-                row.get::<_, Option<String>>(1).map_err(sql_error)?,
+                row.get::<_, Option<String>>(0).map_err(sql_error!())?,
+                row.get::<_, Option<String>>(1).map_err(sql_error!())?,
             ) else {
                 continue;
             };
-            let agent = row.get::<_, i64>(3).map_err(sql_error)?;
-            let generation = row.get::<_, i64>(4).map_err(sql_error)?;
+            let agent = row.get::<_, i64>(3).map_err(sql_error!())?;
+            let generation = row.get::<_, i64>(4).map_err(sql_error!())?;
             pairs.insert((agent, generation));
-            let mcp_policy = row.get::<_, Option<String>>(2).map_err(sql_error)?;
+            let mcp_policy = row.get::<_, Option<String>>(2).map_err(sql_error!())?;
             let usage = row
                 .get::<_, Option<String>>(6)
-                .map_err(sql_error)?
+                .map_err(sql_error!())?
                 .map(|usage| decode_turn_usage(&usage, &harness))
                 .transpose()?;
             if let Some(input) = usage
@@ -1230,7 +1232,7 @@ impl Store {
                 mcp_policy,
                 agent,
                 generation,
-                row.get::<_, String>(5).map_err(sql_error)?,
+                row.get::<_, String>(5).map_err(sql_error!())?,
                 usage,
             ));
         }
@@ -1354,10 +1356,12 @@ impl Store {
              FROM roles AS r CROSS JOIN usage_context_observations AS o
                ON o.agent = r.agent AND o.generation = r.generation
              ORDER BY o.seq";
-        let mut statement = self.connection.prepare_cached(sql).map_err(sql_error)?;
-        let mut rows = statement.query([encode_json(&pairs)?]).map_err(sql_error)?;
-        while let Some(row) = rows.next().map_err(sql_error)? {
-            if let Some(error) = row.get::<_, Option<String>>(1).map_err(sql_error)? {
+        let mut statement = self.connection.prepare_cached(sql).map_err(sql_error!())?;
+        let mut rows = statement
+            .query([encode_json(&pairs)?])
+            .map_err(sql_error!())?;
+        while let Some(row) = rows.next().map_err(sql_error!())? {
+            if let Some(error) = row.get::<_, Option<String>>(1).map_err(sql_error!())? {
                 return Err(serde_json::from_str(&error).map_err(|_| {
                     Error::new(
                         ErrorCode::SourceIntegrity,
@@ -1366,8 +1370,8 @@ impl Store {
                 })?);
             }
             role_usage.observe_context(
-                row.get(2).map_err(sql_error)?,
-                row.get(0).map_err(sql_error)?,
+                row.get(2).map_err(sql_error!())?,
+                row.get(0).map_err(sql_error!())?,
             );
         }
         Ok(())
@@ -1399,7 +1403,7 @@ impl Store {
                      FROM session_usage s JOIN agents a ON a.id = s.agent
                      WHERE s.agent IN ({placeholders})"
             );
-            let mut statement = self.connection.prepare(&sql).map_err(sql_error)?;
+            let mut statement = self.connection.prepare(&sql).map_err(sql_error!())?;
             let rows = statement
                 .query_map(params_from_iter(nums.iter()), |row| {
                     Ok((
@@ -1409,9 +1413,9 @@ impl Store {
                         row.get::<_, String>(3)?,
                     ))
                 })
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             for row in rows {
-                let (agent, generation, snapshot, harness) = row.map_err(sql_error)?;
+                let (agent, generation, snapshot, harness) = row.map_err(sql_error!())?;
                 if !wanted.contains(&(agent, generation)) {
                     continue;
                 }

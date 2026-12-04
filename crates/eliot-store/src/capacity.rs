@@ -164,7 +164,7 @@ pub(super) fn owner_stop_fences_restart_resume_tx(
         params![agent, generation],
         |row| row.get(0),
     )
-    .map_err(sql_error)
+    .map_err(sql_error!())
 }
 
 /// Check in the admission transaction, after the parent batch has settled.
@@ -197,7 +197,7 @@ pub(super) fn restart_ancestor_fences_resume_tx(
     );
     connection
         .query_row(&query, [agent], |row| row.get(0))
-        .map_err(sql_error)
+        .map_err(sql_error!())
 }
 
 pub(super) fn require_restart_resume_candidate_tx(
@@ -222,7 +222,7 @@ pub(super) fn require_restart_resume_candidate_tx(
             ],
             |row| row.get(0),
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     if !candidate {
         return Err(Error::new(
             ErrorCode::BadState,
@@ -257,7 +257,7 @@ pub(super) fn require_restart_resume_candidate_tx(
             row.get::<_, Option<String>>(0)
         })
         .optional()
-        .map_err(sql_error)?
+        .map_err(sql_error!())?
         .flatten();
     match captured_id_kind.as_deref() {
         None => Ok(()),
@@ -292,7 +292,7 @@ pub(super) fn restart_initial_launch_input(
     connection
         .query_row(&query, params![agent, generation], |row| row.get(0))
         .optional()
-        .map_err(sql_error)
+        .map_err(sql_error!())
 }
 
 /// Shared generation proof for stop settlement and restart resume.
@@ -407,7 +407,7 @@ impl Store {
                 ],
                 |row| row.get::<_, bool>(0),
             )
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         Ok(eligible && has_owned_exit_and_reader_drain_tx(&self.connection, agent, generation)?)
     }
 
@@ -426,7 +426,7 @@ impl Store {
                 |row| row.get::<_, String>(0),
             )
             .optional()
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         data.as_deref().map(decode_json).transpose()
     }
 
@@ -470,7 +470,7 @@ impl Store {
                 },
             )
             .optional()
-            .map_err(sql_error)
+            .map_err(sql_error!())
     }
 
     /// Current namespace, bound to this Store identity and canonical data dir.
@@ -482,7 +482,7 @@ impl Store {
                 [],
                 |row| row.get(0),
             )
-            .map_err(sql_error)
+            .map_err(sql_error!())
     }
 
     pub fn generation_custody_namespace(
@@ -497,7 +497,7 @@ impl Store {
                 |row| row.get(0),
             )
             .optional()
-            .map_err(sql_error)
+            .map_err(sql_error!())
             .map(Option::flatten)
     }
 
@@ -543,21 +543,21 @@ impl Store {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let store_id: String = tx
             .query_row(
                 "SELECT id FROM store_identity WHERE singleton = 1",
                 [],
                 |row| row.get(0),
             )
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         tx.execute(
             "INSERT INTO custody_binding(singleton, store_id, data_dir, namespace) VALUES (1, ?1, ?2, ?3)
              ON CONFLICT(singleton) DO UPDATE SET store_id=excluded.store_id,
                data_dir=excluded.data_dir, namespace=excluded.namespace
              WHERE custody_binding.store_id != excluded.store_id OR custody_binding.data_dir != excluded.data_dir",
             params![store_id, data_dir, Ulid::generate().to_string()],
-        ).map_err(sql_error)?;
+        ).map_err(sql_error!())?;
         commit_transaction(tx, &self.write_faulted)
     }
 
@@ -571,6 +571,29 @@ impl Store {
     /// drain record. Closed source rows alone are not closure.
     pub fn has_owned_exit_and_reader_drain(&self, agent: &str, generation: i64) -> Result<bool> {
         Ok(self.owned_exit_proof(agent, generation)?.is_complete())
+    }
+
+    /// Bind recorded process exit to this Store's exact local Windows Job.
+    /// The caller still has to verify the named Job and close the OS source.
+    #[cfg(windows)]
+    pub fn exited_agent_job_namespace(
+        &self,
+        agent: &str,
+        generation: i64,
+    ) -> Result<Option<String>> {
+        let Some(namespace) = self.generation_custody_namespace(agent, generation)? else {
+            return Ok(None);
+        };
+        if namespace != self.custody_namespace()?
+            || !recorded_process_family_exited(
+                &self.connection,
+                parse_agent_id(agent)?,
+                generation,
+            )?
+        {
+            return Ok(None);
+        }
+        Ok(Some(namespace))
     }
 
     /// One page, ordered by Agent, of lost or stopped generations that still
@@ -589,7 +612,7 @@ impl Store {
                    AND capacity_generation = generation
                  ORDER BY id LIMIT ?2",
             )
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let agents = statement
             .query_map(params![after, RETAINED_PAGE_SIZE], |row| {
                 Ok((
@@ -598,9 +621,9 @@ impl Store {
                     row.get::<_, Option<String>>(2)?,
                 ))
             })
-            .map_err(sql_error)?
+            .map_err(sql_error!())?
             .collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let mut processes = self
             .connection
             .prepare(
@@ -622,7 +645,7 @@ impl Store {
                  )
                  ORDER BY host_boot_id, pid, start_time LIMIT ?2",
             )
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let mut retained = Vec::with_capacity(agents.len());
         for (agent_num, generation, custody_namespace) in agents {
             let agent = format_agent_id(agent_num);
@@ -639,9 +662,9 @@ impl Store {
                         exited: row.get(4)?,
                     })
                 })
-                .map_err(sql_error)?
+                .map_err(sql_error!())?
                 .collect::<rusqlite::Result<Vec<_>>>()
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             // Exited children (every compiler a worker ran) are already proven
             // gone; only one witness per boot is read. An overflow of the
             // remaining records keeps this one generation retained instead of
@@ -686,7 +709,7 @@ impl Store {
                     OR ({linked_launch_input_valid}))
              ORDER BY a.depth, a.id LIMIT ?4"
         );
-        let mut statement = self.connection.prepare(&query).map_err(sql_error)?;
+        let mut statement = self.connection.prepare(&query).map_err(sql_error!())?;
         let rows = statement
             .query_map(
                 params![
@@ -707,9 +730,9 @@ impl Store {
                     })
                 },
             )
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         rows.collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(sql_error)
+            .map_err(sql_error!())
     }
 
     /// Active managed Agents plus the latest reusable subject in each harness.
@@ -730,13 +753,13 @@ impl Store {
              ) WHERE rank=1 ORDER BY id LIMIT ?1"
         );
         let read = |sql: &str, limit: usize| {
-            let mut statement = self.connection.prepare(sql).map_err(sql_error)?;
+            let mut statement = self.connection.prepare(sql).map_err(sql_error!())?;
             let ids = statement
                 .query_map([limit as i64], |row| row.get::<_, i64>(0))
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             ids.filter_map(|id| {
                 match id
-                    .map_err(sql_error)
+                    .map_err(sql_error!())
                     .and_then(|id| load_agent_by_num(&self.connection, id))
                 {
                     Ok(None) => None,
@@ -770,7 +793,7 @@ impl Store {
             let tx = self
                 .connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             let current = load_agent_by_num(&tx, agent_num)?.ok_or_else(|| {
                 Error::new(ErrorCode::NotFound, "restart capacity Agent was not found")
             })?;
@@ -791,7 +814,7 @@ impl Store {
                     params![agent_num, generation],
                     |row| row.get(0),
                 )
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             if open_native {
                 return Err(Error::new(
                     ErrorCode::BadState,
@@ -805,13 +828,13 @@ impl Store {
                  WHERE owner = ?2 AND state IN ('running', 'unknown')",
                     params![now, owner],
                 )
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             tx.execute(
                 "UPDATE source_state SET state = 'closed', updated_at = ?1
                  WHERE agent = ?2 AND generation = ?3 AND source = 'os' AND state = 'open'",
                 params![now, agent_num, generation],
             )
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
             let mut events = Vec::new();
             if release_proven_generation_tx(&tx, agent_num, generation)? {
                 coordination::sync_owner_wait_tx(
@@ -865,7 +888,7 @@ impl Store {
             let tx = self
                 .connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             if reservation_generation_tx(&tx, agent_num)? != Some(generation) {
                 return Ok(Vec::new());
             }
@@ -895,14 +918,14 @@ pub(super) fn create_store_identity_tx(tx: &Transaction<'_>) -> Result<()> {
              since_seq INTEGER NOT NULL
          );",
     )
-    .map_err(sql_error)?;
+    .map_err(sql_error!())?;
     tx.execute(
         "INSERT INTO store_identity(singleton, id, since_seq)
          VALUES (1, ?1, COALESCE(
              (SELECT seq FROM sqlite_sequence WHERE name = 'events'), 0))",
         [Ulid::generate().to_string()],
     )
-    .map_err(sql_error)?;
+    .map_err(sql_error!())?;
     Ok(())
 }
 
@@ -1046,7 +1069,7 @@ pub(super) fn require_account_room(
          FROM agents a JOIN processes p ON p.owner GLOB 'agent:a' || a.id || '#*'
          WHERE a.routing_account = ?1 AND p.state IN ('running', 'unknown')",
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     let mut occupied = statement
         .query_map([account], |row| {
             Ok(CapacityIdentity::AgentGeneration {
@@ -1054,9 +1077,9 @@ pub(super) fn require_account_room(
                 generation: row.get(1)?,
             })
         })
-        .map_err(sql_error)?
+        .map_err(sql_error!())?
         .collect::<rusqlite::Result<HashSet<_>>>()
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     let mut task_statement = conn
         .prepare(
             "SELECT attempt_id FROM task_attempts
@@ -1064,15 +1087,15 @@ pub(super) fn require_account_room(
            AND status IN ('starting','running','stopping','lost')
            AND NOT (budget_charge='released' AND native_work='confirmed_absent')",
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     occupied.extend(
         task_statement
             .query_map([account], |row| {
                 Ok(CapacityIdentity::TaskAttempt(row.get(0)?))
             })
-            .map_err(sql_error)?
+            .map_err(sql_error!())?
             .collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(sql_error)?,
+            .map_err(sql_error!())?,
     );
     // Callers may supply a same-transaction Task reservation not yet present
     // in task_attempts. It uses the same Attempt identity and unions with any
@@ -1099,12 +1122,12 @@ pub(super) fn migrate_account_bindings_tx(
 ) -> Result<()> {
     let mut select = tx
         .prepare("SELECT id FROM agents WHERE observe_only = 0 AND routing_account IS NULL")
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     let records = select
         .query_map([], |row| row.get(0))
-        .map_err(sql_error)?
+        .map_err(sql_error!())?
         .collect::<rusqlite::Result<Vec<i64>>>()
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     for id in records {
         let Some(agent) = load_agent_by_num(tx, id)? else {
             continue;
@@ -1120,7 +1143,7 @@ pub(super) fn migrate_account_bindings_tx(
                             id
                         ],
                     )
-                    .map_err(sql_error)?;
+                    .map_err(sql_error!())?;
                 }
             }
             Err(error) => return Err(error),
@@ -1141,7 +1164,7 @@ fn bind_agent_account_tx(
          WHERE id = ?3",
         params![binding.account_id, encoded, id],
     )
-    .map_err(sql_error)?;
+    .map_err(sql_error!())?;
     Ok(())
 }
 
@@ -1254,7 +1277,7 @@ fn assignment_usage(
         params![project, candidate_id, candidate_generation],
         |row| Ok((row.get::<_, i64>(0)? as usize, row.get(1)?)),
     )
-    .map_err(sql_error)
+    .map_err(sql_error!())
 }
 
 pub(super) fn capacity_scope_usage(conn: &Connection, scope: &str) -> Result<usize> {
@@ -1272,7 +1295,7 @@ pub(super) fn capacity_scope_usage(conn: &Connection, scope: &str) -> Result<usi
                 [],
                 |row| Ok(row.get::<_, i64>(0)? as usize),
             )
-            .map_err(sql_error);
+            .map_err(sql_error!());
     }
     if let Some(project) = scope.strip_prefix("project:") {
         return conn
@@ -1289,7 +1312,7 @@ pub(super) fn capacity_scope_usage(conn: &Connection, scope: &str) -> Result<usi
                 [project],
                 |row| Ok(row.get::<_, i64>(0)? as usize),
             )
-            .map_err(sql_error);
+            .map_err(sql_error!());
     }
     if let Some(project) = scope.strip_prefix("manager_assignment:") {
         return Ok(assignment_usage(conn, project, None)?.0);
@@ -1312,7 +1335,7 @@ fn frozen_scope_usage(conn: &Connection, id: i64, scope: &str) -> Result<usize> 
         params![id, scope],
         |row| Ok(row.get::<_, i64>(0)? as usize),
     )
-    .map_err(sql_error)
+    .map_err(sql_error!())
 }
 
 fn require_free(conn: &Connection, agent: &Agent, id: i64) -> Result<()> {
@@ -1514,7 +1537,7 @@ pub(super) fn record_owned_reader_drain_tx(
         "INSERT OR IGNORE INTO owned_exits(agent, generation, proven_at) VALUES (?1, ?2, ?3)",
         params![agent, generation, now],
     )
-    .map_err(sql_error)?;
+    .map_err(sql_error!())?;
     Ok(())
 }
 
@@ -1560,7 +1583,7 @@ pub(super) fn migrate_reservations_tx(tx: &Transaction<'_>) -> Result<()> {
                 "SELECT id, generation, observe_only FROM agents
                  WHERE id > ?1 ORDER BY id LIMIT ?2",
             )
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let rows = statement
             .query_map(params![after, MIGRATION_BATCH_SIZE], |row| {
                 Ok((
@@ -1569,10 +1592,10 @@ pub(super) fn migrate_reservations_tx(tx: &Transaction<'_>) -> Result<()> {
                     row.get::<_, bool>(2)?,
                 ))
             })
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let mut agents = Vec::with_capacity(MIGRATION_BATCH_SIZE as usize);
         for row in rows {
-            agents.push(row.map_err(sql_error)?);
+            agents.push(row.map_err(sql_error!())?);
         }
         drop(statement);
         let Some((last_agent, _, _)) = agents.last().copied() else {
@@ -1619,7 +1642,7 @@ fn pending_launch_tx(tx: &Transaction<'_>, agent: i64) -> Result<bool> {
         [agent],
         |row| row.get(0),
     )
-    .map_err(sql_error)
+    .map_err(sql_error!())
 }
 
 fn pending_resume_tx(tx: &Transaction<'_>, agent: i64, generation: i64) -> Result<bool> {
@@ -1640,7 +1663,7 @@ fn pending_resume_tx(tx: &Transaction<'_>, agent: i64, generation: i64) -> Resul
         params![agent, generation, target_generation],
         |row| row.get(0),
     )
-    .map_err(sql_error)
+    .map_err(sql_error!())
 }
 
 fn has_other_start_claim_tx(
@@ -1670,7 +1693,7 @@ fn has_other_start_claim_tx(
         params![agent, command_id, generation, previous],
         |row| row.get(0),
     )
-    .map_err(sql_error)
+    .map_err(sql_error!())
 }
 
 fn has_rejected_dispatched_start_tx(
@@ -1693,7 +1716,7 @@ fn has_rejected_dispatched_start_tx(
         params![agent, generation],
         |row| row.get(0),
     )
-    .map_err(sql_error)
+    .map_err(sql_error!())
 }
 
 /// Live release proof: physical exit plus the plugin host's drain record.
@@ -1738,7 +1761,15 @@ fn has_process_custody_exit_tx(
             params![agent, generation],
             |row| row.get(0),
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
+    Ok(os_closed && recorded_process_family_exited(connection, agent, generation)?)
+}
+
+fn recorded_process_family_exited(
+    connection: &Connection,
+    agent: i64,
+    generation: i64,
+) -> Result<bool> {
     let owner = format!("agent:{}#{}", format_agent_id(agent), generation);
     let (processes, exited_processes, exited_plugins): (i64, i64, i64) = connection
         .query_row(
@@ -1748,9 +1779,9 @@ fn has_process_custody_exit_tx(
             [&owner],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
 
-    Ok(os_closed && processes > 0 && processes == exited_processes && exited_plugins > 0)
+    Ok(processes > 0 && processes == exited_processes && exited_plugins > 0)
 }
 
 fn native_sources_closed_tx(connection: &Connection, agent: i64, generation: i64) -> Result<bool> {
@@ -1763,7 +1794,7 @@ fn native_sources_closed_tx(connection: &Connection, agent: i64, generation: i64
             params![agent, generation],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     Ok(native_sources > 0 && open_native_sources == 0)
 }
 
@@ -1783,7 +1814,7 @@ fn has_native_source_drain_tx(
             params![agent, generation],
             |row| row.get(0),
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     Ok(owned_drain || has_exact_restart_custody_tx(connection, agent, generation)?)
 }
 
@@ -1803,7 +1834,7 @@ pub(super) fn has_exact_restart_custody_tx(
             params![agent, generation],
             |row| row.get(0),
         )
-        .map_err(sql_error)
+        .map_err(sql_error!())
 }
 
 fn reservation_generation_tx(tx: &Transaction<'_>, agent: i64) -> Result<Option<i64>> {
@@ -1812,7 +1843,7 @@ fn reservation_generation_tx(tx: &Transaction<'_>, agent: i64) -> Result<Option<
         [agent],
         |row| row.get(0),
     )
-    .map_err(sql_error)
+    .map_err(sql_error!())
 }
 
 fn set_reservation_generation_tx(
@@ -1827,7 +1858,7 @@ fn set_reservation_generation_tx(
              WHERE id = ?2 AND capacity_generation IS ?3",
             params![generation, agent, expected],
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     if changed != 1 {
         return Err(Error::new(
             ErrorCode::CapacityUnavailable,
@@ -1843,6 +1874,6 @@ fn release_tx(tx: &Transaction<'_>, agent: i64, generation: i64) -> Result<()> {
          WHERE id = ?1 AND capacity_generation = ?2",
         params![agent, generation],
     )
-    .map_err(sql_error)?;
+    .map_err(sql_error!())?;
     Ok(())
 }

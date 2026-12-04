@@ -46,7 +46,7 @@ impl Store {
                            json_extract(c.args,'$.update_stop_preparation'))
              ORDER BY a.depth,c.rowid LIMIT ?4",
             )
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let rows = statement
             .query_map(params![restart_id, depth, rowid, limit as i64], |row| {
                 Ok((
@@ -54,9 +54,9 @@ impl Store {
                     row.get::<_, String>(2)?,
                 ))
             })
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         rows.map(|row| {
-            let (cursor, id) = row.map_err(sql_error)?;
+            let (cursor, id) = row.map_err(sql_error!())?;
             let command = load_command(&self.connection, &id)?.ok_or_else(|| {
                 Error::new(
                     ErrorCode::SourceIntegrity,
@@ -84,7 +84,7 @@ impl Store {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         coordination::sync_owner_wait_tx(&tx, &subject, wait, now)?;
         commit_transaction(tx, &self.write_faulted)
     }
@@ -141,12 +141,12 @@ fn park_matching(tx: &Transaction<'_>, restart_id: &str, id: Option<&str>) -> Re
         WHERE {CAN_PARK} {filter}
         ON CONFLICT(command_id) DO NOTHING"
     );
-    let mut statement = tx.prepare_cached(&sql).map_err(sql_error)?;
+    let mut statement = tx.prepare_cached(&sql).map_err(sql_error!())?;
     match id {
         Some(id) => statement.execute(params![restart_id, id]),
         None => statement.execute([restart_id]),
     }
-    .map_err(sql_error)
+    .map_err(sql_error!())
 }
 
 pub(super) fn park(tx: &Transaction<'_>, restart_id: &str) -> Result<()> {
@@ -169,7 +169,7 @@ pub(super) fn seal(tx: &Transaction<'_>, restart_id: &str) -> Result<()> {
         "UPDATE restart_deferred_sends SET sealed=1 WHERE restart_id=?1",
         [restart_id],
     )
-    .map_err(sql_error)?;
+    .map_err(sql_error!())?;
     Ok(())
 }
 
@@ -193,7 +193,7 @@ impl Store {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let error = unpark(&tx, restart_id).err();
         let mut events = Vec::new();
         if error.is_some() {
@@ -224,7 +224,7 @@ pub(super) fn recover_unsealed(
          )",
         [],
     )
-    .map_err(sql_error)?;
+    .map_err(sql_error!())?;
     Ok(())
 }
 
@@ -241,14 +241,14 @@ fn settle_unsealed(
              WHERE d.sealed=0 AND (?1 IS NULL OR d.restart_id=?1)
                AND c.verb='send' AND c.state IN ('accepted','queued') AND c.turn_id IS NULL",
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     let sends = statement
         .query_map([restart_id], |row| {
             Ok((row.get::<_, String>(0)?, row.get(1)?, row.get(2)?))
         })
-        .map_err(sql_error)?
+        .map_err(sql_error!())?
         .collect::<rusqlite::Result<Vec<_>>>()
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     for (id, target, generation) in sends {
         events.push(reject_parked(
             tx,
@@ -291,7 +291,7 @@ pub(super) fn unpark(connection: &Connection, restart_id: &str) -> Result<()> {
             "DELETE FROM restart_deferred_sends WHERE restart_id=?1",
             [restart_id],
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     Ok(())
 }
 
@@ -304,7 +304,7 @@ pub(super) fn is_parked(connection: &Connection, id: &str) -> Result<bool> {
             [id],
             |row| row.get(0),
         )
-        .map_err(sql_error)
+        .map_err(sql_error!())
 }
 
 pub(super) fn pending_before_resume(
@@ -319,7 +319,7 @@ pub(super) fn pending_before_resume(
               WHERE c.target=?1 AND c.generation<?2 AND c.state IN ('accepted','queued')
                 AND d.native_scope=?3 AND d.native_ref=?4)",
         )
-        .map_err(sql_error)?
+        .map_err(sql_error!())?
         .query_row(
             params![
                 agent_num,
@@ -329,7 +329,7 @@ pub(super) fn pending_before_resume(
             ],
             |row| row.get(0),
         )
-        .map_err(sql_error)
+        .map_err(sql_error!())
 }
 
 pub(super) fn consume_on_dispatch(tx: &Transaction<'_>, id: &str) -> Result<()> {
@@ -338,9 +338,9 @@ pub(super) fn consume_on_dispatch(tx: &Transaction<'_>, id: &str) -> Result<()> 
 
 fn clear_parked(tx: &Transaction<'_>, id: &str) -> Result<()> {
     tx.prepare_cached("DELETE FROM restart_deferred_sends WHERE command_id=?1")
-        .map_err(sql_error)?
+        .map_err(sql_error!())?
         .execute([id])
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     Ok(())
 }
 
@@ -362,7 +362,7 @@ pub(super) fn retire_sealed(
            AND c.state IN ('accepted','queued') AND c.turn_id IS NULL AND d.sealed=1
            AND (?3 IS NULL OR d.native_scope IS NOT ?3 OR d.native_ref IS NOT ?4)",
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     let (scope, reference) = retained_subject.map_or((None, None), |(scope, reference)| {
         (Some(scope), Some(reference))
     });
@@ -370,9 +370,9 @@ pub(super) fn retire_sealed(
         .query_map(params![agent, generation, scope, reference], |row| {
             Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
         })
-        .map_err(sql_error)?
+        .map_err(sql_error!())?
         .collect::<rusqlite::Result<Vec<_>>>()
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     let mut events = Vec::with_capacity(candidates.len());
     for (id, original_generation) in candidates {
         events.push(reject_parked(
@@ -386,7 +386,7 @@ pub(super) fn retire_sealed(
            SELECT id FROM commands WHERE target=?1 AND generation<=?2 AND state NOT IN ('accepted','queued')
          )",
         params![agent, generation],
-    ).map_err(sql_error)?;
+    ).map_err(sql_error!())?;
     Ok(events)
 }
 
@@ -410,14 +410,14 @@ pub(super) fn release_after_resume(
                WHERE d.command_id=commands.id)
          RETURNING id",
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     let ids = statement
         .query_map(params![agent, generation, now], |row| {
             row.get::<_, String>(0)
         })
-        .map_err(sql_error)?
+        .map_err(sql_error!())?
         .collect::<rusqlite::Result<Vec<_>>>()
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     for id in ids {
         // Keep the marker through recovery and work scheduling. Dispatch
         // consumes it atomically with the no-replay boundary.
@@ -444,7 +444,7 @@ pub(super) fn release_after_resume(
               WHERE c.target=?1 AND c.generation<?2 AND c.verb='send'
                 AND c.state IN ('accepted','queued')",
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     let remaining = statement
         .query_map(params![agent, generation], |row| {
             Ok((
@@ -453,9 +453,9 @@ pub(super) fn release_after_resume(
                 row.get::<_, bool>(2)?,
             ))
         })
-        .map_err(sql_error)?
+        .map_err(sql_error!())?
         .collect::<rusqlite::Result<Vec<_>>>()
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     for (id, original_generation, changed_subject) in remaining {
         let (code, message) = if changed_subject {
             (
@@ -486,6 +486,6 @@ pub(super) fn release_after_resume(
          )",
         params![agent, generation],
     )
-    .map_err(sql_error)?;
+    .map_err(sql_error!())?;
     Ok(())
 }

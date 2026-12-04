@@ -21,7 +21,7 @@ impl Store {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         tx.execute_batch(
             "CREATE TABLE failed_generation_exits (
                  agent INTEGER NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
@@ -31,12 +31,12 @@ impl Store {
                  resolved_at INTEGER NOT NULL,
                  PRIMARY KEY(agent, generation)
              );",
-        ).map_err(sql_error)?;
+        ).map_err(sql_error!())?;
         tx.execute(
             "INSERT INTO schema_migrations(version) VALUES (?1)",
             [version],
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
         commit_transaction(tx, &self.write_faulted)
     }
 
@@ -75,7 +75,7 @@ impl Store {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let generation = &snapshot.retained;
         require_current_exit_snapshot(&tx, &generation.agent, generation.generation, snapshot)?;
         let namespace: String = tx
@@ -84,7 +84,7 @@ impl Store {
                 [],
                 |row| row.get(0),
             )
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         if generation.custody_namespace.as_deref() != Some(namespace.as_str()) {
             return Err(Error::new(
                 ErrorCode::ProcessCustodyForeign,
@@ -136,7 +136,7 @@ impl Store {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         require_current_exit_snapshot(&tx, &request.agent, request.generation, observed)?;
         #[cfg(windows)]
         recheck_job(&observed.retained)?;
@@ -215,7 +215,7 @@ fn require_failed_generation(connection: &Connection, agent: &str, generation: i
         "SELECT EXISTS(SELECT 1 FROM source_state WHERE agent=?1 AND generation=?2 AND state='open'
           AND source NOT IN ('daemon','os','git','workspace_process'))",
         params![num, generation], |row| row.get(0),
-    ).map_err(sql_error)?;
+    ).map_err(sql_error!())?;
     if current.state != AgentState::Failed || current.active_turn.is_some() || open_native {
         return Err(Error::new(
             ErrorCode::BadState,
@@ -238,7 +238,7 @@ fn failed_generation_exit_snapshot(
             [num],
             |row| row.get(0),
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     let owner = format!("agent:{agent}#{generation}");
     let mut statement = connection
         .prepare(
@@ -246,7 +246,7 @@ fn failed_generation_exit_snapshot(
          WHERE owner=?1 AND state!='exited'
          ORDER BY host_boot_id,pid,start_time LIMIT ?2",
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     let mut processes = statement
         .query_map(params![owner, MAX_PAGE_ENTRIES as i64 + 1], |row| {
             Ok(RecordedProcess {
@@ -259,9 +259,9 @@ fn failed_generation_exit_snapshot(
                 exited: false,
             })
         })
-        .map_err(sql_error)?
+        .map_err(sql_error!())?
         .collect::<rusqlite::Result<Vec<_>>>()
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     let processes_truncated = processes.len() > MAX_PAGE_ENTRIES;
     processes.truncate(MAX_PAGE_ENTRIES);
     // A dead Linux plugin can still name a live process group. Keep each
@@ -272,11 +272,11 @@ fn failed_generation_exit_snapshot(
             "SELECT DISTINCT pid FROM processes WHERE owner=?1 AND host_boot_id=?2
              AND state='exited' AND role='plugin' ORDER BY pid",
         )
-        .map_err(sql_error)?
+        .map_err(sql_error!())?
         .query_map(params![owner, boot_id], |row| row.get(0))
-        .map_err(sql_error)?
+        .map_err(sql_error!())?
         .collect::<rusqlite::Result<Vec<_>>>()
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     Ok(FailedGenerationExitSnapshot {
         retained: RetainedGeneration {
             agent: agent.to_owned(),
@@ -305,7 +305,7 @@ pub(super) fn failed_generation_exit_basis_tx(
             |row| row.get(0),
         )
         .optional()
-        .map_err(sql_error)
+        .map_err(sql_error!())
 }
 
 pub(super) fn record_failed_exit(
@@ -322,7 +322,7 @@ pub(super) fn record_failed_exit(
          VALUES (?1,?2,?3,?4,?5) ON CONFLICT(agent,generation) DO NOTHING",
             params![agent, generation, basis, reason, now],
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     if inserted == 0 {
         return Ok(Vec::new());
     }
@@ -334,13 +334,13 @@ pub(super) fn record_failed_exit(
             format!("agent:{}#{generation}", format_agent_id(agent))
         ],
     )
-    .map_err(sql_error)?;
+    .map_err(sql_error!())?;
     tx.execute(
         "UPDATE source_state SET state='closed',updated_at=?1
          WHERE agent=?2 AND generation=?3 AND source='os' AND state='open'",
         params![now, agent, generation],
     )
-    .map_err(sql_error)?;
+    .map_err(sql_error!())?;
     let mut events = vec![insert_daemon_event(
         tx,
         now,

@@ -36,6 +36,7 @@ pub fn declaration() -> HarnessCapabilities {
         auth_inventory: Some(eliot_core::api::harness::NativeAuthInventory {
             arguments: &AUTH_LIST_ARGS,
             decode_ids: decode_auth_ids,
+            environment: Some(crate::native_login_environment),
         }),
         native_auth: Some(NativeAuthCapability {
             login: Some(NativeAuthCommand {
@@ -153,14 +154,28 @@ fn auth_command(args: &[&str]) -> Option<NativeAuthInvocation> {
 fn classify_auth_status(code: Option<i32>, stdout: &[u8], _: &[u8]) -> NativeAuthState {
     #[derive(serde::Deserialize)]
     struct Integration {
-        connections: Vec<serde::de::IgnoredAny>,
+        connections: Vec<Connection>,
+    }
+
+    #[derive(serde::Deserialize)]
+    struct Connection {
+        #[serde(rename = "type")]
+        kind: String,
     }
 
     if code != Some(0) {
         return NativeAuthState::Unknown;
     }
     match serde_json::from_slice::<Vec<Integration>>(stdout) {
-        Ok(rows) if rows.iter().any(|row| !row.connections.is_empty()) => NativeAuthState::SignedIn,
+        Ok(rows)
+            if rows.iter().any(|row| {
+                row.connections
+                    .iter()
+                    .any(|connection| connection.kind == "credential")
+            }) =>
+        {
+            NativeAuthState::SignedIn
+        }
         Ok(_) => NativeAuthState::SignedOut,
         Err(_) => NativeAuthState::Unknown,
     }

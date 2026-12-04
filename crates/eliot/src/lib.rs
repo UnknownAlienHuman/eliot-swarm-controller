@@ -189,6 +189,7 @@ fn native_auth_reply(request: NativeAuthHelperRequest) -> Result<NativeAuthHelpe
         protocol_version,
         harness,
         operation,
+        data_dir,
     } = request;
     if protocol_version != NATIVE_AUTH_HELPER_PROTOCOL_VERSION {
         return Err(Error::new(
@@ -199,21 +200,34 @@ fn native_auth_reply(request: NativeAuthHelperRequest) -> Result<NativeAuthHelpe
         ));
     }
     register_harness_capabilities()?;
-    let capabilities = HarnessCapabilities::for_harness(&harness)
-        .ok_or_else(|| {
-            Error::new(
-                ErrorCode::Unsupported,
-                "native auth helper does not recognize the harness",
-            )
-        })?
-        .native_auth;
+    if !data_dir.is_absolute() {
+        return Err(Error::new(
+            ErrorCode::Invalid,
+            "native auth helper data directory must be absolute",
+        ));
+    }
+    let capabilities = HarnessCapabilities::for_harness(&harness).ok_or_else(|| {
+        Error::new(
+            ErrorCode::Unsupported,
+            "native auth helper does not recognize the harness",
+        )
+    })?;
+    let environment = capabilities
+        .auth_inventory
+        .and_then(|inventory| inventory.environment)
+        .map_or_else(Vec::new, |environment| environment(&data_dir));
+    let capabilities = capabilities.native_auth;
     match operation {
         NativeAuthOperation::ResolveLogin => {
             let invocation = capabilities
                 .and_then(|capabilities| capabilities.login)
                 .and_then(|command| (command.resolve)())
                 .filter(|(executable, _)| executable.is_absolute())
-                .map(|(executable, args)| NativeAuthInvocationData { executable, args });
+                .map(|(executable, args)| NativeAuthInvocationData {
+                    executable,
+                    args,
+                    environment,
+                });
             Ok(NativeAuthHelperReply::ResolveLogin {
                 protocol_version,
                 invocation,
@@ -229,10 +243,11 @@ fn native_auth_reply(request: NativeAuthHelperRequest) -> Result<NativeAuthHelpe
                         .build()
                         .ok()?;
                     let output = runtime
-                        .block_on(eliot_client::process::bounded_output(
+                        .block_on(eliot_client::process::bounded_output_with_env(
                             &executable,
                             &args,
                             None,
+                            &environment,
                             64 * 1024,
                             Duration::from_secs(20),
                         ))

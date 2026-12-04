@@ -6,13 +6,15 @@ use eliot_core::api::{
     BudgetDefinition, NATIVE_DEFAULT_ROUTE_MODEL, ReviewDefinition, RouteDefinition,
     RouteQualification, RouteQualificationBinding, RouteQualificationStatus,
     RouteQualificationTarget, RouteQualifyRequest, RoutesDefinition, RoutesEditRequest,
-    RoutesGetResponse, WorkflowDefinition, WorkflowEditRequest, WorkflowGetResponse,
-    default_legacy_account_id, default_legacy_profile_account_id,
+    RoutesGetResponse, TriggerAction, TriggersDefinition, TriggersEditRequest,
+    TriggersEditResponse, TriggersGetResponse, WorkflowDefinition, WorkflowEditRequest,
+    WorkflowGetResponse, default_legacy_account_id, default_legacy_profile_account_id,
 };
 use serde::{Serialize, de::DeserializeOwned};
 
 const ROUTES: &str = "routes";
 const WORKFLOW: &str = "workflow";
+const TRIGGERS: &str = "triggers";
 const QUALIFY_ROUTE: &str = "routes.qualify";
 
 /// The immutable inputs task.create copies under the Store writer guard.
@@ -63,7 +65,7 @@ impl Store {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let existing = qualification_request(&tx, request, task_id)?;
         if let Some((_, Some(record))) = existing {
             return Ok(Some(record));
@@ -90,11 +92,11 @@ impl Store {
             "null",
             now,
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
         tx.execute(
             "INSERT INTO route_qualifications(request_id, route_id, task_id, target) VALUES (?1, ?2, ?3, ?4)",
             params![request.id, request.route_id, task_id, qualification_json(target)?],
-        ).map_err(sql_error)?;
+        ).map_err(sql_error!())?;
         commit_transaction(tx, &self.write_faulted)?;
         Ok(None)
     }
@@ -109,7 +111,7 @@ impl Store {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let Some((admitted, prior)) = qualification_request(&tx, request, task_id)? else {
             return Err(qualification_changed());
         };
@@ -155,7 +157,7 @@ impl Store {
         let settled = tx.execute(
             "UPDATE route_qualifications SET result = ?1 WHERE request_id = ?2 AND result IS NULL",
             params![qualification_json(&record)?, request.id],
-        ).map_err(sql_error)?;
+        ).map_err(sql_error!())?;
         if settled != 1 {
             return Err(qualification_changed());
         }
@@ -229,6 +231,27 @@ impl Store {
         })
     }
 
+    pub fn triggers_definition(&self) -> Result<TriggersGetResponse> {
+        self.ensure_committed_reads()?;
+        let (triggers_rev, definition) = head(&self.connection, TRIGGERS)?;
+        Ok(TriggersGetResponse {
+            triggers_rev,
+            definition,
+            checkpoints: trigger_checkpoints::read(&self.connection)?,
+        })
+    }
+
+    pub fn trigger_action_at(&self, trigger_id: &str, rev: i64) -> Result<TriggerAction> {
+        self.ensure_committed_reads()?;
+        let definition: TriggersDefinition = at_revision(&self.connection, TRIGGERS, rev)?;
+        definition
+            .triggers
+            .into_iter()
+            .find(|trigger| trigger.id == trigger_id)
+            .map(|trigger| trigger.action)
+            .ok_or_else(|| Error::new(ErrorCode::SourceIntegrity, "firing definition is missing"))
+    }
+
     pub fn edit_routes(
         &mut self,
         request: &RoutesEditRequest,
@@ -276,6 +299,26 @@ impl Store {
         })
     }
 
+    pub fn edit_triggers(
+        &mut self,
+        request: &TriggersEditRequest,
+        now: i64,
+    ) -> Result<TriggersEditResponse> {
+        request.validate()?;
+        let rev = self.edit_definition(
+            TRIGGERS,
+            &request.id,
+            request.expected_rev,
+            &request.definition,
+            now,
+            |tx, rev, definition| trigger_checkpoints::accept_revision_tx(tx, rev, definition, now),
+        )?;
+        Ok(TriggersEditResponse {
+            triggers_rev: rev,
+            definition: request.definition.clone(),
+        })
+    }
+
     fn edit_definition<T: Serialize>(
         &mut self,
         kind: &str,
@@ -291,7 +334,7 @@ impl Store {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         if command_binding(&tx, id)?.is_some() {
             return Err(Error::new(
                 ErrorCode::IdConflict,
@@ -326,7 +369,7 @@ impl Store {
         validate(&tx, next, definition)?;
         insert_definition(&tx, kind, next, definition)?;
         insert_write_tx(&tx, id, "owner", &method, &digest, &next.to_string(), now)
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         commit_transaction(tx, &self.write_faulted)?;
         Ok(next)
     }
@@ -344,7 +387,7 @@ impl Store {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         if let Some(workflow) = workflow
             && revision(&tx, WORKFLOW)? == 0
         {
@@ -551,7 +594,7 @@ fn qualification_request(
         "SELECT route_id, task_id, target, result FROM route_qualifications WHERE request_id = ?1",
         [&request.id],
         |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?, row.get::<_, String>(2)?, row.get::<_, Option<String>>(3)?)),
-    ).optional().map_err(sql_error)?;
+    ).optional().map_err(sql_error!())?;
     if let Some((route_id, task, target, result)) = prior {
         if route_id != request.route_id || task.as_deref() != task_id {
             return Err(conflict());
@@ -578,7 +621,7 @@ pub(super) fn latest_qualification(
         "SELECT result FROM route_qualifications WHERE route_id = ?1 AND result IS NOT NULL ORDER BY rowid DESC LIMIT 1",
         [route_id],
         |row| row.get::<_, String>(0),
-    ).optional().map_err(sql_error)?.as_deref().map(parse_definition).transpose()
+    ).optional().map_err(sql_error!())?.as_deref().map(parse_definition).transpose()
 }
 
 fn last_task_qualification(
@@ -593,7 +636,7 @@ fn last_task_qualification(
         |row| row.get::<_, String>(0),
     )
     .optional()
-    .map_err(sql_error)?
+    .map_err(sql_error!())?
     .as_deref()
     .map(parse_definition)
     .transpose()
@@ -606,7 +649,7 @@ fn seed_retained_profiles(tx: &Transaction<'_>, routes: &mut RoutesDefinition) -
          AND (capacity_generation IS NOT NULL OR (archived = 0 AND native_ref IS NOT NULL))
          ORDER BY updated_at DESC, id DESC",
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     let agents = statement
         .query_map([], |row| {
             Ok((
@@ -615,9 +658,9 @@ fn seed_retained_profiles(tx: &Transaction<'_>, routes: &mut RoutesDefinition) -
                 row.get::<_, String>(2)?,
             ))
         })
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     for agent in agents {
-        let (profile, harness, snapshot) = agent.map_err(sql_error)?;
+        let (profile, harness, snapshot) = agent.map_err(sql_error!())?;
         if !core::api::is_supported_harness(&harness) {
             continue;
         }
@@ -662,7 +705,7 @@ fn insert_definition(
         "INSERT INTO accepted_definitions(kind, revision, definition) VALUES (?1, ?2, ?3)",
         params![kind, revision, encoded],
     )
-    .map_err(sql_error)?;
+    .map_err(sql_error!())?;
     Ok(())
 }
 
@@ -687,7 +730,7 @@ fn revision(conn: &Connection, kind: &str) -> Result<i64> {
         [kind],
         |row| row.get(0),
     )
-    .map_err(sql_error)
+    .map_err(sql_error!())
 }
 
 fn head<T: DeserializeOwned>(conn: &Connection, kind: &str) -> Result<(i64, Option<T>)> {
@@ -699,7 +742,7 @@ fn head<T: DeserializeOwned>(conn: &Connection, kind: &str) -> Result<(i64, Opti
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     match row {
         Some((rev, raw)) => Ok((rev, Some(parse_definition(&raw)?))),
         None => Ok((0, None)),
@@ -734,7 +777,7 @@ fn definition_at_revision<T: DeserializeOwned>(
             |row| row.get(0),
         )
         .optional()
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     raw.as_deref().map(parse_definition).transpose()
 }
 

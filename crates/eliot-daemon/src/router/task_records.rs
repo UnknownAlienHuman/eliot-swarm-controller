@@ -336,7 +336,7 @@ impl Router {
         Ok(Some(change.value))
     }
 
-    async fn task_scope_admission(
+    pub(super) async fn task_scope_admission(
         &self,
         definition: &eliot_core::api::TaskDefinition,
     ) -> Result<()> {
