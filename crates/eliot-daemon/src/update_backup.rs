@@ -334,7 +334,17 @@ pub fn update_backup_path(root: &Path, id: &str) -> Result<PathBuf> {
     Ok(root.join(format!(".eliot.db.update-{id}.tmp")))
 }
 
-pub fn copy_store_for_update_check(root: &Path, id: &str) -> Result<PathBuf> {
+pub fn copy_store_for_update_check(
+    root: &Path,
+    id: &str,
+    retained_backup: Option<&str>,
+) -> Result<PathBuf> {
+    if let Some(backup_id) = retained_backup {
+        let data = DataDir::open_existing(root)?;
+        let point = RuntimeRestorePoint::open(data.path(), backup_id.to_owned())?;
+        copy_database(data.path(), id, &point.store)?;
+        return update_backup_path(data.path(), id);
+    }
     copy_store_to_private_root(root, root, id)
 }
 

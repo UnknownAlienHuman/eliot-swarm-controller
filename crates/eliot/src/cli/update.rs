@@ -277,7 +277,17 @@ async fn run_update(
         .transpose()?;
     check_same_daemon(&data_dir, &old)?;
     let startup_path = replacement_data_dir(&data_dir, &old).map_err(Failure::for_read)?;
-    preflight_store(&startup_path, &launch_binary).await?;
+    // After publication the current Store must survive rollback, including
+    // writes admitted by the replacement. Exercise both readers on one copy
+    // before interrupting the running release or migrating its Store.
+    let rollback_reader =
+        (candidate.store_schema > previous.store_schema).then_some(previous_binary.as_path());
+    preflight_store(&startup_path, None, &launch_binary, rollback_reader).await?;
+    if rollback_reader.is_some()
+        && binary_sha256(&previous_binary).map_err(Failure::for_read)? != previous_hash
+    {
+        return Err(Failure::new(2, "previous binary changed during preflight"));
+    }
     if binary_sha256(&launch_binary).map_err(Failure::for_read)? != sha256 {
         return Err(Failure::new(
             2,
@@ -470,13 +480,10 @@ async fn run_update(
                 mode,
                 health: None,
             },
-            None,
             json_output,
         )
         .await);
     }
-    // Publication by the verified image follows successful Store migration.
-    let schema_advanced = candidate.store_schema > previous.store_schema;
     if let Err(error) = check_health(
         &startup_path,
         &replacement,
@@ -485,8 +492,7 @@ async fn run_update(
     )
     .await
     {
-        if schema_advanced
-            || update_result_decode_failed(&error)
+        if update_result_decode_failed(&error)
             || error.code.as_deref() == Some("release_identity_mismatch")
         {
             return Ok(retain_candidate(
@@ -500,7 +506,6 @@ async fn run_update(
                     mode,
                     health: None,
                 },
-                None,
                 json_output,
             )
             .await);
@@ -523,36 +528,6 @@ async fn run_update(
     }
     let startup_health = Box::pin(health::assess_update(&startup_path, previous_health)).await;
     let matching_refusal = startup_health.matching_refusal();
-    if let Some(evidence) = matching_refusal
-        && schema_advanced
-    {
-        let error = Failure::new(
-            4,
-            format!(
-                "replacement refused the previously accepted {} generation {} {} startup ({}) after committing Store schema {}",
-                evidence.subject.agent,
-                evidence.subject.generation,
-                evidence.subject.harness,
-                evidence.code.as_deref().unwrap_or("validation"),
-                candidate.store_schema,
-            ),
-        );
-        return Ok(retain_candidate(
-            &startup_path,
-            &replacement,
-            &backup,
-            &error,
-            UpdateAgents {
-                before,
-                stopped,
-                mode,
-                health: Some(startup_health),
-            },
-            Some(candidate.store_schema),
-            json_output,
-        )
-        .await);
-    }
     let decision = match matching_refusal {
         Some(_) if startup_health.rollback_evidence_complete() => "rollback_requested",
         Some(_) => "rollback_held",
@@ -608,7 +583,11 @@ async fn run_update(
         candidate.store_schema,
     ))
     .await;
-    let backup_cleanup = discard_update_backup(&startup_path, backup.id).err();
+    let backup_cleanup = if health_uncertain || resume_failed || decision_failed {
+        None
+    } else {
+        discard_update_backup(&startup_path, backup.id).err()
+    };
 
     #[cfg(windows)]
     let (desktop_result, desktop_failed) =
@@ -617,7 +596,12 @@ async fn run_update(
     let (desktop_result, desktop_failed) = (None::<Value>, false);
     #[cfg(any(windows, target_os = "linux"))]
     let image_cleanup = {
-        if desktop_failed || backup_cleanup.is_some() || resume_failed || health_uncertain {
+        if desktop_failed
+            || backup_cleanup.is_some()
+            || resume_failed
+            || health_uncertain
+            || decision_failed
+        {
             None
         } else {
             let mut retained = vec![sha256.as_str(), previous_hash.as_str()];
@@ -1537,17 +1521,11 @@ async fn retain_candidate(
     backup: &StoreBackup<'_>,
     error: &Failure,
     agents: UpdateAgents,
-    resume_schema: Option<i64>,
     json_output: bool,
 ) -> u8 {
     let (process, admission) = observe_rollback_candidate(path, candidate).await;
     let current = process == "alive" && check_same_daemon(path, candidate).is_ok();
-    let (interruptions, _) = match resume_schema {
-        Some(schema) if current && admission.as_deref() == Some("open") => {
-            Box::pin(resume_interrupted(path, &agents.stopped, schema)).await
-        }
-        _ => hold_interrupted(&agents.stopped, "retained for continuation"),
-    };
+    let (interruptions, _) = hold_interrupted(&agents.stopped, "retained for continuation");
     let next = if update_result_decode_failed(error) {
         "install the new CLI, then run swarm status and resume any held interrupted Agents"
     } else if current {
@@ -1607,21 +1585,24 @@ async fn rollback(
             ));
         }
         if let RollbackStore::Published(current) = store {
+            // Keep the published candidate running if the previous release
+            // cannot use the current Store. The backup predates admitted writes.
+            preflight_store(path, None, previous.binary, None).await?;
             retire_failed_candidate(path, current).await?;
         }
         // Do not race a surviving candidate or open a second writer.
         let offline = lock_offline(path).map_err(Failure::for_read)?;
         if matches!(store, RollbackStore::Unpublished) {
-            // Store migration happens before publication. Check a fresh copy
-            // under the offline fence before replacing any committed data.
-            preflight_store(path, previous.binary)
+            // The live Store may already have been migrated. Probe the image
+            // that the previous release will actually open after restoration.
+            preflight_store(path, Some(backup.id), previous.binary, None)
                 .await
                 .map_err(|error| {
                     Failure::for_read(
                         eliot_core::Error::new(
                             ErrorCode::InvalidStore,
                             format!(
-                                "previous release cannot safely open the current Store: {}",
+                                "previous release cannot safely open the retained Store backup: {}",
                                 error.message
                             ),
                         )
@@ -1662,11 +1643,11 @@ async fn rollback(
             .and_then(|error| error.failure_where.as_deref())
     });
     let restore_pending = restore_location == Some("update.rollback.store_replacement");
-    let incompatible_current_store = restore_location == Some("update.rollback.preflight");
+    let incompatible_backup = restore_location == Some("update.rollback.preflight");
     let (state, pid, rollback_error) = match restored {
         Ok(pid) => ("rolled_back", Some(pid), None),
         Err(error) => (
-            if restore_pending || incompatible_current_store {
+            if restore_pending || incompatible_backup {
                 "recovery_required"
             } else if candidate_state == "alive" || error.code.as_deref() == Some("rollback_held") {
                 "rollback_held"
@@ -1707,8 +1688,8 @@ async fn rollback(
         "agents_after": if pid.is_some() { observe_agents(path, &agents_at_update.before).await } else { Value::Null },
         "continuation": if restore_pending {
             "preserve the restore evidence and restart the previously verified release to reconcile a pending Store replacement"
-        } else if incompatible_current_store {
-            "start the candidate release on the retained Store and inspect its startup log"
+        } else if incompatible_backup {
+            "preserve the retained Store backup and inspect the previous release preflight failure"
         } else if state == "rollback_held" {
             "unconfirmed candidate is held for settlement"
         } else if retained_candidate.is_some() && pid.is_none() {
@@ -1910,17 +1891,38 @@ struct ReleaseInfo {
     container_runtime_protocol: u8,
 }
 
-async fn preflight_store(root: &Path, binary: &Path) -> Result<(), Failure> {
+async fn preflight_store(
+    root: &Path,
+    backup_id: Option<&str>,
+    binary: &Path,
+    rollback_reader: Option<&Path>,
+) -> Result<(), Failure> {
     let id = mutation_id(None)?;
     let snapshot_root = root.to_owned();
     let snapshot_id = id.clone();
+    let retained_backup = backup_id.map(str::to_owned);
     let snapshot = tokio::task::spawn_blocking(move || {
-        copy_store_for_update_check(&snapshot_root, &snapshot_id)
+        copy_store_for_update_check(&snapshot_root, &snapshot_id, retained_backup.as_deref())
     })
     .await
     .map_err(|error| Failure::new(4, format!("Store copy worker failed: {error}")))?
     .map_err(Failure::for_read)?;
-    let checked = run_store_check(binary, &snapshot).await;
+    let checked = async {
+        run_store_check(binary, &snapshot).await?;
+        if let Some(previous) = rollback_reader {
+            run_store_check(previous, &snapshot).await.map_err(|error| {
+                Failure::new(
+                    2,
+                    format!(
+                        "schema-advancing update deferred before restart: previous release could not open the migrated Store copy ({})",
+                        error.message
+                    ),
+                )
+            })?;
+        }
+        Ok(())
+    }
+    .await;
     match (checked, discard_update_backup(root, &id)) {
         (Ok(()), Ok(())) => Ok(()),
         (Err(error), Ok(())) => Err(error),
