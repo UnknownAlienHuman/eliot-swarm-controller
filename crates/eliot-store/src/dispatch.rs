@@ -1719,4 +1719,107 @@ impl Store {
             events,
         })
     }
+
+    /// Dispatch a user-event command and settle its already-known effect in
+    /// one FULL-WAL commit. The effect is deterministic pure-Store work, so
+    /// its outcome is known at dispatch: Applied commits together with the
+    /// dispatch, while a refusal commits the dispatch alone and settles
+    /// through the worker's existing path with the same outcome as before.
+    /// A persistence failure aborts the whole transaction like any dispatch
+    /// failure; same-id readback then resolves the original id.
+    pub fn dispatch_and_apply_user_event(
+        &mut self,
+        id: &str,
+        redact: impl FnOnce(&mut serde_json::Value),
+        now: i64,
+    ) -> Result<UserEventDispatchOutcome> {
+        self.ensure_writer_healthy()?;
+        let result = (|| {
+            let tx = self
+                .connection
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(sql_error!())?;
+            // Same head as dispatch_inner's targetless path: gate, remote
+            // and assignment checks, then the dispatch transition. Keep in
+            // sync with dispatch_inner if that head changes.
+            let record = load_dispatchable_tx(&tx, id)?;
+            if remote_managers::is_remote(&record.command.principal) {
+                let remote = command_cause_tx(&tx, id)?.and_then(|cause| cause.remote_call);
+                remote_managers::check_command(
+                    &tx,
+                    self.remote_manager_policy.as_deref(),
+                    &record.command.principal,
+                    &record.command.verb,
+                    record.command.target.as_deref(),
+                    record.command.generation,
+                    remote.as_ref(),
+                )?;
+            }
+            project_assignment::check_dispatch(&tx, &record)?;
+            if !matches!(
+                record.command.verb.as_str(),
+                "notify" | "emit" | "attention.emit"
+            ) {
+                return Err(Error::new(
+                    ErrorCode::SourceIntegrity,
+                    "user-event dispatch folded a different verb",
+                ));
+            }
+            let mut events = Vec::new();
+            let Some(dispatched) = targetless::dispatch_tx(&tx, id, &record, now, &mut events)?
+            else {
+                return Err(Error::new(
+                    ErrorCode::SourceIntegrity,
+                    "user-event dispatch refused its own verb",
+                ));
+            };
+            let effect = match super::lifecycle::prepare_user_event_tx(&tx, id)? {
+                super::lifecycle::PreparedUserEvent::Rejected(error) => {
+                    Ok(UserEventDispatch::Rejected(error))
+                }
+                super::lifecycle::PreparedUserEvent::Failed(error) => Err(error),
+                super::lifecycle::PreparedUserEvent::Replay => {
+                    Ok(UserEventDispatch::Applied(Vec::new()))
+                }
+                super::lifecycle::PreparedUserEvent::Ready(ready) => {
+                    tx.execute_batch("SAVEPOINT user_event_effect")
+                        .map_err(sql_error!())?;
+                    let outcome =
+                        super::lifecycle::apply_user_event_tx(&tx, id, *ready, redact, now);
+                    match &outcome {
+                        Ok(_) => {}
+                        Err(error)
+                            if error.is_persistence_failure() || error.code == ErrorCode::Busy =>
+                        {
+                            return Err(error.clone());
+                        }
+                        Err(_) => {
+                            tx.execute_batch("ROLLBACK TO user_event_effect")
+                                .map_err(sql_error!())?;
+                        }
+                    }
+                    tx.execute_batch("RELEASE user_event_effect")
+                        .map_err(sql_error!())?;
+                    outcome
+                }
+            };
+            commit_transaction(tx, &self.write_faulted)?;
+            Ok(UserEventDispatchOutcome {
+                dispatch: Change {
+                    value: dispatched,
+                    events,
+                },
+                effect,
+            })
+        })();
+        self.fault_on_persistence_error(&result);
+        result
+    }
+}
+
+/// One dispatch with its already-known user-event effect: the dispatch
+/// transition plus the effect outcome, committed together.
+pub struct UserEventDispatchOutcome {
+    pub dispatch: Change<Command>,
+    pub effect: Result<UserEventDispatch>,
 }

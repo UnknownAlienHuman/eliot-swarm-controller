@@ -23,7 +23,7 @@ use eliot_plugin::{MAX_EVENT_BYTES, sync::LockExt};
 use futures_util::future::BoxFuture;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::sync::atomic::Ordering;
+use std::sync::{Arc, atomic::Ordering};
 use tokio::sync::broadcast;
 
 mod task_execution;
@@ -75,6 +75,8 @@ struct PreparedCommand {
 struct DispatchedCommand {
     command: Command,
     plugin: Option<Result<(Agent, PendingCommand)>>,
+    /// Already-known user-event effect, committed with the dispatch.
+    user_effect: Option<Result<eliot_store::UserEventDispatch>>,
 }
 
 /// Launch/resume start inputs captured before dispatch: the native Store
@@ -99,14 +101,7 @@ impl Router {
     }
 
     pub(super) async fn process_command_inner(self, id: String, linked_id: Option<String>) {
-        let command = self
-            .inner
-            .store
-            .lock()
-            .await
-            .get_command(&id)
-            .ok()
-            .flatten();
+        let command = self.read_command_snapshot(&id).await.ok().flatten();
         if let Some(command) = command.as_ref()
             && command.verb == "switch"
         {
@@ -183,7 +178,7 @@ impl Router {
             }
         }
         let git_fetch_registration = self.load_git_fetch_registration(id, &command).await.ok()?;
-        let assignment = self.inner.store.lock().await.check_assignment_dispatch(id);
+        let assignment = self.check_assignment_snapshot(id).await;
         if let Err(error) = assignment {
             self.reject_undispatched_error(id, &error).await;
             return None;
@@ -212,13 +207,35 @@ impl Router {
     /// dispatches on this path, so no external effect is uncertain.
     async fn load_command_for_dispatch(&self, id: &str) -> Result<Option<Command>> {
         for _ in 1..LOAD_COMMAND_READ_ATTEMPTS {
-            let store = self.inner.store.lock().await;
-            if let Ok(command) = store.get_command(id) {
+            if let Ok(command) = self.read_command_snapshot(id).await {
                 return Ok(command);
             }
         }
-        let store = self.inner.store.lock().await;
-        store.get_command(id)
+        self.read_command_snapshot(id).await
+    }
+
+    /// Read one command from a committed snapshot instead of the writer.
+    /// Dispatch re-validates state in its own transaction, so a snapshot
+    /// taken a moment earlier can only cause wasted work, never a wrong
+    /// effect; errors keep their existing recovery paths.
+    async fn read_command_snapshot(&self, id: &str) -> Result<Option<Command>> {
+        let readers = Arc::clone(&self.inner.projection_readers);
+        let id = id.to_owned();
+        tokio::task::spawn_blocking(move || readers.read(|store| store.get_command(&id)))
+            .await
+            .map_err(|_| Error::new(ErrorCode::Internal, "command snapshot reader failed"))?
+    }
+
+    /// Check assignment dispatch against a committed snapshot. The dispatch
+    /// transaction repeats the same check authoritatively.
+    async fn check_assignment_snapshot(&self, id: &str) -> Result<()> {
+        let readers = Arc::clone(&self.inner.projection_readers);
+        let id = id.to_owned();
+        tokio::task::spawn_blocking(move || {
+            readers.read(|store| store.check_assignment_dispatch(&id))
+        })
+        .await
+        .map_err(|_| Error::new(ErrorCode::Internal, "assignment snapshot reader failed"))?
     }
 
     /// A Store read failure before any dispatch keeps its typed error and
@@ -1063,6 +1080,7 @@ impl Router {
                         }
                     }
                 }
+                let mut user_effect: Option<Result<eliot_store::UserEventDispatch>> = None;
                 let dispatched = match start_binding {
                     Some(StartBinding::Launch(expected_agent, binding)) => store
                         .dispatch_with_native_store_binding(id, now_ms(), expected_agent, binding)
@@ -1127,6 +1145,24 @@ impl Router {
                     None if command.verb == "send" => store
                         .dispatch_with_context(id, now_ms())
                         .map(|change| (change.value.command, change.value.input, change.events)),
+                    None if is_user_event_verb(command.verb.as_str())
+                        || command.verb == "attention.emit" =>
+                    {
+                        store
+                            .dispatch_and_apply_user_event(
+                                id,
+                                |data| self.redact_native_value(data),
+                                now_ms(),
+                            )
+                            .map(|outcome| {
+                                user_effect = Some(outcome.effect);
+                                (
+                                    outcome.dispatch.value,
+                                    eliot_store::SendInput::default(),
+                                    outcome.dispatch.events,
+                                )
+                            })
+                    }
                     None => store.dispatch(id, now_ms()).map(|change| {
                         (
                             change.value,
@@ -1142,12 +1178,24 @@ impl Router {
                         let fresh = command.state == CommandState::Dispatched
                             && capture_dispatch_seq(&command, &events).is_some();
                         self.publish_locked(&events);
+                        if let Some(Ok(eliot_store::UserEventDispatch::Applied(effect))) =
+                            &user_effect
+                        {
+                            self.publish_locked(effect);
+                        }
                         let plugin = if fresh {
                             self.enqueue_plugin_command(&store, &command, input)
                         } else {
                             None
                         };
-                        Ok((DispatchedCommand { command, plugin }, fresh))
+                        Ok((
+                            DispatchedCommand {
+                                command,
+                                plugin,
+                                user_effect: user_effect.take(),
+                            },
+                            fresh,
+                        ))
                     }
                     Err(error) => Err(error),
                 };
@@ -1421,6 +1469,7 @@ impl Router {
         let DispatchedCommand {
             command: dispatched,
             plugin,
+            user_effect,
         } = dispatched;
         let id = dispatched.id.clone();
         if dispatched.is_owner_interrupt()
@@ -1511,7 +1560,8 @@ impl Router {
             return;
         }
         if is_user_event_verb(&dispatched.verb) || dispatched.verb == "attention.emit" {
-            self.execute_user_event_command(&id, &dispatched.verb).await;
+            self.execute_user_event_command(&id, &dispatched.verb, user_effect)
+                .await;
             return;
         }
         if is_coordination_verb(&dispatched.verb) {

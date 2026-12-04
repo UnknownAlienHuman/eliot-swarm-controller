@@ -219,18 +219,21 @@ impl Router {
         self.signal_progress();
     }
 
-    pub(super) async fn execute_user_event_command(&self, id: &str, verb: &str) {
-        let committed = {
-            let mut store = self.inner.store.lock().await;
-            let result =
-                store.commit_user_event(id, |data| self.redact_native_value(data), now_ms());
-            if let Ok(UserEventDispatch::Applied(events)) = &result
-                && !events.is_empty()
-            {
-                self.publish_locked(events);
-            }
-            result
-        };
+    pub(super) async fn execute_user_event_command(
+        &self,
+        id: &str,
+        verb: &str,
+        settled: Option<Result<UserEventDispatch>>,
+    ) {
+        // The effect committed with the dispatch; settle its already-known
+        // outcome without touching the writer again. A missing outcome
+        // settles Unknown and resolves by same-id readback.
+        let committed = settled.unwrap_or_else(|| {
+            Err(Error::new(
+                ErrorCode::Unknown,
+                "user-event effect outcome missing",
+            ))
+        });
         match committed {
             Ok(UserEventDispatch::Applied(_)) => {}
             Ok(UserEventDispatch::Rejected(error)) => {
