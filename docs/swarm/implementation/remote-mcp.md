@@ -8,7 +8,7 @@
 
 **Выход.** Вызов разрешённого метода от principal remote_manager; Event для каждой принятой удалённой мутации; стандартный MCP result/error.
 
-**Статус проверки.** JWT/Grant путь и реальный Access/cloudflared tunnel не запускались; Managed OAuth поддержка внешних клиентов не квалифицирована. The Grant and remote-only authority below are the Stage 11 target. The current origin verifier and tunnel supervisor provide starting points for qualification.
+**Статус проверки.** Origin и Grant подключены к супервизору и общему реестру. Реальный Access/cloudflared tunnel и Managed OAuth с внешним клиентом требуют квалификации владельцем.
 
 Remote MCP выключен в локальном профиле одной машины. Это необязательный удалённый вход, независимый от security_mode локального проекта: его включение требует конкретной конфигурации Access, tunnel и Grant. Он не нужен для локальных Task, проверок или публикации.
 
@@ -19,7 +19,7 @@ Remote MCP выключен в локальном профиле одной ма
 - Grant = {principal: RemoteIdentity, projects: [ProjectId], methods: [MethodId], rev: u64, expires_utc: timestamp}. Владелец задаёт Grant в конфигурации секции [[cloud_mcp.grants]] по [config.md](config.md). Изменение или отзыв увеличивает rev.
 - MCP session binding = {session_id, identity: RemoteIdentity}. После первого валидированного запроса сессия навсегда привязывается к этой паре.
 - В реестре каждый метод имеет principals и отдельный флаг remote. Для вызова нужны оба условия: principals содержит закрытое значение remote_manager, remote = true, а текущий Grant разрешает MethodId и ProjectId. remote — свойство транспорта/доступа, не новый Principal variant.
-- При удалённой мутации Event хранит request id, principal type = remote_manager, RemoteIdentity, method, ProjectId и outcome. JWT, access token и секретные поля аргументов не сохраняются.
+- При удалённой мутации Event хранит request id, principal type = remote_manager, SHA-256 от пары issuer и subject, method, ProjectId и outcome. SHA-256 позволяет сопоставлять события одной identity без записи значений Access. JWT, access token и аргументы вызова в Event не сохраняются.
 
 ## Методы и поток запроса
 
@@ -32,6 +32,7 @@ Remote MCP выключен в локальном профиле одной ма
 ## Инварианты
 
 - Origin слушает только 127.0.0.1; наружу доступен только через исходящий tunnel. Нет HTTP MCP моста без JWT-проверки.
+- Swarm пишет ingress для локально управляемого туннеля. Правило направляет защищённый Access hostname на origin и возвращает 404 для остальных hostname. Супервизор включает нормализацию при запуске cloudflared.
 - Access не заменяет проверку на origin. JWT, подпись, issuer, audience и временные claims проверяются для каждого запроса.
 - Принципал remote_manager — пользователь с непустым `sub`. Service-token запросы явно не поддерживаются этим human Grant-контрактом.
 - Удалённые методы выключены по умолчанию. Методы владельца — approve, изменение workflow, отмена чужих задач, настройки — не доступны удалённо без отдельного явного контракта и Grant.
@@ -66,4 +67,4 @@ Remote MCP выключен в локальном профиле одной ма
 
 **Этап.** [Этап 11: облако и удалённый MCP](../backlog.md#этап-11-облако-и-удалённый-mcp).
 
-**Донор:** сопоставить текущий туннель/JWT origin path и Grant loader с целевым контрактом, не наследуя прежний доступ ко всему реестру: crates/eliot-daemon/src/mcp/{cloud_mcp.rs,origin_auth.rs}; config.rs:2519.
+**Донор:** супервизор в `crates/eliot-daemon/src/cloud_mcp.rs`, проверка JWT в `crates/eliot/src/mcp/origin_auth.rs` и конфигурация в `crates/eliot-daemon/src/config.rs`.

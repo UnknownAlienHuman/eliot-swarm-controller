@@ -400,9 +400,10 @@ pub async fn client_call_with_owner_credential(
 }
 
 /// HTTP bridge only: signed identity has already been checked at the origin.
-/// The private Owner credential authenticates this context to the local Router.
+/// The supervisor-issued credential admits only the remote transport.
 pub async fn client_call_with_remote_context(
     path: &Path,
+    credential: &str,
     method: &str,
     params: Value,
     remote: &eliot_core::RemoteCallContext,
@@ -411,12 +412,13 @@ pub async fn client_call_with_remote_context(
     if method.trim().is_empty() || !params.is_object() {
         return Err(Error::new(ErrorCode::Invalid, "invalid remote RPC"));
     }
-    let (data_dir, info) = open_client_daemon_info(path).await?;
-    let token = data_dir
-        .read_owner_token()
-        .map_err(|error| with_connect_hint(path, error))?;
-    let policy = SecretPolicy::new([token.as_str()]);
-    let auth = json!({"kind":"owner", "credential": token, "remote_call": remote});
+    let (_data_dir, info) = open_client_daemon_info(path).await?;
+    let policy = SecretPolicy::new([
+        credential,
+        &remote.identity.issuer,
+        &remote.identity.audience,
+    ]);
+    let auth = json!({"kind":"remote_mcp", "credential": credential, "remote_call": remote});
     let result = raw_client_call(&info, method, params, auth, &policy)
         .await
         .map_err(|error| with_connect_hint(path, error))?;
@@ -433,54 +435,7 @@ pub async fn client_call_with_remote_context(
             "daemon remote call binding differs",
         ));
     }
-    Ok(result)
-}
-
-/// HTTP bridge variant for one authenticated Swarm MCP tools/call request.
-/// The signed remote request id is forwarded as private method-attribution context.
-pub async fn client_call_with_remote_mcp_tool(
-    path: &Path,
-    method: &str,
-    params: Value,
-    remote: &eliot_core::RemoteCallContext,
-) -> Result<Value> {
-    remote.validate()?;
-    if method.trim().is_empty() || !params.is_object() || remote.mcp_request_id.is_none() {
-        return Err(Error::new(
-            ErrorCode::Invalid,
-            "invalid remote Swarm MCP tool call",
-        ));
-    }
-    if Ulid::from_string(&remote.call_id).is_err() {
-        return Err(Error::new(
-            ErrorCode::Invalid,
-            "Swarm MCP call id is invalid",
-        ));
-    }
-    let (data_dir, info) = open_client_daemon_info(path).await?;
-    let token = data_dir
-        .read_owner_token()
-        .map_err(|error| with_connect_hint(path, error))?;
-    let policy = SecretPolicy::new([token.as_str()]);
-    let mut auth = json!({"kind":"owner", "credential": token, "remote_call": remote});
-    auth["swarm_mcp_call_id"] = json!(remote.call_id);
-    let result = raw_client_call(&info, method, params, auth, &policy)
-        .await
-        .map_err(|error| with_connect_hint(path, error))?;
-    let echoed: eliot_core::RemoteCallContext =
-        serde_json::from_value(result["remote_call"].clone()).map_err(|_| {
-            Error::new(
-                ErrorCode::Unknown,
-                "daemon omitted verified remote call binding",
-            )
-        })?;
-    if &echoed != remote || result.get("result").is_none() {
-        return Err(Error::new(
-            ErrorCode::Unknown,
-            "daemon remote call binding differs",
-        ));
-    }
-    Ok(result)
+    Ok(result["result"].clone())
 }
 
 async fn raw_client_call(

@@ -199,7 +199,7 @@ impl Router {
         match principal {
             Principal::Owner | Principal::Agent { .. } => {}
             Principal::MemoryInference { .. }
-            | Principal::RemoteManager(_)
+            | Principal::RemoteAccess(_)
             | Principal::Attempt(..) => {
                 return Err(Error::new(
                     ErrorCode::NotAllowed,

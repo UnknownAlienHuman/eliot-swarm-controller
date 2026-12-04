@@ -6,29 +6,16 @@
 //! check protects its route separately; loopback is not an auth boundary.
 //! This module builds no OAuth or principal framework, and never treats
 //! `clientInfo` (an untrusted client label) as authentication. Request
-//! bodies keep the daemon 4 MiB frame bound.
+//! bodies and request rate follow the effective owner configuration.
 //!
-//! `--public-url` (required for managed children) only widens the SDK
-//! `Host`/`Origin` checks to the tunnel's public host/origin; without it
-//! the server stays loopback-only. Each initialized HTTP session also
-//! spawns one task delivering committed owner events (`x.user.notify`,
-//! `x.user.agent.attention`) as `notifications/message`; normalized
-//! payloads only, no raw args/env/credentials. After the bind, exactly one
+//! The managed child reads its public host from private origin configuration
+//! for the SDK `Host`/`Origin` checks. Each initialized HTTP session binds its
+//! verified Access identity until session close. After the bind, exactly one
 //! [`McpHttpReady`] line is printed to stdout for the managed parent. That
 //! frame proves a local listener only, never public tunnel/auth readiness.
 //! Diagnostics go to stderr.
 
-use std::{
-    net::SocketAddr,
-    path::PathBuf,
-    sync::{Arc, RwLock, atomic::AtomicBool},
-};
-
-#[allow(
-    deprecated,
-    reason = "The required rmcp 3.9 logging surface remains functional under SEP-2577."
-)] // SEP-2577: logging is deprecated but functional in rmcp 3.9.
-use rmcp::model::LoggingLevel;
+use std::{net::SocketAddr, path::PathBuf, sync::Arc};
 
 use axum::{
     Router,
@@ -48,7 +35,7 @@ use super::{AgentHttpIdentity, EliotMcpHandler};
 
 /// MCP route served locally; the owner-managed tunnel maps the public URL
 /// onto it. Single route by design: no arbitrary routes. Also the required
-/// path of `--public-url`.
+/// path used by the public MCP endpoint.
 const MCP_HTTP_PATH: &str = "/mcp";
 /// Port implied by an `https` public URL without an explicit port.
 const HTTPS_DEFAULT_PORT: u16 = 443;
@@ -60,24 +47,20 @@ type AgentHttpService = StreamableHttpService<EliotMcpHandler, NeverSessionManag
 struct HttpState {
     service: HttpMcpService,
     auth: Arc<OriginAuth>,
+    data_dir: PathBuf,
 }
 
-/// Serve the shared MCP handler over StreamableHTTP on 127.0.0.1:`port`
-/// (`0` selects an ephemeral port; the actual address is printed in the
-/// ready frame). `public_url` widens the SDK `Host`/`Origin` checks to the
-/// tunnel's public host/origin; `None` keeps a manual loopback-only server.
-/// Managed deployments always pass the tunnel URL. With `managed_child`,
-/// stdin EOF also triggers a clean shutdown so the owning parent can stop
-/// the server by closing the pipe; otherwise Ctrl-C is the only stop signal.
-pub async fn run_http(
-    data_dir: PathBuf,
-    port: u16,
-    managed_child: bool,
-    public_url: Option<String>,
-) -> Result<(), String> {
+/// Serve the shared MCP handler over StreamableHTTP on 127.0.0.1:`port`.
+/// The configured public host widens the SDK `Host`/`Origin` checks. With
+/// `managed_child`, stdin EOF triggers a clean shutdown when the owner closes
+/// the pipe; otherwise Ctrl-C stops the server.
+pub async fn run_http(data_dir: PathBuf, port: u16, managed_child: bool) -> Result<(), String> {
+    let remote_credential = std::env::var("ELIOT_CLOUD_MCP_CREDENTIAL")
+        .map_err(|_| "remote MCP credential is missing")?;
     let sessions = Arc::new(LocalSessionManager::default());
-    let auth = Arc::new(OriginAuth::load(&data_dir, sessions.clone()).await?);
-    let public = public_url.as_deref().map(parse_public_url).transpose()?;
+    let auth = Arc::new(OriginAuth::load(&data_dir, sessions.clone())?);
+    let public_url = format!("https://{}/mcp", auth.public_hostname());
+    let public = parse_public_url(&public_url)?;
     let listener =
         tokio::net::TcpListener::bind(SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, port)))
             .await
@@ -94,34 +77,26 @@ pub async fn run_http(
         format!("http://127.0.0.1:{bound_port}"),
         format!("http://localhost:{bound_port}"),
     ];
-    if let Some(public) = &public {
-        allowed_hosts.push(public.host.clone());
-        allowed_origins.push(public.origin.clone());
-    }
+    allowed_hosts.push(public.host.clone());
+    allowed_origins.push(public.origin.clone());
     let cancel = CancellationToken::new();
     // Native rmcp session negotiation (SDK default, no override): stateful
     // sessions for pre-2026 clients, stateless for 2026-07-28+ per SEP-2567.
     let config = StreamableHttpServerConfig::default()
-        .with_max_request_body_bytes(eliot_client::MAX_RPC_FRAME_BYTES)
+        .with_max_request_body_bytes(auth.body_limit_bytes())
         .with_allowed_hosts(allowed_hosts)
         .with_allowed_origins(allowed_origins)
         .with_cancellation_token(cancel.clone());
-    let factory_shutdown = cancel.clone();
-    #[allow(
-        deprecated,
-        reason = "The required rmcp 3.9 logging surface remains functional under SEP-2577."
-    )] // SEP-2577: LoggingLevel default is deprecated but functional in rmcp 3.9.
+    let data_dir_for_grant_check = data_dir.clone();
     let service = StreamableHttpService::new(
         move || {
             Ok(EliotMcpHandler {
                 data_dir: data_dir.clone(),
-                notify_owner_events: true,
+                remote_http: true,
+                remote_credential: Some(Arc::from(remote_credential.clone())),
                 require_agent: false,
                 agent_http: false,
-                shutdown: factory_shutdown.clone(),
-                notify_spawned: Arc::new(AtomicBool::new(false)),
                 session_lifetime: Arc::new(SessionLifetime::default()),
-                log_level: Arc::new(RwLock::new(LoggingLevel::Info)),
             })
         },
         sessions,
@@ -135,7 +110,11 @@ pub async fn run_http(
             MCP_HTTP_PATH,
             post(serve_mcp).get(serve_mcp).delete(serve_mcp),
         )
-        .with_state(HttpState { service, auth });
+        .with_state(HttpState {
+            service,
+            auth,
+            data_dir: data_dir_for_grant_check,
+        });
     let frame = McpHttpReady {
         address: bound.to_string(),
     }
@@ -186,23 +165,16 @@ impl AgentMcpBridge {
     pub async fn serve(self) -> Result<(), String> {
         let sessions = Arc::new(NeverSessionManager::default());
         let cancel = CancellationToken::new();
-        let factory_shutdown = cancel.clone();
         let factory_data = self.data_dir.clone();
-        #[allow(
-            deprecated,
-            reason = "The shared handler retains the rmcp 3.9 logging field for Owner sessions."
-        )]
         let service = StreamableHttpService::new(
             move || {
                 Ok(EliotMcpHandler {
                     data_dir: factory_data.clone(),
-                    notify_owner_events: false,
+                    remote_http: false,
+                    remote_credential: None,
                     require_agent: true,
                     agent_http: true,
-                    shutdown: factory_shutdown.clone(),
-                    notify_spawned: Arc::new(AtomicBool::new(false)),
                     session_lifetime: Arc::new(SessionLifetime::default()),
-                    log_level: Arc::new(RwLock::new(LoggingLevel::Info)),
                 })
             },
             sessions,
@@ -298,7 +270,7 @@ fn agent_http_identity(headers: &axum::http::HeaderMap) -> Option<AgentHttpIdent
     })
 }
 
-/// Public host/origin derived from `--public-url`, in SDK allowlist form.
+/// Configured public host/origin in SDK allowlist form.
 struct PublicEndpoint {
     /// Bare public host for the SDK `Host` check (any port).
     host: String,
@@ -306,8 +278,8 @@ struct PublicEndpoint {
     origin: String,
 }
 
-/// Parse `--public-url` with the SDK stack's own URI type. Only `https`
-/// URLs with the [`MCP_HTTP_PATH`] path are accepted; userinfo and
+/// Parse the configured HTTPS endpoint with the SDK stack's own URI type.
+/// Only URLs with the [`MCP_HTTP_PATH`] path are accepted; userinfo and
 /// fragments are rejected. The origin always carries an explicit port so
 /// matching never relies on the SDK's deprecated portless-origin behavior.
 fn parse_public_url(raw: &str) -> Result<PublicEndpoint, String> {
@@ -359,6 +331,16 @@ async fn serve_mcp(
         }
     };
     let ray = cf_ray(request.headers()).map(str::to_owned);
+    if let Err(error) =
+        eliot_daemon::check_cloud_access_grant(&state.data_dir, &verified.context.identity)
+    {
+        let status = if error.code == eliot_core::ErrorCode::NotAllowed {
+            axum::http::StatusCode::FORBIDDEN
+        } else {
+            axum::http::StatusCode::SERVICE_UNAVAILABLE
+        };
+        return rejected(status);
+    }
     request.extensions_mut().insert(verified.clone());
     use tower_service::Service as _;
     let mut service = state.service;

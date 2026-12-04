@@ -1,4 +1,4 @@
-//! Owner-managed Cloudflare Tunnel for the loopback StreamableHTTP MCP server.
+//! Locally managed Cloudflare Tunnel for the loopback StreamableHTTP MCP server.
 //!
 //! The module owns exactly two children: the configured `swarm mcp --http`
 //! command and one `cloudflared tunnel run`. Cloudflare Access performs the
@@ -49,7 +49,7 @@ const WINDOWS_JOB_DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
 /// The narrow process and Cloudflare settings used by this runtime.
 ///
 /// The module constructs the managed HTTP MCP argv from the supplied data
-/// directory and hostname. No environment map is accepted: each child gets a
+/// directory and port. No environment map is accepted: each child gets a
 /// cleared, minimal OS env.
 pub struct CloudMcpConfig {
     pub http_mcp_executable: PathBuf,
@@ -59,6 +59,8 @@ pub struct CloudMcpConfig {
     pub hostname: String,
     pub access_team_name: String,
     pub access_audience_tag: String,
+    /// Port zero lets the origin select an available loopback port.
+    pub origin_port: u16,
 }
 
 /// Core's typed daemon-status view is also this module's current snapshot.
@@ -94,16 +96,21 @@ pub fn service_snapshot() -> Option<CloudMcpSnapshot> {
 /// EOF handler to exit cleanly. Every spawned child remains in `OwnedChild`
 /// custody until its leader is reaped; Windows additionally waits for its Job
 /// to empty. Unix custody is deliberately reported as degraded.
-pub async fn run(
+pub(crate) async fn run(
     config: CloudMcpConfig,
     data_dir: &Path,
     shutdown: CancellationToken,
+    credential: String,
 ) -> Result<()> {
     let data_dir = DataDir::open_existing(data_dir)?;
     let data_root = data_dir.path().to_path_buf();
     let public_url = validate_config(&config)?;
-    let runtime_url = public_url.clone();
-    let policy = Arc::new(supervisor_policy(&config));
+    let policy = Arc::new(SecretPolicy::new([
+        config.hostname.clone(),
+        config.access_team_name.clone(),
+        config.access_audience_tag.clone(),
+        credential.clone(),
+    ]));
     let mut status = StatusGuard::begin(CloudMcpSnapshot {
         public_url,
         health: CloudMcpHealth::StartingHttp,
@@ -112,7 +119,7 @@ pub async fn run(
         tunnel_stderr: None,
     })?;
 
-    let result = supervise(config, data_root, runtime_url, shutdown, &status, policy).await;
+    let result = supervise(config, data_root, shutdown, &status, policy, &credential).await;
     status.finish(if result.is_ok() {
         CloudMcpHealth::Stopped
     } else {
@@ -124,17 +131,17 @@ pub async fn run(
 async fn supervise(
     config: CloudMcpConfig,
     data_root: PathBuf,
-    public_url: String,
     shutdown: CancellationToken,
     status: &StatusGuard,
     policy: Arc<SecretPolicy>,
+    credential: &str,
 ) -> Result<()> {
     if shutdown.is_cancelled() {
         status.set(CloudMcpHealth::Stopping);
         return Ok(());
     }
 
-    let mut http = spawn_http(&config, &data_root, &public_url)?;
+    let mut http = spawn_http(&config, &data_root, credential)?;
     status.set_custody(map_custody(http.guarantee()));
     let Some(http_stderr) = take_capture(&mut http, &policy) else {
         settle_child(&mut http, None, false, false).await?;
@@ -173,7 +180,7 @@ async fn supervise(
 
     let startup = tokio::select! {
         _ = shutdown.cancelled() => Startup::Shutdown,
-        result = timeout(READY_TIMEOUT, read_ready(&mut http_stdout)) => {
+        result = timeout(READY_TIMEOUT, read_ready(&mut http_stdout, config.origin_port)) => {
             Startup::Ready(match result {
                 Ok(result) => result,
                 Err(_) => Err(Error::new(ErrorCode::CloudMcpReadyTimeout, "managed MCP readiness timed out")),
@@ -220,7 +227,7 @@ async fn supervise(
             return Err(error);
         }
     };
-    let mut tunnel = match spawn_tunnel(&config, &data_root, &tunnel_config.path) {
+    let mut tunnel = match spawn_tunnel(&config, &data_root, &tunnel_config) {
         Ok(tunnel) => tunnel,
         Err(error) => {
             status.set(CloudMcpHealth::Stopping);
@@ -229,16 +236,6 @@ async fn supervise(
             status.set_http_stderr(tail.clone());
             return Err(error.with_stderr(StderrSource::Harness, tail));
         }
-    };
-    let Some(tunnel_stderr) = take_capture(&mut tunnel, &policy) else {
-        status.set(CloudMcpHealth::Stopping);
-        let tunnel_result = settle_child(&mut tunnel, None, false, false).await;
-        let http_result = settle_child(&mut http, Some(http_stdin), false, false).await;
-        combine_cleanup(tunnel_result, http_result)?;
-        return Err(Error::new(
-            ErrorCode::CloudMcpSpawn,
-            "cloudflared stderr pipe is unavailable",
-        ));
     };
     status.set_custody(combine_custody(http.guarantee(), tunnel.guarantee()));
     status.set(CloudMcpHealth::Running);
@@ -261,7 +258,6 @@ async fn supervise(
             let tunnel_result = settle_child(&mut tunnel, None, false, false).await;
             let http_result = settle_child(&mut http, Some(http_stdin), false, true).await;
             status.set_http_stderr(http_stderr.view().snapshot());
-            status.set_tunnel_stderr(tunnel_stderr.view().snapshot());
             combine_cleanup(tunnel_result, http_result)
         }
         Supervision::HttpExited(result) => {
@@ -271,7 +267,6 @@ async fn supervise(
             combine_cleanup(http_result, tunnel_result)?;
             let tail = http_stderr.view().snapshot();
             status.set_http_stderr(tail.clone());
-            status.set_tunnel_stderr(tunnel_stderr.view().snapshot());
             Err(Error::new(
                 ErrorCode::CloudMcpHttpExit,
                 "managed MCP HTTP child exited while the tunnel was running",
@@ -282,14 +277,11 @@ async fn supervise(
             let tunnel_result = settle_child(&mut tunnel, None, result.is_ok(), false).await;
             let http_result = settle_child(&mut http, Some(http_stdin), false, true).await;
             combine_cleanup(tunnel_result, http_result)?;
-            let tail = tunnel_stderr.view().snapshot();
             status.set_http_stderr(http_stderr.view().snapshot());
-            status.set_tunnel_stderr(tail.clone());
             Err(Error::new(
                 ErrorCode::CloudMcpTunnelExit,
                 "cloudflared exited while the HTTP MCP child was running",
-            )
-            .with_stderr(StderrSource::Harness, tail))
+            ))
         }
     }
 }
@@ -298,7 +290,7 @@ async fn supervise(
     clippy::disallowed_types,
     reason = "This function creates the configured local HTTP MCP child."
 )]
-fn spawn_http(config: &CloudMcpConfig, data_root: &Path, public_url: &str) -> Result<OwnedChild> {
+fn spawn_http(config: &CloudMcpConfig, data_root: &Path, credential: &str) -> Result<OwnedChild> {
     #[expect(
         clippy::disallowed_methods,
         reason = "This statement constructs a process owned by this module."
@@ -310,12 +302,11 @@ fn spawn_http(config: &CloudMcpConfig, data_root: &Path, public_url: &str) -> Re
         .arg("mcp")
         .arg("--http")
         .arg("--port")
-        .arg("0")
+        .arg(config.origin_port.to_string())
         .arg("--managed-child")
-        .arg("--public-url")
-        .arg(public_url)
         .current_dir(data_root)
         .env_clear()
+        .env("ELIOT_CLOUD_MCP_CREDENTIAL", credential)
         .kill_on_drop(true)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -331,7 +322,7 @@ fn spawn_http(config: &CloudMcpConfig, data_root: &Path, public_url: &str) -> Re
 fn spawn_tunnel(
     config: &CloudMcpConfig,
     data_root: &Path,
-    config_file: &Path,
+    ingress: &PrivateTunnelConfig,
 ) -> Result<OwnedChild> {
     #[expect(
         clippy::disallowed_methods,
@@ -340,8 +331,10 @@ fn spawn_tunnel(
     let mut command = Command::new(&config.cloudflared_executable);
     command
         .arg("tunnel")
+        .arg("--no-autoupdate")
+        .arg("--disable-path-normalization=false")
         .arg("--config")
-        .arg(config_file)
+        .arg(&ingress.path)
         .arg("run")
         .arg(&config.tunnel_id)
         .current_dir(data_root)
@@ -349,7 +342,8 @@ fn spawn_tunnel(
         .kill_on_drop(true)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::piped());
+        // Connector diagnostics may include private route and credential data.
+        .stderr(Stdio::null());
     add_minimal_os_environment(&mut command)?;
     OwnedChild::spawn(command)
 }
@@ -361,47 +355,6 @@ fn take_capture(child: &mut OwnedChild, policy: &Arc<SecretPolicy>) -> Option<St
     child
         .take_stderr()
         .map(|pipe| spawn_stderr(pipe, Arc::clone(policy)))
-}
-
-/// Secrets for supervisor-owned stderr capture: the credential path itself
-/// plus the secret string values inside the credentials file. Hostnames,
-/// tunnel IDs and team names stay visible so tails keep their value.
-/// Never persisted: the policy only redacts captured bytes in memory.
-fn supervisor_policy(config: &CloudMcpConfig) -> SecretPolicy {
-    let raw = config.credentials_file.to_string_lossy().into_owned();
-    let mut secrets = vec![raw.replace('\\', "/")];
-    if secrets[0] != raw {
-        secrets.push(raw);
-    }
-    if let Ok(raw) = fs::read(&config.credentials_file)
-        && let Ok(value) = serde_json::from_slice::<serde_json::Value>(&raw)
-    {
-        collect_secret_strings(&value, &mut secrets);
-    }
-    SecretPolicy::new(secrets)
-}
-
-fn collect_secret_strings(value: &serde_json::Value, out: &mut Vec<String>) {
-    const MAX_SECRET_VALUES: usize = 32;
-    const MAX_SECRET_LEN: usize = 4096;
-    match value {
-        serde_json::Value::String(text) => {
-            if out.len() < MAX_SECRET_VALUES && !text.is_empty() && text.len() <= MAX_SECRET_LEN {
-                out.push(text.clone());
-            }
-        }
-        serde_json::Value::Array(items) => {
-            for item in items {
-                collect_secret_strings(item, out);
-            }
-        }
-        serde_json::Value::Object(map) => {
-            for item in map.values() {
-                collect_secret_strings(item, out);
-            }
-        }
-        _ => {}
-    }
 }
 
 #[expect(
@@ -423,7 +376,7 @@ fn add_minimal_os_environment(command: &mut Command) -> Result<()> {
     Ok(())
 }
 
-async fn read_ready(stdout: &mut ChildStdout) -> Result<McpHttpReady> {
+async fn read_ready(stdout: &mut ChildStdout, port: u16) -> Result<McpHttpReady> {
     let mut frame = [0_u8; MAX_MCP_HTTP_READY_BYTES];
     let mut length = 0;
     loop {
@@ -462,10 +415,13 @@ async fn read_ready(stdout: &mut ChildStdout) -> Result<McpHttpReady> {
         .address
         .parse()
         .map_err(|_| Error::new(ErrorCode::Invalid, "managed MCP address is invalid"))?;
-    if address.port() == 0 {
+    if address.ip() != std::net::Ipv4Addr::LOCALHOST
+        || address.port() == 0
+        || (port != 0 && address.port() != port)
+    {
         return Err(Error::new(
             ErrorCode::Invalid,
-            "managed MCP listener reported an unbound port",
+            "managed MCP readiness does not match the configured loopback listener",
         ));
     }
     Ok(ready)
@@ -487,11 +443,7 @@ fn write_tunnel_config(
     ready: &McpHttpReady,
 ) -> Result<PrivateTunnelConfig> {
     let credentials_path = credentials_path_scalar(&config.credentials_file)?;
-    let address: SocketAddr = ready
-        .address
-        .parse()
-        .map_err(|_| Error::new(ErrorCode::Invalid, "managed MCP address is invalid"))?;
-    let origin = format!("http://{address}");
+    let origin = format!("http://{}", ready.address);
     let contents = format!(
         "tunnel: {}\ncredentials-file: {}\ningress:\n  - hostname: {}\n    service: {}\n    originRequest:\n      access:\n        required: true\n        teamName: {}\n        audTag:\n          - {}\n  - service: http_status:404\n",
         yaml_scalar(&config.tunnel_id),
@@ -785,12 +737,6 @@ impl StatusGuard {
         current.http_stderr = None;
         if let Some(status) = current.snapshot.as_mut() {
             status.http_stderr = Some(snapshot);
-        }
-    }
-
-    fn set_tunnel_stderr(&self, snapshot: StderrSnapshot) {
-        if let Some(status) = current_slot().lock_recover().snapshot.as_mut() {
-            status.tunnel_stderr = Some(snapshot);
         }
     }
 

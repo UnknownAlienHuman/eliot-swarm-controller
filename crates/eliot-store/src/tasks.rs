@@ -627,7 +627,126 @@ pub(super) fn create_folder_task_tx(
     })
 }
 
+pub(super) type RemoteAccessGrantLoader =
+    dyn Fn(&core::RemoteIdentity) -> Result<core::RemoteAccessGrant> + Send + Sync;
+
 impl Store {
+    pub fn set_remote_access_grant_policy(
+        &mut self,
+        load: impl Fn(&core::RemoteIdentity) -> Result<core::RemoteAccessGrant> + Send + Sync + 'static,
+    ) {
+        self.remote_access_grant_policy = Some(std::sync::Arc::new(load));
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Remote Task admission carries the verified Access identity and current Grant fence"
+    )]
+    pub fn create_remote_task(
+        &mut self,
+        remote: &core::RemoteCallContext,
+        grant_revision: u64,
+        request: &TaskCreateRequest,
+        policy: Result<AcceptedWorkflowPolicy>,
+        scope_admission: Result<()>,
+        secrets: &core::SecretPolicy,
+        now: i64,
+    ) -> Result<Change<TaskMutationResponse>> {
+        let identity = &remote.identity;
+        let identity_key = encode_json(&(&identity.issuer, &identity.subject))?;
+        let identity_digest = core::api::inference::sha256_hex(identity_key.as_bytes());
+        let principal = format!("remote_access:{identity_digest}");
+        let admission = TaskAdmission::prepare(
+            &principal,
+            &request.id,
+            "task.create",
+            request,
+            secrets,
+            now,
+        )?;
+        let policy_loader = self.remote_access_grant_policy.clone();
+        self.task_write(|tx| {
+            let load = policy_loader.as_ref().ok_or_else(|| {
+                Error::new(
+                    ErrorCode::NotAllowed,
+                    "remote access grants are unavailable",
+                )
+            })?;
+            let grant = load(identity)?;
+            let admitted_at: i64 = db!(tx.query_row(
+                "SELECT CAST(unixepoch('subsec') * 1000 AS INTEGER)",
+                [],
+                |row| row.get(0),
+            ));
+            let project = &request.definition.project_id;
+            if !grant.matches_identity(identity)
+                || grant.revision != grant_revision
+                || remote.expires_at.saturating_mul(1_000) <= admitted_at.max(0) as u64
+                || !grant.allows("task.create", admitted_at)
+                || !grant.allows_project(project)
+            {
+                return Err(Error::new(
+                    ErrorCode::NotAllowed,
+                    "remote access grant does not authorize this Task",
+                ));
+            }
+            require_registered_task_project(tx, project)?;
+            admission.commit_with(tx, |tx, _| {
+                project_transfer::require_no_intent(tx, project)?;
+                let dependencies = encode_json(&request.definition.depends)?;
+                let allowed_projects = encode_json(&grant.projects)?;
+                let outside_grant: bool = db!(tx.query_row(
+                    "SELECT EXISTS (
+                        SELECT 1 FROM json_each(?1) d LEFT JOIN tasks t ON t.id = d.value
+                        WHERE t.project_id IS NULL OR t.project_id NOT IN (SELECT value FROM json_each(?2))
+                    )",
+                    params![dependencies, allowed_projects],
+                    |row| row.get(0),
+                ));
+                if outside_grant {
+                    return Err(Error::new(
+                        ErrorCode::NotAllowed,
+                        "Task dependency is outside the remote project Grant",
+                    ));
+                }
+                if request.definition.review == Some(false)
+                    && policy.as_ref().is_ok_and(|policy| policy.review.enabled)
+                {
+                    return Err(Error::new(
+                        ErrorCode::NotAllowed,
+                        "Remote Task creation must preserve the workflow review requirement",
+                    ));
+                }
+                let response =
+                    create_task_definition_tx(tx, request, policy, scope_admission, now)?;
+                let audit = insert_daemon_event(
+                    tx,
+                    now,
+                    "remote.mutation",
+                    "task",
+                    None,
+                    None,
+                    json!({
+                        "request_id": &request.id,
+                        "principal_type": "remote_manager",
+                        "identity_sha256": identity_digest,
+                        "method": "task.create",
+                        "project_id": &request.definition.project_id,
+                        "outcome": {"task_id": &response.task_id, "status": response.status}
+                    }),
+                )?;
+                Ok(TaskAdmissionOutcome {
+                    task_id: response.task_id.clone(),
+                    receipt: admission_response(&response)?,
+                    response,
+                    event_kind: "task.created",
+                    events: vec![audit],
+                    requeue: false,
+                })
+            })
+        })
+    }
+
     /// Commit a manual or trigger-backed folder intake through the shared Task
     /// admission receipt. The callback performs source dedupe and writes.
     pub(super) fn folder_task_admission_tx(
@@ -1042,13 +1161,43 @@ impl Store {
         request: &TaskListRequest,
         secrets: &core::SecretPolicy,
     ) -> Result<TaskListResponse> {
+        self.list_tasks_scoped(request, secrets, None)
+    }
+
+    pub fn list_tasks_scoped(
+        &self,
+        request: &TaskListRequest,
+        secrets: &core::SecretPolicy,
+        allowed_projects: Option<&[String]>,
+    ) -> Result<TaskListResponse> {
         request.validate()?;
         self.ensure_committed_reads()?;
+        if let (Some(project), Some(allowed)) = (&request.project_id, allowed_projects)
+            && !allowed.iter().any(|candidate| candidate == project)
+        {
+            return Ok(TaskListResponse {
+                tasks: Vec::new(),
+                next_after: None,
+            });
+        }
+        if allowed_projects.is_some_and(|allowed| allowed.is_empty()) {
+            return Ok(TaskListResponse {
+                tasks: Vec::new(),
+                next_after: None,
+            });
+        }
         let sql = if request.project_id.is_some() {
             format!(
                 "SELECT {TASK_SUMMARY_COLUMNS},json_extract(p.definition,'$.goal')
                  FROM tasks t LEFT JOIN export_pending p ON p.task_id=t.id AND p.rev=t.rev
                  WHERE t.id>?1 AND t.project_id=?3 ORDER BY t.id LIMIT ?2"
+            )
+        } else if allowed_projects.is_some() {
+            format!(
+                "SELECT {TASK_SUMMARY_COLUMNS},json_extract(p.definition,'$.goal')
+                 FROM tasks t LEFT JOIN export_pending p ON p.task_id=t.id AND p.rev=t.rev
+                 WHERE t.id>?1 AND t.project_id IN (SELECT value FROM json_each(?3))
+                 ORDER BY t.id LIMIT ?2"
             )
         } else {
             format!(
@@ -1057,10 +1206,17 @@ impl Store {
             )
         };
         let mut statement = db!(self.connection.prepare_cached(&sql));
+        let scope = if let Some(project) = request.project_id.as_ref() {
+            Some(project.clone())
+        } else if let Some(projects) = allowed_projects {
+            Some(encode_json(&projects)?)
+        } else {
+            None
+        };
         let mut rows = db!(statement.query(params![
-            request.after.as_deref().unwrap_or(""),
+            request.after.as_deref().unwrap_or_default(),
             request.limit as i64 + 1,
-            request.project_id.as_deref(),
+            scope,
         ]));
         let mut tasks = Vec::with_capacity(request.limit);
         while let Some(row) = db!(rows.next()) {

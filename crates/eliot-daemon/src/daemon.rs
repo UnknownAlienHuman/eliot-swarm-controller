@@ -543,6 +543,10 @@ async fn initialize_runtime(
     store.set_remote_manager_policy(move || {
         crate::config::load_remote_manager_grants(&remote_manager_root)
     });
+    let remote_access_root = data_dir.path().to_path_buf();
+    store.set_remote_access_grant_policy(move |identity| {
+        crate::config::active_cloud_access_grant(&remote_access_root, identity)
+    });
     let store = Arc::new(crate::rpc_latency::StoreLock::new(store));
     // Settle crash-left pending settings history rows once at startup: reads
     // never reconcile, so this plus the save path cover every pending row.
@@ -715,8 +719,10 @@ async fn spawn_workers(
         logging::record(&policy, "daemon.cloud_mcp_starting", &[], None);
         let data_root = data_dir.path().to_path_buf();
         let shutdown = cloud_mcp_shutdown.clone();
-        cloud_mcp_tasks
-            .spawn(async move { crate::cloud_mcp::run(config, &data_root, shutdown).await });
+        let credential = router.enable_cloud_mcp(&config)?;
+        cloud_mcp_tasks.spawn(async move {
+            crate::cloud_mcp::run(config, &data_root, shutdown, credential).await
+        });
     }
 
     let (monitor_stop, monitor_shutdown) = watch::channel(false);

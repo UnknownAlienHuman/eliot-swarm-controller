@@ -1012,16 +1012,107 @@ impl DesktopSettings {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(default, deny_unknown_fields)]
 struct CloudMcpSettings {
+    enabled: bool,
     cloudflared_executable: PathBuf,
     tunnel_id: String,
     credentials_file: PathBuf,
     hostname: String,
     access_team_name: String,
     access_audience_tag: String,
-    #[serde(default)]
+    #[serde(rename = "tunnel_config_source")]
+    _tunnel_config_source: TunnelConfigSource,
+    origin_port: u16,
+    jwks_cache_max_s: u32,
+    jwks_refresh_min_s: u32,
+    body_limit_kib: u32,
+    request_per_min: u32,
+    request_burst: u32,
+    session_limit: u32,
+    grant_project_limit: usize,
+    grant_method_limit: usize,
+    grants: Vec<AccessGrantSettings>,
     manager_grants: HashMap<String, RemoteManagerGrantSettings>,
+}
+
+impl Default for CloudMcpSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            cloudflared_executable: PathBuf::new(),
+            tunnel_id: String::new(),
+            credentials_file: PathBuf::new(),
+            hostname: String::new(),
+            access_team_name: String::new(),
+            access_audience_tag: String::new(),
+            _tunnel_config_source: TunnelConfigSource::Local,
+            origin_port: 3617,
+            jwks_cache_max_s: 3_600,
+            jwks_refresh_min_s: 30,
+            body_limit_kib: 1_024,
+            request_per_min: 60,
+            request_burst: 10,
+            session_limit: 128,
+            grant_project_limit: 128,
+            grant_method_limit: 256,
+            grants: Vec::new(),
+            manager_grants: HashMap::new(),
+        }
+    }
+}
+
+/// Swarm writes ingress for its locally managed connector.
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum TunnelConfigSource {
+    Local,
+}
+
+/// Access application binding and resource limits for the managed origin.
+pub struct CloudOriginConfig {
+    pub hostname: String,
+    pub issuer: String,
+    pub audience: String,
+    pub jwks_cache_max_s: u32,
+    pub jwks_refresh_min_s: u32,
+    pub body_limit_kib: u32,
+    pub request_per_min: u32,
+    pub request_burst: u32,
+    pub session_limit: u32,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AccessGrantSettings {
+    issuer: String,
+    subject: String,
+    projects: Vec<String>,
+    methods: Vec<String>,
+    rev: u64,
+    #[serde(rename = "expires_utc", deserialize_with = "access_grant_expiry")]
+    expires_utc_ms: i64,
+}
+
+fn access_grant_expiry<'de, D: serde::Deserializer<'de>>(
+    de: D,
+) -> std::result::Result<i64, D::Error> {
+    let value = String::deserialize(de)?;
+    core::parse_rfc3339_timestamp_ms(&value)
+        .ok_or_else(|| serde::de::Error::custom("Access Grant needs a valid RFC 3339 expiry"))
+}
+
+impl From<AccessGrantSettings> for core::RemoteAccessGrant {
+    fn from(grant: AccessGrantSettings) -> Self {
+        Self {
+            issuer: grant.issuer,
+            subject: grant.subject,
+            projects: grant.projects,
+            methods: grant.methods,
+            revision: grant.rev,
+            expires_utc_ms: grant.expires_utc_ms,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -1988,15 +2079,7 @@ fn resolve_profile_in(config: &FileConfig, source: &str, name: &str) -> core::Re
         source,
         offset: entry.span().start,
     };
-    let mut snapshot = snapshot_from_entry(name, entry.get_ref(), site.offset, source)?;
-    // Freeze the configured cloud MCP hostname (if any) beside the MCP
-    // policy so harness plugins can apply the owner-identity HTTP arm
-    // without reading owner config. Snapshots that predate the field read
-    // back as absent: plugins treat that as inert.
-    snapshot["mcp_cloud_hostname"] = match &config.cloud_mcp {
-        Some(cloud) => Value::String(cloud.hostname.clone()),
-        None => Value::Null,
-    };
+    let snapshot = snapshot_from_entry(name, entry.get_ref(), site.offset, source)?;
     let snapshot = freeze_child_profiles(
         name,
         entry.get_ref(),
@@ -2138,27 +2221,6 @@ fn freeze_native_subagents(
     snapshot["native_subagents"] = Value::String(effective);
     Ok(snapshot)
 }
-/// Best-effort configured cloud MCP hostname for ad-hoc snapshots: the
-/// `[cloud_mcp] hostname` when the owner config parses and names one, else
-/// `None`. Never fails: ad-hoc snapshots stamp what is configured.
-pub(crate) fn cloud_mcp_hostname(data_root: &Path) -> Option<String> {
-    read_config(data_root)
-        .ok()
-        .flatten()
-        .and_then(|(config, _)| config.cloud_mcp.map(|cloud| cloud.hostname))
-}
-
-/// Stamp the configured cloud MCP hostname into a frozen snapshot
-/// (`mcp_cloud_hostname`, string or null) for ad-hoc snapshots, which
-/// freeze without the profile path. Best-effort: an unreadable config
-/// leaves a null stamp, so the owner-identity HTTP arm stays inert.
-pub(crate) fn stamp_cloud_mcp_hostname(snapshot: &mut Value, data_root: &Path) {
-    snapshot["mcp_cloud_hostname"] = match cloud_mcp_hostname(data_root) {
-        Some(hostname) => Value::String(hostname),
-        None => Value::Null,
-    };
-}
-
 fn read_config(data_root: &Path) -> core::Result<Option<(FileConfig, String)>> {
     let Some(source) = read_config_source(data_root)? else {
         return Ok(None);
@@ -2185,6 +2247,9 @@ fn validate_config_shape(config: &FileConfig) -> core::Result<()> {
         ));
     }
     config.desktop.validate()?;
+    if let Some(cloud) = &config.cloud_mcp {
+        cloud.validate_limits()?;
+    }
     let mut role_candidates = Vec::with_capacity(config.routing.roles.len() + 1);
     role_candidates.push(("default", &config.routing.default));
     role_candidates.push((HANDOFF_FALLBACK_KEY, &config.routing.handoff_fallback));
@@ -2643,45 +2708,76 @@ pub(crate) fn load_cloud_mcp_config(
     let Some((config, _)) = read_config(data_root)? else {
         return Ok(None);
     };
-    let Some(settings) = config.cloud_mcp else {
+    let Some(settings) = config.cloud_mcp.filter(|settings| settings.enabled) else {
         return Ok(None);
     };
-    let http_mcp_executable = std::env::current_exe().map_err(|_| {
-        core::Error::new(
-            ErrorCode::PlatformIo,
-            "cannot locate the daemon executable for cloud MCP",
-        )
-    })?;
-    let config = crate::cloud_mcp::CloudMcpConfig {
-        http_mcp_executable,
-        cloudflared_executable: settings.cloudflared_executable,
-        tunnel_id: settings.tunnel_id,
-        credentials_file: settings.credentials_file,
-        hostname: settings.hostname,
-        access_team_name: settings.access_team_name,
-        access_audience_tag: settings.access_audience_tag,
-    };
-    crate::cloud_mcp::validate_config(&config)?;
-    Ok(Some(config))
+    settings.supervisor_config().map(Some)
 }
 
-/// Public, nonsecret settings used by the HTTP origin verifier. Manual and
-/// managed HTTP share the existing owner-configured Access application.
-pub fn load_cloud_access_config(data_root: &Path) -> core::Result<(String, String)> {
-    let config = load_cloud_mcp_config(data_root)?.ok_or_else(|| {
+fn enabled_cloud_mcp(data_root: &Path) -> core::Result<Option<CloudMcpSettings>> {
+    Ok(read_config(data_root)?
+        .and_then(|(config, _)| config.cloud_mcp)
+        .filter(|settings| settings.enabled))
+}
+
+/// Load the single application binding used by the supervised HTTP origin.
+pub fn load_cloud_origin_config(data_root: &Path) -> core::Result<CloudOriginConfig> {
+    let settings = enabled_cloud_mcp(data_root)?.ok_or_else(|| {
         core::Error::new(
             ErrorCode::ProfileError,
-            "HTTP MCP requires configured cloud_mcp Access authentication",
+            "HTTP MCP requires enabled cloud_mcp Access authentication",
         )
     })?;
-    Ok((
-        format!("https://{}.cloudflareaccess.com", config.access_team_name),
-        config.access_audience_tag,
-    ))
+    let issuer = settings.issuer();
+    Ok(CloudOriginConfig {
+        hostname: settings.hostname,
+        issuer,
+        audience: settings.access_audience_tag,
+        jwks_cache_max_s: settings.jwks_cache_max_s,
+        jwks_refresh_min_s: settings.jwks_refresh_min_s,
+        body_limit_kib: settings.body_limit_kib,
+        request_per_min: settings.request_per_min,
+        request_burst: settings.request_burst,
+        session_limit: settings.session_limit,
+    })
 }
 
-/// Load configured remote-manager identity grants from the owner config.
-pub fn load_remote_manager_grants(data_root: &Path) -> core::Result<Vec<core::RemoteManagerGrant>> {
+pub(crate) fn active_cloud_access_grant(
+    data_root: &Path,
+    identity: &core::RemoteIdentity,
+) -> core::Result<core::RemoteAccessGrant> {
+    let now = crate::common::now_ms();
+    enabled_cloud_mcp(data_root)?
+        .filter(|settings| settings.access_audience_tag == identity.audience)
+        .into_iter()
+        .flat_map(|settings| settings.grants)
+        .find(|grant| {
+            grant.issuer == identity.issuer
+                && grant.subject == identity.subject
+                && grant.expires_utc_ms > now
+                && !grant.methods.is_empty()
+        })
+        .map(Into::into)
+        .ok_or_else(|| {
+            core::Error::new(
+                ErrorCode::NotAllowed,
+                "remote Access identity has no active Grant",
+            )
+        })
+}
+
+/// Reject an origin request from a verified identity without a current Grant.
+pub fn check_cloud_access_grant(
+    data_root: &Path,
+    identity: &core::RemoteIdentity,
+) -> core::Result<()> {
+    active_cloud_access_grant(data_root, identity).map(|_| ())
+}
+
+/// Read configured project-assignment identities for the existing transfer path.
+pub(crate) fn load_remote_manager_grants(
+    data_root: &Path,
+) -> core::Result<Vec<core::RemoteManagerGrant>> {
     let Some((config, _)) = read_config(data_root)? else {
         return Ok(Vec::new());
     };
@@ -2691,22 +2787,79 @@ pub fn load_remote_manager_grants(data_root: &Path) -> core::Result<Vec<core::Re
     parse_remote_manager_grants(settings)
 }
 
-/// Owner and manager audiences accepted by the HTTP Access verifier.
-pub fn load_cloud_access_audiences(data_root: &Path) -> core::Result<Vec<String>> {
-    Ok(load_cloud_access_snapshot(data_root)?.2)
+impl CloudMcpSettings {
+    fn issuer(&self) -> String {
+        format!("https://{}.cloudflareaccess.com", self.access_team_name)
+    }
+
+    fn supervisor_config(&self) -> core::Result<crate::cloud_mcp::CloudMcpConfig> {
+        let http_mcp_executable = std::env::current_exe().map_err(|_| {
+            core::Error::new(
+                ErrorCode::PlatformIo,
+                "cannot locate the daemon executable for cloud MCP",
+            )
+        })?;
+        let config = crate::cloud_mcp::CloudMcpConfig {
+            http_mcp_executable,
+            cloudflared_executable: self.cloudflared_executable.clone(),
+            tunnel_id: self.tunnel_id.clone(),
+            credentials_file: self.credentials_file.clone(),
+            hostname: self.hostname.clone(),
+            access_team_name: self.access_team_name.clone(),
+            access_audience_tag: self.access_audience_tag.clone(),
+            origin_port: self.origin_port,
+        };
+        crate::cloud_mcp::validate_config(&config)?;
+        Ok(config)
+    }
+
+    fn validate_limits(&self) -> core::Result<()> {
+        if !(1..=86_400).contains(&self.jwks_cache_max_s)
+            || !(1..=self.jwks_cache_max_s.min(3_600)).contains(&self.jwks_refresh_min_s)
+            || !(1..=4_096).contains(&self.body_limit_kib)
+            || self.request_per_min == 0
+            || self.request_burst == 0
+            || !(1..=2_048).contains(&self.session_limit)
+            || !(1..=1_024).contains(&self.grant_project_limit)
+            || !(1..=1_024).contains(&self.grant_method_limit)
+            || self.grants.len() > 128
+        {
+            return Err(core::Error::new(
+                ErrorCode::ProfileError,
+                "cloud_mcp limits are invalid",
+            ));
+        }
+        let issuer = self.issuer();
+        let mut subjects = std::collections::HashSet::new();
+        for grant in &self.grants {
+            if grant.issuer != issuer
+                || grant.subject.trim().is_empty()
+                || grant.subject.len() > 512
+                || grant.subject.chars().any(char::is_control)
+                || !subjects.insert(&grant.subject)
+                || grant.rev == 0
+                || !valid_grant_ids(&grant.projects, self.grant_project_limit, 256)
+                || !valid_grant_ids(&grant.methods, self.grant_method_limit, 128)
+            {
+                return Err(core::Error::new(
+                    ErrorCode::ProfileError,
+                    "cloud_mcp contains an invalid or duplicate Access Grant",
+                ));
+            }
+        }
+        Ok(())
+    }
 }
 
-/// One config snapshot for the HTTP origin verifier: issuer, owner audience
-/// tag, and accepted audiences. Read once per verification so a grant add or
-/// revoke applies before the next request without pairing values from
-/// separate reads.
-pub fn load_cloud_access_snapshot(data_root: &Path) -> core::Result<(String, String, Vec<String>)> {
-    let (issuer, owner_audience) = load_cloud_access_config(data_root)?;
-    let grants = load_remote_manager_grants(data_root)?;
-    let mut audiences = Vec::with_capacity(grants.len() + 1);
-    audiences.push(owner_audience.clone());
-    audiences.extend(grants.into_iter().map(|grant| grant.audience));
-    Ok((issuer, owner_audience, audiences))
+fn valid_grant_ids(ids: &[String], limit: usize, max_bytes: usize) -> bool {
+    let mut unique = std::collections::HashSet::new();
+    ids.len() <= limit
+        && ids.iter().all(|id| {
+            !id.trim().is_empty()
+                && id.len() <= max_bytes
+                && unique.insert(id)
+                && !id.chars().any(char::is_control)
+        })
 }
 
 fn parse_remote_manager_grants(

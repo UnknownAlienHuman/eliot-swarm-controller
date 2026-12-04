@@ -749,6 +749,7 @@ pub struct Store {
     hierarchy_limits: core::api::HierarchyLimits,
     capacity_policy: Option<std::sync::Arc<capacity::PolicyLoader>>,
     remote_manager_policy: Option<std::sync::Arc<remote_managers::PolicyLoader>>,
+    remote_access_grant_policy: Option<std::sync::Arc<tasks::RemoteAccessGrantLoader>>,
     /// Live readback watermark, including unchanged probes. This is not a
     /// durable heartbeat; committed Git views and HEAD transitions fence restart.
     git_observed_at: BTreeMap<String, i64>,
@@ -919,6 +920,7 @@ impl Store {
             hierarchy_limits: core::api::HierarchyLimits::default(),
             capacity_policy: None,
             remote_manager_policy: None,
+            remote_access_grant_policy: None,
             git_observed_at: BTreeMap::new(),
         })
     }
@@ -1011,6 +1013,7 @@ impl Store {
             hierarchy_limits: core::api::HierarchyLimits::default(),
             capacity_policy: None,
             remote_manager_policy: None,
+            remote_access_grant_policy: None,
         };
         store.migrate()?;
         store.bind_custody_namespace(path)?;

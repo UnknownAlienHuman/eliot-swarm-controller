@@ -61,6 +61,7 @@ fn principal_grant(load: Option<&PolicyLoader>, principal: &str) -> Result<Remot
         })
 }
 
+// Recheck assignment custody for commands admitted by the former HTTP path.
 pub(super) fn check_command(
     tx: &Transaction<'_>,
     load: Option<&PolicyLoader>,
@@ -186,49 +187,9 @@ impl Store {
         self.remote_manager_policy = Some(std::sync::Arc::new(load));
     }
 
-    pub fn require_remote_manager_project(
-        &self,
-        actor: &RemoteManagerGrant,
-        project: &str,
-    ) -> Result<()> {
-        let grant = configured_grant(
-            self.remote_manager_policy.as_deref(),
-            &actor.instance,
-            actor.revision,
-            project,
-        )?;
-        if grant != *actor {
-            return Err(Error::new(
-                ErrorCode::NotAllowed,
-                "project is outside the remote manager grant",
-            ));
-        }
-        Ok(())
-    }
-
-    pub fn require_remote_manager_member(
-        &self,
-        actor: &RemoteManagerGrant,
-        agent: &str,
-    ) -> Result<()> {
-        self.require_remote_manager_project(actor, &actor.project)?;
-        member(&self.connection, actor, agent).map(|_| ())
-    }
-
-    pub fn remote_project_assignment(
-        &self,
-        actor: &RemoteManagerGrant,
-        project: &str,
-    ) -> Result<core::api::ProjectAssignment> {
-        self.ensure_committed_reads()?;
-        self.require_remote_manager_project(actor, project)?;
-        project_assignment::read_assignment(&self.connection, project)
-    }
-
     pub fn claim_remote_project_manager(
         &mut self,
         principal: &str,
-        actor: Option<&RemoteManagerGrant>,
         request: &ProjectAssignmentClaimRequest,
         now: i64,
     ) -> Result<Change<ProjectAssignmentResult>> {
@@ -249,10 +210,10 @@ impl Store {
                 "remote claim requires the current assignment revision",
             )
         })?;
-        if principal != "owner" && (!is_remote(principal) || actor.is_none()) {
+        if principal != "owner" {
             return Err(Error::new(
                 ErrorCode::NotAllowed,
-                "remote claim requires Owner or the verified grant",
+                "remote manager assignment requires the Owner",
             ));
         }
         let load = self.remote_manager_policy.clone();
@@ -266,22 +227,9 @@ impl Store {
         self.change_project_assignment(write, |tx| {
             let grant =
                 configured_grant(load.as_deref(), instance, *grant_revision, &request.project)?;
-            let registration = projects::project_registration_tx(tx, &request.project)?
-                .ok_or_else(|| {
-                    Error::new(ErrorCode::NotFound, "project registration was not found")
-                })?;
-            if actor.is_some_and(|actor| {
-                *actor != grant
-                    || !registration
-                        .actions
-                        .iter()
-                        .any(|action| action == core::api::PROJECT_ASSIGNMENT_CLAIM_ACTION)
-            }) {
-                return Err(Error::new(
-                    ErrorCode::NotAllowed,
-                    "remote manager may claim only its configured project and grant",
-                ));
-            }
+            projects::project_registration_tx(tx, &request.project)?.ok_or_else(|| {
+                Error::new(ErrorCode::NotFound, "project registration was not found")
+            })?;
             project_transfer::require_no_intent(tx, &request.project)?;
             let current = project_assignment::read_assignment(tx, &request.project)?;
             if current.revision != expected {
