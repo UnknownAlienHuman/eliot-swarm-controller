@@ -1096,36 +1096,11 @@ pub(crate) fn owner_rules_snapshot(data_root: &Path) -> core::Result<Option<(Str
         .then(|| (revision, DEFAULT_COMMIT_ONLY_RULE.to_owned())))
 }
 
-static CREDENTIAL_PATTERN: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-    regex::Regex::new(concat!(
-        r"-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----",
-        r"|\b(?:sk-|gh[pousr]_|github_pat_|xox[baprs]-)[A-Za-z0-9_-]{16,}",
-        r"|\b(?:AKIA|ASIA)[A-Z0-9]{16}\b",
-        r#"|(?i:\b(?:authorization["']?\s*:\s*["']?bearer\s+|(?:[A-Z0-9]+_)*(?:api_key|access_key|token|password|secret)["']?\s*[:=]\s*["']?)[A-Za-z0-9_./+=-]{16,})"#,
-    ))
-    .expect("credential pattern is valid")
-});
-
-/// Replace text shaped like a credential, for records no literal policy knows.
-pub(crate) fn redact_credential_shapes(text: &str) -> String {
-    static PRIVATE_KEY: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(
-            r"(?s)-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----.*?(?:-----END (?:[A-Z0-9]+ )*PRIVATE KEY-----|\z)",
-        )
-        .expect("private key pattern is valid")
-    });
-    let marker = regex::NoExpand(eliot_core::api::REDACTION_MARKER);
-    let text = PRIVATE_KEY.replace_all(text, marker);
-    CREDENTIAL_PATTERN
-        .replace_all(&text, regex::NoExpand(eliot_core::api::REDACTION_MARKER))
-        .into_owned()
-}
-
 pub(crate) fn validate_owner_rules_text(text: &str, policy: &SecretPolicy) -> core::Result<()> {
     if policy.contains_text(text)
         || policy.redact_text(text) != text
         || text.contains(eliot_core::api::REDACTION_MARKER)
-        || CREDENTIAL_PATTERN.is_match(text)
+        || crate::work_truth::CREDENTIAL_PATTERN.is_match(text)
     {
         return Err(core::Error::new(
             ErrorCode::NotAllowed,
