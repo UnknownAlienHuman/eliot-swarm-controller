@@ -2808,7 +2808,6 @@ mod runtime {
             }
             self.task_write(|tx| {
             require_stop_receipt_state(tx, scope, &["sending"])?;
-            require_task_terminal_turn(tx, scope, None, [])?;
             let (process, existing): (Option<String>, Option<String>) = tx.query_row(
                 "SELECT process_identity_json,stop_proof_json FROM task_attempt_custody
                  WHERE task_id=?1 AND gen=?2 AND attempt_id=?3",
@@ -2816,6 +2815,9 @@ mod runtime {
                 |row| Ok((row.get(0)?, row.get(1)?)),
             ).map_err(sql_error)?;
             let encoded = encode_runtime_json(proof)?;
+            if existing.is_some() || matches!(proof, TaskStopProof::ProcessExited { .. }) {
+                require_task_terminal_turn(tx, scope, None, [])?;
+            }
             if let Some(existing) = &existing {
                 if *existing != encoded {
                     return Err(Error::new(ErrorCode::IdConflict, "Task Attempt already has different stop proof"));
@@ -2831,14 +2833,22 @@ mod runtime {
                         "Task stop proof cannot settle custody while a start is unresolved"));
                 }
             } else if matches!(proof, TaskStopProof::ConfirmedAbsent { .. }) {
+                // An unspawned replacement has no turn to settle. Recovery
+                // already proved the retained turn and drained its source
+                // when it committed the preceding stop.
+                task_terminal_turn_binding(tx, scope)?;
                 let absent: bool = tx.query_row(
                     "SELECT i.state IN ('planned','superseded','refused')
                        AND c.process_identity_json IS NULL AND c.workspace_state IN ('not_reserved','ready','removed')
+                       AND NOT EXISTS (SELECT 1 FROM task_runtime_intents pending
+                         WHERE pending.task_id=i.task_id AND pending.gen=i.gen AND pending.attempt_id=i.attempt_id
+                           AND pending.kind='start' AND pending.state IN ('sending','unknown'))
                        AND ((a.native_work IN ('not_observed','confirmed_absent')
                              AND c.native_scope IS NULL AND c.native_ref IS NULL AND c.turn_start_op_id IS NULL)
                             OR (c.native_scope IS NOT NULL AND c.native_ref IS NOT NULL AND EXISTS (
-                              SELECT 1 FROM task_runtime_intents r WHERE r.attempt_id=c.attempt_id
-                              AND r.kind='readback' AND r.state='confirmed_absent')))
+                              SELECT 1 FROM task_runtime_intents s
+                              WHERE s.task_id=i.task_id AND s.gen=i.gen AND s.attempt_id=i.attempt_id
+                                AND s.kind='stop' AND s.state='confirmed_absent' AND s.updated_at<=i.created_at)))
                      FROM task_runtime_intents i JOIN task_attempts a
                        ON a.task_id=i.task_id AND a.gen=i.gen AND a.attempt_id=i.attempt_id
                      JOIN task_attempt_custody c
