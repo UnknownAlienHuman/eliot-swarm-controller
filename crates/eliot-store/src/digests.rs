@@ -107,6 +107,28 @@ pub enum DigestRegisterOutcome {
 pub struct PendingDigestPage {
     pub rows: Vec<DigestRow>,
     pub high_water: Option<(i64, String)>,
+    pub skipped: Vec<SkippedDigestRow>,
+}
+
+/// One pending page of deliverable rows plus the fenced rows skipped out of
+/// it, both in page order. The driver advances past every examined row and
+/// reports each fenced row once, so one malformed row never traps later
+/// registrations behind one fixed page.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingDigestRows {
+    pub rows: Vec<DigestRow>,
+    pub skipped: Vec<SkippedDigestRow>,
+}
+
+/// One pending-digest row fenced out of its page: the registration stays
+/// pending (never silently dropped) but cannot fail the page. The driver
+/// quarantines it from delivery and advances past it; the reason names the
+/// field, never values.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SkippedDigestRow {
+    pub id: String,
+    pub created_at: i64,
+    pub reason: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -193,11 +215,15 @@ fn pending_page_rows(
 
 fn parse_row(stored: StoredDigestRow) -> Result<DigestRow> {
     let commands: Vec<String> = serde_json::from_str(&stored.commands_json)
-        .map_err(|e| Error::new(ErrorCode::Internal, e.to_string()))?;
-    let turns: Vec<DigestTurn> = serde_json::from_str(&stored.turns_json)
-        .map_err(|e| Error::new(ErrorCode::Internal, e.to_string()))?;
+        .map_err(|_| Error::new(ErrorCode::Internal, "digest commands is not a string array"))?;
+    let turns: Vec<DigestTurn> = serde_json::from_str(&stored.turns_json).map_err(|_| {
+        Error::new(
+            ErrorCode::Internal,
+            "digest turns is not a turn binding array",
+        )
+    })?;
     let hidden: Vec<bool> = serde_json::from_str(&stored.hidden_json)
-        .map_err(|e| Error::new(ErrorCode::Internal, e.to_string()))?;
+        .map_err(|_| Error::new(ErrorCode::Internal, "digest hidden is not a boolean array"))?;
     Ok(DigestRow {
         id: stored.id,
         parent: format!("a{}", stored.parent),
@@ -574,17 +600,29 @@ impl Store {
     /// oldest row. The driver advances the cursor past every examined row and
     /// wraps to `None` at the end, so pending or mailbox-blocked rows at the
     /// front never trap later eligible registrations behind one fixed page.
+    /// Rows that fail to decode are fenced into `skipped` with a per-row
+    /// diagnostic instead of failing the page.
     pub fn pending_completion_digests_after(
         &self,
         after: Option<(i64, &str)>,
         limit: usize,
-    ) -> Result<Vec<DigestRow>> {
+    ) -> Result<PendingDigestRows> {
         self.ensure_committed_reads()?;
-        let mut out = Vec::new();
+        let mut rows = Vec::new();
+        let mut skipped = Vec::new();
         for stored in pending_page_rows(&self.connection, after, limit)? {
-            out.push(parse_row(stored)?);
+            let id = stored.id.clone();
+            let created_at = stored.created_at;
+            match parse_row(stored) {
+                Ok(row) => rows.push(row),
+                Err(error) => skipped.push(SkippedDigestRow {
+                    id,
+                    created_at,
+                    reason: error.message.to_string(),
+                }),
+            }
         }
-        Ok(out)
+        Ok(PendingDigestRows { rows, skipped })
     }
 
     /// High-water plus one pending page in a single read transaction. The
@@ -612,13 +650,27 @@ impl Store {
             .optional()
             .map_err(sql_error!())?;
         let mut rows = Vec::new();
+        let mut skipped = Vec::new();
         for stored in pending_page_rows(&tx, after, limit)? {
-            rows.push(parse_row(stored)?);
+            let id = stored.id.clone();
+            let created_at = stored.created_at;
+            match parse_row(stored) {
+                Ok(row) => rows.push(row),
+                Err(error) => skipped.push(SkippedDigestRow {
+                    id,
+                    created_at,
+                    reason: error.message.to_string(),
+                }),
+            }
         }
         // Read-only snapshot: rolling back releases the shared lock with no
         // writes to persist.
         drop(tx);
-        Ok(PendingDigestPage { rows, high_water })
+        Ok(PendingDigestPage {
+            rows,
+            high_water,
+            skipped,
+        })
     }
 
     /// Mark a pending digest delivered inside the caller's transaction.

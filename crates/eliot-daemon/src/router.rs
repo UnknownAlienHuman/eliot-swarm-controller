@@ -352,6 +352,12 @@ struct RouterInner {
     /// wraps once the cursor passes this bound, so a continuously growing
     /// tail cannot trap older registrations behind the cursor forever.
     digest_sweep_end: Mutex<Option<(i64, String)>>,
+    /// Fenced digest rows already reported this process lifetime, by
+    /// `(created_at, id)`. Undecodable registrations stay pending and are
+    /// re-examined every sweep; without this the 2s poll would log the same
+    /// corruption finding forever. Entries only exist for corrupt rows, so
+    /// the set stays tiny; a restart re-reports whatever is still fenced.
+    digest_quarantine_noted: Mutex<HashSet<(i64, String)>>,
     /// Bumped by `goal.set`/`goal.resume` when the Goal ends up active and
     /// idle-keyed. The goal driver sweeps the retained idle subjects on
     /// every change; reads never bump it. Startup performs no sweep: the
@@ -895,6 +901,7 @@ impl Router {
                 inference_unquiescent: Mutex::new(HashSet::new()),
                 digest_poll_cursor: Mutex::new(None),
                 digest_sweep_end: Mutex::new(None),
+                digest_quarantine_noted: Mutex::new(HashSet::new()),
                 goal_reconcile,
                 launch_arbitration,
                 direct_launches: Mutex::new(launch_queue::DirectLaunches::default()),
