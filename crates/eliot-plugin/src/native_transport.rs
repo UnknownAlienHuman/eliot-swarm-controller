@@ -972,9 +972,9 @@ pub enum PumpAction<Frame> {
 }
 
 /// How the pump delivers emitted frames when the bounded queue is full.
-/// JSON-RPC callers select [`PumpMode::LossyOverflow`] so reply routing stays
-/// nonblocking; only the stream-json caller with no RPC replies selects
-/// [`PumpMode::LosslessBackpressure`].
+/// A lossless consumer keeps draining independently of correlated replies.
+/// A consumer that may wait for a reply while holding up delivery must select
+/// [`PumpMode::LossyOverflow`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PumpMode {
     /// `try_send`; on a full queue latch overflow and drop later emits.
@@ -1786,9 +1786,7 @@ type OversizedNotification<Frame> = Option<(&'static str, fn(OversizedFrame) -> 
 /// watch and the reader task handed back for drain ownership. Both protocol
 /// layers (JSON-RPC and stream-json) use this so the wiring exists exactly
 /// once; each builds its own client over the returned writer/pending pair.
-/// The caller selects the pump mode explicitly: JSON-RPC keeps
-/// [`PumpMode::LossyOverflow`], only the reply-less stream-json caller
-/// selects [`PumpMode::LosslessBackpressure`]. The caller passes its
+/// The caller selects its pump mode explicitly and passes its
 /// static known-method allowlist for oversized-frame diagnosis: only these
 /// exact method names are ever recorded, everything else is omitted.
 /// Fenced event consumers may map record-local faults into this same ordered

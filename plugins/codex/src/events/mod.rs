@@ -3,8 +3,8 @@ mod task_child_usage;
 pub(crate) use task_child_usage::{TaskChildFrame, TaskChildUsageTracker};
 mod warnings;
 use self::children::{
-    ChildState, ChildThreads, UnavailableChild, spawned_item_id, spawned_parent_thread,
-    top_level_parent_thread,
+    ChildReadback, ChildState, ChildThreads, UnavailableChild, spawned_item_id,
+    spawned_parent_thread, top_level_parent_thread,
 };
 use crate::native_child::{
     ChildBinding, binding_from_ack, build_registration, is_admission_rejection, register_child,
@@ -39,6 +39,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::time::Instant as StdInstant;
 use tokio::{
     sync::{mpsc, oneshot, watch},
+    task::{JoinError, JoinSet},
     time::{Instant, timeout_at},
 };
 
@@ -431,6 +432,8 @@ struct EventProcessor {
     unavailable_children: HashMap<String, UnavailableChild>,
     child_early_lost: HashSet<String>,
     child_pending: HashMap<String, ChildRegistration>,
+    child_readbacks: JoinSet<ChildReadback>,
+    child_terminal_readbacks: HashSet<String>,
     children: ChildThreads,
     /// The native transport itself was lost (queue overflow, unplanned close,
     /// malformed frame, unplanned reader end): facts may be missing, so the source
@@ -693,6 +696,8 @@ impl EventProcessor {
             unavailable_children: HashMap::new(),
             child_early_lost: HashSet::new(),
             child_pending: HashMap::new(),
+            child_readbacks: JoinSet::new(),
+            child_terminal_readbacks: HashSet::new(),
             children: ChildThreads::default(),
             transport_loss: false,
             source_health_attempted: false,
@@ -883,44 +888,19 @@ impl EventProcessor {
                     self.handle_child_notification(&method, params).await;
                     return;
                 }
-                if self.handle_late_sub_agent_activity(&method, &params).await {
+                if self.handle_late_sub_agent_activity(&method, &params) {
                     return;
                 }
-                // Only a non-retrying error for the owned thread itself
-                // can corroborate a SEND without an exact native turn ID.
-                // Turn-scoped notices may belong to an earlier request.
-                if method == "error"
-                    && self.status.ready
-                    && self.status.thread_id.as_deref().is_some_and(|thread| {
-                        params["threadId"].as_str() == Some(thread)
-                            && params["turnId"].is_null()
-                            && params["willRetry"] == false
-                            && params["error"]["message"]
-                                .as_str()
-                                .is_some_and(crate::native::types::history_missing_tool_output)
-                    })
-                {
-                    self.status.session_history_failure_at = Some(Instant::now());
-                }
-                if self.should_buffer(&method, &params) {
-                    self.buffer.push(
-                        BufferedNativeFrame::Notification { method, params },
-                        &mut self.loss_reason,
-                    );
-                } else if let Err(error) = self.process_notification(&method, params).await {
-                    // Method and error code only: no native payload text.
-                    let reason = format!(
-                        "Codex {method} notification could not be normalized ({})",
-                        error.code
-                    );
-                    self.stream_source()
-                        .note_event_failure(&error, &reason)
-                        .await;
-                }
+                self.handle_owned_notification(method, params).await;
             }
             None => {
-                self.stop_drain.mark_drained();
                 self.accept_frames = false;
+                // The pump has failed pending RPCs before closing the queue.
+                // Apply their receipts before settling child state and stop.
+                while let Some(readback) = self.child_readbacks.join_next().await {
+                    self.apply_child_readback(readback).await;
+                }
+                self.stop_drain.mark_drained();
                 if !self.stop_drain.is_planned() {
                     // Unplanned reader end: the transport is over.
                     self.transport_loss = true;
@@ -941,6 +921,50 @@ impl EventProcessor {
                     receipt.finish(self.finish_stop().await);
                 }
             }
+        }
+    }
+
+    async fn handle_owned_notification(&mut self, method: String, params: Value) {
+        // Only a non-retrying error for the owned thread itself
+        // can corroborate a SEND without an exact native turn ID.
+        // Turn-scoped notices may belong to an earlier request.
+        if method == "error"
+            && self.status.ready
+            && self.status.thread_id.as_deref().is_some_and(|thread| {
+                params["threadId"].as_str() == Some(thread)
+                    && params["turnId"].is_null()
+                    && params["willRetry"] == false
+                    && params["error"]["message"]
+                        .as_str()
+                        .is_some_and(crate::native::types::history_missing_tool_output)
+            })
+        {
+            self.status.session_history_failure_at = Some(Instant::now());
+        }
+        if self.should_buffer(&method, &params) {
+            self.buffer.push(
+                BufferedNativeFrame::Notification { method, params },
+                &mut self.loss_reason,
+            );
+        } else if let Err(error) = self.process_notification(&method, params).await {
+            // Method and error code only: no native payload text.
+            let reason = format!(
+                "Codex {method} notification could not be normalized ({})",
+                error.code
+            );
+            self.stream_source()
+                .note_event_failure(&error, &reason)
+                .await;
+        }
+    }
+
+    async fn apply_child_readback(
+        &mut self,
+        readback: std::result::Result<ChildReadback, JoinError>,
+    ) {
+        match readback {
+            Ok(readback) => self.handle_child_readback(readback).await,
+            Err(_) => self.defer_gap("Codex child readback worker ended without a receipt"),
         }
     }
 
@@ -1526,7 +1550,7 @@ impl EventProcessor {
             }
             let result = match frame {
                 BufferedNativeFrame::Notification { method, params } => {
-                    if self.handle_late_sub_agent_activity(&method, &params).await {
+                    if self.handle_late_sub_agent_activity(&method, &params) {
                         continue;
                     }
                     self.process_notification(&method, params).await
@@ -3217,6 +3241,9 @@ async fn run(
                     None => break,
                 }
             }
+            Some(readback) = processor.child_readbacks.join_next(), if !processor.child_readbacks.is_empty() => {
+                processor.apply_child_readback(readback).await;
+            }
             frame = frames.recv(), if accept_frames => {
                 if frame.is_none() {
                     let current = *stream.borrow_and_update();
@@ -3228,8 +3255,12 @@ async fn run(
         if frames.is_empty() {
             // Give any already queued spawn announcements first claim on the
             // early frames, then resolve remaining ancestry by native readback.
-            processor.reconcile_unannounced_children(&frames).await;
-            processor.report_gap_if_queue_empty(frames.is_empty()).await;
+            processor.reconcile_unannounced_children(&frames);
+            processor
+                .report_gap_if_queue_empty(
+                    frames.is_empty() && processor.child_readbacks.is_empty(),
+                )
+                .await;
         }
         // Full gaps close the Store gate when committed. A batch failure can
         // latch input locally without such a gap. Report that before exposing

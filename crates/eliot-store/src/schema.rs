@@ -83,6 +83,7 @@ const TASK_STOP_CALLBACKS_VERSION: i64 = 190;
 const DEFINITION_CODEC_VERSION: i64 = 191;
 const REPAIR_STRINGIFIED_ROUTES_VERSION: i64 = 192;
 const TASK_COUNTER_BUDGET_REMOVAL_VERSION: i64 = 193;
+const FIRST_OWNER_MESSAGE_HANDOFF_VERSION: i64 = 194;
 const DEFINITIONS_OBJECT_CHECK_VERSION: i64 = 195;
 
 pub(super) fn validate_read_only_schema(connection: &Connection) -> Result<()> {
@@ -4051,6 +4052,22 @@ impl Store {
                    WHERE status='held' AND held_reason='blocked:owner_stop'
                      AND held_reason_before IN ('budget','gate:budget_extend');",
                 Some(TASK_COUNTER_BUDGET_REMOVAL_VERSION),
+            )?;
+        }
+        if current < FIRST_OWNER_MESSAGE_HANDOFF_VERSION {
+            // Pin the oldest eligible first Owner message for roots and chats
+            // the original backfill left unpinned: handoff-brief sends now
+            // qualify. Agents that already pinned keep their pin.
+            self.migrate_sql(
+                &format!(
+                    "UPDATE agents AS a SET first_owner_command = (
+                     SELECT c.id FROM commands c INDEXED BY commands_target
+                     WHERE c.target = a.id AND {}
+                     ORDER BY c.created_at, c.rowid LIMIT 1
+                 ) WHERE a.first_owner_command IS NULL AND (a.parent IS NULL OR a.chat = 1);",
+                    admission::FIRST_OWNER_MESSAGE_PREDICATE
+                ),
+                Some(FIRST_OWNER_MESSAGE_HANDOFF_VERSION),
             )?;
         }
         if current < DEFINITIONS_OBJECT_CHECK_VERSION {

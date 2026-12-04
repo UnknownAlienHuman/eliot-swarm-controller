@@ -21,9 +21,17 @@ const API_VERSION: &str = "2026-03-10";
 const MAX_RESPONSE: usize = 256 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(30);
 
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(in crate::git_actions) enum Effect {
+    Main,
+    PullRequest,
+}
+
 #[derive(Serialize, Deserialize)]
 struct HelperRequest {
     binding: HardenedGitHubBinding,
+    effect: Effect,
     expected: Option<String>,
 }
 
@@ -70,10 +78,12 @@ fn current_exe() -> Result<std::path::PathBuf> {
 pub(in crate::git_actions) fn bind_helper(
     command: &mut tokio::process::Command,
     binding: &HardenedGitHubBinding,
+    effect: Effect,
     expected: Option<&str>,
 ) -> Result<()> {
     let request = serde_json::to_string(&HelperRequest {
         binding: binding.clone(),
+        effect,
         expected: expected.map(str::to_owned),
     })
     .map_err(|_| refuse("target", "Cannot encode the hardened publication binding"))?;
@@ -83,6 +93,7 @@ pub(in crate::git_actions) fn bind_helper(
 
 pub(super) async fn qualify(
     binding: &HardenedGitHubBinding,
+    effect: Effect,
     view: &Path,
     secrets: Arc<SecretPolicy>,
     shutdown: watch::Receiver<bool>,
@@ -90,7 +101,7 @@ pub(super) async fn qualify(
     require_capabilities(binding)?;
     let mut command = local_process_command(current_exe()?)?;
     command.current_dir(view).args([HELPER, "qualify"]);
-    bind_helper(&mut command, binding, None)?;
+    bind_helper(&mut command, binding, effect, None)?;
     match run_owned_process(command, Vec::new(), TIMEOUT, secrets, shutdown).await {
         ProcessOutcome::Completed(capture)
             if capture.custody_proven() && capture.stdout_complete =>
@@ -117,13 +128,15 @@ pub async fn helper_stdio(action: &str) -> Result<()> {
         .ok_or_else(|| refuse("target", "Hardened publication scope is missing"))?;
     match action {
         "qualify" => {
-            let reply = tokio::time::timeout(TIMEOUT, credential(&request.binding, true, true))
-                .await
-                .unwrap_or_else(|_| Err(refuse("policy", "GitHub qualification timed out")))
-                .and_then(|(_, evidence)| {
-                    evidence
-                        .ok_or_else(|| refuse("policy", "GitHub qualification evidence is missing"))
-                });
+            let reply =
+                tokio::time::timeout(TIMEOUT, credential(&request.binding, Some(request.effect)))
+                    .await
+                    .unwrap_or_else(|_| Err(refuse("policy", "GitHub qualification timed out")))
+                    .and_then(|(_, evidence)| {
+                        evidence.ok_or_else(|| {
+                            refuse("policy", "GitHub qualification evidence is missing")
+                        })
+                    });
             serde_json::to_writer(io::stdout().lock(), &reply)
                 .map_err(|_| refuse("policy", "Cannot write GitHub qualification evidence"))
         }
@@ -153,9 +166,9 @@ pub async fn helper_stdio(action: &str) -> Result<()> {
                     "Git requested a credential outside the qualified repository",
                 ));
             }
-            let write = request.expected.is_some();
+            let effect = request.expected.as_ref().map(|_| request.effect);
             let (token, evidence) =
-                tokio::time::timeout(TIMEOUT, credential(&request.binding, write, write))
+                tokio::time::timeout(TIMEOUT, credential(&request.binding, effect))
                     .await
                     .map_err(|_| refuse("credential", "GitHub credential check timed out"))??;
             if evidence != request.expected {
@@ -176,10 +189,16 @@ pub async fn helper_stdio(action: &str) -> Result<()> {
 
 async fn credential(
     binding: &HardenedGitHubBinding,
-    write: bool,
-    read_policy: bool,
+    effect: Option<Effect>,
 ) -> Result<(String, Option<String>)> {
     require_capabilities(binding)?;
+    if effect == Some(Effect::PullRequest) && binding.policy.app.is_some() {
+        return Err(refuse(
+            "actor",
+            "Hardened pull-request publication requires the approved GitHub CLI user",
+        ));
+    }
+    let write = effect.is_some();
     let http = Client::builder()
         .https_only(true)
         .no_proxy()
@@ -188,14 +207,14 @@ async fn credential(
         .build()
         .map_err(|_| refuse("policy", "Cannot open the GitHub HTTPS reader"))?;
     let repo_path = format!("/repos/{}", binding.cli.repository);
-    let owner_token = if binding.policy.app.is_none() || read_policy {
+    let owner_token = if binding.policy.app.is_none() || write {
         Some(cli_token(binding).await?)
     } else {
         None
     };
-    let evidence = if read_policy {
+    let evidence = if let Some(effect) = effect {
         let token = owner_token.as_deref().expect("policy reader is selected");
-        Some(policy_receipt(&http, token, &repo_path, binding).await?)
+        Some(policy_receipt(&http, token, &repo_path, binding, effect).await?)
     } else {
         None
     };
@@ -450,6 +469,7 @@ async fn policy_receipt(
     token: &str,
     repo: &str,
     binding: &HardenedGitHubBinding,
+    effect: Effect,
 ) -> Result<String> {
     if !matches_repository(&github_json(http, token, repo).await?, binding) {
         return Err(refuse(
@@ -529,11 +549,14 @@ async fn policy_receipt(
             ));
         }
     };
-    evaluate_policy(&active, &details, classic.as_ref())?;
-    let evidence = serde_json::to_vec(
-        &json!({"binding":binding,"active":active,"rulesets":details,"classic":classic}),
-    )
-    .map_err(|_| refuse("policy", "Could not bind GitHub policy evidence"))?;
+    evaluate_policy(&active, &details, classic.as_ref(), effect)?;
+    let mut receipt =
+        json!({"binding":binding,"active":active,"rulesets":details,"classic":classic});
+    if effect == Effect::PullRequest {
+        receipt["effect"] = json!(effect);
+    }
+    let evidence = serde_json::to_vec(&receipt)
+        .map_err(|_| refuse("policy", "Could not bind GitHub policy evidence"))?;
     Ok(eliot_core::task_revision_digest(&evidence))
 }
 
@@ -568,13 +591,14 @@ fn evaluate_policy(
     active: &[Value],
     details: &BTreeMap<u64, Value>,
     classic: Option<&Value>,
+    effect: Effect,
 ) -> Result<()> {
     let mut branch_rules = BTreeSet::new();
     for rule in active {
         let Some(kind) = rule["type"].as_str() else {
             return Err(refuse("policy", "An applicable branch rule has no type"));
         };
-        require_exact_update(kind)?;
+        require_supported_rule(kind, effect)?;
         if !rule["ruleset_id"]
             .as_u64()
             .and_then(|id| details.get(&id))
@@ -612,13 +636,14 @@ fn evaluate_policy(
             )
         })?;
         for rule in rules {
-            require_exact_update(rule["type"].as_str().unwrap_or_default())?;
+            require_supported_rule(rule["type"].as_str().unwrap_or_default(), effect)?;
         }
     }
     let classic_protects = if let Some(protection) = classic {
-        if !protection
-            .get("required_pull_request_reviews")
-            .is_none_or(Value::is_null)
+        if effect == Effect::Main
+            && !protection
+                .get("required_pull_request_reviews")
+                .is_none_or(Value::is_null)
         {
             return Err(refuse(
                 "merge",
@@ -656,13 +681,16 @@ fn evaluate_policy(
     Ok(())
 }
 
-fn require_exact_update(kind: &str) -> Result<()> {
+fn require_supported_rule(kind: &str, effect: Effect) -> Result<()> {
     match kind {
-        "pull_request" | "merge_queue" | "update" => Err(refuse(
+        "pull_request" | "merge_queue" | "update" if effect == Effect::Main => Err(refuse(
             "merge",
             "GitHub policy does not allow the exact expected-old direct update",
         )),
-        "creation"
+        "pull_request"
+        | "merge_queue"
+        | "update"
+        | "creation"
         | "deletion"
         | "non_fast_forward"
         | "required_linear_history"
@@ -721,7 +749,7 @@ mod tests {
         for mode in ["always", "pull_request", "exempt"] {
             detail["bypass_actors"][0]["bypass_mode"] = json!(mode);
             assert_eq!(
-                evaluate_policy(&active, &fixtures(&detail), None)
+                evaluate_policy(&active, &fixtures(&detail), None, Effect::Main)
                     .unwrap_err()
                     .failure_where
                     .as_deref(),
@@ -730,27 +758,32 @@ mod tests {
         }
         detail.as_object_mut().unwrap().remove("bypass_actors");
         assert_eq!(
-            evaluate_policy(&active, &fixtures(&detail), None)
+            evaluate_policy(&active, &fixtures(&detail), None, Effect::Main)
                 .unwrap_err()
                 .failure_where
                 .as_deref(),
             Some("publication.hardened.visibility"),
         );
         detail["bypass_actors"] = json!([]);
-        assert!(evaluate_policy(&active, &fixtures(&detail), None).is_ok());
+        assert!(evaluate_policy(&active, &fixtures(&detail), None, Effect::Main).is_ok());
         let mut changed = fixtures(&detail);
         changed.get_mut(&73).unwrap()["rules"] = json!([]);
-        assert!(evaluate_policy(&active, &changed, None).is_err());
+        assert!(evaluate_policy(&active, &changed, None, Effect::Main).is_err());
     }
 
     #[test]
     fn direct_sender_refuses_server_side_merge_rules() {
         for kind in ["pull_request", "merge_queue", "update"] {
             assert_eq!(
-                evaluate_policy(&[json!({"type":kind})], &BTreeMap::new(), None)
-                    .unwrap_err()
-                    .failure_where
-                    .as_deref(),
+                evaluate_policy(
+                    &[json!({"type":kind})],
+                    &BTreeMap::new(),
+                    None,
+                    Effect::Main
+                )
+                .unwrap_err()
+                .failure_where
+                .as_deref(),
                 Some("publication.hardened.merge"),
             );
         }
@@ -760,7 +793,7 @@ mod tests {
             "allow_deletions":{"enabled":false},
             "required_pull_request_reviews":{"required_approving_review_count":1}
         });
-        assert!(evaluate_policy(&[], &BTreeMap::new(), Some(&protection)).is_err());
+        assert!(evaluate_policy(&[], &BTreeMap::new(), Some(&protection), Effect::Main).is_err());
     }
 
     #[test]

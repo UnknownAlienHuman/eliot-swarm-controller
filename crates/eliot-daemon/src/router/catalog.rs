@@ -209,9 +209,44 @@ impl Router {
             }
         }
         let mut version = None;
-        let refusal = check_selected_route(&target, verify_vendor, deadline, &mut version)
+        let mut refusal = check_selected_route(&target, verify_vendor, deadline, &mut version)
             .await
             .err();
+        if refusal.is_none()
+            && HarnessCapabilities::of(&target.harness)
+                .profile
+                .cyber_access_program
+            && target.process_profile_id != crate::adhoc::adhoc_profile_name(&target.harness)
+        {
+            let mut profile = self.resolve_profile_cached(&target.process_profile_id)?;
+            if profile.get("cyber_access_program").is_some() {
+                if Some(qualification_metadata_digest(&profile)?) != target.process_profile_rev {
+                    return Err(Error::new(
+                        ErrorCode::Conflict,
+                        "Codex profile changed during route qualification",
+                    ));
+                }
+                let program = serde_json::from_value(profile["cyber_access_program"].clone())
+                    .map_err(|_| {
+                        Error::new(
+                            ErrorCode::ProfileError,
+                            "invalid Codex cyber access program",
+                        )
+                    })?;
+                if let Some(executable) = &target.executable {
+                    profile["cmd"] = Value::String(executable.path.clone());
+                }
+                profile["model"] = Value::String(target.model.clone());
+                if self
+                    .check_cyber_access_program(profile, deadline)
+                    .await
+                    .is_err()
+                {
+                    refusal =
+                        Some(RouteQualificationRefusal::CyberAccessProgramUnverified { program });
+                }
+            }
+        }
         let router = self.clone();
         let readback_deadline = Instant::now() + crate::adhoc::DISCOVERY_BUDGET;
         let executable = target.executable.clone();
@@ -262,6 +297,60 @@ impl Router {
             current.sha256.clone_from(&qualified.sha256);
         }
         Ok(target)
+    }
+
+    async fn check_cyber_access_program(
+        &self,
+        mut profile: Value,
+        deadline: Instant,
+    ) -> Result<()> {
+        crate::config::capture_native_store_inputs(
+            &mut profile,
+            self.inner.stand_store_root.as_deref(),
+        )?;
+        let route = crate::router::plugin_host::metadata_route(&profile)?;
+        if route.identity.is_none() {
+            return Err(Error::new(
+                ErrorCode::ProfileError,
+                "Codex model catalogue credential scope could not be verified",
+            ));
+        }
+        self.inner
+            .plugin_host
+            .qualify_cyber_access_program(profile, route.environment, deadline.into())
+            .await
+    }
+
+    pub(super) async fn doctor_cyber_access_program_issues(
+        &self,
+    ) -> std::collections::BTreeMap<String, String> {
+        let deadline = Instant::now() + crate::adhoc::DISCOVERY_BUDGET;
+        let mut issues = std::collections::BTreeMap::new();
+        for name in crate::config::profiles_with_cyber_access_program(&self.inner.data_root) {
+            let result = async {
+                let mut profile = self.resolve_profile_cached(&name)?;
+                let harness = profile["harness"].as_str().ok_or_else(|| {
+                    Error::new(
+                        ErrorCode::ProfileError,
+                        "the selected profile has no harness",
+                    )
+                })?;
+                let candidate = self
+                    .catalog_profile_command(&name, harness, profile["cmd"].as_str(), deadline)
+                    .await?;
+                crate::adhoc::write_profile_command_snapshot(&mut profile, candidate)?;
+                self.check_cyber_access_program(profile, deadline).await
+            }
+            .await;
+            if let Err(error) = result {
+                issues.insert(
+                    name,
+                    self.secret_policy_snapshot()
+                        .redact_bounded(&error.message, 512),
+                );
+            }
+        }
+        issues
     }
 
     pub(in crate::router) async fn resolve_launch_executable(
