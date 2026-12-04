@@ -2484,6 +2484,11 @@ fn task_owner_wait(reason: &str) -> eliot_core::api::OwnerWait {
             "Wait for the claim decision before assigning the executor.",
             Some("Review the proposed Task claim."),
         ),
+        "claim_gate_approval" => (
+            reason,
+            "The edited Task waits for approval of its exact revision before the retained Attempt can start.",
+            Some("Read the current Task Gate and approve or reject it."),
+        ),
         "claim_gate_approved" => (
             reason,
             "Swarm will recheck the approved route, dependencies, writer scope, budget and capacity before claiming.",
@@ -2493,6 +2498,18 @@ fn task_owner_wait(reason: &str) -> eliot_core::api::OwnerWait {
             reason,
             "Swarm will wait for a changed claim basis or a Task edit.",
             None,
+        ),
+        "retained_claim_gate_approved" => (
+            reason,
+            "The exact edited revision is approved; Swarm will dispatch the retained Attempt.",
+            None,
+        ),
+        "retained_claim_gate_rejected" => (
+            reason,
+            "The retained Attempt will not start; edit the Task to request a new Gate or wait for its original claim deadline.",
+            Some(
+                "Edit the Task to reopen approval, or let the original claim deadline expire safely.",
+            ),
         ),
         "replacement_gate_rejected" => (
             reason,
