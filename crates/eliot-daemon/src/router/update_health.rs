@@ -117,29 +117,79 @@ impl Router {
                         "update readiness subject changed",
                     ));
                 }
-                let (state, code, origin) =
-                    match self.probe_retained_start(agent, expected.kind).await {
-                        Ok(()) => (UpdateStartState::Ready, None, None),
-                        Err(error) => {
-                            let state = if matches!(
-                                error.code.as_str(),
-                                "unknown" | "unavailable" | "timeout" | "unsupported"
-                            ) {
-                                UpdateStartState::Unknown
-                            } else {
-                                UpdateStartState::Refused
-                            };
-                            (state, Some(error.code.as_str().to_owned()), error.origin)
+                // D41: a removed worktree leaves nothing to resume or validate.
+                // Probing it would refuse with profile_error and fail startup
+                // health for a healthy terminal state, so record the skip with
+                // its reason instead of dispatching the adapter.
+                let workspace_removed = self
+                    .inner
+                    .store
+                    .lock()
+                    .await
+                    .get_workspace(&agent.id)?
+                    .is_some_and(|workspace| {
+                        workspace.phase == eliot_core::WorkspacePhase::Removed
+                    });
+                if workspace_removed {
+                    let message = match expected.kind {
+                        UpdateProbeKind::Resume => {
+                            "workspace removed; the retained generation has nothing to resume"
+                        }
+                        UpdateProbeKind::Launch => {
+                            "workspace removed; no start plan can be validated until a workspace is prepared"
                         }
                     };
-                UpdateHealthResponse::AdapterProbe {
-                    evidence: UpdateStartEvidence {
-                        subject: expected,
-                        state,
-                        code,
-                        origin,
-                        command_id: None,
-                    },
+                    UpdateHealthResponse::AdapterProbe {
+                        evidence: UpdateStartEvidence {
+                            subject: expected,
+                            state: UpdateStartState::NotDispatched,
+                            code: None,
+                            origin: None,
+                            command_id: None,
+                            message: Some(message.to_owned()),
+                        },
+                    }
+                } else {
+                    let (state, code, origin, message) =
+                        match self.probe_retained_start(agent, expected.kind).await {
+                            Ok(()) => (UpdateStartState::Ready, None, None, None),
+                            Err(error) => {
+                                let state = if matches!(
+                                    error.code.as_str(),
+                                    "unknown" | "unavailable" | "timeout" | "unsupported"
+                                ) {
+                                    UpdateStartState::Unknown
+                                } else {
+                                    UpdateStartState::Refused
+                                };
+                                let policy = self.secret_policy_snapshot();
+                                crate::logging::record(
+                                    &policy,
+                                    "daemon.update.probe_refused",
+                                    &[
+                                        ("agent", expected.agent.as_str()),
+                                        ("harness", expected.harness.as_str()),
+                                    ],
+                                    Some(&error),
+                                );
+                                (
+                                    state,
+                                    Some(error.code.as_str().to_owned()),
+                                    error.origin,
+                                    Some(eliot_core::bound_chars(&error.message, 360)),
+                                )
+                            }
+                        };
+                    UpdateHealthResponse::AdapterProbe {
+                        evidence: UpdateStartEvidence {
+                            subject: expected,
+                            state,
+                            code,
+                            origin,
+                            command_id: None,
+                            message,
+                        },
+                    }
                 }
             }
         };
@@ -175,6 +225,7 @@ impl Router {
                 code: None,
                 origin: None,
                 command_id: None,
+                message: None,
             });
         }
     }

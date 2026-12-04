@@ -142,6 +142,7 @@ async fn probes(
                     code: None,
                     origin: None,
                     command_id: None,
+                    message: None,
                 },
             }
         });

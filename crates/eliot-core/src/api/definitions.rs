@@ -201,9 +201,11 @@ pub struct RouteQualificationBinding {
 
 impl RouteQualificationBinding {
     pub fn task_hook_surface(&self) -> Option<TaskHookSurface> {
-        let (version, surface) =
-            super::HarnessCapabilities::of(&self.target.harness).task_hook_surface?;
-        (self.version.as_deref() == Some(version)).then_some(surface)
+        let version = self.version.as_deref()?;
+        super::HarnessCapabilities::of(&self.target.harness)
+            .task_hook_surfaces
+            .iter()
+            .find_map(|(candidate, surface)| (*candidate == version).then_some(*surface))
     }
 }
 
@@ -213,6 +215,7 @@ impl RouteQualificationBinding {
 #[serde(rename_all = "snake_case")]
 pub enum TaskHookSurface {
     CodexAppServer0172,
+    CodexAppServer0173,
 }
 
 #[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1017,6 +1020,14 @@ pub struct CheckDefinition {
     pub artifact: String,
     #[serde(default)]
     pub exclusive: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence: Option<CheckEvidence>,
+}
+
+#[derive(schemars::JsonSchema, Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CheckEvidence {
+    CargoTests,
 }
 
 impl CheckDefinition {

@@ -1079,13 +1079,7 @@ impl PluginHost {
         self.state
             .agent_custodies
             .spawn(custody_key, || {
-                OwnedChild::spawn_agent(
-                    command,
-                    namespace,
-                    custody_key,
-                    generation,
-                    HarnessCapabilities::of(harness).windows_detached_stdio,
-                )
+                OwnedChild::spawn_agent(command, namespace, custody_key, generation)
             })
             .map(StartingPlugin::Owned)
     }

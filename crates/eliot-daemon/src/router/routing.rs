@@ -201,6 +201,7 @@ impl Router {
         let mut candidates = Vec::new();
         for route in routes.route.into_iter().filter(|route| {
             route.legacy_profile.is_none()
+                && route.harness != "copilot"
                 && eliot_core::api::HarnessCapabilities::of(&route.harness)
                     .task_route_minimum
                     .is_some()

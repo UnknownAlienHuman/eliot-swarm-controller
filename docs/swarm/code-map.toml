@@ -4888,6 +4888,7 @@ why = "операция описана 4-5 раз вручную (reuse-map)"
 src = "checked"
 edits = [
   { stage = 1, what = "Add the hidden native-auth-helper subcommand with required --stdio.", symbols = ["CliCommand::NativeAuthHelper"] }, { stage = 2, what = "Keep Agent-generation selectors under swarm binding. Add a separate grammar for durable Task reads and route Task mutations through their authorized registry entries.", refs = ["crates/eliot/src/cli/args.rs:891", "crates/eliot/src/cli/args.rs:182"], symbols = ["BindingCommand"] }, { stage = 2, what = "Add the Owner qualification read and mutation to the routes command.", symbols = ["RoutesCommand"] },
+  { stage = 11, what = "Add the private Copilot qualification plugin process entry.", symbols = ["PluginCommand::Copilot"] },
   { stage = 12, what = "Retire the checkpoint command grammar after Task detail supplies retained history." },
 ]
 
@@ -5062,6 +5063,7 @@ src = "reuse-map"
 edits = [
   { stage = 1, what = "Dispatch native-auth-helper --stdio in the local CLI path before daemon configuration or startup. Preserve its separate stdio protocol.", symbols = ["CliCommand::NativeAuthHelper", "native_auth_helper_stdio"] },
   { stage = 6, what = "Add a private Runtime entry point alongside daemon and other internal process dispatch. Authenticate the frozen launch identity before starting native execution.", refs = ["crates/eliot/src/main.rs:19"] },
+  { stage = 11, what = "Dispatch the Copilot qualification protocol through the existing plugin process entry.", symbols = ["run_plugin_command", "eliot_plugin_copilot::run"] },
   { stage = 12, what = "Expose Antigravity executable discovery through the ACP-backed harness declaration as a qualified local installation.", refs = ["crates/eliot/src/main.rs:131"], symbols = ["eliot_plugin_antigravity::install::discovery"] },
   { stage = 12, what = "Dispatch the Antigravity profile through shared ACP runtime startup and the common qualified hook path, then remove the legacy vendor entry points.", refs = ["crates/eliot/src/main.rs:398", "crates/eliot/src/main.rs:404"], symbols = ["eliot_plugin_antigravity::run", "eliot_plugin_antigravity::run_hook_helper"] },
 ]
@@ -6812,4 +6814,22 @@ stage = 12
 target = "cli-mcp.md"
 take = "Execute the authorized foreground profile with native arguments, inherited stdio and the platform exit status."
 why = "The explicit shell command owns the foreground process after the client exchange closes."
+src = "checked"
+
+[[entry]]
+path = "plugins/copilot/src/"
+fate = "keep"
+stage = 11
+target = "plugins/cloud-agents.md"
+take = "Translate scoped cloud Runtime qualification requests into the GitHub Agent Tasks preview API."
+why = "Keep provider dispatch, exact marker search and state interpretation in the Copilot adapter."
+src = "checked"
+
+[[entry]]
+path = "crates/eliot-daemon/src/router/command/task_execution/cloud.rs"
+fate = "keep"
+stage = 11
+target = "plugins/cloud-agents.md"
+take = "Dispatch the existing scoped Task start to the isolated provider process and reconcile the original Runtime binding."
+why = "Cloud dispatch shares the Task controller and pauses on an unknown external effect."
 src = "checked"

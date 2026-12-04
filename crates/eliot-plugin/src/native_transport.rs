@@ -398,7 +398,6 @@ mod process_birth {
 pub struct NativeLabels {
     pub short: &'static str,
     pub server: &'static str,
-    pub windows_detached_stdio: bool,
 }
 
 #[derive(Clone)]
@@ -1035,9 +1034,7 @@ impl NativeChild {
             .kill_on_drop(true);
 
         #[cfg(windows)]
-        if labels.windows_detached_stdio {
-            crate::native_cli::detach_from_console(&mut command);
-        }
+        crate::native_cli::hide_console(&mut command);
 
         #[expect(
             clippy::disallowed_types,

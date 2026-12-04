@@ -7,10 +7,11 @@ use crate::scripts::process::{
     CheckProcessLease, ProcessCapture, ProcessFailure, ProcessLease, ProcessOutcome, TASK_BASE_ENV,
     run_check_process,
 };
+use eliot_core::api::CheckEvidence;
 use eliot_core::{Error, ErrorCode, Result};
 use eliot_store::{TaskCheckOutcome, TaskCheckReceipt, TaskCheckRun};
 use sha2::{Digest, Sha256};
-use std::{path::PathBuf, sync::Arc, time::Duration};
+use std::{num::NonZeroU64, path::PathBuf, sync::Arc, time::Duration};
 use tokio::sync::{OwnedMutexGuard, watch};
 
 pub(super) enum CheckPhase<'a> {
@@ -220,7 +221,7 @@ impl Router {
             checkout
                 .verify_check_checkout(input.base, input.tree, input.commit)
                 .await?;
-            let result = retain_check_output(root, &receipt, run.output_limit, capture, &policy)?;
+            let result = retain_check_output(root, &receipt, run, capture, &policy)?;
             Ok(Some(result))
         }
         .await;
@@ -450,7 +451,7 @@ fn check_writer_stopped(receipt: &TaskCheckReceipt) -> Result<bool> {
 fn retain_check_output(
     root: &std::path::Path,
     receipt: &TaskCheckReceipt,
-    limit: u64,
+    run: &TaskCheckRun,
     capture: ProcessCapture,
     policy: &eliot_core::SecretPolicy,
 ) -> Result<TaskCheckOutcome> {
@@ -468,7 +469,7 @@ fn retain_check_output(
     let stdout =
         policy.redact_text(std::str::from_utf8(&capture.stdout).map_err(|_| incomplete())?);
     let stderr = policy.redact_text(std::str::from_utf8(stderr).map_err(|_| incomplete())?);
-    if stdout.len().saturating_add(stderr.len()) as u64 > limit {
+    if stdout.len().saturating_add(stderr.len()) as u64 > run.output_limit {
         return Err(incomplete());
     }
     task_publication::write_check_output(
@@ -491,7 +492,23 @@ fn retain_check_output(
             .collect(),
     );
     Ok(match capture.status.code() {
-        Some(0) => TaskCheckOutcome::Passed { output_digest },
+        Some(0) => {
+            let cargo_tests_passed = match run.evidence {
+                Some(CheckEvidence::CargoTests) => {
+                    let Some(passed) = cargo_tests_passed(&stdout) else {
+                        return Ok(TaskCheckOutcome::Error(
+                            "The required Cargo check did not report a passing test. Use the plain libtest summary and run at least one test.".to_owned(),
+                        ));
+                    };
+                    Some(passed)
+                }
+                None => None,
+            };
+            TaskCheckOutcome::Passed {
+                output_digest,
+                cargo_tests_passed,
+            }
+        }
         Some(exit_code) => {
             let tail = |text: &str| text.ceil_char_boundary(text.len().saturating_sub(2048));
             let findings = format!(
@@ -506,5 +523,13 @@ fn retain_check_output(
             }
         }
         None => TaskCheckOutcome::Error("The check exited without an exit code.".to_owned()),
+    })
+}
+
+fn cargo_tests_passed(stdout: &str) -> Option<NonZeroU64> {
+    stdout.lines().find_map(|line| {
+        let counts = line.strip_prefix("test result: ok. ")?;
+        let (passed, _) = counts.split_once(" passed; 0 failed;")?;
+        passed.parse().ok()
     })
 }

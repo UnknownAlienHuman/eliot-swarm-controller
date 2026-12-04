@@ -11,6 +11,7 @@ members = [
     "plugins/claude",
     "plugins/opencode",
     "plugins/antigravity",
+    "plugins/copilot",
     "apps/swarm-desktop",
 ]
 resolver = "3"
@@ -31,6 +32,7 @@ eliot-plugin-muse = { path = "plugins/muse" }
 eliot-plugin-claude = { path = "plugins/claude" }
 eliot-plugin-opencode = { path = "plugins/opencode" }
 eliot-plugin-antigravity = { path = "plugins/antigravity" }
+eliot-plugin-copilot = { path = "plugins/copilot" }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 schemars = "=1.2.3"

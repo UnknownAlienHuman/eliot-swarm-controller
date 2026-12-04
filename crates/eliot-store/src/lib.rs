@@ -441,11 +441,12 @@ pub(crate) mod task_attempts;
 mod task_integration;
 mod tasks;
 pub use task_attempts::{
-    TaskAnalysisAdmission, TaskAnalysisRoute, TaskClaimBlockerTransition, TaskClaimCandidate,
-    TaskClaimInput, TaskClaimOutcome, TaskCorrectionReadback, TaskDetectorSteer, TaskDispatchState,
-    TaskInfraProbe, TaskIntegrationRework, TaskIntentKind, TaskIntentWork, TaskRuntimeIntent,
-    TaskStopProof, TaskTerminalReadback, TaskTurnAdmission, TaskTurnCapture, TaskWip,
-    TaskWorkspaceCustody, TaskWorkspaceCustodyRow, TaskWorkspaceHandoff,
+    RemoteProviderStateClass, TaskAnalysisAdmission, TaskAnalysisRoute, TaskClaimBlockerTransition,
+    TaskClaimCandidate, TaskClaimInput, TaskClaimOutcome, TaskCorrectionReadback,
+    TaskDetectorSteer, TaskDispatchState, TaskInfraProbe, TaskIntegrationRework, TaskIntentKind,
+    TaskIntentWork, TaskRemoteImportBinding, TaskRemoteRuntime, TaskRuntimeIntent, TaskStopProof,
+    TaskTerminalReadback, TaskTurnAdmission, TaskTurnCapture, TaskWip, TaskWorkspaceCustody,
+    TaskWorkspaceCustodyRow, TaskWorkspaceHandoff,
 };
 pub use task_integration::{
     IntegrationOutcome, IntegrationPhase, IntegrationRebuildInput, TaskCleanupEffect,

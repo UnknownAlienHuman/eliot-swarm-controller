@@ -1519,6 +1519,19 @@ pub struct ProjectGitHubCliView {
 }
 
 impl ProjectGitHubCliView {
+    /// Nonsecret settings for the Owner-selected GitHub CLI child.
+    pub fn native_login_environment(&self) -> [(&'static str, &str); 7] {
+        [
+            ("GH_CONFIG_DIR", &self.config_dir),
+            ("GH_HOST", &self.host),
+            ("GH_PROMPT_DISABLED", "1"),
+            ("GH_NO_UPDATE_NOTIFIER", "1"),
+            ("GH_PAGER", ""),
+            ("GIT_TERMINAL_PROMPT", "0"),
+            ("GIT_CONFIG_NOSYSTEM", "1"),
+        ]
+    }
+
     pub fn validate(&self) -> Result<()> {
         for (field, value) in [
             ("program", self.program.as_str()),
