@@ -552,7 +552,8 @@ pub struct HarnessCapabilities {
     pub launch_capabilities: Option<super::HarnessLaunchCapabilities>,
     /// Exact version and bounded OS prerequisite probe for shell credential denial.
     pub shell_credential_protection: Option<(&'static str, ShellCredentialProbe)>,
-    pub task_hook_surface: Option<(&'static str, super::TaskHookSurface)>,
+    /// Exact executable versions eligible for effective Task hook readback.
+    pub task_hook_surfaces: &'static [(&'static str, super::TaskHookSurface)],
     pub native_auth: Option<NativeAuthCapability>,
     pub auth_inventory: Option<NativeAuthInventory>,
     /// How to freeze a launch without a saved profile and seed its installed preset.

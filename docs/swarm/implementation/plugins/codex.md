@@ -6,7 +6,7 @@
 
 **Вход и выход.** Общий контракт из [README.md](README.md). Внешний API использует thread/start или thread/resume, turn/start, turn/steer и turn/interrupt; stream events переводятся в turn/tool/error events.
 
-**Verification.** The installed Windows binary reports Codex 0.172.0, released 2026-11-24. The tagged event registry and schemas establish the vendor surface. A private app-server can read back trusted session-only hook declarations with an empty Codex home. Live Stop and PostCompact execution requires separate qualification. [Release](https://github.com/openai/codex/releases/tag/rust-v0.172.0)
+**Verification.** Private Windows app-server probes with isolated Codex homes read back trusted session-only hook declarations on 0.172.0 and 0.173.0. On 2026-12-04 the 0.173.0 probe read back both hooks on start and after reopening and resuming the exact thread. Live Stop and PostCompact execution requires separate qualification. [0.172.0 release](https://github.com/openai/codex/releases/tag/rust-v0.172.0), [0.173.0 release](https://github.com/openai/codex/releases/tag/rust-v0.173.0)
 
 ## Контракт API
 
@@ -37,7 +37,7 @@
 
 Адрес подтверждён переходом с официального [developers.openai.com/codex/app-server](https://developers.openai.com/codex/app-server/), который перенаправляет на ChatGPT Learn. Схемы генерируются установленным `codex app-server generate-json-schema`, как указано в [карте доноров](../../../reference/donors.md); имя поля/error subtype не выводится только из текста старого приложения.
 
-The 0.172.0 tag lists Stop, SessionStart, PreCompact and PostCompact. Stop carries session_id, turn_id and stop_hook_active. The registry omits PostToolBatch. The initial Windows Task Runtime reads back its session-only Stop and PostCompact declarations after start or exact native resume. These handlers exit successfully with empty output under a two-second native deadline. App-server run IDs identify handlers. Correlate observations to the bound thread and turn and collapse repeated summaries for diagnostics. Distinct invocations require an additional identity before permitting control decisions. [Tagged dispatcher](https://github.com/openai/codex/blob/rust-v0.172.0/codex-rs/hooks/src/engine/dispatcher.rs)
+The Windows Task Runtime enables the same Stop and PostCompact adapter for the exact 0.172.0 and 0.173.0 releases. It reads back the session-only declarations after start or exact native resume. These handlers exit successfully with empty output under a two-second native deadline. Correlate each observation with the bound thread, turn and native handler ID from the event, display order and source path. Repeated summaries can be collapsed for diagnostics. Distinct invocations require an additional identity before permitting control decisions. [0.173.0 handler ID](https://github.com/openai/codex/blob/rust-v0.173.0/codex-rs/hooks/src/engine/mod.rs#L212-L234)
 
 Исходники повторно прочитаны 2026-12-01 на `afe555b9d3e95b4f58b247212565070f1555bc5d` (точные ссылки ниже, в источниках донора). Они различают NoActiveTurn/NotIdle, ExpectedTurnMismatch, ServerDraining и ActiveTurnNotSteerable, использующие общий -32600. The distinction informs native error classification. The Swarm adapter returns the exact steer receipt and keeps new input on the controller path.
 
