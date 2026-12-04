@@ -1687,9 +1687,13 @@ impl Store {
             return Err(Error::new(ErrorCode::SourceIntegrity, "source is closed"));
         }
 
-        let stream_gate = gap.source == "stream"
-            && core::api::HarnessCapabilities::of(&agent.harness).stream_failure_closes_input;
-        let closes_input = block_input && stream_gate;
+        let capabilities = core::api::HarnessCapabilities::of(&agent.harness);
+        let stream_gate = gap.source == "stream" && capabilities.stream_failure_closes_input;
+        // The host can re-prove an unavailable view on the same generation.
+        let recoverable_view_gap = capabilities
+            .view_projection_recovery
+            .is_some_and(|recovery| gap.reason.starts_with(recovery.unavailable_prefix));
+        let closes_input = block_input && stream_gate && !recoverable_view_gap;
         let event = insert_daemon_event(
             &tx,
             now,

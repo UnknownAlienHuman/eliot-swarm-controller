@@ -143,6 +143,7 @@ pub fn declaration() -> HarnessCapabilities {
         resume_config: true,
         resume_previous_turn: true,
         compact: true,
+        stream_failure_closes_input: true,
         launch_default_policy: LaunchDefaultPolicy::OmitForServerDefault,
         guard_refusal_point: Some(InjectPoint::ActiveTurn),
         guard_refusal_choice_error: Some("Muse guarded request offers multiple refusal options"),
