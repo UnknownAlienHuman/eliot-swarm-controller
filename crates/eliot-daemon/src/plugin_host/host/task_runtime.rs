@@ -1248,6 +1248,7 @@ impl PluginHost {
             credential,
         } = attachment;
         let client = connection.client();
+        let progress_observer = command.observer();
         let endpoint = PluginEndpoint {
             client: client.clone(),
             journal,
@@ -1282,6 +1283,15 @@ impl PluginHost {
                     ));
                 }
             }
+        }
+        match progress_observer {
+            Ok(observer) => self.state.monitoring.attach_task_progress(scope, observer),
+            Err(error) => crate::logging::record(
+                &eliot_core::SecretPolicy::new(source_credentials.iter()),
+                "task.progress_observation_unavailable",
+                &[("context_id", &scope.task)],
+                Some(&error),
+            ),
         }
         let process = Arc::downgrade(&process);
         tokio::spawn(super::source_intake::serve_plugin_requests(
@@ -1731,6 +1741,7 @@ impl PluginHost {
             running.0.remove(&owner)
         };
         if let Some(RunningPlugin::Task(entry)) = retired {
+            self.state.monitoring.detach_task_progress(scope);
             super::remove_empty_instance_dir(&entry.instance_dir);
         }
     }

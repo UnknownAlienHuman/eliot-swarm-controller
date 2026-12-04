@@ -1430,6 +1430,12 @@ fn resolve_turn_tx(
             "resolved turn changed before its assertion was stored",
         ));
     }
+    crate::coordination::sync_owner_wait_tx(
+        tx,
+        &crate::turn_recovery::agent_stall_subject(agent_num, request.generation, &request.turn_id),
+        None,
+        now,
+    )?;
     insert_daemon_event(
         tx,
         now,

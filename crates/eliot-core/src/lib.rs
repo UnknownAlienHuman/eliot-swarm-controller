@@ -3239,7 +3239,13 @@ pub fn apply(agent: &Agent, event: &NativeEvent, now: i64) -> Result<(Agent, Vec
             // An inactivity verdict says nothing about native termination.
             // Preserve the live binding and its pending requests so exact
             // later facts can still be committed.
-            if event.data["reason"].as_str() != Some(limits::NATIVE_TERMINAL_DEADLINE_REASON) {
+            if !matches!(
+                event.data["reason"].as_str(),
+                Some(
+                    limits::NATIVE_PROGRESS_STALLED_REASON
+                        | limits::LEGACY_NATIVE_TERMINAL_DEADLINE_REASON
+                )
+            ) {
                 next.state = AgentState::Idle;
                 next.active_turn = None;
                 next.pending.clear();

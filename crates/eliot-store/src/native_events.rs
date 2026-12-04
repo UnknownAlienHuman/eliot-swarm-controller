@@ -1441,6 +1441,12 @@ fn persist_turn_terminal(
             tx, agent_num, generation, turn_id, false, now,
         );
     }
+    coordination::sync_owner_wait_tx(
+        tx,
+        &turn_recovery::agent_stall_subject(agent_num, generation, turn_id),
+        None,
+        now,
+    )?;
     db!(tx.execute(
         "UPDATE pending_requests SET state = 'stale'
          WHERE agent = ?1 AND generation = ?2 AND turn_id = ?3

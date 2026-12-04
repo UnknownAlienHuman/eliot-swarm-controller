@@ -1597,8 +1597,7 @@ fn initial_task_counters() -> Result<String> {
     encode_json(&json!({
         "false_done":0, "review_rejects":0, "launch_failures":0, "aux_restarts":0,
         "stop_blocks":0, "replacements":0, "no_progress_turns":0, "no_progress":0,
-        "silence":0, "restarts_10min":0, "cant":0, "turn_deadlines":0,
-        "tool_deadlines":0, "auto_extends":0,
+        "restarts_10min":0, "cant":0, "auto_extends":0,
     }))
 }
 

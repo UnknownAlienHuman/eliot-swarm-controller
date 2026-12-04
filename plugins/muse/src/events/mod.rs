@@ -565,6 +565,7 @@ pub(crate) struct SendAssociation {
 struct EventProcessor {
     native: NativeClient,
     host: PeerClient,
+    progress: eliot_plugin::runtime_progress::RuntimeProgressPulse,
     sink: CommitSink,
     credential: String,
     agent_id: String,
@@ -923,6 +924,7 @@ impl EventProcessor {
         Self {
             native,
             host,
+            progress: eliot_plugin::runtime_progress::RuntimeProgressPulse::default(),
             sink,
             credential: config.credential,
             agent_id: config.agent_id,
@@ -2783,6 +2785,17 @@ impl EventProcessor {
             // second time. The first application did the exact
             // session/turn binding and conflict checks.
             return Ok(());
+        }
+        if method != "turn/completed"
+            && let (Some(session_id), Some(turn_id)) = (
+                self.status.session_id.as_deref(),
+                self.status.active_turn_id.as_deref(),
+            )
+            && params.get("sessionId").and_then(Value::as_str) == Some(session_id)
+            && native_notification_turn_id(&params) == Some(turn_id)
+        {
+            self.progress
+                .pulse(Some(self.host.clone()), turn_id, &self.credential, None);
         }
         self.apply_notification(method, params).await?;
         if let Some(key) = applied_key {

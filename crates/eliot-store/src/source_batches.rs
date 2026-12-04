@@ -573,7 +573,8 @@ fn is_late_task_fact(event: &NativeEvent) -> bool {
         && matches!(
             event.data["code"].as_str(),
             Some(
-                "runtime_deadline"
+                "task_budget_wall_exhausted"
+                    | "runtime_deadline"
                     | "task_shutdown_interrupt"
                     | "task_turn_control_receipt"
                     | "task_correction_receipt"
@@ -1039,6 +1040,14 @@ impl Store {
                 !stale,
             )?;
             if event.kind == "turn.completed" {
+                if let Some(turn_id) = event.data["turn_id"].as_str() {
+                    coordination::sync_owner_wait_tx(
+                        &tx,
+                        &turn_recovery::task_stall_subject(&runtime.op_id, turn_id),
+                        None,
+                        now,
+                    )?;
+                }
                 observation_events.extend(super::task_attempts::record_task_turn_observation_tx(
                     &tx,
                     runtime,

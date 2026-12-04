@@ -35,15 +35,15 @@ their own approved environment reference.
 Task turn steering, in-place Task revision and credential rotation, per-send
 effort overrides and interactive Task-native approval and form handling are
 unsupported. Ordinary chat keeps its existing native approvals and settings.
-The ordinary OpenCode Runtime uses the default daemon-loss bound. It does not
-advertise configurable Agent Runtime turn and tool deadlines.
+The ordinary OpenCode Runtime uses the shared Runtime progress-stall detector
+for Agent and Task turns, together with the default daemon-loss bound.
 
 ## Инварианты, пределы и отказы
 
 - Вызов prompt без доступного idempotency key подчиняется автомату Delivery. При потерянном ответе исход unknown; автоматического второго prompt нет.
 - Только ответ HTTP/RPC с проверенным структурным статусом может поставить Hold. Ошибка только текстом может дать Stop reason = provider_hint, не Hold.
 - Сессия и очередь prompt принадлежат server API. Поведение при рестарте сервера не предполагается; после reconnect адаптер сначала читает status/session state.
-- Общие пределы кадров и runtime deadlines: [runtime.md](../runtime.md). Hook timeout и его fail-open путь: [hooks.md](../hooks.md).
+- Общие пределы кадров и progress-stall contract: [runtime.md](../runtime.md). Hook timeout и его fail-open путь: [hooks.md](../hooks.md).
 - Local provider сохраняет проверку provider/model id, явного URL и имён передаваемого env; config headers сравниваются по digest без экспорта значений. Permission/form replies привязаны к session/turn и предложенным choices, применяются один раз. Неизвестный MCP status не равен connected, неизвестный context limit не равен нулю. Владельческие native approvals и tools проходят обычный native путь без второго Swarm разрешения.
 
 ## Внешние факты и проверка
