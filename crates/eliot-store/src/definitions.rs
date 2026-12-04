@@ -6,13 +6,15 @@ use eliot_core::api::{
     BudgetDefinition, NATIVE_DEFAULT_ROUTE_MODEL, ReviewDefinition, RouteDefinition,
     RouteQualification, RouteQualificationBinding, RouteQualificationStatus,
     RouteQualificationTarget, RouteQualifyRequest, RoutesDefinition, RoutesEditRequest,
-    RoutesGetResponse, WorkflowDefinition, WorkflowEditRequest, WorkflowGetResponse,
-    default_legacy_account_id, default_legacy_profile_account_id,
+    RoutesGetResponse, TriggerAction, TriggersDefinition, TriggersEditRequest,
+    TriggersEditResponse, TriggersGetResponse, WorkflowDefinition, WorkflowEditRequest,
+    WorkflowGetResponse, default_legacy_account_id, default_legacy_profile_account_id,
 };
 use serde::{Serialize, de::DeserializeOwned};
 
 const ROUTES: &str = "routes";
 const WORKFLOW: &str = "workflow";
+const TRIGGERS: &str = "triggers";
 const QUALIFY_ROUTE: &str = "routes.qualify";
 
 /// The immutable inputs task.create copies under the Store writer guard.
@@ -229,6 +231,27 @@ impl Store {
         })
     }
 
+    pub fn triggers_definition(&self) -> Result<TriggersGetResponse> {
+        self.ensure_committed_reads()?;
+        let (triggers_rev, definition) = head(&self.connection, TRIGGERS)?;
+        Ok(TriggersGetResponse {
+            triggers_rev,
+            definition,
+            checkpoints: trigger_checkpoints::read(&self.connection)?,
+        })
+    }
+
+    pub fn trigger_action_at(&self, trigger_id: &str, rev: i64) -> Result<TriggerAction> {
+        self.ensure_committed_reads()?;
+        let definition: TriggersDefinition = at_revision(&self.connection, TRIGGERS, rev)?;
+        definition
+            .triggers
+            .into_iter()
+            .find(|trigger| trigger.id == trigger_id)
+            .map(|trigger| trigger.action)
+            .ok_or_else(|| Error::new(ErrorCode::SourceIntegrity, "firing definition is missing"))
+    }
+
     pub fn edit_routes(
         &mut self,
         request: &RoutesEditRequest,
@@ -273,6 +296,26 @@ impl Store {
         Ok(WorkflowGetResponse {
             workflow_rev: rev,
             definition: Some(definition),
+        })
+    }
+
+    pub fn edit_triggers(
+        &mut self,
+        request: &TriggersEditRequest,
+        now: i64,
+    ) -> Result<TriggersEditResponse> {
+        request.validate()?;
+        let rev = self.edit_definition(
+            TRIGGERS,
+            &request.id,
+            request.expected_rev,
+            &request.definition,
+            now,
+            |tx, rev, definition| trigger_checkpoints::accept_revision_tx(tx, rev, definition, now),
+        )?;
+        Ok(TriggersEditResponse {
+            triggers_rev: rev,
+            definition: request.definition.clone(),
         })
     }
 

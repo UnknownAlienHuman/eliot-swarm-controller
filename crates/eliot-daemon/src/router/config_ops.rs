@@ -17,7 +17,8 @@ use eliot_core::{
         ProfileListRequest, ProjectRegistrationView, RoutesEditRequest, RoutesGetRequest,
         RoutesGetResponse, RuleDeleteRequest, RuleListEntry, RuleListRequest, RuleListResponse,
         RuleReadRequest, RuleSaveRequest, ScriptListRequest, ScriptReadRequest, ScriptSaveRequest,
-        SettingsReadRequest, SettingsSaveRequest, WorkflowEditRequest, WorkflowGetRequest,
+        SettingsReadRequest, SettingsSaveRequest, TriggersEditRequest, TriggersEditResponse,
+        TriggersGetRequest, TriggersGetResponse, WorkflowEditRequest, WorkflowGetRequest,
         WorkflowGetResponse,
     },
 };
@@ -90,6 +91,49 @@ impl Router {
             .edit_workflow(&request, now_ms())?;
         self.signal_launch_arbitration();
         encode(response, "accepted workflow")
+    }
+
+    pub(super) async fn triggers_get(
+        &self,
+        params: RpcParams<'_, TriggersGetRequest>,
+        principal: &Principal,
+    ) -> Result<RpcReply<TriggersGetResponse>> {
+        require_owner(principal)?;
+        let request = params.decode()?;
+        let response = self.inner.store.lock().await.triggers_definition()?;
+        request.validate_response(&response)?;
+        encode(response, "accepted triggers")
+    }
+
+    pub(super) async fn triggers_edit(
+        &self,
+        params: RpcParams<'_, TriggersEditRequest>,
+        principal: &Principal,
+    ) -> Result<RpcReply<TriggersEditResponse>> {
+        require_owner(principal)?;
+        let request = params.decode()?;
+        request.validate()?;
+        crate::config::require_definition_safe(
+            &request.definition,
+            &self.secret_policy_snapshot(),
+        )?;
+        for trigger in &request.definition.triggers {
+            if let Some(cron) = &trigger.cron {
+                let schedule =
+                    crate::automation::schedule::parse_cron(&cron.expression, &cron.timezone)?;
+                crate::automation::schedule::next_after(&schedule, 0, now_ms())?;
+            }
+        }
+        let response = self
+            .inner
+            .store
+            .lock()
+            .await
+            .edit_triggers(&request, now_ms())?;
+        request
+            .validate_response(&response)
+            .map_err(|error| post_write_validation("triggers.edit", error))?;
+        encode(response, "accepted triggers")
     }
 
     fn apply_assignment_pauses_locked(

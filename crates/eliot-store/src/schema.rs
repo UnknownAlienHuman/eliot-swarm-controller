@@ -1,7 +1,7 @@
 use super::*;
 use eliot_core::ErrorCode;
 
-pub(super) const CURRENT_SCHEMA_VERSION: i64 = SCOPED_CONFIG_VERSION;
+pub(super) const CURRENT_SCHEMA_VERSION: i64 = TRIGGERS_VERSION;
 const HARNESS_CHECK_SCHEMA_VERSION: i64 = 112;
 const WORK_TRUTH_VERSION: i64 = 113;
 const WORK_TRUTH_INTENT_VERSION: i64 = 114;
@@ -72,6 +72,7 @@ const TASK_FORGE_PUBLICATION_VERSION: i64 = 179;
 const TASK_WORKSPACE_CLEANUP_VERSION: i64 = 180;
 const TASK_EXTERNAL_CI_RECEIPT_VERSION: i64 = 181;
 const SCOPED_CONFIG_VERSION: i64 = 182;
+const TRIGGERS_VERSION: i64 = 183;
 
 fn has_restart_continuation_brief_column(connection: &Connection) -> Result<bool> {
     connection
@@ -3694,6 +3695,37 @@ impl Store {
                  ALTER TABLE task_detector_steers ADD COLUMN config_revision INTEGER
                      CHECK(config_revision >= 0);",
                 Some(SCOPED_CONFIG_VERSION),
+            )?;
+        }
+        if current < TRIGGERS_VERSION {
+            self.migrate_sql(
+                "CREATE TABLE accepted_definitions_v183 (
+                     kind TEXT NOT NULL CHECK (kind IN ('routes', 'workflow', 'triggers')),
+                     revision INTEGER NOT NULL CHECK (revision > 0),
+                     definition TEXT NOT NULL CHECK (json_valid(definition)),
+                     PRIMARY KEY (kind, revision)
+                 ) WITHOUT ROWID;
+                 INSERT INTO accepted_definitions_v183 SELECT * FROM accepted_definitions;
+                 DROP TABLE accepted_definitions;
+                 ALTER TABLE accepted_definitions_v183 RENAME TO accepted_definitions;
+                 CREATE TABLE trigger_checkpoints (
+                     trigger_id TEXT PRIMARY KEY NOT NULL,
+                     revision INTEGER NOT NULL CHECK (revision > 0),
+                     cursor INTEGER NOT NULL CHECK (cursor >= 0),
+                     enabled INTEGER NOT NULL CHECK (enabled IN (0, 1)),
+                     retired INTEGER NOT NULL DEFAULT 0 CHECK (retired IN (0, 1)),
+                     disabled_reason TEXT,
+                     pending_id TEXT UNIQUE,
+                     pending_revision INTEGER,
+                     pending_cursor INTEGER,
+                     pending_event_seq INTEGER,
+                     CHECK ((pending_id IS NULL AND pending_revision IS NULL AND pending_cursor IS NULL
+                             AND pending_event_seq IS NULL)
+                         OR (pending_id IS NOT NULL AND pending_revision IS NOT NULL AND pending_cursor IS NOT NULL
+                             AND pending_revision BETWEEN 1 AND revision AND pending_cursor >= 0
+                             AND (pending_event_seq IS NULL OR pending_event_seq = pending_cursor)))
+                 ) WITHOUT ROWID;",
+                Some(TRIGGERS_VERSION),
             )?;
         }
         Ok(())

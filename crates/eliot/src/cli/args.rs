@@ -87,6 +87,8 @@ pub(crate) enum CliCommand {
     Routes(RoutesArgs),
     /// Read or edit the accepted workflow definition.
     Workflow(DefinitionsArgs),
+    /// Read or edit accepted scheduled and event-triggered actions.
+    Triggers(TriggersArgs),
     /// Start, stop or update the local daemon, or manage logon startup.
     Daemon(DaemonArgs),
     /// Request an Owner-mediated native harness login.
@@ -382,6 +384,36 @@ pub(crate) struct SettingsArgs {
 pub(crate) struct DefinitionsArgs {
     #[command(subcommand)]
     pub(crate) command: DefinitionsCommand,
+}
+
+#[derive(Args)]
+pub(crate) struct TriggersArgs {
+    #[command(subcommand)]
+    pub(crate) command: TriggersCommand,
+}
+
+#[derive(Subcommand)]
+pub(crate) enum TriggersCommand {
+    /// Read the accepted trigger definition and firing checkpoints.
+    Get,
+    /// Replace the trigger definition from a bounded TOML file or inline TOML.
+    Edit {
+        #[arg(
+            value_name = "FILE",
+            required_unless_present = "inline",
+            conflicts_with = "inline"
+        )]
+        file: Option<PathBuf>,
+        #[arg(
+            long,
+            value_name = "TOML",
+            required_unless_present = "file",
+            conflicts_with = "file"
+        )]
+        inline: Option<String>,
+        #[arg(long, value_name = "REVISION", required = true)]
+        expected_rev: i64,
+    },
 }
 
 #[derive(Args)]

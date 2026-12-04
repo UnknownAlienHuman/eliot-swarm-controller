@@ -1,0 +1,336 @@
+//! The scheduler's single durable cursor and pending admission per trigger.
+
+use super::*;
+use eliot_core::api::{
+    MAX_TRIGGERS, OwnerWait, TriggerCheckpointView, TriggerFiringView, TriggersDefinition,
+};
+
+pub(super) fn read(db: &Connection) -> Result<Vec<TriggerCheckpointView>> {
+    let mut statement = db
+        .prepare(
+            "SELECT trigger_id, revision, cursor, pending_id, pending_revision, pending_cursor,
+                    disabled_reason FROM trigger_checkpoints ORDER BY trigger_id",
+        )
+        .map_err(sql_error)?;
+    let rows = statement
+        .query_map([], |row| {
+            let pending_id: Option<String> = row.get(3)?;
+            Ok(TriggerCheckpointView {
+                trigger_id: row.get(0)?,
+                revision: row.get(1)?,
+                cursor: row.get(2)?,
+                pending: match pending_id {
+                    Some(id) => Some(TriggerFiringView {
+                        id,
+                        revision: row.get(4)?,
+                        cursor: row.get(5)?,
+                    }),
+                    None => None,
+                },
+                disabled_reason: row.get(6)?,
+            })
+        })
+        .map_err(sql_error)?;
+    rows.collect::<rusqlite::Result<_>>().map_err(sql_error)
+}
+
+pub(super) fn accept_revision_tx(
+    tx: &Transaction<'_>,
+    rev: i64,
+    definition: &TriggersDefinition,
+    now: i64,
+) -> Result<()> {
+    let event_boundary = event_high_water(tx)?;
+    for checkpoint in read(tx)? {
+        if checkpoint.disabled_reason.is_some() {
+            coordination::sync_owner_wait_tx(tx, &wait_subject(&checkpoint.trigger_id), None, now)?;
+        }
+    }
+    tx.execute(
+        "UPDATE trigger_checkpoints SET retired=1, disabled_reason=NULL",
+        [],
+    )
+    .map_err(sql_error)?;
+    for trigger in &definition.triggers {
+        let cursor = if trigger.cron.is_some() {
+            now
+        } else {
+            event_boundary
+        };
+        tx.execute(
+            "INSERT INTO trigger_checkpoints(trigger_id, revision, cursor, enabled)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(trigger_id) DO UPDATE SET revision=excluded.revision,
+                 enabled=excluded.enabled, cursor=excluded.cursor, retired=0",
+            params![trigger.id, rev, cursor, trigger.enabled],
+        )
+        .map_err(sql_error)?;
+    }
+    tx.execute(
+        "DELETE FROM trigger_checkpoints WHERE retired=1 AND pending_id IS NULL",
+        [],
+    )
+    .map_err(sql_error)?;
+    let count: i64 = tx
+        .query_row("SELECT COUNT(*) FROM trigger_checkpoints", [], |row| {
+            row.get(0)
+        })
+        .map_err(sql_error)?;
+    if count > MAX_TRIGGERS as i64 {
+        return Err(Error::new(
+            ErrorCode::Busy,
+            "waiting for retired trigger firings before accepting more trigger ids",
+        ));
+    }
+    Ok(())
+}
+
+/// Store-only authority to admit the action selected by the scheduler.
+#[derive(Clone, Copy)]
+pub struct TriggerAdmission<'a> {
+    pub trigger_id: &'a str,
+    pub firing: &'a TriggerFiringView,
+}
+
+impl TriggerAdmission<'_> {
+    /// Called inside ordinary admission, after checking its original receipt.
+    pub(super) fn require_current_tx(self, tx: &Transaction<'_>, id: &str) -> Result<()> {
+        let Self { trigger_id, firing } = self;
+        if id != firing.id {
+            return Err(Error::new(
+                ErrorCode::IdConflict,
+                "action id differs from pending firing",
+            ));
+        }
+        let source: Option<Option<i64>> = tx
+            .query_row(
+                "SELECT pending_event_seq FROM trigger_checkpoints
+             WHERE trigger_id=?1 AND pending_id=?2 AND revision=?3 AND pending_revision=?3
+               AND pending_cursor=?4 AND enabled=1 AND retired=0 AND disabled_reason IS NULL",
+                params![trigger_id, firing.id, firing.revision, firing.cursor],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(sql_error)?;
+        let Some(source) = source else {
+            return Err(Error::new(
+                ErrorCode::StaleRevision,
+                "trigger firing was superseded",
+            ));
+        };
+        if let Some(seq) = source {
+            let present: bool = tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM events WHERE seq=?1)",
+                    [seq],
+                    |row| row.get(0),
+                )
+                .map_err(sql_error)?;
+            if !present {
+                return Err(Error::new(
+                    ErrorCode::HistoryGap,
+                    "pending trigger Event is missing",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn complete_tx(self, tx: &Transaction<'_>) -> Result<()> {
+        clear_pending_tx(tx, self.trigger_id, self.firing)
+    }
+}
+
+/// Scheduler outcomes that may advance or hold the durable cursor.
+pub enum TriggerSettlement {
+    Accepted,
+    Superseded,
+    Refused(ErrorCode),
+    SourceGap,
+}
+
+impl Store {
+    /// Advance a nonmatching Event page or reserve one matching Event/cron
+    /// slot. A concurrent config edit wins the revision/cursor comparison.
+    pub fn select_trigger_slot(
+        &mut self,
+        checkpoint: &TriggerCheckpointView,
+        cursor: i64,
+        event: bool,
+        matches: bool,
+    ) -> Result<Option<TriggerFiringView>> {
+        let pending = if matches {
+            let digest = canonical::digest(&json!([
+                "trigger-firing",
+                checkpoint.trigger_id,
+                checkpoint.revision,
+                event,
+                cursor
+            ]))?;
+            let bytes = digest[..16].try_into().map_err(|_| {
+                Error::new(ErrorCode::Internal, "trigger firing digest is too short")
+            })?;
+            Some(TriggerFiringView {
+                // An internal admission id cannot start a new public write after receipt expiry.
+                id: Ulid::from_parts(0, u128::from_be_bytes(bytes)).to_string(),
+                revision: checkpoint.revision,
+                cursor,
+            })
+        } else {
+            None
+        };
+        self.write_trigger_checkpoint(|tx| {
+            if event {
+                let floor = retention::coverage_pruned_through(tx)?;
+                let present: bool = tx
+                    .query_row("SELECT EXISTS(SELECT 1 FROM events WHERE seq=?1)", [cursor], |row| row.get(0))
+                    .map_err(sql_error)?;
+                if checkpoint.cursor < floor || !present {
+                    return Err(Error::new(ErrorCode::HistoryGap, "trigger Event history is missing"));
+                }
+            }
+            let changed = tx
+                .execute(
+                    "UPDATE trigger_checkpoints SET
+                         cursor=CASE WHEN ?5 IS NULL THEN ?4 ELSE cursor END,
+                         pending_id=?5,
+                         pending_revision=CASE WHEN ?5 IS NOT NULL THEN ?2 END,
+                         pending_cursor=CASE WHEN ?5 IS NOT NULL THEN ?4 END,
+                         pending_event_seq=CASE WHEN ?5 IS NOT NULL AND ?6 THEN ?4 END
+                     WHERE trigger_id=?1 AND revision=?2 AND cursor=?3 AND cursor < ?4
+                       AND pending_id IS NULL AND enabled=1 AND retired=0 AND disabled_reason IS NULL",
+                    params![checkpoint.trigger_id, checkpoint.revision, checkpoint.cursor, cursor,
+                            pending.as_ref().map(|firing| firing.id.as_str()), event],
+                )
+                .map_err(sql_error)?;
+            Ok(pending.filter(|_| changed == 1))
+        })
+    }
+
+    pub fn settle_trigger(
+        &mut self,
+        trigger_id: &str,
+        firing: &TriggerFiringView,
+        settlement: TriggerSettlement,
+        now: i64,
+    ) -> Result<()> {
+        self.write_trigger_checkpoint(|tx| {
+            let active: Option<bool> = tx
+                .query_row(
+                    "SELECT revision=pending_revision AND enabled=1 AND retired=0 AND disabled_reason IS NULL
+                     FROM trigger_checkpoints WHERE trigger_id=?1 AND pending_id=?2",
+                    params![trigger_id, firing.id],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(sql_error)?;
+            let Some(active) = active else { return Ok(()) };
+            match settlement {
+                TriggerSettlement::Superseded if active => {
+                    return Err(Error::new(ErrorCode::SourceIntegrity, "current trigger was reported superseded"));
+                }
+                TriggerSettlement::SourceGap if active => {
+                    return hold_tx(tx, trigger_id, firing.revision, ErrorCode::HistoryGap, now);
+                }
+                TriggerSettlement::SourceGap => {}
+                TriggerSettlement::Refused(code) if active => {
+                    hold_tx(tx, trigger_id, firing.revision, code, now)?;
+                }
+                _ => {}
+            }
+            clear_pending_tx(tx, trigger_id, firing)
+        })
+    }
+
+    pub fn hold_trigger_event_gap(
+        &mut self,
+        checkpoint: &TriggerCheckpointView,
+        now: i64,
+    ) -> Result<()> {
+        self.write_trigger_checkpoint(|tx| {
+            hold_tx(
+                tx,
+                &checkpoint.trigger_id,
+                checkpoint.revision,
+                ErrorCode::HistoryGap,
+                now,
+            )
+        })
+    }
+
+    fn write_trigger_checkpoint<T>(
+        &mut self,
+        apply: impl FnOnce(&Transaction<'_>) -> Result<T>,
+    ) -> Result<T> {
+        self.ensure_writer_healthy()?;
+        let result = (|| {
+            let tx = self
+                .connection
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(sql_error)?;
+            let value = apply(&tx)?;
+            commit_transaction(tx, &self.write_faulted)?;
+            Ok(value)
+        })();
+        self.fault_on_persistence_error(&result);
+        result
+    }
+}
+
+fn clear_pending_tx(
+    tx: &Transaction<'_>,
+    trigger_id: &str,
+    firing: &TriggerFiringView,
+) -> Result<()> {
+    tx.execute(
+        "DELETE FROM trigger_checkpoints WHERE trigger_id=?1 AND pending_id=?2 AND retired=1",
+        params![trigger_id, firing.id],
+    )
+    .map_err(sql_error)?;
+    tx.execute(
+        "UPDATE trigger_checkpoints SET cursor=CASE WHEN revision=pending_revision
+             THEN pending_cursor ELSE cursor END, pending_id=NULL, pending_revision=NULL,
+             pending_cursor=NULL, pending_event_seq=NULL
+         WHERE trigger_id=?1 AND pending_id=?2",
+        params![trigger_id, firing.id],
+    )
+    .map_err(sql_error)?;
+    Ok(())
+}
+
+fn hold_tx(
+    tx: &Transaction<'_>,
+    trigger_id: &str,
+    rev: i64,
+    code: ErrorCode,
+    now: i64,
+) -> Result<()> {
+    let changed = tx.execute(
+        "UPDATE trigger_checkpoints SET disabled_reason=?3
+         WHERE trigger_id=?1 AND revision=?2 AND enabled=1 AND retired=0 AND disabled_reason IS NULL",
+        params![trigger_id, rev, code.as_str()],
+    ).map_err(sql_error)?;
+    if changed == 1 {
+        coordination::sync_owner_wait_tx(
+            tx,
+            &wait_subject(trigger_id),
+            Some(&OwnerWait {
+                reason: format!(
+                    "Trigger {trigger_id} revision {rev} is held ({})",
+                    code.as_str()
+                ),
+                next_step: "Swarm will resume scheduling after a new definition is accepted".into(),
+                next_at_ms: None,
+                owner_action: Some(
+                    "Read triggers.get and use triggers.edit to accept a corrected revision".into(),
+                ),
+            }),
+            now,
+        )?;
+    }
+    Ok(())
+}
+
+fn wait_subject(trigger_id: &str) -> String {
+    format!("trigger:{trigger_id}")
+}

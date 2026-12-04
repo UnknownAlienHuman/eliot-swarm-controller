@@ -908,6 +908,22 @@ fn event_prune_end(
             blocker = Some(reason);
         }
     }
+    let has_triggers: bool = db!(tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='trigger_checkpoints' AND type='table')",
+        [],
+        |row| row.get(0),
+    ));
+    if has_triggers {
+        let trigger_pin: Option<i64> = db!(tx.query_row(
+            "SELECT MIN(pending_event_seq) - 1 FROM trigger_checkpoints",
+            [],
+            |row| row.get(0),
+        ));
+        if let Some(pin) = trigger_pin.filter(|pin| *pin < end) {
+            end = pin;
+            blocker = Some("trigger");
+        }
+    }
     if end <= pruned_through {
         return Ok(EventPruneBoundary {
             end: pruned_through,
@@ -1263,6 +1279,7 @@ fn prune_write_select(plans: &str) -> String {
                AND {WRITE_INCLUDED}
                AND NOT EXISTS (SELECT 1 FROM launch_intents q WHERE q.id = writes.id)
                AND NOT EXISTS (SELECT 1 FROM checkpoint_restore_intents r WHERE r.id = writes.id)
+               AND NOT EXISTS (SELECT 1 FROM trigger_checkpoints t WHERE t.pending_id = writes.id)
                AND NOT (method = 'goal.round'
                         AND json_extract(result, '$.outcome') IS json_extract(:running_goal, '$'))
                AND NOT (method = 'cleanup.apply' AND EXISTS(

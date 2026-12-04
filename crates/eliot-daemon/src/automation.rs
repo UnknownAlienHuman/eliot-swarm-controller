@@ -3,7 +3,7 @@ mod definition;
 mod projects;
 mod reload;
 pub(crate) mod rule_edit;
-mod schedule;
+pub(crate) mod schedule;
 use definition::RuleEvaluation;
 pub(crate) use definition::{
     CompletionFields, CompletionRuleInterest, FolderTaskChecks, RuleDefinition,
@@ -1262,6 +1262,7 @@ async fn run_global_rules_inner(
     }
     let mut reconcile = tokio::time::interval(RULE_RECONCILE_INTERVAL);
     reconcile.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let trigger_worker_started = now_ms();
     let mut cleanup_after = None;
     let mut terminal_cargo = std::collections::BTreeSet::new();
     let mut last_cleanup_at: Option<std::time::Instant> = None;
@@ -1475,6 +1476,9 @@ async fn run_global_rules_inner(
                 reload_requested = true;
                 cleanup_requested = true;
                 arbitrate_launches = true;
+                if let Err(error) = router.reconcile_triggers(trigger_worker_started).await {
+                    logging::record(&policy, "daemon.triggers_unavailable", &[], Some(&error));
+                }
             },
             _ = async {
                 if let Some(watcher) = &mut watcher {
