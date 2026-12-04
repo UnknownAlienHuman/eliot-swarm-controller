@@ -496,6 +496,17 @@ impl Store {
                 "Claim Gate admission basis changed",
             ));
         }
+        if request.reject.is_none()
+            && let TaskGateSubject::Claim { route_binding } = &gate.view.subject
+            && let Some(retained) = Self::pending_adoption_claim_on(tx, &request.task_id)?
+            && Self::adoption_route_mismatch(&retained, route_binding)?
+        {
+            return Err(Error::new(
+                ErrorCode::StaleSubject,
+                "Pending Task adoption no longer matches the Claim Gate route; \
+                 restore the adoption route or cancel the Task",
+            ));
+        }
         gate.view.state = if request.reject.is_some() {
             TaskGateState::Rejected
         } else {
