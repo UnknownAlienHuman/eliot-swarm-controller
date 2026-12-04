@@ -4348,15 +4348,6 @@ edits = [
 ]
 
 [[entry]]
-path = "crates/eliot-store/src/owner_decisions/"
-fate = "keep"
-stage = 7
-target = "daemon.md"
-take = "Keep Agent work proof and settlement with its original scope."
-why = "Ordinary Agent work-not-in-Git diagnosis needs exact Workspace and Git proof."
-src = "checked"
-
-[[entry]]
 path = "crates/eliot-store/src/owner_decisions/work_not_in_git.rs"
 fate = "donor"
 stage = 4
