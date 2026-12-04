@@ -32,6 +32,9 @@ pub(crate) fn qualification_version(
     if base != format!("{}.{}.{}", number.0, number.1, number.2) {
         return None;
     }
-    let prerelease = !prerelease.is_empty();
+    let prerelease = !prerelease.is_empty()
+        && !HarnessCapabilities::of(harness)
+            .release_build_suffix
+            .is_some_and(|is_release| is_release(prerelease));
     Some((version, number, prerelease))
 }

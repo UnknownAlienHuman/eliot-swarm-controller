@@ -526,6 +526,8 @@ pub struct HarnessCapabilities {
     pub native_route: NativeRoute,
     pub task_route_minimum: Option<[u64; 3]>,
     pub task_route_capabilities: &'static [super::TaskRouteCapability],
+    /// Recognize a stable vendor build suffix after the dash in a normalized version.
+    pub release_build_suffix: Option<fn(&str) -> bool>,
     pub launch_capabilities: Option<super::HarnessLaunchCapabilities>,
     /// Exact version and bounded OS prerequisite probe for shell credential denial.
     pub shell_credential_protection: Option<(&'static str, ShellCredentialProbe)>,
