@@ -271,8 +271,12 @@ impl WorkspaceManager {
             // Resume: an earlier drive, possibly under a crashed step id,
             // moved the checkout aside; discover the staged copy from Git
             // registration and re-verify it before deleting only that copy.
-            // Without a staged copy there is nothing to resume here.
+            // Without a staged copy there is nothing to resume here. The
+            // discovered path is untrusted Git data: fence it to the exact
+            // managed sibling boundary before any deletion proof.
             if let Some(staged) = git.discover_staged_sibling(deadline).await? {
+                require_managed_cleanup_path(&self.inner.data_root, &staged)?;
+                require_staged_sibling_parent(&git.preparation.worktree_path, &staged)?;
                 git.verify_staged_move(&git.preparation.worktree_path, &staged, deadline)
                     .await?;
                 let mut staged_preparation = git.preparation.clone();
@@ -464,12 +468,14 @@ impl TaskCleanupGit {
         Ok(())
     }
 
-    /// Find a staged sibling for this branch from Git registration: any
-    /// worktree on this branch that is not the live checkout is a leftover
-    /// staged copy, whatever step created it. A crashed step is never
-    /// re-driven (its successor plans a fresh step id), so the staged copy
-    /// cannot be derived from the current step id. Discovery only — callers
-    /// must re-prove the copy with verify_staged_move before deleting.
+    /// Find a staged sibling for this branch from Git registration: the
+    /// single non-live worktree on this branch whose basename matches the
+    /// staging intent (`.swarm-staged-<step>`), whatever step created it. A
+    /// crashed step is never re-driven (its successor plans a fresh step
+    /// id), so the staged copy cannot be derived from the current step id.
+    /// Discovery only — callers must fence the copy to the managed sibling
+    /// boundary and re-prove it with verify_staged_move before deleting.
+    /// Multiple plausible registrations refuse instead of guessing.
     async fn discover_staged_sibling(
         &self,
         deadline: Instant,
@@ -480,6 +486,7 @@ impl TaskCleanupGit {
         let live_key = workspace_path_key(&self.preparation.worktree_path);
         let branch_line = format!("branch {}", self.branch);
         let mut current: Option<&str> = None;
+        let mut found: Option<std::path::PathBuf> = None;
         for record in list.split(|byte| *byte == 0) {
             let Ok(text) = str::from_utf8(record) else {
                 current = None;
@@ -490,17 +497,21 @@ impl TaskCleanupGit {
             } else if text == branch_line {
                 if let Some(path) = current
                     && workspace_path_key(path) != live_key
-                    && std::path::Path::new(path)
-                        .file_name()
-                        .is_some_and(|name| name.to_string_lossy().starts_with(".swarm-staged-"))
+                    && staged_sibling_name_valid(std::path::Path::new(path))
                 {
-                    return Ok(Some(std::path::PathBuf::from(path)));
+                    if found.is_some() {
+                        return Err(problem(
+                            ErrorCode::Dirty,
+                            "multiple staged covered worktrees registered; refusing to guess",
+                        ));
+                    }
+                    found = Some(std::path::PathBuf::from(path));
                 }
             } else if text.is_empty() {
                 current = None;
             }
         }
-        Ok(None)
+        Ok(found)
     }
 
     #[expect(
@@ -802,6 +813,43 @@ fn covered_staging_path(worktree_path: &str, step_id: &str) -> Option<std::path:
     std::path::Path::new(worktree_path)
         .parent()
         .map(|parent| parent.join(format!(".swarm-staged-{safe}")))
+}
+
+/// Basename proof for the original staging intent: `covered_staging_path`
+/// writes `.swarm-staged-<safe step>` with the same safe alphabet.
+fn staged_sibling_name_valid(path: &std::path::Path) -> bool {
+    const PREFIX: &str = ".swarm-staged-";
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| {
+            name.len() > PREFIX.len()
+                && name.starts_with(PREFIX)
+                && name[PREFIX.len()..]
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        })
+}
+
+/// The staged copy must be the exact managed sibling: its canonical parent
+/// is the original worktree's parent. Anything else keeps its bytes and
+/// refuses instead of guessing.
+fn require_staged_sibling_parent(live: &str, staged: &std::path::Path) -> Result<()> {
+    let refusal = || {
+        problem(
+            ErrorCode::Dirty,
+            "staged covered worktree is outside the managed worktree boundary; refusing to force-delete",
+        )
+    };
+    let live_parent = Path::new(live).parent().ok_or_else(refusal)?;
+    let staged_parent = staged.parent().ok_or_else(refusal)?;
+    let live_id =
+        crate::platform::script_file::directory_identity(live_parent).map_err(|_| refusal())?;
+    let staged_id =
+        crate::platform::script_file::directory_identity(staged_parent).map_err(|_| refusal())?;
+    if live_id != staged_id {
+        return Err(refusal());
+    }
+    Ok(())
 }
 
 fn identity_changed() -> Error {
