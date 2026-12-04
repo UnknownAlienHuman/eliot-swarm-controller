@@ -4693,6 +4693,23 @@ fn validate_agent_command_result(value: Value, harness: &str, command: &Command)
     let verb = command.verb.as_str();
     match value.get("state").and_then(Value::as_str) {
         Some("applied") if verb == "send" => validate_send_result(value),
+        // A natively queued send stays dispatched until its exact
+        // turn.started associates it (see execute_send_command): dropping it
+        // here strands a delivered input as unknown.
+        Some("queued") if verb == "send" => {
+            if value
+                .get("turn_id")
+                .and_then(Value::as_str)
+                .is_some_and(|id| !id.trim().is_empty())
+            {
+                Ok(value)
+            } else {
+                Err(Error::new(
+                    ErrorCode::Unknown,
+                    "plugin send response did not include its exact turn association",
+                ))
+            }
+        }
         Some("applied")
             if verb == "configure"
                 && HarnessCapabilities::of(harness).configure_reports_accepted_model =>
