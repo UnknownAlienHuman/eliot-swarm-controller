@@ -1,7 +1,7 @@
 use super::*;
 use eliot_core::ErrorCode;
 
-pub(super) const CURRENT_SCHEMA_VERSION: i64 = DAEMON_PANIC_EVIDENCE_VERSION;
+pub(super) const CURRENT_SCHEMA_VERSION: i64 = DEFINITIONS_OBJECT_CHECK_VERSION;
 const HARNESS_CHECK_SCHEMA_VERSION: i64 = 112;
 const WORK_TRUTH_VERSION: i64 = 113;
 const WORK_TRUTH_INTENT_VERSION: i64 = 114;
@@ -85,6 +85,7 @@ const REPAIR_STRINGIFIED_ROUTES_VERSION: i64 = 192;
 const TASK_COUNTER_BUDGET_REMOVAL_VERSION: i64 = 193;
 const FIRST_OWNER_MESSAGE_HANDOFF_VERSION: i64 = 194;
 const DAEMON_PANIC_EVIDENCE_VERSION: i64 = 195;
+const DEFINITIONS_OBJECT_CHECK_VERSION: i64 = 196;
 
 pub(super) fn validate_read_only_schema(connection: &Connection) -> Result<()> {
     let has_versions: bool = connection
@@ -4075,6 +4076,26 @@ impl Store {
                 "ALTER TABLE messages ADD COLUMN panic_evidence_json TEXT
                      CHECK(panic_evidence_json IS NULL OR json_valid(panic_evidence_json));",
                 Some(DAEMON_PANIC_EVIDENCE_VERSION),
+            )?;
+        }
+        if current < DEFINITIONS_OBJECT_CHECK_VERSION {
+            // New (codec-1) rows decode straight into structs, so they must be
+            // objects; codec-0 rows keep grandfathered legacy encodings, which
+            // decode_accepted still reads. Existing rows all satisfy the new
+            // CHECK, so the rebuild copies everything.
+            self.migrate_sql(
+                "CREATE TABLE accepted_definitions_v196 (
+                     kind TEXT NOT NULL CHECK (kind IN ('routes', 'workflow', 'triggers', 'config')),
+                     revision INTEGER NOT NULL CHECK (revision > 0),
+                     definition TEXT NOT NULL,
+                     codec_version INTEGER NOT NULL CHECK (codec_version >= 0),
+                     CHECK (codec_version = 0 OR json_type(definition) = 'object'),
+                     PRIMARY KEY (kind, revision)
+                 ) WITHOUT ROWID;
+                 INSERT INTO accepted_definitions_v196 SELECT * FROM accepted_definitions;
+                 DROP TABLE accepted_definitions;
+                 ALTER TABLE accepted_definitions_v196 RENAME TO accepted_definitions;",
+                Some(DEFINITIONS_OBJECT_CHECK_VERSION),
             )?;
         }
         Ok(())
