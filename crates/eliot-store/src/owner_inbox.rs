@@ -1418,7 +1418,8 @@ fn project_unknown_turns(
                   ORDER BY e.seq DESC LIMIT 1),0),
                 a.archived=1 AND a.state IN ('stopped','failed','lost')
          FROM turns t CROSS JOIN agents a INDEXED BY owner_inbox_ordinary_agent ON a.id=t.agent
-         WHERE t.state='unknown' AND json_type(a.profile_snapshot, '$._harness_check') IS NULL",
+         WHERE t.state='unknown' AND a.observe_only=0
+           AND json_type(a.profile_snapshot, '$._harness_check') IS NULL",
         "t.agent=?1 AND t.generation=?2 AND t.turn_id=?3",
         bindings,
     )?;
