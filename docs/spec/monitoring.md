@@ -1181,18 +1181,15 @@ Stopped Agents do not open source-unhealthy incidents; existing ones retire
 without a recovery claim, while no-progress may still recover on explicit stop.
 
 Native child activity also feeds a manager-health incident (`children_unattended`).
-The exact controlled producer of registered native descendants is their nearest
-controlled ancestor, including nested observe-only children. Aggregate its current
-generation's unfinished children: notify when the manager is idle or stopped, or
-has no committed native progress through the suspicion window. A stalled or lost
-child also warrants attention while the manager is busy. All-finished children,
-children that ended with their producer generation (`ended_with_parent`,
-[core](core.md)), and a progressing manager with healthy progressing children, open
-no child incident.
+The cohort contains direct native children registered to the manager's current
+generation. A child needs attention when its observation is lost while a turn
+is open, or when its last progress exceeds the suspicion window. Healthy
+progressing children and children that ended with their producer generation
+(`ended_with_parent`, [core](core.md)) open no child incident.
 An open turn with a lost/gapped source remains unfinished; silence is never completion.
 
 These reports capture complete unfinished/lost/stalled counts and at most sixteen
-child activity samples, with explicit truncation. Each report is committed as a
+lost or stalled child activity samples, with explicit truncation. Each report is committed as a
 typed `x.user.agent.attention` event whose top-level Agent/generation binding and
 event-time subject snapshot are captured from the current generation in the same
 Store transaction as its Applied settlement; stale evidence (unknown Agent or
@@ -1202,9 +1199,14 @@ active turn at `event.data.turn_id` when available. A valid
 explicit `on.event` rule can target the incident through that binding without
 weakening stale-generation checks. Child-cohort reports go to the live manager
 responsible for that cohort. Other reports go to the subject's live manager.
-The Owner receives the notice when no such manager can act. The subject's
-diagnostic facts stay in the structured event. Mail and Owner notices carry
-the main fact and an actionable question. A no-code-progress notice uses
+The Owner receives the notice when no such manager can act. Before admitting
+child mail, the daemon rechecks the current generation, direct registration,
+and stalled or lost activity under the Store guard. A notice names the
+remaining children and includes the `swarm result` command. The implementation uses
+[native registrations](../../crates/eliot-store/src/native_children.rs), the
+[read authorizer](../../crates/eliot-daemon/src/router/hierarchy.rs), and the
+[notice delivery path](../../crates/eliot-daemon/src/router/attention/delivery.rs).
+A no-code-progress notice uses
 the elapsed time since the recorded code progress basis.
 At most one incident and one
 recovery notice are ever sent per incident, so an unchanged unread set cannot
@@ -1212,7 +1214,7 @@ generate further wakes. Binding an advisory attention event never starts a Goal
 or reoffers mail; automatic idle/Goal/mail nudges ignore the attention kind.
 Sweeps include idle/stopped managers with current native registrations;
 the candidate lookup checks registration existence without traversing child turns.
-Descendant capture visits at most `NATIVE_CHILD_ATTENTION_PAGE_SIZE` registrations
+Child capture visits at most `NATIVE_CHILD_ATTENTION_PAGE_SIZE` registrations
 per Store lock, including finished/no-facts rows; the registration cursor advances
 over every visited row. Store is released between pages and the manager generation
 and parent turn are rechecked after each page and before publishing. Each capture
