@@ -15,6 +15,8 @@ mod mcp_sources;
 mod native_children;
 mod observation;
 mod reader;
+#[cfg(any(windows, target_os = "linux"))]
+mod runtime_retirement;
 mod source_handoff;
 mod source_intake;
 mod task_runtime;
@@ -969,48 +971,58 @@ impl PluginHost {
         generation: i64,
         identity: &ProcessIdentity,
     ) -> Result<()> {
-        let local_namespace = self.state.store.lock().await.custody_namespace()?;
-        let result = if namespace != local_namespace {
-            Err(Error::new(
-                ErrorCode::ProcessCustodyForeign,
-                "Retained Runtime custody belongs to another data-directory binding",
-            ))
-        } else {
-            #[cfg(windows)]
-            {
-                let job = crate::platform::custody::agent_custody_name(namespace, key, generation);
-                runtime_platform::terminate_retained(
-                    identity,
-                    &job,
-                    Instant::now() + STOP_GRACE + STOP_GRACE,
-                )
-                .await
-            }
-            #[cfg(target_os = "linux")]
-            {
-                let _ = (key, generation);
-                (|| {
-                    if runtime_platform::namespace_ended(identity)? {
-                        return Ok(());
-                    }
-                    // A live sibling can be signalled by pinned birth. Its
-                    // escaped descendants cannot be ruled out in this image.
-                    match runtime_platform::DetachedProcess::open(identity.clone()) {
-                        Ok(process) => process.terminate()?,
-                        Err(error) if error.code == ErrorCode::ProcessGone => {}
-                        Err(error) => return Err(error),
-                    }
-                    Err(Error::new(
-                        ErrorCode::ProcessCustodyUnproven,
-                        "Runtime custody stays reserved until its old PID namespace exits",
-                    ))
-                })()
-            }
-        };
+        let result = self
+            .stop_retained_runtime(namespace, key, generation, identity)
+            .await;
         if let Err(error) = &result {
             self.report_runtime_custody(scope, identity, error).await?;
         }
         result
+    }
+
+    #[cfg(any(windows, target_os = "linux"))]
+    async fn stop_retained_runtime(
+        &self,
+        namespace: &str,
+        key: &str,
+        generation: i64,
+        identity: &ProcessIdentity,
+    ) -> Result<()> {
+        let local_namespace = self.state.store.lock().await.custody_namespace()?;
+        if namespace != local_namespace {
+            return Err(Error::new(
+                ErrorCode::ProcessCustodyForeign,
+                "Retained Runtime custody belongs to another data-directory binding",
+            ));
+        }
+        #[cfg(windows)]
+        {
+            let job = crate::platform::custody::agent_custody_name(namespace, key, generation);
+            runtime_platform::terminate_retained(
+                identity,
+                &job,
+                Instant::now() + STOP_GRACE + STOP_GRACE,
+            )
+            .await
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let _ = (key, generation);
+            if runtime_platform::namespace_ended(identity)? {
+                return Ok(());
+            }
+            // A live sibling can be signalled by pinned birth. Its
+            // escaped descendants cannot be ruled out in this image.
+            match runtime_platform::DetachedProcess::open(identity.clone()) {
+                Ok(process) => process.terminate()?,
+                Err(error) if error.code == ErrorCode::ProcessGone => {}
+                Err(error) => return Err(error),
+            }
+            Err(Error::new(
+                ErrorCode::ProcessCustodyUnproven,
+                "Runtime custody stays reserved until its old PID namespace exits",
+            ))
+        }
     }
 
     #[expect(
@@ -1110,6 +1122,17 @@ impl PluginHost {
                 if agent.observe_only || agent.generation == 0 {
                     continue;
                 }
+                #[cfg(any(windows, target_os = "linux"))]
+                if self.has_refused_runtime_retirement(&agent)? {
+                    readbacks.push(eliot_store::AgentRuntimeReadback {
+                        agent: agent.id,
+                        generation: agent.generation,
+                        outcome: eliot_store::RuntimeReadback::Refused(
+                            "The retained Runtime is pending retirement",
+                        ),
+                    });
+                    continue;
+                }
                 let source =
                     replay_agent_source(&self.state, &agent.id, agent.generation, false).await;
                 #[cfg(any(windows, target_os = "linux"))]
@@ -1202,36 +1225,7 @@ impl PluginHost {
         Ok(events)
     }
 
-    #[cfg(any(windows, target_os = "linux"))]
-    async fn retire_refused_agent(&self, agent: &Agent) -> Result<()> {
-        let identity = match self.stop_recorded_agent_runtime(agent).await {
-            Ok(Some(identity)) => identity,
-            Ok(None) => return Ok(()),
-            Err(error) => {
-                crate::logging::record(
-                    &SecretPolicy::default(),
-                    "daemon.refused_runtime_stop_unconfirmed",
-                    &[("agent", &agent.id)],
-                    Some(&error),
-                );
-                return Ok(());
-            }
-        };
-        if let Err(error) =
-            replay_agent_source(&self.state, &agent.id, agent.generation, true).await
-        {
-            let scope = ExecutionScope::AgentGeneration {
-                agent_id: agent.id.clone(),
-                generation: agent.generation,
-            };
-            self.report_runtime_custody(&scope, &identity, &error)
-                .await?;
-            return Err(error);
-        }
-        Ok(())
-    }
-
-    #[cfg(any(windows, target_os = "linux"))]
+    #[cfg(windows)]
     async fn stop_recorded_agent_runtime(&self, agent: &Agent) -> Result<Option<ProcessIdentity>> {
         let Some(identity) = self.agent_plugin_identity(agent).await? else {
             return Ok(None);

@@ -56,7 +56,7 @@ mod control_failures;
 mod definitions;
 mod folder_intake;
 mod trigger_checkpoints;
-pub use definitions::AcceptedWorkflowPolicy;
+pub use definitions::{AcceptedWorkflowPolicy, is_definition_decode_failure};
 pub use folder_intake::FolderTaskInput;
 pub use trigger_checkpoints::{TriggerAdmission, TriggerSettlement};
 mod failed_custody;
@@ -447,6 +447,7 @@ pub use task_attempts::{
     TaskIntentWork, TaskRemoteImportBinding, TaskRemoteRuntime, TaskRuntimeIntent,
     TaskStopCallback, TaskStopDecision, TaskStopProof, TaskTerminalReadback, TaskTurnAdmission,
     TaskTurnCapture, TaskWip, TaskWorkspaceCustody, TaskWorkspaceCustodyRow, TaskWorkspaceHandoff,
+    verdict_assignment_unavailable,
 };
 pub use task_integration::{
     IntegrationOutcome, IntegrationPhase, IntegrationRebuildInput, TaskCleanupEffect,
@@ -947,6 +948,7 @@ impl Store {
         connection
             .execute_batch("PRAGMA query_only = ON; BEGIN DEFERRED;")
             .map_err(sql_error!())?;
+        schema::validate_read_only_schema(&connection)?;
         // A read-only stand can contain an older Store, which it cannot migrate.
         let has_first_owner_message = connection
             .query_row(

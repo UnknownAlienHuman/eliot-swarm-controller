@@ -1,7 +1,7 @@
 use super::*;
 use eliot_core::ErrorCode;
 
-pub(super) const CURRENT_SCHEMA_VERSION: i64 = TASK_STOP_CALLBACKS_VERSION;
+pub(super) const CURRENT_SCHEMA_VERSION: i64 = REPAIR_STRINGIFIED_ROUTES_VERSION;
 const HARNESS_CHECK_SCHEMA_VERSION: i64 = 112;
 const WORK_TRUTH_VERSION: i64 = 113;
 const WORK_TRUTH_INTENT_VERSION: i64 = 114;
@@ -80,6 +80,46 @@ const EXTERNAL_CALL_ID_RETENTION_VERSION: i64 = 187;
 const TASK_REMOTE_RUNTIME_VERSION: i64 = 188;
 const TASK_REMOTE_FORGE_BINDING_VERSION: i64 = 189;
 const TASK_STOP_CALLBACKS_VERSION: i64 = 190;
+const DEFINITION_CODEC_VERSION: i64 = 191;
+const REPAIR_STRINGIFIED_ROUTES_VERSION: i64 = 192;
+
+pub(super) fn validate_read_only_schema(connection: &Connection) -> Result<()> {
+    let has_versions: bool = connection
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema
+                 WHERE type='table' AND name='schema_migrations'
+                   AND EXISTS(SELECT 1 FROM pragma_table_info('schema_migrations')
+                               WHERE name='version'))",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(sql_error!())?;
+    let version: Option<i64> = if has_versions {
+        connection
+            .query_row(
+                "SELECT CASE WHEN typeof(MAX(version))='integer' THEN MAX(version) END
+                 FROM schema_migrations",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(sql_error!())?
+    } else {
+        None
+    };
+    match version {
+        Some(version) if (1..=CURRENT_SCHEMA_VERSION).contains(&version) => Ok(()),
+        Some(version) if version > CURRENT_SCHEMA_VERSION => Err(Error::new(
+            ErrorCode::Unsupported,
+            format!(
+                "Store schema {version} is newer than this release supports ({CURRENT_SCHEMA_VERSION}). Use a release that supports schema {version} or select a compatible Store backup."
+            ),
+        ).with_where("store.open_read_only.schema")),
+        _ => Err(Error::new(
+            ErrorCode::InvalidStore,
+            "Read-only Store open requires a valid recorded schema version. Select an initialized Store or run its normal migration with a compatible release before retrying."
+        ).with_where("store.open_read_only.schema")),
+    }
+}
 
 fn has_restart_continuation_brief_column(connection: &Connection) -> Result<bool> {
     connection
@@ -3754,7 +3794,9 @@ impl Store {
                                                 ORDER BY CAST(route.key AS INTEGER))
                         FROM json_each(saved.definition,'$.route') AS route
                     )))
-                    WHERE kind='routes' AND json_type(definition,'$.route')='array';
+                    WHERE kind='routes' AND json_type(definition,'$.route')='array'
+                      AND NOT EXISTS (SELECT 1 FROM json_each(definition,'$.route') AS entry
+                                      WHERE entry.type='text' AND NOT json_valid(entry.value));
                  UPDATE tasks SET counters=json_remove(counters,'$.silence','$.turn_deadlines','$.tool_deadlines');
                  CREATE INDEX events_task_turn_progress ON events(task_id,task_gen,attempt_id,runtime_id,seq DESC)
                     WHERE task_id IS NOT NULL AND family IN ('turn','message','tool','request');",
@@ -3870,6 +3912,25 @@ impl Store {
                      ON task_stop_callbacks(task_id,rev,gen,event_seq DESC)
                      WHERE snapshot IS NOT NULL;",
                 Some(TASK_STOP_CALLBACKS_VERSION),
+            )?;
+        }
+        if current < DEFINITION_CODEC_VERSION {
+            self.migrate_sql(
+                "ALTER TABLE accepted_definitions ADD COLUMN codec_version INTEGER NOT NULL
+                     DEFAULT 0 CHECK (codec_version >= 0);",
+                Some(DEFINITION_CODEC_VERSION),
+            )?;
+        }
+        if current < REPAIR_STRINGIFIED_ROUTES_VERSION {
+            // The original migration 185 stored the route array as JSON text.
+            self.migrate_sql(
+                "UPDATE accepted_definitions
+                    SET definition=json_set(definition,'$.route',json(json_extract(definition,'$.route')))
+                    WHERE kind='routes' AND json_type(definition,'$.route')='text'
+                      AND CASE WHEN json_valid(json_extract(definition,'$.route'))
+                          THEN json_type(json_extract(definition,'$.route'))='array'
+                          ELSE 0 END;",
+                Some(REPAIR_STRINGIFIED_ROUTES_VERSION),
             )?;
         }
         Ok(())

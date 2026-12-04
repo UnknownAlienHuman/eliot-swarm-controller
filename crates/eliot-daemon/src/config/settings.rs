@@ -298,8 +298,7 @@ fn decode_settings_config(
     source: &str,
     document: toml::Spanned<DeTable<'_>>,
 ) -> core::Result<FileConfig> {
-    FileConfig::deserialize(Deserializer::from(document))
-        .map_err(|error| super::map_toml_error(source, error))
+    super::decode_config(source, document)
 }
 
 /// Keep source spans when checking a subset of a syntactically valid file.
@@ -314,7 +313,10 @@ fn read_projection<'a>(
         let selected = document
             .get_ref()
             .iter()
-            .filter(|(key, _)| sections.contains(&key.get_ref().as_ref()))
+            .filter(|(key, _)| {
+                let key = key.get_ref().as_ref();
+                key == "config_version" || sections.contains(&key)
+            })
             .map(|(key, value)| (key.clone(), value.clone()))
             .collect();
         return (
@@ -323,8 +325,9 @@ fn read_projection<'a>(
         );
     }
     let projected = project_source_blocks(recovery_blocks, sections);
-    let config =
-        toml::from_str(&projected).map_err(|error| super::map_toml_error(&projected, error));
+    let config = DeTable::parse(&projected)
+        .map_err(|error| super::map_toml_error(&projected, error))
+        .and_then(|document| decode_settings_config(&projected, document));
     (Cow::Owned(projected), config)
 }
 
@@ -975,6 +978,9 @@ pub(crate) fn prepare_candidate(
         ));
     }
     let original = original_file.as_deref().unwrap_or_default();
+    if let Ok(document) = DeTable::parse(original) {
+        super::check_config_version(document.get_ref())?;
+    }
     let blocks = split_blocks(original);
     if sections.contains_key(&SettingsSection::Profiles) {
         let (parsed, errors) = DeTable::parse_recoverable(original);

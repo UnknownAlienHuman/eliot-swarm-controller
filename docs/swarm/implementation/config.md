@@ -44,6 +44,8 @@ routes.toml             харнессы, модели, аккаунты, при
 
 Настройки: один записываемый источник. У каждого параметра один владелец: запуск/локальное окружение в config.toml, конвейер в workflow.toml, ёмкость и маршруты в routes.toml. Старый записываемый источник удаляется одновременно с подключением нового.
 
+config.toml without config_version uses version 1. Additive settings keep that version and older releases warn when they ignore an unknown file field. A release must bump the version for changes that require it to understand a setting or change the meaning of an existing one. A release that cannot support the declared version reports the supported version and the upgrade or rollback action.
+
 ## Минимальные определения до первого запуска
 
 На этапе 2 нужны регистрация Project, один route/account, принятые workflow/routes revisions, разрешённые команды и замороженная ревизия определения Task; claim уже учитывает Hold и резерв attempts. Этап 3 добавляет полный учёт бюджета, детектор и жизненный цикл ролей. Этап 6 расширяет запуск ProcessProfile/SecretRef; отсутствие этого этапа не означает запуск с полным env демона. До него используется минимальный явный env из профиля платформы и выбранного native harness. Переходные границы — [backlog.md](../backlog.md).
@@ -220,6 +222,12 @@ unreachable_polls = 3          # N неудачных опросов подря�
 ```
 
 ## Проверка и смена конфигурации
+
+Accepted Store rows carry a definition codec version independently of their revision. The legacy decoder handles stringified JSON and retired timer fields. A head with an unsupported codec or unreadable policy is unavailable at its recorded revision. The daemon still starts and serves Owner RPC. It keeps the accepted revision and skips bootstrap replacement or export for that definition. Unknown policy fields require a compatible release.
+
+The Store upgrade repairs route arrays encoded as JSON text by the original migration 185. It preserves revision IDs and route order. Rows with other unreadable route shapes still use the Owner repair path.
+
+The applicable `routes.get`, `workflow.get`, `triggers.get` or `config.get` error names the blocked revision. The Owner can submit a compatible full definition through the corresponding `*.edit` with that revision as `expected_rev`. Existing Tasks retain their pinned revisions. Reading an incompatible pinned definition requires a release that supports its codec.
 
 Неизвестный account/route, циклический fallback, отрицательные или неограниченные обязательные пределы, reserve > max_live, неверный gate, незаданная обязательная проверка и неподтверждённый формат команды отклоняются целиком. Единицы явные: конфигурация — минуты/часы, runtime — секунды. Цена неизвестна отдельно от нуля; usd-лимит с неизвестной ценой требует правил [routing.md](routing.md).
 

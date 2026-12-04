@@ -3,8 +3,12 @@
 use std::{ffi::OsStr, path::Path};
 
 use eliot_core::{Error, ErrorCode, Result};
-use eliot_plugin::native_cli::{BoundedReadLabels, run_bounded};
+use eliot_plugin::{
+    native_cli::{BoundedReadLabels, run_bounded},
+    session::is_passed_env,
+};
 use serde::Deserialize;
+use serde_json::Value;
 use tokio::time::Instant;
 
 use super::models::ReaderContext;
@@ -21,12 +25,6 @@ pub(crate) fn database_for_store_root(store_root: &Path) -> Result<std::path::Pa
                 "OpenCode store root has no daemon data directory",
             )
         })
-}
-
-pub(crate) fn has_environment_references(pass_env: Option<&serde_json::Value>) -> bool {
-    pass_env
-        .and_then(serde_json::Value::as_array)
-        .is_some_and(|names| !names.is_empty())
 }
 
 pub(crate) fn prepare_login_database(login_database: &Path) -> Result<()> {
@@ -107,41 +105,64 @@ impl IntegrationSelector {
 struct ListEntry {
     id: String,
     name: String,
-    connections: Vec<serde::de::IgnoredAny>,
+    connections: Vec<Connection>,
 }
 
-/// A fresh launch prefers an explicitly supplied connection in its isolated
-/// store. A retained session always reads its original database.
+#[derive(Deserialize)]
+struct Connection {
+    #[serde(rename = "type")]
+    kind: String,
+    name: Option<String>,
+}
+
+/// Select the database before checking credentials. A fresh profile with
+/// approved environment references must prove its connection in isolation.
+/// Retained sessions stay bound to their original database.
 pub(crate) async fn select_store<'a>(
     program: &OsStr,
     selector: &IntegrationSelector,
     mut context: ReaderContext<'a>,
     login_database: &'a Path,
     retained: Option<SessionStore>,
-    prefer_isolated: bool,
+    pass_env: Option<&Value>,
     deadline: Instant,
 ) -> Result<SessionStore> {
-    if retained == Some(SessionStore::Isolated) || retained.is_none() && prefer_isolated {
-        match require_selected_login(program, selector, &context, deadline).await {
-            Ok(()) => return Ok(SessionStore::Isolated),
-            Err(error) if retained.is_some() || error.code != ErrorCode::AuthRequired => {
-                return Err(error);
-            }
-            Err(_) => {}
-        }
+    let fresh_environment = retained.is_none()
+        && pass_env
+            .and_then(Value::as_array)
+            .is_some_and(|names| !names.is_empty());
+    let store = retained.unwrap_or(if fresh_environment {
+        SessionStore::Isolated
+    } else {
+        SessionStore::Login
+    });
+    context.database = store.database(login_database);
+    if context.database.is_some() {
+        prepare_login_database(login_database)?;
     }
-    prepare_login_database(login_database)?;
-    context.database = Some(login_database);
-    require_selected_login(program, selector, &context, deadline).await?;
-    Ok(SessionStore::Login)
+    let output = read_auth_list(program, &context, deadline).await?;
+    let entries: Vec<ListEntry> = serde_json::from_slice(&output).map_err(|_| unreadable())?;
+    match selected_integration(&entries, selector)?.map(|entry| entry.connections.as_slice()) {
+        Some([connection]) if fresh_environment => match connection.name.as_deref() {
+            Some(name) if connection.kind == "env" && is_passed_env(name, pass_env) => Ok(store),
+            _ => Err(environment_required()),
+        },
+        Some([connection])
+            if store == SessionStore::Isolated || connection.kind == "credential" =>
+        {
+            Ok(store)
+        }
+        None | Some([] | [_]) if fresh_environment => Err(environment_required()),
+        None | Some([] | [_]) => Err(login_required(store)),
+        _ => Err(ambiguous()),
+    }
 }
 
-async fn require_selected_login(
+async fn read_auth_list(
     program: &OsStr,
-    selector: &IntegrationSelector,
     context: &ReaderContext<'_>,
     deadline: Instant,
-) -> Result<()> {
+) -> Result<Vec<u8>> {
     let _timing = super::startup::Step::new("auth_list");
     let mut command = context.command(program);
     for (name, _) in context.environment {
@@ -154,7 +175,7 @@ async fn require_selected_login(
         }
     }
     command.args(crate::capabilities::AUTH_LIST_ARGS);
-    let output = run_bounded(
+    run_bounded(
         command,
         MAX_LIST_BYTES,
         deadline,
@@ -165,30 +186,54 @@ async fn require_selected_login(
             status: "OpenCode auth list metadata was unreadable",
         },
     )
-    .await?;
-    let entries: Vec<ListEntry> = serde_json::from_slice(&output).map_err(|_| {
-        Error::new(
-            ErrorCode::NativeReadback,
-            "OpenCode auth list metadata was unreadable",
-        )
-    })?;
+    .await
+}
+
+fn selected_integration<'a>(
+    entries: &'a [ListEntry],
+    selector: &IntegrationSelector,
+) -> Result<Option<&'a ListEntry>> {
     let mut matches = entries
         .iter()
         .filter(|entry| entry.id == selector.0 || entry.name == selector.0);
-    match (matches.next(), matches.next()) {
-        (Some(entry), None) if entry.connections.len() == 1 => Ok(()),
-        (None, None) => Err(login_required()),
-        (Some(entry), None) if entry.connections.is_empty() => Err(login_required()),
-        _ => Err(Error::new(
-            ErrorCode::ProfileError,
-            "OpenCode selected integration is ambiguous. Configure one connection for the selected integration in this launch profile",
-        )),
+    let first = matches.next();
+    if matches.next().is_some() {
+        return Err(ambiguous());
     }
+    Ok(first)
 }
 
-fn login_required() -> Error {
+fn unreadable() -> Error {
+    Error::new(
+        ErrorCode::NativeReadback,
+        "OpenCode auth list metadata was unreadable",
+    )
+}
+
+fn ambiguous() -> Error {
+    Error::new(
+        ErrorCode::ProfileError,
+        "OpenCode selected integration is ambiguous. Configure one connection for the selected integration in this launch profile",
+    )
+}
+
+fn environment_required() -> Error {
     Error::new(
         ErrorCode::AuthRequired,
-        "OpenCode selected integration has no connection. Sign in with `swarm auth login opencode` for this daemon, or configure the provider credential environment reference in the launch profile",
+        "OpenCode selected integration requires its approved provider environment credential. Set the configured variable in the daemon environment and retry",
+    )
+}
+
+fn login_required(store: SessionStore) -> Error {
+    Error::new(
+        ErrorCode::AuthRequired,
+        match store {
+            SessionStore::Login => {
+                "OpenCode selected integration has no saved connection. Sign in with `swarm auth login opencode` for this daemon and retry"
+            }
+            SessionStore::Isolated => {
+                "OpenCode selected integration has no connection in the retained store. Restore the original profile's provider credential and retry"
+            }
+        },
     )
 }

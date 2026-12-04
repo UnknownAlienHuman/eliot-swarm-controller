@@ -28,13 +28,15 @@ exact catalogue or launch database and environment. `swarm auth login opencode`
 opens a standalone login for the selected daemon. OpenCode saves that login in
 `native-login/opencode/opencode.db` under the daemon data directory. Native-login
 launches use that database with separate config, processes and exact session
-bindings. The adapter uses foreground `serve`. A fresh launch checks approved
-`pass_env` credentials in its isolated store before trying the native login.
-A retained session uses its original database. A missing connection before
-`serve` holds the Task for Owner sign-in and explicit resume once process exit
-is proven. An ambiguous selected integration refuses readiness. The Console
-uses the native auth-list metadata, and typed local-provider launches use
-their own approved environment reference.
+bindings. The adapter uses foreground `serve`. A fresh launch with a nonempty
+frozen `pass_env` requires an environment connection for the selected integration
+and an approved name in its isolated store. A fresh native-login profile omits
+`pass_env` and requires a saved connection in the login database. A retained
+session uses its original database. A missing connection
+before `serve` holds the Task for credential recovery and explicit resume once
+process exit is proven. An ambiguous selected integration refuses readiness.
+The Console uses the native auth-list metadata, and typed local-provider
+launches use their own approved environment reference.
 
 Task turn steering, in-place Task revision and credential rotation, per-send
 effort overrides and interactive Task-native approval and form handling are

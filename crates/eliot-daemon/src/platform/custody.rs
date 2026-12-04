@@ -240,6 +240,14 @@ impl AgentCustodies {
                     }
                     Ok(false) => {}
                     Err(error) => {
+                        // A closed owned query handle means the owning Job was
+                        // dropped (terminate-then-close in Job::drop); its
+                        // kill-on-close members are dead, so a live peer cannot
+                        // be a member. Skip that agent instead of vetoing Owner
+                        // verification while other agents still drain.
+                        if error.failure_where.as_deref() == Some("owner.peer.job_closed") {
+                            continue;
+                        }
                         unknown.get_or_insert(error);
                     }
                 }

@@ -3,6 +3,12 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
+/// Major version of the authenticated local daemon RPC contract.
+pub const DAEMON_RPC_PROTOCOL: u64 = 1;
+/// The unversioned envelope and endpoint record predate protocol negotiation.
+pub const LEGACY_DAEMON_RPC_PROTOCOL: u64 = 1;
+pub const DAEMON_RPC_PROTOCOL_FIELD: &str = "_rpc_protocol";
+
 fn empty_object() -> Value {
     Value::Object(Map::new())
 }
