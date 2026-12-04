@@ -1818,6 +1818,7 @@ mod runtime {
                 .as_deref()
                 .map(decode_runtime_json)
                 .transpose()?,
+            recovery_exit: reason.recovery_exit,
             revision_boundary_deadline_ms: running_revision_created_at
                 .map(|created_at| created_at.saturating_add(REVISION_BOUNDARY_WAIT_MS)),
         }))
@@ -3392,6 +3393,55 @@ mod runtime {
         })
         }
 
+        /// Retain the process and source readback before capturing Workspace WIP.
+        /// The readback stays open until the normal stop transaction settles it.
+        pub fn record_task_start_recovery_exit(
+            &mut self,
+            start: &CommandScope,
+            readback: &CommandScope,
+            proof: &TaskStopProof,
+        ) -> Result<()> {
+            let TaskStopProof::ProcessExited { identity, .. } = proof else {
+                return Err(Error::new(
+                    ErrorCode::ProcessCustodyUnproven,
+                    "Task recovery requires a recorded process exit",
+                ));
+            };
+            validate_process_identity(identity)?;
+            self.task_write(|tx| {
+                require_start_receipt_state(tx, start, &["sending", "unknown", "applied"])?;
+                let probe = load_task_runtime_intent_on(tx, readback)?.ok_or_else(|| {
+                    Error::new(ErrorCode::NotFound, "Task recovery readback was not found")
+                })?;
+                if readback.execution_scope() != start.execution_scope()
+                    || readback.rev != start.rev
+                    || probe.intent_kind != TaskIntentKind::Readback
+                    || !matches!(
+                        probe.dispatch_state,
+                        TaskDispatchState::Sending | TaskDispatchState::Unknown
+                    )
+                    || probe.process_identity.as_ref() != Some(identity)
+                    || wip_start_on(tx, start)?.0 != *start
+                {
+                    return Err(Error::new(
+                        ErrorCode::ScopeMismatch,
+                        "Task exit evidence does not match its retained Runtime readback",
+                    ));
+                }
+                require_task_terminal_turn(tx, start, None, [])?;
+                let mut reason = TaskIntentReason::read(db!(tx.query_row(
+                    "SELECT reason FROM task_runtime_intents WHERE op_id=?1",
+                    [&readback.op_id],
+                    |row| row.get(0),
+                )))?;
+                if reason.recovery_exit.is_none() {
+                    reason.recovery_exit = Some(proof.clone());
+                    write_task_intent_reason_tx(tx, &readback.op_id, &reason)?;
+                }
+                Ok(())
+            })
+        }
+
         /// Settle the existing readback intent against the live Runtime.
         /// The host verifies the attachment before passing its original
         /// start, exact process birth and retained native session.
@@ -4914,6 +4964,8 @@ pub struct TaskRuntimeIntent {
     pub continuation: Option<String>,
     pub recovery_deferred: bool,
     pub recovery_start: Option<CommandScope>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery_exit: Option<TaskStopProof>,
     pub revision_boundary_deadline_ms: Option<i64>,
     pub changed_at_ms: i64,
 }
@@ -5030,6 +5082,8 @@ pub(super) struct TaskOwnerWaitRow {
 struct TaskIntentReason {
     reason: Option<String>,
     wait: Option<TaskIntentWait>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    recovery_exit: Option<TaskStopProof>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     corrections: Vec<corrections::CorrectionDelivery>,
 }

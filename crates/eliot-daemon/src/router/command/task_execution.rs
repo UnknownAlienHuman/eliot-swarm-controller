@@ -697,46 +697,64 @@ impl Router {
                 store.plan_task_start_readback(&intent.scope, &operation_id(), now_ms())?
             };
             readback_scope = Some(readback.scope.clone());
-            #[cfg(any(windows, target_os = "linux"))]
-            if adopt {
+            if let Some(proof) = &readback.recovery_exit {
+                Some(proof.clone())
+            } else {
+                #[cfg(any(windows, target_os = "linux"))]
+                if adopt {
+                    match self
+                        .inner
+                        .plugin_host
+                        .adopt_task_runtime(intent, &readback.scope)
+                        .await
+                    {
+                        Ok(Some(events)) => {
+                            self.publish_locked(&events);
+                            return Ok(());
+                        }
+                        Ok(None) => {}
+                        Err(error) => readback_error = Some(error),
+                    }
+                }
                 match self
                     .inner
                     .plugin_host
-                    .adopt_task_runtime(intent, &readback.scope)
+                    .recover_task_custody(&readback, &intent.scope)
                     .await
                 {
-                    Ok(Some(events)) => {
-                        self.publish_locked(&events);
-                        return Ok(());
-                    }
-                    Ok(None) => {}
-                    Err(error) => readback_error = Some(error),
-                }
-            }
-            match self
-                .inner
-                .plugin_host
-                .recover_task_custody(&readback, &intent.scope)
-                .await
-            {
-                Ok(receipt)
-                    if receipt.scope == readback.scope
-                        && receipt.state == TaskRuntimeState::Stopped =>
-                {
-                    receipt
-                        .process
-                        .map(|identity| TaskStopProof::ProcessExited {
+                    Ok(receipt)
+                        if receipt.scope == readback.scope
+                            && receipt.state == TaskRuntimeState::Stopped =>
+                    {
+                        let identity = receipt.process.ok_or_else(|| {
+                            Error::new(
+                                ErrorCode::SourceIntegrity,
+                                "Task recovery receipt omitted its process identity",
+                            )
+                        })?;
+                        let proof = TaskStopProof::ProcessExited {
                             identity,
                             exit_code: receipt.exit_code,
                             observed_at_ms: now_ms(),
-                        })
-                }
-                Ok(_) => None,
-                Err(error) => {
-                    if readback_error.is_none() {
-                        readback_error = Some(error);
+                        };
+                        self.inner
+                            .store
+                            .lock()
+                            .await
+                            .record_task_start_recovery_exit(
+                                &intent.scope,
+                                &readback.scope,
+                                &proof,
+                            )?;
+                        Some(proof)
                     }
-                    None
+                    Ok(_) => None,
+                    Err(error) => {
+                        if readback_error.is_none() {
+                            readback_error = Some(error);
+                        }
+                        None
+                    }
                 }
             }
         } else {
