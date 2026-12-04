@@ -259,6 +259,19 @@ impl Store {
                 _ => TaskTurnControlState::Unknown,
             };
         }
+        if admission.interrupt
+            && receipt.state == TaskTurnControlState::Unknown
+            && matches!(
+                receipt.terminal_outcome,
+                Some(TurnOutcome::Success | TurnOutcome::Failure)
+            )
+        {
+            // The turn ran to a natural terminal, so the interrupt provably
+            // did not take effect: settle Refused instead of stranding
+            // Unknown forever. An interrupted or unterminated turn stays
+            // Unknown, since the effect remains uncertain.
+            receipt.state = TaskTurnControlState::Refused;
+        }
         Ok(receipt)
     }
 }

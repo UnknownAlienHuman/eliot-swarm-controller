@@ -2935,7 +2935,8 @@ impl MusePlugin {
                     "Muse Task Stop has no exact native session",
                 )
             })?;
-            let offered = json!({"native_ref": session_id, "turn_id": turn});
+            // Shared runtime journal schema ({threadId, turnId}); see task.rs.
+            let offered = json!({"threadId": session_id, "turnId": turn});
             let events = session.events.clone();
             if source
                 .journal
