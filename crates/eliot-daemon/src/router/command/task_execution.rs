@@ -1631,11 +1631,11 @@ impl Router {
             Ok(turn_id) => turn_id,
             Err(error) if eliot_core::api::harness::is_codex_account_fence(&error) => return Ok(()),
             Err(error) => {
-                self.inner
-                    .store
-                    .lock()
-                    .await
-                    .mark_task_turn_unknown(scope, now_ms())?;
+                self.inner.store.lock().await.mark_task_turn_unknown(
+                    scope,
+                    &turn_op_id,
+                    now_ms(),
+                )?;
                 crate::logging::record(
                     &self.secret_policy_snapshot(),
                     "task.revision_turn_unconfirmed",

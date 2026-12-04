@@ -1053,25 +1053,32 @@ pub(super) fn require_task_source_scope_on(
     runtime: &CommandScope,
     batch: &CommandScope,
 ) -> Result<()> {
-    if batch == runtime {
-        return Ok(());
-    }
-    let issue_matches: bool = db!(conn.query_row(
-        "SELECT EXISTS(
-             SELECT 1 FROM task_runtime_intents
-             WHERE op_id=?1 AND kind='revision_changed' AND state='applied'
-               AND source_runtime_id=?2 AND scope_json=?3
-         )",
-        params![batch.op_id, runtime.op_id, encode_json(batch)?],
-        |row| row.get(0),
-    ));
-    if !issue_matches {
+    if !task_source_scope_is_bound_on(conn, runtime, batch)? {
         return Err(Error::new(
             ErrorCode::SourceIntegrity,
             "Task native facts are not bound to a recorded start or revision intent",
         ));
     }
     Ok(())
+}
+
+fn task_source_scope_is_bound_on(
+    conn: &Connection,
+    runtime: &CommandScope,
+    scope: &CommandScope,
+) -> Result<bool> {
+    if scope == runtime {
+        return Ok(true);
+    }
+    Ok(db!(conn.query_row(
+        "SELECT EXISTS(
+             SELECT 1 FROM task_runtime_intents
+             WHERE op_id=?1 AND kind='revision_changed' AND state='applied'
+               AND source_runtime_id=?2 AND scope_json=?3
+         )",
+        params![scope.op_id, runtime.op_id, encode_json(scope)?],
+        |row| row.get(0),
+    )))
 }
 
 /// Identify the last admitted native turn using the retained Runtime identity.
@@ -2582,14 +2589,21 @@ pub(super) mod runtime {
             })
         }
 
-        pub fn mark_task_turn_unknown(&mut self, scope: &CommandScope, now: i64) -> Result<bool> {
+        pub fn mark_task_turn_unknown(
+            &mut self,
+            scope: &CommandScope,
+            turn_op_id: &str,
+            now: i64,
+        ) -> Result<bool> {
             scope.validate()?;
+            require_nonempty(turn_op_id, "Task turn operation ID")?;
             self.task_write(|tx| {
                 let changed = tx
                     .execute(
                         "UPDATE task_attempt_custody SET turn_start_state='unknown',updated_at=?4
-                     WHERE task_id=?1 AND gen=?2 AND attempt_id=?3 AND turn_start_state='sending'",
-                        params![scope.task, scope.r#gen, scope.attempt_id, now],
+                     WHERE task_id=?1 AND gen=?2 AND attempt_id=?3 AND turn_start_state='sending'
+                       AND turn_start_op_id=?5",
+                        params![scope.task, scope.r#gen, scope.attempt_id, now, turn_op_id],
                     )
                     .map_err(sql_error!())?;
                 Ok(changed == 1)
@@ -6939,6 +6953,14 @@ impl Store {
     pub fn task_source_runtime(&self, scope: &CommandScope) -> Result<Option<CommandScope>> {
         self.ensure_committed_reads()?;
         task_source_runtime_on(&self.connection, scope)
+    }
+
+    /// A frozen input uses the open start or a revision acknowledged by that same Runtime.
+    pub fn task_input_uses_current_source(&self, scope: &CommandScope) -> Result<bool> {
+        let Some(runtime) = self.task_source_runtime(scope)? else {
+            return Ok(false);
+        };
+        task_source_scope_is_bound_on(&self.connection, &runtime, scope)
     }
 
     pub fn prove_task_stop_turn<'a>(

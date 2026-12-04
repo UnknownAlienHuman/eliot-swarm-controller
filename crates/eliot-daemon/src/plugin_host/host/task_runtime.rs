@@ -163,7 +163,7 @@ fn current_task_input_context(
                 TaskDispatchState::Sending | TaskDispatchState::Applied
             ) | (TaskIntentKind::RevisionChanged, TaskDispatchState::Applied)
         )
-        || store.task_source_runtime(&intent.scope)?.is_none()
+        || !store.task_input_uses_current_source(&intent.scope)?
     {
         return Err(unauthorized());
     }
@@ -1122,9 +1122,7 @@ impl PluginHost {
 
         let send = {
             let mut store = self.state.store.lock().await;
-            let text = if request.resume_session.is_some()
-                && (!request.external_adoption || intent.retained_resume)
-            {
+            let text = if request.resume_session.is_some() {
                 self.prepare_task_input_context(&store, &request.scope, &request.initial_input)
             } else if intent.attempt.role == AttemptRole::Executor {
                 store
@@ -1181,12 +1179,11 @@ impl PluginHost {
                     // the Store already owns the replacement revision.
                     return Ok(());
                 }
-                let _ = self
-                    .state
-                    .store
-                    .lock()
-                    .await
-                    .mark_task_turn_unknown(&request.scope, now_ms());
+                let _ = self.state.store.lock().await.mark_task_turn_unknown(
+                    &request.scope,
+                    &request.initial_turn_op_id,
+                    now_ms(),
+                );
                 return Err(error.with_code(ErrorCode::Unknown));
             }
         };
