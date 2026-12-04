@@ -2581,7 +2581,7 @@ pub(super) fn task_owner_wait_on(
         if let Some(plan_id) = split {
             let mut wait = task_owner_wait("analysis_split_draining");
             wait.next_step = format!(
-                "Swarm will verify Runtime drain and final accounting before applying approved child plan {plan_id}."
+                "Swarm will verify Runtime drain and the terminal receipts before applying approved child plan {plan_id}."
             );
             return Ok(wait);
         }
@@ -2737,6 +2737,17 @@ pub(super) fn replay<T: serde::de::DeserializeOwned>(
     method: &str,
     digest: &[u8],
 ) -> Result<Option<T>> {
+    replay_with(conn, id, principal, method, digest, serde_json::from_value)
+}
+
+pub(super) fn replay_with<T>(
+    conn: &Connection,
+    id: &str,
+    principal: &str,
+    method: &str,
+    digest: &[u8],
+    decode_response: impl FnOnce(Value) -> std::result::Result<T, serde_json::Error>,
+) -> Result<Option<T>> {
     let binding: Option<(String, String, Vec<u8>, String)> = conn
         .query_row(
             "SELECT principal,method,digest,receipt FROM task_admissions WHERE id=?1",
@@ -2763,7 +2774,7 @@ pub(super) fn replay<T: serde::de::DeserializeOwned>(
     } else {
         value
     };
-    Ok(Some(serde_json::from_value(value).map_err(|_| {
+    Ok(Some(decode_response(value).map_err(|_| {
         Error::new(
             ErrorCode::SourceIntegrity,
             "Task admission receipt is invalid",

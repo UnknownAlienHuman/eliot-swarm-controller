@@ -34,12 +34,14 @@ impl Router {
     ) -> Result<RpcReply<TaskMutationResponse>> {
         let request = params.decode()?;
         let policy = self.secret_policy_snapshot();
-        let mut store = self.inner.store.lock().await;
+        let mut store = self.inner.store.lock_owner_gate().await?;
         super::owner_inbox::check_binding(&store)?;
         self.flush_task_controls(&mut store)?;
-        let change =
-            store.decide_task_gate(&principal_name(principal), &request, &policy, now_ms())?;
+        let change = crate::rpc_latency::measure_admission(|| {
+            store.decide_task_gate(&principal_name(principal), &request, &policy, now_ms())
+        })?;
         self.flush_task_controls(&mut store)?;
+        crate::rpc_latency::record_owner_ack();
         self.publish_locked(&change.events);
         self.signal_launch_arbitration();
         task_reply(change.value)
