@@ -27,6 +27,8 @@ const CLEANUP_ABSENCE_OBSERVATION_BUDGET: Duration = Duration::from_secs(25);
 const CLEANUP_PLAN_MAX_PREFLIGHT: Duration = Duration::from_secs(15);
 const PREFLIGHT_UNMEASURED: &str = "preflight_unmeasured";
 const MAX_REPORTED_CLEANUP_OBSERVATIONS: usize = 4096;
+const TRANSIENT_SCRATCH_RETRIES: u32 = 1;
+const TRANSIENT_SCRATCH_RETRY_DELAY: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Copy)]
 enum CleanupApplyMode<'a> {
@@ -2537,15 +2539,29 @@ impl Router {
             }
             #[cfg(windows)]
             let observation = TerminalScratchRefusal::observe(&self.inner.data_root, &workspace);
-            // One bounded Git preflight per scheduler tick. The cursor advances
-            // even when custody is uncertain, so an older paused workspace
-            // cannot starve later terminal worktrees.
-            match self
-                .inner
-                .workspaces
-                .reclaim_terminal_scratch(&workspace)
-                .await
-            {
+            // One bounded Git preflight per scheduler tick, plus one retry for
+            // transient preflight failures. A slow scan writes nothing, so a
+            // retried worktree may already be healthy; the cursor advances even
+            // when custody is uncertain, so an older paused workspace cannot
+            // starve later terminal worktrees.
+            let mut attempts = 0;
+            let outcome = loop {
+                attempts += 1;
+                let outcome = self
+                    .inner
+                    .workspaces
+                    .reclaim_terminal_scratch(&workspace)
+                    .await;
+                let retry = attempts <= TRANSIENT_SCRATCH_RETRIES
+                    && outcome
+                        .as_ref()
+                        .is_err_and(|error| error.code == ErrorCode::Unavailable);
+                if !retry {
+                    break outcome;
+                }
+                tokio::time::sleep_until(Instant::now() + TRANSIENT_SCRATCH_RETRY_DELAY).await;
+            };
+            match outcome {
                 Ok(Some(_)) => {
                     let mut state = self.inner.automatic_cleanup.lock_recover();
                     state.terminal_scratch_done.insert(key);
@@ -2558,12 +2574,17 @@ impl Router {
                 }
                 Ok(None) => {}
                 Err(error) => {
+                    // Transient preflight failures stay out of the refusal map
+                    // even after the retry: only proven persistent refusals earn
+                    // change-based suppression.
                     #[cfg(windows)]
-                    self.inner
-                        .automatic_cleanup
-                        .lock_recover()
-                        .terminal_scratch_refusals
-                        .insert(key, observation);
+                    if error.code != ErrorCode::Unavailable {
+                        self.inner
+                            .automatic_cleanup
+                            .lock_recover()
+                            .terminal_scratch_refusals
+                            .insert(key, observation);
+                    }
                     crate::logging::record(
                         &self.secret_policy_snapshot(),
                         "daemon.terminal_workspace_scratch_cleanup_failed",
