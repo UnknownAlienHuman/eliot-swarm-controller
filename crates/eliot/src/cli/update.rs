@@ -104,13 +104,16 @@ fn print_update_value(value: &Value, json_output: bool) {
             if let Some(evidence) = value["startup_health"]["evidence"].as_array() {
                 for row in evidence {
                     outln!(
-                        "  {} · {} · {}{}",
+                        "  {} · {} · {}{}{}",
                         row["subject"]["agent"].as_str().unwrap_or("?"),
                         row["subject"]["harness"].as_str().unwrap_or("?"),
                         row["state"].as_str().unwrap_or("unknown"),
                         row["code"]
                             .as_str()
                             .map_or(String::new(), |code| format!(" ({code})")),
+                        row["message"]
+                            .as_str()
+                            .map_or(String::new(), |message| format!(": {message}")),
                     );
                 }
             }
