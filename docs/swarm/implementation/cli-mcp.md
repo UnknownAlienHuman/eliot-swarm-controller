@@ -200,7 +200,7 @@ Stop отличается от cancel: held(blocked:owner_stop) сохраняе
 | Метод | Допуск и аргументы | Результат |
 | --- | --- | --- |
 | task.create | owner, либо допустимый project trigger; устойчивый id, полная definition. `definition.mode` — `direct` по умолчанию или `aggregate`; aggregate имеет `kind=report` и создаётся в `held(children)` с `plan_ready=false` | Созданная Task с rev и budget_root_id; повтор id возвращает тот же результат |
-| task.done | Current authenticated Attempt. `{id, text?}`. CLI `swarm task done`. | Records the scoped completion submission and returns its Event sequence. Result verification belongs to Stage 3 item 6. |
+| task.done | Current authenticated executor Attempt. `{id, text?}`. CLI `swarm task done`. | Records the scoped completion submission and returns its Event sequence. Reviewer and analyst Attempts use `task.verdict`. Manager Attempts use `task.plan`. Other roles receive `not_allowed` before a new completion receipt is recorded. Result verification belongs to Stage 3 item 6. |
 | task.note | Current authenticated Attempt. `{id, text}`. CLI `swarm task note`. | Records the scoped note submission and returns its Event sequence. |
 | task.blocked | Current authenticated Attempt. `{id, text}`. CLI `swarm task blocked`. | Records the scoped blocker submission and returns its Event sequence. The controller interprets blocker types in a later slice. |
 | task.manager.start | Явное назначение; по умолчанию менеджера цели назначает controller. Owner либо текущий ProjectAssignment manager для проекта; `{id, task_id, expected_rev}`. Только второй вариант требует действующую project lease | Один bounded manager Attempt на том же goal budget; сохраняет источник полномочия, не создаёт analyst split или отдельный child Task |

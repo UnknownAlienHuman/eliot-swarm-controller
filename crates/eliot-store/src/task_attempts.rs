@@ -7020,6 +7020,24 @@ impl Store {
                 });
             }
             if kind == TaskFactKind::Done {
+                let role: AttemptRole = db!(tx.query_row(
+                    "SELECT role FROM task_attempts WHERE attempt_id=?1",
+                    [&scope.attempt_id],
+                    |row| read_task_enum(row, 0),
+                ));
+                let refusal = match role {
+                    AttemptRole::Executor => None,
+                    AttemptRole::Reviewer | AttemptRole::Analyst => Some(
+                        "Only the executor can submit task.done. Submit the verdict with task.verdict.",
+                    ),
+                    AttemptRole::Manager => Some(
+                        "Only the executor can submit task.done. Submit the plan with task.plan.",
+                    ),
+                };
+                if let Some(message) = refusal {
+                    return Err(Error::new(ErrorCode::NotAllowed, message)
+                        .with_where("store.task.done.role"));
+                }
                 let task = task_summary(tx, &scope.task)?;
                 if request.no_change && task.kind != core::api::TaskKind::Change {
                     return Err(Error::invalid_field("no_change", "a change Task"));
