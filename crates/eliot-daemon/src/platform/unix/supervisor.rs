@@ -5,7 +5,9 @@
     reason = "Signals are restricted to the supervisor's own child."
 )]
 
-use super::super::data_dir::{DaemonRestartBudget, RestartManager, record_restart_failure};
+use super::super::data_dir::{
+    DaemonRestartBudget, RestartManager, record_restart_failure, restart_failures,
+};
 use super::super::runtime_protocol::{Bootstrap, read_record, write_record};
 use eliot_client::data_dir::{DaemonInfo, OWNER_STOP_FILE, read_existing_owner_token};
 use eliot_core::{Error, ErrorCode, ProcessIdentity, Result, task_revision_digest};
@@ -671,7 +673,15 @@ fn verify_candidate(update: &ContainerUpdate) -> Result<()> {
 
 fn daemon_restart_exhausted(root: &Path) -> Result<()> {
     let manager = RestartManager::ContainerSupervisor;
-    record_restart_failure(root, ulid::Ulid::generate(), manager)?;
+    // Retain one unresolved exhaustion identity across automatic restarts:
+    // a persistent failure must not mint a new marker per container cycle.
+    // Only a recovered daemon run imports (and clears) the record.
+    let retained = restart_failures(root)
+        .map(|records| records.iter().any(|record| record.manager == manager))
+        .unwrap_or(false);
+    if !retained {
+        record_restart_failure(root, ulid::Ulid::generate(), manager)?;
+    }
     Err(Error::new(ErrorCode::Internal, manager.reason()))
 }
 
