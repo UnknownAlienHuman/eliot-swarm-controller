@@ -93,11 +93,11 @@ pub(super) fn activity(
             params![child, generation],
             |row| row.get::<_, bool>(0),
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     let has_open_turn = connection
         .query_row(OPEN_TURN_SQL, params![child, generation], |_| Ok(()))
         .optional()
-        .map_err(sql_error)?
+        .map_err(sql_error!())?
         .is_some();
     let last_progress_at = native_progress(connection, child, generation)?;
     let terminal = if stopped || has_open_turn {
@@ -108,7 +108,7 @@ pub(super) fn activity(
                 row.get(0)
             })
             .optional()
-            .map_err(sql_error)?
+            .map_err(sql_error!())?
     };
     activity_from_facts(
         connection,
@@ -141,7 +141,7 @@ pub(super) fn activity_from_facts(
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
             )
             .optional()
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let healthy = source_healthy(connection, child, generation)?
             && match binding {
                 Some((producer, producer_generation, parent, parent_generation)) => {
@@ -191,7 +191,7 @@ pub(super) fn archive_blocker(connection: &Connection, agent: &Agent) -> Result<
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         if let Some((producer, generation)) = producer {
             message.push_str(&format!(
                 ". To end the observation, run swarm stop {} --generation {generation}",
@@ -216,7 +216,7 @@ fn source_healthy(connection: &Connection, agent: i64, generation: i64) -> Resul
             params![agent, generation],
             |row| row.get(0),
         )
-        .map_err(sql_error)
+        .map_err(sql_error!())
 }
 
 pub(super) fn native_progress(
@@ -226,10 +226,10 @@ pub(super) fn native_progress(
 ) -> Result<Option<i64>> {
     connection
         .prepare_cached(NATIVE_PROGRESS_SQL)
-        .map_err(sql_error)?
+        .map_err(sql_error!())?
         .query_row(params![agent, generation], |row| row.get(0))
         .optional()
-        .map_err(sql_error)
+        .map_err(sql_error!())
 }
 
 /// Latest native progress for each page key, in the input page's order.
@@ -243,12 +243,12 @@ pub(super) fn native_progress_for_page(
     let encoded = encode_json(&agents)?;
     let mut statement = connection
         .prepare_cached(NATIVE_PROGRESS_PAGE_SQL)
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     statement
         .query_map([encoded], |row| row.get(0))
-        .map_err(sql_error)?
+        .map_err(sql_error!())?
         .collect::<rusqlite::Result<_>>()
-        .map_err(sql_error)
+        .map_err(sql_error!())
 }
 
 impl Store {
@@ -261,7 +261,7 @@ impl Store {
         self.connection.query_row(
             "SELECT native_child_revision FROM agents WHERE id = ?1 AND generation = ?2 AND observe_only = 0",
             params![parse_agent_id(manager)?, generation], |row| row.get(0),
-        ).optional().map_err(sql_error)
+        ).optional().map_err(sql_error!())
     }
 
     /// Freeze the finite registration range before a multi-page capture.
@@ -273,7 +273,7 @@ impl Store {
         let end: Option<i64> = self.connection.query_row(
             "SELECT MAX(child) FROM native_child_registrations WHERE producer = ?1 AND producer_generation = ?2",
             params![parse_agent_id(manager)?, generation], |row| row.get(0),
-        ).map_err(sql_error)?;
+        ).map_err(sql_error!())?;
         Ok(end.map(format_agent_id))
     }
 
@@ -291,7 +291,7 @@ impl Store {
         let mut statement = self
             .connection
             .prepare(CHILDREN_ATTENTION_PAGE_SQL)
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let rows = statement
             .query_map(
                 params![
@@ -311,12 +311,13 @@ impl Store {
                     ))
                 },
             )
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let mut summary = NativeChildrenAttention::default();
         let mut count = 0;
         let mut last = None;
         for row in rows {
-            let (child, child_generation, origin, observe_only, ended) = row.map_err(sql_error)?;
+            let (child, child_generation, origin, observe_only, ended) =
+                row.map_err(sql_error!())?;
             count += 1;
             last = Some(format_agent_id(child));
             // A child that ended with its parent is finished work.
@@ -394,7 +395,7 @@ impl Store {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let producer_row = require_producer(&tx, producer, producer_generation)?;
         let parent = require_parent(&tx, &producer_row, &request)?;
         let families = native_child_families_for_harness(&parent.harness).ok_or_else(|| {
@@ -424,7 +425,7 @@ impl Store {
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         if let Some((retained_request, retained_ack)) = retained {
             if decode_child_registration(&retained_request)? != request {
                 return Err(Error::new(
@@ -471,7 +472,7 @@ impl Store {
                 |row| row.get(0),
             )
             .optional()
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         if let Some(retired) = existing {
             let error = Error::new(
                 ErrorCode::IdConflict,
@@ -498,7 +499,7 @@ impl Store {
                 |row| row.get(0),
             )
             .optional()
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let root_num = parse_agent_id(&parent.root)?;
         let depth = parent
             .depth
@@ -623,7 +624,7 @@ impl Store {
             let tx = self
                 .connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             let current = load_agent_by_num(&tx, producer_num)?.ok_or_else(|| {
                 Error::new(ErrorCode::NotFound, "native child producer was not found")
             })?;
@@ -649,14 +650,14 @@ impl Store {
                         "SELECT child, ack FROM native_child_registrations
                      WHERE producer = ?1 AND producer_generation = ?2 ORDER BY child",
                     )
-                    .map_err(sql_error)?;
+                    .map_err(sql_error!())?;
                 let rows = statement
                     .query_map(params![producer_num, producer_generation], |row| {
                         Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
                     })
-                    .map_err(sql_error)?;
+                    .map_err(sql_error!())?;
                 rows.collect::<rusqlite::Result<Vec<_>>>()
-                    .map_err(sql_error)?
+                    .map_err(sql_error!())?
             };
             let mut events = Vec::new();
             for (child_num, ack) in registrations {
@@ -686,24 +687,24 @@ impl Store {
         // private producer connections cannot publish into this daemon, even
         // if the native process family's exit has yet to be proven.
         let keys = {
-            let mut statement = tx.prepare("SELECT DISTINCT producer, producer_generation FROM native_child_registrations ORDER BY producer, producer_generation").map_err(sql_error)?;
+            let mut statement = tx.prepare("SELECT DISTINCT producer, producer_generation FROM native_child_registrations ORDER BY producer, producer_generation").map_err(sql_error!())?;
             let rows = statement
                 .query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)))
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             rows.collect::<rusqlite::Result<Vec<_>>>()
-                .map_err(sql_error)?
+                .map_err(sql_error!())?
         };
         for (producer_num, producer_generation) in keys {
             let producer = format_agent_id(producer_num);
             let registrations = {
-                let mut statement = tx.prepare("SELECT child, ack FROM native_child_registrations WHERE producer = ?1 AND producer_generation = ?2 ORDER BY child").map_err(sql_error)?;
+                let mut statement = tx.prepare("SELECT child, ack FROM native_child_registrations WHERE producer = ?1 AND producer_generation = ?2 ORDER BY child").map_err(sql_error!())?;
                 let rows = statement
                     .query_map(params![producer_num, producer_generation], |row| {
                         Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
                     })
-                    .map_err(sql_error)?;
+                    .map_err(sql_error!())?;
                 rows.collect::<rusqlite::Result<Vec<_>>>()
-                    .map_err(sql_error)?
+                    .map_err(sql_error!())?
             };
             for (child_num, ack) in registrations {
                 mark_one_native_child_unavailable_tx(
@@ -749,7 +750,7 @@ pub(crate) fn end_native_children_with_parent_tx(
                    AND (?1 IS NULL OR (r.producer = ?1 AND r.producer_generation = ?2))
                  ORDER BY r.child",
             )
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let rows = statement
             .query_map(params![producer_num, producer_generation], |row| {
                 Ok((
@@ -762,9 +763,9 @@ pub(crate) fn end_native_children_with_parent_tx(
                     row.get::<_, String>(6)?,
                 ))
             })
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         rows.collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(sql_error)?
+            .map_err(sql_error!())?
     };
     for (
         child,
@@ -803,12 +804,12 @@ pub(crate) fn end_native_children_with_parent_tx(
                     "SELECT turn_id FROM turns WHERE agent = ?1 AND generation = ?2
                      AND state = 'running' ORDER BY turn_id",
                 )
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             let rows = statement
                 .query_map(params![child, generation], |row| row.get::<_, String>(0))
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             rows.collect::<rusqlite::Result<Vec<_>>>()
-                .map_err(sql_error)?
+                .map_err(sql_error!())?
         };
         for turn_id in running {
             db!(tx.execute(
@@ -898,14 +899,14 @@ fn mark_one_native_child_unavailable_tx(
         events,
     )?;
     let running = {
-        let mut statement = tx.prepare("SELECT turn_id FROM turns WHERE agent = ?1 AND generation = ?2 AND state = 'running' ORDER BY turn_id").map_err(sql_error)?;
+        let mut statement = tx.prepare("SELECT turn_id FROM turns WHERE agent = ?1 AND generation = ?2 AND state = 'running' ORDER BY turn_id").map_err(sql_error!())?;
         let rows = statement
             .query_map(params![child_num, generation], |row| {
                 row.get::<_, String>(0)
             })
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         rows.collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(sql_error)?
+            .map_err(sql_error!())?
     };
     for turn_id in running {
         let changed = db!(tx.execute("UPDATE turns SET state = 'unknown' WHERE agent = ?1 AND generation = ?2 AND turn_id = ?3 AND state = 'running'", params![child_num, generation, turn_id]));
@@ -1106,7 +1107,7 @@ fn registration_for_child(
             |row| row.get(0),
         )
         .optional()
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     let request = request.ok_or_else(|| {
         Error::new(
             ErrorCode::NotAllowed,
@@ -1215,7 +1216,7 @@ pub(super) fn require_grant(
         .prepare(
             "SELECT family, source, mechanism FROM source_owners WHERE agent = ?1 AND generation = ?2",
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     let owners = owners
         .query_map(params![parse_agent_id(&child.id)?, generation], |row| {
             Ok((
@@ -1224,9 +1225,9 @@ pub(super) fn require_grant(
                 row.get::<_, String>(2)?,
             ))
         })
-        .map_err(sql_error)?
+        .map_err(sql_error!())?
         .collect::<rusqlite::Result<Vec<_>>>()
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     if owners.len() != expected_families.len()
         || owners.iter().any(|(family, owner, mechanism)| {
             !expected_families.contains(&family.as_str())

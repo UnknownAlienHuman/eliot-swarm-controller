@@ -122,7 +122,7 @@ pub(super) fn member_sql(alias: &str, root: u8, scope: u8, slf: u8) -> String {
 fn count(conn: &Connection, sql: &str, values: impl rusqlite::Params) -> Result<usize> {
     conn.query_row(sql, values, |row| row.get::<_, i64>(0))
         .map(|count| count as usize)
-        .map_err(sql_error)
+        .map_err(sql_error!())
 }
 
 fn read_fleet(conn: &Connection, limits: &ScopeLimits) -> Result<(FleetTotals, OverviewCoverage)> {
@@ -139,7 +139,7 @@ fn read_fleet(conn: &Connection, limits: &ScopeLimits) -> Result<(FleetTotals, O
             [],
             |row| row.get::<_, bool>(0),
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     let coverage = if outstanding_observation {
         OverviewCoverage::Partial
     } else {
@@ -195,9 +195,9 @@ pub(super) fn list_overview_projects(
                      OR EXISTS(SELECT 1 FROM project_assignments WHERE project = ?1)
                      OR EXISTS(SELECT 1 FROM agents WHERE project = ?1 AND project <> '')",
             )
-            .map_err(sql_error)?
+            .map_err(sql_error!())?
             .query_row([project], |row| row.get(0))
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         return Ok(exists.then(|| project.to_owned()).into_iter().collect());
     }
     // Merge one bounded window from each source. Seek past each distinct
@@ -219,14 +219,14 @@ pub(super) fn list_overview_projects(
              UNION SELECT project FROM execution_projects WHERE project IS NOT NULL
              ORDER BY project LIMIT ?2",
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     let rows = stmt
         .query_map(
             params![after.unwrap_or_default(), PROJECTS_PER_PAGE as i64 + 1],
             |row| row.get(0),
         )
-        .map_err(sql_error)?;
-    rows.collect::<rusqlite::Result<_>>().map_err(sql_error)
+        .map_err(sql_error!())?;
+    rows.collect::<rusqlite::Result<_>>().map_err(sql_error!())
 }
 
 /// The retained manager view for one project assignment, shared by the
@@ -263,7 +263,7 @@ pub(super) fn overview_manager_view(
                         |row| row.get::<_, String>(0),
                     )
                     .optional()
-                    .map_err(sql_error)?,
+                    .map_err(sql_error!())?,
                 None => None,
             };
             Ok::<_, Error>(OverviewManagerView {
@@ -379,7 +379,7 @@ fn project_dirty(
                  AND COALESCE(w.phase, '') <> 'removed' AND {}",
             member_sql("a", 2, 3, 4),
         ))
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     let rows = statement
         .query_map(params![project, root, scope, slf], |row| {
             Ok((
@@ -389,10 +389,10 @@ fn project_dirty(
                 row.get::<_, Option<bool>>(3)?,
             ))
         })
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     let mut workspaces = std::collections::HashMap::new();
     for row in rows {
-        let (workspace, seq, sampled_at, dirty) = row.map_err(sql_error)?;
+        let (workspace, seq, sampled_at, dirty) = row.map_err(sql_error!())?;
         let current = workspaces
             .entry(core::workspace_path_key(&workspace).into_owned())
             .or_insert((None, None, None));
@@ -465,7 +465,7 @@ fn list_team_workers(
          FROM agents a WHERE a.project = ?1 AND a.id > ?2 AND {WORKER} AND {member}
            AND NOT EXISTS (SELECT 1 FROM project_assignments p WHERE {ASSIGNED_MANAGER})
          ORDER BY a.id LIMIT ?6"
-    )).map_err(sql_error)?;
+    )).map_err(sql_error!())?;
     let rows = stmt
         .query_map(
             params![
@@ -488,10 +488,11 @@ fn list_team_workers(
                 ))
             },
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     let mut workers = Vec::new();
     for row in rows {
-        let (id, generation, state, harness, parent, root, active_turn) = row.map_err(sql_error)?;
+        let (id, generation, state, harness, parent, root, active_turn) =
+            row.map_err(sql_error!())?;
         workers.push(OverviewWorkerView {
             agent: format_agent_id(id),
             generation,
@@ -518,7 +519,7 @@ fn list_team_workspaces(
          FROM workspaces w JOIN agents a ON a.id = w.agent
          WHERE a.project = ?1 AND w.agent > ?2 AND w.phase <> 'removed' AND {member}
          ORDER BY w.agent LIMIT ?6"
-    )).map_err(sql_error)?;
+    )).map_err(sql_error!())?;
     let rows = stmt
         .query_map(
             params![
@@ -541,11 +542,11 @@ fn list_team_workspaces(
                 ))
             },
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     let mut workspaces = Vec::new();
     for row in rows {
         let (id, project, repo_path, branch, worktree_path, phase, updated_at) =
-            row.map_err(sql_error)?;
+            row.map_err(sql_error!())?;
         workspaces.push(core::api::ManagedWorkspaceView {
             agent: format_agent_id(id),
             project,
@@ -586,7 +587,7 @@ fn lifecycle(conn: &Connection, project: Option<&str>) -> Result<LifecycleTotals
         row.get::<_, i64>(2)? as usize, row.get::<_, i64>(3)? as usize,
         row.get::<_, i64>(4)? as usize, row.get::<_, i64>(5)? as usize,
         row.get::<_, i64>(6)? as usize,
-    ))).map_err(sql_error)?;
+    ))).map_err(sql_error!())?;
     let active = count(conn,
         "SELECT COUNT(*) FROM turns t JOIN agents a ON a.id = t.agent AND a.generation = t.generation
          WHERE t.state = 'running' AND a.observe_only = 0 AND (?1 IS NULL OR a.project = ?1)", [project])?;
@@ -618,7 +619,7 @@ fn list_live_by_harness(conn: &Connection) -> Result<Vec<HarnessCount>> {
             "SELECT harness, COUNT(*) FROM agents a WHERE a.observe_only = 0 AND {LIVE}
          GROUP BY harness ORDER BY harness"
         ))
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     let rows = stmt
         .query_map([], |row| {
             Ok(HarnessCount {
@@ -626,8 +627,8 @@ fn list_live_by_harness(conn: &Connection) -> Result<Vec<HarnessCount>> {
                 total: row.get::<_, i64>(1)? as usize,
             })
         })
-        .map_err(sql_error)?;
-    rows.collect::<rusqlite::Result<_>>().map_err(sql_error)
+        .map_err(sql_error!())?;
+    rows.collect::<rusqlite::Result<_>>().map_err(sql_error!())
 }
 
 fn count_native_children(conn: &Connection, project: Option<&str>) -> Result<usize> {
@@ -672,7 +673,7 @@ fn list_native_children(
          SELECT child, producer, producer_generation, project, state FROM matched
          WHERE occurrence = 1 ORDER BY child LIMIT ?6"
         ))
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     let rows = stmt
         .query_map(
             params![
@@ -693,10 +694,10 @@ fn list_native_children(
                 ))
             },
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     let mut views = Vec::new();
     for row in rows {
-        let (child, producer, producer_generation, project, state) = row.map_err(sql_error)?;
+        let (child, producer, producer_generation, project, state) = row.map_err(sql_error!())?;
         views.push(NativeChildView {
             child: format_agent_id(child),
             producer: format_agent_id(producer),

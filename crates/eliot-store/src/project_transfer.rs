@@ -30,7 +30,7 @@ fn intent(conn: &Connection, project: &str) -> Result<Option<Intent>> {
         },
     )
     .optional()
-    .map_err(sql_error)
+    .map_err(sql_error!())
 }
 
 /// The open transfer intent of a project, for the organization readback.
@@ -369,7 +369,7 @@ fn append_remote_blocker(tx: &Transaction<'_>, value: &mut ProjectTransferResult
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     if let Some((id, state)) = command {
         value.blockers.push(blocker(
             if state == "unknown" {
@@ -574,7 +574,7 @@ fn blockers(
             "SELECT request_id FROM pending_requests
          WHERE state='pending' AND agent IN (?1,?2) ORDER BY agent,generation,request_id LIMIT ?3",
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     read_blockers(&mut found, &mut approvals, managers, limit, |id| {
         blocker("pending_approval", Some(id))
     })?;
@@ -595,7 +595,7 @@ fn blockers(
              AND c.state IN ('accepted','queued')
              AND EXISTS (SELECT 1 FROM restart_deferred_sends d WHERE d.command_id=c.id AND d.sealed=1)
          ) ORDER BY c.created_at,c.id LIMIT ?5",
-    ).map_err(sql_error)?;
+    ).map_err(sql_error!())?;
     let rows = commands
         .query_map(
             params![
@@ -607,9 +607,9 @@ fn blockers(
             ],
             |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     for (i, row) in rows.enumerate() {
-        let (id, state) = row.map_err(sql_error)?;
+        let (id, state) = row.map_err(sql_error!())?;
         if i as i64 == limit {
             found.push(blocker("fanout_limit", None));
             break;
@@ -625,7 +625,7 @@ fn blockers(
     let mut goals = tx.prepare(
         "SELECT CAST(round_key AS TEXT) FROM goal_markers WHERE agent IN (?1,?2) AND state IN ('running','unknown')
          ORDER BY round_key LIMIT ?3",
-    ).map_err(sql_error)?;
+    ).map_err(sql_error!())?;
     read_blockers(&mut found, &mut goals, managers, limit, |id| {
         blocker("goal_round_unresolved", Some(id))
     })?;
@@ -644,9 +644,9 @@ fn read_blockers(
 ) -> Result<()> {
     let rows = statement
         .query_map(params, |row| row.get::<_, String>(0))
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     for (i, row) in rows.enumerate() {
-        let subject = row.map_err(sql_error)?;
+        let subject = row.map_err(sql_error!())?;
         if i as i64 == limit {
             found.push(blocker("fanout_limit", None));
             break;
@@ -747,7 +747,7 @@ fn stage_launch(
             "SELECT id FROM agents WHERE project=?1 AND workspace IS ?2 AND profile=?3
            AND id<>?4 AND parent IS NULL AND state='idle' ORDER BY id LIMIT ?5",
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     let candidates = candidates
         .query_map(
             params![
@@ -759,11 +759,11 @@ fn stage_launch(
             ],
             |row| row.get::<_, i64>(0),
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     value.launch_command = transfer.launch.clone();
 
     for (i, candidate) in candidates.enumerate() {
-        let id = candidate.map_err(sql_error)?;
+        let id = candidate.map_err(sql_error!())?;
         if i as i64 == limits.max_selector_targets {
             value.blockers.push(blocker("fanout_limit", None));
             return Ok(());

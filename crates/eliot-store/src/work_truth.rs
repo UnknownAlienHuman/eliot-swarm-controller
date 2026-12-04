@@ -150,12 +150,12 @@ pub(super) fn require_no_checkpoint_restore(conn: &Connection, workspace: &str) 
 pub(super) fn checkpoint_restore_overlaps(conn: &Connection, workspace: &str) -> Result<bool> {
     let mut statement = conn
         .prepare("SELECT workspace FROM checkpoint_restore_intents")
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     let paths = statement
         .query_map([], |row| row.get::<_, String>(0))
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     for path in paths {
-        if workspace::workspace_paths_overlap(workspace, &path.map_err(sql_error)?) {
+        if workspace::workspace_paths_overlap(workspace, &path.map_err(sql_error!())?) {
             return Ok(true);
         }
     }
@@ -165,7 +165,7 @@ pub(super) fn checkpoint_restore_overlaps(conn: &Connection, workspace: &str) ->
 pub(super) fn require_restore_workspace_idle(tx: &Transaction<'_>, workspace: &str) -> Result<()> {
     let mut statement = tx
         .prepare("SELECT id, workspace, state FROM agents WHERE workspace IS NOT NULL")
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     let agents = statement
         .query_map([], |row| {
             Ok((
@@ -174,9 +174,9 @@ pub(super) fn require_restore_workspace_idle(tx: &Transaction<'_>, workspace: &s
                 row.get::<_, String>(2)?,
             ))
         })
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     for agent in agents {
-        let (id, path, state) = agent.map_err(sql_error)?;
+        let (id, path, state) = agent.map_err(sql_error!())?;
         if !workspace::workspace_paths_overlap(workspace, &path) {
             continue;
         }
@@ -253,7 +253,7 @@ fn checkpoint_restore_receipt(
 }
 
 fn require_restore_intent_update(changed: rusqlite::Result<usize>) -> Result<()> {
-    if changed.map_err(sql_error)? != 1 {
+    if changed.map_err(sql_error!())? != 1 {
         return Err(Error::new(
             ErrorCode::SourceIntegrity,
             "checkpoint restore intent changed",
@@ -272,7 +272,7 @@ fn settle_restore_receipt(
          WHERE id = ?2 AND method = ?3 AND principal = 'owner' AND result = 'null'",
         params![encode_json(outcome)?, id, CHECKPOINT_RESTORE],
     )
-    .map_err(sql_error)?;
+    .map_err(sql_error!())?;
     Ok(())
 }
 
@@ -304,7 +304,7 @@ fn git_checkpoint_basis_on(
             },
         )
         .optional()
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     Ok(basis.unwrap_or_default())
 }
 
@@ -375,7 +375,7 @@ fn inherit_work_task_binding_tx(
              updated_at = excluded.updated_at",
         params![from.0, from.1, to.0, to.1, now, original, successor],
     )
-    .map_err(sql_error)?;
+    .map_err(sql_error!())?;
     Ok(())
 }
 
@@ -402,7 +402,7 @@ pub(super) fn inherit_work_task_generation_tx(
              updated_at = excluded.updated_at",
         params![from.0, from.1, to.0, to.1, now],
     )
-    .map_err(sql_error)?;
+    .map_err(sql_error!())?;
     if from.0 == to.0 {
         tx.execute(
             "INSERT INTO git_work_tasks(agent, generation, task_command, task_ref, principal, updated_at)
@@ -415,7 +415,7 @@ pub(super) fn inherit_work_task_generation_tx(
                  updated_at = excluded.updated_at",
             params![from.0, from.1, to.0, to.1, now],
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     }
     tx.execute(
         "INSERT INTO git_checkpoints(agent, generation, state, task_ref, task_command, updated_at)
@@ -425,7 +425,7 @@ pub(super) fn inherit_work_task_generation_tx(
              task_command = excluded.task_command",
         params![from.0, from.1, to.0, to.1, now],
     )
-    .map_err(sql_error)?;
+    .map_err(sql_error!())?;
     Ok(())
 }
 
@@ -437,7 +437,7 @@ pub(super) fn require_no_checkpoint_intent_tx(tx: &Transaction<'_>, source: &Age
             params![parse_agent_id(&source.id)?, source.generation],
             |row| row.get(0),
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     if pending {
         return Err(Error::new(
             ErrorCode::Busy,
@@ -460,7 +460,7 @@ fn checkpoint_switch_gate(
             [agent],
             |row| row.get(0),
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     if retired {
         return Ok(Some(Skipped));
     }
@@ -478,7 +478,7 @@ fn checkpoint_switch_gate(
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     Ok(match switch {
         Some((_, true)) => Some(Deferred),
         Some((state, false))
@@ -516,7 +516,7 @@ impl Store {
             let tx = self
                 .connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             if let Some(outcome) = checkpoint_restore_receipt(&tx, &request.id, &digest)? {
                 return Ok(CheckpointRestoreAdmission::Replay(outcome));
             }
@@ -542,7 +542,7 @@ impl Store {
                     |row| row.get(0),
                 )
                 .optional()
-                .map_err(sql_error)?
+                .map_err(sql_error!())?
                 .ok_or_else(|| {
                     Error::new(
                         ErrorCode::NotFound,
@@ -571,7 +571,7 @@ impl Store {
                 "INSERT INTO checkpoint_restore_intents(id, workspace, common_dir) VALUES (?1, ?2, ?3)",
                 params![request.id, workspace, common_dir],
             )
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
             commit_transaction(tx, &self.write_faulted)?;
             Ok(CheckpointRestoreAdmission::Start { oid })
         })();
@@ -589,7 +589,7 @@ impl Store {
             let tx = self
                 .connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             let (armed, applying): (bool, bool) = tx
                 .query_row(
                     "SELECT writer_boot IS NOT NULL, applying
@@ -598,7 +598,7 @@ impl Store {
                     |row| Ok((row.get(0)?, row.get(1)?)),
                 )
                 .optional()
-                .map_err(sql_error)?
+                .map_err(sql_error!())?
                 .ok_or_else(|| {
                     Error::new(
                         ErrorCode::SourceIntegrity,
@@ -709,7 +709,7 @@ impl Store {
                     (SELECT namespace FROM custody_binding WHERE singleton = 1)
              FROM checkpoint_restore_intents r JOIN writes w ON w.id = r.id {filter}"
             ))
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         statement
             .query_map(bindings, |row| {
                 Ok((
@@ -720,9 +720,9 @@ impl Store {
                     row.get::<_, String>(4)?,
                 ))
             })
-            .map_err(sql_error)?
+            .map_err(sql_error!())?
             .map(|row| {
-                let (id, writer_boot, identity, captured, namespace) = row.map_err(sql_error)?;
+                let (id, writer_boot, identity, captured, namespace) = row.map_err(sql_error!())?;
                 Ok(CheckpointRestoreIntent {
                     writer_key: format!("{namespace}-{id}"),
                     writer_custody_bound: captured.as_deref() == Some(namespace.as_str()),
@@ -756,26 +756,26 @@ impl Store {
             let tx = self
                 .connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             if writer_closed {
                 tx.execute(
                     "UPDATE checkpoint_restore_intents SET writer_boot = NULL, writer_identity = NULL,
                         writer_namespace = NULL, custody_error = NULL
                      WHERE id = ?1 AND applying = 1 AND writer_boot IS NOT NULL",
                     [id],
-                ).map_err(sql_error)?;
+                ).map_err(sql_error!())?;
                 tx.execute(
                     "DELETE FROM checkpoint_restore_intents WHERE id = ?1 AND applying = 0",
                     [id],
                 )
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             } else {
                 tx.execute(
                     "UPDATE checkpoint_restore_intents SET custody_error = ?2
                             WHERE id = ?1 AND writer_boot IS NOT NULL AND custody_error IS NOT ?2",
                     params![id, custody_error],
                 )
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             }
             settle_restore_receipt(&tx, id, &Err(interrupted_restore()))?;
             commit_transaction(tx, &self.write_faulted)
@@ -814,7 +814,7 @@ impl Store {
             let tx = self
                 .connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             if let Some((principal, saved_method, saved_digest, saved)) =
                 write_binding(&tx, action_id)?
             {
@@ -853,7 +853,7 @@ impl Store {
                      )",
                     params![restore_id, CHECKPOINT_RESTORE],
                 )
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             if released != 1 {
                 return Err(Error::new(
                     ErrorCode::StaleItem,
@@ -873,7 +873,7 @@ impl Store {
                      WHERE id = ?1 AND principal = 'owner' AND method = ?3
                         AND json_type(result, '$.Err') = 'object'",
                     params![restore_id, encode_json(&writer)?, CHECKPOINT_RESTORE],
-                ).map_err(sql_error)?;
+                ).map_err(sql_error!())?;
                 if updated != 1 {
                     return Err(Error::new(
                         ErrorCode::SourceIntegrity,
@@ -914,7 +914,7 @@ impl Store {
             .query_row("SELECT seq FROM work_truth_cursor WHERE id=1", [], |row| {
                 row.get(0)
             })
-            .map_err(sql_error)
+            .map_err(sql_error!())
     }
 
     pub fn advance_work_truth_cursor(&mut self, seq: i64) -> Result<()> {
@@ -926,7 +926,7 @@ impl Store {
                 [seq],
             )
             .map(|_| ())
-            .map_err(sql_error);
+            .map_err(sql_error!());
         self.fault_on_persistence_error(&result);
         result
     }
@@ -963,7 +963,7 @@ impl Store {
             let tx = self
                 .connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             let retained: bool = tx
                 .query_row(
                     "SELECT EXISTS(SELECT 1 FROM events WHERE seq=?1 AND agent=?2
@@ -975,7 +975,7 @@ impl Store {
                     params![completion.seq, num, generation, turn],
                     |row| row.get(0),
                 )
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             let Some(current) = load_agent_by_num(&tx, num)? else {
                 return Ok(Vec::new());
             };
@@ -995,7 +995,7 @@ impl Store {
                                 OR json_extract(data,'$.completion_seq') > ?4))",
                 params![num, generation, GIT_CHECKPOINT, completion.seq],
                 |row| Ok((row.get(0)?, row.get(1)?)),
-            ).map_err(sql_error)?;
+            ).map_err(sql_error!())?;
             if already_recorded {
                 return Ok(Vec::new());
             }
@@ -1011,7 +1011,7 @@ impl Store {
                        trigger=excluded.trigger, turn_id=excluded.turn_id,
                        error=excluded.error, updated_at=excluded.updated_at",
                     params![num, generation, turn, failure.message.as_ref(), now],
-                ).map_err(sql_error)?;
+                ).map_err(sql_error!())?;
             }
             let event = insert_daemon_event(
                 &tx,
@@ -1047,7 +1047,7 @@ impl Store {
             let tx = self
                 .connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             let Some(row) = load_agent_by_num(&tx, agent)?.filter(|row| {
                 row.generation == intent.generation
                     && row.workspace.as_deref() == Some(intent.workspace.as_str())
@@ -1075,7 +1075,7 @@ impl Store {
                     encode_json(&intent.input)?,
                 ],
             )
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
             commit_transaction(tx, &self.write_faulted)?;
             Ok(Reserved)
         })();
@@ -1098,7 +1098,7 @@ impl Store {
                  WHERE agent = ?2 AND generation = ?3",
                     params![encode_json(input)?, parse_agent_id(agent)?, generation],
                 )
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             if changed != 1 {
                 return Err(Error::new(
                     ErrorCode::SourceIntegrity,
@@ -1119,7 +1119,7 @@ impl Store {
                 "SELECT common_dir, agent, generation, workspace, input
              FROM git_checkpoint_intents ORDER BY common_dir",
             )
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let rows = statement
             .query_map([], |row| {
                 Ok((
@@ -1130,9 +1130,9 @@ impl Store {
                     row.get::<_, String>(4)?,
                 ))
             })
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         rows.map(|row| {
-            let (common_dir, agent, generation, workspace, input) = row.map_err(sql_error)?;
+            let (common_dir, agent, generation, workspace, input) = row.map_err(sql_error!())?;
             Ok(GitCheckpointIntent {
                 common_dir,
                 agent: format_agent_id(agent),
@@ -1157,7 +1157,7 @@ impl Store {
                 [],
                 |row| row.get(0),
             )
-            .map_err(sql_error)
+            .map_err(sql_error!())
     }
 
     pub fn uncommitted_checkpoint_ref(
@@ -1175,7 +1175,7 @@ impl Store {
             )
             .optional()
             .map(Option::flatten)
-            .map_err(sql_error)
+            .map_err(sql_error!())
     }
 
     /// Old or terminal generations eligible for bounded private-ref cleanup.
@@ -1207,7 +1207,7 @@ impl Store {
                  ORDER BY checkpoint.agent, checkpoint.generation
                  LIMIT ?4",
             )
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         statement
             .query_map(
                 params![
@@ -1223,9 +1223,9 @@ impl Store {
                     })
                 },
             )
-            .map_err(sql_error)?
+            .map_err(sql_error!())?
             .collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(sql_error)
+            .map_err(sql_error!())
     }
 
     /// The exact generation and per-task snapshots retention must keep.
@@ -1239,12 +1239,12 @@ impl Store {
              UNION SELECT checkpoint_ref FROM git_checkpoint_restore_points
              WHERE agent = ?1 AND generation = ?2",
             )
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         statement
             .query_map(params![agent, generation], |row| row.get(0))
-            .map_err(sql_error)?
+            .map_err(sql_error!())?
             .collect::<rusqlite::Result<_>>()
-            .map_err(sql_error)
+            .map_err(sql_error!())
     }
 
     /// Whether this ended generation's whole process tree is proven gone.
@@ -1275,7 +1275,7 @@ impl Store {
                      ON CONFLICT(agent, generation) DO UPDATE SET session_end_pending = 1",
                     params![parse_agent_id(agent)?, generation, now],
                 )
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             Ok(())
         })();
         self.fault_on_persistence_error(&result);
@@ -1291,14 +1291,14 @@ impl Store {
                  INDEXED BY git_checkpoints_session_end
                  WHERE session_end_pending = 1 ORDER BY agent, generation LIMIT ?1",
             )
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         statement
             .query_map([limit as i64], |row| {
                 Ok((format_agent_id(row.get::<_, i64>(0)?), row.get(1)?))
             })
-            .map_err(sql_error)?
+            .map_err(sql_error!())?
             .collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(sql_error)
+            .map_err(sql_error!())
     }
 
     pub fn clear_session_checkpoint(&mut self, agent: &str, generation: i64) -> Result<()> {
@@ -1310,7 +1310,7 @@ impl Store {
                      WHERE agent = ?1 AND generation = ?2",
                     params![parse_agent_id(agent)?, generation],
                 )
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             Ok(())
         })();
         self.fault_on_persistence_error(&result);
@@ -1327,7 +1327,7 @@ impl Store {
                 |row| row.get(0),
             )
             .optional()
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         Ok(value.flatten())
     }
 
@@ -1341,7 +1341,7 @@ impl Store {
                 |row| row.get(0),
             )
             .optional()
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         Ok(value.flatten())
     }
 
@@ -1380,7 +1380,7 @@ impl Store {
                 |row| row.get(0),
             )
             .optional()
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         Ok(previous.map_or(
             HandoffTaskBinding::MissingOriginal,
             HandoffTaskBinding::Select,
@@ -1423,7 +1423,7 @@ impl Store {
                  AND json_extract(w.result, '$.continuation_id') = c.id)
              ORDER BY c.created_at DESC, c.rowid DESC LIMIT ?4",
             )
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let rows = statement
             .query_map(
                 params![parse_agent_id(agent)?, generation, task, LIMIT + 1],
@@ -1435,11 +1435,11 @@ impl Store {
                     ))
                 },
             )
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let mut corrections = Vec::new();
         let mut omitted = None;
         for (index, row) in rows.enumerate() {
-            let (id, total, order) = row.map_err(sql_error)?;
+            let (id, total, order) = row.map_err(sql_error!())?;
             if index == LIMIT as usize {
                 omitted = Some(crate::TaskOmissionObservation {
                     count: usize::try_from(total.saturating_sub(i64::from(LIMIT)))
@@ -1482,7 +1482,7 @@ impl Store {
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()
-            .map_err(sql_error)
+            .map_err(sql_error!())
     }
 
     pub(super) fn selected_work_task_command(
@@ -1499,7 +1499,7 @@ impl Store {
             )
             .optional()
             .map(|value: Option<Option<String>>| value.flatten())
-            .map_err(sql_error)
+            .map_err(sql_error!())
     }
 
     /// Select an already-recorded original SEND, even after command retention.
@@ -1515,7 +1515,7 @@ impl Store {
             let tx = self
                 .connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             let Some((task_ref, _)) = Self::work_task_binding(&tx, agent, generation, command)?
             else {
                 return Ok(None);
@@ -1528,7 +1528,7 @@ impl Store {
                      task_ref = excluded.task_ref, task_command = excluded.task_command",
                 params![parse_agent_id(agent)?, generation, task_ref, command, now],
             )
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
             commit_transaction(tx, &self.write_faulted)?;
             Ok(Some(task_ref))
         })();
@@ -1558,7 +1558,7 @@ impl Store {
                 |row| row.get::<_, String>(0),
             )
             .optional()
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         match id {
             Some(id) => load_command(&self.connection, &id),
             None => Ok(None),
@@ -1599,7 +1599,7 @@ impl Store {
             let tx = self
                 .connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             let agent = parse_agent_id(agent)?;
             tx.execute(
                 "INSERT INTO git_work_tasks(agent, generation, task_command, task_ref,
@@ -1611,7 +1611,7 @@ impl Store {
                      updated_at = excluded.updated_at",
                 params![agent, generation, command, task_ref, principal, now],
             )
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
             tx.execute(
                 "INSERT INTO git_checkpoints(agent, generation, state, task_ref,
                          task_command, updated_at)
@@ -1620,7 +1620,7 @@ impl Store {
                      task_ref = excluded.task_ref, task_command = excluded.task_command",
                 params![agent, generation, task_ref, command, now],
             )
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
             commit_transaction(tx, &self.write_faulted)?;
             Ok(())
         })();
@@ -1638,7 +1638,7 @@ impl Store {
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()
-            .map_err(sql_error)
+            .map_err(sql_error!())
     }
 
     /// Whether the Owner wrote this task directly. Text produced by a rule
@@ -1654,7 +1654,7 @@ impl Store {
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
             .optional()
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let Some((principal, link, parent)) = row else {
             return Ok(false);
         };
@@ -1689,7 +1689,7 @@ impl Store {
                 |row| row.get(0),
             )
             .optional()
-            .map_err(sql_error)?
+            .map_err(sql_error!())?
             .unwrap_or(0);
         let mut statement = self
             .connection
@@ -1699,7 +1699,7 @@ impl Store {
                    AND COALESCE(completed_at, 0) > ?3
                  ORDER BY completed_at, rowid LIMIT ?4",
             )
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         statement
             .query_map(params![num, generation, through, limit as i64], |row| {
                 Ok(JournalTurn {
@@ -1709,9 +1709,9 @@ impl Store {
                     final_text: row.get(3)?,
                 })
             })
-            .map_err(sql_error)?
+            .map_err(sql_error!())?
             .collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(sql_error)
+            .map_err(sql_error!())
     }
 
     /// Commit the latest checkpoint fact and its event. An unchanged worktree
@@ -1729,13 +1729,13 @@ impl Store {
             let tx = self
                 .connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             let removed = tx
                 .execute(
                     "DELETE FROM git_checkpoint_intents WHERE agent = ?1 AND generation = ?2",
                     params![num, generation],
                 )
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             if removed != 1 {
                 return Err(Error::new(
                     ErrorCode::SourceIntegrity,
@@ -1763,7 +1763,7 @@ impl Store {
                         generation
                     ],
                 )
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             } else {
                 tx.execute(
                     "INSERT INTO git_checkpoints(agent, generation, state, trigger, turn_id, head,
@@ -1809,7 +1809,7 @@ impl Store {
                         i64::try_from(input.captured_bytes).unwrap_or(i64::MAX),
                     ],
                 )
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             }
             if let (GitCheckpointState::Snapshot, Some(reference), Some(oid)) =
                 (input.state, &input.checkpoint_ref, &input.oid)
@@ -1820,12 +1820,12 @@ impl Store {
                      ON CONFLICT(agent, generation, task_ref) DO UPDATE SET
                          checkpoint_ref = excluded.checkpoint_ref, oid = excluded.oid",
                     params![num, generation, input.task_ref.as_deref().unwrap_or_default(), reference, oid],
-                ).map_err(sql_error)?;
+                ).map_err(sql_error!())?;
             }
             let (reference, oid): (Option<String>, Option<String>) = tx.query_row(
                 "SELECT checkpoint_ref, oid FROM git_checkpoints WHERE agent = ?1 AND generation = ?2",
                 params![num, generation], |row| Ok((row.get(0)?, row.get(1)?)),
-            ).optional().map_err(sql_error)?.unwrap_or_default();
+            ).optional().map_err(sql_error!())?.unwrap_or_default();
             let event = insert_daemon_event(
                 &tx,
                 now,
@@ -1904,7 +1904,7 @@ impl Store {
                 },
             )
             .optional()
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let (checkpoint, task_ref, awaiting_exit) = match row {
             None => (None, None, false),
             Some((

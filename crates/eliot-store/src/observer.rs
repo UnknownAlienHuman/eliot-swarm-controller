@@ -76,12 +76,12 @@ pub(super) fn check_nonsecret(connection: &Connection, value: &Value) -> Result<
     }
     let mut statement = connection
         .prepare("SELECT token FROM agents WHERE token IS NOT NULL")
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     let secrets = statement
         .query_map([], |row| row.get::<_, String>(0))
-        .map_err(sql_error)?
+        .map_err(sql_error!())?
         .collect::<rusqlite::Result<Vec<_>>>()
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     if contains_secret_marker(value)
         || forbidden_fields(value)
         || SecretPolicy::new(secrets).contains_value(value)
@@ -99,7 +99,7 @@ fn detach_fenced(connection: &Connection, agent: i64, generation: i64) -> Result
         "SELECT EXISTS(SELECT 1 FROM commands WHERE target = ?1 AND generation = ?2 AND verb = 'detach'
          AND state IN ('accepted','queued','dispatched','unknown'))",
         params![agent, generation], |row| row.get(0),
-    ).map_err(sql_error)
+    ).map_err(sql_error!())
 }
 
 fn pending_detach(connection: &Connection, agent: i64, generation: i64) -> Result<bool> {
@@ -107,7 +107,7 @@ fn pending_detach(connection: &Connection, agent: i64, generation: i64) -> Resul
         "SELECT EXISTS(SELECT 1 FROM commands WHERE target = ?1 AND generation = ?2 AND verb = 'detach'
          AND state IN ('accepted','queued','dispatched'))",
         params![agent, generation], |row| row.get(0),
-    ).map_err(sql_error)
+    ).map_err(sql_error!())
 }
 
 fn source_open(connection: &Connection, agent: i64, generation: i64) -> Result<bool> {
@@ -119,7 +119,7 @@ fn any_source_open(connection: &Connection, agent: i64) -> Result<bool> {
     connection.query_row(
         "SELECT EXISTS(SELECT 1 FROM source_state WHERE agent = ?1 AND source NOT IN ('daemon','os','git','workspace_process') AND state = 'open')",
         [agent], |row| row.get(0),
-    ).map_err(sql_error)
+    ).map_err(sql_error!())
 }
 
 pub(super) fn require_reader_source(
@@ -173,7 +173,7 @@ pub(super) fn live_ready(connection: &Connection, agent: &Agent, generation: i64
             params![id, generation],
             |row| row.get(0),
         )
-        .map_err(sql_error)
+        .map_err(sql_error!())
 }
 
 pub(super) fn require_live_subject(
@@ -284,7 +284,7 @@ pub(super) fn admit(
                 |row| row.get(0),
             )
             .optional()
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         if let Some(id) = existing {
             let agent = load_agent_by_num(tx, id)?.ok_or_else(|| {
                 Error::new(ErrorCode::Internal, "canonical native subject disappeared")
@@ -309,7 +309,7 @@ pub(super) fn admit(
                     params![id, agent.generation],
                     |row| row.get(0),
                 )
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             if pending || any_source_open(tx, id)? || pending_detach(tx, id, agent.generation)? {
                 return Err(Error::new(
                     ErrorCode::Busy,
@@ -490,12 +490,12 @@ pub(super) fn dispatch(
                 "SELECT id FROM commands WHERE target = ?1 AND generation = ?2 AND verb = 'attach'
              AND state IN ('accepted','queued')",
             )
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let ids = statement
             .query_map(params![id, agent.generation], |row| row.get::<_, String>(0))
-            .map_err(sql_error)?
+            .map_err(sql_error!())?
             .collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         drop(statement);
         for pending in ids {
             update_command_state(
@@ -633,14 +633,14 @@ fn unavailable_commands(
     let mut statement = tx.prepare(
         "SELECT id FROM commands WHERE target = ?1 AND generation = ?2 AND verb IN ('attach','detach') AND state = 'dispatched'
          AND (?3 IS NULL OR id <> ?3)",
-    ).map_err(sql_error)?;
+    ).map_err(sql_error!())?;
     let ids = statement
         .query_map(params![agent, generation, except], |row| {
             row.get::<_, String>(0)
         })
-        .map_err(sql_error)?
+        .map_err(sql_error!())?
         .collect::<rusqlite::Result<Vec<_>>>()
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     drop(statement);
     for id in ids {
         let outcome = json!({"reason": reason, "mode": "observe", "observation_state": "unknown"});
@@ -750,7 +750,7 @@ impl Store {
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
             .optional()
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let Some((verb, state, outcome)) = row else {
             return Ok(None);
         };
@@ -800,7 +800,7 @@ impl Store {
             let tx = self
                 .connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             let record = load_command_record(&tx, command_id)?
                 .ok_or_else(|| Error::new(ErrorCode::NotFound, "observer command was not found"))?;
             if record.command.verb != if attaching { "attach" } else { "detach" } {
@@ -868,14 +868,14 @@ impl Store {
             } else {
                 let mut statement = tx.prepare("SELECT DISTINCT generation FROM source_state
                     WHERE agent = ?1 AND generation = ?2 AND source NOT IN ('daemon','os','git','workspace_process') AND state = 'open' ORDER BY generation")
-                    .map_err(sql_error)?;
+                    .map_err(sql_error!())?;
                 let generations = statement
                     .query_map(params![id, agent.generation.saturating_sub(1)], |row| {
                         row.get::<_, i64>(0)
                     })
-                    .map_err(sql_error)?
+                    .map_err(sql_error!())?
                     .collect::<rusqlite::Result<Vec<_>>>()
-                    .map_err(sql_error)?;
+                    .map_err(sql_error!())?;
                 drop(statement);
                 for generation in generations {
                     unavailable_commands(
@@ -947,7 +947,7 @@ impl Store {
             let tx = self
                 .connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             let id = parse_agent_id(agent)?;
             let current = load_agent_by_num(&tx, id)?
                 .ok_or_else(|| Error::new(ErrorCode::NotFound, "observer was not found"))?;

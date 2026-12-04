@@ -8,7 +8,7 @@ pub(super) fn is_broken(connection: &Connection, agent: i64, generation: i64) ->
             params![agent, generation],
             |row| row.get(0),
         )
-        .map_err(sql_error)
+        .map_err(sql_error!())
 }
 
 /// Retain the exact dispatched command's adapter evidence in its settlement.
@@ -49,7 +49,7 @@ pub(super) fn record_broken_session(
          VALUES (?1,?2,?3,?4)",
             params![agent, generation, id, now],
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     if inserted == 0 {
         return Ok(None);
     }

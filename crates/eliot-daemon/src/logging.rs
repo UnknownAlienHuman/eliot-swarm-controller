@@ -85,7 +85,38 @@ pub(crate) fn init(data: &DataDir, lock: &DaemonLock) -> Result<DaemonLog> {
     }
     *current = Some(LogFile::open(data, lock)?);
     eliot_store::observe_context_digest_warnings(record_context_digest_warning);
+    eliot_store::observe_sqlite_errors(record_sqlite_error);
     Ok(DaemonLog { _owner: () })
+}
+
+fn record_sqlite_error(error: &Error, diagnostic: eliot_store::SqliteDiagnostic) {
+    let mut detail = Map::from_iter([("statement".to_owned(), json!(diagnostic.statement))]);
+    if let Some(code) = diagnostic.primary_code {
+        detail.insert("primary_code".to_owned(), json!(code));
+    }
+    if let Some(code) = diagnostic.extended_code {
+        detail.insert("extended_code".to_owned(), json!(code));
+    }
+    if let Some(offset) = diagnostic.input_offset {
+        detail.insert("input_offset".to_owned(), json!(offset));
+    }
+
+    // SQLite diagnostics expose only a stable statement label and numeric
+    // result codes here. Keep arbitrary driver messages and SQL out of logs.
+    let safe_error = Error::new(error.code.clone(), "SQLite operation failed").with_where(
+        error
+            .failure_where
+            .as_deref()
+            .unwrap_or("store.sqlite.statement"),
+    );
+    write_record(
+        &SecretPolicy::default(),
+        "store.sqlite_error",
+        &[],
+        None,
+        Some(detail),
+        Some(&safe_error),
+    );
 }
 
 fn record_context_digest_warning(
@@ -284,13 +315,17 @@ fn write_record(
         return;
     };
     let mut current = LOG.lock_recover();
-    if let Some(log) = current.as_mut()
-        && log.write(&bytes).is_err()
-    {
-        // Disable this sink without exposing the I/O message or affecting any
-        // caller. No fallback file is opened in an unvalidated location.
-        log.file = None;
-        eprintln!("error: daemon_log_unavailable");
+    if let Some(log) = current.as_mut() {
+        if log.write(&bytes).is_err() {
+            // Disable this sink without exposing the I/O message or affecting
+            // any caller. Report on the existing stderr stream.
+            log.file = None;
+            let _ = writeln!(std::io::stderr().lock(), "error: daemon_log_unavailable");
+        }
+        if log.file.is_none() && code == "store.sqlite_error" {
+            drop(current);
+            let _ = std::io::stderr().lock().write_all(&bytes);
+        }
     }
 }
 

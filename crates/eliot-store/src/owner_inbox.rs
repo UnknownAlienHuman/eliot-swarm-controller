@@ -1,6 +1,6 @@
 //! Read-only owner decision and liveness projections over existing Store rows.
 
-use crate::{context::UNDISPATCHED_SWARM_NOTE_SQL, sql_error};
+use crate::context::UNDISPATCHED_SWARM_NOTE_SQL;
 use eliot_core::ErrorCode;
 use eliot_core::api::{
     GoalMode, GoalStatus, LaunchIntentState, LaunchIntentView, OwnerAction, OwnerInboxItem,
@@ -43,14 +43,14 @@ fn queued_sends_blocked_by(
            AND state IN ('accepted','queued')
          ORDER BY created_at, id LIMIT 64",
         )
-        .map_err(crate::sql_error)?;
+        .map_err(sql_error!())?;
     let rows = statement
         .query_map([agent, generation], |row| row.get::<_, String>(0))
-        .map_err(crate::sql_error)?;
+        .map_err(sql_error!())?;
     let sends = rows
         .map(|row| row.map(|send_id| (send_id, "send".to_owned())))
         .collect::<rusqlite::Result<Vec<_>>>()
-        .map_err(crate::sql_error)?;
+        .map_err(sql_error!())?;
     // No queued SEND can display a blocker on an empty page. Resolve the
     // full outcome gate only when the generation has input to annotate.
     if sends.is_empty()
@@ -498,7 +498,7 @@ fn project_task_controls(
         "SELECT COALESCE(held_reason GLOB 'integration_*',0)
              OR (COALESCE(held_reason,'')='blocked:owner_stop' AND COALESCE(held_reason_before GLOB 'integration_*',0))
          FROM tasks WHERE id=?1", [task_id], |row| row.get(0),
-    ).map_err(sql_error)?;
+    ).map_err(sql_error!())?;
     let edit_now = matches!(
         task.status,
         TaskStatus::Ready | TaskStatus::Claimed | TaskStatus::Running | TaskStatus::Held
@@ -560,14 +560,14 @@ fn project_task_scoped_waits(
            AND (?2 IS NULL OR COALESCE(c.task_id,r.task_id,s.task_id,a.task_id,t.id)=?2)
          LIMIT CASE WHEN ?2 IS NULL THEN -1 ELSE 32 END",
         )
-        .map_err(sql_error)?;
-    let mut rows = statement.query([exact, task_id]).map_err(sql_error)?;
-    while let Some(row) = rows.next().map_err(sql_error)? {
-        let subject: String = row.get(0).map_err(sql_error)?;
-        let delivery: String = row.get(1).map_err(sql_error)?;
-        let changed_at: i64 = row.get(2).map_err(sql_error)?;
-        let task: String = row.get(3).map_err(sql_error)?;
-        let custody_unknown: bool = row.get(4).map_err(sql_error)?;
+        .map_err(sql_error!())?;
+    let mut rows = statement.query([exact, task_id]).map_err(sql_error!())?;
+    while let Some(row) = rows.next().map_err(sql_error!())? {
+        let subject: String = row.get(0).map_err(sql_error!())?;
+        let delivery: String = row.get(1).map_err(sql_error!())?;
+        let changed_at: i64 = row.get(2).map_err(sql_error!())?;
+        let task: String = row.get(3).map_err(sql_error!())?;
+        let custody_unknown: bool = row.get(4).map_err(sql_error!())?;
         let envelope = super::coordination::owner_wait_envelope_on(db, delivery.clone())?;
         let check_custody = envelope.wait.reason == "check_custody_unproven";
         let mut choices = vec![action("inspect", "task.get", json!({"task_id":task}))];
@@ -616,7 +616,7 @@ fn project_task_scoped_waits(
         entry.detail = detail;
         entry.envelope = Some(envelope);
         entry.blocks_work = custody_unknown || check_custody;
-        entry.outcome_unknown = entry.blocks_work || row.get(5).map_err(sql_error)?;
+        entry.outcome_unknown = entry.blocks_work || row.get(5).map_err(sql_error!())?;
         items.push(entry);
     }
     Ok(())
@@ -637,13 +637,13 @@ fn project_supervisor_waits(
                 OR thread GLOB 'daemon-panic:*')
            AND (?1 IS NULL OR thread=?1)",
         )
-        .map_err(sql_error)?;
-    let mut rows = statement.query([exact]).map_err(sql_error)?;
-    while let Some(row) = rows.next().map_err(sql_error)? {
-        let subject: String = row.get(0).map_err(sql_error)?;
-        let delivery: String = row.get(1).map_err(sql_error)?;
-        let admitted = row.get(2).map_err(sql_error)?;
-        let raw: String = row.get(3).map_err(sql_error)?;
+        .map_err(sql_error!())?;
+    let mut rows = statement.query([exact]).map_err(sql_error!())?;
+    while let Some(row) = rows.next().map_err(sql_error!())? {
+        let subject: String = row.get(0).map_err(sql_error!())?;
+        let delivery: String = row.get(1).map_err(sql_error!())?;
+        let admitted = row.get(2).map_err(sql_error!())?;
+        let raw: String = row.get(3).map_err(sql_error!())?;
         let wait: OwnerWait = serde_json::from_str(&raw).map_err(|_| {
             crate::Error::new(ErrorCode::Corrupt, "Supervisor wait Envelope is invalid")
         })?;
@@ -733,9 +733,9 @@ fn project_unknown_project_checks(
                 row.get::<_, Option<i64>>(5)?.unwrap_or_default(),
             ))
         })
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     for row in rows {
-        let (seq, agent, generation, turn, fingerprint, settled_at) = row.map_err(sql_error)?;
+        let (seq, agent, generation, turn, fingerprint, settled_at) = row.map_err(sql_error!())?;
         let mut projected = item(
             OwnerInboxKind::ProjectCheck,
             format!("c{seq}"),
@@ -768,11 +768,11 @@ fn project_repeated_failures(
     let (mut stmt, bindings): (_, &[&dyn ToSql]) = if let Some(cause) = &cause {
         (
             db.prepare_cached(&format!("{sql} AND r.cause = ?2"))
-                .map_err(sql_error)?,
+                .map_err(sql_error!())?,
             &[&now, cause],
         )
     } else {
-        (db.prepare_cached(sql).map_err(sql_error)?, &[&now])
+        (db.prepare_cached(sql).map_err(sql_error!())?, &[&now])
     };
     let rows = stmt
         .query_map(bindings, |row| {
@@ -789,9 +789,9 @@ fn project_repeated_failures(
             alert.detail = Some(row.get(3)?);
             Ok(alert)
         })
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     for row in rows {
-        items.push(row.map_err(sql_error)?);
+        items.push(row.map_err(sql_error!())?);
     }
     Ok(())
 }
@@ -807,7 +807,7 @@ fn projection_query<'a>(
     } else {
         db.prepare_cached(&format!("{sql} AND {predicate}"))
     }
-    .map_err(sql_error)
+    .map_err(sql_error!())
 }
 
 fn project_requests(
@@ -847,10 +847,10 @@ fn project_requests(
                 r.get::<_, i64>(7)?,
             ))
         })
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     for row in rows {
         let (agent, generation, request, turn, kind, raw_details, since, event_seq) =
-            row.map_err(sql_error)?;
+            row.map_err(sql_error!())?;
         let details: Value = serde_json::from_str(&raw_details).map_err(|e| {
             crate::Error::new(ErrorCode::Corrupt, format!("invalid request details: {e}"))
         })?;
@@ -984,7 +984,7 @@ fn project_unknown_commands(
                 r.get::<_, bool>(17)?,
             ))
         })
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     for row in rows {
         let (
             id,
@@ -1005,7 +1005,7 @@ fn project_unknown_commands(
             detail,
             removal_outcome,
             archived_ended,
-        ) = row.map_err(sql_error)?;
+        ) = row.map_err(sql_error!())?;
         let state = match raw_state.as_str() {
             "accepted" => eliot_core::CommandState::Accepted,
             "queued" => eliot_core::CommandState::Queued,
@@ -1295,9 +1295,10 @@ fn project_unknown_restores(
                 row.get::<_, Option<String>>(5)?,
             ))
         })
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     for row in rows {
-        let (id, workspace, created_at, applying, armed, custody_error) = row.map_err(sql_error)?;
+        let (id, workspace, created_at, applying, armed, custody_error) =
+            row.map_err(sql_error!())?;
         let reason = if custody_error.is_some() {
             "checkpoint_restore_writer_custody_check_failed"
         } else if armed {
@@ -1381,9 +1382,9 @@ fn project_unknown_turns(
                 r.get::<_, bool>(5)?,
             ))
         })
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     for row in rows {
-        let (agent, generation, turn, since, seq, archived_ended) = row.map_err(sql_error)?;
+        let (agent, generation, turn, since, seq, archived_ended) = row.map_err(sql_error!())?;
         if archived_ended
             && crate::capacity::has_owned_exit_and_reader_drain_tx(db, agent, generation)?
         {
@@ -1458,9 +1459,9 @@ fn project_switch_fences(
         .query_map(bindings, |row| {
             Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
         })
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     for row in rows {
-        let (id, updated) = row.map_err(sql_error)?;
+        let (id, updated) = row.map_err(sql_error!())?;
         stats.stuck += 1;
         *stats
             .reasons
@@ -1508,7 +1509,7 @@ fn successor_resolved(db: &Connection, successor: &str) -> eliot_core::Result<bo
             [id],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     if total == 0 || completed != total {
         return Ok(false);
     }
@@ -1519,7 +1520,7 @@ fn successor_resolved(db: &Connection, successor: &str) -> eliot_core::Result<bo
             [id],
             |row| row.get(0),
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     if pending != 0 {
         return Ok(false);
     }
@@ -1530,7 +1531,7 @@ fn successor_resolved(db: &Connection, successor: &str) -> eliot_core::Result<bo
             [id],
             |row| row.get(0),
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     Ok(open == 0)
 }
 
@@ -1571,9 +1572,9 @@ fn project_handoffs(
                 r.get::<_, String>(3)?,
             ))
         })
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     for row in rows {
-        let (seq, since, switch, successor) = row.map_err(sql_error)?;
+        let (seq, since, switch, successor) = row.map_err(sql_error!())?;
         if successor_resolved(db, &successor)? {
             continue;
         }
@@ -1674,10 +1675,10 @@ fn project_handoffs(
                 r.get::<_, Option<String>>(8)?,
             ))
         })
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     for row in rows {
         let (seq, since, agent, generation, message, reason, harness, profile, account) =
-            row.map_err(sql_error)?;
+            row.map_err(sql_error!())?;
         let inspect = action("inspect", "agent.get", json!({"id":format!("a{agent}")}));
         let review = action(
             "review_profiles",
@@ -1747,10 +1748,10 @@ fn project_work_not_in_git(
                 r.get::<_, String>(7)?,
             ))
         })
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     for row in rows {
         let (agent, generation, state, since, error, branch, paths, workspace) =
-            row.map_err(sql_error)?;
+            row.map_err(sql_error!())?;
         let reason = if state == "failed" {
             "checkpoint_failed"
         } else {
@@ -1823,10 +1824,10 @@ fn project_work_not_in_git(
                 r.get::<_, bool>(8)?,
             ))
         })
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     for row in rows {
         let (agent, generation, since, repo, worktree, branch, checkpoint, outcome, no_checkpoint) =
-            row.map_err(sql_error)?;
+            row.map_err(sql_error!())?;
         let outcome: Value = super::decode_json(&outcome)?;
         let observed = super::owner_decisions::recorded_missing_work(
             db, agent, generation, &worktree, &outcome,
@@ -1953,7 +1954,7 @@ fn project_holds(
                 r.get::<_, Option<String>>(15)?,
             ))
         })
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     for row in rows {
         let (
             scope,
@@ -1972,7 +1973,7 @@ fn project_holds(
             delivery,
             task_probe,
             model_removed_wait,
-        ) = row.map_err(sql_error)?;
+        ) = row.map_err(sql_error!())?;
         let state = match raw_state.as_str() {
             "held" => eliot_core::ProviderHoldState::Held,
             "probing" => eliot_core::ProviderHoldState::Probing,
@@ -2157,10 +2158,10 @@ fn project_probe_recovery_artifacts(
                 row.get::<_, i64>(5)?,
             ))
         })
-        .map_err(crate::sql_error)?;
+        .map_err(sql_error!())?;
     for row in rows {
         let (artifact_id, agent, generation, kind, created_at, since) =
-            row.map_err(crate::sql_error)?;
+            row.map_err(sql_error!())?;
         let native_session = kind.as_deref() == Some("native_session");
         let reconcile = if native_session {
             action(
@@ -2256,9 +2257,9 @@ fn project_harness_checks(
                 row.get::<_, String>(5)?,
             ))
         })
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     for row in rows {
-        let (harness, checked, checked_at, profile, step, error) = row.map_err(sql_error)?;
+        let (harness, checked, checked_at, profile, step, error) = row.map_err(sql_error!())?;
         tally(
             stats,
             &Mover::Asked {
@@ -2331,9 +2332,9 @@ fn project_resume_failures(
                 row.get::<_, Option<bool>>(4)?.unwrap_or(false),
             ))
         })
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     for row in rows {
-        let (agent, generation, id, since, resume_safe) = row.map_err(sql_error)?;
+        let (agent, generation, id, since, resume_safe) = row.map_err(sql_error!())?;
         let command = super::load_command(db, &id)?.ok_or_else(|| {
             crate::Error::new(
                 ErrorCode::SourceIntegrity,
@@ -2350,7 +2351,7 @@ fn project_resume_failures(
                 |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
             )
             .optional()
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let instructions = resume_failure_instructions(db, agent, &subject, generation, &command)?;
         let recommended = (workspace_wait.is_none()
             && instructions.is_none()
@@ -2561,7 +2562,7 @@ fn project_agents(
                 r.get::<_, Option<i64>>(16)?,
             ))
         })
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     for row in rows {
         let (
             id,
@@ -2581,7 +2582,7 @@ fn project_agents(
             wake_created_at,
             wake_kind,
             wake_seconds,
-        ) = row.map_err(sql_error)?;
+        ) = row.map_err(sql_error!())?;
         let state = crate::parse_enum(&raw_state, "Agent state")?;
         let result = liveness::mover(
             &LivenessObject::Agent {
@@ -2658,9 +2659,9 @@ fn agent_inbox_revision_seq(
         "SELECT COALESCE(MAX(seq),0) FROM events INDEXED BY events_agent
          WHERE agent=?1 AND generation=?2",
     )
-    .map_err(sql_error)?
+    .map_err(sql_error!())?
     .query_row([agent, generation], |row| row.get(0))
-    .map_err(sql_error)
+    .map_err(sql_error!())
 }
 
 fn agent_wait_evidence(
@@ -2752,7 +2753,7 @@ fn project_goals(
                 r.get::<_, Option<String>>(14)?,
             ))
         })
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     for row in rows {
         let (
             agent,
@@ -2770,7 +2771,7 @@ fn project_goals(
             unknown,
             raw_audit_history,
             audit_reason,
-        ) = row.map_err(sql_error)?;
+        ) = row.map_err(sql_error!())?;
         let audit_history = raw_audit_history
             .as_deref()
             .map(serde_json::from_str::<Vec<eliot_core::api::GoalAuditHistoryEntry>>)
@@ -2907,9 +2908,9 @@ fn project_launch_intents(
                 r.get::<_, Option<String>>(3)?,
             ))
         })
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     for row in rows {
-        let (id, since, raw_view, route) = row.map_err(sql_error)?;
+        let (id, since, raw_view, route) = row.map_err(sql_error!())?;
         let view: LaunchIntentView = serde_json::from_str(&raw_view).map_err(|e| {
             crate::Error::new(
                 ErrorCode::Corrupt,
@@ -3280,7 +3281,7 @@ fn project_assignment_waits(
                 r.get::<_, Option<String>>(9)?,
             ))
         })
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     for row in rows {
         let (
             timer,
@@ -3293,7 +3294,7 @@ fn project_assignment_waits(
             paused_reason,
             explicitly_paused,
             route,
-        ) = row.map_err(sql_error)?;
+        ) = row.map_err(sql_error!())?;
         let reason: eliot_core::api::LaunchWaitReason =
             serde_json::from_str(&raw_reason).map_err(|e| {
                 crate::Error::new(
@@ -3370,13 +3371,13 @@ fn project_folder_timer_waits(
          WHERE t.principal='owner' AND r.enabled AND p.rule IS NULL
            AND (?1 IS NULL OR t.rule=?1)",
         )
-        .map_err(sql_error)?;
-    let mut rows = statement.query([rule]).map_err(sql_error)?;
-    while let Some(row) = rows.next().map_err(sql_error)? {
-        let rule: String = row.get(0).map_err(sql_error)?;
-        let delivery: String = row.get(1).map_err(sql_error)?;
-        let admitted: i64 = row.get(2).map_err(sql_error)?;
-        let raw: String = row.get(3).map_err(sql_error)?;
+        .map_err(sql_error!())?;
+    let mut rows = statement.query([rule]).map_err(sql_error!())?;
+    while let Some(row) = rows.next().map_err(sql_error!())? {
+        let rule: String = row.get(0).map_err(sql_error!())?;
+        let delivery: String = row.get(1).map_err(sql_error!())?;
+        let admitted: i64 = row.get(2).map_err(sql_error!())?;
+        let raw: String = row.get(3).map_err(sql_error!())?;
         let wait: OwnerWait = serde_json::from_str(&raw).map_err(|_| {
             crate::Error::new(ErrorCode::Corrupt, "Folder timer wait Envelope is invalid")
         })?;
@@ -3423,9 +3424,9 @@ fn project_timers(
                 r.get::<_, i64>(5)?,
             ))
         })
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     for row in rows {
-        let (principal, rule, revision, anchor, due, event_seq) = row.map_err(sql_error)?;
+        let (principal, rule, revision, anchor, due, event_seq) = row.map_err(sql_error!())?;
         let due = due.ok_or_else(|| {
             crate::Error::new(ErrorCode::Corrupt, "timer query returned a null due time")
         })?;

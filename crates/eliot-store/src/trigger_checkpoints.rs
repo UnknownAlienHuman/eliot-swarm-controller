@@ -11,7 +11,7 @@ pub(super) fn read(db: &Connection) -> Result<Vec<TriggerCheckpointView>> {
             "SELECT trigger_id, revision, cursor, pending_id, pending_revision, pending_cursor,
                     disabled_reason FROM trigger_checkpoints ORDER BY trigger_id",
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     let rows = statement
         .query_map([], |row| {
             let pending_id: Option<String> = row.get(3)?;
@@ -30,8 +30,8 @@ pub(super) fn read(db: &Connection) -> Result<Vec<TriggerCheckpointView>> {
                 disabled_reason: row.get(6)?,
             })
         })
-        .map_err(sql_error)?;
-    rows.collect::<rusqlite::Result<_>>().map_err(sql_error)
+        .map_err(sql_error!())?;
+    rows.collect::<rusqlite::Result<_>>().map_err(sql_error!())
 }
 
 pub(super) fn accept_revision_tx(
@@ -50,7 +50,7 @@ pub(super) fn accept_revision_tx(
         "UPDATE trigger_checkpoints SET retired=1, disabled_reason=NULL",
         [],
     )
-    .map_err(sql_error)?;
+    .map_err(sql_error!())?;
     for trigger in &definition.triggers {
         let cursor = if trigger.cron.is_some() {
             now
@@ -64,18 +64,18 @@ pub(super) fn accept_revision_tx(
                  enabled=excluded.enabled, cursor=excluded.cursor, retired=0",
             params![trigger.id, rev, cursor, trigger.enabled],
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     }
     tx.execute(
         "DELETE FROM trigger_checkpoints WHERE retired=1 AND pending_id IS NULL",
         [],
     )
-    .map_err(sql_error)?;
+    .map_err(sql_error!())?;
     let count: i64 = tx
         .query_row("SELECT COUNT(*) FROM trigger_checkpoints", [], |row| {
             row.get(0)
         })
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     if count > MAX_TRIGGERS as i64 {
         return Err(Error::new(
             ErrorCode::Busy,
@@ -111,7 +111,7 @@ impl TriggerAdmission<'_> {
                 |row| row.get(0),
             )
             .optional()
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let Some(source) = source else {
             return Err(Error::new(
                 ErrorCode::StaleRevision,
@@ -125,7 +125,7 @@ impl TriggerAdmission<'_> {
                     [seq],
                     |row| row.get(0),
                 )
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             if !present {
                 return Err(Error::new(
                     ErrorCode::HistoryGap,
@@ -184,7 +184,7 @@ impl Store {
                 let floor = retention::coverage_pruned_through(tx)?;
                 let present: bool = tx
                     .query_row("SELECT EXISTS(SELECT 1 FROM events WHERE seq=?1)", [cursor], |row| row.get(0))
-                    .map_err(sql_error)?;
+                    .map_err(sql_error!())?;
                 if checkpoint.cursor < floor || !present {
                     return Err(Error::new(ErrorCode::HistoryGap, "trigger Event history is missing"));
                 }
@@ -202,7 +202,7 @@ impl Store {
                     params![checkpoint.trigger_id, checkpoint.revision, checkpoint.cursor, cursor,
                             pending.as_ref().map(|firing| firing.id.as_str()), event],
                 )
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             Ok(pending.filter(|_| changed == 1))
         })
     }
@@ -223,7 +223,7 @@ impl Store {
                     |row| row.get(0),
                 )
                 .optional()
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             let Some(active) = active else { return Ok(()) };
             match settlement {
                 TriggerSettlement::Superseded if active => {
@@ -267,7 +267,7 @@ impl Store {
             let tx = self
                 .connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             let value = apply(&tx)?;
             commit_transaction(tx, &self.write_faulted)?;
             Ok(value)
@@ -286,7 +286,7 @@ fn clear_pending_tx(
         "DELETE FROM trigger_checkpoints WHERE trigger_id=?1 AND pending_id=?2 AND retired=1",
         params![trigger_id, firing.id],
     )
-    .map_err(sql_error)?;
+    .map_err(sql_error!())?;
     tx.execute(
         "UPDATE trigger_checkpoints SET cursor=CASE WHEN revision=pending_revision
              THEN pending_cursor ELSE cursor END, pending_id=NULL, pending_revision=NULL,
@@ -294,7 +294,7 @@ fn clear_pending_tx(
          WHERE trigger_id=?1 AND pending_id=?2",
         params![trigger_id, firing.id],
     )
-    .map_err(sql_error)?;
+    .map_err(sql_error!())?;
     Ok(())
 }
 
@@ -309,7 +309,7 @@ fn hold_tx(
         "UPDATE trigger_checkpoints SET disabled_reason=?3
          WHERE trigger_id=?1 AND revision=?2 AND enabled=1 AND retired=0 AND disabled_reason IS NULL",
         params![trigger_id, rev, code.as_str()],
-    ).map_err(sql_error)?;
+    ).map_err(sql_error!())?;
     if changed == 1 {
         coordination::sync_owner_wait_tx(
             tx,

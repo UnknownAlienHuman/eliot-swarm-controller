@@ -128,7 +128,10 @@ impl Store {
         now: i64,
     ) -> Result<String> {
         self.ensure_committed_reads()?;
-        let tx = self.connection.unchecked_transaction().map_err(sql_error)?;
+        let tx = self
+            .connection
+            .unchecked_transaction()
+            .map_err(sql_error!())?;
         let request = HandoffRequest {
             id: format!("{resume_id}/send"),
             from: source.id.clone(),
@@ -148,7 +151,7 @@ impl Store {
                 )
                 .optional()
                 .map(|id| id.flatten())
-                .map_err(sql_error)
+                .map_err(sql_error!())
             })
             .transpose()?
             .flatten()
@@ -292,7 +295,7 @@ impl Store {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let mut change = handoff_tx(
             &tx,
             principal,
@@ -331,7 +334,7 @@ impl Store {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         if command_binding(&tx, &request.id)?.is_some() || digest_id_bound(&tx, &request.id)? {
             return Err(Error::new(
                 ErrorCode::IdConflict,
@@ -356,8 +359,8 @@ impl Store {
         validate_id_age(&request.id, now)?;
         let record = load_command_record(&tx, &request.command_id)?
             .ok_or_else(|| Error::new(ErrorCode::NotFound, "input missing"))?;
-        let eligible:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM commands c JOIN commands p ON p.id=c.parent_command WHERE c.id=?1 AND c.link_kind='handoff' AND p.method='swarm.handoff')",[&request.command_id],|row|row.get(0)).map_err(sql_error)?;
-        let selector_eligible: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM commands c JOIN commands p ON p.id=c.parent_command WHERE c.id=?1 AND c.link_kind='selector' AND p.selector IS NOT NULL)",[&request.command_id],|row|row.get(0)).map_err(sql_error)?;
+        let eligible:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM commands c JOIN commands p ON p.id=c.parent_command WHERE c.id=?1 AND c.link_kind='handoff' AND p.method='swarm.handoff')",[&request.command_id],|row|row.get(0)).map_err(sql_error!())?;
+        let selector_eligible: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM commands c JOIN commands p ON p.id=c.parent_command WHERE c.id=?1 AND c.link_kind='selector' AND p.selector IS NOT NULL)",[&request.command_id],|row|row.get(0)).map_err(sql_error!())?;
         let reason = if principal == "owner" {
             if !eligible {
                 return Err(Error::new(
@@ -415,7 +418,7 @@ impl Store {
                     [&request.command_id],
                     |row| row.get(0),
                 )
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             if selector_eligible {
                 let parent_principal: String = tx
                     .query_row(
@@ -423,7 +426,7 @@ impl Store {
                         [&request.command_id],
                         |row| row.get(0),
                     )
-                    .map_err(sql_error)?;
+                    .map_err(sql_error!())?;
                 if parent_principal != principal {
                     return Err(Error::new(
                         ErrorCode::NotAllowed,
@@ -516,7 +519,7 @@ pub(super) fn continuation_stop_turn_tx(
                     [stop],
                     |row| row.get::<_, bool>(0),
                 )
-                .map_err(sql_error)?
+                .map_err(sql_error!())?
         {
             return Err(Error::new(
                 ErrorCode::BadState,
@@ -586,7 +589,7 @@ pub(super) fn switch_transfer_commands(
                AND state IN ('accepted','queued','cancelled','rejected')
              ORDER BY created_at, rowid LIMIT ?3",
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     let rows = statement
         .query_map(
             params![
@@ -596,7 +599,7 @@ pub(super) fn switch_transfer_commands(
             ],
             |row| row.get::<_, String>(0),
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     for (index, row) in rows.enumerate() {
         if index == SCAN_LIMIT {
             return Err(Error::new(
@@ -604,7 +607,7 @@ pub(super) fn switch_transfer_commands(
                 "switch SEND inventory exceeds its safe scan bound; settle older SENDs before switching",
             ));
         }
-        let id = row.map_err(sql_error)?;
+        let id = row.map_err(sql_error!())?;
         if is_brief_tx(connection, &id)? {
             continue;
         }
@@ -724,7 +727,7 @@ fn continuation_task(
             |row| row.get(0),
         )
         .optional()
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     id.map(|id| load_command(connection, &id))
         .transpose()
         .map(Option::flatten)
@@ -1183,7 +1186,7 @@ pub(super) fn handoff_tx(
             "UPDATE commands SET outcome=?1 WHERE id=?2",
             params![encode_json(&outcome)?, original.id],
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     }
     for (ordinal, id) in children.iter().enumerate() {
         let mut child = SubmitCommand::new(id.clone(), "send");
@@ -1210,7 +1213,7 @@ pub(super) fn handoff_tx(
             "UPDATE commands SET parent_command=?1,link_kind='handoff',ordinal=?2 WHERE id=?3",
             params![request.id, ordinal as i64, id],
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     }
     events.extend(super::restart_queue::retire_sealed(
         tx,
@@ -1285,7 +1288,7 @@ fn live_source_ready(tx: &Transaction<'_>, agent: &Agent) -> Result<()> {
             |row| row.get(0),
         )
         .optional()
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     if let Some(open) = open {
         return Err(Error::new(
             ErrorCode::Busy,
@@ -1303,13 +1306,13 @@ fn live_source_ready(tx: &Transaction<'_>, agent: &Agent) -> Result<()> {
 pub(crate) fn current_successor(connection: &Connection, agent: i64) -> Result<Option<String>> {
     let mut statement = connection
         .prepare_cached("SELECT successor FROM agent_successors WHERE agent = ?1")
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     let (mut current, mut cursor) = (None, agent);
     for _ in 0..MAX_SUCCESSOR_CHAIN {
         let Some(next) = statement
             .query_row([cursor], |row| row.get::<_, i64>(0))
             .optional()
-            .map_err(sql_error)?
+            .map_err(sql_error!())?
         else {
             break;
         };
@@ -1357,7 +1360,7 @@ pub(super) fn session_exit_blocker(tx: &Connection, agent: &Agent) -> Result<Opt
             [format!("agent:{}#{}", agent.id, agent.generation)],
             |row| row.get(0),
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     if !started {
         return Ok(None);
     }
@@ -1383,7 +1386,7 @@ pub(super) fn quiescent(tx: &Transaction<'_>, agent: &Agent, destination: bool) 
             |row| row.get(0),
         )
         .optional()
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     if let Some(command) = open {
         return Err(Error::new(
             ErrorCode::Busy,
@@ -1420,7 +1423,7 @@ fn require_no_pending_request(tx: &Transaction<'_>, agent: &Agent, num: i64) -> 
             [num],
             |row| row.get(0),
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     if pending {
         return Err(Error::new(
             ErrorCode::Busy,
@@ -1449,7 +1452,7 @@ fn require_settled_input(tx: &Transaction<'_>, agent: &Agent, num: i64) -> Resul
 /// Only ordinal-zero SEND is the brief; links are the existing command representation.
 pub(super) fn is_brief_tx(tx: &Connection, id: &str) -> Result<bool> {
     tx.query_row("SELECT EXISTS(SELECT 1 FROM commands c JOIN commands p ON p.id=c.parent_command
-        WHERE c.id=?1 AND c.link_kind='handoff' AND c.ordinal=0 AND c.verb='send' AND p.method='swarm.handoff' AND p.verb='handoff')",[id],|row|row.get(0)).map_err(sql_error)
+        WHERE c.id=?1 AND c.link_kind='handoff' AND c.ordinal=0 AND c.verb='send' AND p.method='swarm.handoff' AND p.verb='handoff')",[id],|row|row.get(0)).map_err(sql_error!())
 }
 
 /// Automatic native loss cannot discard withheld work. Explicit Owner cancellation
@@ -1462,7 +1465,7 @@ pub(super) fn held_successor_tx(tx: &Transaction<'_>, id: &str) -> Result<bool> 
         [id],
         |row| row.get(0),
     )
-    .map_err(sql_error)
+    .map_err(sql_error!())
 }
 
 /// Keep only delivery readback mutable in the parent result. No new receipt table.
@@ -1476,7 +1479,7 @@ pub(super) fn refresh_parent_tx(tx: &Transaction<'_>, id: &str, now: i64) -> Res
             [id],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     let state: CommandState = parse_enum(&brief_state, "command state")?;
     let gate = match state {
         CommandState::Applied => "released",
@@ -1486,7 +1489,7 @@ pub(super) fn refresh_parent_tx(tx: &Transaction<'_>, id: &str, now: i64) -> Res
         }
         _ => "queued_until_brief_applied",
     };
-    tx.execute("UPDATE commands SET outcome=json_set(outcome,'$.brief_state',?1,'$.successor_gate',?2),updated_at=?3 WHERE id=?4",params![brief_state,gate,now,parent]).map_err(sql_error)?;
+    tx.execute("UPDATE commands SET outcome=json_set(outcome,'$.brief_state',?1,'$.successor_gate',?2),updated_at=?3 WHERE id=?4",params![brief_state,gate,now,parent]).map_err(sql_error!())?;
     Ok(())
 }
 
@@ -1504,7 +1507,7 @@ pub(super) fn gate_tx(
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     let Some((parent, ordinal)) = link else {
         return Ok(false);
     };
@@ -1514,7 +1517,7 @@ pub(super) fn gate_tx(
             [&parent],
             |row| row.get(0),
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     if !is_brief_tx(tx, &brief_id)? {
         return Err(Error::new(
             ErrorCode::SourceIntegrity,
@@ -1530,7 +1533,7 @@ pub(super) fn gate_tx(
             [&brief_id],
             |row| row.get(0),
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     if ready {
         return Ok(false);
     }

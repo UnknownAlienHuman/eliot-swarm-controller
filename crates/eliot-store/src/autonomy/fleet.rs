@@ -67,9 +67,9 @@ pub(super) fn window_changes(tx: &Connection, from: i64, through: i64) -> eliot_
              OR EXISTS(SELECT 1 FROM turns INDEXED BY autonomy_fleet_turn_window
                        WHERE COALESCE(completed_at, started_at, 0) BETWEEN ?1 AND ?2)",
     )
-    .map_err(crate::sql_error)?
+    .map_err(sql_error!())?
     .query_row(params![from, through], |row| row.get(0))
-    .map_err(crate::sql_error)
+    .map_err(sql_error!())
 }
 
 fn read_project_policy(
@@ -100,10 +100,10 @@ fn read_project_policy(
              ORDER BY a.created_at DESC, a.id DESC
              LIMIT ?3",
         )
-        .map_err(crate::sql_error)?;
+        .map_err(sql_error!())?;
     let mut rows = statement
         .query(params![since, until, FETCH_LIMIT])
-        .map_err(crate::sql_error)?;
+        .map_err(sql_error!())?;
 
     let mut created = 0_u64;
     let mut applied = 0_u64;
@@ -115,18 +115,18 @@ fn read_project_policy(
     let mut input_overflow = false;
     let mut missing_creation_evidence = false;
 
-    while let Some(row) = rows.next().map_err(crate::sql_error)? {
+    while let Some(row) = rows.next().map_err(sql_error!())? {
         if examined == INPUT_CAP {
             input_overflow = true;
             break;
         }
         examined += 1;
 
-        let id = row.get::<_, i64>(0).map_err(crate::sql_error)?;
-        let project = row.get::<_, String>(1).map_err(crate::sql_error)?;
-        let policy_applied = row.get::<_, bool>(2).map_err(crate::sql_error)?;
-        let reason = row.get::<_, Option<String>>(3).map_err(crate::sql_error)?;
-        let has_creation_evidence = row.get::<_, bool>(4).map_err(crate::sql_error)?;
+        let id = row.get::<_, i64>(0).map_err(sql_error!())?;
+        let project = row.get::<_, String>(1).map_err(sql_error!())?;
+        let policy_applied = row.get::<_, bool>(2).map_err(sql_error!())?;
+        let reason = row.get::<_, Option<String>>(3).map_err(sql_error!())?;
+        let has_creation_evidence = row.get::<_, bool>(4).map_err(sql_error!())?;
 
         missing_creation_evidence |= !has_creation_evidence;
         created += 1;
@@ -291,10 +291,10 @@ fn read_usage(
              ORDER BY candidates.observed_at DESC, candidates.agent DESC,
                       candidates.generation DESC, candidates.turn_id DESC",
         ))
-        .map_err(crate::sql_error)?;
+        .map_err(sql_error!())?;
     let mut rows = statement
         .query(params![since, until, FETCH_LIMIT])
-        .map_err(crate::sql_error)?;
+        .map_err(sql_error!())?;
 
     let mut counts = AutonomyUsage {
         manager_input_tokens: 0,
@@ -313,32 +313,32 @@ fn read_usage(
     let mut missing_agent = false;
     let mut tokens = WindowTokens::default();
 
-    while let Some(row) = rows.next().map_err(crate::sql_error)? {
+    while let Some(row) = rows.next().map_err(sql_error!())? {
         if examined == INPUT_CAP {
             input_overflow = true;
             break;
         }
         examined += 1;
 
-        let Some(origin) = row.get::<_, Option<String>>(4).map_err(crate::sql_error)? else {
+        let Some(origin) = row.get::<_, Option<String>>(4).map_err(sql_error!())? else {
             missing_agent = true;
             continue;
         };
         if origin != "eliot" {
             continue;
         }
-        let manager = row.get::<_, bool>(3).map_err(crate::sql_error)?;
+        let manager = row.get::<_, bool>(3).map_err(sql_error!())?;
 
-        let state = row.get::<_, String>(0).map_err(crate::sql_error)?;
+        let state = row.get::<_, String>(0).map_err(sql_error!())?;
         if state != "completed" {
             unsettled_turn = true;
             continue;
         }
-        let Some(usage_json) = row.get::<_, Option<String>>(1).map_err(crate::sql_error)? else {
+        let Some(usage_json) = row.get::<_, Option<String>>(1).map_err(sql_error!())? else {
             missing_usage = true;
             continue;
         };
-        let harness = row.get::<_, String>(2).map_err(crate::sql_error)?;
+        let harness = row.get::<_, String>(2).map_err(sql_error!())?;
         let usage = crate::decode_turn_usage(&usage_json, &harness)?;
         tokens.observe(&usage)?;
 
