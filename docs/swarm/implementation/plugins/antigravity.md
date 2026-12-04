@@ -29,10 +29,12 @@
 - Both scopes use the accepted workflow daemon-loss limit. Reattachment within the limit preserves the original Runtime. Expiry records the deadline in its original journal and ends its owned native process family.
 - A Command Guard refusal on an authenticated permission request answers the exact native request with a one-time rejection or cancellation. The approval closes after delivery, and uncertain writes remain fenced.
 - The installed-version self-check uses the declared native read-only mode and keeps interactive permission checks enabled. It can select an explicitly configured Gemini 4 Hydrogen Low profile for the unattended scenario.
+- A fresh ACP connection uses negotiated `session/resume` for an exact retained session, with `session/load` for agents that only advertise loading. An unresolved dispatched restore retains the original operation.
+- Minimal MCP mode disables Antigravity's default customizations. When Antigravity advertises system prompt append, ACP session setup sends frozen Swarm owner rules through that extension. Antigravity continues to own its native sign-in.
 - ACP receives the scoped Swarm MCP entry for the AgentGeneration or TaskAttempt. The readiness field `swarm_mcp_offered` records that offer. ACP v1 supplies no connected-server inventory. In the Agent view, a completed authenticated Swarm tool call on an exact generation and turn records the observed `eliot-swarm` connection. `mcp_servers_verified` stays false because the full inventory is unknown. Agent approvals keep their existing path. The adapter refuses interactive Task permission requests without Task approval.
 - Stop hook переводит нативное решение continue в общий ответ «block»; иное решение разрешает завершение хода. Сообщение и счёт блокировок формирует [hooks.md](../hooks.md).
 - Документация не описывает onFailure для hooks. До проверки конкретной версии адаптер не рассчитывает на fail-closed реакцию; все обязательные запреты выполняются действиями демона и интегратора.
-- The native CLI route reads structured quota windows from bounded `agy usage --json` output. The reader projects the supported Gemini and Claude groups and discards command text and invocation telemetry. A text-only “Individual quota reached” reply still fails the turn and retains a diagnostic provider hint. Only structured provider evidence enters routing and hold policy.
+- The native CLI route reads structured quota windows from bounded `agy usage --json` output. The response includes supported Gemini and Claude windows. Command text and invocation telemetry are discarded. A text-only “Individual quota reached” reply still fails the turn and retains a diagnostic provider hint. Only structured provider evidence enters routing and hold policy.
 - Failure не запускает общий повтор исходного SEND или provider-switch. Сохраняются явные event rules с self/depth/rate ограничениями и фоновое уведомление о завершившемся процессе: не более одного wake на turn, новый wake требует собственного tool.started и отсутствия более нового хода/stop/interrupt. Это отдельные действия существующих владельцев, не квотный cooldown или гарантия отсутствия любых пользовательских повторов.
 
 ## Инварианты, пределы и отказы
@@ -40,7 +42,7 @@
 - Пределы кадров и progress-stall contract заданы [runtime.md](../runtime.md); адаптер не расширяет их.
 - Неизвестный hook event, ошибка API или незаявленная capability дают явный unsupported/permanent error, а не тихое продолжение как successful delivery.
 - При потерянном ответе на отправку или отмену effect = unknown до сверки; вторая сессия не запускается автоматически.
-- The CLI owns authentication. The quota reader invokes the CLI and receives the structured usage response without accessing its credential storage. See [security.md](../security.md).
+- The CLI owns authentication. Swarm receives a structured quota response from the CLI without accessing its credential storage. See [security.md](../security.md).
 
 ## Внешние факты и проверка
 
