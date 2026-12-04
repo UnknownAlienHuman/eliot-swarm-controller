@@ -13,7 +13,7 @@ use std::{
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
-use tokio::sync::{Mutex as AsyncMutex, MutexGuard, TryLockError};
+use tokio::sync::{Mutex as AsyncMutex, MutexGuard, Semaphore, TryLockError};
 
 const WINDOW: Duration = Duration::from_secs(RPC_LATENCY_WINDOW_SECONDS);
 
@@ -132,21 +132,46 @@ pub(crate) fn record_owner_ack() {
 
 pub(crate) type StoreHandle = Arc<StoreLock>;
 
-pub(crate) struct StoreLock(AsyncMutex<Store>);
+pub(crate) struct StoreLock {
+    writer: AsyncMutex<Store>,
+    ordinary_waiter: Semaphore,
+    owner_gate_waiters: Semaphore,
+}
 
 impl StoreLock {
     pub(crate) fn new(store: Store) -> Self {
-        Self(AsyncMutex::new(store))
+        Self {
+            writer: AsyncMutex::new(store),
+            ordinary_waiter: Semaphore::new(1),
+            owner_gate_waiters: Semaphore::new(8),
+        }
     }
 
     pub(crate) async fn lock(&self) -> MutexGuard<'_, Store> {
-        // Dropping a timed-out acquisition counts the wait it actually spent.
+        // Only one admitted ordinary waiter can be ahead of a reserved Gate
+        // write. Release this permit as soon as the writer is acquired.
         let _wait = STORE_TIMING.try_with(|_| StoreWait(Instant::now())).ok();
-        self.0.lock().await
+        let _waiting = self
+            .ordinary_waiter
+            .acquire()
+            .await
+            .expect("Store lane stays open");
+        self.writer.lock().await
+    }
+
+    pub(crate) async fn lock_owner_gate(&self) -> eliot_core::Result<MutexGuard<'_, Store>> {
+        let _waiting = self.owner_gate_waiters.try_acquire().map_err(|_| {
+            eliot_core::Error::new(
+                eliot_core::ErrorCode::Unavailable,
+                "Owner Gate admission is busy; retry the same decision ID",
+            )
+        })?;
+        let _wait = STORE_TIMING.try_with(|_| StoreWait(Instant::now())).ok();
+        Ok(self.writer.lock().await)
     }
 
     pub(crate) fn try_lock(&self) -> Result<MutexGuard<'_, Store>, TryLockError> {
-        let guard = self.0.try_lock()?;
+        let guard = self.writer.try_lock()?;
         // An immediate acquisition waits for nothing; a failed one is not an
         // acquisition at all and leaves the previous sample untouched.
         let _ = STORE_TIMING.try_with(|timing| {
