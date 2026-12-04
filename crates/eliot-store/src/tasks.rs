@@ -2581,7 +2581,7 @@ pub(super) fn task_owner_wait_on(
         if let Some(plan_id) = split {
             let mut wait = task_owner_wait("analysis_split_draining");
             wait.next_step = format!(
-                "Swarm will verify Runtime drain and final accounting before applying approved child plan {plan_id}."
+                "Swarm will verify Runtime drain and the terminal receipts before applying approved child plan {plan_id}."
             );
             return Ok(wait);
         }
