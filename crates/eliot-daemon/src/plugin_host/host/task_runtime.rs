@@ -18,7 +18,7 @@ use eliot_core::{
     },
 };
 use eliot_plugin::sync::LockExt;
-use eliot_store::{Store, TaskDispatchState, TaskIntentKind, TaskTurnAdmission};
+use eliot_store::{Store, TaskDispatchState, TaskIntentKind, TaskIntentWork, TaskTurnAdmission};
 use serde_json::{Map, Value};
 use std::{path::PathBuf, sync::Arc, time::Duration};
 use tokio::sync::Mutex;
@@ -1401,7 +1401,7 @@ impl PluginHost {
                     slot.insert(RunningPlugin::Task(TaskPluginEntry {
                         endpoint: endpoint.clone(),
                         process: Arc::clone(&process),
-                        identity,
+                        identity: identity.clone(),
                         instance_dir: instance_dir.clone(),
                     }));
                 }
@@ -1436,10 +1436,36 @@ impl PluginHost {
                 drained,
             },
         ));
+        let state = Arc::downgrade(&self.state);
+        let runtime = scope.clone();
         tokio::spawn(async move {
             endpoint.client.wait_closed().await;
-            if let Some(process) = process.upgrade() {
-                process.lock().await.observe_exit(&owner, &endpoint).await;
+            let (Some(process), Some(state)) = (process.upgrade(), state.upgrade()) else {
+                return;
+            };
+            let closed = {
+                let mut process = process.lock().await;
+                process.observe_exit(&owner, &endpoint).await;
+                process.family_closed
+            };
+            if !closed {
+                return;
+            }
+            let result = {
+                let mut store = state.store.lock().await;
+                defer_exited_task_runtime(&mut store, &runtime, &identity)
+            };
+            match result {
+                Ok(events) => state.bus.publish(&events),
+                Err(error) => crate::logging::record(
+                    &SecretPolicy::new(endpoint.source_credentials.iter()),
+                    "task.plugin_exit_recovery",
+                    &[
+                        ("context_id", &runtime.task),
+                        ("attempt", &runtime.attempt_id),
+                    ],
+                    Some(&error),
+                ),
             }
         });
         Ok(client)
@@ -1894,6 +1920,28 @@ impl PluginHost {
             super::remove_empty_instance_dir(&entry.instance_dir);
         }
     }
+}
+
+fn defer_exited_task_runtime(
+    store: &mut Store,
+    runtime: &CommandScope,
+    identity: &ProcessIdentity,
+) -> Result<Vec<eliot_core::Event>> {
+    // A planned Stop owns its exit. Reconcile only an applied start still
+    // bound to this process, through the controller's original-start readback.
+    if !store.task_runtime_intent(runtime)?.is_some_and(|intent| {
+        intent.dispatch_state == TaskDispatchState::Applied
+            && intent.attempt.status == AttemptStatus::Running
+            && intent.process_identity.as_ref() == Some(identity)
+    }) {
+        return Ok(Vec::new());
+    }
+    store.defer_task_runtime_intent(
+        runtime,
+        TaskIntentWork::RecoverStart,
+        "The original Task Runtime exited",
+        now_ms(),
+    )
 }
 
 fn pre_native_auth_refusal(error: &Error) -> Option<&str> {

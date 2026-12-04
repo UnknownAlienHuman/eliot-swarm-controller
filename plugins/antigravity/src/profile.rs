@@ -206,7 +206,7 @@ impl Plan {
     pub fn new(
         params: &AgentStartParams,
         credential: &str,
-        hook_token: &str,
+        hook_token: Option<&str>,
         hook_discovery_dir: &Path,
     ) -> Result<Self> {
         Self::build(params, credential, hook_token, hook_discovery_dir, None)
@@ -223,7 +223,7 @@ impl Plan {
         Self::build(
             params,
             credential,
-            hook_token,
+            Some(hook_token),
             hook_discovery_dir,
             Some(task),
         )
@@ -232,7 +232,7 @@ impl Plan {
     fn build(
         params: &AgentStartParams,
         credential: &str,
-        hook_token: &str,
+        hook_token: Option<&str>,
         hook_discovery_dir: &Path,
         task: Option<&TaskAttemptStartParams>,
     ) -> Result<Self> {
@@ -345,7 +345,7 @@ impl Plan {
             )?
         };
         secrets.push(credential.to_owned());
-        secrets.push(hook_token.to_owned());
+        secrets.extend(hook_token.map(str::to_owned));
         let agent_resume = params
             .resume_from
             .as_ref()
@@ -597,6 +597,7 @@ impl Plan {
             "mode": session.modes.as_ref().map(|modes| modes.current_mode_id.clone()),
             "mcp_servers": null,
             "mcp_servers_verified": false,
+            "swarm_mcp_offered": true,
             "mcp": self.mcp_policy.as_str(),
             "mcp_allow": self.mcp_allow,
             "mcp_config_root": self.mcp_root,

@@ -190,6 +190,14 @@ pub(crate) struct Session {
 }
 
 impl Session {
+    pub(crate) fn runtime_start_identity(&self, start: &str) -> Option<(&str, &str)> {
+        (self.start_command == start
+            && self.ready
+            && self.stop.is_none()
+            && *self.stream.borrow() == StreamState::Open)
+            .then_some((self.scope.as_str(), self.conversation.as_str()))
+    }
+
     pub async fn spawn(
         params: &AgentStartParams,
         plan: &Plan,

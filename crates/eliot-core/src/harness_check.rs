@@ -76,6 +76,11 @@ pub const MAX_HARNESS_CHECK_ERROR_BYTES: usize = 1024;
 /// Rank explicit free and known cheap model families by whole model-id tokens.
 pub fn cheapest_model_rank(model: &str) -> Option<(u8, usize)> {
     let id = model.trim().rsplit('/').next()?;
+    // Antigravity's free-tier Gemini 4 successor to Flash. Select only
+    // the explicitly configured low reasoning variant for unattended checks.
+    if id.eq_ignore_ascii_case("gemini-4-hydrogen-low") {
+        return Some((3, id.len()));
+    }
     id.split(|ch: char| !ch.is_ascii_alphanumeric())
         .filter_map(|token| {
             ["free", "haiku", "mini", "flash", "nano"]

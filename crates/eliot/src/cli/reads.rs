@@ -20,9 +20,10 @@ use eliot_core::api::{
     EventsBoundsResponse, EventsFilter, EventsReadRequest, EventsReadResponse,
     EventsSubscribeRequest, EventsSubscribeResponse, GoalCheckDeadlineSource, HarnessCheckOutcome,
     HarnessDoctorRequest, HarnessDoctorResponse, MAX_SWARM_MCP_TURNS, ObservationPage,
-    ObserveHeavyRequest, ObserveHeavyResponse, ProfileCommandIssue, SwarmWaitRequest,
-    TaskGetRequest, TaskGetResponse, TurnCounterMissing, UsageCost, UsageSummaryRequest,
-    UsageSummaryResponse, UsageTurn, WaitTurnRef,
+    ObserveHeavyRequest, ObserveHeavyResponse, ProfileCommandIssue, RouteQualificationStatus,
+    RoutesQualificationRequest, RoutesQualificationResponse, SwarmWaitRequest, TaskGetRequest,
+    TaskGetResponse, TurnCounterMissing, UsageCost, UsageSummaryRequest, UsageSummaryResponse,
+    UsageTurn, WaitTurnRef,
 };
 use eliot_core::api::{AgentSummary, activity_state_name};
 use eliot_core::{AgentState, Error as CoreError, TurnState};
@@ -702,6 +703,24 @@ pub(crate) async fn run_doctor(
     params
         .validate_response(&response)
         .map_err(Failure::invalid_response)?;
+    let route_qualification: Option<RoutesQualificationResponse> =
+        match eliot_client::client_call_typed(
+            &data_dir,
+            "routes.qualification",
+            &RoutesQualificationRequest::default(),
+        )
+        .await
+        {
+            Ok(report) => Some(report),
+            Err(error) => {
+                diag!("Task route qualification unavailable: {}", error.message);
+                None
+            }
+        };
+    let antigravity_limits = response
+        .harnesses
+        .iter()
+        .any(|entry| entry.harness == "antigravity" && entry.installed);
     let acl_entries = match acl_report {
         Ok(entries) => entries,
         Err(error) => {
@@ -712,6 +731,13 @@ pub(crate) async fn run_doctor(
     if json_output {
         let mut value = serde_json::to_value(&response)
             .map_err(|_| Failure::new(4, "harness.doctor response is invalid"))?;
+        if let Some(report) = route_qualification {
+            value["task_route_qualification"] = serde_json::to_value(report)
+                .map_err(|_| Failure::new(4, "Task route qualification response is invalid"))?;
+        }
+        if antigravity_limits {
+            value["antigravity_runtime_limits"] = serde_json::json!(ANTIGRAVITY_RUNTIME_LIMITS);
+        }
         if !acl_entries.is_empty() {
             let entries = serde_json::to_value(&acl_entries)
                 .map_err(|_| Failure::new(4, "data directory ACL report is invalid"))?;
@@ -723,6 +749,29 @@ pub(crate) async fn run_doctor(
         print_value(&value, true);
     } else {
         print_doctor_table(&response);
+        if antigravity_limits {
+            for limit in ANTIGRAVITY_RUNTIME_LIMITS {
+                outln!("  Antigravity {limit}");
+            }
+        }
+        if let Some(report) = route_qualification.filter(|report| !report.routes.is_empty()) {
+            outln!("\nTask route qualification");
+            for (id, route) in report.routes {
+                match route.status {
+                    RouteQualificationStatus::Qualified => outln!("  {id} qualified"),
+                    RouteQualificationStatus::Stale => {
+                        outln!("  {id} requires `swarm routes qualify {id}`");
+                    }
+                    RouteQualificationStatus::Refused => {
+                        let reason = route.record.and_then(|record| record.refusal).map_or_else(
+                            || "qualification refused".to_owned(),
+                            |r| r.description(),
+                        );
+                        outln!("  {id} {reason}");
+                    }
+                }
+            }
+        }
         if let Some(project_checks) = &response.project_checks {
             use eliot_core::api::ProjectCheckConfiguration;
             match project_checks {
@@ -786,6 +835,12 @@ pub(crate) async fn run_doctor(
     }
     Ok(0)
 }
+
+const ANTIGRAVITY_RUNTIME_LIMITS: [&str; 3] = [
+    "ACP cannot read back a lost native prompt reply. Native completion remains unproven.",
+    "Task steering is unsupported.",
+    "ACP has no effective MCP server inventory. Verify Swarm MCP with a tool call.",
+];
 
 pub(crate) fn report_doctor_acl(
     report: &eliot_core::Result<Vec<eliot_client::ForeignDataDirAce>>,

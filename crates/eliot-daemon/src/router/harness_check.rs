@@ -1115,7 +1115,18 @@ pub(super) fn configure_check_snapshot(snapshot: &mut Value, harness: &str, vers
         json!({"harness": harness, "version": version});
     snapshot["permissions"] = json!("read-only");
     snapshot["approval_policy"] = json!("never");
-    snapshot["native_subagents"] = json!("deny");
+    let profile = HarnessCapabilities::of(harness).profile;
+    if let Some(policy) = profile
+        .native_subagents_policy
+        .filter(|policy| !policy.can_deny)
+        && let Some(&(key, read_only)) = profile.read_only_markers.first()
+    {
+        snapshot["native_subagents"] = json!(policy.default_value());
+        snapshot[key] = json!(read_only);
+        snapshot["dangerously_skip_permissions"] = json!(false);
+    } else {
+        snapshot["native_subagents"] = json!("deny");
+    }
     snapshot["mcp"] = json!("minimal");
     snapshot["mcp_allow"] = json!([]);
 }
