@@ -1,5 +1,7 @@
 # Нативный адаптер Muse Code (MSP)
 
+Отдельный вариант через Gadget SDK/Home Link — это чат и устройство, не этот MSP harness; см. [оценку Gadget SDK](muse-gadget.md).
+
 **Зачем.** Подключить локальный Muse Code через его MSP JSON-RPC протокол по stdio. Это отдельный harness, не ACP и не hosted cloud agent.
 
 **Владеет.** MSP session lifecycle, native turn ids, cursor-based view events, bounded readback, resume preflight и перевод native errors/events в Runtime, Delivery и Attempt.

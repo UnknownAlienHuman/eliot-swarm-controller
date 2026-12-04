@@ -58,6 +58,7 @@ The manifest's `version` is the adapter's SemVer package release, including opti
 
 - Первая волна: [ACP](acp.md), [Codex](codex.md), [Claude Code](claude-code.md), [OpenCode](opencode.md).
 - Вторая волна: [Muse Code](muse-code.md), [Antigravity CLI](antigravity.md), [облачные исполнители](cloud-agents.md).
+- Внешний command/chat путь (не harness): [Muse Gadget SDK и Home Link](muse-gadget.md).
 - Соседние контракты: [GitHub forge](github.md), [проверки](checks.md), [уведомления](notify.md), [удалённый MCP](../remote-mcp.md).
 
 **Этапы.** Развёртывание конкретного адаптера описывается в [backlog.md](../../backlog.md); этот файл задаёт только общий контракт.

@@ -13,31 +13,27 @@ pub(crate) use server::{OwnedServer, SWARM_MCP_SERVER_NAME, ServerLaunch};
 
 #[expect(
     clippy::disallowed_types,
-    reason = "This configures the native child to use its owned OpenCode store."
+    reason = "This configures the native child for its selected OpenCode store."
 )]
 fn apply_store_roots(
     command: &mut tokio::process::Command,
-    config_home: &std::path::Path,
-    data_home: &std::path::Path,
+    config_home: Option<&std::path::Path>,
+    data_home: Option<&std::path::Path>,
     database: Option<&std::path::Path>,
 ) {
-    command
-        .env_remove("OPENCODE_DB")
-        .env("XDG_CONFIG_HOME", config_home)
-        .env("XDG_DATA_HOME", data_home);
-    if let Some(database) = database {
-        apply_login_database(command, database);
+    if let Some(config_home) = config_home {
+        command.env("XDG_CONFIG_HOME", config_home);
     }
-}
-
-#[expect(
-    clippy::disallowed_types,
-    reason = "The native database and OAuth refresh locks must be shared by its OpenCode processes."
-)]
-fn apply_login_database(command: &mut tokio::process::Command, database: &std::path::Path) {
-    command
-        .env("OPENCODE_DB", database)
-        .env("XDG_STATE_HOME", database.with_extension("state"));
+    if let Some(data_home) = data_home {
+        command
+            .env_remove("OPENCODE_DB")
+            .env("XDG_DATA_HOME", data_home);
+    }
+    if let Some(database) = database {
+        command
+            .env("OPENCODE_DB", database)
+            .env("XDG_STATE_HOME", database.with_extension("state"));
+    }
 }
 
 /// Use the same isolated config discovery for serve and both model readers.
