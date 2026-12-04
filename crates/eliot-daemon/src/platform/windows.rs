@@ -24,6 +24,7 @@ use eliot_core::ErrorCode;
 use eliot_core::{
     Error, ProcessIdentity, ProcessRecord, ProcessSample, ProcessSnapshot, ProcessState, Result,
 };
+use eliot_plugin::process_activity::{ProcessActivitySnapshot, ProcessFamilyState};
 use eliot_plugin::sync::LockExt;
 use std::ffi::{OsStr, c_void};
 use std::fs;
@@ -58,8 +59,9 @@ use windows_sys::Win32::System::Diagnostics::ToolHelp::{
 use windows_sys::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, IsProcessInJob, JOB_OBJECT_LIMIT_ACTIVE_PROCESS,
     JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
-    JOBOBJECT_BASIC_PROCESS_ID_LIST, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-    JobObjectBasicAccountingInformation, JobObjectBasicProcessIdList,
+    JOBOBJECT_BASIC_AND_IO_ACCOUNTING_INFORMATION, JOBOBJECT_BASIC_PROCESS_ID_LIST,
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectBasicAccountingInformation,
+    JobObjectBasicAndIoAccountingInformation, JobObjectBasicProcessIdList,
     JobObjectExtendedLimitInformation, OpenJobObjectW, QueryInformationJobObject,
     SetInformationJobObject, TerminateJobObject,
 };
@@ -675,6 +677,7 @@ impl Job {
             family_empty_confirmed: Arc::clone(&self.family_empty_confirmed),
             root: sample.record.identity,
             root_exit: None,
+            activity: ProcessActivitySnapshot::UNKNOWN,
         })
     }
 
@@ -1464,15 +1467,19 @@ pub(crate) struct ProcessObserver {
     family_empty_confirmed: Arc<AtomicBool>,
     root: ProcessIdentity,
     root_exit: Option<Option<i32>>,
+    activity: ProcessActivitySnapshot,
 }
 
 impl ProcessObserver {
     pub(crate) fn runtime(root: ProcessIdentity, name: String) -> Self {
+        // The detached Runtime runs outside its named Job. The Job accounts
+        // for active and exited native processes without the Runtime's own I/O.
         Self {
             query: JobQuery::Runtime(name),
             family_empty_confirmed: Arc::new(AtomicBool::new(false)),
             root,
             root_exit: None,
+            activity: ProcessActivitySnapshot::UNKNOWN,
         }
     }
 
@@ -1480,8 +1487,8 @@ impl ProcessObserver {
         self.root_exit = Some(code);
     }
 
-    pub(crate) fn snapshot(&self, owner: &str, now: i64) -> Result<ProcessSnapshot> {
-        self.query.query(|job| {
+    pub(crate) fn snapshot(&mut self, owner: &str, now: i64) -> Result<ProcessSnapshot> {
+        let (snapshot, activity) = self.query.query(|job| {
             let root = ProcessSample {
                 record: ProcessRecord {
                     identity: self.root.clone(),
@@ -1508,6 +1515,7 @@ impl ProcessObserver {
                     },
                 ),
             };
+            let family_has_members = !pids.is_empty();
             let mut samples = vec![root];
             for pid in pids {
                 if pid == self.root.pid {
@@ -1522,8 +1530,37 @@ impl ProcessObserver {
                     _ => complete = false,
                 }
             }
-            Ok(ProcessSnapshot { samples, complete })
-        })
+            let activity = match job {
+                Some(job) => query_job_activity(job).unwrap_or(ProcessActivitySnapshot {
+                    family: if complete {
+                        if family_has_members {
+                            ProcessFamilyState::Live
+                        } else {
+                            ProcessFamilyState::Exited
+                        }
+                    } else {
+                        ProcessFamilyState::Unknown
+                    },
+                    ..ProcessActivitySnapshot::UNKNOWN
+                }),
+                None if matches!(self.query, JobQuery::Runtime(_))
+                    || self.family_empty_confirmed.load(Ordering::Acquire) =>
+                {
+                    ProcessActivitySnapshot {
+                        family: ProcessFamilyState::Exited,
+                        ..ProcessActivitySnapshot::UNKNOWN
+                    }
+                }
+                None => ProcessActivitySnapshot::UNKNOWN,
+            };
+            Ok((ProcessSnapshot { samples, complete }, activity))
+        })?;
+        self.activity = activity;
+        Ok(snapshot)
+    }
+
+    pub(crate) fn activity_snapshot(&self) -> ProcessActivitySnapshot {
+        self.activity
     }
 
     pub(crate) fn register_pid(
@@ -1598,6 +1635,50 @@ impl ProcessObserver {
             _ => unknown_sample(old, now),
         }
     }
+}
+
+fn query_job_activity(job: HANDLE) -> Result<ProcessActivitySnapshot> {
+    let mut accounting = JOBOBJECT_BASIC_AND_IO_ACCOUNTING_INFORMATION::default();
+    // SAFETY: `job` is an owned query handle and accounting matches the API class.
+    let result = unsafe {
+        QueryInformationJobObject(
+            job,
+            JobObjectBasicAndIoAccountingInformation,
+            (&mut accounting as *mut JOBOBJECT_BASIC_AND_IO_ACCOUNTING_INFORMATION).cast(),
+            size_of::<JOBOBJECT_BASIC_AND_IO_ACCOUNTING_INFORMATION>() as u32,
+            null_mut(),
+        )
+    };
+    if result == 0 {
+        return Err(io_error(
+            "query process-family activity",
+            std::io::Error::last_os_error(),
+        ));
+    }
+    let cpu_100ns = accounting
+        .BasicInfo
+        .TotalUserTime
+        .checked_add(accounting.BasicInfo.TotalKernelTime)
+        .and_then(|time| u64::try_from(time).ok());
+    let cpu_time_ns = cpu_100ns.and_then(|time| time.checked_mul(100));
+    let family = if accounting.BasicInfo.ActiveProcesses == 0 {
+        ProcessFamilyState::Exited
+    } else {
+        ProcessFamilyState::Live
+    };
+    let Some(cpu_time_ns) = cpu_time_ns else {
+        return Ok(ProcessActivitySnapshot {
+            family,
+            ..ProcessActivitySnapshot::UNKNOWN
+        });
+    };
+    Ok(ProcessActivitySnapshot {
+        family,
+        complete: true,
+        cpu_time_ns: Some(cpu_time_ns),
+        read_bytes: Some(accounting.IoInfo.ReadTransferCount),
+        written_bytes: Some(accounting.IoInfo.WriteTransferCount),
+    })
 }
 
 fn job_members(job: HANDLE) -> Result<(Vec<u32>, bool)> {

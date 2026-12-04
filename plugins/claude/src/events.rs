@@ -9,7 +9,7 @@ use self::hooks::{
 use eliot_core::{
     ContextEditPath, ContextItem, ContextOutcome, Error, InjectPoint, NativeEvent, Result,
     SecretPolicy, TurnOutcome as TerminalOutcome, TurnUsage,
-    limits::{MAX_COMMAND_ID_BYTES, MAX_TOOL_COMMAND_BYTES, NATIVE_TERMINAL_DEADLINE_REASON},
+    limits::{MAX_COMMAND_ID_BYTES, MAX_TOOL_COMMAND_BYTES},
     requests::{ApprovalChoice, ApprovalDecision, ApprovalRequest},
 };
 use eliot_plugin::{
@@ -20,9 +20,8 @@ use eliot_plugin::{
     protocol::{HookEvent, HookResponse},
     session::{
         EVENT_DEADLINE, StreamSource, approval_reply_args, attach_final_text, attach_native_error,
-        is_blank_native_text, native_no_write, native_terminal_inactivity, next_input_outcomes,
-        rejected_control, request_event_id, request_reply_applied, unknown_control,
-        with_claimed_context,
+        is_blank_native_text, native_no_write, next_input_outcomes, rejected_control,
+        request_event_id, request_reply_applied, unknown_control, with_claimed_context,
     },
     usage::FirstCallUsage,
 };
@@ -402,6 +401,7 @@ struct PendingRateLimitEvent {
 
 struct EventProcessor {
     host: PeerClient,
+    progress: eliot_plugin::runtime_progress::RuntimeProgressPulse,
     preview: eliot_plugin::turn_preview::PreviewSender,
     preview_message: Option<(String, String)>,
     sink: CommitSink,
@@ -464,8 +464,6 @@ struct EventProcessor {
     stop_drain: StopDrain,
     writes_blocked: bool,
     gap_reported: bool,
-    terminal_deadline: Option<Instant>,
-    terminal_inactivity: std::time::Duration,
     /// Sticky first record-local fault awaiting its gap (planned-stop drain
     /// must not erase it if the immediate record was blocked).
     pending_fault_gap: Option<String>,
@@ -785,7 +783,6 @@ async fn run(
     let mut frames_open = true;
     let mut stream_open = true;
     loop {
-        let terminal_deadline = processor.terminal_deadline;
         // Frames win over controls: a queued terminal settles before any
         // `CheckTurn` behind it is answered.
         tokio::select! {
@@ -824,12 +821,6 @@ async fn run(
                 }
                 let state: StreamState = *stream.borrow();
                 processor.note_stream_state(state).await;
-            }
-            _ = eliot_plugin::retry::wait_until(terminal_deadline) => {
-                if let Err(error) = processor.expire_terminal_deadline().await {
-                    processor.status.source_unknown = true;
-                    processor.status.failure.get_or_insert(*error.message);
-                }
             }
             request = control.recv() => {
                 let Some(request) = request else { break };
@@ -1009,6 +1000,7 @@ impl EventProcessor {
         );
         Self {
             host,
+            progress: eliot_plugin::runtime_progress::RuntimeProgressPulse::default(),
             preview,
             preview_message: None,
             sink,
@@ -1050,8 +1042,6 @@ impl EventProcessor {
             stop_drain: StopDrain::default(),
             writes_blocked: false,
             gap_reported: false,
-            terminal_deadline: None,
-            terminal_inactivity: native_terminal_inactivity(),
             pending_fault_gap: None,
             final_text: None,
             native_failure: None,
@@ -1371,6 +1361,20 @@ impl EventProcessor {
         if matches!(kind, "assistant" | "user") && !is_main_thread(&record) {
             return Ok(());
         }
+        if kind != "result"
+            && let (Some(session_id), Some(turn_id)) = (
+                self.status.session_id.as_deref(),
+                self.status.active_turn_id.as_deref(),
+            )
+            && record.get("session_id").and_then(Value::as_str) == Some(session_id)
+            && record
+                .get("turn_id")
+                .and_then(Value::as_str)
+                .is_none_or(|observed| observed == turn_id)
+        {
+            self.progress
+                .pulse(Some(self.host.clone()), turn_id, &self.credential, None);
+        }
         match kind {
             "system" => self.observe_system(&record).await,
             "command_lifecycle" => self.observe_lifecycle(&record).await,
@@ -1389,15 +1393,6 @@ impl EventProcessor {
                     .is_some_and(|id| id.as_str() != self.status.session_id.as_deref())
                 {
                     return Ok(());
-                }
-                if self.status.active_turn_id.is_some()
-                    && is_main_thread(&record)
-                    && record.get("session_id").and_then(Value::as_str).is_some()
-                    && record
-                        .get("turn_id")
-                        .is_some_and(|id| id.as_str() == self.status.active_turn_id.as_deref())
-                {
-                    self.refresh_terminal_deadline();
                 }
                 if kind == "tool_progress" {
                     return Ok(());
@@ -1704,11 +1699,6 @@ impl EventProcessor {
                 .record_gap("Claude lifecycle did not match the exact submitted turn")
                 .await;
         }
-        if self.status.active_turn_id.as_deref() == Some(parsed.command_uuid.as_str())
-            || self.active_input.as_deref() == Some(parsed.command_uuid.as_str())
-        {
-            self.refresh_terminal_deadline();
-        }
         let state = crate::native::types::CommandLifecycleState::from_native(&parsed.state);
         if state == crate::native::types::CommandLifecycleState::Other {
             self.record_unclassified("claude.command_lifecycle.state", &parsed.state)
@@ -1953,7 +1943,6 @@ impl EventProcessor {
                 )
                 .await;
         };
-        self.refresh_terminal_deadline();
         let main_thread = is_main_thread_assistant(record);
         let model = assistant_model(record);
         let model_output = main_thread
@@ -2242,16 +2231,15 @@ impl EventProcessor {
     }
 
     async fn commit_tool_facts(&mut self, events: Vec<NativeEvent>) -> Result<()> {
-        if !events.is_empty() {
-            if let Err(error) = self.stream_source().commit_tool_events(events).await {
-                if error.failure_where.as_deref() != Some("plugin.events.put") {
-                    self.stream_source()
-                        .note_event_failure(&error, "Claude tool event batch was not confirmed")
-                        .await;
-                }
-                return Err(error);
+        if !events.is_empty()
+            && let Err(error) = self.stream_source().commit_tool_events(events).await
+        {
+            if error.failure_where.as_deref() != Some("plugin.events.put") {
+                self.stream_source()
+                    .note_event_failure(&error, "Claude tool event batch was not confirmed")
+                    .await;
             }
-            self.refresh_terminal_deadline();
+            return Err(error);
         }
         Ok(())
     }
@@ -3156,7 +3144,6 @@ impl EventProcessor {
                 .record_gap("Claude permission ask arrived outside the exact active turn")
                 .await;
         };
-        self.refresh_terminal_deadline();
         let command_id = self.status.active_command_id.clone();
         if let Err(error) = ClaudeClient::preflight_control_response(
             request_id,
@@ -3992,7 +3979,6 @@ impl EventProcessor {
         // The stopped session consumes no more asks: close every retained one
         // before `session.ended`.
         self.close_pending_requests(None).await?;
-        self.terminal_deadline = None;
         let session = self.status.session_id.clone();
         self.stream_source()
             .commit_session_end(session.as_deref())
@@ -4046,43 +4032,10 @@ impl EventProcessor {
     }
 
     async fn commit_event(&mut self, kind: &str, native_id: String, data: Value) -> Result<()> {
-        let current = data["turn_id"]
-            .as_str()
-            .is_some_and(|turn| self.status.active_turn_id.as_deref() == Some(turn));
-        if matches!(kind, "turn.completed" | "session.ended") {
-            self.terminal_deadline = None;
-        }
         self.stream_source()
             .commit_event(kind, native_id, data)
             .await?;
-        if kind == "turn.started" {
-            self.terminal_deadline = Some(Instant::now() + self.terminal_inactivity);
-        } else if current && kind != "turn.unknown" {
-            self.refresh_terminal_deadline();
-        }
         Ok(())
-    }
-
-    fn refresh_terminal_deadline(&mut self) {
-        if let Some(deadline) = &mut self.terminal_deadline {
-            *deadline = Instant::now() + self.terminal_inactivity;
-        }
-    }
-
-    async fn expire_terminal_deadline(&mut self) -> Result<()> {
-        self.terminal_deadline = None;
-        let Some(turn_id) = self.status.active_turn_id.clone() else {
-            return Ok(());
-        };
-        let session_id = self.status.session_id.as_deref().unwrap_or_default();
-        let native_id = format!("claude:{session_id}:{turn_id}:turn.unknown");
-        let mut data = json!({
-            "command_id": self.status.active_command_id,
-            "turn_id": turn_id,
-            "reason": NATIVE_TERMINAL_DEADLINE_REASON,
-        });
-        self.scope_turn_command(&mut data);
-        self.commit_event("turn.unknown", native_id, data).await
     }
 
     async fn record_unclassified(&mut self, site: &'static str, native_tag: &str) -> Result<()> {

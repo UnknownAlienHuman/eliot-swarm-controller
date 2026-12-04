@@ -27,9 +27,7 @@ pub struct TaskAttemptStartParams {
 impl TaskAttemptStartParams {
     pub fn validate(&self) -> crate::Result<()> {
         self.scope.validate()?;
-        if self.deadlines.turn_ms == 0
-            || self.deadlines.tool_ms == 0
-            || self.deadlines.daemon_loss_ms == 0
+        if self.deadlines.daemon_loss_ms == 0
             || self.workspace.trim().is_empty()
             || !self.profile.is_object()
             || !self.target_environment.is_object()
@@ -54,20 +52,16 @@ impl TaskAttemptStartParams {
     }
 }
 
-/// Accepted workflow deadlines carried to a native runtime at start.
+/// Accepted daemon-loss bound carried to a native runtime at start.
+/// Retained starts can carry retired fields alongside this bound.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct RuntimeDeadlines {
-    pub turn_ms: u64,
-    pub tool_ms: u64,
     pub daemon_loss_ms: u64,
 }
 
 impl From<&crate::api::LimitsDefinition> for RuntimeDeadlines {
     fn from(limits: &crate::api::LimitsDefinition) -> Self {
         Self {
-            turn_ms: limits.turn_max_min.saturating_mul(60_000),
-            tool_ms: limits.tool_max_min.saturating_mul(60_000),
             daemon_loss_ms: limits.daemon_lost_min.saturating_mul(60_000),
         }
     }
@@ -363,12 +357,13 @@ impl AgentStartParams {
     }
 
     pub fn validate(&self) -> crate::Result<()> {
-        if self.deadlines.is_some_and(|deadlines| {
-            deadlines.turn_ms == 0 || deadlines.tool_ms == 0 || deadlines.daemon_loss_ms == 0
-        }) {
+        if self
+            .deadlines
+            .is_some_and(|deadlines| deadlines.daemon_loss_ms == 0)
+        {
             return Err(crate::Error::new(
                 crate::ErrorCode::Invalid,
-                "Agent runtime deadlines must be positive",
+                "Agent daemon-loss bound must be positive",
             ));
         }
         Ok(())

@@ -512,7 +512,8 @@ fn task_attempt_usage_turns(
              FROM events
              WHERE task_id=?1 AND task_gen=?2 AND attempt_id=?3 AND family='turn'
                AND ((source='runtime' AND native_id IS NOT NULL)
-                    OR (source='native_readback' AND kind='turn.completed'))
+                    OR (source='native_readback' AND kind='turn.completed')
+                    OR (source='daemon' AND kind='turn.unknown' AND json_extract(data,'$.reason')=?5))
                AND kind IN ('turn.started','turn.completed','turn.unknown','turn.usage')
                AND json_type(data,'$.turn_id')='text' AND json_extract(data,'$.turn_id')<>''
          ), ranked AS (
@@ -532,7 +533,8 @@ fn task_attempt_usage_turns(
         task,
         generation,
         attempt,
-        (MAX_ATTEMPT_USAGE_TURNS + 1) as i64
+        (MAX_ATTEMPT_USAGE_TURNS + 1) as i64,
+        core::limits::NATIVE_PROGRESS_STALLED_REASON,
     ]));
     let mut turns = Vec::new();
     while let Some(row) = db!(rows.next()) {
@@ -2458,10 +2460,6 @@ mod runtime {
                 let Some(wall) = task_turn_wall_available(tx, &scope.task)? else {
                     return Ok(None);
                 };
-                let (_, workflow) = super::tasks::budget_workflow(tx)?;
-                let limit = wall
-                    .unsigned_abs()
-                    .min(workflow.limits.turn_max_min.saturating_mul(60_000));
                 let config = super::config_overlay::task_send_config(tx, scope)?;
                 let changed = tx.execute(
                     "UPDATE task_attempt_custody SET turn_start_op_id=?4,turn_start_state='sending',
@@ -2482,7 +2480,7 @@ mod runtime {
                 ));
                 corrections::pick_task_corrections_tx(tx, scope, turn_op_id, core::TaskAttemptInitialSendParams {
                     scope: scope.clone(), text: text?, next_turn_op_id: None,
-                    previous_turn_id: None, budget_ms: limit, config, corrections: None, correction_texts: Vec::new(),
+                    previous_turn_id: None, budget_ms: wall.unsigned_abs(), config, corrections: None, correction_texts: Vec::new(),
                 }).map(Some)
             })
         }
@@ -2868,7 +2866,6 @@ mod runtime {
             }
             self.task_write(|tx| {
             require_stop_receipt_state(tx, scope, &["sending"])?;
-            require_task_terminal_turn(tx, scope, None, [])?;
             let (process, existing): (Option<String>, Option<String>) = tx.query_row(
                 "SELECT process_identity_json,stop_proof_json FROM task_attempt_custody
                  WHERE task_id=?1 AND gen=?2 AND attempt_id=?3",
@@ -2876,6 +2873,9 @@ mod runtime {
                 |row| Ok((row.get(0)?, row.get(1)?)),
             ).map_err(sql_error!())?;
             let encoded = encode_runtime_json(proof)?;
+            if existing.is_some() || matches!(proof, TaskStopProof::ProcessExited { .. }) {
+                require_task_terminal_turn(tx, scope, None, [])?;
+            }
             if let Some(existing) = &existing {
                 if *existing != encoded {
                     return Err(Error::new(ErrorCode::IdConflict, "Task Attempt already has different stop proof"));
@@ -2891,14 +2891,22 @@ mod runtime {
                         "Task stop proof cannot settle custody while a start is unresolved"));
                 }
             } else if matches!(proof, TaskStopProof::ConfirmedAbsent { .. }) {
+                // An unspawned replacement has no turn to settle. Recovery
+                // already proved the retained turn and drained its source
+                // when it committed the preceding stop.
+                task_terminal_turn_binding(tx, scope)?;
                 let absent: bool = tx.query_row(
                     "SELECT i.state IN ('planned','superseded','refused')
                        AND c.process_identity_json IS NULL AND c.workspace_state IN ('not_reserved','ready','removed')
+                       AND NOT EXISTS (SELECT 1 FROM task_runtime_intents pending
+                         WHERE pending.task_id=i.task_id AND pending.gen=i.gen AND pending.attempt_id=i.attempt_id
+                           AND pending.kind='start' AND pending.state IN ('sending','unknown'))
                        AND ((a.native_work IN ('not_observed','confirmed_absent')
                              AND c.native_scope IS NULL AND c.native_ref IS NULL AND c.turn_start_op_id IS NULL)
                             OR (c.native_scope IS NOT NULL AND c.native_ref IS NOT NULL AND EXISTS (
-                              SELECT 1 FROM task_runtime_intents r WHERE r.attempt_id=c.attempt_id
-                              AND r.kind='readback' AND r.state='confirmed_absent')))
+                              SELECT 1 FROM task_runtime_intents s
+                              WHERE s.task_id=i.task_id AND s.gen=i.gen AND s.attempt_id=i.attempt_id
+                                AND s.kind='stop' AND s.state='confirmed_absent' AND s.updated_at<=i.created_at)))
                      FROM task_runtime_intents i JOIN task_attempts a
                        ON a.task_id=i.task_id AND a.gen=i.gen AND a.attempt_id=i.attempt_id
                      JOIN task_attempt_custody c
@@ -6476,6 +6484,12 @@ impl Store {
                 data: json!({"turn_id": readback.turn_id, "outcome": outcome}),
             };
             // Cold evidence settles custody after exit. It cannot drive live turn detectors.
+            coordination::sync_owner_wait_tx(
+                tx,
+                &turn_recovery::task_stall_subject(&readback.runtime.op_id, &readback.turn_id),
+                None,
+                now,
+            )?;
             insert_task_native_event(tx, event, &readback.runtime, &readback.runtime.op_id, false)
                 .map(Some)
         })

@@ -114,7 +114,6 @@ impl Store {
                 return Ok(None);
             }
             reserve_task_detector_turn_tx(tx, &steer.scope, wall)?;
-            let (_, workflow) = super::super::tasks::budget_workflow(tx)?;
             corrections::pick_task_corrections_tx(
                 tx,
                 &steer.scope,
@@ -124,9 +123,7 @@ impl Store {
                     text: text?,
                     next_turn_op_id: Some(steer.op_id.clone()),
                     previous_turn_id: Some(steer.previous_turn_id.clone()),
-                    budget_ms: wall
-                        .unsigned_abs()
-                        .min(workflow.limits.turn_max_min.saturating_mul(60_000)),
+                    budget_ms: wall.unsigned_abs(),
                     config,
                     corrections: None,
                     correction_texts: Vec::new(),

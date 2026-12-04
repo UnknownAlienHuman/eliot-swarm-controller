@@ -1,7 +1,7 @@
 use super::*;
 use eliot_core::ErrorCode;
 
-pub(super) const CURRENT_SCHEMA_VERSION: i64 = TASK_STOP_WIP_VERSION;
+pub(super) const CURRENT_SCHEMA_VERSION: i64 = REMOVE_RUNTIME_TIMERS_VERSION;
 const HARNESS_CHECK_SCHEMA_VERSION: i64 = 112;
 const WORK_TRUTH_VERSION: i64 = 113;
 const WORK_TRUTH_INTENT_VERSION: i64 = 114;
@@ -74,6 +74,7 @@ const TASK_EXTERNAL_CI_RECEIPT_VERSION: i64 = 181;
 const SCOPED_CONFIG_VERSION: i64 = 182;
 const TRIGGERS_VERSION: i64 = 183;
 const TASK_STOP_WIP_VERSION: i64 = 184;
+const REMOVE_RUNTIME_TIMERS_VERSION: i64 = 185;
 
 fn has_restart_continuation_brief_column(connection: &Connection) -> Result<bool> {
     connection
@@ -3735,6 +3736,24 @@ impl Store {
             self.migrate_sql(
                 "ALTER TABLE task_runtime_intents ADD COLUMN wip_json TEXT;",
                 Some(TASK_STOP_WIP_VERSION),
+            )?;
+        }
+        if current < REMOVE_RUNTIME_TIMERS_VERSION {
+            self.migrate_sql(
+                "UPDATE accepted_definitions
+                    SET definition=json_remove(definition,'$.limits.turn_max_min','$.limits.tool_max_min')
+                    WHERE kind='workflow';
+                 UPDATE accepted_definitions AS saved
+                    SET definition=json_set(definition,'$.route', (
+                        SELECT json_group_array(json_remove(route.value,'$.turn_max_min')
+                                                ORDER BY CAST(route.key AS INTEGER))
+                        FROM json_each(saved.definition,'$.route') AS route
+                    ))
+                    WHERE kind='routes' AND json_type(definition,'$.route')='array';
+                 UPDATE tasks SET counters=json_remove(counters,'$.silence','$.turn_deadlines','$.tool_deadlines');
+                 CREATE INDEX events_task_turn_progress ON events(task_id,task_gen,attempt_id,runtime_id,seq DESC)
+                    WHERE task_id IS NOT NULL AND family IN ('turn','message','tool','request');",
+                Some(REMOVE_RUNTIME_TIMERS_VERSION),
             )?;
         }
         Ok(())

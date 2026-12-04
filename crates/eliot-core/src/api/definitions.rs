@@ -665,8 +665,6 @@ pub struct RouteDefinition {
     /// Retained Agent route metadata. Task qualification reads the measured
     /// version from the Store qualification binding.
     pub verified_version: String,
-    #[serde(default)]
-    pub turn_max_min: Option<u64>,
     /// A migrated profile retains its native model selection until the Owner
     /// replaces this route with a concrete definition.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -727,12 +725,6 @@ impl RouteDefinition {
                     "a legacy profile route cannot declare a verified version",
                 ));
             }
-        }
-        if self.turn_max_min == Some(0) {
-            return Err(Error::new(
-                ErrorCode::Invalid,
-                "turn_max_min must be positive",
-            ));
         }
         validate_price(&self.price)
     }
@@ -812,7 +804,6 @@ impl RoutesDefinition {
             fallback: Vec::new(),
             price: serde_json::Value::String("unknown".into()),
             verified_version: UNVERIFIED_ROUTE_VERSION.into(),
-            turn_max_min: None,
             legacy_profile: Some(profile.to_owned()),
         });
         &mut self.route[index]
@@ -1276,8 +1267,6 @@ impl BudgetDefinition {
 #[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LimitsDefinition {
-    pub turn_max_min: u64,
-    pub tool_max_min: u64,
     #[serde(default = "default_daemon_lost")]
     pub daemon_lost_min: u64,
     pub claim_ttl_min: u64,
@@ -1318,8 +1307,6 @@ fn default_disk_reserve() -> u64 {
 impl Default for LimitsDefinition {
     fn default() -> Self {
         Self {
-            turn_max_min: 60,
-            tool_max_min: 20,
             daemon_lost_min: default_daemon_lost(),
             claim_ttl_min: 10,
             check_ttl_min: default_check_ttl(),
@@ -1334,8 +1321,6 @@ impl Default for LimitsDefinition {
 impl LimitsDefinition {
     fn validate(&self) -> Result<()> {
         let minutes = [
-            self.turn_max_min,
-            self.tool_max_min,
             self.daemon_lost_min,
             self.claim_ttl_min,
             self.check_ttl_min,

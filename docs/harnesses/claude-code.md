@@ -254,9 +254,12 @@ Malformed NDJSON and exact session/turn/request binding failures retain their
 existing error handling. Version numbers in the capture notes above are
 historical evidence snapshots, not exact-version launch gates.
 
-After 30 minutes without bound native activity, a turn with no result settles
-as `unknown` with reason `native_terminal_deadline`. Later bound output is
-retained, and an exact native result can resolve the outcome.
+The shared Runtime detector observes bound native activity and CPU/IO growth in
+the verified process family. A silent turn stays active while the family
+grows. After 30 minutes with neither native events nor family growth, a turn
+with no result settles as `unknown` with reason `native_progress_stalled` and
+numeric evidence under the exact turn binding. Later bound output is retained,
+and an exact native result can resolve the outcome.
 
 | Eliot verb | Mechanism / limitation |
 | --- | --- |

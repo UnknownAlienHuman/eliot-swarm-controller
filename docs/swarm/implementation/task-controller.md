@@ -4,7 +4,7 @@
 
 **Зачем.** Один владелец политики Task: назначение, приёмка, разбор, бюджет и gate. Состояние процесса, нативного хода и внешнего эффекта остаётся у своих владельцев.
 
-**Владеет.** Переходы Task и Attempt; Candidate (создаёт), Verdict, Gate, Stop; детектор (ложное «готово», нет прогресса, тишина, отказы ревью, дедлайны); разбор застрявшей задачи; типизированный blocked; сроки ожиданий; бюджет порциями; ручной/автоматический режим (gate auto | owner); дочерние задачи и пробуждение; сборка пакета передачи.
+**Владеет.** Переходы Task и Attempt; Candidate (создаёт), Verdict, Gate, Stop; quality detector (ложное «готово», нет прогресса между завершёнными ходами, отказы ревью); разбор застрявшей задачи; типизированный blocked; сроки ожиданий; бюджет порциями; ручной/автоматический режим (gate auto | owner); дочерние задачи и пробуждение; сборка пакета передачи.
 
 **Вход.** События Task из таблицы событий ([automata.md](automata.md)): от планировщика, runtime, check runner, ревьюера, интегратора, детектора, владельца, сверки.
 
@@ -23,7 +23,7 @@
 
 **Зависит от.** [automata.md](automata.md) (полная таблица переходов — обязательна), [store.md](store.md), [daemon.md](daemon.md) (захват, поколения, сверка), [integrator.md](integrator.md) (очередь), [config.md](config.md) (workflow.toml: gate, бюджет, сроки).
 
-**Статус.** Проверка таблиц описана в [tools/README.md](../tools/README.md); она не доказывает работу runtime. Пороги детектора, сроки и размер порций — гипотеза; польза ролей измеряется по принятому результату.
+**Статус.** Проверка таблиц описана в [tools/README.md](../tools/README.md); она не доказывает работу runtime. Порог shared progress detector закреплён контрактом runtime.md, другие пороги детектора и размер порций требуют измерения; польза ролей измеряется по принятому результату.
 
 Донор: `crates/eliot-daemon/src/router/goals.rs`, `goal_scope.rs`, `git_monitor.rs`, `crates/eliot-store/src/goals.rs`, `project_assignment.rs`, `crates/eliot-core/src/api/instructions.rs`; детали разбора — [code-map.toml](../code-map.toml). Stage 7 anchors at the opening base: workflow edit and export via `crates/eliot-daemon/src/router/config_ops.rs:74` and `crates/eliot-store/src/definitions.rs:251`, budget decision at `crates/eliot-store/src/task_attempts.rs:332`, exact report and review subjects at `crates/eliot-store/src/tasks.rs:3650` and `crates/eliot-store/src/tasks.rs:3696`, and terminal Workspace removal at `crates/eliot-store/src/task_integration.rs:2092`.
 Stage 8 callback and committed continuation evidence — [existing false-done continuation at task_attempts.rs:2398](../../../crates/eliot-store/src/task_attempts.rs#L2398), [counter writer at tasks.rs:4367](../../../crates/eliot-store/src/tasks.rs#L4367), [task_attempts.rs:2398](../../../crates/eliot-store/src/task_attempts.rs#L2398).
@@ -117,7 +117,7 @@ Manager передаёт task.plan: полный следующий набор �
 
 ### Детектор
 
-Признаки отслеживает код. В первой волне четыре сигнала и два дедлайна; остальные отложены до данных. Обрыв хода ошибкой API ловится классификацией ошибок (раздел 7 [↗](routing.md)), а не детектором. Счётчики — повод для разбора, а не критерий качества.
+Признаки отслеживает код. Завершённые ходы с неизменными F/K остаются отдельным quality no-progress сигналом. Застой открытого хода определяется общим Runtime progress detector для Agents и Task Attempts в [runtime.md](runtime.md). Обрыв хода ошибкой API ловится классификацией ошибок (раздел 7 [↗](routing.md)), а не детектором. Счётчики — повод для разбора, а не критерий качества.
 
 Отпечаток и ключ исхода (определение; детектор — с этапа 3, Stop hook — с этапа 8).
 - Отпечаток F = (HEAD^{tree}, дайджест грязного содержимого). Дайджест — sha256 по `git status --porcelain=v2 -z --untracked-files=all` и содержимому изменённых и новых файлов; игнорируемые git файлы и `.swarm/` (через info/exclude) не входят. Ветка и сообщение коммита не входят: амендом или переименованием ветки прогресс не изображается. Неполное чтение (ошибка Git, таймаут) даёт Incomplete: это неизвестное наблюдение, которое не увеличивает и не сбрасывает счётчики застоя. Оно не доказывает прогресс.
@@ -130,18 +130,14 @@ Manager передаёт task.plan: полный следующий набор �
 | --- | --- | --- | --- |
 | ложное «готово» | для change: пустой дифф или проверки упали после «готово» | 1-й раз; 2-й подряд | вернуть агенту текст ошибки; на 2-й — разбор |
 | нет прогресса | завершённые ходы с полными неизменными F/K без нового Candidate/report | 15 подряд; затем следующий завершённый ход после steer без прогресса | первый no_progress — один steer; второй — разбор |
-| тишина | нет событий от runtime и нет CPU | 5 мин пометка (как у kandev), 10 мин действие (наше допущение) | 1-я — ping, 2-я — interrupt и resume, 3-я — held(analysis): ход прерывается, Attempt parked ([automata.md](automata.md), silence) |
+| открытый ход застыл | нет нативных событий и нет CPU/IO growth в verified process family | единый 30-минутный no-progress window для Agent и Task Attempt | `turn.unknown`, причина `native_progress_stalled`, численные факты в Owner Envelope; точный turn остаётся unknown до late terminal/readback или recovery по exit path ([runtime.md](runtime.md), [automata.md](automata.md)) |
 | ревью отклоняет | подряд | 3 | разбор |
-| дедлайн хода | ход идёт дольше turn\_max\_min (стартово 60) | 1-й; 2-й на задаче | interrupt и resume; на 2-й — разбор (turn\_deadlines) |
-| дедлайн инструмента | один вызов инструмента дольше tool\_max\_min (стартово 20) | 1-й; 2-й на задаче | interrupt; на 2-й — разбор (tool\_deadlines) |
 
-Дедлайны ловят харнесс, который завис с загруженным CPU: детектор тишины его не видит.
-
-До этапа 6 сигнал тишины — отсутствие нативных событий харнесса по текущему потоку событий плагина; сигнала CPU до подключения runtime нет. Ping, interrupt и resume идут через текущие операции агента плагина (внутренние действия демона, не METHODS) (решение аудита 01.12.2026).
+Ход с молчащим build или benchmark не считается застывшим, пока процессная семья показывает CPU/IO growth. Ожидающий известного native approval или owner input не является активным ходом для sampling. Stream gap или unverified custody сбрасывает интервал наблюдения. Отсутствие достоверных custody или activity данных оставляет результат unknown и не доказывает stall. Сам порог не прерывает процесс, не повторяет unresolved effect и не назначает новый Attempt.
 
 Счётчики и условия сброса определены только в [automata.md](automata.md). no_progress_turns считает завершённые ходы, no_progress — этап эскалации (steer, затем разбор). Resume и повтор одного Event ничего не обнуляют; неполное наблюдение не выдаётся за прогресс. Новый gen не сбрасывает бюджет Task, auto_extends и историю Stop.
 
-Правила детектора: единичное наблюдение не доказывает застой; работающий инструмент оценивается по своему дедлайну; steer выдаётся один раз на серию; текущий Attempt подтверждается соединением; diff и CheckRun проверяются кодом. Ослабление проверок вне разрешённого scope отвергается интегратором, а не принимается как прогресс. Пороги — стартовая гипотеза, не научно доказанный оптимум; источники решений — [RULES.md](../RULES.md) и [STATUS.md](../STATUS.md).
+Правила detector: единичное наблюдение не доказывает застой; native events и рост CPU/IO verified family сбрасывают no-progress window; текущий Attempt подтверждается соединением; diff и CheckRun проверяются кодом. Ослабление проверок вне разрешённого scope отвергается интегратором, а не принимается как прогресс. 30 минут — согласованный контрактный порог, а не измеренный оптимум; источники решений — [RULES.md](../RULES.md) и [STATUS.md](../STATUS.md).
 
 ### Разбор
 
@@ -157,7 +153,7 @@ Manager передаёт task.plan: полный следующий набор �
 
 Таймер даёт событие проверки причины, а не разрешение повторять эффект. claimed учитывает launch_failures; после трёх не-route сбоев — held(infra), а не бесконечный возврат в ready. Review и analysis имеют ограниченные повторы по одному subject; третья ошибка/смерть/TTL требует восстановления инфраструктуры, не четвёртого бесконечного назначения. Checking повторяется по ограниченному протоколу CheckRun; integrating читает источник конкретного шага. Held_ttl напоминает и сверяет причину, но не снимает budget/auth/owner stop. Сбой инфраструктуры владельца не ждёт: held(infra) и исчерпанную серию reviewer, analyst или manager снимает проба причины — повтор запуска, раннера или назначения с интервалом, растущим как у Hold ([routing.md](routing.md#hold-и-квота)); успех даёт infra_fixed. For a retained Workspace base failure, the Task controller probes the approved origin after the previous Attempt closes. It grows the delay from `probe_min` to `probe_max_min` and commits `infra_fixed` only if the exact hold and Project registration still match. The Owner can also confirm repair manually with `swarm task infra-fixed` at the expected revision. The wait Envelope includes the command. Платной остаётся только реально начатая работа, поэтому повторы ограничены бюджетом. Точные условия, сбросы и возврат после infra_fixed — [automata.md](automata.md).
 
-Локальные интервалы хода и бюджет используют монотонное активное время; JWT/Grant, расписания, сроки хранения и внешние абсолютные retry-until — UTC. Сон, перезагрузка и скачок часов обрабатываются по [runtime.md](runtime.md) и [operations.md](operations.md): нельзя переносить значение monotonic между boot или начислять время сна как работу агента. При wake сначала сверяются процессы и внешние сроки, затем разрешаются эффекты.
+Task budget использует монотонное активное время; JWT/Grant, расписания, сроки хранения и внешние абсолютные retry-until — UTC. Сон, перезагрузка и скачок часов обрабатываются по [runtime.md](runtime.md) и [operations.md](operations.md): нельзя переносить значение monotonic между boot или начислять время сна как работу агента. При wake сначала сверяются процессы и внешние сроки, затем разрешаются эффекты.
 
 ### Цель не бросается, но платные попытки конечны
 

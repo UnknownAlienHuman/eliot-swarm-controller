@@ -110,7 +110,10 @@ pub use resolution::{
     ConfigureReadback, RemovalEvidence, TurnInactiveProof, WorkspaceLaunchCleanup,
 };
 pub use retention::{RetentionReport, RetentionSpaceStatus, StoreCompactionReport};
-pub use turn_recovery::{ActiveTurnRecovery, HistoricalTurn, HistoricalTurnCursor, RecoveredTurn};
+pub use turn_recovery::{
+    ActiveTurnRecovery, HistoricalTurn, HistoricalTurnCursor, NativeTurnProgress, RecoveredTurn,
+    TurnStallEvidence,
+};
 pub use usage::ResolvedUsageScope;
 pub use workspace::StandWorkspaceRecord;
 
@@ -3529,6 +3532,9 @@ impl Store {
                    AND json_extract(c.data, '$.status') = 'completed'
                    AND (({legacy_workspace_filter}
                          AND json_extract(c.data, '$.git_branch_switch.branch') IS NOT NULL)
+                        OR (json_extract(s.data, '$.tool') = 'commandExecution'
+                            AND json_extract(c.data, '$.exit_code') = 0
+                            AND json_type(s.data, '$.cwd') = 'text')
                         OR (json_extract(c.data, '$.tool_kind') = 'shell'
                             AND json_extract(s.data, '$.tool_kind') = 'shell'
                             AND json_type(c.data, '$.shell_execution_cwd') = 'text'))
