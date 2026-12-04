@@ -5173,7 +5173,7 @@ impl Router {
             default_goal_objective,
         ) = {
             let store = self.inner.store.lock().await;
-            hierarchy::authorize_agent_read(&store, principal, id, None)?;
+            hierarchy::authorize_agent_status_read(&store, principal, id, None)?;
             let agent = store.get_agent(id)?.ok_or_else(|| {
                 Error::new(ErrorCode::NotFound, format!("Agent {id} was not found"))
             })?;
@@ -6026,7 +6026,8 @@ impl Router {
         let id = request.id.as_str();
         let mut response = {
             let store = self.inner.store.lock().await;
-            hierarchy::authorize_agent_read(&store, principal, id, request.generation)?;
+            let child_generation =
+                hierarchy::authorize_agent_status_read(&store, principal, id, request.generation)?;
             let agent = store.get_agent(id)?.ok_or_else(|| {
                 Error::new(ErrorCode::NotFound, format!("Agent {id} was not found"))
             })?;
@@ -6037,7 +6038,7 @@ impl Router {
                 } if caller_id == id => Some(*generation),
                 _ => None,
             };
-            let generation_filter = request.generation.or(self_generation);
+            let generation_filter = request.generation.or(self_generation).or(child_generation);
             let generation = generation_filter.unwrap_or(agent.generation);
             if let Some(before) = &request.before
                 && (before.generation > generation
