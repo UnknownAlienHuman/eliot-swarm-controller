@@ -3565,13 +3565,22 @@ pub(super) mod runtime {
             // Check the exiting writer's scanned WIP before the replacement
             // start becomes the latest start for this Attempt.
             let retained_wip = stop_wip_json(tx, &stop_scope, &proof, wip)?;
-            events.extend(persist_task_execution_transition_tx(tx, &settled, None, now)?);
+            // Continue consumes the old Runtime's exit proof when resetting
+            // custody for the resumed session. Record it in this transaction
+            // before persisting the replacement intent.
             tx.execute(
-                "UPDATE task_attempt_custody SET stop_proof_json=CASE WHEN ?6 THEN NULL ELSE ?4 END,
-                   process_identity_json=CASE WHEN ?6 THEN NULL ELSE process_identity_json END,updated_at=?5
+                "UPDATE task_attempt_custody SET stop_proof_json=?4,updated_at=?5
                  WHERE task_id=?1 AND gen=?2 AND attempt_id=?3",
-                params![start.task, start.r#gen, start.attempt_id, encode_runtime_json(&proof)?, now, retry],
+                params![start.task, start.r#gen, start.attempt_id, encode_runtime_json(&proof)?, now],
             ).map_err(sql_error!())?;
+            events.extend(persist_task_execution_transition_tx(tx, &settled, None, now)?);
+            if retry {
+                tx.execute(
+                    "UPDATE task_attempt_custody SET stop_proof_json=NULL,process_identity_json=NULL,
+                       updated_at=?4 WHERE task_id=?1 AND gen=?2 AND attempt_id=?3",
+                    params![start.task, start.r#gen, start.attempt_id, now],
+                ).map_err(sql_error!())?;
+            }
             tx.execute(
                 "UPDATE task_runtime_intents SET state='confirmed_absent',updated_at=?2,wip_json=?3
                  WHERE op_id=?1 AND kind='stop' AND state IN ('planned','sending','unknown')",
