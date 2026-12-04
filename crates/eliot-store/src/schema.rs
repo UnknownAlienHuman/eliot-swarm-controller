@@ -1,7 +1,7 @@
 use super::*;
 use eliot_core::ErrorCode;
 
-pub(super) const CURRENT_SCHEMA_VERSION: i64 = EXTERNAL_CALL_ID_RETENTION_VERSION;
+pub(super) const CURRENT_SCHEMA_VERSION: i64 = TASK_COUNTER_BUDGET_REMOVAL_VERSION;
 const HARNESS_CHECK_SCHEMA_VERSION: i64 = 112;
 const WORK_TRUTH_VERSION: i64 = 113;
 const WORK_TRUTH_INTENT_VERSION: i64 = 114;
@@ -77,6 +77,7 @@ const TASK_STOP_WIP_VERSION: i64 = 184;
 const REMOVE_RUNTIME_TIMERS_VERSION: i64 = 185;
 const EXTENSION_CONFIG_VERSION: i64 = 186;
 const EXTERNAL_CALL_ID_RETENTION_VERSION: i64 = 187;
+const TASK_COUNTER_BUDGET_REMOVAL_VERSION: i64 = 188;
 
 fn has_restart_continuation_brief_column(connection: &Connection) -> Result<bool> {
     connection
@@ -3795,6 +3796,50 @@ impl Store {
                             ELSE 0 END);"
                 ),
                 Some(EXTERNAL_CALL_ID_RETENTION_VERSION),
+            )?;
+        }
+        if current < TASK_COUNTER_BUDGET_REMOVAL_VERSION {
+            // Retain immutable usage and admission history. The existing
+            // launch recovery retires a parked writer only after its custody
+            // settles, then ordinary claim rechecks the Task and its route.
+            self.migrate_sql(
+                "UPDATE messages SET owner_wait_closed_at=unixepoch()*1000
+                   WHERE recipient=0 AND owner_wait_closed_at IS NULL
+                     AND thread IN (SELECT 'task:'||id FROM tasks
+                                    WHERE status='held' AND held_reason IN ('budget','gate:budget_extend'))
+                     AND json_valid(text)
+                     AND json_extract(text,'$.reason') IN
+                         ('task_budget','task_gate_budget_extend','budget');
+                 UPDATE tasks
+                   SET status=CASE
+                         WHEN held_reason_before IN ('analysis','children') THEN 'held'
+                         WHEN current_attempt_id IS NOT NULL
+                           AND COALESCE(prev_status,'ready') IN ('running','claimed','ready') THEN 'held'
+                         WHEN prev_status IN ('checking','review','queued') THEN prev_status
+                         ELSE 'ready' END,
+                       held_reason=CASE
+                         WHEN held_reason_before IN ('analysis','children') THEN held_reason_before
+                         WHEN current_attempt_id IS NOT NULL
+                           AND COALESCE(prev_status,'ready') IN ('running','claimed','ready') THEN 'infra'
+                         ELSE NULL END,
+                       counters=CASE WHEN COALESCE(held_reason_before,'') NOT IN ('analysis','children')
+                         AND current_attempt_id IS NOT NULL
+                         AND COALESCE(prev_status,'ready') IN ('running','claimed','ready')
+                         THEN json_set(counters,'$.infra_retry',json_object(
+                             'rev',rev,'kind','launch','failures',0,'next_at',unixepoch()*1000))
+                         ELSE counters END,
+                       queue_ticket=CASE WHEN prev_status='queued' AND queue_ticket=0 THEN COALESCE((
+                         SELECT MAX(e.seq) FROM events e WHERE e.family='task'
+                            AND COALESCE(json_extract(e.data,'$.task_id'),json_extract(e.data,'$.scope.task'))=tasks.id
+                         ),0) ELSE queue_ticket END,
+                       held_reason_before=NULL,
+                       gate_wait=NULL,
+                       updated_at=unixepoch()*1000
+                 WHERE status='held' AND held_reason IN ('budget','gate:budget_extend');
+                 UPDATE tasks SET gate_wait=NULL
+                   WHERE status='held' AND held_reason='blocked:owner_stop'
+                     AND held_reason_before IN ('budget','gate:budget_extend');",
+                Some(TASK_COUNTER_BUDGET_REMOVAL_VERSION),
             )?;
         }
         Ok(())

@@ -408,7 +408,6 @@ fn task_sections(snapshot: &TaskGetResponse) -> Vec<KeyedView> {
     };
     if let Some(wait) = &detail.wait {
         let reason = match wait.reason.as_str() {
-            "task_gate_budget_extend" => "Budget extension Gate".to_owned(),
             "gate:merge" | "integration_owner_gate" => "Main publication Gate".to_owned(),
             reason => eliot_core::reason_words(reason),
         };
@@ -505,53 +504,6 @@ fn task_sections(snapshot: &TaskGetResponse) -> Vec<KeyedView> {
             page_ui::panel(tokens::spacing::SM, lines),
         ));
     }
-    let budget = &detail.budget;
-    let mut lines = vec![
-        KeyedView::new("head", page_ui::heading("Budget")),
-        kv(
-            "attempts",
-            "Attempts left",
-            &budget.attempts_left.to_string(),
-        ),
-        kv(
-            "wall",
-            "Wall time left",
-            &duration_label(budget.wall_left_ms),
-        ),
-        kv(
-            "reserved",
-            "Wall time reserved",
-            &duration_label(budget.wall_reserved_ms),
-        ),
-        kv(
-            "cost",
-            "USD left",
-            &budget
-                .usd_left
-                .map_or_else(|| "Unknown".to_owned(), |usd| format!("{usd:.2}")),
-        ),
-    ];
-    if budget.unknown_charge {
-        lines.push(KeyedView::new(
-            "charge",
-            page_ui::quiet("A charge is awaiting readback."),
-        ));
-    }
-    if let Some(gate) = &budget.gate_id {
-        lines.push(kv("gate", "Budget extension Gate", gate));
-        lines.push(kv(
-            "extension",
-            "Proposed extension",
-            &format!(
-                "{} attempts, {} h",
-                budget.extend_attempts, budget.extend_wall_hours
-            ),
-        ));
-    }
-    items.push(KeyedView::new(
-        "budget",
-        page_ui::panel(tokens::spacing::SM, lines),
-    ));
     items.push(task_usage_panel(&detail.usage));
     items.push(task_history_panel(&detail.history));
     if let Some(gate) = &detail.gate {
@@ -738,10 +690,17 @@ fn task_usage_panel(usage: &eliot_core::api::TaskUsageView) -> KeyedView {
             "Attempt",
             &format!("{} · generation {}", attempt.attempt_id, attempt.generation),
         ));
+        if let Some(wall_ms) = attempt.wall_ms {
+            lines.push(kv(
+                &format!("wall-{}", attempt.attempt_id),
+                "Active wall time",
+                &format!("{} min", wall_ms / 60_000),
+            ));
+        }
         if attempt.reservation_unresolved {
             lines.push(KeyedView::new(
                 format!("reservation-{}", attempt.attempt_id),
-                page_ui::quiet("A budget reservation is unresolved."),
+                page_ui::quiet("Usage settlement is unresolved."),
             ));
         }
         if attempt.turns.is_empty() {
@@ -1020,14 +979,6 @@ fn wrapped(text: &str) -> View {
         .text_wrapping(TextWrapping::Wrap)
         .is_text_selection_enabled(true)
         .into()
-}
-
-fn duration_label(ms: i64) -> String {
-    if ms >= 60_000 {
-        format!("{} h {} min", ms / 3_600_000, (ms / 60_000) % 60)
-    } else {
-        format!("{} s", ms / 1_000)
-    }
 }
 
 fn stop_label(status: TaskStopStatus) -> &'static str {

@@ -149,7 +149,7 @@ fn admit_folder_task_tx(
             "folder Task project changed before admission",
         ));
     }
-    let (workflow_revision, _) = tasks::budget_workflow(tx)?;
+    let (workflow_revision, _) = tasks::accepted_task_workflow(tx)?;
     if workflow_revision != input.workflow_revision {
         return Err(Error::new(
             ErrorCode::BadState,

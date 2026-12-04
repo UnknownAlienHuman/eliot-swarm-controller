@@ -85,19 +85,13 @@ impl Store {
                 params![steer.op_id, scope_json, steer.previous_turn_id],
                 |row| row.get(0),
             ));
-            let (budget, reserved, usd_left, unresolved) =
-                super::super::tasks::budget_balance(tx, &steer.scope.task)?;
-            let wall = budget.saturating_sub(reserved);
             let route = &state
                 .current_attempt
                 .as_ref()
                 .expect("checked current Attempt")
                 .route_binding;
-            let permitted = active
-                && wall > 0
-                && !unresolved
-                && usd_left.is_none_or(|left| left > 0.0)
-                && task_account_blocker_on(tx, route, Some(&steer.scope))?.is_none();
+            let permitted =
+                active && task_account_blocker_on(tx, route, Some(&steer.scope))?.is_none();
             let config = super::super::config_overlay::task_send_config(tx, &steer.scope)?;
             let changed = db!(tx.execute(
                 "UPDATE task_detector_steers SET state=?2,updated_at=?3,config_revision=?5
@@ -113,7 +107,6 @@ impl Store {
             if !permitted || changed != 1 {
                 return Ok(None);
             }
-            reserve_task_detector_turn_tx(tx, &steer.scope, wall)?;
             corrections::pick_task_corrections_tx(
                 tx,
                 &steer.scope,
@@ -123,7 +116,6 @@ impl Store {
                     text: text?,
                     next_turn_op_id: Some(steer.op_id.clone()),
                     previous_turn_id: Some(steer.previous_turn_id.clone()),
-                    budget_ms: wall.unsigned_abs(),
                     config,
                     corrections: None,
                     correction_texts: Vec::new(),
@@ -149,7 +141,7 @@ impl Store {
             if changed != 1 {
                 return Ok(Vec::new());
             }
-            settle_task_detector_turn_tx(tx,steer,outcome,turn_id,now)?;
+            settle_task_detector_turn_tx(tx,steer,turn_id,now)?;
             let wait = matches!(outcome, TaskDispatchState::Unknown | TaskDispatchState::Refused).then(|| core::api::OwnerWait {
                 reason: "detector_steer".into(),
                 next_step: if outcome == TaskDispatchState::Unknown {

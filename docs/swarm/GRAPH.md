@@ -38,7 +38,7 @@ Outbox и export_pending — служебные записи атомарног�
 | Task → reviewer/analyst | Ответ принадлежит действующему attempt_id, rev и кандидату | Admission и controller |
 | ExecutionScope → Runtime | Одна immutable owner identity на Runtime: AgentGeneration либо TaskAttempt; Task rev и effect receipts имеют отдельные frozen fences и остаются привязаны к своему scope | Harness supervisor, runtime journal |
 | ExecutionScope → Workspace | Не более одного писателя; остановка/отзыв Task gen не равны освобождению Task workspace | Workspace и runtime |
-| Task → parent/depends | Нет циклов; глубина, scope и бюджет ограничены | Task API и Store |
+| Task → parent/depends | Нет циклов; глубина и scope ограничены | Task API и Store |
 | Candidate → CheckRun/Verdict/Gate | Допуск по rev/gen/base/tree и текущей политике | Controller, интегратор перед эффектом |
 | Candidate → IntegrationStep | Source commit и отправляемый squash new_oid различимы | Журнал интегратора |
 | Task → done | Для change достижим new_oid шага; для no_change/report/родителя — своё основание | Автоматы и reconcile |

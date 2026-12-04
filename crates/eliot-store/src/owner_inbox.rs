@@ -1925,11 +1925,11 @@ fn project_holds(
                     'provider.hold_probe_outcome_unknown','provider.hold_cleared','provider.hold_probe_deferred')),0),
                 EXISTS(SELECT 1 FROM commands c WHERE c.id=h.probe_command AND c.state IN ('accepted','queued','dispatched')),
                 h.source, m.delivery_id, h.task_probe_op IS NOT NULL,
-                CASE WHEN h.task_only=1 AND h.kind='model_removed' THEN m.text END
+                CASE WHEN h.task_only=1 THEN m.text END
          FROM provider_holds h
          LEFT JOIN messages m ON m.thread='hold:' || h.scope
             AND m.recipient=0 AND m.owner_wait_closed_at IS NULL
-         WHERE h.state IN ('held','probing')", "h.scope=?1", bindings)?;
+         WHERE h.state IN ('held','probing') AND (h.task_only=0 OR m.delivery_id IS NOT NULL)", "h.scope=?1", bindings)?;
     let rows = stmt
         .query_map(bindings, |r| {
             Ok((
@@ -1969,7 +1969,7 @@ fn project_holds(
             source,
             delivery,
             task_probe,
-            model_removed_wait,
+            task_hold_wait,
         ) = row.map_err(sql_error!())?;
         let state = match raw_state.as_str() {
             "held" => eliot_core::ProviderHoldState::Held,
@@ -1988,6 +1988,7 @@ fn project_holds(
             "model_removed" => eliot_core::ProviderRestrictionKind::ModelRemoved,
             "model_mismatch" => eliot_core::ProviderRestrictionKind::ModelMismatch,
             "breaker" => eliot_core::ProviderRestrictionKind::Breaker,
+            "outage" => eliot_core::ProviderRestrictionKind::Outage,
             _ => {
                 return Err(crate::Error::new(
                     ErrorCode::Corrupt,
@@ -2035,10 +2036,12 @@ fn project_holds(
                 automatic_probes: u32::try_from(attempts).unwrap_or_default(),
                 probe_outcome_unknown: unknown,
             });
-            if let Some(model_removed_wait) = model_removed_wait {
-                wait = serde_json::from_str(&model_removed_wait).map_err(|_| {
-                    crate::Error::new(ErrorCode::Corrupt, "invalid model removal Hold Envelope")
-                })?;
+            if let Some(task_hold_wait) = task_hold_wait {
+                let retained: eliot_core::api::OwnerWait = serde_json::from_str(&task_hold_wait)
+                    .map_err(|_| {
+                        crate::Error::new(ErrorCode::Corrupt, "invalid Task provider Hold Envelope")
+                    })?;
+                wait.owner_action = retained.owner_action;
             }
             if task_probe && !unknown {
                 wait.next_step = "Read the result of the in-flight Task probe.".to_owned();
@@ -3071,9 +3074,6 @@ fn project_task_owner_wait(
     };
 
     let mut choices = Vec::new();
-    if row.status == TaskStatus::Held && wait.reason == "budget" {
-        project_budget_gate(db, &row.task_id, &mut wait, &mut choices)?;
-    }
     if matches!(
         wait.reason.as_str(),
         "gate:accept_review" | "gate:analysis_verdict"
@@ -3208,44 +3208,6 @@ fn approve_task_gate(gate: &eliot_core::api::TaskGateView) -> OwnerAction {
         "task.gate.decide",
         json!({"task_id":gate.task_id,"expected_rev":gate.rev,"gate_id":gate.id}),
     )
-}
-
-fn project_budget_gate(
-    db: &Connection,
-    task: &str,
-    wait: &mut OwnerWait,
-    choices: &mut Vec<OwnerAction>,
-) -> eliot_core::Result<()> {
-    let budget = super::tasks::read_task_budget(db, task)?;
-    let Some(gate) = budget.gate_id else {
-        return Ok(());
-    };
-    wait.reason = "task_gate_budget_extend".to_owned();
-    if !super::task_attempts::budget_stop_settled(db, task)? {
-        wait.next_step = format!(
-            "Swarm will recheck budget Gate {gate} after the previous Task Runtime drains."
-        );
-        wait.owner_action = None;
-        return Ok(());
-    }
-    if budget.usd_left.is_some_and(|remaining| remaining <= 0.0) {
-        wait.owner_action = Some(format!(
-            "The finite USD limit is exhausted. Budget Gate {gate} only extends attempts and wall time."
-        ));
-        return Ok(());
-    }
-    choices.push(action(
-        "approve_budget",
-        "task.budget.approve",
-        json!({
-            "task_id": task, "expected_rev": budget.rev, "gate_id": gate
-        }),
-    ));
-    wait.owner_action = Some(format!(
-        "Approve budget Gate {gate} to add {} attempts and {} hours.",
-        budget.extend_attempts, budget.extend_wall_hours
-    ));
-    Ok(())
 }
 
 fn project_assignment_waits(

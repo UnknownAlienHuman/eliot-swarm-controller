@@ -618,15 +618,14 @@ pub(super) fn print_task_usage(task: &str, usage: &eliot_core::api::TaskUsageVie
         outln!("  No retained Attempt usage.");
     }
     for attempt in &usage.attempts {
+        let wall_time = attempt
+            .wall_ms
+            .map_or_else(|| "unknown".to_owned(), |elapsed| format!("{elapsed} ms"));
         outln!(
-            "  Attempt {}#{} reservation {}",
+            "  Attempt {}#{} active wall time {}",
             attempt.attempt_id,
             attempt.generation,
-            if attempt.reservation_unresolved {
-                "unresolved"
-            } else {
-                "none unresolved"
-            }
+            wall_time,
         );
         if attempt.turns.is_empty() {
             outln!("    No retained turns; usage is unknown.");

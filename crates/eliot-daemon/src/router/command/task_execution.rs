@@ -9,8 +9,8 @@ use eliot_core::api::{
 };
 use eliot_core::{
     AcceptedRouteBinding, AttemptRole, ClaimBlocker, ClaimBlockerReason, CommandScope, Error,
-    ErrorCode, Event, NativeWorkEvidence, Result, RuntimeDeadlines, TaskNativeSession,
-    TaskRevisionAck, TaskRevisionChangedParams,
+    ErrorCode, Event, FailureOrigin, NativeWorkEvidence, ProviderRestrictionKind, Result,
+    RuntimeDeadlines, TaskNativeSession, TaskRevisionAck, TaskRevisionChangedParams,
 };
 use eliot_store::{
     TaskAnalysisRoute, TaskClaimCandidate, TaskClaimInput, TaskDetectorSteer, TaskDispatchState,
@@ -277,8 +277,6 @@ impl Router {
                 }
                 return Err(error);
             }
-            let events = store.advance_task_budget(task_id, now_ms())?;
-            self.publish_locked(&events);
             let events = store.apply_drained_task_plan(task_id, now_ms())?;
             self.publish_locked(&events);
             let events = store.replan_after_child_cancellation(task_id, now_ms())?;
@@ -1797,29 +1795,29 @@ impl Router {
         let auth_process_exit = auth_exit
             .as_ref()
             .map(|(identity, observed_at_ms, _)| (identity, *observed_at_ms));
+        let provider_failure = if auth_process_exit.is_some() {
+            Some(ProviderRestrictionKind::Auth)
+        } else {
+            task_provider_launch_failure(error)
+                .or(route_failure.then_some(ProviderRestrictionKind::Outage))
+        };
         let mut store = self.inner.store.lock().await;
         let change = store.settle_task_launch_refused(
             scope,
-            route_failure,
+            provider_failure,
             auth_process_exit,
             NativeWorkEvidence::ConfirmedAbsent,
             &operation_id(),
             now_ms(),
         );
-        let refused = match change {
+        match change {
             Ok(change) => {
-                let refused = change.value;
                 self.publish_locked(&change.events);
-                refused
             }
             Err(error) if transient_admission_change(&error) => return Ok(()),
             Err(error) => return Err(error),
-        };
-        drop(store);
-        if refused && let Some((_, _, harness)) = auth_exit {
-            self.note_harness_auth_required(&harness, Some("auth_required"))
-                .await;
         }
+        drop(store);
         crate::logging::record(
             &self.secret_policy_snapshot(),
             "task.launch_refused",
@@ -1950,35 +1948,86 @@ impl Router {
             });
             return Ok(input);
         }
-        match self
-            .select_task_route(&task.task_id, &task.project_id)
+        let routes = self
+            .inner
+            .store
+            .lock()
             .await
-        {
-            Ok(Some((revision, route))) => {
-                match self.task_route_qualification(&route, true).await {
-                    Ok(qualification) => {
-                        input.route_binding = accepted_task_route(revision, &qualification);
-                        input.qualification_binding = Some(qualification);
-                    }
-                    Err(error) => input
-                        .external_blockers
-                        .push(self.task_claim_route_error(route.id, &error)),
+            .select_task_manager_routes(&task.task_id, &task.project_id);
+        match routes {
+            Ok(routes) if routes.is_empty() => {
+                let mut store = self.inner.store.lock().await;
+                let events = store.activate_task_provider_wait(&task.task_id, now_ms())?;
+                self.publish_locked(&events);
+                if !store.activate_task_manager_provider_wait(&task.task_id, now_ms())? {
+                    input.external_blockers.push(ClaimBlocker {
+                        reason: ClaimBlockerReason::Definition,
+                        blocking_ids: vec![task.project_id.clone()],
+                        retry_at_ms: None,
+                        detail: Some(
+                            "Save `swarm routes get` output to a TOML file. Set the route `id` to a \
+                             Task-capable local profile allowed by the Project, use its `harness`, set an \
+                             explicit `model` and an existing `account`, and omit `legacy_profile`. Give \
+                             it the unique highest `priority`, or add it to the previous route's `fallback` \
+                             for a provider replacement. Apply with `swarm routes edit <file> --expected-rev \
+                             <rev>` and run `swarm routes qualify <id>`."
+                                .into(),
+                        ),
+                    });
                 }
             }
-            Ok(None) => input.external_blockers.push(ClaimBlocker {
-                reason: ClaimBlockerReason::Definition,
-                blocking_ids: vec![task.project_id.clone()],
-                retry_at_ms: None,
-                detail: Some(
-                    "Save `swarm routes get` output to a TOML file. Set the route `id` to a \
-                     Task-capable local profile allowed by the Project, use its `harness`, set an \
-                     explicit `model` and an existing `account`, and omit `legacy_profile`. Give \
-                     it the unique highest `priority`, or add it to the previous route's `fallback` \
-                     for a provider replacement. Apply with `swarm routes edit <file> --expected-rev \
-                     <rev>` and run `swarm routes qualify <id>`."
-                        .into(),
-                ),
-            }),
+            Ok(routes) => {
+                let mut route_errors = Vec::new();
+                let mut capacity_fallback = None;
+                for (revision, route) in routes {
+                    match self.task_route_qualification(&route, true).await {
+                        Ok(qualification) => {
+                            let Some(binding) = accepted_task_route(revision, &qualification)
+                            else {
+                                route_errors.push(ClaimBlocker {
+                                    reason: ClaimBlockerReason::RouteQualification,
+                                    blocking_ids: vec![route.id.clone()],
+                                    retry_at_ms: Some(now_ms().saturating_add(5_000)),
+                                    detail: Some(
+                                        "The qualified Task route has no complete accepted binding."
+                                            .to_owned(),
+                                    ),
+                                });
+                                continue;
+                            };
+                            if self
+                                .inner
+                                .store
+                                .lock()
+                                .await
+                                .task_route_capacity_available(&binding)?
+                            {
+                                input.route_binding = Some(binding);
+                                input.qualification_binding = Some(qualification);
+                                break;
+                            }
+                            if capacity_fallback.is_none() {
+                                capacity_fallback = Some((binding, qualification));
+                            }
+                        }
+                        Err(error) => {
+                            route_errors.push(self.task_claim_route_error(route.id, &error));
+                        }
+                    }
+                }
+                if input.route_binding.is_none()
+                    && let Some((binding, qualification)) = capacity_fallback
+                {
+                    input.route_binding = Some(binding);
+                    input.qualification_binding = Some(qualification);
+                }
+                if input.route_binding.is_none() {
+                    input.external_blockers = route_errors;
+                    let mut store = self.inner.store.lock().await;
+                    let events = store.activate_task_provider_wait(&task.task_id, now_ms())?;
+                    self.publish_locked(&events);
+                }
+            }
             Err(error) => input
                 .external_blockers
                 .push(self.task_claim_route_error(task.project_id.clone(), &error)),
@@ -2010,18 +2059,6 @@ impl Router {
             retry_at_ms: Some(now_ms().saturating_add(5_000)),
             detail: Some(eliot_core::api::truncate_bytes(&detail, 512).0.to_owned()),
         }
-    }
-
-    async fn select_task_route(
-        &self,
-        task_id: &str,
-        project_id: &str,
-    ) -> Result<Option<(i64, RouteDefinition)>> {
-        self.inner
-            .store
-            .lock()
-            .await
-            .select_task_executor_route(task_id, project_id)
     }
 
     /// Reinspect file and profile identity through the selected route doctor.
@@ -2151,10 +2188,24 @@ fn transient_admission_change(error: &Error) -> bool {
 }
 
 fn is_task_route_failure(error: &Error) -> bool {
-    matches!(
-        error.code,
-        ErrorCode::ProfileError | ErrorCode::AuthenticationFailed | ErrorCode::ProviderHeld
-    )
+    error.code == ErrorCode::ProfileError || task_provider_launch_failure(error).is_some()
+}
+
+fn task_provider_launch_failure(error: &Error) -> Option<ProviderRestrictionKind> {
+    Some(match error.code {
+        ErrorCode::AuthRequired
+        | ErrorCode::AuthenticationFailed
+        | ErrorCode::ProviderUnauthorized => ProviderRestrictionKind::Auth,
+        ErrorCode::QuotaExhausted => ProviderRestrictionKind::Quota,
+        ErrorCode::RateLimited => ProviderRestrictionKind::RateLimit,
+        ErrorCode::ModelUnavailable | ErrorCode::NativeModelUnavailable => {
+            ProviderRestrictionKind::ModelRemoved
+        }
+        ErrorCode::ModelMismatch => ProviderRestrictionKind::ModelMismatch,
+        ErrorCode::ProviderHeld => ProviderRestrictionKind::Outage,
+        _ if error.origin == Some(FailureOrigin::Provider) => ProviderRestrictionKind::Outage,
+        _ => return None,
+    })
 }
 
 fn task_event_key(event: &Event) -> Option<&str> {

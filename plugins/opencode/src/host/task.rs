@@ -42,7 +42,7 @@ impl TaskSource {
         mut data: Value,
     ) -> Result<()> {
         if kind == "turn.completed"
-            && let Some((started, _)) = self.activity.borrow().turn
+            && let Some(started) = self.activity.borrow().turn
             && let Some(elapsed) = started.elapsed_ms()?
         {
             data["active_elapsed_ms"] = json!(elapsed);
@@ -194,30 +194,14 @@ impl ActiveInstant {
             .and_then(|elapsed| u64::try_from(elapsed.as_millis()).ok()))
     }
 
-    pub(super) fn time_left(self, limit: u64) -> Result<u64> {
-        self.elapsed_ms()?
-            .map(|elapsed| limit.saturating_sub(elapsed))
-            .ok_or_else(|| {
-                Error::new(
-                    ErrorCode::SourceIntegrity,
-                    "OpenCode Runtime active clock regressed",
-                )
-            })
+    pub(super) fn time_left(self, limit_ms: u64) -> Result<u64> {
+        Ok(limit_ms.saturating_sub(self.elapsed_ms()?.unwrap_or_default()))
     }
 }
 
 #[derive(Clone, Default)]
 struct TaskActivity {
-    turn: Option<(ActiveInstant, u64)>,
-}
-
-impl TaskActivity {
-    fn budget_left(&self) -> Result<Option<u64>> {
-        let Some((started, budget)) = self.turn else {
-            return Ok(None);
-        };
-        Ok(Some(started.time_left(budget)?))
-    }
+    turn: Option<ActiveInstant>,
 }
 
 fn worker_exit(result: std::result::Result<Result<()>, tokio::task::JoinError>) -> Result<()> {
@@ -232,9 +216,7 @@ async fn watch_runtime(
     session_id: String,
     mut daemon: watch::Receiver<Option<PeerClient>>,
 ) -> Result<()> {
-    let mut activity = source.activity.subscribe();
     let mut offline = None;
-    let mut budget_interrupt_sent = false;
     loop {
         if daemon
             .borrow_and_update()
@@ -245,25 +227,10 @@ async fn watch_runtime(
         } else if offline.is_none() {
             offline = Some(ActiveInstant::now()?);
         }
-        let snapshot = activity.borrow_and_update().clone();
-        if snapshot.turn.is_none() {
-            budget_interrupt_sent = false;
-        }
-        let budget = if budget_interrupt_sent {
-            None
-        } else {
-            snapshot.budget_left()?
-        };
         let loss = offline
             .map(|since| since.time_left(limits.daemon_loss_ms))
             .transpose()?;
-        let reason = if loss == Some(0) {
-            Some("daemon_loss")
-        } else if budget == Some(0) {
-            Some("task_budget_wall_exhausted")
-        } else {
-            None
-        };
+        let reason = (loss == Some(0)).then_some("daemon_loss");
         if let Some(reason) = reason {
             let _guard = source.interrupt_guard.lock().await;
             let status = events.current_status().await?;
@@ -300,11 +267,6 @@ async fn watch_runtime(
                 let until = Instant::now() + RPC_TIMEOUT;
                 let _ = http.interrupt(&session_id, until).await;
                 events.await_terminal_until(turn, until).await?;
-            } else if reason == "task_budget_wall_exhausted" && status.last_turn.is_none() {
-                return Err(Error::new(
-                    ErrorCode::Unknown,
-                    "OpenCode Task budget wall exhausted before its native turn was bound",
-                ));
             }
             if reason == "daemon_loss" {
                 return Err(Error::new(
@@ -312,19 +274,11 @@ async fn watch_runtime(
                     "OpenCode Task daemon-loss deadline elapsed",
                 ));
             }
-            budget_interrupt_sent = true;
         }
-        let next = budget
-            .into_iter()
-            .chain(loss)
-            .min()
-            .map(|ms| Instant::now() + std::time::Duration::from_millis(ms));
+        let next = loss.map(|ms| Instant::now() + std::time::Duration::from_millis(ms));
         tokio::select! {
             change = daemon.changed() => {
                 change.map_err(|_| Error::new(ErrorCode::TransportClosed, "OpenCode Task attachment closed"))?;
-            }
-            change = activity.changed() => {
-                change.map_err(|_| Error::new(ErrorCode::TransportClosed, "OpenCode Task event observer closed"))?;
             }
             () = eliot_plugin::retry::wait_until(next) => {}
         }
@@ -443,7 +397,7 @@ impl TaskSession {
         let started = ActiveInstant::now()?;
         self.source
             .activity
-            .send_modify(|activity| activity.turn = Some((started, params.budget_ms)));
+            .send_modify(|activity| activity.turn = Some(started));
         self.turn = Some(TurnReceipt {
             digest,
             turn_id: None,

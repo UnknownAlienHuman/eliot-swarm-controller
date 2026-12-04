@@ -51,7 +51,7 @@ Daemon supervision shares a limit of four starts in four minutes. The systemd us
 
 ## Захват задачи
 
-Task claim — IMMEDIATE-транзакция: idempotency/admission, ready, актуальная rev, зависимости, область записи, ёмкость аккаунта, Hold, бюджет и обратное давление; затем Task claimed, новый executor Attempt, gen и намерение запуска. Обычный чат идёт через AgentGeneration и тот же supervisor/custody/delivery/capacity путь, без фиктивных Task, Attempt, budget или gates. Project manager mutation проверяет актуальный ProjectAssignment epoch/revision; stale manager epoch отвергается.
+Task claim — IMMEDIATE-транзакция: idempotency/admission, ready, актуальная rev, зависимости, область записи, ёмкость аккаунта, Hold и обратное давление; затем Task claimed, новый executor Attempt, gen и намерение запуска. Обычный чат идёт через AgentGeneration и тот же supervisor/custody/delivery/capacity путь, без фиктивных Task, Attempt или gates. Project manager mutation проверяет актуальный ProjectAssignment epoch/revision; stale manager epoch отвергается.
 
 Вне транзакции можно читать профиль и Git, но резервирование worktree и нативный запуск выполняются **после** записи намерения. Повтор подготовки по тому же Attempt возвращает тот же Workspace. Сбой между claim и подготовкой не создаёт второй Attempt. Ошибка подготовки завершается фактом launch_failed; claim_ttl отзывает опоздавший запуск по его id. Правила — [automata.md](automata.md).
 
@@ -95,7 +95,7 @@ Watch — сигнал перечитать, а не журнал. Controller д
 
 Курсор сверки Git хранится в Store. После восстановления backup сначала применяются подтверждённые команды владельца; replay/adopt runtime tails требует точного исходного scope, source receipt и start intent. Старые поколения не оживают до сверки.
 
-Elapsed timers controller при простое процесса не объявляются истёкшими только по wall clock. После рестарта сначала сверяются runtime, его durable elapsed time и фактические исходы. Сроки, зависящие от календарного времени (Grant, JWT, cron, retention), используют UTC и проверяются после resume/reboot; monotonic counters не сериализуются через reboot. Локальный сон ОС не входит в интервалы runtime по контракту [runtime.md](runtime.md); системные часы назад не увеличивают сохранённый бюджет. При подозрительном скачке UTC новые remote-auth действия ждут достоверного времени. Общая классификация сроков и сон описаны в [operations.md](operations.md).
+Elapsed timers controller при простое процесса не объявляются истёкшими только по wall clock. После рестарта сначала сверяются runtime, его durable elapsed time и фактические исходы. Сроки, зависящие от календарного времени (Grant, JWT, cron, retention), используют UTC и проверяются после resume/reboot; monotonic counters не сериализуются через reboot. Локальный сон ОС не входит в интервалы runtime по контракту [runtime.md](runtime.md). При подозрительном скачке UTC новые remote-auth действия ждут достоверного времени. Общая классификация сроков и сон описаны в [operations.md](operations.md).
 
 ## Слои и API
 

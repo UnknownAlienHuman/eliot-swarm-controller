@@ -16,7 +16,7 @@ use super::check_runs::{
 };
 use super::task_attempts::{accepted_code_review_on, load_task_execution_state_on};
 use super::tasks::{
-    apply_task_execution_state_tx, budget_workflow, set_integration_task_result_tx,
+    accepted_task_workflow, apply_task_execution_state_tx, set_integration_task_result_tx,
     set_publication_result_tx, settle_deferred_integration_controls_tx, sync_task_wait_tx,
     sync_timed_task_wait_tx, task_owner_wait_on, task_result_on, task_summary,
 };
@@ -1433,7 +1433,7 @@ fn external_ci_policy_on(
     if step.phase != IntegrationPhase::PushPlanned {
         return Err(ci_stale("External CI requires the planned main step"));
     }
-    let (workflow_rev, mut workflow) = budget_workflow(conn)?;
+    let (workflow_rev, mut workflow) = accepted_task_workflow(conn)?;
     let Some(requirements) = workflow
         .external_ci
         .remove(&step.transport.repository)
@@ -1893,7 +1893,7 @@ fn verify_admission(
         )
         .with_where("publication.hardened.forge_steps"));
     }
-    let (workflow_rev, workflow) = budget_workflow(conn)?;
+    let (workflow_rev, workflow) = accepted_task_workflow(conn)?;
     if workflow_rev != candidate.workflow_rev {
         let pinned = super::definitions::workflow_at_revision(conn, candidate.workflow_rev)?;
         let compatible = pinned.is_some_and(|pinned| {
@@ -2327,7 +2327,7 @@ mod cleanup {
                     if step.archive_tip.as_deref() != Some(tip) {
                         return Err(cleanup_integrity());
                     }
-                    let (rev, workflow) = budget_workflow(tx)?;
+                    let (rev, workflow) = accepted_task_workflow(tx)?;
                     if let Some(gate) = step.admission.gate.take() {
                         if workflow.gate.cleanup == "owner" && cleanup_gate_matches(tx, &step, &gate, rev)? {
                             step.admission.gate = Some(gate);
@@ -2435,7 +2435,7 @@ mod cleanup {
         task: &str,
         workspace: Option<&str>,
     ) -> Result<Option<TaskGateView>> {
-        let (rev, workflow) = budget_workflow(conn)?;
+        let (rev, workflow) = accepted_task_workflow(conn)?;
         if workflow.gate.cleanup != "owner" {
             return Ok(None);
         }
@@ -2476,7 +2476,7 @@ mod cleanup {
         let Some(id) = id else { return Ok(false) };
         let mut step = read_cleanup(tx, &id)?;
         let mut gate = step.admission.gate.take().ok_or_else(cleanup_integrity)?;
-        let (rev, workflow) = budget_workflow(tx)?;
+        let (rev, workflow) = accepted_task_workflow(tx)?;
         crate::tasks::require_open_task_gate(request, &gate.view)?;
         if workflow.gate.cleanup != "owner" || !cleanup_gate_matches(tx, &step, &gate, rev)? {
             return Err(stale(
@@ -2626,7 +2626,7 @@ mod cleanup {
         require_cleanup_workspace_tx(conn, &step)?;
         require_cleanup_writers_closed(conn, &step)?;
         if step.effect != TaskCleanupEffect::Archive {
-            let (rev, workflow) = budget_workflow(conn)?;
+            let (rev, workflow) = accepted_task_workflow(conn)?;
             let authorized = match workflow.gate.cleanup.as_str() {
                 "auto" => step.admission.gate.is_none(),
                 "owner" => match &step.admission.gate {

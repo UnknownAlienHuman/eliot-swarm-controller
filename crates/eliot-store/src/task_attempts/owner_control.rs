@@ -1,8 +1,8 @@
 use super::super::check_runs::{retry_task_checks_tx, supersede_stale_task_checks_tx};
 use super::super::tasks::{
     TaskAdmission, TaskAdmissionOutcome, admission_response, append_task_pending_tx, decode,
-    is_owner_stop, propose_budget_gate, task_has_open_integration_tx, task_infra_custody_open_on,
-    task_result_on, update_task_pending_tx, write_budget_gate_tx, write_previous_hold_tx,
+    is_owner_stop, task_has_open_integration_tx, task_infra_custody_open_on, task_result_on,
+    update_task_pending_tx, write_previous_hold_tx,
 };
 use super::*;
 use eliot_core::api::{TaskControlResponse, TaskResumeRequest, TaskStopRequest};
@@ -285,20 +285,25 @@ fn resume_tx(
     let edited = evidence
         .as_ref()
         .is_some_and(|evidence| evidence.rev != state.rev);
-    let nested = evidence
+    let mut nested = evidence
         .and_then(|evidence| evidence.held_reason_before)
         .filter(|nested| !edited || nested == "children");
+    if matches!(hold.as_deref(), Some("budget" | "gate:budget_extend")) {
+        hold = nested
+            .take()
+            .filter(|reason| matches!(reason.as_str(), "analysis" | "children"));
+    }
     let gate_present: bool = db!(tx.query_row(
         "SELECT gate_wait IS NOT NULL FROM tasks WHERE id=?1",
         [task],
         |row| row.get(0)
     ));
-    if let Some(reason) = hold.as_deref().filter(|reason| reason.starts_with("gate:"))
+    if hold
+        .as_deref()
+        .is_some_and(|reason| reason.starts_with("gate:"))
         && !gate_present
     {
-        if reason == "gate:budget_extend" {
-            hold = Some("budget".to_owned());
-        } else if edited {
+        if edited {
             // An edit invalidates its earlier Gate and subject while retaining the pause.
             hold = None;
             previous = Some(TaskStatus::Ready);
@@ -326,12 +331,7 @@ fn resume_tx(
                 } else {
                     "The Owner resumed this Task. Continue the current Task revision."
                 };
-                let continuation =
-                    task_check_continuation_on(tx, task, operation.clone(), text.to_owned())?;
-                if continuation.wait_for_budget {
-                    hold = Some("budget".to_owned());
-                    TaskStatus::Held
-                } else if let Some((attempt, continuation)) =
+                if let Some((attempt, continuation)) =
                     task_held_resume_on(tx, &state, &definition, operation, text)?.filter(
                         |(attempt, _)| {
                             attempt.authorized_rev == state.rev
@@ -365,7 +365,6 @@ fn resume_tx(
             _ => TaskStatus::Ready,
         }
     };
-    let open_budget = hold.as_deref() == Some("budget") && !gate_present;
     if target == TaskStatus::Checking {
         retry_task_checks_tx(tx, task, &request.id, now)?;
     }
@@ -378,11 +377,7 @@ fn resume_tx(
             resume,
         },
     )?;
-    let mut events = persist_task_execution_transition_tx(tx, &transition, None, now)?;
-    if open_budget {
-        let (gate, _) = propose_budget_gate(tx, task, request.id.clone())?;
-        events.push(write_budget_gate_tx(tx, task, &gate, now)?);
-    }
+    let events = persist_task_execution_transition_tx(tx, &transition, None, now)?;
     write_previous_hold_tx(
         tx,
         task,

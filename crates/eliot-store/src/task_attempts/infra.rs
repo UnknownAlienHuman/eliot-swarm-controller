@@ -292,7 +292,7 @@ fn local_retry_matches(state: &TaskExecutionState, kind: InfraRetryKind) -> bool
     state.status == TaskStatus::Held
         && match (kind, state.held_reason.as_deref()) {
             (InfraRetryKind::Launch | InfraRetryKind::Checking, Some("infra")) => true,
-            (InfraRetryKind::Analysis, Some("analysis")) => state.attempts_left > 0,
+            (InfraRetryKind::Analysis, Some("analysis")) => true,
             (InfraRetryKind::Children, Some("children")) => true,
             (InfraRetryKind::Integration, Some(reason)) => reason.starts_with("integration_"),
             _ => false,
@@ -482,7 +482,6 @@ fn task_infra_response(
         task_id: request.task_id.clone(),
         rev: summary.rev,
         status: summary.status,
-        budget_root_id: summary.budget_root_id,
         held_reason: summary.held_reason,
         plan_ready: summary.plan_ready,
         edit_disposition: None,

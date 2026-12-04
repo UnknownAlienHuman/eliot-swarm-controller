@@ -573,8 +573,7 @@ fn is_late_task_fact(event: &NativeEvent) -> bool {
         && matches!(
             event.data["code"].as_str(),
             Some(
-                "task_budget_wall_exhausted"
-                    | "runtime_deadline"
+                "runtime_deadline"
                     | "task_shutdown_interrupt"
                     | "task_turn_control_receipt"
                     | "task_correction_receipt"

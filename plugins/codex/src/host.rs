@@ -139,7 +139,7 @@ impl TaskSession {
         let turn = self.event_turn.borrow().clone();
         let (scope, turn_id) = match turn {
             TaskEventTurn::Idle => return Ok(()),
-            TaskEventTurn::Pending { .. } => {
+            TaskEventTurn::Pending => {
                 return Err(Error::new(
                     ErrorCode::Unknown,
                     "Codex Task shutdown could not identify the dispatched turn",
@@ -215,16 +215,11 @@ fn task_interrupt_params(thread_id: &str, turn_id: &str) -> Result<Value> {
 #[derive(Clone)]
 enum TaskEventTurn {
     Idle,
-    Pending {
-        scope: CommandScope,
-        started_at: events::TaskClock,
-        budget_ms: u64,
-    },
+    Pending,
     Bound {
         scope: CommandScope,
         turn_id: String,
         started_at: events::TaskClock,
-        budget_ms: u64,
     },
 }
 
@@ -902,8 +897,6 @@ async fn observe_task_facts(
     let mut fact_state: Option<events::TaskFactState> = None;
     let mut bound_turn: Option<(CommandScope, String)> = None;
     let mut previous_terminal = None;
-    let mut budget_interrupt_sent = false;
-    let mut budget_terminal_deadline = None;
     let mut child_usage = events::TaskChildUsageTracker::new(thread_id.clone());
     let mut parent_binding: Option<TaskParentTurnBinding> = None;
     loop {
@@ -927,8 +920,6 @@ async fn observe_task_facts(
                 }
                 bound_turn = Some((scope.clone(), turn_id.clone()));
                 fact_state = Some(events::TaskFactState::new(*started_at));
-                budget_interrupt_sent = false;
-                budget_terminal_deadline = None;
                 parent_binding = Some(TaskParentTurnBinding {
                     scope: scope.clone(),
                     thread_id: thread_id.clone(),
@@ -976,7 +967,7 @@ async fn observe_task_facts(
         }
         let active = match &turn {
             TaskEventTurn::Idle => false,
-            TaskEventTurn::Pending { .. } => true,
+            TaskEventTurn::Pending => true,
             TaskEventTurn::Bound { .. } => fact_state.as_ref().is_some_and(|facts| !facts.terminal),
         };
         let mut daemon_wait = lost_at
@@ -1001,77 +992,14 @@ async fn observe_task_facts(
                 .await?;
             return Ok(());
         }
-        let budget_grace_wait =
-            budget_terminal_deadline
-                .filter(|_| active)
-                .map(|until: Instant| {
-                    until.saturating_duration_since(Instant::now()).as_millis() as u64
-                });
-        if budget_grace_wait == Some(0) {
-            return Err(Error::new(
-                ErrorCode::Timeout,
-                "Task budget interrupt did not produce an exact terminal turn. Read back the retained native session.",
-            ));
-        }
-        let budget_wait = if active && !budget_interrupt_sent {
-            let (scope, turn_id, started_at, budget_ms) = match &turn {
-                TaskEventTurn::Bound {
-                    scope,
-                    turn_id,
-                    started_at,
-                    budget_ms,
-                } => (scope, Some(turn_id.as_str()), *started_at, *budget_ms),
-                TaskEventTurn::Pending {
-                    scope,
-                    started_at,
-                    budget_ms,
-                } => (scope, None, *started_at, *budget_ms),
-                TaskEventTurn::Idle => unreachable!("idle Task turn has no budget"),
-            };
-            let remaining = runtime_deadline_left(started_at, now, budget_ms)?;
-            if remaining == 0 {
-                let operation = source
-                    .retain_deadline(scope, turn_id, "task_budget_wall_exhausted", None)
-                    .await?;
-                let Some(turn_id) = turn_id else {
-                    return Err(Error::new(
-                        ErrorCode::Timeout,
-                        "Task budget wall exhausted before the native turn was bound",
-                    ));
-                };
-                let encoded = task_interrupt_params(&thread_id, turn_id)?;
-                let send = source
-                    .begin_interrupt(&operation, scope.rev, &encoded)
-                    .await?;
-                budget_interrupt_sent = true;
-                budget_terminal_deadline = Some(Instant::now() + RPC_TIMEOUT);
-                if send {
-                    let client = native.clone();
-                    tokio::spawn(async move {
-                        let _ = client
-                            .call("turn/interrupt", encoded, Instant::now() + RPC_TIMEOUT)
-                            .await;
-                    });
-                }
-                continue;
-            }
-            Some(remaining)
-        } else {
-            None
-        };
-        let wait = budget_wait
-            .into_iter()
-            .chain(budget_grace_wait)
-            .chain(daemon_wait)
-            .min();
-        let wake = wait
+        let wake = daemon_wait
             .map(|remaining| {
                 Instant::now()
                     .checked_add(Duration::from_millis(remaining))
                     .ok_or_else(|| {
                         Error::new(
                             ErrorCode::Invalid,
-                            "Task deadline is outside the local timer range",
+                            "Task daemon-loss deadline is outside the local timer range",
                         )
                     })
             })
@@ -1138,7 +1066,7 @@ async fn observe_task_facts(
         if method == "hook/completed" {
             if let Some(hooks) = hooks.as_mut() {
                 match &turn {
-                    TaskEventTurn::Pending { .. } => hooks.observe(&params, &thread_id, None),
+                    TaskEventTurn::Pending => hooks.observe(&params, &thread_id, None),
                     TaskEventTurn::Bound { turn_id, .. }
                         if fact_state.as_ref().is_some_and(|facts| !facts.terminal) =>
                     {
@@ -1215,7 +1143,7 @@ async fn observe_task_facts(
         }
         match turn {
             TaskEventTurn::Idle => {}
-            TaskEventTurn::Pending { .. } => {
+            TaskEventTurn::Pending => {
                 pending_bytes += serde_json::to_vec(&params)
                     .map_err(|_| {
                         Error::new(
@@ -3065,7 +2993,7 @@ impl CodexPlugin {
 
     async fn task_turn_is_terminal(session: &TaskSession) -> Result<Option<bool>> {
         let current = session.event_turn.borrow().clone();
-        if matches!(current, TaskEventTurn::Pending { .. }) {
+        if matches!(current, TaskEventTurn::Pending) {
             return Err(Error::new(
                 ErrorCode::Unknown,
                 "Codex Task turn outcome is unresolved",
@@ -3564,11 +3492,7 @@ impl CodexPlugin {
         let started_at = events::task_clock_now()?;
         session
             .event_turn
-            .send(TaskEventTurn::Pending {
-                scope: params.scope.clone(),
-                started_at,
-                budget_ms: params.budget_ms,
-            })
+            .send(TaskEventTurn::Pending)
             .map_err(|_| {
                 Error::new(
                     ErrorCode::NativeNotDispatched,
@@ -3599,7 +3523,6 @@ impl CodexPlugin {
                 scope: params.scope.clone(),
                 turn_id: turn_id.clone(),
                 started_at,
-                budget_ms: params.budget_ms,
             })
             .map_err(|_| {
                 Error::new(
@@ -3738,11 +3661,7 @@ impl CodexPlugin {
         let started_at = events::task_clock_now()?;
         session
             .event_turn
-            .send(TaskEventTurn::Pending {
-                scope: params.scope.clone(),
-                started_at,
-                budget_ms: params.budget_ms,
-            })
+            .send(TaskEventTurn::Pending)
             .map_err(|_| {
                 Error::new(
                     ErrorCode::NativeNotDispatched,
@@ -3809,7 +3728,6 @@ impl CodexPlugin {
                 scope: params.scope.clone(),
                 turn_id: turn_id.clone(),
                 started_at,
-                budget_ms: params.budget_ms,
             })
             .map_err(|_| {
                 Error::new(

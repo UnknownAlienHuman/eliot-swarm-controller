@@ -7,8 +7,8 @@ use super::task_attempts::{
     task_check_continuation_on, task_integration_rework_on,
 };
 use super::tasks::{
-    PENDING_TASK_DONE, bind_task_secret_scan_tx, budget_workflow, open_budget_gate_tx,
-    record_report_gate_tx, record_task_queue_ticket_tx, settle_task_submission_tx, task_summary,
+    PENDING_TASK_DONE, accepted_task_workflow, bind_task_secret_scan_tx, record_report_gate_tx,
+    record_task_queue_ticket_tx, settle_task_submission_tx, task_summary,
 };
 use super::*;
 use eliot_core::api::{
@@ -348,7 +348,7 @@ impl Store {
                     let artifact = submission.request.text.as_ref().filter(|text| !text.trim().is_empty())
                         .ok_or_else(|| Error::new(ErrorCode::SourceIntegrity, "Task report has no stored artifact"))?;
                     let payload_digest = core::task_revision_digest(artifact.as_bytes());
-                    let (workflow_rev, workflow) = budget_workflow(tx)?;
+                    let (workflow_rev, workflow) = accepted_task_workflow(tx)?;
                     let disposition = if !task.review && workflow.gate.accept_review == "owner" {
                         record_report_gate_tx(tx, scope, &payload_digest, workflow_rev)?;
                         TaskResultTransition::ReportOwnerGate
@@ -704,15 +704,8 @@ impl Store {
             if transition.state.status == TaskStatus::Queued {
                 record_task_queue_ticket_tx(tx, task, event.seq)?;
             }
-            if event_kind == "task.checks_red" {
-                if transition.state.false_done >= 2 {
-                    events.extend(enter_task_analysis_tx(tx,scope,&event,now)?);
-                } else if transition.state.held_reason.as_deref() == Some("budget") {
-                    let mut underlying = transition.state.clone();
-                    underlying.status = TaskStatus::Ready;
-                    underlying.held_reason = None;
-                    events.push(open_budget_gate_tx(tx, &underlying, now)?);
-                }
+            if event_kind == "task.checks_red" && transition.state.false_done >= 2 {
+                events.extend(enter_task_analysis_tx(tx, scope, &event, now)?);
             }
             events.push(event);
             events.sort_unstable_by_key(|event| event.seq);
