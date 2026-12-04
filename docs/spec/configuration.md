@@ -892,17 +892,11 @@ interval_seconds = 300
 compact_on_start = false
 ```
 
-The four history windows above come from the bootstrap config template.
-Daemon bootstrap writes the template only when both `eliot.db` and `config.toml`
-are absent. Fresh private stands use the same template. The config loader
-otherwise leaves any omitted history window unset. In particular, an existing
-Store with no retention section has no age cutoff for events, exited child
-processes, commands or mail.
-
-`swarm daemon status` prints `Store retention off` when the active config was
-read successfully and all four history windows are unset. Periodic maintenance
-still runs, including cleanup of reclaimable metadata and SQLite space
-maintenance.
+Daemon bootstrap writes this template when both `eliot.db` and `config.toml`
+are absent. Fresh private stands use the same template. The Event window
+defaults to 30 days, and explicit event windows continue to apply. Legacy
+child-process, command-history and advisory-mail windows use the saved
+settings. The daemon reads existing configuration in place.
 `interval_seconds` defaults to 300. `events_seconds` can specify the event
 window in seconds instead of `events_days`. Set at most one of the two. The event
 and exited-child process windows are positive integers. `interval_seconds` allows
@@ -912,15 +906,17 @@ advisory mail, respectively.
 The [Core retention contract](core.md#retention) defines the protected records.
 The commands window leaves the first Owner message of each Agent tree root
 and chat available, including the original command and its input text.
-Command and write
-bindings always outlive the 24-hour retry window plus the 5-minute allowed
-clock-skew margin regardless of `commands_days`, so a pruned id resubmits as
-`id_expired`, never as new. Mail rows outlive the retry window plus twice
-that margin regardless of `mail_days`, so a removed delivery admitted with a
-skew-bounded write id reads `history_gap` on its own mailbox's read paths;
-a retried ack over it succeeds as already acked.
+Command bindings outlive the seven-day external-call retry window plus the
+5-minute allowed clock-skew margin regardless of `commands_days`. Write
+receipts use that same fixed seven-day lifetime. Migration 184 preserves the
+old expiry horizon for IDs whose receipts may already have been pruned. The
+Store advances that horizon in the same transaction as receipt deletion, so a
+backward clock cannot revive a pruned ID. An exact retained binding still
+reads back its original result. Mail rows outlive the seven-day retry window
+plus twice that margin regardless of `mail_days`, so a removed delivery reads
+`history_gap` on its own mailbox's read paths; a retried ack over it succeeds
+as already acked.
 
-`swarm status` and desktop show retention off when all four windows are unset.
 `daemon.status` reports the main and WAL file sizes, retention windows, and
 the retained-event watermark `pruned_through`. New Stores reclaim free pages
 incrementally. Older Stores reuse freed pages while the daemon runs, so a
@@ -2223,21 +2219,11 @@ retries inside that Job. The daemon then shares the caller Job's lifetime.
 Unix demand-start starts the daemon in a separate session with standard
 streams disconnected.
 
-### Agent retirement
+### Agent archive
 
-```toml
-[daemon.agent_retirement]
-enabled = true
-ended_after_seconds = 86400
-observed_idle_after_seconds = 604800
-pinned_agents = ["a123"]
-```
-
-Omitted keys use the shown defaults and an empty pin list. Both thresholds
-are positive integer seconds. The daemon reloads the settings on its
-[retention cadence](#daemon-and-automation-settings). Set `enabled = false` to pause the
-archive pass. A pinned Agent stays out of automatic retirement, and explicit
-Owner archive and unarchive remain available.
+The Owner can archive and unarchive Agents. Automatic retention acts on
+eligible Store records. Upgrades accept the former `[daemon.agent_retirement]`
+table for configuration compatibility.
 
 ### Agent restart policy
 

@@ -52,17 +52,24 @@ input, not current reducer input or automation triggers.
 
 ## External mutation ids
 
-External mutations use a canonical ULID created before send. Identity binds id to
+External mutations use a canonical ULID created before send. Ordinary external-call
+receipts are retained for the fixed seven-day retry window plus the five-minute
+allowed future-clock skew, independent of configurable command retention. Identity binds id to
 principal, method and canonical semantic payload; exclude JSON-RPC id, presentation,
 paging and wait timeout. Same binding returns its retained result; a reused id with
-different binding fails `id_conflict`. Absent ids outside the supported retry window
-(default 24 h, shorter than retention) fail `id_expired`.
+different binding fails `id_conflict`. A missing ordinary external id outside that
+retry window fails `id_expired`; endpoint-specific internal and historical IDs keep
+their owning validation rules. The Store preserves the prior expiry horizon during upgrade and
+advances the expiry watermark in the same transaction that prunes receipts, so a
+backward clock cannot make a pruned ID new again. An exact retained binding remains
+available for readback.
 
 Commands store this directly; other writes use the API's small `writes` table. One
 writer checks both namespaces. A compound write may share its receipt ID with the
 command it admits. Agent deletion preserves that receipt and records a tombstone only
 for a command ID without a receipt. Derived ids identify linked inputs, selector
-children, rule actions and Goal rounds. There is no universal receipt/floor subsystem.
+children, rule actions and Goal rounds. Internal IDs retain their owning operation's
+existing validation and replay rules.
 
 ### Memory physical calls
 
@@ -1120,6 +1127,11 @@ available through the authenticated private `source.state` request only; public 
 
 ## Retention
 
+The daemon defaults to a 30-day Event window. Task Stop, Verdict and Gate
+facts remain available by their original Event sequence after the general
+replay floor advances. A pending firing pins its original Event and admission
+receipt until settlement.
+
 The [physical retention increment](../roadmap.md#l7--qualification-repair-and-release)
 is implemented by daemon maintenance through the existing Store writer. The following
 is its contract; bounded read pages alone do not bound stored history.
@@ -1206,25 +1218,18 @@ Failed reply is pruned. This does not extend retention of completed replies or
 change absent-id age validation.
 Once a complete expansion is gone, `command.children` returns `history_gap`.
 
-Prune delivered completion digests under the commands window: one bounded
-batch per pass of rows with `delivered_at` older than the `commands_days`
-window, oldest delivery first. Never prune a pending digest (`delivered_at
-IS NULL`), however old: an undelivered digest is still live coordination.
-A re-registration of a pruned id reads `id_expired` through the write-id age
-rule, never a new row. An unset `commands_days` disables digest pruning.
+The sweep prunes delivered completion digests seven days after `delivered_at`
+and acknowledged mail seven days after `read_at`, oldest first in both cases.
+Pending digests, unread mail, inline acknowledgement evidence, and open owner
+waits stay available. A removed delivery admitted with a skew-bounded write ID
+reads `history_gap` on its mailbox. A repeated acknowledgement succeeds as
+already acknowledged.
 
-Prune mail in bounded batches: acknowledged rows with `read_at` older than the
-`mail_days` window, oldest acknowledgement first, and legacy unread attention
-advisories whose `admitted_at` is older than that same cutoff and whose
-recipient Agent is terminal (`stopped`, `failed`, or `lost`). The unread
-advisories must match the explicit legacy purge provenance. The sender is
+The configured `mail_days` window applies to legacy unread attention
+advisories for terminal Agents (`stopped`, `failed`, or `lost`). It measures age
+from `admitted_at`. The sender is
 `owner` or `swarm`, the thread matches `attention-*-advisory`, and the body
 matches the daemon's legacy report or recovery envelope for the recipient.
-Other unread mail is retained. Mail rows always outlive the retry window plus twice
-the allowed clock-skew margin regardless of `mail_days`, so a removed delivery
-admitted with a skew-bounded write id reads `history_gap` through the shared
-absent-id age rule on its own mailbox's read paths; a retried ack over it
-succeeds as already acked. An unset `mail_days` disables all mail pruning.
 
 Prune exited child process rows when the independent `processes_seconds` window
 is configured. The Store counts retained child observations and previously
@@ -1281,11 +1286,6 @@ native operation. The refusal must prove that the earlier open had no effect.
 The daemon checks the current Resume binding and requires the exact restore
 acknowledgement before continuing the open once. An uncertain restore fences
 the attempt and linked input.
-
-Automatic [Agent retirement](configuration.md#agent-retirement) applies the archive flag
-to an individual Agent with closed custody and no unresolved work. The
-automatic path keeps Agents with unknown commands or turns visible and
-retains all history.
 
 Deletion requires every descendant stopped or failed, a detached external observer, or
 an ended native observation, all drained, and shares retention's leaf-first command row

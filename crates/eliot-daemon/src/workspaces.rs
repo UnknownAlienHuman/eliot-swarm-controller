@@ -1101,6 +1101,123 @@ impl WorkspaceManager {
         })
     }
 
+    /// Remove only frozen-profile scratch directories from a terminal worktree.
+    #[cfg(windows)]
+    pub(crate) async fn reclaim_terminal_scratch(
+        &self,
+        preparation: &WorkspacePreparation,
+    ) -> Result<Option<u64>> {
+        use crate::platform::script_file::{CleanupTree, Directory};
+
+        require_managed_cleanup_path(&self.inner.data_root, Path::new(&preparation.worktree_path))?;
+        let slot = self.register_slot(preparation).await?;
+        let _operation = slot.operation.lock().await;
+        if !workspace_git_effect_quiescent(&slot) {
+            return Ok(None);
+        }
+        let profile = {
+            let store = self.inner.store.lock().await;
+            let Some(profile) = self.scratch_reclaim_profile(&store, preparation)? else {
+                return Ok(None);
+            };
+            profile
+        };
+        let scratch = frozen_scratch(&profile)?;
+        if scratch.is_empty() {
+            return Ok(Some(0));
+        }
+        let git = WorkspaceGit::new()?;
+        let scan = git
+            .scratch_reclaim_scan(preparation, &scratch, Instant::now() + GIT_TIME)
+            .await?;
+        let mut reclaimed = 0_u64;
+        let mut first_error = None;
+        for directory in &scan.directories {
+            if self.inner.startup_closed.load(Ordering::SeqCst) {
+                return Ok(None);
+            }
+            let directory = directory.clone();
+            let deadline = Instant::now() + GIT_TIME;
+            let tree = tokio::task::spawn_blocking(move || {
+                let identity = Directory::open(&directory)?.identity()?;
+                let parent = directory.parent().ok_or_else(|| {
+                    problem(ErrorCode::NotAllowed, "scratch directory has no parent")
+                })?;
+                let parent = Arc::new(Directory::open(parent)?);
+                let tree = CleanupTree::open(parent, &directory, deadline.into_std(), true)?;
+                if tree.identity != identity || tree.contains_daemon_lock {
+                    return Err(problem(
+                        ErrorCode::IdentityChanged,
+                        "scratch directory changed or contains daemon custody",
+                    ));
+                }
+                Ok(tree)
+            })
+            .await
+            .map_err(|_| problem(ErrorCode::Unavailable, "scratch scan worker did not settle"))?;
+            let tree = match tree {
+                Ok(tree) => tree,
+                Err(error) => {
+                    first_error.get_or_insert(error);
+                    continue;
+                }
+            };
+            git.confirm_scratch_reclaim(preparation, &scan, deadline)
+                .await?;
+            let _gate = slot.gate.clone().lock_owned().await;
+            let _startup = self.inner.startup_gate.lock().await;
+            if self.inner.startup_closed.load(Ordering::SeqCst) {
+                return Ok(None);
+            }
+            let store = self.inner.store.lock().await;
+            if self.scratch_reclaim_profile(&store, preparation)?.as_ref() != Some(&profile) {
+                return Ok(None);
+            }
+            drop(store);
+            let removed =
+                tokio::task::spawn_blocking(move || tree.remove(|| Instant::now() >= deadline))
+                    .await
+                    .map_err(|_| {
+                        problem(
+                            ErrorCode::Unavailable,
+                            "scratch cleanup worker did not settle",
+                        )
+                    })?;
+            match removed {
+                Ok(bytes) => reclaimed = reclaimed.saturating_add(bytes),
+                Err(error) => {
+                    first_error.get_or_insert(error);
+                }
+            }
+        }
+        first_error.map_or(Ok(Some(reclaimed)), Err)
+    }
+
+    #[cfg(not(windows))]
+    pub(crate) async fn reclaim_terminal_scratch(
+        &self,
+        _preparation: &WorkspacePreparation,
+    ) -> Result<Option<u64>> {
+        Ok(None)
+    }
+
+    #[cfg(windows)]
+    fn scratch_reclaim_profile(
+        &self,
+        store: &eliot_store::Store,
+        preparation: &WorkspacePreparation,
+    ) -> Result<Option<Value>> {
+        if !store.managed_worktree_scratch_reclaim_allowed(preparation)?
+            || store.has_open_git_sources_within(&preparation.worktree_path)?
+        {
+            return Ok(None);
+        }
+        let agent = store
+            .get_agent(&preparation.agent)?
+            .ok_or_else(|| problem(ErrorCode::NotFound, "workspace owner disappeared"))?;
+        Ok(Some(agent.profile_snapshot))
+    }
+
     async fn remove_workspace(
         &self,
         command: &CoreCommand,

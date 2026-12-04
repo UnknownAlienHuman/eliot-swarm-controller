@@ -1030,7 +1030,7 @@ pub(crate) enum TaskCommand {
     Note(TaskFactArgs),
     /// Record a blocking reason for the authenticated Task Attempt.
     Blocked(TaskFactArgs),
-    /// Create a Task under a registered Project from a complete JSON definition. Requires --project and --id.
+    /// Create a Task under a registered Project from a complete JSON definition.
     Create {
         /// Registered Project ID that owns the Task.
         #[arg(long)]
@@ -1051,7 +1051,7 @@ pub(crate) enum TaskCommand {
         )]
         definition_json: Option<String>,
     },
-    /// Edit a ready, claimed, running, or held Task. Requires --id and a complete JSON definition.
+    /// Edit a ready, claimed, running, or held Task with a complete JSON definition.
     Edit {
         #[arg(long)]
         task_id: String,
@@ -1073,7 +1073,7 @@ pub(crate) enum TaskCommand {
         )]
         definition_json: Option<String>,
     },
-    /// Cancel a Task at the expected revision. Requires --id.
+    /// Cancel a Task at the expected revision.
     Cancel {
         #[arg(long)]
         task_id: String,
@@ -1082,7 +1082,7 @@ pub(crate) enum TaskCommand {
         #[arg(long)]
         reason: String,
     },
-    /// Pause a Task at the expected revision. Requires --id.
+    /// Pause a Task at the expected revision.
     Stop {
         #[arg(long)]
         task_id: String,
@@ -1091,14 +1091,14 @@ pub(crate) enum TaskCommand {
         #[arg(long)]
         reason: String,
     },
-    /// Remove the owner pause from a Task at the expected revision. Requires --id.
+    /// Remove the owner pause from a Task at the expected revision.
     Resume {
         #[arg(long)]
         task_id: String,
         #[arg(long, value_parser = clap::value_parser!(i64).range(1..))]
         expected_rev: i64,
     },
-    /// Deliver text to the current Task Attempt turn. Requires --id.
+    /// Deliver text to the current Task Attempt turn.
     Steer {
         #[arg(value_name = "TASK_ID")]
         task_id: String,
@@ -1111,7 +1111,7 @@ pub(crate) enum TaskCommand {
         #[arg(long)]
         attempt_id: String,
     },
-    /// Interrupt the current Task Attempt turn. Requires --id.
+    /// Interrupt the current Task Attempt turn.
     Interrupt {
         #[arg(value_name = "TASK_ID")]
         task_id: String,
@@ -1129,7 +1129,7 @@ pub(crate) enum TaskCommand {
         #[arg(value_name = "OP_ID")]
         op_id: String,
     },
-    /// Retry an infrastructure-held Task after repairing the cause. Requires --id.
+    /// Retry an infrastructure-held Task after repairing the cause.
     InfraFixed {
         #[arg(long)]
         task_id: String,

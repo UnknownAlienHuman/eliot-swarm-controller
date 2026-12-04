@@ -309,6 +309,14 @@ impl Router {
         if let Some(rebuild) = &step.rebuild {
             return self.drive_rebuild_checks(step, rebuild, shutdown).await;
         }
+        if let Some(detail) = self
+            .disk_reserve_blocker(Some(std::path::Path::new(
+                &step.transport.canonical_checkout,
+            )))
+            .await?
+        {
+            return Err(Error::new(ErrorCode::InsufficientDiskSpace, detail));
+        }
         self.inner
             .store
             .lock()

@@ -2722,7 +2722,7 @@ take = "Project edit check worker and completion obligation recovery."
 why = "Retained Agent checks need exact completion, edit and review evidence."
 src = "checked"
 edits = [
-  { stage = 12, what = "Preserve configured project review behavior through committed Task evidence and supported actions before retiring the legacy Rule matcher.", refs = ["crates/eliot-daemon/src/router/goals/project_worker.rs:510"] },
+  { stage = 12, what = "Preserve configured project review behavior through committed Task evidence and supported actions before retiring the legacy Rule matcher.", symbols = ["matches_project_review"] },
 ]
 
 [[entry]]

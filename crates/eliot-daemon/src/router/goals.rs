@@ -849,6 +849,32 @@ impl Router {
         let mut attempt_timeout_ms = check_timeout_ms;
         let mut check_duration_ms = 0_i64;
         let check_cwd = definition.check_cwd.clone().or(probe.workspace.clone());
+        let reserve_blocked = match self
+            .disk_reserve_blocker(check_cwd.as_deref().map(std::path::Path::new))
+            .await
+        {
+            Ok(blocker) => blocker.is_some(),
+            Err(error) => {
+                crate::logging::record(
+                    &self.secret_policy_snapshot(),
+                    "daemon.goal_check_disk_reserve_unavailable",
+                    &[("agent", &request.agent)],
+                    Some(&error),
+                );
+                true
+            }
+        };
+        if reserve_blocked {
+            return claimed
+                .commit_decision(
+                    &probe,
+                    key,
+                    claim_seq,
+                    GoalRoundDecision::RetryCheck,
+                    Some("Check held until the configured disk reserve is available.".to_owned()),
+                )
+                .await;
+        }
         let outcome = loop {
             let program =
                 match program::resolve(definition.check[0].clone(), check_cwd.clone()).await {

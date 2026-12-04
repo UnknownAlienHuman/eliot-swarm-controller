@@ -275,8 +275,10 @@ pub(crate) async fn run_project_operations(
     let mut reconcile = tokio::time::interval(PROJECT_OPERATIONS_INTERVAL);
     reconcile.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut cleanup_task: Option<JoinHandle<Option<String>>> = None;
+    let mut scratch_task: Option<JoinHandle<()>> = None;
     let mut cleanup_after = None;
     let mut last_cleanup_at: Option<Instant> = None;
+    let mut last_scratch_at: Option<Instant> = None;
     let mut config_error = None;
     let mut cleanup_enabled = load_cleanup_enabled(&data_root, &policy, &mut config_error);
     let mut accepted_project_revision = None;
@@ -292,10 +294,9 @@ pub(crate) async fn run_project_operations(
     let mut terminal_cargo = BTreeSet::new();
     router.note_worker_task_running("project_operations");
 
-    loop {
+    let result = loop {
         if *shutdown.borrow() {
-            join_project_cleanup(&mut cleanup_task).await;
-            return Ok(());
+            break Ok(());
         }
 
         let mut cleanup_requested = false;
@@ -303,8 +304,7 @@ pub(crate) async fn run_project_operations(
         tokio::select! {
             changed = shutdown.changed() => {
                 if changed.is_err() || *shutdown.borrow() {
-                    join_project_cleanup(&mut cleanup_task).await;
-                    return Ok(());
+                    break Ok(());
                 }
             }
             _ = reconcile.tick() => {
@@ -328,15 +328,13 @@ pub(crate) async fn run_project_operations(
             }
             changed = arbitration.changed() => {
                 if changed.is_err() {
-                    join_project_cleanup(&mut cleanup_task).await;
-                    return Err(Error::new(ErrorCode::Unavailable, "launch arbitration signal is closed"));
+                    break Err(Error::new(ErrorCode::Unavailable, "launch arbitration signal is closed"));
                 }
                 arbitration_requested = true;
             }
             changed = progress.changed() => {
                 if changed.is_err() {
-                    join_project_cleanup(&mut cleanup_task).await;
-                    return Err(Error::new(ErrorCode::Unavailable, "project progress signal is closed"));
+                    break Err(Error::new(ErrorCode::Unavailable, "project progress signal is closed"));
                 }
                 arbitration_requested = true;
             }
@@ -366,8 +364,7 @@ pub(crate) async fn run_project_operations(
                     router.clear_terminal_unknown_cache().await;
                 }
                 Err(broadcast::error::RecvError::Closed) => {
-                    join_project_cleanup(&mut cleanup_task).await;
-                    return Err(Error::new(ErrorCode::Unavailable, "event bus is closed"));
+                    break Err(Error::new(ErrorCode::Unavailable, "event bus is closed"));
                 }
             },
             completed = async {
@@ -382,6 +379,14 @@ pub(crate) async fn run_project_operations(
                 } else {
                     None
                 };
+            }
+            _ = async {
+                match scratch_task.as_mut() {
+                    Some(task) => { let _ = task.await; }
+                    None => std::future::pending::<()>().await,
+                }
+            } => {
+                scratch_task = None;
             }
         }
 
@@ -424,7 +429,20 @@ pub(crate) async fn run_project_operations(
                 after
             }));
         }
-    }
+        if scratch_task.is_none()
+            && last_scratch_at.is_none_or(|last| last.elapsed() >= PROJECT_OPERATIONS_INTERVAL)
+        {
+            last_scratch_at = Some(Instant::now());
+            let scratch_router = router.clone();
+            scratch_task = Some(tokio::spawn(async move {
+                scratch_router.auto_reclaim_terminal_scratch().await;
+            }));
+        }
+    };
+
+    join_project_cleanup(cleanup_task).await;
+    join_project_cleanup(scratch_task).await;
+    result
 }
 
 async fn reconcile_project_configuration(
@@ -623,8 +641,8 @@ fn load_cleanup_enabled(
     }
 }
 
-async fn join_project_cleanup(task: &mut Option<JoinHandle<Option<String>>>) {
-    if let Some(task) = task.take() {
+async fn join_project_cleanup<T>(task: Option<JoinHandle<T>>) {
+    if let Some(task) = task {
         let _ = task.await;
     }
 }

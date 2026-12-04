@@ -1033,10 +1033,6 @@ struct RemoteManagerGrantSettings {
     revision: i64,
 }
 
-/// Store-size threshold for the unbounded-retention advisory: `daemon.status`
-/// reports `size_advisory` and maintenance logs a line while all retention
-/// windows are unset. Documented in docs/spec/configuration.md (daemon retention).
-pub(crate) const RETENTION_UNBOUNDED_SIZE_ADVISORY_BYTES: u64 = 100 * 1024 * 1024;
 pub(crate) const NEW_STORE_RETENTION_CONFIG: &str = "
 [daemon.retention]
 events_days = 30
@@ -1047,11 +1043,12 @@ mail_days = 90
 [automation]
 auto_cleanup = true
 ";
+pub(crate) const DEFAULT_EVENT_RETENTION_DAYS: i64 = 30;
+const SECONDS_PER_DAY: i64 = 24 * 60 * 60;
 const DEFAULT_RETENTION_INTERVAL_SECONDS: i64 = 5 * 60;
 const MAX_RETENTION_INTERVAL_SECONDS: i64 = 24 * 60 * 60;
 
-/// Physical retention policy and SQLite space maintenance. Only explicitly
-/// configured windows delete history.
+/// Physical retention policy and SQLite space maintenance.
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct RetentionConfig {
@@ -1072,18 +1069,16 @@ pub(crate) struct RetentionConfig {
 }
 
 impl RetentionConfig {
-    pub(crate) fn events_retention_seconds(&self) -> Option<i64> {
+    pub(crate) fn configured_event_retention_seconds(&self) -> Option<i64> {
         self.events_seconds.or_else(|| {
             self.events_days
-                .map(|days| days.saturating_mul(24 * 60 * 60))
+                .map(|days| days.saturating_mul(SECONDS_PER_DAY))
         })
     }
 
-    pub(crate) fn is_unbounded(&self) -> bool {
-        self.events_retention_seconds().is_none()
-            && self.processes_seconds.is_none()
-            && self.commands_days.is_none()
-            && self.mail_days.is_none()
+    pub(crate) fn events_retention_seconds(&self) -> i64 {
+        self.configured_event_retention_seconds()
+            .unwrap_or(DEFAULT_EVENT_RETENTION_DAYS * SECONDS_PER_DAY)
     }
 
     pub(crate) fn maintenance_interval_seconds(&self) -> u64 {
@@ -1260,7 +1255,7 @@ where
     serde::de::IgnoredAny::deserialize(deserializer).map(|_| true)
 }
 
-fn ignore_legacy_repeated_command_failure<'de, D>(deserializer: D) -> Result<bool, D::Error>
+fn ignore_retired_setting<'de, D>(deserializer: D) -> Result<bool, D::Error>
 where
     D: Deserializer<'de>,
 {
@@ -1292,7 +1287,7 @@ pub(crate) struct AttentionConfig {
     #[serde(
         rename = "repeated_command_failure",
         default,
-        deserialize_with = "ignore_legacy_repeated_command_failure"
+        deserialize_with = "ignore_retired_setting"
     )]
     pub(crate) _legacy_repeated_command_failure: bool,
 }
@@ -1335,8 +1330,12 @@ pub(crate) struct DaemonConfig {
     pub(crate) artifact_roots: Vec<String>,
     #[serde(default)]
     pub(crate) retention: RetentionConfig,
-    #[serde(default)]
-    pub(crate) agent_retirement: eliot_store::AgentRetirementPolicy,
+    #[serde(
+        default,
+        rename = "agent_retirement",
+        deserialize_with = "ignore_retired_setting"
+    )]
+    _legacy_agent_retirement: bool,
     /// Daemon log verbosity: `standard` (working mode) or `debug`
     /// (everything mode). Hot-reloadable through `settings.save`; changing
     /// only this key never requires a restart. See
@@ -1418,7 +1417,7 @@ impl Default for DaemonConfig {
             chats_root: None,
             artifact_roots: Vec::new(),
             retention: RetentionConfig::default(),
-            agent_retirement: eliot_store::AgentRetirementPolicy::default(),
+            _legacy_agent_retirement: false,
             log_level: default_log_level(),
             limits: core::api::HierarchyLimits::default(),
             attention_suspicion_secs: default_attention_suspicion_secs(),
@@ -1465,12 +1464,6 @@ fn default_background_wake_max_wait_secs() -> i64 {
 
 impl DaemonConfig {
     fn validate(self) -> core::Result<Self> {
-        self.agent_retirement.validate().map_err(|error| {
-            core::Error::new(
-                ErrorCode::ProfileError,
-                format!("config.toml: daemon.agent_retirement: {}", error.message),
-            )
-        })?;
         if let Some(path) = &self.chats_root {
             validate_absolute_setting_path(path).map_err(|reason| {
                 core::Error::new(
@@ -1557,7 +1550,7 @@ impl DaemonConfig {
             on_restart: self.on_restart,
             artifact_roots: self.artifact_roots,
             retention: self.retention.validate()?,
-            agent_retirement: self.agent_retirement,
+            _legacy_agent_retirement: self._legacy_agent_retirement,
             limits: self.limits,
             attention_suspicion_secs: self.attention_suspicion_secs,
             attention,

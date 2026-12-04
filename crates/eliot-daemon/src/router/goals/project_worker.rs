@@ -37,6 +37,7 @@ const EDIT_DEBOUNCE: Duration = Duration::from_millis(750);
 const MAX_PENDING_CHECKS: usize = 256;
 const MAX_CONCURRENT_CHECKS: usize = 4;
 const REAP_INTERVAL: Duration = Duration::from_secs(60);
+const DISK_RESERVE_RETRY: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
 struct WorkKey {
@@ -491,6 +492,33 @@ async fn start_due_checks(
         if driver.in_flight.contains(&key) {
             if let Some(edit) = driver.pending.get_mut(&key) {
                 edit.deadline = now + EDIT_DEBOUNCE;
+            }
+            continue;
+        }
+        let Some(edit) = driver.pending.get(&key) else {
+            continue;
+        };
+        let reserve_blocked = match router
+            .disk_reserve_blocker(Some(Path::new(&edit.workspace)))
+            .await
+        {
+            Ok(blocker) => blocker.is_some(),
+            Err(error) => {
+                log_error(
+                    router,
+                    "daemon.project_check_disk_reserve_unavailable",
+                    &key,
+                    edit.seq,
+                    &error,
+                );
+                true
+            }
+        };
+        if reserve_blocked {
+            // Keep the edit and its review events pending so a later reserve
+            // recovery retries the check without settling evidence as unknown.
+            if let Some(edit) = driver.pending.get_mut(&key) {
+                edit.deadline = now + DISK_RESERVE_RETRY;
             }
             continue;
         }

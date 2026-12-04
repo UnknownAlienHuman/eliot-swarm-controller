@@ -167,6 +167,8 @@ pub(super) struct AutomaticCleanupState {
     last_sweep: Option<eliot_core::api::AutomaticCleanupSweep>,
     owned_scans: HashMap<String, discovery::OwnedRootResume>,
     runtime_retention_after: Option<String>,
+    terminal_scratch_after: Option<String>,
+    terminal_scratch_done: HashSet<(String, i64)>,
 }
 
 impl AutomaticCleanupState {
@@ -2463,6 +2465,96 @@ impl Router {
             crate::logging::record(
                 &self.secret_policy_snapshot(),
                 "daemon.runtime_retention_failed",
+                &[],
+                Some(&error),
+            );
+        }
+    }
+
+    async fn sweep_terminal_workspace_scratch(&self) -> Result<()> {
+        let after = self
+            .inner
+            .automatic_cleanup
+            .lock_recover()
+            .terminal_scratch_after
+            .clone();
+        let workspaces = {
+            let (workspaces, _, _) = self
+                .inner
+                .store
+                .lock()
+                .await
+                .list_managed_workspaces(after.as_deref(), 16)?;
+            let mut state = self.inner.automatic_cleanup.lock_recover();
+            if workspaces.is_empty() {
+                state.terminal_scratch_after = None;
+            }
+            workspaces
+        };
+        for workspace in workspaces {
+            self.inner
+                .automatic_cleanup
+                .lock_recover()
+                .terminal_scratch_after = Some(workspace.agent.clone());
+            if workspace.phase != WorkspacePhase::Ready {
+                continue;
+            }
+            let terminal = {
+                let store = self.inner.store.lock().await;
+                store.get_agent(&workspace.agent)?.is_some_and(|agent| {
+                    agent.generation == workspace.target_generation && agent.state.is_terminal()
+                })
+            };
+            if !terminal {
+                continue;
+            }
+            let key = (workspace.agent.clone(), workspace.target_generation);
+            if self
+                .inner
+                .automatic_cleanup
+                .lock_recover()
+                .terminal_scratch_done
+                .contains(&key)
+            {
+                continue;
+            }
+            // One bounded Git preflight per scheduler tick. The cursor advances
+            // even when custody is uncertain, so an older paused workspace
+            // cannot starve later terminal worktrees.
+            match self
+                .inner
+                .workspaces
+                .reclaim_terminal_scratch(&workspace)
+                .await
+            {
+                Ok(Some(_)) => {
+                    let mut state = self.inner.automatic_cleanup.lock_recover();
+                    state.terminal_scratch_done.insert(key);
+                    if state.terminal_scratch_done.len() > CLEANUP_BACKFILL_LIMIT {
+                        state.terminal_scratch_done.clear();
+                        state
+                            .terminal_scratch_done
+                            .insert((workspace.agent.clone(), workspace.target_generation));
+                    }
+                }
+                Ok(None) => {}
+                Err(error) => crate::logging::record(
+                    &self.secret_policy_snapshot(),
+                    "daemon.terminal_workspace_scratch_cleanup_failed",
+                    &[("agent", &workspace.agent)],
+                    Some(&error),
+                ),
+            }
+            return Ok(());
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn auto_reclaim_terminal_scratch(&self) {
+        if let Err(error) = self.sweep_terminal_workspace_scratch().await {
+            crate::logging::record(
+                &self.secret_policy_snapshot(),
+                "daemon.terminal_workspace_scratch_cleanup_failed",
                 &[],
                 Some(&error),
             );
