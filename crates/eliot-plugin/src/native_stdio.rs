@@ -140,18 +140,30 @@ struct NativeServerNotification {
 
 impl<C: NativeStdioConfig> StdioProcess<C> {
     pub async fn spawn(launch: NativeLaunch, policy: SecretPolicy) -> Result<Self> {
+        Self::spawn_with_mode(launch, policy, PumpMode::LossyOverflow).await
+    }
+
+    /// The frame consumer must keep draining while a correlated native reply
+    /// is pending. On saturation the pump retains the frame and pauses stdout.
+    pub async fn spawn_backpressured(launch: NativeLaunch, policy: SecretPolicy) -> Result<Self> {
+        Self::spawn_with_mode(launch, policy, PumpMode::LosslessBackpressure).await
+    }
+
+    async fn spawn_with_mode(
+        launch: NativeLaunch,
+        policy: SecretPolicy,
+        mode: PumpMode,
+    ) -> Result<Self> {
         let labels = NativeLabels {
             short: C::SHORT,
             server: C::SERVER,
         };
-        // JSON-RPC: keep nonblocking routing; a pending reply must never
-        // wait behind a saturated emit queue.
         let (transport, pending, frame_rx, stream_rx) = spawn_pumped(
             launch,
             policy.clone(),
             labels,
             C::ID_PREFIX,
-            PumpMode::LossyOverflow,
+            mode,
             C::OVERSIZED_KNOWN_METHODS,
             classify_jsonrpc_frame::<C>,
             None,

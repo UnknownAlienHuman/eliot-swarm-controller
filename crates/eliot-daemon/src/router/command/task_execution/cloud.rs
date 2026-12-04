@@ -4,7 +4,8 @@ use super::{Router, now_ms, transient_admission_change};
 use crate::git_actions::task_publication::{cloud_forge_binding, qualify_cloud_policy};
 use crate::scripts::process::{ProcessOutcome, local_process_command, run_owned_process};
 use eliot_core::api::{
-    HardenedGitHubBinding, ProjectRegistrationView, TaskKind, inference::sha256_hex,
+    HardenedGitHubBinding, ProjectRegistrationView, TaskKind, TaskPublicationMode,
+    inference::sha256_hex,
 };
 use eliot_core::{AttemptRole, CommandScope, Error, ErrorCode, Result};
 use eliot_store::{
@@ -25,12 +26,13 @@ struct CloudProject {
     owner: String,
     repository: String,
     forge: HardenedGitHubBinding,
+    publication: TaskPublicationMode,
     forge_digest: String,
 }
 
 impl CloudProject {
     fn from_registration(project: &ProjectRegistrationView) -> Result<Self> {
-        let forge = cloud_forge_binding(project)?;
+        let (forge, publication) = cloud_forge_binding(project)?;
         let (owner, repository) = forge
             .cli
             .repository
@@ -41,6 +43,7 @@ impl CloudProject {
             owner: owner.to_owned(),
             repository: repository.to_owned(),
             forge,
+            publication,
             forge_digest: sha256_hex(&encoded),
         })
     }
@@ -119,6 +122,7 @@ impl Router {
             let cloud = CloudProject::from_registration(&project)?;
             qualify_cloud_policy(
                 &cloud.forge,
+                cloud.publication,
                 &self.inner.data_root,
                 self.secret_policy_snapshot(),
                 shutdown.clone(),

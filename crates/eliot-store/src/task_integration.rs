@@ -281,18 +281,6 @@ impl Store {
         self.ensure_committed_reads()?;
         let summary = task_summary(&self.connection, &step.candidate.author.task)?;
         verify_publication_target(&self.connection, &summary.project_id, &step.transport)?;
-        if step.transport.hardened.is_some()
-            && matches!(
-                step.phase,
-                IntegrationPhase::BranchPlanned | IntegrationPhase::PrPlanned
-            )
-        {
-            return Err(Error::new(
-                ErrorCode::Unsupported,
-                "The hardened route authorizes direct main publication only",
-            )
-            .with_where("publication.hardened.forge_steps"));
-        }
         Ok(())
     }
 
@@ -1437,6 +1425,11 @@ fn pr_plan(
     let head = owned_head(step)?;
     let outgoing = outgoing_on(step)?;
     if repository_id == 0
+        || step
+            .transport
+            .hardened
+            .as_ref()
+            .is_some_and(|binding| binding.policy.repository_id != repository_id)
         || last_branch_oid(conn, step, &format!("refs/heads/{head}"))?.as_deref() != Some(outgoing)
     {
         return Err(stale(
@@ -2010,14 +2003,7 @@ fn verify_admission(
             "Publication is blocked by a dependency or owner control",
         ));
     }
-    let publication = verify_publication_target(conn, &summary.project_id, transport)?;
-    if publication.hardened.is_some() && publication.task_publication != TaskPublicationMode::Main {
-        return Err(Error::new(
-            ErrorCode::Unsupported,
-            "The hardened route authorizes direct main publication only",
-        )
-        .with_where("publication.hardened.forge_steps"));
-    }
+    verify_publication_target(conn, &summary.project_id, transport)?;
     let (workflow_rev, workflow) = accepted_task_workflow(conn)?;
     if workflow_rev != candidate.workflow_rev {
         let pinned = super::definitions::workflow_at_revision(conn, candidate.workflow_rev)?;
@@ -2093,6 +2079,13 @@ fn verify_publication_target(
             stale("Publication target or its registered authority changed")
                 .with_where("publication.target.registration"),
         );
+    }
+    if !publication.supports_hardened_task_publication() {
+        return Err(Error::new(
+            ErrorCode::Unsupported,
+            "Hardened Task publication requires main mode or pull-request mode with a GitHub CLI user",
+        )
+        .with_where("publication.hardened.forge_steps"));
     }
     Ok(publication.clone())
 }

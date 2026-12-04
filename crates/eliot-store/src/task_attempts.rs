@@ -3717,7 +3717,7 @@ pub(super) mod runtime {
                    WHERE t.status='review' AND (a.status IN ('parked','stopped')
                      OR (a.status='lost' AND a.native_work='confirmed_absent'))
                  UNION SELECT t.id FROM tasks t WHERE {TASK_MANAGER_ELIGIBLE} AND t.plan_ready=0
-                   AND {TASK_MANAGER_AUTO}
+                   AND {TASK_MANAGER_AUTO_DUE}
                  UNION SELECT t.id FROM tasks t JOIN task_analysis_subjects s ON s.task_id=t.id
                    WHERE t.held_reason='analysis' AND s.closed_at IS NULL AND s.analyst_attempt_id IS NULL
                      AND COALESCE(json_extract(t.counters,'$.aux_restarts'),0)<3"
@@ -5016,7 +5016,8 @@ pub(super) fn owner_inbox_task_waits(
             AND json_extract(receipt.receipt,'$.task.status')='ready' THEN receipt.receipt END,
           a.attempt_id,a.gen,i.op_id,i.kind,i.state,
           COALESCE(i.updated_at,t.updated_at),i.reason,
-          CASE WHEN t.status='held' THEN COALESCE(t.held_reason,'provider')
+          CASE WHEN json_extract(manager.text,'$.reason')='gate:manager_claim' THEN 'gate:manager_claim'
+            WHEN t.status='held' THEN COALESCE(t.held_reason,'provider')
             WHEN t.status='running' AND h.task_probe_op IS NOT NULL THEN 'provider'
             WHEN t.status IN ('queued','review','integrating','checking') AND m.delivery_id IS NOT NULL
               THEN t.status END,
@@ -5029,7 +5030,9 @@ pub(super) fn owner_inbox_task_waits(
         LEFT JOIN messages manager ON manager.thread='task-manager:' || t.id
           AND manager.recipient=0 AND manager.owner_wait_closed_at IS NULL
           AND t.status='held' AND t.held_reason='children'
-          AND json_extract(t.counters,'$.aux_restarts')>=3
+          AND (json_extract(t.counters,'$.aux_restarts')>=3
+            OR (t.plan_ready=0 AND json_extract(manager.text,'$.reason')='gate:manager_claim'
+                AND {TASK_MANAGER_CLAIM_OWNER}))
         LEFT JOIN provider_holds h ON h.scope=t.provider_wait_scope
         LEFT JOIN task_admissions receipt ON t.status='ready' AND receipt.id=(
           SELECT a2.id FROM task_admissions a2 WHERE a2.task_id=t.id AND a2.method='task.claim'
@@ -7222,13 +7225,21 @@ impl Store {
         &self,
         task_id: &str,
         principal: Option<&str>,
-    ) -> Result<Option<TaskClaimCandidate>> {
+    ) -> Result<Option<(TaskClaimCandidate, bool)>> {
         self.ensure_committed_reads()?;
-        let candidate = manager_candidate_on(&self.connection, task_id, principal.is_some())?;
-        if let (Some(task), Some(principal)) = (&candidate, principal) {
-            task_manager_authority_on(&self.connection, principal, &task.project_id, 0)?;
-        }
-        Ok(candidate)
+        let Some(candidate) = manager_candidate_on(&self.connection, task_id, principal.is_some())?
+        else {
+            return Ok(None);
+        };
+        let (revision, workflow) = manager_workflow_on(&self.connection)?;
+        let authority = task_manager_authority_on(
+            &self.connection,
+            principal.unwrap_or(TASK_MANAGER_CONTROLLER),
+            &candidate.project_id,
+            revision,
+        )?;
+        let needs_owner = manager_claim_needs_owner(&workflow, &authority);
+        Ok(Some((candidate, needs_owner)))
     }
 
     pub fn settle_finished_task_manager(
@@ -7324,7 +7335,8 @@ impl Store {
             let mut events = Vec::new();
             let mut attempt = None;
             let route = input.route_binding.as_ref().zip(input.qualification_binding.as_ref());
-            if workflow.gate.claim == "owner" && !matches!(authority, TaskManagerAuthority::Owner) {
+            let needs_owner = manager_claim_needs_owner(&workflow, &authority);
+            if needs_owner {
                 blocker = Some(manager_blocker(ClaimBlockerReason::Definition, &candidate.task_id,
                     "The claim Gate requires an explicit Owner manager assignment"));
             } else if let Some((route, qualification)) = route {
@@ -7352,7 +7364,7 @@ impl Store {
                 blocker = Some(manager_blocker(ClaimBlockerReason::Definition, &candidate.project_id,
                     "The Task Project needs a qualified manager route"));
             }
-            sync_manager_admission_wait(tx, &candidate.task_id, blocker.as_ref(), now)?;
+            sync_manager_admission_wait(tx, &candidate.task_id, needs_owner, blocker.as_ref(), now)?;
             let response = TaskManagerStartResponse {
                 id: request.id.clone(), task_id: candidate.task_id, rev: state.rev, attempt, claim_blocker: blocker,
             };
@@ -7752,8 +7764,16 @@ const TASK_MANAGER_ELIGIBLE: &str = "
     AND NOT EXISTS(SELECT 1 FROM task_runtime_intents i WHERE i.task_id=t.id
         AND i.kind IN ('start','stop') AND i.state IN ('sending','unknown'))";
 
-const TASK_MANAGER_AUTO: &str = "COALESCE((SELECT json_extract(definition,'$.plan.manager')
-    FROM accepted_definitions WHERE kind='workflow' ORDER BY revision DESC LIMIT 1),'auto')='auto'";
+const TASK_MANAGER_CLAIM_OWNER: &str = "COALESCE((SELECT json_extract(definition,'$.gate.claim')
+    FROM accepted_definitions WHERE kind='workflow' ORDER BY revision DESC LIMIT 1),'auto')='owner'";
+
+const TASK_MANAGER_AUTO_DUE: &str = "COALESCE((
+    SELECT COALESCE(json_extract(definition,'$.plan.manager'),'auto')='auto'
+       AND (COALESCE(json_extract(definition,'$.gate.claim'),'auto')<>'owner'
+        OR NOT EXISTS(SELECT 1 FROM messages m
+            WHERE m.thread='task-manager:' || t.id AND m.recipient=0
+              AND m.owner_wait_closed_at IS NULL AND json_extract(m.text,'$.reason')='gate:manager_claim'))
+    FROM accepted_definitions WHERE kind='workflow' ORDER BY revision DESC LIMIT 1),1)";
 
 fn manager_candidate_on(
     conn: &Connection,
@@ -7763,7 +7783,7 @@ fn manager_candidate_on(
     conn.query_row(
         &format!(
             "SELECT t.id,t.project_id,t.rev FROM tasks t WHERE t.id=?1 AND {TASK_MANAGER_ELIGIBLE}
-            AND (?2 OR (t.plan_ready=0 AND {TASK_MANAGER_AUTO}))"
+            AND (?2 OR (t.plan_ready=0 AND {TASK_MANAGER_AUTO_DUE}))"
         ),
         params![task_id, explicit],
         |row| {
@@ -7797,6 +7817,13 @@ enum TaskManagerAuthority {
         epoch: i64,
         revision: i64,
     },
+}
+
+fn manager_claim_needs_owner(
+    workflow: &WorkflowDefinition,
+    authority: &TaskManagerAuthority,
+) -> bool {
+    workflow.gate.claim == "owner" && !matches!(authority, TaskManagerAuthority::Owner)
 }
 
 fn manager_workflow_on(conn: &Connection) -> Result<(i64, WorkflowDefinition)> {
@@ -7877,6 +7904,7 @@ pub(super) fn require_task_manager_authority(
                 && current.epoch == epoch
                 && current.revision == revision
                 && current.manager.as_ref() == Some(&manager)
+                && manager_workflow_on(conn)?.1.gate.claim == "auto"
         }
     };
     if !live {
@@ -7999,18 +8027,27 @@ fn admit_auxiliary_attempt_tx(
 fn sync_manager_admission_wait(
     tx: &Transaction<'_>,
     task: &str,
+    needs_owner: bool,
     blocker: Option<&ClaimBlocker>,
     now: i64,
 ) -> Result<()> {
-    let wait = blocker.map(|blocker| core::api::OwnerWait {
-        reason: blocker
-            .detail
-            .clone()
-            .unwrap_or_else(|| "Manager admission is waiting".into()),
-        next_step: blocker_next_step(blocker),
-        next_at_ms: blocker.retry_at_ms,
-        owner_action: blocker_owner_action(blocker.reason),
-    });
+    let wait = if needs_owner {
+        Some(super::tasks::task_owner_wait_on(
+            tx,
+            task,
+            "gate:manager_claim",
+        )?)
+    } else {
+        blocker.map(|blocker| core::api::OwnerWait {
+            reason: blocker
+                .detail
+                .clone()
+                .unwrap_or_else(|| "Manager admission is waiting".into()),
+            next_step: blocker_next_step(blocker),
+            next_at_ms: blocker.retry_at_ms,
+            owner_action: blocker_owner_action(blocker.reason),
+        })
+    };
     super::coordination::sync_owner_wait_tx(tx, &format!("task-manager:{task}"), wait.as_ref(), now)
 }
 

@@ -255,6 +255,7 @@ pub enum RouteQualificationRefusal {
     VersionBelowMinimum { minimum: String },
     CapabilityMissing { capability: TaskRouteCapability },
     TaskRouteProbeUnverified,
+    CyberAccessProgramUnverified { program: crate::CyberAccessProgram },
     OsIsolationUnverified,
     NetworkIsolationUnverified,
     DetachedCustodyUnverified,
@@ -283,6 +284,9 @@ impl RouteQualificationRefusal {
             }
             Self::TaskRouteProbeUnverified => {
                 "the selected harness task capabilities could not be verified".into()
+            }
+            Self::CyberAccessProgramUnverified { program } => {
+                format!("Codex model/list did not verify cyber access program {program} for the selected model")
             }
             Self::OsIsolationUnverified => "the requested OS isolation is unverified".into(),
             Self::NetworkIsolationUnverified => {
@@ -1254,8 +1258,19 @@ pub struct LimitsDefinition {
     pub review_ttl_min: u64,
     #[serde(default = "default_integrate_ttl")]
     pub integrate_ttl_min: u64,
-    #[serde(default = "default_held_ttl")]
-    pub held_ttl_min: u64,
+    /// Removed `held_ttl_min` setting, retained only so stored workflow
+    /// definitions that still carry the key keep decoding under
+    /// `deny_unknown_fields`. Never read, never written: Tasks have no
+    /// wall-clock limits.
+    #[serde(
+        default,
+        skip_serializing,
+        rename = "held_ttl_min",
+        deserialize_with = "ignore_retired_field"
+    )]
+    #[schemars(skip)]
+    #[doc(hidden)]
+    pub legacy_held_ttl_min: (),
     #[serde(default = "default_disk_reserve")]
     pub disk_reserve_mb: u64,
 }
@@ -1274,9 +1289,6 @@ fn default_review_ttl() -> u64 {
 fn default_integrate_ttl() -> u64 {
     30
 }
-fn default_held_ttl() -> u64 {
-    240
-}
 fn default_disk_reserve() -> u64 {
     256
 }
@@ -1289,7 +1301,7 @@ impl Default for LimitsDefinition {
             check_output_max_mib: default_check_output(),
             review_ttl_min: default_review_ttl(),
             integrate_ttl_min: default_integrate_ttl(),
-            held_ttl_min: default_held_ttl(),
+            legacy_held_ttl_min: (),
             disk_reserve_mb: default_disk_reserve(),
         }
     }
@@ -1302,7 +1314,6 @@ impl LimitsDefinition {
             self.check_ttl_min,
             self.review_ttl_min,
             self.integrate_ttl_min,
-            self.held_ttl_min,
         ];
         if minutes
             .iter()
@@ -1576,9 +1587,6 @@ impl TriggersDefinition {
             match &trigger.action {
                 TriggerAction::Task { definition } => definition.validate()?,
                 TriggerAction::Message { to, text } => {
-                    if trigger.cron.is_some() {
-                        return Err(Error::new(ErrorCode::Invalid, "cron triggers create Tasks"));
-                    }
                     require_text(to, "trigger message recipient")?;
                     require_text(text, "trigger message text")?;
                     crate::parse_agent_id(to)?;

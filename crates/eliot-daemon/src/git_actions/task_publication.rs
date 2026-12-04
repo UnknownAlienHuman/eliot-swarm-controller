@@ -10,9 +10,11 @@ use crate::scripts::process::{
 };
 use eliot_core::{
     SecretPolicy,
-    api::{ProjectGitHubCliView, inference::sha256_hex},
+    api::{ProjectGitHubCliView, TaskPublicationMode, inference::sha256_hex},
 };
-use eliot_store::{IntegrationRebuildInput, TaskIntegrationStep, TaskPublicationText};
+use eliot_store::{
+    IntegrationPhase, IntegrationRebuildInput, TaskIntegrationStep, TaskPublicationText,
+};
 use std::{
     collections::BTreeMap,
     sync::{Arc, LazyLock},
@@ -224,13 +226,10 @@ pub(crate) async fn freeze(
         .git
         .as_ref()
         .and_then(|git| git.publication.as_ref());
-    if publication.is_some_and(|policy| {
-        policy.hardened.is_some()
-            && policy.task_publication != eliot_core::api::TaskPublicationMode::Main
-    }) {
+    if publication.is_some_and(|policy| !policy.supports_hardened_task_publication()) {
         return Err(hardened::refuse(
             "forge_steps",
-            "The hardened route authorizes direct main publication only",
+            "Hardened Task publication requires main mode or pull-request mode with a GitHub CLI user",
         ));
     }
     freeze_origin(registration, base).await
@@ -364,7 +363,7 @@ pub(crate) async fn fetch_cloud_result_branch(
 /// Resolve the approved local GitHub user and repository for a Copilot Attempt.
 pub(crate) fn cloud_forge_binding(
     registration: &ProjectRegistrationView,
-) -> Result<eliot_core::api::HardenedGitHubBinding> {
+) -> Result<(eliot_core::api::HardenedGitHubBinding, TaskPublicationMode)> {
     let publication = registration
         .git
         .as_ref()
@@ -381,12 +380,10 @@ pub(crate) fn cloud_forge_binding(
         cli,
         origin_endpoint(registration).ok_or_else(missing_target)?,
     )?;
-    if publication.task_publication != eliot_core::api::TaskPublicationMode::Main
-        || cli.base_ref != "main"
-    {
+    if !publication.supports_hardened_task_publication() || cli.base_ref != "main" {
         return Err(hardened::refuse(
             "target",
-            "Cloud execution requires approved main publication",
+            "Cloud execution requires approved main or pull-request publication targeting main",
         ));
     }
     if hardened.app.is_some() {
@@ -400,17 +397,28 @@ pub(crate) fn cloud_forge_binding(
         cli: cli.clone(),
     };
     binding.validate()?;
-    Ok(binding)
+    Ok((binding, publication.task_publication))
 }
 
 /// Read the configured repository policy before authorizing a cloud create.
 pub(crate) async fn qualify_cloud_policy(
     binding: &eliot_core::api::HardenedGitHubBinding,
+    publication: TaskPublicationMode,
     root: &Path,
     policy: Arc<SecretPolicy>,
     shutdown: watch::Receiver<bool>,
 ) -> Result<()> {
-    hardened::qualify(binding, root, policy, shutdown)
+    let effect = match publication {
+        TaskPublicationMode::PullRequest => hardened::Effect::PullRequest,
+        TaskPublicationMode::Main => hardened::Effect::Main,
+        TaskPublicationMode::Branch => {
+            return Err(hardened::refuse(
+                "forge_steps",
+                "Hardened cloud execution does not support branch-only publication",
+            ));
+        }
+    };
+    hardened::qualify(binding, effect, root, policy, shutdown)
         .await
         .map(|_| ())
 }
@@ -947,17 +955,33 @@ impl PublicationGit {
         })
     }
 
-    pub(crate) async fn qualify_hardened(&mut self, policy: Arc<SecretPolicy>) -> Result<()> {
+    pub(crate) async fn qualify_hardened(
+        &mut self,
+        phase: IntegrationPhase,
+        policy: Arc<SecretPolicy>,
+    ) -> Result<()> {
         if let Some(binding) = &self.process.hardened {
+            let effect = if matches!(
+                phase,
+                IntegrationPhase::BranchPlanned | IntegrationPhase::PrPlanned
+            ) {
+                hardened::Effect::PullRequest
+            } else {
+                hardened::Effect::Main
+            };
             let receipt =
-                hardened::qualify(binding, &self.view, policy, self.shutdown.clone()).await?;
-            self.process.hardened_receipt = Some(receipt);
+                hardened::qualify(binding, effect, &self.view, policy, self.shutdown.clone())
+                    .await?;
+            self.process.hardened_receipt = Some((effect, receipt));
         }
         Ok(())
     }
 
     pub(crate) fn hardened_receipt(&self) -> Option<&str> {
-        self.process.hardened_receipt.as_deref()
+        self.process
+            .hardened_receipt
+            .as_ref()
+            .map(|(_, receipt)| receipt.as_str())
     }
 
     pub(crate) async fn reachability(&self, new_oid: &str, tip: &str) -> Result<(String, bool)> {
@@ -1080,6 +1104,16 @@ impl PublicationGit {
         lease: IntegrationLease,
         policy: Arc<SecretPolicy>,
     ) -> Result<PushReply> {
+        if self
+            .process
+            .hardened_receipt
+            .as_ref()
+            .is_some_and(|(effect, _)| (*effect == hardened::Effect::Main) != (full_ref == MAIN))
+        {
+            return Err(not_allowed(
+                "Git ref differs from the qualified publication effect",
+            ));
+        }
         let expected = format!(
             "--force-with-lease={full_ref}:{}",
             old_oid.unwrap_or_default()
