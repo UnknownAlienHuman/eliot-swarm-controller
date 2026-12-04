@@ -68,7 +68,7 @@ impl Store {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         tx.execute(
             "DELETE FROM settings_history
              WHERE status != 'pending' AND revision NOT IN (
@@ -77,12 +77,12 @@ impl Store {
              )",
             [(SETTINGS_HISTORY_LIMIT - 1) as i64],
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
         let total: i64 = tx
             .query_row("SELECT COUNT(*) FROM settings_history", [], |row| {
                 row.get(0)
             })
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         if total >= SETTINGS_HISTORY_LIMIT as i64 {
             return Err(Error::new(
                 ErrorCode::Unavailable,
@@ -101,7 +101,7 @@ impl Store {
                 created_at
             ],
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
         let revision = tx.last_insert_rowid();
         commit_transaction(tx, &self.write_faulted)?;
         Ok(revision)
@@ -124,7 +124,7 @@ impl Store {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         if !settle_history_tx(&tx, revision, value)? {
             let existing: Option<String> = tx
                 .query_row(
@@ -133,7 +133,7 @@ impl Store {
                     |row| row.get(0),
                 )
                 .optional()
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             if existing.as_deref() != Some(value) {
                 return Err(Error::new(
                     ErrorCode::SourceIntegrity,
@@ -156,13 +156,13 @@ impl Store {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let mut statement = tx
             .prepare(
                 "SELECT revision, previous_revision, current_revision
                  FROM settings_history WHERE status = 'pending' ORDER BY revision",
             )
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let pending = statement
             .query_map([], |row| {
                 Ok((
@@ -171,9 +171,9 @@ impl Store {
                     row.get::<_, String>(2)?,
                 ))
             })
-            .map_err(sql_error)?
+            .map_err(sql_error!())?
             .collect::<std::result::Result<Vec<_>, _>>()
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         drop(statement);
         for (id, previous, next) in pending {
             let status = if current_revision == Some(next.as_str()) {
@@ -203,7 +203,7 @@ impl Store {
                         changed_sections, author, created_at, status
                  FROM settings_history ORDER BY revision DESC LIMIT ?1",
             )
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let rows = statement
             .query_map([limit as i64], |row| {
                 Ok((
@@ -216,7 +216,7 @@ impl Store {
                     row.get::<_, String>(6)?,
                 ))
             })
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         rows.map(|row| {
             let (
                 revision,
@@ -226,7 +226,7 @@ impl Store {
                 author,
                 created_at,
                 status,
-            ) = row.map_err(sql_error)?;
+            ) = row.map_err(sql_error!())?;
             let changed_sections = decode_change(&sections)?.into_sections();
             Ok(SettingsHistoryEntry {
                 revision,
@@ -256,7 +256,7 @@ fn settle_history_tx(tx: &Transaction<'_>, revision: i64, status: &str) -> Resul
         "SELECT changed_sections FROM settings_history WHERE revision = ?1 AND status = 'pending'",
         [revision],
         |row| row.get(0),
-    ).optional().map_err(sql_error)?;
+    ).optional().map_err(sql_error!())?;
     let Some(change) = change else {
         return Ok(false);
     };
@@ -274,7 +274,7 @@ fn settle_history_tx(tx: &Transaction<'_>, revision: i64, status: &str) -> Resul
          WHERE revision = ?3 AND status = 'pending'",
         params![status, encode_json(&sections)?, revision],
     )
-    .map_err(sql_error)?;
+    .map_err(sql_error!())?;
     Ok(true)
 }
 

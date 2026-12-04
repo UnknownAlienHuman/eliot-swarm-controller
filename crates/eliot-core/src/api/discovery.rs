@@ -997,6 +997,7 @@ macro_rules! checked_requests {
 checked_requests! {
     super::AgentListRequest => super::AgentListResponse, AgentList;
     super::AgentGetRequest => super::AgentGetResponse, AgentGet;
+    super::AgentDiscoverRequest => super::DiscoverPage, AgentDiscover;
     super::TurnPreviewWatchRequest => super::TurnPreviewWatchResponse, TurnPreviewWatch;
     super::AgentResultRequest => super::AgentResultResponse, AgentResult;
     super::DiagnoseRequest => super::DiagnoseResponse, Diagnose;

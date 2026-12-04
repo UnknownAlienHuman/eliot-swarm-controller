@@ -62,19 +62,19 @@ impl Store {
                     j.armed,j.process_identity
              FROM git_integration_custody j JOIN commands c ON c.id=j.command_id {predicate}"
         );
-        let mut stmt = self.connection.prepare(&sql).map_err(sql_error)?;
-        let mut rows = stmt.query(params).map_err(sql_error)?;
+        let mut stmt = self.connection.prepare(&sql).map_err(sql_error!())?;
+        let mut rows = stmt.query(params).map_err(sql_error!())?;
         let mut records = Vec::new();
-        while let Some(row) = rows.next().map_err(sql_error)? {
-            let process: Option<String> = row.get(7).map_err(sql_error)?;
+        while let Some(row) = rows.next().map_err(sql_error!())? {
+            let process: Option<String> = row.get(7).map_err(sql_error!())?;
             records.push(IntegrationCustody {
-                command_id: row.get(0).map_err(sql_error)?,
-                scratch_id: row.get(1).map_err(sql_error)?,
-                data_root: row.get(2).map_err(sql_error)?,
-                checkout: row.get(3).map_err(sql_error)?,
-                common_dir: row.get(4).map_err(sql_error)?,
-                boot_id: row.get(5).map_err(sql_error)?,
-                armed: row.get(6).map_err(sql_error)?,
+                command_id: row.get(0).map_err(sql_error!())?,
+                scratch_id: row.get(1).map_err(sql_error!())?,
+                data_root: row.get(2).map_err(sql_error!())?,
+                checkout: row.get(3).map_err(sql_error!())?,
+                common_dir: row.get(4).map_err(sql_error!())?,
+                boot_id: row.get(5).map_err(sql_error!())?,
+                armed: row.get(6).map_err(sql_error!())?,
                 process: process
                     .as_deref()
                     .map(serde_json::from_str)
@@ -140,7 +140,7 @@ impl Store {
     }
 
     fn check_integration_custody_write(&mut self, result: rusqlite::Result<usize>) -> Result<()> {
-        let result = result.map_err(sql_error).and_then(|count| {
+        let result = result.map_err(sql_error!()).and_then(|count| {
             if count == 1 {
                 Ok(())
             } else {

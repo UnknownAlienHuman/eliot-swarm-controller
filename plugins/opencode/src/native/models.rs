@@ -99,10 +99,12 @@ pub(crate) struct NativeModelMetadata {
 }
 
 /// Native catalogue commands share the profile workspace and environment.
+#[derive(Clone, Copy)]
 pub(crate) struct ReaderContext<'a> {
     pub workspace: &'a Path,
     pub environment: &'a [(std::ffi::OsString, std::ffi::OsString)],
     pub xdg: Option<(&'a Path, &'a Path)>,
+    pub database: Option<&'a Path>,
     /// Typed local-provider reads must not accept native config overrides.
     pub local_provider: bool,
 }
@@ -124,7 +126,9 @@ impl ReaderContext<'_> {
         }
         apply_environment(&mut command, self.environment, self.local_provider);
         if let Some((config_home, data_home)) = self.xdg {
-            super::apply_store_roots(&mut command, config_home, data_home);
+            super::apply_store_roots(&mut command, config_home, data_home, self.database);
+        } else if let Some(database) = self.database {
+            super::apply_login_database(&mut command, database);
         }
         command
     }

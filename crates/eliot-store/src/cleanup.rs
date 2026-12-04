@@ -25,10 +25,10 @@ const CLEANUP_SWEEP_DECISIONS: &str = "cleanup.sweep.decisions";
 pub(super) fn latest_cleanup_sweep_decisions(db: &Connection) -> Result<Option<(i64, i64, Value)>> {
     let latest = db
         .prepare_cached("SELECT seq, ts, data FROM events INDEXED BY events_kind WHERE kind=?1 ORDER BY seq DESC LIMIT 1")
-        .map_err(sql_error)?
+        .map_err(sql_error!())?
         .query_row([CLEANUP_SWEEP_DECISIONS], |row| Ok((row.get(0)?, row.get(1)?, row.get::<_, String>(2)?)))
         .optional()
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     latest
         .map(|(seq, ts, data)| Ok((seq, ts, decode_json(&data)?)))
         .transpose()
@@ -157,7 +157,7 @@ impl Store {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let cutoff = cleanup_metadata_cutoff(now);
         let plans = prune_settled_cleanup_plans_tx(&tx, cutoff)?
             + prune_stale_cleanup_plans_tx(&tx, cutoff)?;
@@ -171,7 +171,7 @@ impl Store {
                 ),
                 named_params! { ":tombstone_limit": ARTIFACT_TOMBSTONE_BATCH },
             )
-            .map_err(sql_error)? as i64;
+            .map_err(sql_error!())? as i64;
         commit_transaction(tx, &self.write_faulted)?;
         Ok((plans, artifacts))
     }
@@ -181,7 +181,7 @@ impl Store {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let event =
             insert_daemon_event(&tx, now, "cleanup.automatic", "cleanup", None, None, data)?;
         commit_transaction(tx, &self.write_faulted)?;
@@ -204,7 +204,7 @@ impl Store {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let event = insert_daemon_event(
             &tx,
             now,
@@ -225,7 +225,7 @@ impl Store {
                 r.get(0)
             })
             .optional()
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         body.map(|s| {
             serde_json::from_str(&s)
                 .map_err(|_| Error::new(ErrorCode::SourceIntegrity, "invalid artifact"))
@@ -242,9 +242,9 @@ impl Store {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Deferred)
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let (dispatched, unknown) = super::open_stops_tx(&tx, agent_num, generation)?;
-        tx.commit().map_err(sql_error)?;
+        tx.commit().map_err(sql_error!(@ "COMMIT"))?;
         Ok(dispatched || unknown)
     }
 
@@ -276,7 +276,7 @@ impl Store {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let changed = tx
             .execute(
                 "UPDATE artifacts SET body=?1,path=?2
@@ -301,7 +301,7 @@ impl Store {
                     SWARM_PLUGIN_INSTANCE_PURPOSE
                 ],
             )
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         if changed != 1 {
             return Err(Error::new(
                 ErrorCode::SourceIntegrity,
@@ -329,7 +329,7 @@ impl Store {
         let body: Option<String> = self.connection.query_row(
             "SELECT body FROM artifacts WHERE agent=?1 AND generation=?2 AND json_extract(body,'$.state')='ownership_root'",
             params![parse_agent_id(agent)?, generation], |row| row.get(0),
-        ).optional().map_err(sql_error)?;
+        ).optional().map_err(sql_error!())?;
         body.map(|body| {
             serde_json::from_str(&body)
                 .map_err(|_| Error::new(ErrorCode::SourceIntegrity, "invalid artifact root"))
@@ -381,7 +381,7 @@ impl Store {
                 [workspace],
                 |r| r.get(0),
             )
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         Ok(count == 1)
     }
     /// Page exact daemon-owned roots of ended Agents, including past generations.
@@ -398,14 +398,14 @@ impl Store {
                AND json_extract(ar.body,'$.purpose')='Swarm artifact root'
              ORDER BY ar.seq LIMIT ?2",
             )
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let rows = statement
             .query_map(params![after, PAGE], |r| {
                 Ok((r.get(0)?, r.get::<_, String>(1)?))
             })
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         rows.map(|row| {
-            let (seq, body) = row.map_err(sql_error)?;
+            let (seq, body) = row.map_err(sql_error!())?;
             Ok((
                 seq,
                 serde_json::from_str(&body).map_err(|_| {
@@ -464,7 +464,7 @@ impl Store {
                     existing.identity
                 ],
             )
-            .map_err(sql_error);
+            .map_err(sql_error!());
         self.fault_on_persistence_error(&result);
         result.map(|_| ())
     }
@@ -529,7 +529,7 @@ impl Store {
                 ],
                 |row| row.get(0),
             )
-            .map_err(sql_error)
+            .map_err(sql_error!())
     }
 
     fn record_artifact_custody(
@@ -567,7 +567,7 @@ impl Store {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         if matches!(artifact.kind, ArtifactKind::Worktree | ArtifactKind::Branch)
             && let Some(git) = &artifact.git
             && let Some(workspace) = workspace::load_workspace_by_path(&tx, &git.worktree)?
@@ -586,7 +586,7 @@ impl Store {
                 |row| row.get(0),
             )
             .optional()
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         if let Some(body) = existing_id {
             let existing: ArtifactView = serde_json::from_str(&body).map_err(|_| {
                 Error::new(ErrorCode::SourceIntegrity, "invalid artifact custody row")
@@ -615,7 +615,7 @@ impl Store {
                     "UPDATE artifacts SET generation=?1,body=?2 WHERE id=?3",
                     params![artifact.generation, encode_json(&artifact)?, artifact.id],
                 )
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             }
             return commit_transaction(tx, &self.write_faulted);
         }
@@ -626,7 +626,7 @@ impl Store {
                 |row| row.get(0),
             )
             .optional()
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         if let Some(body) = existing_path {
             let mut existing: ArtifactView = serde_json::from_str(&body).map_err(|_| {
                 Error::new(ErrorCode::SourceIntegrity, "invalid artifact custody row")
@@ -641,7 +641,7 @@ impl Store {
                     "UPDATE artifacts SET generation=?1,body=?2 WHERE id=?3",
                     params![artifact.generation, encode_json(&artifact)?, artifact.id],
                 )
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
                 super::insert_daemon_event(
                     &tx,
                     workspace.updated_at,
@@ -668,7 +668,7 @@ impl Store {
                     "UPDATE artifacts SET body=?1 WHERE id=?2",
                     params![encode_json(&existing)?, existing.id],
                 )
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
                 return commit_transaction(tx, &self.write_faulted);
             }
             return Err(Error::new(
@@ -681,7 +681,7 @@ impl Store {
             .query_row("SELECT COALESCE(MAX(seq), 0) + 1 FROM artifacts", [], |r| {
                 r.get(0)
             })
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         tx.execute(
             "INSERT INTO artifacts(id,agent,generation,path,body,seq,custody_namespace)
              VALUES (?1,?2,?3,?4,?5,?6,
@@ -696,7 +696,7 @@ impl Store {
                 created_here,
             ],
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
         commit_transaction(tx, &self.write_faulted)
     }
 
@@ -713,16 +713,16 @@ impl Store {
             .prepare(
                 "SELECT body FROM artifacts WHERE agent=?1 AND generation=?2 AND json_extract(body,'$.kind')='branch' AND json_extract(body,'$.state')='registered'",
             )
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let rows = statement
             .query_map(params![parse_agent_id(agent_id)?, generation], |row| {
                 row.get::<_, String>(0)
             })
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let mut out = Vec::new();
         for body in rows {
-            let artifact: ArtifactView =
-                serde_json::from_str(&body.map_err(sql_error)?).map_err(|_| {
+            let artifact: ArtifactView = serde_json::from_str(&body.map_err(sql_error!())?)
+                .map_err(|_| {
                     Error::new(ErrorCode::SourceIntegrity, "invalid artifact ledger row")
                 })?;
             out.push(artifact);
@@ -855,7 +855,7 @@ impl Store {
                 .query_row("SELECT COALESCE(MAX(seq), 0) FROM artifacts", [], |r| {
                     r.get(0)
                 })
-                .map_err(sql_error)?,
+                .map_err(sql_error!())?,
         };
         let rank_of = |kind: ArtifactKind, purpose: &str| {
             match (bulk, kind, purpose) {
@@ -883,7 +883,7 @@ impl Store {
                             rusqlite::Error::QueryReturnedNoRows => {
                                 Error::new(ErrorCode::Invalid, "cleanup continuation is stale")
                             }
-                            other => sql_error(other),
+                            other => sql_error!(other),
                         })?;
                     let kind: ArtifactKind =
                         serde_json::from_value(Value::String(kind)).map_err(|_| {
@@ -938,7 +938,7 @@ impl Store {
                        END=?5
                      ORDER BY seq ASC LIMIT ?3",
                 )
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             let rows = statement
                 .query_map(
                     params![
@@ -957,9 +957,9 @@ impl Store {
                         ))
                     },
                 )
-                .map_err(sql_error)?
+                .map_err(sql_error!())?
                 .collect::<std::result::Result<Vec<_>, _>>()
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             let fetched = rows.len();
             for (body, seq, agent, generation) in rows.into_iter().take(remaining) {
                 let previous_seq = after_seq;
@@ -1079,7 +1079,7 @@ impl Store {
                       AND json_extract(body, '$.purpose') = ?4))
                  ORDER BY seq ASC LIMIT 65",
             )
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let rows = statement
             .query_map(
                 params![
@@ -1090,12 +1090,12 @@ impl Store {
                 ],
                 |row| row.get::<_, String>(0),
             )
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let mut items = Vec::with_capacity(MAX_CLEANUP_ITEMS);
         let mut truncated = false;
         for body in rows {
-            let artifact: ArtifactView =
-                serde_json::from_str(&body.map_err(sql_error)?).map_err(|_| {
+            let artifact: ArtifactView = serde_json::from_str(&body.map_err(sql_error!())?)
+                .map_err(|_| {
                     Error::new(ErrorCode::SourceIntegrity, "invalid artifact ledger row")
                 })?;
             if items.len() == MAX_CLEANUP_ITEMS {
@@ -1124,7 +1124,7 @@ impl Store {
                 [format!("project:{id}")],
                 |row| row.get::<_, bool>(0),
             )
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         if pending {
             return Ok(true);
         }
@@ -1142,14 +1142,14 @@ impl Store {
                             AND p.owner IN ('agent:a'||a.id||'#'||a.generation,
                                             'workspace:a'||a.id||'#'||a.generation))",
             )
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let mut registered = self
             .connection
             .prepare("SELECT EXISTS(SELECT 1 FROM project_registrations WHERE id=?1)")
-            .map_err(sql_error)?;
-        let mut rows = query.query([]).map_err(sql_error)?;
-        while let Some(row) = rows.next().map_err(sql_error)? {
-            let project: String = row.get(0).map_err(sql_error)?;
+            .map_err(sql_error!())?;
+        let mut rows = query.query([]).map_err(sql_error!())?;
+        while let Some(row) = rows.next().map_err(sql_error!())? {
+            let project: String = row.get(0).map_err(sql_error!())?;
             if project == id {
                 return Ok(true);
             }
@@ -1158,7 +1158,7 @@ impl Store {
             }
             let names_registration: bool = registered
                 .query_row([&project], |row| row.get(0))
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             if !names_registration {
                 return Ok(true);
             }
@@ -1231,7 +1231,7 @@ impl Store {
             let tx = self
                 .connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             let admission = admission::submit_manager_worktree_cleanup_tx(
                 &tx,
                 principal,
@@ -1263,7 +1263,7 @@ impl Store {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         update_cleanup_result(&tx, principal, id, method, &result)?;
         commit_transaction(tx, &self.write_faulted)
     }
@@ -1275,7 +1275,7 @@ impl Store {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         tx.execute(
             "UPDATE writes
              SET result=json_set(result, '$.state', 'interrupted',
@@ -1283,7 +1283,7 @@ impl Store {
              WHERE method='cleanup.apply_all' AND json_extract(result, '$.state')='running'",
             [now],
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
         commit_transaction(tx, &self.write_faulted)
     }
 
@@ -1391,7 +1391,7 @@ impl Store {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         if active_artifact_count(&tx)? >= ACTIVE_ARTIFACT_LIMIT {
             return Err(Error::new(
                 ErrorCode::Unavailable,
@@ -1401,12 +1401,12 @@ impl Store {
         {
             let mut query = tx
                 .prepare("SELECT path FROM artifacts WHERE id <> ?1")
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             let paths = query
                 .query_map([&root.id], |r| r.get::<_, String>(0))
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             for existing in paths {
-                let existing = normalized(&existing.map_err(sql_error)?);
+                let existing = normalized(&existing.map_err(sql_error!())?);
                 if existing.starts_with(&proposed) || proposed.starts_with(&existing) {
                     return Err(Error::new(
                         ErrorCode::Conflict,
@@ -1420,12 +1420,12 @@ impl Store {
             .query_row("SELECT COALESCE(MAX(seq), 0) + 1 FROM artifacts", [], |r| {
                 r.get(0)
             })
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         tx.execute(
             "INSERT INTO artifacts(id,agent,generation,path,body,seq) VALUES (?1,?2,?3,?4,?5,?6)",
             params![artifact.id, num, generation, artifact.path, body, seq],
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
         retain_write_tx(
             &tx,
             &request.id,
@@ -1448,7 +1448,7 @@ impl Store {
                 row.get(0)
             })
             .optional()
-            .map_err(sql_error)?
+            .map_err(sql_error!())?
             .ok_or_else(|| Error::new(ErrorCode::NotFound, "artifact absent"))?;
         let artifact: ArtifactView = serde_json::from_str(&body)
             .map_err(|_| Error::new(ErrorCode::SourceIntegrity, "invalid artifact row"))?;
@@ -1535,7 +1535,7 @@ impl Store {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let path = if absent {
             format!("retired:{}", artifact.id)
         } else {
@@ -1545,7 +1545,7 @@ impl Store {
             "UPDATE artifacts SET body=?1,path=?2 WHERE id=?3",
             params![encode_json(&artifact)?, path, artifact.id],
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
         retain_write_tx(
             &tx,
             &request.id,
@@ -1593,10 +1593,10 @@ impl Store {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let mut count: i64 = tx
             .query_row("SELECT COUNT(*) FROM cleanup_plans", [], |r| r.get(0))
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         if count >= MAX_CLEANUP_PLANS {
             count -= prune_reclaimable_cleanup_plans_tx(&tx, now)?;
             if count >= MAX_CLEANUP_PLANS {
@@ -1628,7 +1628,7 @@ impl Store {
                 assignment_binding
             ],
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
         commit_transaction(tx, &self.write_faulted)
     }
 
@@ -1641,7 +1641,7 @@ impl Store {
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let (author, body) =
             row.ok_or_else(|| Error::new(ErrorCode::NotFound, "cleanup plan absent"))?;
         if author != principal {
@@ -1676,15 +1676,15 @@ impl Store {
              WHERE base.id=?1 AND base.principal=?2 AND page.id<>base.id AND page.apply_id IS NULL
                AND json_extract(item.value,'$.artifact.id') IN (SELECT value FROM json_each(?3))
              ORDER BY page.rowid DESC",
-        ).map_err(sql_error)?;
+        ).map_err(sql_error!())?;
         let mut rows = stmt
             .query(params![plan.plan_id, principal, encode_json(&selected)?])
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         while candidates.len() < selected.len() {
-            let Some(row) = rows.next().map_err(sql_error)? else {
+            let Some(row) = rows.next().map_err(sql_error!())? else {
                 break;
             };
-            let raw: String = row.get(0).map_err(sql_error)?;
+            let raw: String = row.get(0).map_err(sql_error!())?;
             let candidate: CleanupCandidate = serde_json::from_str(&raw)
                 .map_err(|_| Error::new(ErrorCode::SourceIntegrity, "invalid cleanup candidate"))?;
             candidates
@@ -1816,14 +1816,14 @@ impl Store {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let retained_binding: Option<String> = tx
             .query_row(
                 "SELECT assignment_binding FROM cleanup_plans WHERE id=?1",
                 [&request.plan_id],
                 |row| row.get(0),
             )
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         if retained_binding != project_assignment::coordination_binding(&tx, principal)? {
             return Err(Error::new(
                 ErrorCode::StaleAssignment,
@@ -1835,7 +1835,7 @@ impl Store {
                 "UPDATE cleanup_plans SET apply_id=?1,body=COALESCE(?3,body) WHERE id=?2 AND apply_id IS NULL",
                 params![request.id, request.plan_id, selected_plan],
             )
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         if changed != 1 {
             return Err(Error::new(
                 ErrorCode::BadState,
@@ -1870,7 +1870,7 @@ impl Store {
                     [agent],
                     |r| r.get(0),
                 )
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             if !retained {
                 response.items[index].outcome = "skipped".to_owned();
                 response.items[index].reason = Some("superseded".to_owned());
@@ -1894,7 +1894,7 @@ impl Store {
                         |r| r.get(0),
                     )
                     .optional()
-                    .map_err(sql_error)?;
+                    .map_err(sql_error!())?;
                 let current: Option<ArtifactView> = body
                     .map(|body| {
                         serde_json::from_str(&body).map_err(|_| {
@@ -1932,7 +1932,7 @@ impl Store {
                         "UPDATE artifacts SET body=?1 WHERE id=?2",
                         params![encode_json(&artifact)?, artifact.id],
                     )
-                    .map_err(sql_error)?;
+                    .map_err(sql_error!())?;
                 }
             }
         }
@@ -2036,7 +2036,7 @@ impl Store {
                     [agent_num],
                     |r| r.get(0),
                 )
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             if held || has_unknown_gate(&self.connection, agent_num)? {
                 return Ok(false);
             }
@@ -2049,13 +2049,13 @@ impl Store {
                 return Ok(false);
             }
         }
-        let sources: bool = self.connection.query_row("SELECT EXISTS(SELECT 1 FROM source_state WHERE agent=?1 AND state='open' AND source NOT IN ('daemon','os','git','workspace_process'))",[parse_agent_id(&agent.id)?],|r|r.get(0)).map_err(sql_error)?;
+        let sources: bool = self.connection.query_row("SELECT EXISTS(SELECT 1 FROM source_state WHERE agent=?1 AND state='open' AND source NOT IN ('daemon','os','git','workspace_process'))",[parse_agent_id(&agent.id)?],|r|r.get(0)).map_err(sql_error!())?;
         let pending: bool = self.connection.query_row(
             "SELECT EXISTS(SELECT 1 FROM commands WHERE target=?1
              AND state IN ('accepted','queued','dispatched','unknown')
              AND NOT (?2 AND state='unknown' AND (verb IN ('launch','stop') OR (verb='send' AND probe=1))))",
-            params![parse_agent_id(&agent.id)?,probe], |r|r.get(0)).map_err(sql_error)?;
-        let live_process: bool = self.connection.query_row("SELECT EXISTS(SELECT 1 FROM processes WHERE owner IN (?1,?2) AND state != 'exited')",params![format!("agent:{}#{}",agent.id,agent.generation),format!("workspace:{}#{}",agent.id,agent.generation)],|r|r.get(0)).map_err(sql_error)?;
+            params![parse_agent_id(&agent.id)?,probe], |r|r.get(0)).map_err(sql_error!())?;
+        let live_process: bool = self.connection.query_row("SELECT EXISTS(SELECT 1 FROM processes WHERE owner IN (?1,?2) AND state != 'exited')",params![format!("agent:{}#{}",agent.id,agent.generation),format!("workspace:{}#{}",agent.id,agent.generation)],|r|r.get(0)).map_err(sql_error!())?;
         Ok(!sources && !pending && !live_process)
     }
 
@@ -2072,7 +2072,7 @@ impl Store {
               OR EXISTS(SELECT 1 FROM goal_markers)
               OR EXISTS(SELECT 1 FROM artifacts WHERE json_extract(body,'$.state')='unknown')",
             [], |r|r.get(0),
-        ).map_err(sql_error)?;
+        ).map_err(sql_error!())?;
         if unsettled {
             return Ok(true);
         }
@@ -2095,7 +2095,7 @@ impl Store {
                     [table],
                     |row| row.get(0),
                 )
-                .map_err(sql_error)
+                .map_err(sql_error!())
         })
         .collect::<Result<_>>()?;
         if task_tables.iter().any(|exists| *exists) && task_tables.iter().any(|exists| !*exists) {
@@ -2138,7 +2138,7 @@ impl Store {
                     [],
                     |row| row.get(0),
                 )
-                .map_err(sql_error);
+                .map_err(sql_error!());
         }
         Ok(false)
     }
@@ -2152,7 +2152,7 @@ impl Store {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         update_cleanup_receipt(&tx, "owner", request, response)?;
         commit_transaction(tx, &self.write_faulted)
     }
@@ -2169,7 +2169,7 @@ impl Store {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         update_cleanup_receipt(&tx, principal, request, response)?;
         if artifact.kind != ArtifactKind::Worktree || outcome.outcome == "removed" {
             let mut updated = artifact.clone();
@@ -2193,7 +2193,7 @@ impl Store {
                     }
                 ],
             )
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         }
         if artifact.kind == ArtifactKind::Worktree && outcome.outcome == "removed" {
             let git = artifact.git.as_ref().ok_or_else(|| {
@@ -2210,7 +2210,7 @@ impl Store {
                     |row| Ok((row.get(0)?, row.get(1)?)),
                 )
                 .optional()
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             let settled = current.is_some_and(|(phase, outcome)| {
                 phase == "removed"
                     && serde_json::from_str::<Value>(&outcome)
@@ -2246,16 +2246,16 @@ fn cleanup_root_has_descendants(connection: &Connection, root: &ArtifactView) ->
             "SELECT path FROM artifacts WHERE agent=?1 AND generation=?2 AND id<>?3
                AND json_extract(body,'$.state') IN ('registered','ownership_root','unknown')",
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     let mut rows = statement
         .query(params![
             parse_agent_id(&root.agent)?,
             root.generation,
             root.id
         ])
-        .map_err(sql_error)?;
-    while let Some(row) = rows.next().map_err(sql_error)? {
-        let path: String = row.get(0).map_err(sql_error)?;
+        .map_err(sql_error!())?;
+    while let Some(row) = rows.next().map_err(sql_error!())? {
+        let path: String = row.get(0).map_err(sql_error!())?;
         if cleanup_path(&path).starts_with(&normalized_root) {
             return Ok(true);
         }
@@ -2341,7 +2341,7 @@ fn require_daemon_custody_room(connection: &Connection, agent: i64, generation: 
             params![agent, generation],
             |row| row.get(0),
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     if count >= DAEMON_CUSTODY_LIMIT_PER_GENERATION {
         return Err(Error::new(
             ErrorCode::Unavailable,
@@ -2366,7 +2366,7 @@ fn known_native_session_artifact(
             |row| row.get(0),
         )
         .optional()
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     body.map(|body| {
         serde_json::from_str(&body).map_err(|_| {
             Error::new(
@@ -2396,7 +2396,7 @@ pub(super) fn artifact_capacity(connection: &Connection) -> Result<ArtifactCapac
                 })
             },
         )
-        .map_err(sql_error)
+        .map_err(sql_error!())
 }
 
 fn active_artifact_count(connection: &Connection) -> Result<i64> {
@@ -2438,7 +2438,7 @@ fn prune_reclaimable_cleanup_plans_tx(tx: &Transaction<'_>, now: i64) -> Result<
              )",
             [CLEANUP_PLAN_RECLAIM_BATCH],
         )
-        .map_err(sql_error)? as i64;
+        .map_err(sql_error!())? as i64;
     // A manager that previews applies promptly; a preview nobody consumed
     // within the retry window is abandoned, and its delayed apply reads
     // `not_found` so the manager re-previews through this same path.
@@ -2456,7 +2456,7 @@ fn prune_settled_cleanup_plans_tx(tx: &Transaction<'_>, cutoff: i64) -> Result<i
         named_params! { ":plan_cutoff": cutoff, ":plan_limit": CLEANUP_PLAN_RECLAIM_BATCH },
     )
     .map(|rows| rows as i64)
-    .map_err(sql_error)
+    .map_err(sql_error!())
 }
 
 fn prune_stale_cleanup_plans_tx(tx: &Transaction<'_>, cutoff: i64) -> Result<i64> {
@@ -2468,7 +2468,7 @@ fn prune_stale_cleanup_plans_tx(tx: &Transaction<'_>, cutoff: i64) -> Result<i64
         named_params! { ":plan_cutoff": cutoff, ":plan_limit": CLEANUP_PLAN_RECLAIM_BATCH },
     )
     .map(|rows| rows as i64)
-    .map_err(sql_error)
+    .map_err(sql_error!())
 }
 
 /// Consumed plans whose receipt is gone and whose outcome is still uncertain
@@ -2488,7 +2488,7 @@ fn count_stranded_consumed_plans_tx(tx: &Transaction<'_>) -> Result<i64> {
         [],
         |row| row.get(0),
     )
-    .map_err(sql_error)
+    .map_err(sql_error!())
 }
 
 fn update_cleanup_receipt(
@@ -2512,7 +2512,7 @@ fn update_cleanup_result(
             "UPDATE writes SET result=?1 WHERE id=?2 AND principal=?3 AND method=?4",
             params![encode_json(response)?, id, principal, method],
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     if changed != 1 {
         return Err(Error::new(
             ErrorCode::SourceIntegrity,
@@ -2546,7 +2546,7 @@ fn prior_project_cleanup(
               )
          )",
         params![artifact.project, artifact.identity, apply_id], |row| row.get(0),
-    ).map_err(sql_error)
+    ).map_err(sql_error!())
 }
 
 fn cleanup_path(path: &str) -> std::path::PathBuf {
@@ -2591,7 +2591,7 @@ fn reserved_manager_worktree(
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     let (receipt, plan) = row.ok_or_else(manager_cleanup_refused)?;
     let receipt: CleanupApplyResponse = serde_json::from_str(&receipt)
         .map_err(|_| Error::new(ErrorCode::SourceIntegrity, "invalid cleanup receipt"))?;
@@ -2674,7 +2674,7 @@ pub(super) fn require_no_cleanup_attempt(connection: &Connection, agent: &Agent)
             ],
             |r| r.get(0),
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     if pending {
         return Err(Error::new(
             ErrorCode::BadState,

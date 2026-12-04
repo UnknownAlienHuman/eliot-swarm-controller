@@ -753,7 +753,7 @@ fn admit_independent_attempt_tx(
             [&scope.task],
             |row| row.get(0),
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     let routes = definitions::routes(tx)?;
     let workflow = task_verdict_workflow(tx, &scope.task)?;
     let (_, _, usd, _) = budget_balance(tx, &scope.task)?;
@@ -851,7 +851,7 @@ fn analysis_author_family_on(
         "SELECT json_extract(r.value, '$.family') FROM accepted_definitions d,json_each(d.definition,'$.route') r
          WHERE d.kind='routes' AND d.revision=?1 AND json_extract(r.value,'$.id')=?2",
         params![binding.routes_rev,binding.route_id], |row| row.get::<_,Option<String>>(0),
-    ).optional().map_err(sql_error).map(Option::flatten)
+    ).optional().map_err(sql_error!()).map(Option::flatten)
 }
 
 fn review_slot_available(conn: &Connection, state: &core::TaskExecutionState) -> Result<bool> {
@@ -876,7 +876,7 @@ fn review_author_route(conn: &Connection, author: &CommandScope) -> Result<Accep
            AND role IN ('executor','manager')",
         params![author.task, author.r#gen, author.attempt_id],
         |row| row.get(0),
-    ).map_err(sql_error)?;
+    ).map_err(sql_error!())?;
     serde_json::from_str(&binding).map_err(|_| {
         Error::new(
             ErrorCode::SourceIntegrity,
@@ -1231,7 +1231,7 @@ fn review_plan_author_on(conn: &Connection, task: &str) -> Result<CommandScope> 
             })
         },
     )
-    .map_err(sql_error)
+    .map_err(sql_error!())
 }
 
 fn require_assigned_review_input(
@@ -1243,7 +1243,7 @@ fn require_assigned_review_input(
         "SELECT receipt FROM task_admissions WHERE id=?1 AND task_id=?2 AND principal=?3 AND method=?4",
         params![scope.op_id, scope.task, format!("attempt:{}:{}", scope.attempt_id, scope.rev), REVIEW_ASSIGNMENT],
         |row| row.get(0),
-    ).optional().map_err(sql_error)?;
+    ).optional().map_err(sql_error!())?;
     let assigned: Option<TaskVerdictSubject> = assigned
         .as_deref()
         .map(serde_json::from_str)
@@ -2160,7 +2160,7 @@ fn load_result_author_runtime(
             |row| row.get(0),
         )
         .optional()
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     let Some(raw) = raw else { return Ok(None) };
     let scope: CommandScope = serde_json::from_str(&raw).map_err(|_| {
         Error::new(

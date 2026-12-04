@@ -22,7 +22,7 @@ pub(crate) fn has_releasable_switch_fence(
             [&command.id],
             |row| row.get(0),
         )
-        .map_err(sql_error)
+        .map_err(sql_error!())
 }
 
 impl Store {
@@ -34,7 +34,7 @@ impl Store {
             let tx = self
                 .connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             // A rejected switch cannot dispatch again. Release its unused child IDs
             // on every boot; any materialized child still owns its ID in commands.
             tx.execute(
@@ -45,7 +45,7 @@ impl Store {
                  )",
                 [],
             )
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
             let ids = {
                 let mut statement = tx
                     .prepare(
@@ -55,12 +55,12 @@ impl Store {
                            AND c.state IN ('unknown','failed','rejected','cancelled')
                          ORDER BY f.switch_command",
                     )
-                    .map_err(sql_error)?;
+                    .map_err(sql_error!())?;
                 let rows = statement
                     .query_map([], |row| row.get::<_, String>(0))
-                    .map_err(sql_error)?;
+                    .map_err(sql_error!())?;
                 rows.collect::<rusqlite::Result<Vec<_>>>()
-                    .map_err(sql_error)?
+                    .map_err(sql_error!())?
             };
             let mut events = Vec::new();
             for id in ids {
@@ -102,7 +102,7 @@ impl Store {
                 [id],
                 |row| row.get(0),
             )
-            .map_err(sql_error)
+            .map_err(sql_error!())
     }
 }
 
@@ -120,7 +120,7 @@ pub(crate) fn release_rejected_switch_fence_tx(
         "DELETE FROM switch_child_id_reservations WHERE switch_command=?1",
         [&parent.id],
     )
-    .map_err(sql_error)?;
+    .map_err(sql_error!())?;
     let retained = decode_switch(parent.args.clone())?;
     let Some(source_key) = retained.source_checkout_key.as_deref() else {
         return Ok(false);
@@ -134,7 +134,7 @@ pub(crate) fn release_rejected_switch_fence_tx(
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     if owner != Some((source_num, retained.request.from_generation)) {
         return Ok(false);
     }
@@ -149,7 +149,7 @@ pub(crate) fn release_rejected_switch_fence_tx(
             retained.request.from_generation
         ],
     )
-    .map_err(sql_error)?;
+    .map_err(sql_error!())?;
     if let Some(target_key) = retained.target_checkout_key.as_deref()
         && target_key != source_key
     {
@@ -162,7 +162,7 @@ pub(crate) fn release_rejected_switch_fence_tx(
                )",
             params![target_key, parent.id],
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     }
     Ok(true)
 }
@@ -266,7 +266,7 @@ fn checkout_writer_gone(
             [agent_id],
             |row| row.get(0),
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     if running {
         return Ok(false);
     }
@@ -339,7 +339,7 @@ fn release_tx(
         "DELETE FROM switch_checkout_owners WHERE switch_command = ?1",
         [&parent.id],
     )
-    .map_err(sql_error)?;
+    .map_err(sql_error!())?;
     events.push(insert_daemon_command_event(
         tx,
         now,

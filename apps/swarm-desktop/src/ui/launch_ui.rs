@@ -273,7 +273,7 @@ pub(super) struct LaunchState {
     pub(super) catalog: Option<Fallible<ModelsCatalogResponse>>,
     pub(super) catalog_loading: bool,
     pub(super) catalog_data_dir: Option<PathBuf>,
-    pub(super) harness_ui: Option<Weak<HarnessListResponse>>,
+    pub(super) harness_ui: Option<(PathBuf, Weak<HarnessListResponse>)>,
     pub(super) harness_ui_loading: bool,
     pub(super) catalog_watch_pending: bool,
     pub(super) catalog_watch_revision: Option<String>,
@@ -413,10 +413,11 @@ impl LaunchState {
 
 impl DesktopApp {
     pub(super) fn harness_ui(&self) -> Option<Arc<HarnessListResponse>> {
-        if self.launch.catalog_data_dir.as_ref() != self.data_dir.as_ref().ok() {
+        let (data_dir, ui) = self.launch.harness_ui.as_ref()?;
+        if Some(data_dir) != self.data_dir.as_ref().ok() {
             return None;
         }
-        self.launch.harness_ui.as_ref()?.upgrade()
+        ui.upgrade()
     }
 
     /// The picker's rows for the current state.
@@ -616,7 +617,7 @@ impl DesktopApp {
             LaunchMsg::HarnessUiLoaded(data_dir, ui) => {
                 self.launch.harness_ui_loading = false;
                 if self.data_dir.as_ref().ok() == Some(&data_dir) {
-                    self.launch.harness_ui = ui;
+                    self.launch.harness_ui = ui.map(|ui| (data_dir, ui));
                 } else {
                     self.load_harness_ui(context);
                 }
@@ -962,6 +963,14 @@ impl DesktopApp {
             LaunchMsg::Queued(outcome) => self.queued(outcome, context),
             LaunchMsg::ProfilesListed(result) => match result {
                 Ok(list) => {
+                    let revision_changed = self
+                        .launch
+                        .profile_list
+                        .as_ref()
+                        .is_some_and(|previous| previous.revision != list.revision);
+                    if revision_changed {
+                        self.invalidate_external_sessions();
+                    }
                     self.launch.profile_summaries = list.profiles.clone();
                     self.launch.profile_list = Some(list);
                     self.launch.reconcile_choice();
@@ -1429,7 +1438,7 @@ impl DesktopApp {
         });
     }
 
-    fn load_harness_ui(&mut self, context: &ComponentContext<Self>) {
+    pub(super) fn load_harness_ui(&mut self, context: &ComponentContext<Self>) {
         if self.launch.harness_ui_loading {
             return;
         }

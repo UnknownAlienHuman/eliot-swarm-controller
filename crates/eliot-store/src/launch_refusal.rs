@@ -97,7 +97,7 @@ fn refused_initial_model_workspace(
             ],
             |row| row.get(0),
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     Ok(exact.then_some(workspace))
 }
 
@@ -197,7 +197,7 @@ fn refused_launch_cleanup_workspace(
             params![agent_num, agent.generation, command_id],
             |row| row.get(0),
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     Ok(unused.then_some(workspace))
 }
 
@@ -214,7 +214,7 @@ pub(super) fn require_no_refused_launch_stop_in_flight(
             params![agent_num, generation],
             |row| row.get(0),
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     if stopping {
         return Err(Error::new(
             ErrorCode::Busy,

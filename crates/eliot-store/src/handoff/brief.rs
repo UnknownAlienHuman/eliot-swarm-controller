@@ -377,7 +377,7 @@ fn prior_brief_command(tx: &Connection, request: &HandoffRequest) -> Result<Opti
         |row| row.get(0),
     )
     .optional()
-    .map_err(sql_error)
+    .map_err(sql_error!())
 }
 
 /// Keep the newest accepted instruction, an interrupted input, and trusted
@@ -445,7 +445,7 @@ fn priority_instructions(
              OR (?5=2 AND c.state IN ('accepted','queued'))
              OR (?5=3 AND c.state IN ('dispatched','unknown')))
          ORDER BY c.created_at DESC,c.rowid DESC LIMIT 1",
-    ).map_err(sql_error)?;
+    ).map_err(sql_error!())?;
     for (kind, heading) in [
         (1, "Delivered instruction with unfinished turn"),
         (0, "Latest accepted Owner or manager input"),
@@ -464,7 +464,7 @@ fn priority_instructions(
                 |row| row.get(0),
             )
             .optional()
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let Some(id) = id.filter(|id| !items.iter().any(|item| item.instruction.command_id == *id))
         else {
             continue;
@@ -586,7 +586,7 @@ fn later_instructions(
            AND NOT EXISTS (SELECT 1 FROM writes w WHERE w.method='goal.round'
              AND json_extract(w.result, '$.continuation_id')=c.id)
          ORDER BY c.created_at DESC, c.rowid DESC LIMIT 256",
-    ).map_err(sql_error)?;
+    ).map_err(sql_error!())?;
     let mut rows = query
         .query(params![
             parse_agent_id(&request.from)?,
@@ -595,18 +595,18 @@ fn later_instructions(
             inputs.is_some(),
             input_principal,
         ])
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     let mut current = Vec::new();
     let mut counted = false;
-    while let Some(row) = rows.next().map_err(sql_error)? {
+    while let Some(row) = rows.next().map_err(sql_error!())? {
         if !counted {
-            let total: i64 = row.get(5).map_err(sql_error)?;
+            let total: i64 = row.get(5).map_err(sql_error!())?;
             out.omitted = out.omitted.saturating_add(
                 usize::try_from(total.saturating_sub(256).max(0)).unwrap_or(usize::MAX),
             );
             counted = true;
         }
-        let id: String = row.get(0).map_err(sql_error)?;
+        let id: String = row.get(0).map_err(sql_error!())?;
         if priority.contains(&id.as_str())
             || transferred.iter().any(|send| send.id == id)
             || inputs.is_some_and(|inputs| {
@@ -622,16 +622,16 @@ fn later_instructions(
             out.omitted = out.omitted.saturating_add(1);
             continue;
         }
-        let principal: String = row.get(1).map_err(sql_error)?;
-        let verb: String = row.get(2).map_err(sql_error)?;
-        let state: String = row.get(3).map_err(sql_error)?;
+        let principal: String = row.get(1).map_err(sql_error!())?;
+        let verb: String = row.get(2).map_err(sql_error!())?;
+        let state: String = row.get(3).map_err(sql_error!())?;
         let caution = delivery_caution(&state);
         let mut rendered = format!(
             "[command={id}, principal={principal}, verb={verb}, source={}/{}, state={state}{caution}]",
             request.from, request.from_generation
         );
         if state == "applied" {
-            let text: String = row.get(4).map_err(sql_error)?;
+            let text: String = row.get(4).map_err(sql_error!())?;
             let (text, clipped) = bounded(&policy.redact_text(&text), MAX_INSTRUCTION_BYTES);
             out.truncated |= clipped;
             rendered.push(' ');
@@ -653,7 +653,7 @@ pub(super) fn has_unverified_instructions(tx: &Connection, agent: &str) -> Resul
         [parse_agent_id(agent)?],
         |row| row.get(0),
     )
-    .map_err(sql_error)
+    .map_err(sql_error!())
 }
 
 struct LastTurn {
@@ -689,7 +689,7 @@ fn last_turn(tx: &Connection, agent: i64, generation: i64) -> Result<Option<Last
         },
     )
     .optional()
-    .map_err(sql_error)
+    .map_err(sql_error!())
 }
 
 /// Whether the source's last turn may have left partial effects.
@@ -714,14 +714,14 @@ fn open_claims_line(tx: &Connection, agent: i64, generation: i64, now: i64) -> R
             "SELECT glob FROM claims WHERE agent = ?1 AND generation = ?2 AND expires_at > ?3
              ORDER BY glob LIMIT 12",
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     let claims = statement
         .query_map(params![agent, generation, now], |row| {
             row.get::<_, String>(0)
         })
-        .map_err(sql_error)?
+        .map_err(sql_error!())?
         .collect::<std::result::Result<Vec<_>, _>>()
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     Ok(if claims.is_empty() {
         "- Open claims: none".to_owned()
     } else {
@@ -735,7 +735,7 @@ fn children_line(tx: &Connection, agent: i64) -> Result<String> {
         .prepare_cached(
             "SELECT id,generation,state FROM agents WHERE parent=?1 ORDER BY id LIMIT ?2",
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     let mut children = statement
         .query_map(params![agent, LIMIT as i64 + 1], |row| {
             Ok(format!(
@@ -745,9 +745,9 @@ fn children_line(tx: &Connection, agent: i64) -> Result<String> {
                 row.get::<_, String>(2)?
             ))
         })
-        .map_err(sql_error)?
+        .map_err(sql_error!())?
         .collect::<rusqlite::Result<Vec<_>>>()
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     if children.is_empty() {
         return Ok("- Children: none".to_owned());
     }
@@ -774,7 +774,7 @@ fn store_facts(
             |row| row.get(0),
         )
         .optional()
-        .map_err(sql_error)?
+        .map_err(sql_error!())?
         .flatten();
     let workspace_line = match &workspace {
         Some(path) => format!(
@@ -793,7 +793,7 @@ fn store_facts(
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .optional()
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     let goal_line = match goal {
         None => "- Goal: none".to_owned(),
         Some((status, exit, blocked)) => format!(
@@ -813,7 +813,7 @@ fn store_facts(
                     OR (generation = ?2 AND state IN ('accepted', 'queued', 'dispatched')))
              ORDER BY created_at, rowid LIMIT 10",
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     let open = statement
         .query_map(params![agent_num, request.from_generation], |row| {
             Ok(format!(
@@ -823,9 +823,9 @@ fn store_facts(
                 row.get::<_, String>(2)?
             ))
         })
-        .map_err(sql_error)?
+        .map_err(sql_error!())?
         .collect::<std::result::Result<Vec<_>, _>>()
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     let open_line = if open.is_empty() {
         "- Open or unknown commands: none".to_owned()
     } else {
@@ -840,7 +840,7 @@ fn store_facts(
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()
-            .map_err(sql_error)?,
+            .map_err(sql_error!())?,
         None => None,
     };
     let branch_line = branch.map_or_else(
@@ -868,7 +868,7 @@ fn store_facts(
              WHERE agent = ?1 AND generation <> ?2 AND state = 'unknown'
              ORDER BY generation, turn_id LIMIT 4",
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     let earlier_turns = earlier
         .query_map(params![agent_num, request.from_generation], |row| {
             Ok(format!(
@@ -877,9 +877,9 @@ fn store_facts(
                 row.get::<_, String>(1)?
             ))
         })
-        .map_err(sql_error)?
+        .map_err(sql_error!())?
         .collect::<std::result::Result<Vec<_>, _>>()
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     let earlier_line = if earlier_turns.is_empty() {
         String::new()
     } else {

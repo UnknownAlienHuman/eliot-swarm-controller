@@ -63,14 +63,26 @@ pub async fn sibling_helper<Request: serde::Serialize, Reply: serde::de::Deseria
 
 /// Capture one local command under a single deadline and a byte limit per stream.
 /// The child inherits the caller's environment and working directory.
-#[expect(
-    clippy::disallowed_types,
-    reason = "This helper owns the bounded local child process."
-)]
 pub async fn bounded_output(
     executable: &Path,
     args: &[OsString],
     input: Option<&[u8]>,
+    max_output_bytes: usize,
+    timeout: Duration,
+) -> Result<Output> {
+    bounded_output_with_env(executable, args, input, &[], max_output_bytes, timeout).await
+}
+
+/// Capture one local command while applying explicit environment overrides.
+#[expect(
+    clippy::disallowed_types,
+    reason = "This helper owns the bounded local child process."
+)]
+pub async fn bounded_output_with_env(
+    executable: &Path,
+    args: &[OsString],
+    input: Option<&[u8]>,
+    environment: &[(OsString, OsString)],
     max_output_bytes: usize,
     timeout: Duration,
 ) -> Result<Output> {
@@ -90,6 +102,7 @@ pub async fn bounded_output(
     command.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
     let mut child = command
         .args(args)
+        .envs(environment.iter().map(|(key, value)| (key, value)))
         .stdin(if input.is_some() {
             Stdio::piped()
         } else {

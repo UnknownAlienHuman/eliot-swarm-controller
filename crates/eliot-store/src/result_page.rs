@@ -70,7 +70,7 @@ impl Store {
              WHERE t.agent = ?1 {filter}
              ORDER BY t.generation DESC, t.insertion_seq DESC LIMIT ?4"
         );
-        let mut statement = self.connection.prepare_cached(&sql).map_err(sql_error)?;
+        let mut statement = self.connection.prepare_cached(&sql).map_err(sql_error!())?;
         let mut rows = statement
             .query_map(
                 params![
@@ -87,11 +87,11 @@ impl Store {
                     ))
                 },
             )
-            .map_err(sql_error)?
+            .map_err(sql_error!())?
             .peekable();
         while response.turns.len() < limit {
             let Some(row) = rows.next() else { break };
-            let (record, insertion_seq, reason) = row.map_err(sql_error)?;
+            let (record, insertion_seq, reason) = row.map_err(sql_error!())?;
             let mut turn = turn_from_record(record, &agent.harness)?;
             self.fill_turn_readback(agent, &mut turn)?;
             let boundary = response
@@ -141,7 +141,7 @@ impl Store {
                 |row| row.get(0),
             )
             .optional()
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         Ok(boundary_with_reason(generation, reason.as_deref()))
     }
 
@@ -180,15 +180,15 @@ impl Store {
                    AND (commands.state = 'unknown'
                         OR commands.id IN (SELECT value FROM json_each(?3)))",
             )
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let rows = statement
             .query_map(params![agent_num, turn_keys, memory_unknown], |row| {
                 Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
             })
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let mut unknown = HashSet::new();
         for row in rows {
-            unknown.insert(row.map_err(sql_error)?);
+            unknown.insert(row.map_err(sql_error!())?);
         }
         Ok(unknown)
     }
@@ -206,7 +206,7 @@ pub(super) fn record_generation_reason_tx(
          ON CONFLICT(agent, generation) DO UPDATE SET reason = excluded.reason",
         params![agent, generation, generation_reason_name(reason)],
     )
-    .map_err(sql_error)?;
+    .map_err(sql_error!())?;
     Ok(())
 }
 
@@ -220,7 +220,7 @@ pub(super) fn record_restart_resume_intent_tx(
          ON CONFLICT(command_id) DO NOTHING",
         params![command_id, continuation_brief],
     )
-    .map_err(sql_error)?;
+    .map_err(sql_error!())?;
     Ok(())
 }
 
@@ -233,7 +233,7 @@ pub(super) fn is_restart_continuation_send(tx: &Connection, id: &str) -> Result<
         [id],
         |row| row.get(0),
     )
-    .map_err(sql_error)
+    .map_err(sql_error!())
 }
 
 /// Handoff may supply the first conversation of an already prepared Agent.
@@ -251,7 +251,7 @@ pub(super) fn record_handoff_origin_tx(
          WHERE agent_generation_reasons.reason IN ('launch', 'unknown')",
         params![agent, generation],
     )
-    .map_err(sql_error)?;
+    .map_err(sql_error!())?;
     Ok(())
 }
 
@@ -261,7 +261,7 @@ pub(super) fn is_restart_resume_intent_tx(tx: &Transaction<'_>, command_id: &str
         [command_id],
         |row| row.get(0),
     )
-    .map_err(sql_error)
+    .map_err(sql_error!())
 }
 
 pub(super) fn generation_reason_name(reason: GenerationReason) -> &'static str {

@@ -22,6 +22,7 @@ mod advanced;
 mod automations;
 mod cloud_mcp;
 mod daemon;
+mod external_sessions;
 mod general;
 mod models;
 mod projects;
@@ -63,6 +64,7 @@ pub(super) enum Page {
     /// The Automations page's brief queues (`[automation]`): a save scope
     /// of the one settings store, shown on that page, not in Settings.
     Automations,
+    ExternalSessions,
 }
 
 /// The navigation's groups and their pages, in order.
@@ -70,7 +72,13 @@ const GROUPS: [(&str, &[Page]); 5] = [
     ("General", &[Page::General, Page::Shortcuts]),
     (
         "Agents",
-        &[Page::Models, Page::Routing, Page::Usage, Page::OwnerRules],
+        &[
+            Page::Models,
+            Page::Routing,
+            Page::Usage,
+            Page::OwnerRules,
+            Page::ExternalSessions,
+        ],
     ),
     ("Work", &[Page::Projects, Page::Worktrees, Page::Attention]),
     ("Integrations", &[Page::Accounts, Page::CloudMcp]),
@@ -112,6 +120,11 @@ const INDEX: &[(Page, &str, &str)] = &[
         "auto role candidate profile order",
     ),
     (Page::Usage, "Quota", "usage limit weekly 5-hour tokens"),
+    (
+        Page::ExternalSessions,
+        "External sessions",
+        "native harness discovery session identity activity custody",
+    ),
     (
         Page::Usage,
         "Running Agents and tokens",
@@ -186,6 +199,7 @@ impl Page {
             Self::Retention => "Retention",
             Self::Advanced => "Settings file & history",
             Self::Automations => "Automations",
+            Self::ExternalSessions => "External sessions",
         }
     }
 
@@ -206,6 +220,7 @@ impl Page {
             Self::Retention => controls::glyph::HISTORY,
             Self::Advanced => controls::glyph::FILE,
             Self::Automations => controls::glyph::AUTOMATION,
+            Self::ExternalSessions => controls::glyph::HISTORY,
         }
     }
 
@@ -357,6 +372,10 @@ pub(super) enum SettingsMsg {
     /// Every managed worktree (`workspace.list`), the total and whether
     /// the read reached the end.
     WorktreesLoaded(Box<Fallible<ManagedWorktrees>>),
+    ExternalSessionProfile(Option<usize>),
+    ExternalSessionsRefresh,
+    ExternalSessionsMore,
+    ExternalSessionsLoaded(u64, String, Fallible<eliot_core::api::DiscoverPage>),
 }
 
 /// One field of the policy editor, as its control reports it.
@@ -588,6 +607,11 @@ pub(super) struct SettingsState {
     /// Worktrees' managed rows; `None` until read.
     worktrees: Option<Fallible<ManagedWorktrees>>,
     worktrees_loading: bool,
+    external_session_profile: Option<String>,
+    external_session_page: Option<eliot_core::api::DiscoverPage>,
+    external_session_error: Option<String>,
+    external_session_loading: bool,
+    external_session_sequence: u64,
 }
 
 impl SettingsState {
@@ -813,7 +837,7 @@ impl SettingsState {
             Page::Accounts => {
                 Err("Accounts and proxies are edited in Settings file & history.".to_owned())
             }
-            Page::Shortcuts | Page::Usage | Page::Worktrees => {
+            Page::Shortcuts | Page::Usage | Page::Worktrees | Page::ExternalSessions => {
                 Err("Nothing to save on this page.".to_owned())
             }
         }
@@ -867,7 +891,8 @@ impl SettingsState {
             | Page::Shortcuts
             | Page::Models
             | Page::Usage
-            | Page::Worktrees => false,
+            | Page::Worktrees
+            | Page::ExternalSessions => false,
         }
     }
 
@@ -893,7 +918,8 @@ impl SettingsState {
             | Page::Models
             | Page::Shortcuts
             | Page::Usage
-            | Page::Worktrees => {}
+            | Page::Worktrees
+            | Page::ExternalSessions => {}
         }
     }
 }
@@ -1553,6 +1579,18 @@ impl DesktopApp {
                 self.settings.worktrees_loading = false;
                 self.settings.worktrees = Some(*reply);
             }
+            SettingsMsg::ExternalSessionProfile(index) => {
+                self.select_external_session_profile(index);
+            }
+            SettingsMsg::ExternalSessionsRefresh => {
+                self.read_external_sessions(false, context);
+            }
+            SettingsMsg::ExternalSessionsMore => {
+                self.read_external_sessions(true, context);
+            }
+            SettingsMsg::ExternalSessionsLoaded(sequence, profile, result) => {
+                self.external_sessions_loaded(sequence, profile, result);
+            }
         }
     }
 
@@ -2037,6 +2075,10 @@ impl DesktopApp {
                 self.load_fleet(context);
             }
             Page::Worktrees => self.load_worktrees(context),
+            Page::ExternalSessions => {
+                self.load_profile_list(context);
+                self.load_harness_ui(context);
+            }
             // Storage and history (the store's size, retention).
             Page::Advanced => self.load_fleet(context),
             _ => {}
@@ -2148,6 +2190,7 @@ impl DesktopApp {
                 Page::Retention => self.retention_page(context),
                 Page::Advanced => self.advanced_section(context),
                 Page::Automations => self.automations_page(context),
+                Page::ExternalSessions => self.external_sessions_page(context),
             })
         } else if self.settings.error.is_none() {
             Some(controls::secondary("Reading settings…").into())

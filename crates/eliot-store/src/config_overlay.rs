@@ -178,7 +178,7 @@ pub(super) fn task_send_config(
     )
     .optional()
     .map(|row| row.unwrap_or_default())
-    .map_err(sql_error)
+    .map_err(sql_error!())
 }
 
 /// Retained model/effort overlay for one Agent generation: the requested
@@ -226,7 +226,7 @@ impl Store {
                 |row| agent_config_from_row(agent_num, generation, row),
             )
             .optional()
-            .map_err(sql_error)?
+            .map_err(sql_error!())?
             .map(|config| {
                 if config.revision != revision {
                     Err(Error::new(
@@ -255,7 +255,7 @@ impl Store {
                 params![agent_num, generation],
                 |row| row.get(0),
             )
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         revision
             .map(|revision| {
                 self.get_agent_config(agent, generation, revision)?
@@ -487,7 +487,7 @@ impl Store {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let record = load_command_record(&tx, command_id)?.ok_or_else(|| {
             Error::new(
                 ErrorCode::NotFound,
@@ -527,7 +527,7 @@ pub(super) fn retained_provider_selector(
                 |row| row.get(0),
             )
             .optional()
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         if model.is_some() {
             return Ok(model);
         }
@@ -552,7 +552,7 @@ pub(super) fn retained_provider_selector(
         )
         .optional()
         .map(|model| model.flatten())
-        .map_err(sql_error)
+        .map_err(sql_error!())
 }
 
 pub(super) fn apply_agent_config_tx(
@@ -581,7 +581,7 @@ pub(super) fn apply_agent_config_tx(
             },
         )
         .optional()
-        .map_err(sql_error)?
+        .map_err(sql_error!())?
     {
         let (agent, generation, revision) = existing;
         return get_agent_config_tx(tx, agent, generation, revision)?.ok_or_else(|| {

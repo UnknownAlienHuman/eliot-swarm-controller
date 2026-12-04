@@ -1,4 +1,4 @@
-use crate::{Store, event_from_record, event_record_from_row, sql_error};
+use crate::{Store, event_from_record, event_record_from_row};
 use eliot_core::ErrorCode;
 use eliot_core::{Event, Result, parse_agent_id};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -20,7 +20,7 @@ impl AttentionVersionReader {
         store
             .connection
             .execute_batch("ROLLBACK")
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         Ok(Self {
             connection: store.connection,
         })
@@ -29,7 +29,7 @@ impl AttentionVersionReader {
     pub fn version(&self) -> Result<i64> {
         self.connection
             .query_row("PRAGMA data_version", [], |row| row.get(0))
-            .map_err(sql_error)
+            .map_err(sql_error!())
     }
 }
 
@@ -70,7 +70,7 @@ pub(super) fn owner_input_after_question(
             params![agent, generation, turn, after],
             |row| row.get(0),
         )
-        .map_err(sql_error)
+        .map_err(sql_error!())
 }
 
 pub(super) fn guard_attention_interrupt(
@@ -89,7 +89,7 @@ pub(super) fn guard_attention_interrupt(
             |row| row.get(0),
         )
         .optional()
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     if let Some(after) = after
         && owner_input_after_question(connection, agent, generation, turn, after)?
     {
@@ -127,7 +127,7 @@ impl Store {
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()
-            .map_err(sql_error)
+            .map_err(sql_error!())
     }
 
     pub fn attention_owner_input_after(
@@ -166,7 +166,7 @@ impl Store {
                 event_record_from_row,
             )
             .optional()
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         record.map(event_from_record).transpose()
     }
 
@@ -187,7 +187,7 @@ impl Store {
                 event_record_from_row,
             )
             .optional()
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         record.map(event_from_record).transpose()
     }
 
@@ -210,7 +210,7 @@ impl Store {
                 |row| row.get(0),
             )
             .optional()
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         if let Some(turn) = exact.flatten() {
             return Ok(Some(turn));
         }
@@ -232,7 +232,7 @@ impl Store {
                 |row| row.get(0),
             )
             .optional()
-            .map_err(sql_error)
+            .map_err(sql_error!())
     }
 
     /// Current, non-archived profile/project pairs for the bounded attention
@@ -247,15 +247,15 @@ impl Store {
                  WHERE archived = 0 AND generation > 0 AND project <> ''
                  ORDER BY project, profile LIMIT ?1",
             )
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let rows = statement
             .query_map(params![limit as i64 + 1], |row| {
                 Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
             })
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let pairs = rows
             .collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let pairs = pairs
             .into_iter()
             .map(|(profile, project)| {
@@ -330,7 +330,7 @@ fn profile_code_eligible(connection: &Connection, profile: &str, project: &str) 
             params![profile, project],
             |row| row.get(0),
         )
-        .map_err(sql_error)
+        .map_err(sql_error!())
 }
 
 fn successful_attention_turns(
@@ -352,8 +352,8 @@ fn successful_attention_turns(
              FROM agents AS a INDEXED BY agents_list_project
              WHERE a.project = ?1 ORDER BY newest DESC, a.id DESC",
         )
-        .map_err(sql_error)?;
-    let mut agents = frontiers.query([project]).map_err(sql_error)?;
+        .map_err(sql_error!())?;
+    let mut agents = frontiers.query([project]).map_err(sql_error!())?;
     let mut statement = connection
         .prepare_cached(
             "SELECT t.agent, t.generation, t.turn_id, t.started_at, t.completed_at,
@@ -404,11 +404,11 @@ fn successful_attention_turns(
                )
              ORDER BY t.completed_at DESC, t.turn_id DESC LIMIT ?3",
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     let mut newest: Vec<SuccessfulAttentionTurn> = Vec::new();
-    while let Some(agent) = agents.next().map_err(sql_error)? {
-        let id: i64 = agent.get(0).map_err(sql_error)?;
-        let Some(at) = agent.get::<_, Option<i64>>(1).map_err(sql_error)? else {
+    while let Some(agent) = agents.next().map_err(sql_error!())? {
+        let id: i64 = agent.get(0).map_err(sql_error!())?;
+        let Some(at) = agent.get::<_, Option<i64>>(1).map_err(sql_error!())? else {
             break;
         };
         let cutoff = newest.get(MAX_ATTENTION_HISTORY_TURNS - 1);
@@ -439,9 +439,9 @@ fn successful_attention_turns(
                     })
                 },
             )
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         for row in rows {
-            newest.push(row.map_err(sql_error)?);
+            newest.push(row.map_err(sql_error!())?);
         }
         newest.sort_by(|left, right| {
             (right.completed_at, right.agent, &right.turn_id).cmp(&(
@@ -485,7 +485,7 @@ fn attention_quiet_gap(
                 ],
                 |row| row.get(0),
             )
-            .map_err(sql_error)?
+            .map_err(sql_error!())?
     } else {
         connection
             .query_row(
@@ -508,7 +508,7 @@ fn attention_quiet_gap(
                 ],
                 |row| row.get(0),
             )
-            .map_err(sql_error)?
+            .map_err(sql_error!())?
     };
     if source_gap {
         return Ok(None);
@@ -551,7 +551,7 @@ fn attention_quiet_gap(
            AND json_extract(event.data, '$.turn_id') = ?7
          ORDER BY event.seq LIMIT ?8"
     };
-    let mut statement = connection.prepare(sql).map_err(sql_error)?;
+    let mut statement = connection.prepare(sql).map_err(sql_error!())?;
     let rows = statement
         .query_map(
             params![
@@ -572,10 +572,10 @@ fn attention_quiet_gap(
                 ))
             },
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     let events = rows
         .collect::<rusqlite::Result<Vec<_>>>()
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     if events.len() > MAX_ATTENTION_ACTIVITY_EVENTS_PER_TURN {
         return Ok(None);
     }
@@ -615,7 +615,7 @@ fn git_history_covered(connection: &Connection, turn: &SuccessfulAttentionTurn) 
             params![turn.agent, turn.generation, workspace],
             |row| row.get(0),
         )
-        .map_err(sql_error)
+        .map_err(sql_error!())
 }
 
 fn history_clock_gapped(
@@ -667,5 +667,5 @@ fn history_clock_gapped(
             ],
             |row| row.get(0),
         )
-        .map_err(sql_error)
+        .map_err(sql_error!())
 }

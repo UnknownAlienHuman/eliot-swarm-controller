@@ -257,7 +257,7 @@ impl Store {
             statement.query_map(params![origin_recovery, due, limit], |r| r
                 .get::<_, String>(0))
         );
-        rows.map(|row| read_step(&self.connection, &row.map_err(sql_error)?))
+        rows.map(|row| read_step(&self.connection, &row.map_err(sql_error!())?))
             .collect()
     }
 
@@ -1793,7 +1793,7 @@ fn publication_queue_heads(
          ORDER BY t.queue_ticket,t.id LIMIT 32"
     ));
     let rows = db!(statement.query_map([task], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))));
-    rows.collect::<rusqlite::Result<_>>().map_err(sql_error)
+    rows.collect::<rusqlite::Result<_>>().map_err(sql_error!())
 }
 
 fn verify_admission(

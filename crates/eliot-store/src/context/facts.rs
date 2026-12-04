@@ -11,7 +11,7 @@ impl Store {
                 [],
                 |row| row.get(0),
             )
-            .map_err(sql_error)
+            .map_err(sql_error!())
     }
 
     pub fn advance_context_notes_cursor(&mut self, seq: i64) -> Result<()> {
@@ -23,7 +23,7 @@ impl Store {
                 [seq],
             )
             .map(|_| ())
-            .map_err(sql_error);
+            .map_err(sql_error!());
         self.fault_on_persistence_error(&result);
         result
     }
@@ -39,7 +39,7 @@ impl Store {
                 params![agent, generation],
                 |row| row.get(0),
             )
-            .map_err(sql_error)
+            .map_err(sql_error!())
     }
 }
 
@@ -54,7 +54,7 @@ pub(super) fn new_note_paths(
     let count: i64 = tx.query_row(
         "SELECT COUNT(DISTINCT note_id) FROM context_noted_paths WHERE agent=?1 AND generation=?2 AND turn_id=?3",
         params![agent, generation, turn], |row| row.get(0),
-    ).map_err(sql_error)?;
+    ).map_err(sql_error!())?;
     if count >= MAX_EDIT_NOTES_PER_TURN {
         return Ok(Vec::new());
     }
@@ -66,14 +66,14 @@ pub(super) fn new_note_paths(
             "SELECT EXISTS(SELECT 1 FROM context_noted_paths
                        WHERE agent=?1 AND generation=?2 AND kind=?3 AND path_key IN (?4,?5))",
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     let mut lookup_turn = tx
         .prepare_cached(
             "SELECT EXISTS(SELECT 1 FROM context_noted_paths
                        WHERE agent=?1 AND generation=?2 AND kind=?3 AND turn_id=?4
                          AND path_key IN (?5,?6,?7,?8))",
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     for path in paths {
         let key = stored_edit_path_key(kind, turn, path);
         let keys = stored_edit_path_keys(kind, turn, path);
@@ -97,7 +97,7 @@ pub(super) fn new_note_paths(
                     ],
                     |row| row.get(0),
                 )
-                .map_err(sql_error)?
+                .map_err(sql_error!())?
         } else {
             lookup_generation
                 .query_row(
@@ -110,7 +110,7 @@ pub(super) fn new_note_paths(
                     ],
                     |row| row.get(0),
                 )
-                .map_err(sql_error)?
+                .map_err(sql_error!())?
         };
         if !noted {
             new.push(path.clone());

@@ -28,7 +28,7 @@ impl ProjectionReaders {
                 store
                     .connection
                     .execute_batch("ROLLBACK; PRAGMA cache_size = -8192;")
-                    .map_err(sql_error)?;
+                    .map_err(sql_error!())?;
                 store.connection.set_prepared_statement_cache_capacity(128);
                 store
             }
@@ -36,7 +36,7 @@ impl ProjectionReaders {
         let snapshot = store
             .connection
             .unchecked_transaction()
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         // Source and workspace views repeatedly resolve the same Agent.
         // Reuse that row only inside this read transaction.
         *store.snapshot_agent.borrow_mut() = Some(SnapshotAgentCache::default());
@@ -44,7 +44,7 @@ impl ProjectionReaders {
         *store.snapshot_agent.borrow_mut() = None;
         // End the snapshot before returning the connection to the pool.
         // A failed rollback drops the connection rather than reusing it.
-        snapshot.rollback().map_err(sql_error)?;
+        snapshot.rollback().map_err(sql_error!(@ "ROLLBACK"))?;
         let mut idle = self
             .idle
             .lock()

@@ -88,7 +88,7 @@ impl Store {
             let tx = self
                 .connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             let ids =
                 {
                     let mut stmt = tx.prepare(
@@ -98,13 +98,13 @@ impl Store {
                             OR (verb IN ('interrupt','steer')
                                 AND json_extract(outcome,'$.code')='stale_turn'))
                         AND id > COALESCE(?1,'') ORDER BY id LIMIT ?2",
-                ).map_err(sql_error)?;
+                ).map_err(sql_error!())?;
                     stmt.query_map(params![after, EVIDENCE_PAGE as i64 + 1], |r| {
                         r.get::<_, String>(0)
                     })
-                    .map_err(sql_error)?
+                    .map_err(sql_error!())?
                     .collect::<rusqlite::Result<Vec<_>>>()
-                    .map_err(sql_error)?
+                    .map_err(sql_error!())?
                 };
             let mut events = Vec::new();
             for id in ids.iter().take(EVIDENCE_PAGE) {
@@ -145,7 +145,7 @@ impl Store {
             let tx = self
                 .connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             let mut events = Vec::new();
             let applied = super::super::workspace::reconcile_no_write_removal_tx(
                 &tx,
@@ -253,7 +253,7 @@ fn reconcile_command_tx(
                 params![target, generation],
                 |row| row.get::<_, bool>(0),
             )
-            .map_err(sql_error)?
+            .map_err(sql_error!())?
     {
         events.push(settle_evidence_tx(
             tx,
@@ -425,7 +425,7 @@ fn has_unclaimed_steer_dispatch(
         ],
         |row| row.get(0),
     )
-    .map_err(sql_error)
+    .map_err(sql_error!())
 }
 
 fn archived_resume_refusal(outcome: &Value, native_ref: &str) -> bool {
@@ -481,7 +481,7 @@ fn native_lifecycle_receipt(
                           AND json_extract(finished.data,'$.command_id')=?3))
                  ORDER BY e.seq LIMIT 1",
                 params![target,generation,id,record.command.updated_at], |r| r.get::<_, i64>(0),
-            ).optional().map_err(sql_error)?;
+            ).optional().map_err(sql_error!())?;
             Ok(ready.map(|seq| {
                 (
                     CommandEvidence::ResumeSessionReady { seq },
@@ -505,7 +505,7 @@ fn native_lifecycle_receipt(
                     |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)),
                 )
                 .optional()
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             Ok(event.map(|(seq, turn_id)| {
                 (
                     CommandEvidence::SendTurnStarted { seq },
@@ -532,7 +532,7 @@ fn applied_command_receipt(
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     if let Some((seq, data)) = row {
         let data = decode_json(&data)?;
         if let Some(outcome) = data.get("outcome").filter(|value| value.is_object()) {

@@ -243,6 +243,7 @@ struct TaskFactRuntime {
     secrets: SecretPolicy,
     codex_home: PathBuf,
     model_secrets: Vec<String>,
+    progress: eliot_plugin::runtime_progress::RuntimeProgressPulse,
     completed_turn: watch::Sender<Option<String>>,
     deadline_dispatch_closed: watch::Sender<bool>,
 }
@@ -289,6 +290,7 @@ struct Initialized {
     credential: String,
     instance_dir: String,
     journal_root: Option<PathBuf>,
+    discovery_only: bool,
 }
 
 /// One start already settled failed: the daemon retires this plugin process
@@ -367,14 +369,12 @@ impl AgentDeadlineGuard {
                 "Codex Agent Runtime deadline closed dispatch",
             ));
         }
-        let started_at = events::task_clock_now()?;
         if self.activity.send_if_modified(|activity| {
             if !matches!(activity, events::AgentDeadlineActivity::Idle) {
                 return false;
             }
             *activity = events::AgentDeadlineActivity::Pending {
                 command_id: command_id.to_owned(),
-                started_at,
             };
             true
         }) {
@@ -398,11 +398,10 @@ impl AgentDeadlineGuard {
         });
     }
 
-    fn bind_turn(&self, command_id: &str, thread_id: &str, turn_id: &str) {
+    fn bind_turn(&self, command_id: &str, turn_id: &str) {
         self.activity.send_if_modified(|activity| {
             let events::AgentDeadlineActivity::Pending {
                 command_id: pending,
-                started_at,
             } = activity
             else {
                 return false;
@@ -411,11 +410,7 @@ impl AgentDeadlineGuard {
                 return false;
             }
             *activity = events::AgentDeadlineActivity::Turn {
-                command_id: command_id.to_owned(),
-                thread_id: thread_id.to_owned(),
                 turn_id: turn_id.to_owned(),
-                started_at: *started_at,
-                earliest_tool: None,
             };
             true
         });
@@ -902,12 +897,13 @@ async fn observe_task_facts(
     let mut daemon_expired = false;
     // A notification may precede the turn/start response. Hold it while the
     // exact turn ID is unknown and release it only after binding succeeds.
-    let mut pending = VecDeque::new();
+    let mut pending: VecDeque<(String, Value, Option<events::TaskClock>)> = VecDeque::new();
     let mut pending_bytes = 0;
     let mut fact_state: Option<events::TaskFactState> = None;
     let mut bound_turn: Option<(CommandScope, String)> = None;
     let mut previous_terminal = None;
-    let mut interrupted_at = None;
+    let mut budget_interrupt_sent = false;
+    let mut budget_terminal_deadline = None;
     let mut child_usage = events::TaskChildUsageTracker::new(thread_id.clone());
     let mut parent_binding: Option<TaskParentTurnBinding> = None;
     loop {
@@ -931,7 +927,8 @@ async fn observe_task_facts(
                 }
                 bound_turn = Some((scope.clone(), turn_id.clone()));
                 fact_state = Some(events::TaskFactState::new(*started_at));
-                interrupted_at = None;
+                budget_interrupt_sent = false;
+                budget_terminal_deadline = None;
                 parent_binding = Some(TaskParentTurnBinding {
                     scope: scope.clone(),
                     thread_id: thread_id.clone(),
@@ -941,6 +938,14 @@ async fn observe_task_facts(
             }
             while let Some(frame) = pending.pop_front() {
                 let (pending_method, pending_params, _) = &frame;
+                pulse_task_progress(
+                    source,
+                    scope,
+                    turn_id,
+                    &thread_id,
+                    pending_method,
+                    pending_params,
+                );
                 retain_task_notification(
                     source,
                     scope,
@@ -996,67 +1001,70 @@ async fn observe_task_facts(
                 .await?;
             return Ok(());
         }
-        let deadline = if active {
-            if let Some(at) = interrupted_at {
-                let remaining = runtime_deadline_left(at, now, RPC_TIMEOUT.as_millis() as u64)?;
-                if remaining == 0 {
+        let budget_grace_wait =
+            budget_terminal_deadline
+                .filter(|_| active)
+                .map(|until: Instant| {
+                    until.saturating_duration_since(Instant::now()).as_millis() as u64
+                });
+        if budget_grace_wait == Some(0) {
+            return Err(Error::new(
+                ErrorCode::Timeout,
+                "Task budget interrupt did not produce an exact terminal turn. Read back the retained native session.",
+            ));
+        }
+        let budget_wait = if active && !budget_interrupt_sent {
+            let (scope, turn_id, started_at, budget_ms) = match &turn {
+                TaskEventTurn::Bound {
+                    scope,
+                    turn_id,
+                    started_at,
+                    budget_ms,
+                } => (scope, Some(turn_id.as_str()), *started_at, *budget_ms),
+                TaskEventTurn::Pending {
+                    scope,
+                    started_at,
+                    budget_ms,
+                } => (scope, None, *started_at, *budget_ms),
+                TaskEventTurn::Idle => unreachable!("idle Task turn has no budget"),
+            };
+            let remaining = runtime_deadline_left(started_at, now, budget_ms)?;
+            if remaining == 0 {
+                let operation = source
+                    .retain_deadline(scope, turn_id, "task_budget_wall_exhausted", None)
+                    .await?;
+                let Some(turn_id) = turn_id else {
                     return Err(Error::new(
                         ErrorCode::Timeout,
-                        "Task deadline interrupt did not produce an exact terminal turn. Read back the retained native session.",
+                        "Task budget wall exhausted before the native turn was bound",
                     ));
-                }
-                Some(remaining)
-            } else {
-                let (scope, turn_id, started_at, budget_ms) = match &turn {
-                    TaskEventTurn::Bound {
-                        scope,
-                        turn_id,
-                        started_at,
-                        budget_ms,
-                    } => (scope, Some(turn_id.as_str()), *started_at, *budget_ms),
-                    TaskEventTurn::Pending {
-                        scope,
-                        started_at,
-                        budget_ms,
-                    } => (scope, None, *started_at, *budget_ms),
-                    TaskEventTurn::Idle => unreachable!("idle Task turn has no work deadline"),
                 };
-                let (remaining, reason, tool) = runtime_work_deadline(
-                    budget_ms,
-                    started_at,
-                    now,
-                    source.runtime.limits,
-                    turn_id
-                        .and(fact_state.as_ref())
-                        .and_then(events::TaskFactState::earliest_tool),
-                )?;
-                if remaining == 0 {
-                    let op = source.retain_deadline(scope, turn_id, reason, tool).await?;
-                    let turn_id = turn_id.ok_or_else(|| Error::new(
-                        ErrorCode::Timeout,
-                        "Task deadline elapsed before the native turn was bound. Read back the original command.",
-                    ))?;
-                    let encoded = task_interrupt_params(&thread_id, turn_id)?;
-                    let send = source.begin_interrupt(&op, scope.rev, &encoded).await?;
-                    interrupted_at = Some(events::task_clock_now()?);
-                    if send {
-                        let client = native.clone();
-                        tokio::spawn(async move {
-                            // Only a native terminal fact closes the interrupt boundary.
-                            let _ = client
-                                .call("turn/interrupt", encoded, Instant::now() + RPC_TIMEOUT)
-                                .await;
-                        });
-                    }
-                    continue;
+                let encoded = task_interrupt_params(&thread_id, turn_id)?;
+                let send = source
+                    .begin_interrupt(&operation, scope.rev, &encoded)
+                    .await?;
+                budget_interrupt_sent = true;
+                budget_terminal_deadline = Some(Instant::now() + RPC_TIMEOUT);
+                if send {
+                    let client = native.clone();
+                    tokio::spawn(async move {
+                        let _ = client
+                            .call("turn/interrupt", encoded, Instant::now() + RPC_TIMEOUT)
+                            .await;
+                    });
                 }
-                Some(remaining)
+                continue;
             }
+            Some(remaining)
         } else {
-            daemon_wait
+            None
         };
-        let deadline = deadline.into_iter().chain(daemon_wait).min();
-        let wake = deadline
+        let wait = budget_wait
+            .into_iter()
+            .chain(budget_grace_wait)
+            .chain(daemon_wait)
+            .min();
+        let wake = wait
             .map(|remaining| {
                 Instant::now()
                     .checked_add(Duration::from_millis(remaining))
@@ -1124,6 +1132,9 @@ async fn observe_task_facts(
                 gap,
             } => (method, params, gap),
         };
+        if let TaskEventTurn::Bound { scope, turn_id, .. } = &turn {
+            pulse_task_progress(source, scope, turn_id, &thread_id, &method, &params);
+        }
         if method == "hook/completed" {
             if let Some(hooks) = hooks.as_mut() {
                 match &turn {
@@ -1254,6 +1265,32 @@ async fn observe_task_facts(
     }
 }
 
+fn pulse_task_progress(
+    source: &TaskFactSink,
+    scope: &CommandScope,
+    turn_id: &str,
+    thread_id: &str,
+    method: &str,
+    params: &Value,
+) {
+    if method == "turn/completed"
+        || params.get("threadId").and_then(Value::as_str) != Some(thread_id)
+        || params.get("turnId").and_then(Value::as_str) != Some(turn_id)
+    {
+        return;
+    }
+    let Some(peer) = source.runtime.daemon_peer.borrow().clone() else {
+        return;
+    };
+    let Ok(scope) = serde_json::to_value(scope) else {
+        return;
+    };
+    source
+        .runtime
+        .progress
+        .pulse(Some(peer), turn_id, &source.credential, Some(scope));
+}
+
 fn runtime_deadline_left(
     started: events::TaskClock,
     now: events::TaskClock,
@@ -1264,43 +1301,19 @@ fn runtime_deadline_left(
     Ok(limit_ms.saturating_sub(elapsed))
 }
 
-fn runtime_work_deadline(
-    budget_ms: u64,
-    started: events::TaskClock,
-    now: events::TaskClock,
-    limits: RuntimeDeadlines,
-    earliest_tool: Option<(&str, events::TaskClock)>,
-) -> Result<(u64, &'static str, Option<&str>)> {
-    let turn = runtime_deadline_left(started, now, budget_ms.min(limits.turn_ms))?;
-    if let Some((id, tool_started)) = earliest_tool {
-        let tool = runtime_deadline_left(tool_started, now, limits.tool_ms)?;
-        if tool < turn {
-            return Ok((tool, "tool", Some(id)));
-        }
-    }
-    let reason = if budget_ms < limits.turn_ms {
-        "wall"
-    } else {
-        "turn"
-    };
-    Ok((turn, reason, None))
-}
-
-async fn watch_agent_deadlines(
+async fn watch_agent_runtime(
     limits: RuntimeDeadlines,
     start_op_id: String,
     journal: eliot_plugin::peer::journal::Journal,
-    native: NativeClient,
     mut activity: watch::Receiver<events::AgentDeadlineActivity>,
     mut daemon: watch::Receiver<Option<PeerClient>>,
     dispatch_closed: &watch::Sender<bool>,
 ) -> Result<()> {
-    use events::AgentDeadlineActivity::{Idle, Pending, Turn};
+    use events::AgentDeadlineActivity::Idle;
 
     let mut lost_at = None;
     let mut daemon_expired = false;
     let mut retirement_planned = false;
-    let mut interrupted = None;
     loop {
         let now = events::task_clock_now()?;
         let current = activity.borrow_and_update().clone();
@@ -1320,7 +1333,7 @@ async fn watch_agent_deadlines(
         }
         if daemon_expired && matches!(current, Idle) {
             if !retirement_planned {
-                record_agent_deadline_intent(
+                record_agent_runtime_intent(
                     &journal,
                     &start_op_id,
                     "runtime.deadline.daemon_loss",
@@ -1334,99 +1347,7 @@ async fn watch_agent_deadlines(
             }
             continue;
         }
-        let work = match &current {
-            Idle => {
-                interrupted = None;
-                None
-            }
-            Pending {
-                command_id,
-                started_at,
-            } => {
-                let left = runtime_deadline_left(*started_at, now, limits.turn_ms)?;
-                if left == 0 {
-                    record_agent_deadline_intent(
-                        &journal,
-                        command_id,
-                        "runtime.deadline.unbound_turn",
-                        &json!({}),
-                    )
-                    .await?;
-                    if matches!(&*activity.borrow(), Pending { command_id: active, .. } if active == command_id)
-                    {
-                        return Err(Error::new(
-                            ErrorCode::Timeout,
-                            "Codex Agent deadline expired before the native turn was bound. Read back the original send.",
-                        ));
-                    }
-                    continue;
-                }
-                Some(left)
-            }
-            Turn {
-                command_id,
-                thread_id,
-                turn_id,
-                started_at,
-                earliest_tool,
-            } => {
-                if let Some((target, when)) = &interrupted
-                    && target == turn_id
-                {
-                    let left = runtime_deadline_left(*when, now, RPC_TIMEOUT.as_millis() as u64)?;
-                    if left == 0 {
-                        return Err(Error::new(
-                            ErrorCode::Timeout,
-                            "Codex Agent deadline interrupt has no exact terminal receipt. Read back the retained native turn.",
-                        ));
-                    }
-                    Some(left)
-                } else {
-                    let (left, reason, _) = runtime_work_deadline(
-                        limits.turn_ms,
-                        *started_at,
-                        now,
-                        limits,
-                        earliest_tool.as_ref().map(|(id, at)| (id.as_str(), *at)),
-                    )?;
-                    if left == 0 {
-                        let encoded = serde_json::to_value(NativeTurnInterruptParams {
-                            thread_id: thread_id.clone(),
-                            turn_id: turn_id.clone(),
-                        })
-                        .map_err(|_| {
-                            Error::new(
-                                ErrorCode::Internal,
-                                "Codex Agent deadline interrupt could not be encoded",
-                            )
-                        })?;
-                        record_agent_deadline_intent(
-                            &journal,
-                            command_id,
-                            "runtime.deadline.interrupt",
-                            &json!({"deadline": reason, "interrupt": &encoded}),
-                        )
-                        .await?;
-                        if matches!(&*activity.borrow(), Turn { turn_id: active, .. } if active == turn_id)
-                        {
-                            interrupted = Some((turn_id.clone(), events::task_clock_now()?));
-                            let client = native.clone();
-                            tokio::spawn(async move {
-                                let _ = client
-                                    .call("turn/interrupt", encoded, Instant::now() + RPC_TIMEOUT)
-                                    .await;
-                            });
-                        }
-                        continue;
-                    }
-                    Some(left)
-                }
-            }
-        };
-        let wait = work
-            .into_iter()
-            .chain(daemon_wait.filter(|_| !daemon_expired))
-            .min();
+        let wait = daemon_wait.filter(|_| !daemon_expired);
         let wake = wait
             .map(|remaining| {
                 Instant::now()
@@ -1434,20 +1355,20 @@ async fn watch_agent_deadlines(
                     .ok_or_else(|| {
                         Error::new(
                             ErrorCode::Invalid,
-                            "Agent Runtime deadline is outside the local timer range",
+                            "Agent Runtime daemon-loss bound is outside the local timer range",
                         )
                     })
             })
             .transpose()?;
         tokio::select! {
-            changed = activity.changed() => changed.map_err(|_| Error::new(ErrorCode::Unknown, "Codex Agent deadline source closed"))?,
+            changed = activity.changed() => changed.map_err(|_| Error::new(ErrorCode::Unknown, "Codex Agent activity source closed"))?,
             changed = daemon.changed(), if !daemon_expired => changed.map_err(runtime_connection_closed)?,
             () = eliot_plugin::retry::wait_until(wake) => {},
         }
     }
 }
 
-async fn record_agent_deadline_intent(
+async fn record_agent_runtime_intent(
     journal: &eliot_plugin::peer::journal::Journal,
     op_id: &str,
     method: &str,
@@ -2138,8 +2059,23 @@ impl CodexPlugin {
     }
 
     async fn dispatch(&mut self, request: &RpcRequest, client: &PeerClient) -> Result<Value> {
+        if self
+            .initialized
+            .as_ref()
+            .is_some_and(|initialized| initialized.discovery_only)
+            && !matches!(
+                request.method.as_str(),
+                "discover" | "discover.initialize" | "shutdown"
+            )
+        {
+            return Err(Error::new(
+                ErrorCode::NotAllowed,
+                "credentialless Codex reader only supports discovery and shutdown",
+            ));
+        }
         let result = match request.method.as_str() {
             "initialize" => self.initialize(&request.params),
+            "discover.initialize" => self.initialize_discovery(&request.params),
             "discover" => self.discover(&request.params).await,
             "profile.store" => self.profile_store(&request.params).await,
             "model.list" => self.model_list(&request.params).await,
@@ -2208,11 +2144,46 @@ impl CodexPlugin {
                 "Codex plugin initialize requires protocol, private instance directory, and credential",
             ));
         }
+        self.initialize_instance(params, false)
+    }
+
+    fn initialize_discovery(&mut self, raw: &Value) -> Result<Value> {
+        let params: InitializeParams =
+            decode(raw, "Codex discovery initialize params are invalid")?;
+        if params.protocol != "eliot-plugin/1"
+            || !params.credential.is_empty()
+            || params.instance_dir.trim().is_empty()
+        {
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "Codex discovery initialize requires a private instance directory and no credential",
+            ));
+        }
+        if self.session.is_some()
+            || self.task_session.is_some()
+            || self.observer.is_some()
+            || self.failed_start.is_some()
+            || self.failed_attach.is_some()
+        {
+            return Err(Error::new(
+                ErrorCode::BadState,
+                "Codex discovery initialize is unavailable after session setup",
+            ));
+        }
+        self.initialize_instance(params, true)
+    }
+
+    fn initialize_instance(
+        &mut self,
+        params: InitializeParams,
+        discovery_only: bool,
+    ) -> Result<Value> {
         let journal_root = params.store_root.map(PathBuf::from);
         if let Some(existing) = &self.initialized {
             if existing.credential != params.credential
                 || existing.instance_dir != params.instance_dir
                 || existing.journal_root != journal_root
+                || existing.discovery_only != discovery_only
             {
                 return Err(Error::new(
                     ErrorCode::BadState,
@@ -2224,6 +2195,7 @@ impl CodexPlugin {
                 credential: params.credential,
                 instance_dir: params.instance_dir,
                 journal_root,
+                discovery_only,
             });
         }
         serde_json::to_value(codex_manifest()).map_err(|_| {
@@ -2235,6 +2207,14 @@ impl CodexPlugin {
     }
 
     async fn discover(&self, raw: &Value) -> Result<Value> {
+        if !self.initialized.as_ref().is_some_and(|initialized| {
+            initialized.discovery_only && initialized.credential.is_empty()
+        }) {
+            return Err(Error::new(
+                ErrorCode::NotAllowed,
+                "Codex discovery requires the credentialless read-only bootstrap",
+            ));
+        }
         ensure_dedicated_reader(
             self.session.is_some()
                 || self.failed_start.is_some()
@@ -2393,8 +2373,10 @@ impl CodexPlugin {
                 "discovery cannot receive Agent identity or tokens",
             ));
         }
-        secrets.push(initialized.credential.clone());
-        metadata_secrets.push(initialized.credential.clone());
+        if !initialized.credential.is_empty() {
+            secrets.push(initialized.credential.clone());
+            metadata_secrets.push(initialized.credential.clone());
+        }
         let native_subagents = profile.get("native_subagents").and_then(Value::as_str);
         let launch = NativeLaunch {
             program,
@@ -2996,6 +2978,7 @@ impl CodexPlugin {
                 secrets: SecretPolicy::new(secrets.iter()),
                 codex_home,
                 model_secrets: secrets.clone(),
+                progress: eliot_plugin::runtime_progress::RuntimeProgressPulse::default(),
                 completed_turn: commit_boundary,
                 deadline_dispatch_closed: close_deadline_dispatch,
             }),
@@ -3964,10 +3947,9 @@ impl CodexPlugin {
             .expect("validated pending Resume owns a session");
         self.open_prepared_thread(session, prepared).await
     }
-    async fn start_agent_deadlines(
+    async fn start_agent_runtime_monitor(
         &self,
         params: &AgentStartParams,
-        native: NativeClient,
         retained: Option<eliot_plugin::peer::journal::Journal>,
     ) -> Result<Option<AgentDeadlineGuard>> {
         let Some(limits) = params.deadlines else {
@@ -3987,16 +3969,8 @@ impl CodexPlugin {
         let (closed, dispatch_closed) = watch::channel(false);
         let start_op_id = params.command_id.clone();
         let worker = tokio::spawn(async move {
-            let result = watch_agent_deadlines(
-                limits,
-                start_op_id,
-                journal,
-                native,
-                observed,
-                daemon,
-                &closed,
-            )
-            .await;
+            let result =
+                watch_agent_runtime(limits, start_op_id, journal, observed, daemon, &closed).await;
             closed.send_replace(true);
             result
         });
@@ -4184,7 +4158,7 @@ impl CodexPlugin {
             None
         };
         let deadlines = self
-            .start_agent_deadlines(params, native_client.clone(), journal.clone())
+            .start_agent_runtime_monitor(params, journal.clone())
             .await?;
         let events = events::spawn(
             frames,
@@ -5730,7 +5704,7 @@ impl CodexPlugin {
             };
         let turn_id = started.turn.id;
         if let Some(deadlines) = &session.deadlines {
-            deadlines.bind_turn(&command_id, &thread_id, &turn_id);
+            deadlines.bind_turn(&command_id, &turn_id);
         }
         session.current_turn = Some((command_id.clone(), turn_id.clone()));
         if session

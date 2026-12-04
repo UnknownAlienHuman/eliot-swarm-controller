@@ -15,7 +15,7 @@ pub(super) fn owner_bindings(
             "SELECT family, source, mechanism FROM source_owners
              WHERE agent = ?1 AND generation = ?2 ORDER BY family LIMIT ?3",
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     let rows = statement
         .query_map(
             params![agent, generation, MAX_PAGE_ENTRIES as i64 + 1],
@@ -27,10 +27,10 @@ pub(super) fn owner_bindings(
                 })
             },
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     let owners = rows
         .collect::<rusqlite::Result<Vec<_>>>()
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     if owners.len() > MAX_PAGE_ENTRIES || encode_json(&owners)?.len() > MAX_PAGE_BYTES {
         return Err(Error::new(
             ErrorCode::FrameTooLarge,
@@ -131,7 +131,7 @@ impl Store {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let agent = load_agent_by_num(&tx, agent_num)?
             .ok_or_else(|| Error::new(ErrorCode::NotFound, "handoff Agent was not found"))?;
         if handoff.generation <= 0 || handoff.generation != agent.generation {
@@ -319,7 +319,7 @@ impl Store {
                         handoff.source
                     ],
                 )
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             if changed != 1 {
                 return Err(Error::new(
                     ErrorCode::SourceIntegrity,
@@ -357,7 +357,7 @@ impl Store {
             "UPDATE source_state SET last_handoff_digest = ?1, last_handoff = ?2, updated_at = ?3
              WHERE agent = ?4 AND generation = ?5 AND source = ?6 AND state = 'open'",
             params![digest, encode_json(&ack)?, now, agent_num, ack.generation, ack.source],
-        ).map_err(sql_error)?;
+        ).map_err(sql_error!())?;
         if changed != 1 {
             return Err(Error::new(
                 ErrorCode::SourceIntegrity,
@@ -397,7 +397,7 @@ impl Store {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let current = load_agent_by_num(&tx, agent_num)?
             .ok_or_else(|| Error::new(ErrorCode::NotFound, "exited plugin Agent was not found"))?;
         if generation <= 0 || current.generation != generation {
@@ -453,7 +453,7 @@ impl Store {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let current = load_agent_by_num(&tx, agent_num)?.ok_or_else(|| {
             Error::new(
                 ErrorCode::NotFound,
@@ -508,7 +508,7 @@ impl Store {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let current = load_agent_by_num(&tx, agent_num)?
             .ok_or_else(|| Error::new(ErrorCode::NotFound, "native source Agent was not found"))?;
         if generation <= 0 || generation > current.generation {
@@ -523,15 +523,15 @@ impl Store {
              AND source NOT IN ('daemon','os','git','workspace_process') AND state = 'open'
              ORDER BY source LIMIT ?3",
             )
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let sources = statement
             .query_map(
                 params![agent_num, generation, MAX_PAGE_ENTRIES as i64 + 1],
                 |row| row.get::<_, String>(0),
             )
-            .map_err(sql_error)?
+            .map_err(sql_error!())?
             .collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         drop(statement);
         if sources.len() > MAX_PAGE_ENTRIES {
             return Err(Error::new(
@@ -574,7 +574,7 @@ pub(super) fn native_unavailable_tx(
             "SELECT source, state, health FROM source_state WHERE agent = ?1 AND generation = ?2
              AND source NOT IN ('daemon','os','git','workspace_process') ORDER BY source LIMIT ?3",
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     let sources = statement
         .query_map(
             params![agent_num, generation, MAX_PAGE_ENTRIES as i64 + 1],
@@ -586,9 +586,9 @@ pub(super) fn native_unavailable_tx(
                 ))
             },
         )
-        .map_err(sql_error)?
+        .map_err(sql_error!())?
         .collect::<rusqlite::Result<Vec<_>>>()
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     drop(statement);
     if sources.len() > MAX_PAGE_ENTRIES {
         return Err(Error::new(
@@ -608,7 +608,7 @@ pub(super) fn native_unavailable_tx(
                  WHERE agent = ?3 AND generation = ?4 AND source = ?5",
                 params![next_state, now, agent_num, generation, source],
             )
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         if changed != 1 {
             return Err(Error::new(
                 ErrorCode::SourceIntegrity,
@@ -752,7 +752,7 @@ fn native_exit_gaps_tx(
                     source
                 ],
             )
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         if changed != 1 {
             return Err(Error::new(
                 ErrorCode::SourceIntegrity,

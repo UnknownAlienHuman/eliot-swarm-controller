@@ -20,7 +20,7 @@ impl Store {
                 "SELECT harness, revision, phase, first_seen, attempt, signed_out, resolved
                  FROM harness_auth ORDER BY harness",
             )
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let rows = statement
             .query_map([], |row| {
                 Ok((
@@ -33,15 +33,15 @@ impl Store {
                     row.get::<_, bool>(6)?,
                 ))
             })
-            .map_err(sql_error)?
+            .map_err(sql_error!())?
             .collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let digest = canonical::digest_serializable(&rows)?;
         Ok(digest.iter().map(|byte| format!("{byte:02x}")).collect())
     }
 
     pub(super) fn migrate_auth_login(&mut self, version: i64) -> Result<()> {
-        let tx = self.connection.transaction().map_err(sql_error)?;
+        let tx = self.connection.transaction().map_err(sql_error!())?;
         tx.execute_batch(
             "CREATE TABLE harness_auth (
                 harness TEXT PRIMARY KEY,
@@ -65,17 +65,17 @@ impl Store {
                 PRIMARY KEY(harness, scope)
              );",
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
         tx.execute(
             "INSERT INTO schema_migrations(version) VALUES (?1)",
             [version],
         )
-        .map_err(sql_error)?;
-        tx.commit().map_err(sql_error)
+        .map_err(sql_error!())?;
+        tx.commit().map_err(sql_error!(@ "COMMIT"))
     }
 
     pub(super) fn migrate_auth_login_unknown(&mut self, version: i64) -> Result<()> {
-        let tx = self.connection.transaction().map_err(sql_error)?;
+        let tx = self.connection.transaction().map_err(sql_error!())?;
         tx.execute_batch(
             "CREATE TABLE harness_auth_next (
                 harness TEXT PRIMARY KEY,
@@ -105,13 +105,13 @@ impl Store {
              ALTER TABLE harness_auth_next RENAME TO harness_auth;
              ALTER TABLE harness_auth_holds_next RENAME TO harness_auth_holds;",
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
         tx.execute(
             "INSERT INTO schema_migrations(version) VALUES (?1)",
             [version],
         )
-        .map_err(sql_error)?;
-        tx.commit().map_err(sql_error)
+        .map_err(sql_error!())?;
+        tx.commit().map_err(sql_error!(@ "COMMIT"))
     }
 
     pub fn request_harness_login(
@@ -125,12 +125,12 @@ impl Store {
         self.ensure_writer_healthy()?;
         let result =
             (|| {
-                let tx = self.connection.transaction().map_err(sql_error)?;
+                let tx = self.connection.transaction().map_err(sql_error!())?;
                 let previous: Option<(String, String, i64, bool)> = tx.query_row(
                 "SELECT revision, phase, retry_at, resolved FROM harness_auth WHERE harness=?1",
                 [harness],
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-            ).optional().map_err(sql_error)?;
+            ).optional().map_err(sql_error!())?;
                 if let Some(revision) = revision
                     && previous
                         .as_ref()
@@ -167,7 +167,7 @@ impl Store {
                              claim_until=0, console_pid=NULL, console_start=NULL, recovered=0,
                              resolved=0",
                         params![harness, new_revision, phase, now, !manual, reset],
-                    ).map_err(sql_error)?;
+                    ).map_err(sql_error!())?;
                         AuthLoginStatus::Queued
                     }
                 };
@@ -177,7 +177,7 @@ impl Store {
                      WHERE harness=?1 AND resolved=0 AND signed_out=0",
                         [harness],
                     )
-                    .map_err(sql_error)?;
+                    .map_err(sql_error!())?;
                 }
                 if supported {
                     tx.execute(
@@ -189,7 +189,7 @@ impl Store {
                          ON CONFLICT(harness,scope) DO UPDATE SET updated_at=excluded.updated_at",
                         [harness],
                     )
-                    .map_err(sql_error)?;
+                    .map_err(sql_error!())?;
                 }
                 commit_transaction(tx, &self.write_faulted)?;
                 Ok(status)
@@ -206,7 +206,7 @@ impl Store {
                 "SELECT harness, revision, phase, retry_at FROM harness_auth
              WHERE resolved=0 AND phase!='unsupported' ORDER BY harness",
             )
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         statement
             .query_map([], |row| {
                 let phase: String = row.get(2)?;
@@ -218,9 +218,9 @@ impl Store {
                     can_claim: phase == "queued" && retry_at <= now,
                 })
             })
-            .map_err(sql_error)?
+            .map_err(sql_error!())?
             .collect::<std::result::Result<_, _>>()
-            .map_err(sql_error)
+            .map_err(sql_error!())
     }
 
     pub fn claim_harness_login(
@@ -247,7 +247,7 @@ impl Store {
                     now
                 ],
             )
-            .map_err(sql_error);
+            .map_err(sql_error!());
         self.fault_on_persistence_error(&result);
         let claimed = result? == 1;
         Ok(AuthDesktopClaimResponse {
@@ -266,7 +266,7 @@ impl Store {
              WHERE console_pid IS NOT NULL AND console_start IS NOT NULL
                AND (phase='open' OR (phase='claimed' AND claim_until<=?1))",
             )
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let rows = statement
             .query_map([now], |row| {
                 Ok(AuthConsoleIdentity {
@@ -274,9 +274,9 @@ impl Store {
                     start_time: row.get(1)?,
                 })
             })
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         rows.collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(sql_error)
+            .map_err(sql_error!())
     }
 
     /// Recover expired claims without replaying an uncertain sign-in effect.
@@ -287,14 +287,14 @@ impl Store {
     ) -> Result<Vec<Event>> {
         self.ensure_writer_healthy()?;
         let result = (|| {
-            let tx = self.connection.transaction().map_err(sql_error)?;
+            let tx = self.connection.transaction().map_err(sql_error!())?;
             let expired = {
                 let mut statement = tx
                     .prepare_cached(
                         "SELECT harness, phase, resolved, console_pid, console_start FROM harness_auth
                      WHERE phase='open' OR (phase='claimed' AND claim_until<=?1)",
                     )
-                    .map_err(sql_error)?;
+                    .map_err(sql_error!())?;
                 let rows = statement
                     .query_map([now], |row| {
                         let pid: Option<u32> = row.get(3)?;
@@ -307,9 +307,9 @@ impl Store {
                                 .map(|(pid, start_time)| AuthConsoleIdentity { pid, start_time }),
                         ))
                     })
-                    .map_err(sql_error)?;
+                    .map_err(sql_error!())?;
                 rows.collect::<rusqlite::Result<Vec<_>>>()
-                    .map_err(sql_error)?
+                    .map_err(sql_error!())?
             };
             let mut events = Vec::new();
             for (harness, phase, resolved, console) in expired {
@@ -325,7 +325,7 @@ impl Store {
                              retry_at=0 WHERE harness=?1",
                         [&harness],
                     )
-                    .map_err(sql_error)?;
+                    .map_err(sql_error!())?;
                     events.push(insert_daemon_event(
                         &tx,
                         now,
@@ -343,7 +343,7 @@ impl Store {
                          console_pid=NULL, console_start=NULL WHERE harness=?1",
                     [&harness],
                 )
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             }
             commit_transaction(tx, &self.write_faulted)?;
             Ok(events)
@@ -360,7 +360,7 @@ impl Store {
         use AuthDesktopState::{Closed, Failed, Open, Prepared, SignedIn, SignedOut};
         self.ensure_writer_healthy()?;
         let result = (|| {
-            let tx = self.connection.transaction().map_err(sql_error)?;
+            let tx = self.connection.transaction().map_err(sql_error!())?;
             let changed = match (report.state, report.attempt.as_deref(), report.console) {
                 (SignedIn | SignedOut, None, None) => tx.execute(
                     "UPDATE harness_auth
@@ -411,7 +411,7 @@ impl Store {
                     ));
                 }
             }
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
             let prepared_replay = if changed == 0
                 && let (Prepared, Some(attempt), Some(console)) =
                     (report.state, report.attempt.as_deref(), report.console)
@@ -431,7 +431,7 @@ impl Store {
                     ],
                     |row| row.get::<_, bool>(0),
                 )
-                .map_err(sql_error)?
+                .map_err(sql_error!())?
             } else {
                 false
             };
@@ -448,7 +448,7 @@ impl Store {
                         [&report.harness],
                         |row| row.get(0),
                     )
-                    .map_err(sql_error)?;
+                    .map_err(sql_error!())?;
                 let message = if signed_out {
                     format!(
                         "{} is signed out. The sign-in window is open.",
@@ -489,7 +489,7 @@ impl Store {
                 [harness],
                 |row| row.get(0),
             )
-            .map_err(sql_error)
+            .map_err(sql_error!())
     }
 
     pub fn bind_harness_auth_hold(
@@ -510,7 +510,7 @@ impl Store {
              ON CONFLICT(harness, scope) DO UPDATE SET updated_at=excluded.updated_at",
                 params![harness, scope, updated_at],
             )
-            .map_err(sql_error);
+            .map_err(sql_error!());
         self.fault_on_persistence_error(&result);
         result.map(|_| ())
     }
@@ -529,15 +529,15 @@ fn settle_auth_holds(tx: &Transaction<'_>, harness: &str, now: i64) -> Result<Ve
                      (SELECT scope, updated_at FROM harness_auth_holds WHERE harness=?1)
              RETURNING scope",
             )
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         statement
             .query_map([harness], |row| row.get::<_, String>(0))
-            .map_err(sql_error)?
+            .map_err(sql_error!())?
             .collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(sql_error)?
+            .map_err(sql_error!())?
     };
     tx.execute("DELETE FROM harness_auth_holds WHERE harness=?1", [harness])
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     for scope in scopes {
         super::provider_holds::close_hold_wait_tx(tx, &scope, now)?;
         events.push(insert_daemon_event(
@@ -564,15 +564,15 @@ pub(super) fn project_harness_auth(
         "SELECT harness, revision, phase, first_seen, signed_out, recovered FROM harness_auth WHERE resolved=0"
     } else {
         "SELECT harness, revision, phase, first_seen, signed_out, recovered FROM harness_auth WHERE resolved=0 AND harness=?1"
-    }).map_err(sql_error)?;
-    let mut rows = statement.query(keys).map_err(sql_error)?;
-    while let Some(row) = rows.next().map_err(sql_error)? {
-        let harness: String = row.get(0).map_err(sql_error)?;
-        let revision: String = row.get(1).map_err(sql_error)?;
-        let phase: String = row.get(2).map_err(sql_error)?;
-        let first_seen: i64 = row.get(3).map_err(sql_error)?;
-        let signed_out: bool = row.get(4).map_err(sql_error)?;
-        let recovered: bool = row.get(5).map_err(sql_error)?;
+    }).map_err(sql_error!())?;
+    let mut rows = statement.query(keys).map_err(sql_error!())?;
+    while let Some(row) = rows.next().map_err(sql_error!())? {
+        let harness: String = row.get(0).map_err(sql_error!())?;
+        let revision: String = row.get(1).map_err(sql_error!())?;
+        let phase: String = row.get(2).map_err(sql_error!())?;
+        let first_seen: i64 = row.get(3).map_err(sql_error!())?;
+        let signed_out: bool = row.get(4).map_err(sql_error!())?;
+        let recovered: bool = row.get(5).map_err(sql_error!())?;
         let detail = match phase.as_str() {
             "open" => "The sign-in window is open. Complete sign-in with the vendor.",
             "queued" if recovered => "A sign-in claim expired. Swarm queued it again.",

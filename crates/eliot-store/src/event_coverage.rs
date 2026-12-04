@@ -54,7 +54,7 @@ impl Store {
                     |row| row.get(0),
                 )
                 .map(|floor: i64| floor.max(legacy_uncertain))
-                .map_err(sql_error);
+                .map_err(sql_error!());
         }
 
         let mut sql = String::from("SELECT COALESCE(MAX(seq), 0) FROM event_prune_coverage WHERE ");
@@ -86,7 +86,7 @@ impl Store {
         self.connection
             .query_row(&sql, rusqlite::params_from_iter(values), |row| row.get(0))
             .map(|floor: i64| floor.max(legacy_uncertain))
-            .map_err(sql_error)
+            .map_err(sql_error!())
     }
 
     // For pre-upgrade deletes we only have the journal floor. Surviving
@@ -119,7 +119,7 @@ impl Store {
                  )), 0)"
             ))
             .and_then(|mut stmt| stmt.query_row(params![variables, agents], |row| row.get(0)))
-            .map_err(sql_error)
+            .map_err(sql_error!())
     }
 }
 
