@@ -186,7 +186,7 @@ pub(crate) enum SteerStart {
 /// Advertised values for one config option id from a session open
 /// (`session/new` or `session/load`) result. Surprises decode as no
 /// values, so a required write rejects instead of guessing.
-fn advertised_option_values(options: Option<&Vec<ConfigOption>>, id: &str) -> Vec<String> {
+fn advertised_option_values(options: Option<&[ConfigOption]>, id: &str) -> Vec<String> {
     options
         .and_then(|options| options.iter().find(|option| option.id == id))
         .map(|option| {
@@ -197,6 +197,14 @@ fn advertised_option_values(options: Option<&Vec<ConfigOption>>, id: &str) -> Ve
                 .collect()
         })
         .unwrap_or_default()
+}
+
+fn current_option_value(options: &[ConfigOption], id: &str) -> Option<String> {
+    options
+        .iter()
+        .find(|option| option.id == id)
+        .and_then(|option| option.current_value_str())
+        .map(str::to_owned)
 }
 
 pub(crate) struct Session {
@@ -233,6 +241,11 @@ pub(crate) struct Session {
 }
 
 impl Session {
+    fn refresh_advertised_options(&mut self, options: &[ConfigOption]) {
+        self.advertised_models = advertised_option_values(Some(options), "model");
+        self.advertised_levels = advertised_option_values(Some(options), "thought_level");
+    }
+
     pub(crate) fn runtime_start_identity(&self, start: &str) -> Option<(&str, &str)> {
         (self.start_command == start
             && self.ready
@@ -555,27 +568,13 @@ impl Session {
             .and_then(Value::as_str)
             .map(str::to_owned);
         // Keep the advertised values as metadata for the observed selectors.
-        self.advertised_models = advertised_option_values(session.config_options.as_ref(), "model");
-        self.advertised_levels =
-            advertised_option_values(session.config_options.as_ref(), "thought_level");
-        let selection = ModelSelection::new(
-            &self.current_base,
-            self.advertised_models
-                .iter()
-                .find(|id| *id == &self.current_base),
-        );
+        self.refresh_advertised_options(session.config_options.as_deref().unwrap_or_default());
         let config_writes = plan.config_writes();
-        let catalogue_omits_model = !config_writes.is_empty() && selection.catalogue_omits_model();
-        if !config_writes.is_empty()
-            && self.current_level.as_deref().is_some_and(|level| {
-                !selection.allows_effort(|_| self.advertised_levels.iter().any(|id| id == level))
-            })
-        {
-            return Err(Error::new(
-                ErrorCode::ProfileError,
-                "Antigravity thought level is not advertised by the ACP session",
-            ));
-        }
+        let catalogue_omits_model = !config_writes.is_empty()
+            && !self
+                .advertised_models
+                .iter()
+                .any(|id| id == &self.current_base);
         self.conversation = session.session_id.clone();
         {
             let mut state = self.state.lock().await;
@@ -586,36 +585,76 @@ impl Session {
                 plan.resume().is_some(),
             );
         }
-        // Verify each required config write by its echoed current value.
+        // The native model selector changes the advertised thought levels.
+        // Validate each level against the config options echoed after that
+        // model write, never against only the session-open snapshot.
         for (config_id, value) in config_writes {
-            self.write_config_option(&config_id, &value, deadline)
+            if config_id == "thought_level" {
+                let model_is_advertised = self
+                    .advertised_models
+                    .iter()
+                    .any(|id| id == &self.current_base);
+                if model_is_advertised && !self.advertised_levels.iter().any(|id| id == &value) {
+                    return Err(Error::new(
+                        ErrorCode::ProfileError,
+                        "Antigravity thought level is not advertised by the selected ACP model",
+                    ));
+                }
+            }
+            let options = self
+                .write_config_option(&config_id, &value, deadline)
                 .await?;
+            self.refresh_advertised_options(&options);
+            if config_id == "model" {
+                self.current_base = current_option_value(&options, "model").ok_or_else(|| {
+                    Error::new(ErrorCode::Unknown, "Antigravity model was not read back")
+                })?;
+            } else if config_id == "thought_level" {
+                self.current_level = current_option_value(&options, "thought_level");
+            }
+            if let Some(current) = current_option_value(&options, "model") {
+                effective["model"] = json!(current);
+            }
+            if let Some(current) = current_option_value(&options, "thought_level") {
+                effective["thought_level"] = json!(current);
+            }
         }
         // A requested session mode must be one the server actually
-        // advertised for this session; anything else (including CLI
-        // `auto`, which has no ACP mode id) fails startup clearly
-        // instead of being silently ignored.
+        // advertised for this session. Use the echoed config option as the
+        // native readback; `session/set_mode` returns only an empty ack.
         if let Some(mode) = plan.mode() {
             let advertised = session
                 .modes
                 .as_ref()
                 .is_some_and(|modes| modes.available_modes.iter().any(|m| m.id == mode));
-            if !advertised {
+            let advertised_config = session
+                .config_options
+                .as_deref()
+                .unwrap_or_default()
+                .iter()
+                .any(|option| {
+                    option.id == "mode"
+                        && option.category.as_deref() == Some("mode")
+                        && option.kind == "select"
+                        && option.option_values().iter().any(|(id, _)| id == mode)
+                });
+            if !advertised || !advertised_config {
                 return Err(Error::new(
                     ErrorCode::Unsupported,
                     "Antigravity requested session mode is not advertised by the ACP session",
                 ));
             }
-            self.client
-                .call(
-                    "session/set_mode",
-                    json!({"sessionId": self.conversation, "modeId": mode}),
-                    deadline,
-                )
-                .await?;
-            // Report the actually applied mode, never the pre-set value.
+            let options = self.write_config_option("mode", mode, deadline).await?;
+            let current_mode = current_option_value(&options, "mode");
+            if current_mode.as_deref() != Some(mode) {
+                return Err(Error::new(
+                    ErrorCode::Unknown,
+                    "Antigravity session mode was not read back",
+                ));
+            }
             if let Some(object) = effective.as_object_mut() {
-                object.insert("mode".to_owned(), json!(mode));
+                object.insert("mode".to_owned(), json!(current_mode));
+                object.insert("mode_verified".to_owned(), Value::Bool(true));
             }
         }
         effective["model_verified"] = Value::Bool(true);
@@ -801,7 +840,7 @@ impl Session {
         config_id: &str,
         value: &str,
         deadline: Instant,
-    ) -> Result<()> {
+    ) -> Result<Vec<ConfigOption>> {
         let echoed = self
             .client
             .call(
@@ -828,7 +867,46 @@ impl Session {
                 "Antigravity ACP config write was not echoed by the server",
             ));
         }
-        Ok(())
+        Ok(echoed.config_options)
+    }
+
+    /// Restore and read back the original model/effort cohort after a
+    /// configure write fails. The session is frozen by the caller if this
+    /// cannot prove both original selectors.
+    async fn restore_config_cohort(&mut self, model: &str, effort: Option<&str>) -> bool {
+        let deadline = Instant::now() + TIMEOUT;
+        let Ok(mut options) = self.write_config_option("model", model, deadline).await else {
+            return false;
+        };
+        self.refresh_advertised_options(&options);
+        if let Some(effort) = effort {
+            if current_option_value(&options, "thought_level").as_deref() != Some(effort) {
+                let selection = ModelSelection::new(
+                    model,
+                    self.advertised_models.iter().find(|id| *id == model),
+                );
+                if !selection
+                    .allows_effort(|_| self.advertised_levels.iter().any(|id| id == effort))
+                {
+                    return false;
+                }
+                let Ok(echoed) = self
+                    .write_config_option("thought_level", effort, deadline)
+                    .await
+                else {
+                    return false;
+                };
+                options = echoed;
+                self.refresh_advertised_options(&options);
+            }
+        }
+        let restored = current_option_value(&options, "model").as_deref() == Some(model)
+            && current_option_value(&options, "thought_level").as_deref() == effort;
+        if restored {
+            self.current_base = model.to_owned();
+            self.current_level = effort.map(str::to_owned);
+        }
+        restored
     }
 
     /// Native `configure`: switch the live session's `model` and
@@ -875,24 +953,27 @@ impl Session {
             }
             Err(error) => return Err(error),
         };
-        let selection = ModelSelection::new(
-            &target.base,
-            self.advertised_models.iter().find(|id| *id == &target.base),
-        );
-        if target.level.as_deref().is_some_and(|level| {
-            !selection.allows_effort(|_| self.advertised_levels.iter().any(|id| id == level))
-        }) {
+        let old_base = self.current_base.clone();
+        let old_level = self.current_level.clone();
+        let catalogue_omits_model = !self.advertised_models.iter().any(|id| id == &target.base);
+        let target_model_advertised = !catalogue_omits_model;
+        if target.base == old_base
+            && target.level.as_deref().is_some_and(|level| {
+                target_model_advertised && !self.advertised_levels.iter().any(|id| id == level)
+            })
+        {
             return Ok(json!({
                 "state": "rejected",
                 "reason": "Antigravity thought level is not advertised by the ACP session",
             }));
         }
         let deadline = Instant::now() + TIMEOUT;
-        if let Err(error) = self
-            .write_config_option("model", selection.id, deadline)
+        let model_options = match self
+            .write_config_option("model", &target.base, deadline)
             .await
         {
-            if error.code == ErrorCode::NativeRejected {
+            Ok(options) => options,
+            Err(error) if error.code == ErrorCode::NativeRejected => {
                 return Ok(with_model_catalogue_diagnostic(
                     json!({
                         "state": "rejected",
@@ -901,45 +982,160 @@ impl Session {
                         "origin_evidence": "ACP model setter returned a native error",
                         "where": "plugin.antigravity.configure.set_model",
                     }),
-                    selection.catalogue_omits_model(),
+                    catalogue_omits_model,
                 ));
             }
-            return Err(error);
+            Err(_)
+                if self
+                    .restore_config_cohort(&old_base, old_level.as_deref())
+                    .await =>
+            {
+                return Ok(json!({
+                    "state": "rejected",
+                    "reason": "Antigravity model write was not verified; the prior model and effort were restored",
+                    "model_verified": false,
+                    "effort_verified": false,
+                }));
+            }
+            Err(_) => {
+                self.ready = false;
+                return Err(Error::new(
+                    ErrorCode::Unknown,
+                    "Antigravity configure could not verify restoration after its model write",
+                ));
+            }
+        };
+        self.refresh_advertised_options(&model_options);
+        if current_option_value(&model_options, "model").as_deref() != Some(target.base.as_str()) {
+            if self
+                .restore_config_cohort(&old_base, old_level.as_deref())
+                .await
+            {
+                return Ok(json!({
+                    "state": "rejected",
+                    "reason": "Antigravity model write did not match its requested selector; the prior model and effort were restored",
+                    "model_verified": false,
+                    "effort_verified": false,
+                }));
+            }
+            self.ready = false;
+            return Err(Error::new(
+                ErrorCode::Unknown,
+                "Antigravity configure could not verify restoration after its model readback",
+            ));
         }
-        let catalogue_omits_model = selection.catalogue_omits_model();
-        self.current_base = target.base;
+        if target.level.as_deref().is_some_and(|level| {
+            self.advertised_models.iter().any(|id| id == &target.base)
+                && !self.advertised_levels.iter().any(|id| id == level)
+        }) {
+            if self
+                .restore_config_cohort(&old_base, old_level.as_deref())
+                .await
+            {
+                return Ok(with_model_catalogue_diagnostic(
+                    json!({
+                        "state": "rejected",
+                        "reason": "Antigravity thought level is not advertised for the selected ACP model; the prior model and effort were restored",
+                        "model_verified": false,
+                        "effort_verified": false,
+                    }),
+                    catalogue_omits_model,
+                ));
+            }
+            self.ready = false;
+            return Err(Error::new(
+                ErrorCode::Unknown,
+                "Antigravity configure could not verify restoration after thought-level preflight",
+            ));
+        }
         if let Some(level) = target.level.as_deref() {
-            match self
+            let options = match self
                 .write_config_option("thought_level", level, deadline)
                 .await
             {
-                Ok(()) => {}
-                Err(error) if error.code == ErrorCode::NativeRejected => {
+                Ok(options) => options,
+                Err(error)
+                    if self
+                        .restore_config_cohort(&old_base, old_level.as_deref())
+                        .await =>
+                {
                     return Ok(with_model_catalogue_diagnostic(
                         json!({
-                            "state": "failed",
-                            "code": error.code,
+                            "state": "rejected",
                             "reason": error.message,
-                            "origin": FailureOrigin::Harness,
-                            "origin_evidence": "ACP thought level setter returned a native error",
-                            "where": "plugin.antigravity.configure.set_thought_level",
-                            "model": self.current_base,
-                            "model_verified": true,
+                            "origin": (error.code == ErrorCode::NativeRejected)
+                                .then_some(FailureOrigin::Harness),
+                            "origin_evidence": (error.code == ErrorCode::NativeRejected)
+                                .then_some("ACP thought level setter returned a native error"),
+                            "where": (error.code == ErrorCode::NativeRejected)
+                                .then_some("plugin.antigravity.configure.set_thought_level"),
+                            "model_verified": false,
+                            "effort_verified": false,
                         }),
                         catalogue_omits_model,
                     ));
                 }
-                Err(error) => return Err(error),
+                Err(_) => {
+                    self.ready = false;
+                    return Err(Error::new(
+                        ErrorCode::Unknown,
+                        "Antigravity configure could not verify restoration after its thought-level write",
+                    ));
+                }
+            };
+            self.refresh_advertised_options(&options);
+            if current_option_value(&options, "model").as_deref() != Some(target.base.as_str())
+                || current_option_value(&options, "thought_level").as_deref() != Some(level)
+            {
+                if self
+                    .restore_config_cohort(&old_base, old_level.as_deref())
+                    .await
+                {
+                    return Ok(with_model_catalogue_diagnostic(
+                        json!({
+                            "state": "rejected",
+                            "reason": "Antigravity did not read back the requested model and effort together; the prior model and effort were restored",
+                            "model_verified": false,
+                            "effort_verified": false,
+                        }),
+                        catalogue_omits_model,
+                    ));
+                }
+                self.ready = false;
+                return Err(Error::new(
+                    ErrorCode::Unknown,
+                    "Antigravity configure could not verify restoration after cohort readback",
+                ));
             }
+        } else if current_option_value(&model_options, "model").as_deref()
+            != Some(target.base.as_str())
+        {
+            return Err(Error::new(
+                ErrorCode::Unknown,
+                "Antigravity configure model changed after its native readback",
+            ));
         }
-        self.current_level = target.level.clone();
+        self.current_base = target.base;
+        self.current_level = if target.level.is_some() {
+            target.level.clone()
+        } else {
+            current_option_value(&model_options, "thought_level")
+        };
+        let effective_model = if target.level.is_some() {
+            target.effective_model
+        } else {
+            self.current_level.as_deref().map_or_else(
+                || self.current_base.clone(),
+                |level| format!("{}-{level}", self.current_base),
+            )
+        };
         Ok(with_model_catalogue_diagnostic(
             json!({
                 "state": "applied",
-                "model": target.effective_model,
-                "effort": target.level.clone(),
+                "model": effective_model,
+                "effort": self.current_level.clone(),
                 "model_verified": true,
-                "effort_verified": target.level.is_some(),
+                "effort_verified": self.current_level.is_some(),
             }),
             catalogue_omits_model,
         ))
