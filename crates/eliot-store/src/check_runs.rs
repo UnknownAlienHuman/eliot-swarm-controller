@@ -7,9 +7,9 @@ use super::task_attempts::{
     persist_task_result_transition_tx, task_check_continuation_on, task_integration_rework_on,
 };
 use super::tasks::{
-    PENDING_TASK_DONE, bind_task_secret_scan_tx, budget_workflow, open_budget_gate_tx,
-    record_report_gate_tx, record_task_queue_ticket_tx, replace_task_check_result_tx,
-    settle_task_submission_tx, task_result_on, task_summary,
+    PENDING_TASK_DONE, bind_task_secret_scan_tx, open_budget_gate_tx, record_report_gate_tx,
+    record_task_queue_ticket_tx, replace_task_check_result_tx, settle_task_submission_tx,
+    task_result_on, task_summary,
 };
 use super::*;
 use eliot_core::api::{
@@ -23,6 +23,7 @@ use eliot_core::{
 use std::num::NonZeroU64;
 
 const CURRENT_DONE: &str = "AND t.status='running' AND a.status='running'";
+pub(super) const MISSING_REPORT_DETAIL: &str = "Swarm found no report content in this submission. Submit the complete report that addresses the Task criteria in task.done text. Include the findings themselves so Swarm can retain them as the report artifact.";
 
 const READY_CHECK: &str = "
     FROM tasks t JOIN task_attempts a ON a.attempt_id=t.current_attempt_id
@@ -86,6 +87,7 @@ pub enum TaskDoneObservation {
         verification_rejection: Option<String>,
     },
     MissingChange(String),
+    MissingReport,
     Report,
     Unavailable(String),
 }
@@ -552,16 +554,18 @@ impl Store {
                 TaskDoneObservation::MissingChange(detail) if task.kind == TaskKind::Change => {
                     (TaskResultTransition::MissingChange, "task.false_done", Some(detail))
                 }
+                TaskDoneObservation::MissingReport if task.kind == TaskKind::Report => {
+                    (TaskResultTransition::MissingReport, "task.false_done", Some(MISSING_REPORT_DETAIL.to_owned()))
+                }
                 TaskDoneObservation::Report if task.kind == TaskKind::Report => {
                     let artifact = submission.request.text.as_ref().filter(|text| !text.trim().is_empty())
                         .ok_or_else(|| Error::new(ErrorCode::SourceIntegrity, "Task report has no stored artifact"))?;
                     let payload_digest = core::task_revision_digest(artifact.as_bytes());
-                    let (workflow_rev, workflow) = budget_workflow(tx)?;
-                    let disposition = if !task.review && workflow.gate.accept_review == "owner" {
-                        record_report_gate_tx(tx, scope, &payload_digest, workflow_rev)?;
-                        TaskResultTransition::ReportOwnerGate
+                    let disposition = if task.review {
+                        TaskResultTransition::Report
                     } else {
-                        TaskResultTransition::Report { review: task.review }
+                        record_report_gate_tx(tx, scope, &payload_digest)?;
+                        TaskResultTransition::ReportOwnerGate
                     };
                     result = Some(TaskResult::Report { scope: TaskReportScope::Attempt(scope.clone()), artifact: artifact.clone(), payload_digest });
                     (disposition, "task.result_report", None)
@@ -585,11 +589,6 @@ impl Store {
                 events.extend(enter_task_analysis_tx(tx, scope, &event, now)?);
             }
             events.push(event);
-            if transition.state.status == TaskStatus::Done {
-                events.push(insert_daemon_event(tx, now, "task.done", "task", None, None, json!({
-                    "scope":scope,"submission_seq":submission.seq,"kind":"report",
-                }))?);
-            }
             events.sort_unstable_by_key(|event| event.seq);
             Ok(events)
         })

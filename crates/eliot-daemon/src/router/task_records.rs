@@ -15,6 +15,7 @@ use eliot_store::{
     SecretScanOutcome, SecretScanWork, Store, TaskCheckStep, TaskCheckWork, TaskDoneObservation,
     TaskDoneSubmission, TaskTurnAdmission,
 };
+use pulldown_cmark::{Event, Parser, Tag, TagEnd};
 
 impl Router {
     pub(super) async fn task_budget_get(
@@ -1053,13 +1054,11 @@ impl Router {
                         .request
                         .text
                         .as_deref()
-                        .is_some_and(|text| !text.trim().is_empty())
+                        .is_some_and(has_report_content)
                     {
                         TaskDoneObservation::Report
                     } else {
-                        TaskDoneObservation::Unavailable(
-                            "The report submission has no artifact.".to_owned(),
-                        )
+                        TaskDoneObservation::MissingReport
                     },
                 );
             }
@@ -1387,6 +1386,53 @@ impl Router {
         RpcReply::encode(response)
             .map_err(|_| Error::new(ErrorCode::Internal, "binding.get response encoding failed"))
     }
+}
+
+fn has_report_content(text: &str) -> bool {
+    // Titles, link labels, and paths can point to the report. The body is
+    // checked here only for presence. Criteria are checked on the saved result.
+    static REFERENCE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(
+            r"(?i)^(?:[a-z][a-z0-9+.-]*://\S+|(?:\.{1,2}[/\\]|[/\\]|[a-z]:[/\\]).+|[^\s]+\.[a-z][a-z0-9]{0,9})$",
+        )
+        .expect("whole report reference pattern is valid")
+    });
+    let mut body = String::new();
+    let mut reference_depth = 0;
+    for event in Parser::new(text) {
+        match event {
+            Event::Start(Tag::Heading { .. } | Tag::Link { .. } | Tag::Image { .. }) => {
+                if reference_depth == 0 {
+                    body.push(' ');
+                }
+                reference_depth += 1;
+            }
+            Event::End(TagEnd::Heading(_) | TagEnd::Link | TagEnd::Image) => reference_depth -= 1,
+            Event::Text(text) if reference_depth == 0 => body.push_str(&text),
+            Event::Code(text) if reference_depth == 0 => {
+                if REFERENCE.is_match(text.trim()) {
+                    body.push(' ');
+                } else {
+                    body.push_str(&text);
+                }
+            }
+            Event::SoftBreak
+            | Event::HardBreak
+            | Event::End(TagEnd::Paragraph | TagEnd::Item | TagEnd::CodeBlock)
+                if reference_depth == 0 =>
+            {
+                body.push(' ');
+            }
+            _ => {}
+        }
+    }
+    body.split_whitespace().any(|word| {
+        let word = word.trim_matches([
+            '#', '*', '-', '_', '~', '>', '<', '.', ',', ':', ';', '!', '?', '(', ')', '[', ']',
+            '"', '\'',
+        ]);
+        !word.is_empty() && !REFERENCE.is_match(word)
+    })
 }
 
 fn task_reply<T: serde::Serialize>(value: T) -> Result<RpcReply<T>> {

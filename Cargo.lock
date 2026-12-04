@@ -487,6 +487,7 @@ dependencies = [
  "jiff",
  "libc",
  "notify",
+ "pulldown-cmark",
  "regex",
  "reqwest",
  "schemars",

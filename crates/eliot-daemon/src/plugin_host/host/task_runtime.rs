@@ -9,12 +9,12 @@ use super::{
 use crate::common::now_ms;
 use crate::platform;
 use eliot_core::{
-    AttemptStatus, CommandScope, Error, ErrorCode, ProcessIdentity, Result, RuntimeDeadlines,
-    SecretPolicy, TaskAttemptInitialSendParams, TaskAttemptStartParams, TaskNativeSession,
-    TaskRevisionAck, TaskRevisionChangedParams,
+    AttemptRole, AttemptStatus, CommandScope, Error, ErrorCode, ProcessIdentity, Result,
+    RuntimeDeadlines, SecretPolicy, TaskAttemptInitialSendParams, TaskAttemptStartParams,
+    TaskNativeSession, TaskRevisionAck, TaskRevisionChangedParams,
     api::{
-        RouteExecutableIdentity, RouteQualificationBinding, TaskDefinition, TaskTurnAction,
-        TaskTurnControlReceipt,
+        RouteExecutableIdentity, RouteQualificationBinding, TaskDefinition, TaskKind,
+        TaskTurnAction, TaskTurnControlReceipt,
     },
 };
 use eliot_plugin::sync::LockExt;
@@ -24,6 +24,8 @@ use std::{path::PathBuf, sync::Arc, time::Duration};
 use tokio::sync::Mutex;
 use tokio::time::Instant;
 use ulid::Ulid;
+
+const REPORT_SUBMISSION_GUIDANCE: &str = "\n\nSubmit the complete report required by the Task criteria in task.done text. Swarm saves that text as the report artifact. Include the findings and evidence themselves. A link, file path, or note that the report was sent elsewhere does not deliver the report.";
 
 #[derive(Clone, Debug)]
 pub(crate) struct TaskAttemptRuntime {
@@ -129,7 +131,7 @@ fn current_task_input_context(
     store: &Store,
     scope: &CommandScope,
     runtime: &ProcessIdentity,
-) -> Result<(CommandScope, TaskDefinition)> {
+) -> Result<(CommandScope, TaskDefinition, AttemptRole)> {
     let unauthorized = || {
         Error::new(
             ErrorCode::NativeNotDispatched,
@@ -164,7 +166,7 @@ fn current_task_input_context(
     {
         return Err(unauthorized());
     }
-    Ok((intent.scope, definition))
+    Ok((intent.scope, definition, attempt.role))
 }
 
 impl PluginHost {
@@ -514,7 +516,7 @@ impl PluginHost {
         text: &str,
     ) -> Result<String> {
         let (client, runtime) = self.task_input_runtime(scope)?;
-        let (scope, definition) = current_task_input_context(store, scope, &runtime)?;
+        let (scope, definition, role) = current_task_input_context(store, scope, &runtime)?;
         let policy = SecretPolicy::new(
             self.state
                 .secrets
@@ -524,6 +526,9 @@ impl PluginHost {
         );
         let evidence = store.task_result(&scope.task)?;
         let mut text = text.to_owned();
+        if role == AttemptRole::Executor && definition.kind == TaskKind::Report {
+            text.push_str(REPORT_SUBMISSION_GUIDANCE);
+        }
         text.push_str(&crate::work_truth::render_task_input_context(
             &scope,
             &definition,
@@ -1094,6 +1099,16 @@ impl PluginHost {
             let mut store = self.state.store.lock().await;
             let text = if request.resume_session.is_some() {
                 self.prepare_task_input_context(&store, &request.scope, &request.initial_input)
+            } else if intent.attempt.role == AttemptRole::Executor {
+                store
+                    .task_definition(&request.scope.task)
+                    .map(|(_, definition)| {
+                        let mut text = request.initial_input.clone();
+                        if definition.kind == TaskKind::Report {
+                            text.push_str(REPORT_SUBMISSION_GUIDANCE);
+                        }
+                        text
+                    })
             } else {
                 Ok(request.initial_input.clone())
             };
