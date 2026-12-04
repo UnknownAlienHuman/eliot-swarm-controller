@@ -3679,6 +3679,9 @@ mod runtime {
                     *scope = stop_scope.clone();
                 }
             }
+            // Check the exiting writer's scanned WIP before the replacement
+            // start becomes the latest start for this Attempt.
+            let retained_wip = stop_wip_json(tx, &stop_scope, &proof, wip)?;
             events.extend(persist_task_execution_transition_tx(tx, &settled, None, now)?);
             tx.execute(
                 "UPDATE task_attempt_custody SET stop_proof_json=CASE WHEN ?6 THEN NULL ELSE ?4 END,
@@ -3689,7 +3692,7 @@ mod runtime {
             tx.execute(
                 "UPDATE task_runtime_intents SET state='confirmed_absent',updated_at=?2,wip_json=?3
                  WHERE op_id=?1 AND kind='stop' AND state IN ('planned','sending','unknown')",
-                params![stop_scope.op_id, now, stop_wip_json(tx, &stop_scope, &proof, wip)?],
+                params![stop_scope.op_id, now, retained_wip],
             ).map_err(sql_error!())?;
             settle_task_readback_on(tx, start, now)?;
             retire_unknown_task_starts(tx, start, now)?;
