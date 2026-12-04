@@ -257,7 +257,7 @@ Open alongside earlier stages.
   Needs: Stage 6 — none. Stage 7 — items 1–6 and 9.
 - [ ] **Expose live Task steer and interrupt on Windows.** Deliver through the current Task Attempt's scoped Runtime journal. Read unknown by the original operation and exact turn. Unsupported native steer may queue for the next eligible turn only under the same scope. Interrupt targets the current turn and exposes the resulting receipt. Keep Task stop separate from interrupting a turn.
   Needs: Stage 6 item 5, detached Windows Runtime. Stage 7 — item 9 for the Fluent entry point.
-- [ ] **Retire native-session growth reactions.** Stop automatic growth-triggered compaction and switching, settle admitted actions by id, and retire the related thresholds, settings and projections. Read existing configurations through the cutover. Keep explicit chat compaction and handoff, process and version diagnostics, and the Task detector's own observations.
+- [x] **Retire native-session growth reactions.** Stop automatic growth-triggered compaction and switching, settle admitted actions by id, and retire the related thresholds, settings and projections. Read existing configurations through the cutover. Keep explicit chat compaction and handoff, process and version diagnostics, and the Task detector's own observations.
   Needs: Stage 6 — none.
 
 **Что удаляется.** Superseded Task wait and action paths, dirty-worktree publication after drain, and native-session growth reactions. See [code-map.toml](code-map.toml) for the source references and run `python -I docs/swarm/tools/codemap.py --stage 7` for the cutover inventory.
