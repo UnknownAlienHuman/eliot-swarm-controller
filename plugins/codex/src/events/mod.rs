@@ -1089,6 +1089,18 @@ impl EventProcessor {
         if self.is_repeated_terminal(method, params) {
             return false;
         }
+        // A late item for the last settled turn cannot be racing the next
+        // turn's association reply. Classify it even while the Agent is idle.
+        if matches!(method, "item/started" | "item/completed")
+            && self.status.ready
+            && params.get("threadId").and_then(Value::as_str) == self.status.thread_id.as_deref()
+            && self.status.last_turn.as_ref().is_some_and(|last| {
+                last.terminal
+                    && params.get("turnId").and_then(Value::as_str) == Some(last.turn_id.as_str())
+            })
+        {
+            return false;
+        }
         if method == "serverRequest/resolved"
             && params
                 .get("requestId")
@@ -2006,6 +2018,23 @@ impl EventProcessor {
         .await
     }
 
+    async fn record_out_of_turn_item(&mut self, site: &'static str, item: &Value) -> Result<()> {
+        let malformed = || {
+            Error::new(
+                ErrorCode::NativeProtocol,
+                "Codex out-of-turn item omitted its native type or item id",
+            )
+        };
+        let item_type = item["type"]
+            .as_str()
+            .filter(|item_type| !item_type.trim().is_empty())
+            .ok_or_else(malformed)?;
+        if item["id"].as_str().is_none_or(|id| id.trim().is_empty()) {
+            return Err(malformed());
+        }
+        self.record_unclassified_native(site, item_type).await
+    }
+
     async fn observe_account_quota(&mut self, params: &Value) -> Result<()> {
         if !self.publish_account_quota || !self.status.ready {
             return Ok(());
@@ -2101,8 +2130,22 @@ impl EventProcessor {
                     &notification.turn_id,
                 )?;
                 if self.status.active_turn_id.as_deref() != Some(notification.turn_id.as_str()) {
+                    // The start DTO carries a raw item for the ordinary
+                    // projection. Validate known item shapes before treating
+                    // an out-of-turn start as diagnostic evidence.
+                    serde_json::from_value::<NativeThreadItem>(notification.item.clone()).map_err(
+                        |_| {
+                            Error::new(
+                                ErrorCode::NativeProtocol,
+                                "Codex out-of-turn item/started did not match the native schema",
+                            )
+                        },
+                    )?;
                     return self
-                        .record_gap("Codex item/started was outside the exact active turn")
+                        .record_out_of_turn_item(
+                            "codex.native_rpc.item_started.out_of_turn",
+                            &notification.item,
+                        )
                         .await;
                 }
                 let item_type = notification
@@ -2186,7 +2229,10 @@ impl EventProcessor {
                 )?;
                 if self.status.active_turn_id.as_deref() != Some(notification.turn_id.as_str()) {
                     return self
-                        .record_gap("Codex item/completed was outside the exact active turn")
+                        .record_out_of_turn_item(
+                            "codex.native_rpc.item_completed.out_of_turn",
+                            &params["item"],
+                        )
                         .await;
                 }
                 let raw_item = params.get("item").cloned().unwrap_or(Value::Null);

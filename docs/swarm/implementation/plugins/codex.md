@@ -26,6 +26,7 @@ The Windows Task stand on Swarm `9aa9b7d54` observed Stop and PostCompact on the
 
 ## Инварианты и отказы
 
+- The ordinary Agent records well-formed `item/started` and `item/completed` for an earlier turn of its owned thread as `session.native_unclassified`. These notifications carry no active-turn item facts. Foreign threads and malformed item frames still follow the source gap path.
 - A recognized NoActiveTurn rejection is evidence for the original operation. The same numeric code is used for other errors. Read back unknown effects by the original ID, and require authoritative absence and a current fence before admitting any new input.
 - Внешние RPC не повторяются после неопределённого ответа. Классификация provider restriction требует структурированного кода/поля и передаётся в routing; обычный текст даёт Stop с reason = provider_hint и не ставит Hold.
 - В схеме Codex CLI 0.174.0, полученной 2026-12-04 командой `codex app-server generate-json-schema --experimental`, `v2/ErrorNotification.json` и `v2/TurnCompletedNotification.json` содержат вариант `CodexErrorInfo` со строкой `cyberPolicy`. У варианта нет поля с требуемым уровнем программы. Адаптер сохраняет код `cyber_policy` и ограниченное, очищенное сообщение ошибки для завершённого неудачного хода Agent или Task Attempt. Сообщение само по себе не даёт этого кода. The adapter classifies that terminal as `origin = provider_policy`, not `provider`, with one classifier for live completion, the Task fact and readback, so readback reports the same origin as the live terminal.
