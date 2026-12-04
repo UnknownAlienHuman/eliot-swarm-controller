@@ -202,6 +202,8 @@ Stop отличается от cancel: held(blocked:owner_stop) сохраняе
 
 Все мутации несут устойчивый `id` и ожидаемую ревизию изменяемого объекта. Команды Task добавляют `task_id`; owner-команды Task — `expected_rev`, команды роли также `gen`, `attempt_id` и subject. Config/routes/workflow edit используют expected_rev своего определения и не требуют фиктивной Task. Principal и назначенная роль берутся из соединения. CLI лишь отображает эти поля; MCP не получает расширенный путь.
 
+A remote manager calls the Task rows marked remote in METHODS for Tasks of its granted Projects, with delegated Owner authority narrowed by the Grant. For it, `task.gate.decide` covers review, analysis and dependency Gates only. The set and the Owner decision behind it are in [remote-mcp.md](remote-mcp.md#набор-менеджера).
+
 | Метод | Допуск и аргументы | Результат |
 | --- | --- | --- |
 | task.create | owner, либо допустимый project trigger; устойчивый id, полная definition. `definition.mode` — `direct` по умолчанию или `aggregate`; aggregate имеет `kind=report` и создаётся в `held(children)` с `plan_ready=false` | Созданная Task с rev; повтор id возвращает тот же результат |

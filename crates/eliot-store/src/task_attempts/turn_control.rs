@@ -66,7 +66,7 @@ impl Store {
     ) -> Result<Change<TaskTurnAdmission>> {
         request.validate()?;
         let admission =
-            TaskAdmission::prepare(principal, &request.id, "task.steer", request, secrets, now)?;
+            self.task_admission(principal, &request.id, "task.steer", request, secrets, now)?;
         self.admit_task_turn_control(
             principal,
             admission,
@@ -85,7 +85,7 @@ impl Store {
         now: i64,
     ) -> Result<Change<TaskTurnAdmission>> {
         request.validate()?;
-        let admission = TaskAdmission::prepare(
+        let admission = self.task_admission(
             principal,
             &request.id,
             "task.interrupt",

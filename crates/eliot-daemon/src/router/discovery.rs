@@ -66,7 +66,7 @@ fn edit_distance(left: &str, right: &str) -> usize {
 fn visible(method: &Method, principal: &Principal) -> bool {
     matches!(
         principal,
-        Principal::Owner | Principal::Agent { .. } | Principal::RemoteAccess(_)
+        Principal::Owner | Principal::Agent { .. } | Principal::RemoteAccess(..)
     ) && super::auth::authorize_rpc_method(principal, method.name, Some(method)).is_ok()
 }
 
@@ -197,7 +197,7 @@ impl Router {
         // The registry has already authorized this method. Remote help has no
         // local Agent identity or coordination scopes to fill into its metadata.
         let identity = match principal {
-            Principal::RemoteAccess(_) => None,
+            Principal::RemoteAccess(..) => None,
             _ => Some(self.identity(principal).await?),
         };
         let aliases: &[&str] = match method.name {
@@ -309,7 +309,7 @@ impl Router {
             request_schema,
             response_schema,
             example: json!({"method":method.name,"params":example}),
-            mutation_id: if matches!(principal, Principal::RemoteAccess(_))
+            mutation_id: if matches!(principal, Principal::RemoteAccess(..))
                 && is_mutation_id_method(method.name)
             {
                 "Supply and retain a fresh ULID in id before sending. To recover a lost reply, resend the identical payload with that same id.".to_owned()

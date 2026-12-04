@@ -38,7 +38,9 @@ impl Router {
         super::owner_inbox::check_binding(&store)?;
         self.flush_task_controls(&mut store)?;
         let change = crate::rpc_latency::measure_admission(|| {
-            store.decide_task_gate(&principal_name(principal), &request, &policy, now_ms())
+            super::auth::store_as(&mut store, principal, |store, name| {
+                store.decide_task_gate(name, &request, &policy, now_ms())
+            })
         })?;
         self.flush_task_controls(&mut store)?;
         crate::rpc_latency::record_owner_ack();
@@ -51,24 +53,8 @@ impl Router {
         &self,
         params: RpcParams<'_, TaskCreateRequest>,
         principal: &Principal,
-        context: SubmissionContext<'_>,
     ) -> Result<RpcReply<TaskMutationResponse>> {
         let request = params.decode()?;
-        let remote = if let Principal::RemoteAccess(grant) = principal {
-            let remote = context
-                .remote
-                .filter(|remote| grant.matches_identity(&remote.identity))
-                .filter(|_| grant.allows_project(&request.definition.project_id))
-                .ok_or_else(|| {
-                    Error::new(
-                        ErrorCode::NotAllowed,
-                        "Task is outside the remote project Grant",
-                    )
-                })?;
-            Some((remote, grant.revision))
-        } else {
-            None
-        };
         let scope_admission = self.task_scope_admission(&request.definition).await;
         let policy = self.secret_policy_snapshot();
         let mut store = self.inner.store.lock().await;
@@ -76,24 +62,10 @@ impl Router {
         // Keep the Store guard through admission so a workflow edit cannot
         // move the head between the policy read and the Task commit.
         let workflow = store.current_workflow_policy();
-        let change = crate::rpc_latency::measure_admission(|| match remote {
-            Some((remote, revision)) => store.create_remote_task(
-                remote,
-                revision,
-                &request,
-                workflow,
-                scope_admission,
-                &policy,
-                now_ms(),
-            ),
-            None => store.create_task(
-                &principal_name(principal),
-                &request,
-                workflow,
-                scope_admission,
-                &policy,
-                now_ms(),
-            ),
+        let change = crate::rpc_latency::measure_admission(|| {
+            super::auth::store_as(&mut store, principal, |store, name| {
+                store.create_task(name, &request, workflow, scope_admission, &policy, now_ms())
+            })
         })?;
         self.flush_task_controls(&mut store)?;
         crate::rpc_latency::record_owner_ack();
@@ -175,13 +147,9 @@ impl Router {
         super::owner_inbox::check_binding(&store)?;
         self.flush_task_controls(&mut store)?;
         let change = crate::rpc_latency::measure_admission(|| {
-            store.edit_task(
-                &principal_name(principal),
-                &request,
-                scope_admission,
-                &policy,
-                now_ms(),
-            )
+            super::auth::store_as(&mut store, principal, |store, name| {
+                store.edit_task(name, &request, scope_admission, &policy, now_ms())
+            })
         })?;
         self.flush_task_controls(&mut store)?;
         crate::rpc_latency::record_owner_ack();
@@ -453,7 +421,9 @@ impl Router {
         // Owner cancellation must still reach Store when an earlier journal
         // record is pending. Store sequences the new obligation after it.
         let change = crate::rpc_latency::measure_admission(|| {
-            store.cancel_task(&principal_name(principal), &request, &policy, now_ms())
+            super::auth::store_as(&mut store, principal, |store, name| {
+                store.cancel_task(name, &request, &policy, now_ms())
+            })
         })?;
         let durability = self.flush_task_controls(&mut store);
         if durability.is_ok() {
@@ -478,7 +448,9 @@ impl Router {
         // Like cancellation, an explicit pause must reach the Store behind
         // any earlier pending record and wake the scoped Stop dispatcher.
         let change = crate::rpc_latency::measure_admission(|| {
-            store.stop_task(&principal_name(principal), &request, &policy, now_ms())
+            super::auth::store_as(&mut store, principal, |store, name| {
+                store.stop_task(name, &request, &policy, now_ms())
+            })
         })?;
         let durability = self.flush_task_controls(&mut store);
         if durability.is_ok() {
@@ -500,7 +472,9 @@ impl Router {
         super::owner_inbox::check_binding(&store)?;
         self.flush_task_controls(&mut store)?;
         let change = crate::rpc_latency::measure_admission(|| {
-            store.resume_task(&principal_name(principal), &request, &policy, now_ms())
+            super::auth::store_as(&mut store, principal, |store, name| {
+                store.resume_task(name, &request, &policy, now_ms())
+            })
         })?;
         self.flush_task_controls(&mut store)?;
         crate::rpc_latency::record_owner_ack();
@@ -520,7 +494,9 @@ impl Router {
             text: request.text.clone(),
         };
         self.submit_task_turn_control(action, |store, policy| {
-            store.admit_task_steer(&principal_name(principal), &request, policy, now_ms())
+            super::auth::store_as(store, principal, |store, name| {
+                store.admit_task_steer(name, &request, policy, now_ms())
+            })
         })
         .await
     }
@@ -534,7 +510,9 @@ impl Router {
         self.refuse_unsupported_remote_turn_control(&request.scope())
             .await?;
         self.submit_task_turn_control(TaskTurnAction::Interrupt, |store, policy| {
-            store.admit_task_interrupt(&principal_name(principal), &request, policy, now_ms())
+            super::auth::store_as(store, principal, |store, name| {
+                store.admit_task_interrupt(name, &request, policy, now_ms())
+            })
         })
         .await
     }
@@ -701,7 +679,7 @@ impl Router {
         principal: &Principal,
     ) -> Result<RpcReply<TaskListResponse>> {
         let request = params.decode()?;
-        if let Principal::RemoteAccess(grant) = principal
+        if let Principal::RemoteAccess(grant, _) = principal
             && request
                 .project_id
                 .as_deref()
@@ -714,7 +692,7 @@ impl Router {
         }
         let policy = self.secret_policy_snapshot();
         let store = self.inner.store.lock().await;
-        let page = if let Principal::RemoteAccess(grant) = principal {
+        let page = if let Principal::RemoteAccess(grant, _) = principal {
             store.list_tasks_scoped(&request, &policy, Some(&grant.projects))?
         } else {
             store.list_tasks(&request, &policy)?
@@ -744,7 +722,7 @@ impl Router {
         request.validate()?;
         let policy = self.secret_policy_snapshot();
         if task_plan_section(&request.section).is_some()
-            && matches!(principal, Principal::RemoteAccess(_))
+            && matches!(principal, Principal::RemoteAccess(..))
         {
             return Err(Error::new(
                 ErrorCode::NotAllowed,
@@ -752,23 +730,9 @@ impl Router {
             ));
         }
         let is_detail = request.section == "detail";
-        let principal = principal.clone();
         let project = move |store: &Store| {
-            let (task, definition) = match store.task_definition(&request.task_id) {
-                Ok(task) => task,
-                Err(error)
-                    if error.code == ErrorCode::NotFound
-                        && matches!(principal, Principal::RemoteAccess(_)) =>
-                {
-                    return Err(Error::new(ErrorCode::NotAllowed, "Task is unavailable"));
-                }
-                Err(error) => return Err(error),
-            };
-            if let Principal::RemoteAccess(grant) = &principal
-                && !grant.allows_project(&task.project_id)
-            {
-                return Err(Error::new(ErrorCode::NotAllowed, "Task is unavailable"));
-            }
+            // A remote manager's Task scope was checked before dispatch.
+            let (task, definition) = store.task_definition(&request.task_id)?;
             let (attempt, claim_blocker) = store.task_execution_projection(&request.task_id)?;
             let section_value = if let Some(section) = task_plan_section(&request.section) {
                 Some(store.task_plan_receipts(&request.task_id, section)?)
@@ -840,9 +804,7 @@ impl Router {
         principal: &Principal,
     ) -> Result<RpcReply<TaskManagerStartResponse>> {
         let request = params.decode()?;
-        let response = self
-            .admit_task_manager(&principal_name(principal), &request)
-            .await?;
+        let response = self.admit_task_manager(principal, &request).await?;
         task_reply(response)
     }
 
