@@ -137,6 +137,17 @@ pub(crate) fn repair_existing_managed_dir_acl(path: &Path) -> Result<Vec<Foreign
 const DAEMON_LOCK_FILE: &str = "daemon.lock";
 const MAX_SELECTED_ROOT_BYTES: usize = 32 * 1024;
 
+pub(crate) const NEW_STORE_RETENTION_CONFIG: &str = "
+[daemon.retention]
+events_days = 30
+processes_seconds = 86400
+commands_days = 90
+mail_days = 90
+
+[automation]
+auto_cleanup = true
+";
+
 /// Private local state used by the daemon and offline operators.
 pub struct DataDir {
     path: PathBuf,
@@ -186,7 +197,7 @@ impl DataDir {
         let mut file = create_new_private_file(&temporary)
             .map_err(|error| io_error("create retention configuration", error))?;
         let result = (|| {
-            file.write_all(crate::config::NEW_STORE_RETENTION_CONFIG.as_bytes())
+            file.write_all(NEW_STORE_RETENTION_CONFIG.as_bytes())
                 .and_then(|()| file.sync_all())
                 .map_err(|error| io_error("write retention configuration", error))?;
             drop(file);

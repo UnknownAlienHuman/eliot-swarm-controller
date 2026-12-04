@@ -607,7 +607,7 @@ fn verify_candidate(update: &ContainerUpdate) -> Result<()> {
     if !update.binary.is_absolute()
         || !update.cwd.is_absolute()
         || !update.cwd.is_dir()
-        || crate::operator::binary_sha256(&update.binary)? != update.sha256
+        || crate::platform::binary_sha256(&update.binary)? != update.sha256
     {
         return Err(Error::new(
             ErrorCode::ProcessIdentity,
