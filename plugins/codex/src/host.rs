@@ -121,6 +121,7 @@ struct TaskSession {
     cyber_access_program: Option<CyberAccessProgram>,
     native: NativeProcess,
     client: NativeClient,
+    principal: Option<CodexPrincipal>,
     network_permission_revoked: watch::Receiver<bool>,
     resumed: bool,
     last_turn: Option<TaskInitialTurn>,
@@ -363,6 +364,7 @@ struct AgentSession {
     native: NativeProcess,
     native_client: NativeClient,
     launch: NativeLaunch,
+    principal: Option<CodexPrincipal>,
     restart: Option<Box<AgentRestart>>,
     events: EventHandle,
     deadlines: Option<AgentDeadlineGuard>,
@@ -383,6 +385,91 @@ fn restart_deadline_error() -> Error {
         ErrorCode::NativeNotDispatched,
         "Codex app-server replacement timed out before input dispatch",
     )
+}
+
+/// Non-secret native identity retained for automatic-resume comparison. A
+/// ChatGPT login proves its user and workspace; an adopted Responses route
+/// carries only its frozen credential selector. Raw identities are never
+/// retained: only an in-memory digest or a marker. The native CLI owns
+/// sign-in; Swarm never inspects its credential files or starts a login.
+#[derive(PartialEq, Eq)]
+enum CodexPrincipal {
+    ChatGpt(String),
+    FrozenProxyKey,
+}
+
+fn account_fence_error() -> Error {
+    Error::new(
+        ErrorCode::NativeNotDispatched,
+        "Codex could not prove the original provider Account. Restore that login or use an admitted route for the new Account.",
+    )
+    .with_where(eliot_core::api::harness::CODEX_ACCOUNT_FENCE_LOCATION)
+}
+
+fn chatgpt_principal(account: &Value) -> Option<CodexPrincipal> {
+    let user = account["userId"]
+        .as_str()
+        .filter(|id| !id.trim().is_empty())?;
+    let workspace = account
+        .pointer("/workspaceRouting/chatgptAccountId")?
+        .as_str()
+        .filter(|id| !id.trim().is_empty())?;
+    // Only an in-memory digest is retained. Do not retain display names or raw identities.
+    Some(CodexPrincipal::ChatGpt(
+        eliot_core::api::inference::sha256_hex(json!([user, workspace]).to_string().as_bytes()),
+    ))
+}
+
+/// Prove the live native identity for automatic-resume comparison. A ChatGPT
+/// route reads its non-secret digest via `account/read`; an adopted proxy
+/// route carries its frozen selector marker. Any failure yields `None` and
+/// the replacement comparison fails closed. This gates only automatic
+/// replacement: launches are never refused here, and no thread or input is
+/// dispatched by this read.
+async fn prove_current_principal(
+    client: &NativeClient,
+    route: &CodexRoute,
+) -> Option<CodexPrincipal> {
+    if !route.requires_chatgpt() {
+        return match route {
+            CodexRoute::Responses(binding) if binding.client_key_env_name.is_some() => {
+                Some(CodexPrincipal::FrozenProxyKey)
+            }
+            _ => None,
+        };
+    }
+    let account = client
+        .call(
+            "account/read",
+            json!({"refreshToken": false}),
+            Instant::now() + RPC_TIMEOUT,
+        )
+        .await
+        .ok()?;
+    if account
+        .get("account")
+        .and_then(|value| value.get("type"))
+        .and_then(Value::as_str)
+        != Some("chatgpt")
+    {
+        return None;
+    }
+    chatgpt_principal(&account)
+}
+
+/// Compare the retained provider Account against the replacement's proof
+/// before an automatic resume. A store path stays the same when its
+/// signed-in user or workspace changes, so scope and thread checks alone
+/// cannot prove the Account. A missing or changed principal refuses before
+/// dispatch and needs an explicit route/admission decision.
+fn verify_principal_replacement(
+    retained: Option<&CodexPrincipal>,
+    current: Option<&CodexPrincipal>,
+) -> Result<()> {
+    match (retained, current) {
+        (Some(retained), Some(current)) if retained == current => Ok(()),
+        _ => Err(account_fence_error()),
+    }
 }
 
 struct AgentDeadlineGuard {
@@ -2988,7 +3075,14 @@ impl CodexPlugin {
             },
         )
         .await?;
+        let principal = prove_current_principal(&client, &route).await;
         if let Some(previous) = previous {
+            if let Err(error) =
+                verify_principal_replacement(previous.principal.as_ref(), principal.as_ref())
+            {
+                native.terminate(true, Instant::now() + RPC_TIMEOUT).await?;
+                return Err(error);
+            }
             previous.require_deadline_turn_authority()?;
             let until = Instant::now() + RPC_TIMEOUT;
             previous.native.terminate(false, until).await?;
@@ -3179,6 +3273,7 @@ impl CodexPlugin {
             cyber_access_program,
             native,
             client,
+            principal,
             network_permission_revoked,
             resumed: params.native_session.is_some(),
             last_turn: None,
@@ -3462,6 +3557,9 @@ impl CodexPlugin {
                 "Codex Task has no retained Runtime",
             )
         })?;
+        if session.principal.is_none() {
+            return Err(account_fence_error());
+        }
         let mut launch = session.launch.clone();
         launch.scope = session.authorized_scope.clone();
         let session = timeout_at(deadline, self.replace_task_session(launch, peer))
@@ -4425,6 +4523,7 @@ impl CodexPlugin {
             native,
             native_client,
             launch,
+            principal: None,
             restart: None,
             events,
             deadlines,
@@ -4517,6 +4616,7 @@ impl CodexPlugin {
         session.selected_model = selected.id.clone();
         session.selected_effort = selected.effort.clone();
         session.native_scope = native_scope;
+        session.principal = prove_current_principal(&session.native_client, &plan.route).await;
 
         #[cfg(windows)]
         if plan.sandbox_mode == NativeSandboxMode::WorkspaceWrite
@@ -5744,6 +5844,9 @@ impl CodexPlugin {
     }
 
     async fn restart_agent(session: &mut AgentSession, peer: &PeerClient) -> Result<()> {
+        if session.principal.is_none() {
+            return Err(account_fence_error());
+        }
         let restart = session.restart.as_ref().ok_or_else(|| {
             Error::new(
                 ErrorCode::BadState,
@@ -5762,7 +5865,7 @@ impl CodexPlugin {
         let latest = read_latest_native_turn_status(client, thread_id).await?;
         let retained_turn = latest.as_ref().map(|(id, _)| id.as_str());
         verify_resume_preflight(client, thread_id, retained_turn, false).await?;
-        let replacement = NativeProcess::spawn_backpressured(
+        let mut replacement = NativeProcess::spawn_backpressured(
             session.launch.clone(),
             SecretPolicy::new(session.secrets.iter().cloned()),
         )
@@ -5785,6 +5888,15 @@ impl CodexPlugin {
             },
         )
         .await?;
+        let principal = prove_current_principal(&client, &plan.route).await;
+        if let Err(error) =
+            verify_principal_replacement(session.principal.as_ref(), principal.as_ref())
+        {
+            replacement
+                .terminate(true, Instant::now() + RPC_TIMEOUT)
+                .await?;
+            return Err(error);
+        }
         if scope != session.native_scope {
             return Err(Error::new(
                 ErrorCode::NativeScopeUnverified,
@@ -7017,6 +7129,8 @@ async fn read_owned_turn(
     } else {
         None
     };
+    let failed_origin = (status == "failed")
+        .then(|| events::failed_turn_origin(turn_error.as_ref(), withheld_evidence.is_some()));
     Ok(Some(TurnFacts {
         command_id: command_id.to_owned(),
         turn_id: turn_id.to_owned(),
@@ -7024,6 +7138,8 @@ async fn read_owned_turn(
         final_text,
         terminal,
         native_error: diagnostics.get("native_error").cloned(),
+        origin: failed_origin.map(|(origin, _)| origin),
+        origin_evidence: failed_origin.map(|(_, evidence)| evidence),
         provider_response_withheld_evidence: withheld_evidence
             .as_ref()
             .map(|_| crate::native::types::WITHHELD_LEGACY_EVIDENCE),

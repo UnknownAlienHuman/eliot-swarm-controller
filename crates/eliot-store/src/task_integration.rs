@@ -1117,11 +1117,14 @@ impl Store {
     pub fn arm_task_integration_sender(&mut self, id: &str) -> Result<()> {
         self.task_write(|tx| {
             cleanup::require_cleanup_sender_tx(tx, id)?;
+            // One open sender at a time: a closed sender (armed=0, process
+            // cleared) may arm again for the next effect on the same step.
+            // Each effect is proven before the next arms, and a crash leaves
+            // the sender open, which reconcile treats as unsettled.
             let count = db!(tx.execute(
                 "UPDATE integration_steps SET sender_armed=1,sender_started=1 WHERE id=?1
                    AND kind IN ('push_main','push_branch','pr','cleanup')
-                   AND state='sending' AND sender_boot IS NOT NULL AND sender_armed=0
-                   AND (kind<>'cleanup' OR sender_started=0)",
+                   AND state='sending' AND sender_boot IS NOT NULL AND sender_armed=0",
                 [id],
             ));
             require_sender_write(count)

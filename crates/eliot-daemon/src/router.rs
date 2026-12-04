@@ -477,7 +477,11 @@ struct PluginCrashStatus {
 #[derive(Clone)]
 enum Principal {
     Owner,
-    RemoteAccess(eliot_core::RemoteAccessGrant),
+    /// The Owner's current Grant and the verified Access call it admits.
+    RemoteAccess(
+        eliot_core::RemoteAccessGrant,
+        Box<eliot_core::RemoteCallContext>,
+    ),
     Swarm(&'static str),
     MemoryInference {
         client_id: String,
@@ -1140,6 +1144,9 @@ impl Router {
     ) -> Result<Value> {
         let operation = registered_method(method);
         authorize_rpc_method(&principal, method, operation)?;
+        if let Principal::RemoteAccess(grant, _) = &principal {
+            self.authorize_remote_scope(grant, method, &params).await?;
+        }
         let operation =
             operation.ok_or_else(|| discovery::unavailable_method(method, &principal))?;
         let _write = if method != "daemon.shutdown" && operation.mutates {
@@ -2259,14 +2266,8 @@ impl Router {
         authorize_command(principal, &mut request)?;
         self.authorize_submission_scope(&mut request, principal)
             .await?;
-        let task_intake = request.verb == "launch"
-            && matches!(principal, Principal::Owner)
-            && request.args["task_intake"] == true;
-        if request.verb == "launch"
-            && let Some(args) = request.args.as_object_mut()
-        {
-            args.remove("task_intake");
-        }
+        let task_intake =
+            request.verb == "launch" && take_task_launch_intake(&mut request.args, principal);
         let replay_request = request.clone();
         match self
             .replay_command_submission(&mut request, principal, remote)
@@ -4730,7 +4731,7 @@ impl Router {
                     Some(vec![id.clone()])
                 }
             }
-            Principal::RemoteAccess(_)
+            Principal::RemoteAccess(..)
             | Principal::MemoryInference { .. }
             | Principal::Attempt(..)
             | Principal::Swarm(_) => {
@@ -5595,7 +5596,10 @@ impl Router {
             let resolved = store.resolve_usage_scope(&request)?;
             let truncated = resolved.truncated;
             let (pairs, agents_included) = match principal {
-                Principal::Owner => (resolved.pairs, resolved.agents_included),
+                // A remote manager's usage scope was checked before dispatch.
+                Principal::Owner | Principal::RemoteAccess(..) => {
+                    (resolved.pairs, resolved.agents_included)
+                }
                 Principal::Agent { id, .. } => {
                     if let Some(target) = request.agent.as_deref() {
                         hierarchy::authorize_agent_read(
@@ -5621,8 +5625,7 @@ impl Router {
                     }
                     (pairs, agents.len())
                 }
-                Principal::RemoteAccess(_)
-                | Principal::MemoryInference { .. }
+                Principal::MemoryInference { .. }
                 | Principal::Attempt(..)
                 | Principal::Swarm(_) => {
                     return Err(Error::new(
@@ -5708,12 +5711,10 @@ impl Router {
         let request: AgentListRequest = params.decode()?;
         request.validate()?;
         let agent_caller = match principal {
-            Principal::Owner => None,
+            // A remote manager's `project` filter was checked before dispatch.
+            Principal::Owner | Principal::RemoteAccess(..) => None,
             Principal::Agent { id, .. } => Some(id.clone()),
-            Principal::MemoryInference { .. }
-            | Principal::RemoteAccess(_)
-            | Principal::Attempt(..)
-            | Principal::Swarm(_) => {
+            Principal::MemoryInference { .. } | Principal::Attempt(..) | Principal::Swarm(_) => {
                 return Err(Error::new(
                     ErrorCode::NotAllowed,
                     "this principal cannot list Agents",
@@ -6256,7 +6257,7 @@ impl Router {
         match principal {
             Principal::Owner | Principal::Agent { .. } => {}
             Principal::MemoryInference { .. }
-            | Principal::RemoteAccess(_)
+            | Principal::RemoteAccess(..)
             | Principal::Attempt(..)
             | Principal::Swarm(_) => {
                 return Err(Error::new(
@@ -9184,7 +9185,7 @@ fn require_owner(principal: &Principal) -> Result<()> {
 fn diagnostic_principal(principal: &Principal) -> String {
     match principal {
         Principal::Owner => "owner".to_owned(),
-        Principal::RemoteAccess(grant) => format!("remote_access:{}", grant.revision),
+        Principal::RemoteAccess(_, call) => call.identity.principal(),
         Principal::Swarm(name) => (*name).to_owned(),
         Principal::MemoryInference { client_id, .. } => format!("memory_inference:{client_id}"),
         Principal::Agent { id, generation } => format!("{id}#{generation}"),
@@ -9194,12 +9195,19 @@ fn diagnostic_principal(principal: &Principal) -> String {
 fn principal_name(principal: &Principal) -> String {
     match principal {
         Principal::Owner => "owner".to_owned(),
-        Principal::RemoteAccess(grant) => format!("remote_access:{}", grant.revision),
+        Principal::RemoteAccess(_, call) => call.identity.principal(),
         Principal::Swarm(name) => (*name).to_owned(),
         Principal::MemoryInference { client_id, .. } => format!("memory_inference:{client_id}"),
         Principal::Agent { id, generation } => format!("agent:{id}:{generation}"),
         Principal::Attempt(scope, _) => format!("attempt:{}:{}", scope.attempt_id, scope.rev),
     }
+}
+
+fn take_task_launch_intake(args: &mut Value, principal: &Principal) -> bool {
+    args.as_object_mut()
+        .and_then(|args| args.remove("task_intake"))
+        .is_some_and(|flag| flag == Value::Bool(true))
+        && matches!(principal, Principal::Owner)
 }
 
 fn task_launch_submit_result(receipt: eliot_core::api::TaskMutationResponse) -> Value {

@@ -739,7 +739,7 @@ impl Router {
                 HandoffReason::ProviderHold => self.inner.attention.provider_refusal.enabled,
                 // Check the route even when automation is disabled so the
                 // Owner sees the outstanding provider decision.
-                HandoffReason::ProviderResponseWithheld => true,
+                HandoffReason::ProviderResponseWithheld | HandoffReason::CyberPolicy => true,
                 _ => self.inner.attention.agent_lost.enabled,
             };
             if enabled && let Err(error) = self.admit_automatic_handoff(&candidate).await {
@@ -777,6 +777,7 @@ impl Router {
                 .route_handoff(&mut probe, &candidate.agent, &route)
                 .await;
         }
+        let target = selected.as_ref().ok().map(|(name, _)| name.clone());
         if let Err(error) = selected {
             let Some((message, blocked)) =
                 super::routing::handoff_waiting_message(&error, candidate.reason)
@@ -815,7 +816,46 @@ impl Router {
         if reserved {
             self.signal_progress();
             self.signal_launch_arbitration();
+            if candidate.reason == HandoffReason::CyberPolicy {
+                self.notify_agent_cyber_policy_reroute(candidate, target.as_deref())
+                    .await?;
+            }
         }
         Ok(())
+    }
+
+    async fn notify_agent_cyber_policy_reroute(
+        &self,
+        candidate: &AutomaticHandoff,
+        target: Option<&str>,
+    ) -> Result<()> {
+        let Some(seq) = candidate.refusal_event_seq else {
+            return Ok(());
+        };
+        let Some((refused_at, refusal)) = self
+            .inner
+            .store
+            .lock()
+            .await
+            .cyber_policy_refusal_event(seq)?
+        else {
+            return Ok(());
+        };
+        let agent = &candidate.agent;
+        let message = format!(
+            "Agent {} (generation {}) on route {}: the provider refused turn {} with its structured cyber_policy refusal (\"{}\"). Swarm is moving the work to {} with a handoff brief. A refusal there is final.",
+            agent.id,
+            agent.generation,
+            refusal["route_id"].as_str().unwrap_or(&agent.profile),
+            refusal["turn_id"].as_str().unwrap_or("unknown"),
+            refusal["message"].as_str().unwrap_or("no message"),
+            target.unwrap_or("the first eligible fallback route"),
+        );
+        self.notify_cyber_policy_reroute(
+            &json!(["agent", agent.id, agent.generation, seq]),
+            refused_at,
+            &message,
+        )
+        .await
     }
 }

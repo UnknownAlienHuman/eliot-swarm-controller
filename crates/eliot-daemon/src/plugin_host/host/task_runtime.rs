@@ -49,6 +49,7 @@ pub(crate) struct TaskAttemptRuntime {
     /// Required to resume a previously recorded native session; never inferred.
     pub resume_session: Option<TaskNativeSession>,
     pub external_adoption: bool,
+    pub retained_adopted_workspace: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -163,7 +164,7 @@ fn current_task_input_context(
                 TaskDispatchState::Sending | TaskDispatchState::Applied
             ) | (TaskIntentKind::RevisionChanged, TaskDispatchState::Applied)
         )
-        || store.task_source_runtime(&intent.scope)?.is_none()
+        || !store.task_input_uses_current_source(&intent.scope)?
     {
         return Err(unauthorized());
     }
@@ -991,6 +992,7 @@ impl PluginHost {
             task_hook_surface: request.qualification.task_hook_surface(),
             task_hook_config: request.qualification.task_hook_config,
             external_adoption: request.external_adoption,
+            retained_adopted_workspace: request.retained_adopted_workspace,
         };
         let native = self
             .retained_task_plugin(&request.scope)?
@@ -1033,7 +1035,9 @@ impl PluginHost {
             },
         };
         native_session.validate()?;
-        if request.external_adoption && request.resume_session.as_ref() != Some(&native_session) {
+        if (request.external_adoption || request.retained_adopted_workspace)
+            && request.resume_session.as_ref() != Some(&native_session)
+        {
             return Err(Error::new(
                 ErrorCode::SourceIntegrity,
                 "Task adoption returned a different native session",
@@ -1122,9 +1126,7 @@ impl PluginHost {
 
         let send = {
             let mut store = self.state.store.lock().await;
-            let text = if request.resume_session.is_some()
-                && (!request.external_adoption || intent.retained_resume)
-            {
+            let text = if request.resume_session.is_some() {
                 self.prepare_task_input_context(&store, &request.scope, &request.initial_input)
             } else if intent.attempt.role == AttemptRole::Executor {
                 store
@@ -1181,12 +1183,11 @@ impl PluginHost {
                     // the Store already owns the replacement revision.
                     return Ok(());
                 }
-                let _ = self
-                    .state
-                    .store
-                    .lock()
-                    .await
-                    .mark_task_turn_unknown(&request.scope, now_ms());
+                let _ = self.state.store.lock().await.mark_task_turn_unknown(
+                    &request.scope,
+                    &request.initial_turn_op_id,
+                    now_ms(),
+                );
                 return Err(error.with_code(ErrorCode::Unknown));
             }
         };

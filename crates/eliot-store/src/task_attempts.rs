@@ -1,9 +1,10 @@
 //! Durable Task Attempt execution, runtime outbox and recovery custody.
 
 use super::tasks::{
-    INFRA_TASK_CUSTODY_OPEN, LEGACY_LOCAL_INFRA_KIND, TASK_INFRA_PROBES,
-    TASK_INTEGRATION_RETRY_READY, TASK_LOCAL_INFRA_RETRIES, TaskAdmission, TaskAdmissionOutcome,
-    enum_text, insert_task_admission_tx, replay, task_summary,
+    CYBER_POLICY_ROUTE_WAIT, CYBER_POLICY_WAIT, INFRA_TASK_CUSTODY_OPEN, LEGACY_LOCAL_INFRA_KIND,
+    TASK_CYBER_POLICY_REFUSED, TASK_INFRA_PROBES, TASK_INTEGRATION_RETRY_READY,
+    TASK_LOCAL_INFRA_RETRIES, TaskAdmission, TaskAdmissionOutcome, enum_text,
+    insert_task_admission_tx, latest_task_cyber_policy_refusal_on, replay, task_summary,
 };
 use super::*;
 
@@ -38,6 +39,25 @@ use eliot_core::{
     },
     reduce_task_execution,
 };
+
+impl Store {
+    /// Project the Owner wait of a Task whose executor route set is empty.
+    /// A cyber-policy refusal names no Hold, so its wait is the Task's own.
+    pub fn activate_task_provider_wait(&mut self, task: &str, now: i64) -> Result<Vec<Event>> {
+        self.task_write(|tx| {
+            if let Some(refusal) = super::tasks::task_cyber_policy_wait_on(tx, task)? {
+                let wait = if refusal.r#final {
+                    CYBER_POLICY_WAIT
+                } else {
+                    CYBER_POLICY_ROUTE_WAIT
+                };
+                super::tasks::sync_task_wait_tx(tx, task, Some(wait), now)?;
+                return Ok(Vec::new());
+            }
+            provider_holds::activate_task_provider_wait_tx(tx, task, now)
+        })
+    }
+}
 
 fn settle_remote_start_intent_tx(
     tx: &Transaction<'_>,
@@ -1034,25 +1054,32 @@ pub(super) fn require_task_source_scope_on(
     runtime: &CommandScope,
     batch: &CommandScope,
 ) -> Result<()> {
-    if batch == runtime {
-        return Ok(());
-    }
-    let issue_matches: bool = db!(conn.query_row(
-        "SELECT EXISTS(
-             SELECT 1 FROM task_runtime_intents
-             WHERE op_id=?1 AND kind='revision_changed' AND state='applied'
-               AND source_runtime_id=?2 AND scope_json=?3
-         )",
-        params![batch.op_id, runtime.op_id, encode_json(batch)?],
-        |row| row.get(0),
-    ));
-    if !issue_matches {
+    if !task_source_scope_is_bound_on(conn, runtime, batch)? {
         return Err(Error::new(
             ErrorCode::SourceIntegrity,
             "Task native facts are not bound to a recorded start or revision intent",
         ));
     }
     Ok(())
+}
+
+fn task_source_scope_is_bound_on(
+    conn: &Connection,
+    runtime: &CommandScope,
+    scope: &CommandScope,
+) -> Result<bool> {
+    if scope == runtime {
+        return Ok(true);
+    }
+    Ok(db!(conn.query_row(
+        "SELECT EXISTS(
+             SELECT 1 FROM task_runtime_intents
+             WHERE op_id=?1 AND kind='revision_changed' AND state='applied'
+               AND source_runtime_id=?2 AND scope_json=?3
+         )",
+        params![scope.op_id, runtime.op_id, encode_json(scope)?],
+        |row| row.get(0),
+    )))
 }
 
 /// Identify the last admitted native turn using the retained Runtime identity.
@@ -1380,13 +1407,15 @@ pub(super) mod runtime {
                       WHERE s.task_id=i.task_id AND s.gen=i.gen AND s.attempt_id=i.attempt_id
                         AND s.kind='stop' AND s.state='confirmed_absent'
                       ORDER BY s.created_at DESC,s.op_id DESC LIMIT 1),
-                    (SELECT json_object('native_scope',ar.native_scope,'native_ref',ar.native_ref)
-                       FROM task_adoption_receipts ar
-                      WHERE ar.task_id=i.task_id AND ar.gen=i.gen AND ar.attempt_id=i.attempt_id LIMIT 1)
+                    CASE WHEN ar.start_op_id=i.op_id AND i.kind='start'
+                         THEN json_object('native_scope',ar.native_scope,'native_ref',ar.native_ref) END,
+                    ar.start_op_id IS NOT NULL
              FROM task_runtime_intents i
              JOIN tasks t ON t.id=i.task_id
              JOIN task_attempts a ON a.task_id=i.task_id AND a.gen=i.gen AND a.attempt_id=i.attempt_id
              JOIN task_attempt_custody c ON c.task_id=i.task_id AND c.gen=i.gen AND c.attempt_id=i.attempt_id
+             LEFT JOIN task_adoption_receipts ar ON ar.task_id=i.task_id
+                 AND ar.gen=i.gen AND ar.attempt_id=i.attempt_id
              LEFT JOIN export_pending w ON w.task_id=i.task_id AND w.rev=a.authorized_rev
              WHERE i.op_id=?1",
             [&scope.op_id],
@@ -1427,6 +1456,7 @@ pub(super) mod runtime {
                     row.get::<_, bool>(32)?,
                     row.get::<_, Option<String>>(33)?,
                     row.get::<_, Option<String>>(34)?,
+                    row.get::<_, bool>(35)?,
                 ))
             },
         )
@@ -1468,6 +1498,7 @@ pub(super) mod runtime {
             retained_resume,
             wip_json,
             external_adoption_json,
+            adopted_attempt,
         )) = row
         else {
             return Ok(None);
@@ -1582,6 +1613,7 @@ pub(super) mod runtime {
             native_ref,
             retained_resume,
             external_adoption,
+            adopted_attempt,
             turn_id,
             initial_turn_op_id: turn_start_op_id,
             initial_turn_state: turn_start_state
@@ -2204,7 +2236,7 @@ pub(super) mod runtime {
             if intent.attempt.role == AttemptRole::Manager {
                 require_task_manager_authority(&self.connection, &scope.task, &scope.attempt_id)?;
             }
-            if intent.external_adoption.is_some() {
+            if intent.adopted_attempt {
                 Self::require_task_adoption_project_on(&self.connection, scope)?;
             }
             route_qualification_is_exact(
@@ -2523,14 +2555,21 @@ pub(super) mod runtime {
             })
         }
 
-        pub fn mark_task_turn_unknown(&mut self, scope: &CommandScope, now: i64) -> Result<bool> {
+        pub fn mark_task_turn_unknown(
+            &mut self,
+            scope: &CommandScope,
+            turn_op_id: &str,
+            now: i64,
+        ) -> Result<bool> {
             scope.validate()?;
+            require_nonempty(turn_op_id, "Task turn operation ID")?;
             self.task_write(|tx| {
                 let changed = tx
                     .execute(
                         "UPDATE task_attempt_custody SET turn_start_state='unknown',updated_at=?4
-                     WHERE task_id=?1 AND gen=?2 AND attempt_id=?3 AND turn_start_state='sending'",
-                        params![scope.task, scope.r#gen, scope.attempt_id, now],
+                     WHERE task_id=?1 AND gen=?2 AND attempt_id=?3 AND turn_start_state='sending'
+                       AND turn_start_op_id=?5",
+                        params![scope.task, scope.r#gen, scope.attempt_id, now, turn_op_id],
                     )
                     .map_err(sql_error!())?;
                 Ok(changed == 1)
@@ -2688,7 +2727,11 @@ pub(super) mod runtime {
                 TaskLaunchRefusal::Provider(kind) => Some(kind),
                 _ => None,
             };
-            let allowed_states: &[&str] = if native_work == NativeWorkEvidence::ConfirmedAbsent {
+            let restored = refusal == TaskLaunchRefusal::RestoredAdoption;
+            let permanent = restored || refusal == TaskLaunchRefusal::AdoptionProject;
+            let allowed_states: &[&str] = if restored {
+                &["unknown"]
+            } else if native_work == NativeWorkEvidence::ConfirmedAbsent {
                 &["planned", "sending", "superseded"]
             } else {
                 &["sending", "unknown"]
@@ -2698,6 +2741,12 @@ pub(super) mod runtime {
                 Error::new(ErrorCode::NotFound, "Task start intent was not found")
             })?;
             let current_start_absent = native_work == NativeWorkEvidence::ConfirmedAbsent;
+            if restored && (!current_start_absent || !intent.is_unbound_restored_adoption_start()) {
+                return Err(Error::new(
+                    ErrorCode::ProcessCustodyUnproven,
+                    "Restored Task start no longer matches the unbound adoption",
+                ));
+            }
             if intent.dispatch_state == TaskDispatchState::Superseded {
                 return Ok(Change { value: false, events: Vec::new() });
             }
@@ -2876,7 +2925,8 @@ pub(super) mod runtime {
                     super::super::tasks::remember_review_hold_tx(tx, &scope.task)?;
                 }
                 let mut gate_events = Vec::new();
-                let gate_superseded = if state.status == TaskStatus::Claimed && intent.attempt.role == AttemptRole::Executor
+                let gate_superseded = if !permanent
+                    && state.status == TaskStatus::Claimed && intent.attempt.role == AttemptRole::Executor
                     && intent.dispatch_state == TaskDispatchState::Planned && current_start_absent
                     && adoption_wait.is_none() {
                     super::admission_gate::supersede_unsent_start_tx(tx, &intent, now, &mut gate_events)?
@@ -2887,6 +2937,7 @@ pub(super) mod runtime {
                 } else {
                     TaskExecutionEvent::LaunchRefused {
                         scope: scope.clone(),
+                        permanent,
                         route_failure: provider_failure.is_some(),
                         auth_required,
                         native_work,
@@ -2916,7 +2967,11 @@ pub(super) mod runtime {
                 if initial_route_wait || (provider_failure.is_some() && gate_superseded.is_none()) {
                     events
                 } else {
-                let message = if gate_superseded.is_some() {
+                let message = if restored {
+                    "The restored adoption had no dispatched Runtime. Review the original adoption receipt and its native session."
+                } else if refusal == TaskLaunchRefusal::AdoptionProject {
+                    "The Project registration changed after Task adoption. Review the accepted Project before restarting this Task."
+                } else if gate_superseded.is_some() {
                     "The approved executor basis changed before launch. Swarm will recheck admission before trying another start."
                 } else if transition.state.status == TaskStatus::Held {
                     "Repeated launch failures held the Task. Review its Workspace and launch configuration."
@@ -3556,6 +3611,7 @@ pub(super) mod runtime {
                     // Keep the previous Attempt charge and use the bounded resume failure path.
                     TaskExecutionEvent::LaunchRefused {
                         scope: start.clone(), route_failure: false,
+                         permanent: false,
                         auth_required: false,
                         native_work: intent.attempt.native_work, stop_op_id: stop_op_id.to_owned(),
                         auxiliary_exhausted: false,
@@ -4279,7 +4335,7 @@ pub(super) mod runtime {
         if intent.attempt.role == AttemptRole::Manager {
             require_task_manager_authority(tx, &scope.task, &scope.attempt_id)?;
         }
-        if intent.external_adoption.is_some() {
+        if intent.adopted_attempt {
             Store::require_task_adoption_project_on(tx, scope)?;
         }
         if intent.attempt.role == AttemptRole::Executor
@@ -4965,9 +5021,11 @@ pub struct TaskRuntimeIntent {
     pub native_ref: Option<String>,
     /// A new start against a settled Runtime and its retained session.
     pub retained_resume: bool,
-    /// This Attempt was admitted around a previously observed native session.
-    /// The marker follows every same-Attempt start/resume intent.
+    /// The external session selected for the original adoption start.
+    /// Continuation starts resume from the Attempt's retained custody.
     pub external_adoption: Option<core::TaskNativeSession>,
+    #[serde(default)]
+    pub adopted_attempt: bool,
     pub turn_id: Option<String>,
     pub initial_turn_op_id: Option<String>,
     pub initial_turn_state: Option<TaskDispatchState>,
@@ -4982,6 +5040,20 @@ pub struct TaskRuntimeIntent {
 }
 
 impl TaskRuntimeIntent {
+    /// An adoption replay can fence its original start before there is any
+    /// Workspace or custody. Ordinary dispatch requires a prepared Workspace.
+    pub fn is_unbound_restored_adoption_start(&self) -> bool {
+        self.intent_kind == TaskIntentKind::Start
+            && self.dispatch_state == TaskDispatchState::Unknown
+            && self.external_adoption.is_some()
+            && self.workspace.is_none()
+            && self.process_identity.is_none()
+            && self.native_scope.is_none()
+            && self.native_ref.is_none()
+            && self.initial_turn_op_id.is_none()
+            && self.attempt.native_work == NativeWorkEvidence::NotObserved
+    }
+
     pub fn accepts_start_qualification(&self, qualification: &RouteQualificationBinding) -> bool {
         let Some(previous) = &self.qualification_binding else {
             return false;
@@ -5009,8 +5081,12 @@ fn retained_route_matches(
 pub enum TaskLaunchRefusal {
     Provider(core::ProviderRestrictionKind),
     LocalRoute(core::TaskRouteWait),
+    AdoptionProject,
+    RestoredAdoption,
     Other,
 }
+
+pub const TASK_ADOPTION_PROJECT_DRIFT: &str = "task.adoption.project_drift";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum TaskIntentWork {
@@ -5187,6 +5263,8 @@ pub(super) fn owner_inbox_task_waits(
           a.attempt_id,a.gen,i.op_id,i.kind,i.state,
           COALESCE(i.updated_at,t.updated_at),i.reason,
           CASE WHEN json_extract(manager.text,'$.reason')='gate:manager_claim' THEN 'gate:manager_claim'
+            WHEN t.status='held' AND t.held_reason='provider' AND t.provider_wait_scope='cyber_policy'
+              THEN COALESCE(json_extract(m.text,'$.reason'),'cyber_policy_route')
             WHEN t.status='held' THEN COALESCE(t.held_reason,'provider')
             WHEN t.status='running' AND h.task_probe_op IS NOT NULL THEN 'provider'
             WHEN t.status IN ('queued','review','integrating','checking') AND m.delivery_id IS NOT NULL
@@ -6370,6 +6448,9 @@ impl Store {
                             events.extend(enter_task_provider_hold_tx(tx, &attempt, &scope, now)?);
                         }
                     }
+                    Some(provider_holds::TaskProviderTransition::CyberRefused { scope }) => {
+                        events.extend(enter_task_cyber_policy_tx(tx, &scope, turn, *seq, now)?);
+                    }
                     Some(provider_holds::TaskProviderTransition::AuxHeld { scope }) => {
                         let state = load_task_execution_state_on(tx, &scope.task)?;
                         let stop_op_id = format!("provider-stop-{}", scope.op_id);
@@ -6428,7 +6509,7 @@ impl Store {
                         AND a.task_id=t.id AND a.gen=t.gen AND a.authorized_rev=t.rev AND a.role='executor'
                      LEFT JOIN provider_holds h ON h.scope=t.provider_wait_scope
                      WHERE t.status='held' AND t.held_reason='provider'
-                       AND a.status='parked'
+                       AND a.status='parked' AND t.provider_wait_scope IS NOT ?3
                        AND (h.scope IS NULL OR (h.task_only=1
                          AND h.next_probe_at<=?1 AND h.task_probe_op IS NULL
                          AND h.state='held' AND h.probe_outcome_unknown=0))
@@ -6436,7 +6517,7 @@ impl Store {
                     )
                     .map_err(sql_error!())?;
                 stmt.query_map(
-                    params![now, crate::PROVIDER_PROBE_BATCH_LIMIT as i64],
+                    params![now, crate::PROVIDER_PROBE_BATCH_LIMIT as i64, CYBER_POLICY_WAIT],
                     |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?,
                               row.get::<_, Option<String>>(2)?, row.get::<_, Option<String>>(3)?)),
                 )
@@ -6619,6 +6700,60 @@ fn retained_route_wait_on(conn: &Connection, task: &str) -> Result<Option<TaskRu
                 && intent.process_identity.is_none()
                 && intent.initial_turn_state.is_none())
     }))
+}
+
+/// Stop the refused executor through the ordinary provider-hold transition,
+/// without a route Hold, and record the refusal with its one-hop decision.
+fn enter_task_cyber_policy_tx(
+    tx: &Transaction<'_>,
+    scope: &CommandScope,
+    turn: &provider_holds::TaskTurnOutcome,
+    turn_seq: i64,
+    now: i64,
+) -> Result<Vec<Event>> {
+    let state = load_task_execution_state_on(tx, &scope.task)?;
+    let Some(attempt) = state.current_attempt.as_ref().filter(|attempt| {
+        state.status == TaskStatus::Running
+            && attempt.status == AttemptStatus::Running
+            && scope.validate_for(attempt).is_ok()
+    }) else {
+        return Ok(Vec::new());
+    };
+    let rerouted = latest_task_cyber_policy_refusal_on(tx, &scope.task)?.is_some();
+    let message = turn
+        .cyber_policy_refusal()
+        .and_then(|error| error.message.as_deref())
+        .map(|message| core::bound_chars(message, 1024));
+    let mut events = vec![insert_daemon_event(
+        tx,
+        now,
+        TASK_CYBER_POLICY_REFUSED,
+        "task",
+        None,
+        None,
+        json!({
+            "task_id": scope.task,
+            "rev": scope.rev,
+            "gen": scope.r#gen,
+            "attempt_id": scope.attempt_id,
+            "turn_id": turn.turn_id(),
+            "turn_seq": turn_seq,
+            "route_id": attempt.route_binding.route_id,
+            "code": core::CYBER_POLICY_REFUSAL,
+            "message": message,
+            "final": rerouted,
+        }),
+    )?];
+    events.extend(enter_task_provider_hold_tx(
+        tx,
+        scope,
+        CYBER_POLICY_WAIT,
+        now,
+    )?);
+    if rerouted {
+        super::tasks::sync_task_wait_tx(tx, &scope.task, Some(CYBER_POLICY_WAIT), now)?;
+    }
+    Ok(events)
 }
 
 pub(super) fn continue_task_provider_tx(
@@ -6812,9 +6947,9 @@ impl Store {
         secrets: &core::SecretPolicy,
         now: i64,
     ) -> Result<Change<TaskMutationResponse>> {
-        use super::tasks::{TaskAdmission, TaskAdmissionOutcome};
+        use super::tasks::TaskAdmissionOutcome;
         let admission =
-            TaskAdmission::prepare(principal, &request.id, "task.edit", request, secrets, now)?;
+            self.task_admission(principal, &request.id, "task.edit", request, secrets, now)?;
         self.ensure_committed_reads()?;
         if let Some(value) = admission.replay_on(&self.connection)? {
             return Ok(Change {
@@ -6962,6 +7097,14 @@ impl Store {
     pub fn task_source_runtime(&self, scope: &CommandScope) -> Result<Option<CommandScope>> {
         self.ensure_committed_reads()?;
         task_source_runtime_on(&self.connection, scope)
+    }
+
+    /// A frozen input uses the open start or a revision acknowledged by that same Runtime.
+    pub fn task_input_uses_current_source(&self, scope: &CommandScope) -> Result<bool> {
+        let Some(runtime) = self.task_source_runtime(scope)? else {
+            return Ok(false);
+        };
+        task_source_scope_is_bound_on(&self.connection, &runtime, scope)
     }
 
     pub fn prove_task_stop_turn<'a>(
@@ -7521,6 +7664,8 @@ impl Store {
             ));
         }
         let digest = canonical::digest(&payload)?;
+        let remote = self.remote_fence();
+        super::tasks::RemoteFence::refuse_unfenced(principal)?;
         self.ensure_committed_reads()?;
         if let Some(value) = super::tasks::replay::<TaskMutationResponse>(
             &self.connection,
@@ -7548,6 +7693,28 @@ impl Store {
                 });
             }
             validate_id_age(&request.id, now)?;
+            let remote = remote
+                .map(|fence| {
+                    let scope = super::tasks::RemoteScope::Task(&payload);
+                    let project = fence.admit_tx(tx, "task.cancel", scope)?;
+                    Ok::<_, Error>((fence, project))
+                })
+                .transpose()?;
+            let control = match remote {
+                Some(_) => None,
+                None => {
+                    super::tasks::task_control_context(tx, principal, "task.cancel", &payload)?
+                }
+            };
+            let audit = |value: &TaskMutationResponse, pending: bool| {
+                remote
+                    .as_ref()
+                    .map(|(fence, project)| {
+                        let outcome = json!({"task_id": &value.task_id, "status": value.status, "pending": pending});
+                        fence.audit_tx(tx, now, &request.id, "task.cancel", project, outcome)
+                    })
+                    .transpose()
+            };
             let state = load_task_execution_state_on(tx, &request.task_id)?;
             if state.rev != request.expected_rev {
                 return Err(Error::new(
@@ -7588,8 +7755,6 @@ impl Store {
                     &value,
                     now,
                 )?;
-                let control =
-                    super::tasks::task_control_context(tx, principal, "task.cancel", &payload)?;
                 let event = insert_daemon_event(
                     tx,
                     now,
@@ -7611,13 +7776,11 @@ impl Store {
                     std::slice::from_ref(&event),
                     now,
                 )?;
-                return Ok(Change {
-                    value,
-                    events: vec![event],
-                });
+                let events = std::iter::once(event)
+                    .chain(audit(&value, true)?)
+                    .collect();
+                return Ok(Change { value, events });
             }
-            let control =
-                super::tasks::task_control_context(tx, principal, "task.cancel", &payload)?;
             let transition = reduce_task_execution(
                 &state,
                 &TaskExecutionEvent::Cancel {
@@ -7625,7 +7788,7 @@ impl Store {
                     stop_op_id: request.id.clone(),
                 },
             )?;
-            let events = if transition.state != state {
+            let mut events = if transition.state != state {
                 persist_task_execution_transition_tx(tx, &transition, None, now)?
             } else {
                 Vec::new()
@@ -7662,6 +7825,7 @@ impl Store {
                 &events,
                 now,
             )?;
+            events.extend(audit(&value, false)?);
             Ok(Change { value, events })
         })
     }
@@ -7698,12 +7862,15 @@ impl Store {
             return Ok(None);
         };
         let (revision, workflow) = manager_workflow_on(&self.connection)?;
-        let authority = task_manager_authority_on(
-            &self.connection,
-            principal.unwrap_or(TASK_MANAGER_CONTROLLER),
-            &candidate.project_id,
-            revision,
-        )?;
+        let authority = match self.remote_fence() {
+            Some(fence) => TaskManagerAuthority::remote(&fence),
+            None => task_manager_authority_on(
+                &self.connection,
+                principal.unwrap_or(TASK_MANAGER_CONTROLLER),
+                &candidate.project_id,
+                revision,
+            )?,
+        };
         let needs_owner = manager_claim_needs_owner(&workflow, &authority);
         Ok(Some((candidate, needs_owner)))
     }
@@ -7777,6 +7944,8 @@ impl Store {
         let digest = canonical::digest_serializable(request)?;
         let explicit = caller.is_some();
         let principal = caller.unwrap_or(TASK_MANAGER_CONTROLLER);
+        super::tasks::RemoteFence::refuse_unfenced(principal)?;
+        let remote = self.remote_fence();
         self.task_write(|tx| {
             if let Some(record) = super::tasks::replay::<TaskManagerAdmission>(
                 tx, &request.id, principal, "task.manager.start", &digest,
@@ -7784,6 +7953,12 @@ impl Store {
                 return Ok(Change { value: record.response, events: Vec::new() });
             }
             validate_id_age(&request.id, now)?;
+            let remote = remote.map(|fence| {
+                let payload = serde_json::to_value(request)
+                    .map_err(|_| Error::new(ErrorCode::Internal, "Manager assignment encoding failed"))?;
+                let project = fence.admit_tx(tx, "task.manager.start", super::tasks::RemoteScope::Task(&payload))?;
+                Ok::<_, Error>((fence, project))
+            }).transpose()?;
             if super::command_binding(tx, &request.id)?.is_some() || super::write_exists(tx, &request.id)? {
                 return Err(Error::new(ErrorCode::IdConflict, "Manager assignment id is already bound"));
             }
@@ -7796,7 +7971,10 @@ impl Store {
                 Error::new(ErrorCode::Conflict, "Task already has a manager or pending plan, or cannot start planning")
             })?;
             let (workflow_rev, workflow) = manager_workflow_on(tx)?;
-            let authority = task_manager_authority_on(tx, principal, &candidate.project_id, workflow_rev)?;
+            let authority = match &remote {
+                Some((fence, _)) => TaskManagerAuthority::remote(fence),
+                None => task_manager_authority_on(tx, principal, &candidate.project_id, workflow_rev)?,
+            };
             let mut blocker = input.external_blockers.first().cloned();
             let mut events = Vec::new();
             let mut attempt = None;
@@ -7839,6 +8017,10 @@ impl Store {
                     tx, &request.id, principal, "task.manager.start", &digest, &response.task_id,
                     &TaskManagerAdmission { response: response.clone(), authority }, now,
                 )?;
+            }
+            if let Some((fence, project)) = &remote {
+                let outcome = json!({"task_id": &response.task_id, "attempt_id": response.attempt.as_ref().map(|attempt| &attempt.id), "claim_blocked": response.claim_blocker.is_some()});
+                events.push(fence.audit_tx(tx, now, &request.id, "task.manager.start", project, outcome)?);
             }
             Ok(Change { value: response, events })
         })
@@ -8791,18 +8973,20 @@ impl Store {
         let current =
             super::projects::project_registration_tx(connection, &id)?.ok_or_else(|| {
                 Error::new(
-                    ErrorCode::StaleRevision,
+                    ErrorCode::NotAllowed,
                     "Adopted Task Project registration was removed",
                 )
+                .with_where(TASK_ADOPTION_PROJECT_DRIFT)
             })?;
         if current.revision != revision
             || current.checkout != checkout
             || current.repo_common_dir != common_dir
         {
             return Err(Error::new(
-                ErrorCode::StaleRevision,
+                ErrorCode::NotAllowed,
                 "Adopted Task Project registration changed before Workspace or runtime start",
-            ));
+            )
+            .with_where(TASK_ADOPTION_PROJECT_DRIFT));
         }
         Ok(())
     }
@@ -9013,6 +9197,20 @@ enum TaskManagerAuthority {
         epoch: i64,
         revision: i64,
     },
+    /// Delegated by a remote manager Grant; an Owner claim Gate still holds.
+    RemoteGrant {
+        identity_sha256: String,
+        revision: u64,
+    },
+}
+
+impl TaskManagerAuthority {
+    fn remote(fence: &super::tasks::RemoteFence) -> Self {
+        Self::RemoteGrant {
+            identity_sha256: fence.identity_sha256(),
+            revision: fence.grant_revision(),
+        }
+    }
 }
 
 fn manager_claim_needs_owner(
@@ -9101,6 +9299,9 @@ pub(super) fn require_task_manager_authority(
                 && current.revision == revision
                 && current.manager.as_ref() == Some(&manager)
                 && manager_workflow_on(conn)?.1.gate.claim == "auto"
+        }
+        TaskManagerAuthority::RemoteGrant { .. } => {
+            manager_workflow_on(conn)?.1.gate.claim == "auto"
         }
     };
     if !live {

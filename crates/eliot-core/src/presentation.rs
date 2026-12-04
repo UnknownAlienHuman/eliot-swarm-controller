@@ -299,6 +299,7 @@ pub fn count_words(count: impl Into<u64>, one: &str, many: &str) -> String {
 pub fn origin_words(origin: &str) -> &'static str {
     match origin {
         "provider" => "Model service",
+        "provider_policy" => "Model service policy",
         "environment" => "This computer",
         "harness" | "harness_contract_mismatch" => "Agent software",
         "swarm" => "Swarm",

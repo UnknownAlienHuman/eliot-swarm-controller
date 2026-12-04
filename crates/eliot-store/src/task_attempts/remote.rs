@@ -654,7 +654,7 @@ impl Store {
                 remote_scope_matches_attempt(scope,attempt) && attempt.status == AttemptStatus::Starting
             }) {
                 let transition = reduce_task_execution(&state,&TaskExecutionEvent::LaunchRefused {
-                    scope:scope.clone(),route_failure:false,auth_required:false,
+                    scope:scope.clone(),route_failure:false,auth_required:false,permanent:false,
                     native_work:NativeWorkEvidence::ConfirmedAbsent,stop_op_id:format!("remote-refuse-{}",scope.op_id),
                     auxiliary_exhausted:false,gate_superseded:None,
                 })?;

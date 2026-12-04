@@ -62,14 +62,13 @@ pub(super) enum InboxMsg {
     Selected(String, bool),
     /// Check or uncheck every item shown.
     SelectAll(bool),
-    /// Apply the recommended action to the selected items (after a
-    /// confirmation when one of them stops an Agent).
+    /// Review the exact choices the batch will submit.
     ApplyRecommended,
-    /// The stop confirmation's answer.
+    /// The batch preview's answer.
     BulkConfirmed(bool),
     /// Snooze the selected items.
     BulkSnooze,
-    BatchFinished(String, Box<MutationResult<OwnerBulkDecideResponse>>),
+    BatchFinished(String, bool, Box<MutationResult<OwnerBulkDecideResponse>>),
     ReadPending,
     ApproveSelectedTasks,
     /// A choice from an item's menu: its cursor and revision, a unit
@@ -93,6 +92,13 @@ struct DecisionBatch {
     read_after_reply: bool,
     read_after_connection: bool,
     task: Option<String>,
+}
+
+pub(super) struct BulkPreview {
+    decisions: Vec<OwnerDecideRequest>,
+    lines: Vec<String>,
+    title: &'static str,
+    destructive: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -134,6 +140,7 @@ impl BatchOutcome {
 fn decision_outcome(
     decision: &OwnerDecideRequest,
     reply: &MutationResult<OwnerBulkDecideResponse>,
+    readback: bool,
 ) -> BatchOutcome {
     let result = match reply {
         Ok(reply) => reply,
@@ -141,15 +148,16 @@ fn decision_outcome(
             use eliot_core::ErrorCode;
             // A transport or decoding failure cannot prove that the daemon
             // refused any individual item. Keep the original IDs for readback.
-            return if matches!(
-                error.code,
-                ErrorCode::FrameTooLarge
-                    | ErrorCode::IdConflict
-                    | ErrorCode::IdExpired
-                    | ErrorCode::Invalid
-                    | ErrorCode::NotAllowed
-                    | ErrorCode::SecretInPayload
-            ) {
+            return if !readback
+                && matches!(
+                    error.code,
+                    ErrorCode::FrameTooLarge
+                        | ErrorCode::IdConflict
+                        | ErrorCode::IdExpired
+                        | ErrorCode::Invalid
+                        | ErrorCode::NotAllowed
+                        | ErrorCode::SecretInPayload
+                ) {
                 BatchOutcome::refused(&error.user_message(), false)
             } else {
                 BatchOutcome::refused(
@@ -236,12 +244,10 @@ pub(super) struct InboxState {
     /// Several items are being selected, and which (cursor@revision).
     selecting: bool,
     selected: std::collections::BTreeSet<String>,
-    /// The Agents Apply recommended would stop, waiting for the owner's
-    /// confirmation.
-    pub(super) confirm: Option<Vec<String>>,
+    pub(super) confirm: Option<BulkPreview>,
     batches: BTreeMap<String, DecisionBatch>,
     pub(super) task_outcome: Option<(String, String)>,
-    /// "Applied N · skipped N · failed N" after a bulk pass.
+    /// Summary and individual receipts from the last bulk decision.
     bulk_result: Option<String>,
 }
 
@@ -471,6 +477,8 @@ impl DesktopApp {
                         inbox.items = read.items;
                         inbox.error = None;
                         inbox.loaded = true;
+                        let current: HashSet<_> = inbox.items.iter().map(selection_key).collect();
+                        inbox.selected.retain(|key| current.contains(key));
                         let shown: HashSet<String> =
                             inbox.items.iter().map(OwnerInboxItem::cursor).collect();
                         inbox.outcomes.retain(|key, _| shown.contains(key));
@@ -489,6 +497,19 @@ impl DesktopApp {
                 }
             }
             InboxMsg::Decide(item, choice, words) => {
+                if item.kind == OwnerInboxKind::TaskWait {
+                    self.begin_decisions(
+                        vec![OwnerDecideRequest {
+                            id: client::new_mutation_id(),
+                            item,
+                            choice,
+                            args: None,
+                        }],
+                        None,
+                        context,
+                    );
+                    return;
+                }
                 let key = format!("{}@{}:{choice}", cursor(&item), item.revision);
                 let at = cursor(&item);
                 if self.inbox.deciding.contains(&at) {
@@ -688,46 +709,19 @@ impl DesktopApp {
                     }
                 }
             }
-            InboxMsg::ApplyRecommended => {
-                if self.inbox.batches.values().any(|batch| batch.running) {
-                    return;
-                }
-                let stops: Vec<String> = self
-                    .inbox
-                    .items
-                    .iter()
-                    .filter(|item| self.inbox.selected.contains(&selection_key(item)))
-                    .filter(|item| {
-                        item.recommended
-                            .as_ref()
-                            .is_some_and(|action| action.choice.contains("stop"))
-                    })
-                    .map(|item| match subject_agent(&item.subject) {
-                        Some(agent) => self.agent_title(agent),
-                        None => item.subject.clone(),
-                    })
-                    .collect();
-                if stops.is_empty() {
-                    self.run_bulk(RECOMMENDED, context);
-                } else {
-                    self.inbox.confirm = Some(stops);
-                }
-            }
+            InboxMsg::ApplyRecommended => self.prepare_bulk(RECOMMENDED, context),
             InboxMsg::BulkConfirmed(apply) => {
-                self.inbox.confirm = None;
-                if apply {
-                    self.run_bulk(RECOMMENDED, context);
+                if let Some(preview) = self.inbox.confirm.take()
+                    && apply
+                {
+                    self.begin_decisions(preview.decisions, None, context);
                 }
             }
-            InboxMsg::BulkSnooze => {
-                if !self.inbox.batches.values().any(|batch| batch.running) {
-                    self.run_bulk(SNOOZE, context);
-                }
-            }
-            InboxMsg::ApproveSelectedTasks => self.run_bulk("approve", context),
+            InboxMsg::BulkSnooze => self.prepare_bulk(SNOOZE, context),
+            InboxMsg::ApproveSelectedTasks => self.prepare_bulk("approve", context),
             InboxMsg::ReadPending => self.read_pending_decisions(context),
-            InboxMsg::BatchFinished(id, result) => {
-                self.finish_decision_batch(&id, *result, context)
+            InboxMsg::BatchFinished(id, readback, result) => {
+                self.finish_decision_batch(&id, readback, *result, context)
             }
             InboxMsg::MenuPicked(key) => {
                 let Some((item_key, choice)) = key.split_once('\u{1f}') else {
@@ -824,7 +818,7 @@ impl DesktopApp {
         task: Option<String>,
         context: &ComponentContext<Self>,
     ) {
-        if decisions.is_empty() {
+        if decisions.is_empty() || self.data_dir.is_err() {
             return;
         }
         let request = OwnerBulkDecideRequest {
@@ -882,7 +876,11 @@ impl DesktopApp {
         request.readback = readback;
         let _task = context.spawn_background(move |_| {
             let result = client::block_on(client::owner_decide_bulk(&data_dir, &request));
-            Message::Inbox(InboxMsg::BatchFinished(request.id, Box::new(result)))
+            Message::Inbox(InboxMsg::BatchFinished(
+                request.id,
+                readback,
+                Box::new(result),
+            ))
         });
     }
 
@@ -919,6 +917,7 @@ impl DesktopApp {
     fn finish_decision_batch(
         &mut self,
         id: &str,
+        readback: bool,
         result: MutationResult<OwnerBulkDecideResponse>,
         context: &ComponentContext<Self>,
     ) {
@@ -931,21 +930,29 @@ impl DesktopApp {
         let mut lines = Vec::new();
         for decision in &batch.request.decisions {
             if batch.waiting(decision) {
-                let outcome = decision_outcome(decision, &result);
-                let at = cursor(&decision.item);
-                if !outcome.pending {
-                    self.inbox
-                        .selected
-                        .remove(&format!("{at}@{}", decision.item.revision));
+                let outcome = decision_outcome(decision, &result, readback);
+                // Failure to read cannot undo a confirmed admission.
+                if outcome.status != DecisionStatus::Unknown
+                    || batch
+                        .outcomes
+                        .get(&decision.id)
+                        .is_none_or(|previous| previous.status != DecisionStatus::Accepted)
+                {
+                    let at = cursor(&decision.item);
+                    if !outcome.pending {
+                        self.inbox
+                            .selected
+                            .remove(&format!("{at}@{}", decision.item.revision));
+                    }
+                    self.inbox.outcomes.insert(
+                        at,
+                        Outcome {
+                            text: outcome.text.clone(),
+                            error: outcome.status != DecisionStatus::Accepted,
+                        },
+                    );
+                    batch.outcomes.insert(decision.id.clone(), outcome);
                 }
-                self.inbox.outcomes.insert(
-                    at,
-                    Outcome {
-                        text: outcome.text.clone(),
-                        error: outcome.status != DecisionStatus::Accepted,
-                    },
-                );
-                batch.outcomes.insert(decision.id.clone(), outcome);
             }
             let outcome = &batch.outcomes[&decision.id];
             match outcome.status {
@@ -961,63 +968,89 @@ impl DesktopApp {
             });
         }
         let summary = format!("Accepted {accepted} · Refused {refused} · Unknown {unknown}");
-        batch.read_after_connection = result.is_err() && unknown > 0;
+        let pending = batch.outcomes.values().any(|outcome| outcome.pending);
+        batch.read_after_connection = pending && (!readback || result.is_err());
         if let Some(task) = &batch.task {
             self.inbox.task_outcome = Some((task.clone(), lines.join("\n")));
         } else {
             self.inbox.bulk_result = Some(format!("{summary}\n{}", lines.join("\n")));
         }
-        if batch.outcomes.values().all(|outcome| !outcome.pending) {
+        if !pending {
             self.inbox.batches.remove(id);
         } else if read_after_reply {
             self.send_decision_batch(id, true, context);
         }
-        self.read_inbox(context);
-        self.read_inbox_counts(context);
-        if self.main == Main::Task {
-            self.read_task_detail(context);
+        if !readback || result.is_ok() {
+            self.read_inbox(context);
+            self.read_inbox_counts(context);
+            if self.main == Main::Task {
+                self.read_task_detail(context);
+            }
         }
     }
 
-    fn run_bulk(&mut self, choice: &str, context: &ComponentContext<Self>) {
-        let jobs = self
-            .inbox
-            .items
-            .iter()
-            .filter(|item| self.inbox.selected.contains(&selection_key(item)))
-            .filter_map(|item| {
-                let choice = match choice {
-                    SNOOZE if !item.has_unknown_outcome() => SNOOZE,
-                    RECOMMENDED
-                        if item.recommended.as_ref().is_some_and(|action| {
-                            action.confirmation.is_none()
-                                && !matches!(
-                                    action.choice.as_str(),
-                                    "answer" | "sign_in" | "abandon_reservation"
-                                )
-                        }) =>
-                    {
-                        RECOMMENDED
-                    }
-                    "approve" => task_approval(item)?.choice.as_str(),
-                    _ => return None,
-                };
-                let reference = OwnerInboxItemRef {
-                    kind: item.kind,
-                    subject: item.subject.clone(),
-                    revision: item.revision.clone(),
-                };
-                (!self.inbox.deciding.contains(&item.cursor())
-                    && !self.decision_waiting(&reference, choice))
-                .then(|| OwnerDecideRequest {
-                    id: client::new_mutation_id(),
-                    item: reference,
-                    choice: choice.to_owned(),
-                    args: None,
-                })
-            })
-            .collect::<Vec<_>>();
-        self.begin_decisions(jobs, None, context);
+    fn prepare_bulk(&mut self, choice: &str, context: &ComponentContext<Self>) {
+        let inbox = &self.inbox;
+        if inbox.error.is_some() || inbox.batches.values().any(|batch| batch.running) {
+            return;
+        }
+        let mut preview = BulkPreview {
+            decisions: Vec::new(),
+            lines: Vec::new(),
+            title: if choice == "approve" {
+                "Approve selected Tasks"
+            } else {
+                "Apply recommended"
+            },
+            destructive: false,
+        };
+        for item in inbox.items.iter().filter(|item| {
+            inbox.filter.is_none_or(|kind| item.kind == kind)
+                && inbox.selected.contains(&selection_key(item))
+                && !inbox.deciding.contains(&item.cursor())
+        }) {
+            let action = match choice {
+                SNOOZE if !item.has_unknown_outcome() => Some(SNOOZE),
+                RECOMMENDED => item.recommended.as_ref().and_then(|action| {
+                    (action.confirmation.is_none()
+                        && !matches!(
+                            action.choice.as_str(),
+                            "answer" | "sign_in" | "abandon_reservation"
+                        ))
+                    .then_some(action.choice.as_str())
+                }),
+                "approve" => task_approval(item).map(|action| action.choice.as_str()),
+                _ => None,
+            };
+            let Some(action) = action else { continue };
+            let reference = OwnerInboxItemRef {
+                kind: item.kind,
+                subject: item.subject.clone(),
+                revision: item.revision.clone(),
+            };
+            if self.decision_waiting(&reference, action) {
+                continue;
+            }
+            let name = subject_agent(&item.subject)
+                .map_or_else(|| item.subject.clone(), |agent| self.agent_title(agent));
+            preview
+                .lines
+                .push(format!("{} · {name}", choice_words(action)));
+            preview.destructive |= action.contains("stop") || action.contains("delete");
+            preview.decisions.push(OwnerDecideRequest {
+                id: client::new_mutation_id(),
+                item: reference,
+                choice: action.to_owned(),
+                args: None,
+            });
+        }
+        if preview.decisions.is_empty() {
+            self.set_status("No selected items allow this action.".to_owned());
+        } else if choice == SNOOZE {
+            self.begin_decisions(preview.decisions, None, context);
+        } else {
+            self.inbox.confirm = Some(preview);
+        }
     }
 
     /// The Inbox page (`Inbox.dc.html`): the title and Select, the group
@@ -1201,7 +1234,7 @@ impl DesktopApp {
             .filter(|item| inbox.selected.contains(&selection_key(item)))
             .count();
         let all = selected > 0 && selected == shown.len();
-        let busy = inbox.batches.values().any(|batch| batch.running);
+        let busy = inbox.error.is_some() || inbox.batches.values().any(|batch| batch.running);
         let approve = selected > 0
             && shown
                 .iter()
@@ -1282,50 +1315,50 @@ impl DesktopApp {
             .into()
     }
 
-    /// The confirmation before Apply recommended stops Agents: which ones.
+    /// The preview and submit button share the same frozen batch.
     pub(super) fn inbox_confirmation(
         &self,
         context: &mut ViewContext<Self>,
     ) -> Option<ContentDialog> {
-        let Some(names) = &self.inbox.confirm else {
-            return None;
-        };
-        let lines: Vec<KeyedView> = names
+        let preview = self.inbox.confirm.as_ref()?;
+        let lines: Vec<KeyedView> = preview
+            .lines
             .iter()
             .enumerate()
-            .map(|(index, name)| {
+            .map(|(index, line)| {
                 KeyedView::new(
                     index,
-                    controls::body(format!("• {name}")).text_wrapping(TextWrapping::Wrap),
+                    controls::body(line).text_wrapping(TextWrapping::Wrap),
                 )
             })
             .collect();
+        let apply = if preview.destructive {
+            controls::destructive()
+        } else {
+            controls::filled()
+        };
         Some(super::dialog_ui::surface(
             context,
             self.dialog.epoch,
-            "Stop these Agents?".to_owned(),
+            preview.title.to_owned(),
             StackPanel::new()
-                .spacing(tokens::spacing::SM)
-                .children((
-                    controls::body(
-                        "The recommended action stops them. Their worktrees, branches and records stay.",
-                    )
-                    .text_wrapping(TextWrapping::Wrap),
-                    StackPanel::new()
-                        .spacing(tokens::spacing::XS)
-                        .keyed_children(lines),
-                )).into(),
+                .spacing(tokens::spacing::XS)
+                .keyed_children(lines)
+                .into(),
             super::dialog_ui::actions(
                 controls::text_button()
                     .element_ref(&self.dialog.close)
                     .automation_name("Cancel")
                     .on_click(context.message(Message::Inbox(InboxMsg::BulkConfirmed(false))))
-                    .content(controls::label("Cancel")).into(),
-                View::from(controls::destructive()
-                    .element_ref(&self.dialog.primary)
-                    .automation_name("Apply recommended and stop")
-                    .on_click(context.message(Message::Inbox(InboxMsg::BulkConfirmed(true))))
-                    .content(controls::label("Apply recommended"))),
+                    .content(controls::label("Cancel"))
+                    .into(),
+                View::from(
+                    apply
+                        .element_ref(&self.dialog.primary)
+                        .automation_name("Apply reviewed decisions")
+                        .on_click(context.message(Message::Inbox(InboxMsg::BulkConfirmed(true))))
+                        .content(controls::label("Apply")),
+                ),
             ),
             tokens::layout::DIALOG_WIDTH,
         ))

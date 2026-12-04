@@ -3,10 +3,9 @@
 use super::runtime::decode_runtime_json;
 use super::*;
 use crate::tasks::{
-    TASK_GATE_DECIDE, TaskAdmission, TaskAdmissionOutcome, admission_response,
-    dependency_task_gate_on, open_task_gate_on, require_open_task_gate,
-    set_executor_replacement_authority_tx, set_task_gate_wait_tx, stale_task_gate, task_gate_event,
-    task_gate_policy_revision,
+    TASK_GATE_DECIDE, TaskAdmissionOutcome, admission_response, dependency_task_gate_on,
+    open_task_gate_on, require_open_task_gate, set_executor_replacement_authority_tx,
+    set_task_gate_wait_tx, stale_task_gate, task_gate_event, task_gate_policy_revision,
 };
 use eliot_core::api::{
     HarnessCapabilities, RouteDefinition, TaskGateDecisionRequest, TaskGateGetRequest,
@@ -42,7 +41,10 @@ impl Store {
                 "Gate decisions require Owner authority",
             ));
         }
-        let admission = TaskAdmission::prepare(
+        // A remote manager decides review, analysis and dependency Gates.
+        // Claim binds an Owner route; merge publishes main; cleanup deletes.
+        let remote = self.remote_fence().is_some();
+        let admission = self.task_admission(
             principal,
             &request.id,
             TASK_GATE_DECIDE,
@@ -60,14 +62,22 @@ impl Store {
         self.task_write(|tx| {
             admission.commit_with(tx, |tx, _| {
                 let mut events = Vec::new();
-                let cleanup = Self::decide_cleanup_task_gate_tx(tx, request, now)?;
+                let cleanup = !remote && Self::decide_cleanup_task_gate_tx(tx, request, now)?;
                 if !cleanup
                     && !decide_verdict_gate_tx(tx, request, now, &mut events)?
                     && !decide_dependency_gate_tx(tx, request, now)?
-                    && !Self::decide_claim_task_gate_tx(tx, request, now, &mut events)?
-                    && !Self::decide_merge_task_gate_tx(tx, request, now)?
+                    && (remote
+                        || !Self::decide_claim_task_gate_tx(tx, request, now, &mut events)?
+                            && !Self::decide_merge_task_gate_tx(tx, request, now)?)
                 {
-                    return Err(stale_task_gate());
+                    return Err(if remote {
+                        Error::new(
+                            ErrorCode::NotAllowed,
+                            "A remote manager decides only current review, analysis and dependency Gates",
+                        )
+                    } else {
+                        stale_task_gate()
+                    });
                 }
                 let response = gate_decision_response(tx, request)?;
                 Ok(TaskAdmissionOutcome {
@@ -168,8 +178,23 @@ struct ReplacementProposal {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", tag = "kind")]
 enum ReplacementReason {
-    Provider { hold_scope: String },
-    Analysis { verdict_id: String },
+    Provider {
+        hold_scope: String,
+    },
+    Analysis {
+        verdict_id: String,
+    },
+    /// One hop after the exact recorded executor cyber-policy refusal.
+    CyberPolicy {
+        refusal_seq: i64,
+    },
+}
+
+impl ReplacementReason {
+    /// Provider refusals continue on the refused route's owner-allowed fallback list.
+    fn uses_fallback(&self) -> bool {
+        matches!(self, Self::Provider { .. } | Self::CyberPolicy { .. })
+    }
 }
 
 struct PriorExecutor {
@@ -514,11 +539,11 @@ fn selected_routes_for_task_on(
             .into_iter()
             .collect());
     };
-    let ReplacementReason::Provider { .. } = &proposal.reason else {
+    if !proposal.reason.uses_fallback() {
         return Ok(selected_executor_route_on(conn, project)?
             .into_iter()
             .collect());
-    };
+    }
     let retained = match read_executor_gate_on(conn, task)?.and_then(|gate| gate.replacement) {
         Some(gate) => Some(gate),
         None => pending_replacement_on(conn, task)?,
@@ -632,6 +657,15 @@ fn proposed_replacement_on(conn: &Connection, task: &str) -> Result<Option<Repla
             let Some((prior_attempt_id, route)) = prior else {
                 return Ok(None);
             };
+            if let Some(refusal) = super::super::tasks::task_cyber_policy_wait_on(conn, task)? {
+                let hop = !refusal.r#final && refusal.attempt_id == prior_attempt_id;
+                return Ok(hop.then_some(ReplacementProposal {
+                    prior_attempt_id,
+                    reason: ReplacementReason::CyberPolicy {
+                        refusal_seq: refusal.seq,
+                    },
+                }));
+            }
             let Some((hold_scope, _)) =
                 provider_holds::task_route_hold_on(conn, &decode_runtime_json(&route)?, None)?
             else {
@@ -800,6 +834,14 @@ fn replacement_basis_on(
             provider_holds::task_route_hold_on(conn, &prior.route, None)?
                 .is_some_and(|(scope, _)| &scope == hold_scope)
         }
+        ReplacementReason::CyberPolicy { refusal_seq } => {
+            super::super::tasks::latest_task_cyber_policy_refusal_on(conn, &task.task_id)?
+                .is_some_and(|refusal| {
+                    refusal.seq == *refusal_seq
+                        && !refusal.r#final
+                        && refusal.attempt_id == proposal.prior_attempt_id
+                })
+        }
         ReplacementReason::Analysis { verdict_id } => db!(conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM task_analysis_subjects WHERE task_id=?1 AND rev=?2
                AND gen=(SELECT gen FROM task_attempts WHERE task_id=?1 AND attempt_id=?3)
@@ -958,10 +1000,8 @@ fn decide_replacement_gate_tx(
     let TaskGateSubject::ReplaceExecutor { route_binding, .. } = &gate.view.subject else {
         return Err(missing_route());
     };
-    let provider_wait = matches!(
-        replacement.proposal.reason,
-        ReplacementReason::Provider { .. }
-    ) && task.held_reason.as_deref() == Some("provider");
+    let provider_wait = replacement.proposal.reason.uses_fallback()
+        && task.held_reason.as_deref() == Some("provider");
     if task.status != TaskStatus::Held
         || (task.held_reason.as_deref() != Some(REPLACE_WAIT) && !provider_wait)
         || workflow.gate.replace_executor != "owner"
@@ -987,7 +1027,9 @@ fn decide_replacement_gate_tx(
         let mut state = load_task_execution_state_on(tx, &task.task_id)?;
         state.held_reason = Some(
             match replacement.proposal.reason {
-                ReplacementReason::Provider { .. } => "provider",
+                ReplacementReason::Provider { .. } | ReplacementReason::CyberPolicy { .. } => {
+                    "provider"
+                }
                 ReplacementReason::Analysis { .. } => "analysis",
             }
             .to_owned(),
@@ -1026,6 +1068,13 @@ fn authorize_replacement_tx(
             ));
         }
         return super::analysis::apply_replacement_proposal_tx(tx, &task.task_id, verdict_id, now);
+    }
+    if matches!(
+        replacement.proposal.reason,
+        ReplacementReason::CyberPolicy { .. }
+    ) {
+        // The refusal names no Hold; once authorized, nothing remains to wait on.
+        super::super::tasks::set_provider_wait_tx(tx, &task.task_id, None)?;
     }
     let mut state = load_task_execution_state_on(tx, &task.task_id)?;
     state.status = TaskStatus::Ready;
@@ -1103,7 +1152,7 @@ impl Store {
         };
         if read_executor_gate_on(&self.connection, task)?.is_none()
             && (prior_executor_on(&self.connection, task, &proposal.prior_attempt_id)?.is_none()
-                || (!matches!(proposal.reason, ReplacementReason::Provider { .. })
+                || (!proposal.reason.uses_fallback()
                     && selected_executor_route_on(&self.connection, &summary.project_id)?
                         .is_none()))
         {
@@ -1173,7 +1222,7 @@ impl Store {
             let (Some(route), Some(qualification)) =
                 (&input.route_binding, &input.qualification_binding)
             else {
-                if !matches!(proposal.reason, ReplacementReason::Provider { .. }) {
+                if !proposal.reason.uses_fallback() {
                     super::super::tasks::sync_task_wait_tx(
                         tx,
                         &task.task_id,
@@ -1185,7 +1234,7 @@ impl Store {
             };
             let Some((basis, quarantined)) = replacement_basis_on(tx, &task, &proposal, route)?
             else {
-                if !matches!(proposal.reason, ReplacementReason::Provider { .. }) {
+                if !proposal.reason.uses_fallback() {
                     super::super::tasks::sync_task_wait_tx(
                         tx,
                         &task.task_id,
@@ -1198,7 +1247,7 @@ impl Store {
             if !qualified_binding_matches(tx, route, qualification)?
                 || provider_holds::task_route_hold_on(tx, route, None)?.is_some()
             {
-                if !matches!(proposal.reason, ReplacementReason::Provider { .. }) {
+                if !proposal.reason.uses_fallback() {
                     super::super::tasks::sync_task_wait_tx(
                         tx,
                         &task.task_id,
@@ -1210,6 +1259,7 @@ impl Store {
             }
             let reason = match &proposal.reason {
                 ReplacementReason::Provider { .. } => "route_unavailable",
+                ReplacementReason::CyberPolicy { .. } => "cyber_policy",
                 ReplacementReason::Analysis { .. } => "analysis_verdict",
             };
             let mut view = open_task_gate_on(
@@ -1337,7 +1387,7 @@ fn route_basis_on(
     proposal: Option<&ReplacementProposal>,
 ) -> Result<Option<String>> {
     let (selected, provider_sources) = match proposal {
-        Some(proposal) if matches!(proposal.reason, ReplacementReason::Provider { .. }) => {
+        Some(proposal) if proposal.reason.uses_fallback() => {
             let fallback =
                 provider_fallback_routes_on(conn, project, &proposal.prior_attempt_id, "executor")?;
             let selected = fallback
