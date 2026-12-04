@@ -444,9 +444,9 @@ pub use task_attempts::{
     RemoteProviderStateClass, TaskAnalysisAdmission, TaskAnalysisRoute, TaskClaimBlockerTransition,
     TaskClaimCandidate, TaskClaimInput, TaskClaimOutcome, TaskCorrectionReadback,
     TaskDetectorSteer, TaskDispatchState, TaskInfraProbe, TaskIntegrationRework, TaskIntentKind,
-    TaskIntentWork, TaskRemoteImportBinding, TaskRemoteRuntime, TaskRuntimeIntent, TaskStopProof,
-    TaskTerminalReadback, TaskTurnAdmission, TaskTurnCapture, TaskWip, TaskWorkspaceCustody,
-    TaskWorkspaceCustodyRow, TaskWorkspaceHandoff,
+    TaskIntentWork, TaskRemoteImportBinding, TaskRemoteRuntime, TaskRuntimeIntent,
+    TaskStopCallback, TaskStopDecision, TaskStopProof, TaskTerminalReadback, TaskTurnAdmission,
+    TaskTurnCapture, TaskWip, TaskWorkspaceCustody, TaskWorkspaceCustodyRow, TaskWorkspaceHandoff,
 };
 pub use task_integration::{
     IntegrationOutcome, IntegrationPhase, IntegrationRebuildInput, TaskCleanupEffect,

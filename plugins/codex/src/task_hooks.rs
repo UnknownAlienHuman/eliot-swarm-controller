@@ -229,7 +229,13 @@ impl TaskHooks {
             .collect();
         self.observations.clear();
         self.compacted = false;
-        json!({"events": results, "incomplete": std::mem::take(&mut self.incomplete)})
+        // App-server lifecycle notifications carry a handler ID. The native
+        // command continues without asking Store for a per-invocation decision.
+        json!({
+            "events": results,
+            "stop_decision": "unqualified_invocation_identity",
+            "incomplete": std::mem::take(&mut self.incomplete)
+        })
     }
 }
 
