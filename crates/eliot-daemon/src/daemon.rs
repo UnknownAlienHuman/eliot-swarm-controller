@@ -955,12 +955,8 @@ async fn spawn_workers(
             .router
             .recover_restart_agents(capacity.on_restart)
             .await;
-        capacity
-            .store
-            .lock()
-            .await
-            .set_startup_resume_selecting(false);
         capacity.router.finish_update_boot(boot.is_ok());
+        let retry_resume = boot.is_err();
         if let Err(error) = boot {
             logging::record(
                 &capacity.policy,
@@ -973,8 +969,8 @@ async fn spawn_workers(
             );
         }
         restart_ready.send_replace(true);
-        if capacity_retained > 0 {
-            restart_capacity::recheck(capacity).await;
+        if capacity_retained > 0 || retry_resume {
+            restart_capacity::recheck(capacity, retry_resume).await;
         }
     });
     let operations_router = router.clone();

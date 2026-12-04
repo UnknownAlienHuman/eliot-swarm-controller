@@ -1485,6 +1485,7 @@ impl Router {
             return Ok(());
         }
         let mut after = None;
+        let mut retry_error = None;
         loop {
             let candidates = {
                 let store = self.inner.store.lock().await;
@@ -1505,18 +1506,45 @@ impl Router {
                 self.note_update_boot_request(&candidate.agent, candidate.generation)
                     .await;
                 match self.prepare_restart_resume(&candidate).await {
-                    Some(admission)
+                    Ok(admission)
                         if admission.is_new && command_needs_worker(&admission.command) =>
                     {
                         let target = Some((candidate.agent, candidate.generation));
                         self.queue_boot_resume(&mut workers, &admission, target)
                             .await?;
                     }
-                    Some(_) | None => {
+                    Ok(_) => {
                         self.note_update_boot_not_dispatched(
                             &candidate.agent,
                             candidate.generation,
                         );
+                    }
+                    Err(error) => {
+                        self.note_update_boot_not_dispatched(
+                            &candidate.agent,
+                            candidate.generation,
+                        );
+                        if matches!(
+                            error.code,
+                            ErrorCode::Busy
+                                | ErrorCode::Capacity
+                                | ErrorCode::CapacityUnavailable
+                                | ErrorCode::DaemonUpdateInProgress
+                                | ErrorCode::Internal
+                                | ErrorCode::PlatformIo
+                                | ErrorCode::Timeout
+                                | ErrorCode::Unavailable
+                                | ErrorCode::Unknown
+                        ) {
+                            retry_error.get_or_insert(error);
+                        } else {
+                            self.report_restart_resume_blocked(
+                                &candidate.agent,
+                                candidate.generation,
+                                error,
+                            )
+                            .await;
+                        }
                     }
                 }
             }
@@ -1524,7 +1552,7 @@ impl Router {
             tokio::task::yield_now().await;
         }
         self.signal_progress();
-        Ok(())
+        retry_error.map_or(Ok(()), Err)
     }
 
     async fn queue_boot_resume(
@@ -1614,41 +1642,24 @@ impl Router {
     async fn prepare_restart_resume(
         &self,
         candidate: &RestartResumeCandidate,
-    ) -> Option<Admission> {
+    ) -> Result<Admission> {
         if candidate.interrupted && candidate.undelivered_send_text.is_some() {
-            self.report_restart_resume_blocked(
-                &candidate.agent,
-                candidate.generation,
-                Error::new(
-                    ErrorCode::BadState,
-                    "restart has both an interrupted turn and an undelivered launch input",
-                ),
-            )
-            .await;
-            return None;
+            return Err(Error::new(
+                ErrorCode::BadState,
+                "restart has both an interrupted turn and an undelivered launch input",
+            ));
         }
         let id = ulid::Ulid::generate().to_string();
         let args = if candidate.interrupted {
-            match self
+            let text = self
                 .continuation_brief(
                     &candidate.agent,
                     candidate.generation,
                     candidate.turn_id.as_deref(),
                     &id,
                 )
-                .await
-            {
-                Ok(text) => json!({"text": text}),
-                Err(error) => {
-                    self.report_restart_resume_blocked(
-                        &candidate.agent,
-                        candidate.generation,
-                        error,
-                    )
-                    .await;
-                    return None;
-                }
-            }
+                .await?;
+            json!({"text": text})
         } else if let Some(text) = candidate.undelivered_send_text.as_deref() {
             json!({"text": text})
         } else {
@@ -1666,49 +1677,21 @@ impl Router {
             probe: false,
             trusted_review_labels: None,
         };
-        let prepared = match self.prepare_submission(request, &Principal::Owner).await {
-            Ok(prepared) => prepared,
-            Err(error) => {
-                self.report_restart_resume_blocked(&candidate.agent, candidate.generation, error)
-                    .await;
-                return None;
-            }
-        };
+        let prepared = self.prepare_submission(request, &Principal::Owner).await?;
         let PreparedSubmission { request, workspace } = prepared;
         if workspace.is_some() {
-            let error = Error::new(
+            return Err(Error::new(
                 ErrorCode::Unsupported,
                 "automatic restart Resume cannot prepare a workspace",
-            );
-            self.report_restart_resume_blocked(&candidate.agent, candidate.generation, error)
-                .await;
-            return None;
+            ));
         }
-        let result = {
-            let mut store = self.inner.store.lock().await;
-            match self.check_command_admission_mode("resume") {
-                Err(error) => Err(error),
-                Ok(()) => {
-                    match store.submit_restart_resume(request, candidate.interrupted, now_ms()) {
-                        Ok(admission) => {
-                            if !admission.events.is_empty() {
-                                self.publish_locked(&admission.events);
-                            }
-                            Ok(admission)
-                        }
-                        Err(error) => Err(error),
-                    }
-                }
-            }
-        };
-        match result {
-            Ok(admission) => Some(admission),
-            Err(error) => {
-                self.report_restart_resume_blocked(&candidate.agent, candidate.generation, error)
-                    .await;
-                None
-            }
+        let mut store = self.inner.store.lock().await;
+        self.check_command_admission_mode("resume")?;
+        let admission = store.submit_restart_resume(request, candidate.interrupted, now_ms())?;
+        if !admission.events.is_empty() {
+            self.publish_locked(&admission.events);
         }
+        Ok(admission)
     }
 
     async fn report_restart_resume_blocked(&self, agent: &str, generation: i64, error: Error) {
@@ -1718,7 +1701,7 @@ impl Router {
         let generation_field = generation.to_string();
         let fields = [("agent", agent), ("generation", generation_field.as_str())];
         let message = format!(
-            "Automatic resume for {} generation {} was blocked ({}). {}. When resolved, run swarm resume {}.",
+            "Automatic resume for {} generation {} was blocked ({}). {}. Run swarm why {} to inspect the generation.",
             agent,
             generation,
             eliot_core::bound_chars(error.code.as_str(), 128),

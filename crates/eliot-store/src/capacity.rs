@@ -71,13 +71,28 @@ const RESTART_INTERRUPTED_WORK: &str = "restart.kind = 'agent.lost'
          OR gap_turn.seq IS NOT NULL
          OR COALESCE(json_extract(restart.data, '$.previous_state') IN ('busy', 'waiting'), 0))";
 // `owned_exit_before_restart` is emitted only after Store proves the prior
-// generation was idle with no active/unknown turn, pending request, or open
-// command. That clean idle session is itself a continuation candidate.
+// generation was idle. Older live-loss events sometimes omitted previous_state.
+// Recover those only from retained idle state and the exact native binding,
+// with the same unresolved-work checks as losses carrying previous_state.
 const RESTART_CLEAN_IDLE_SESSION: &str = "(
     (restart.kind = 'agent.stopped'
         AND json_extract(restart.data, '$.reason') = 'owned_exit_before_restart')
     OR (restart.kind = 'agent.lost'
-        AND json_extract(restart.data, '$.previous_state') = 'idle'
+        AND (json_extract(restart.data, '$.previous_state') = 'idle'
+             OR (json_type(restart.data, '$.previous_state') IS NULL
+                 AND (SELECT json_extract(prior.subject, '$.state')
+                      FROM events prior INDEXED BY events_agent
+                      WHERE prior.agent = a.id AND prior.generation = a.generation
+                        AND prior.seq < restart.seq
+                        AND prior.seq > (SELECT pruned_through FROM rule_history_coverage WHERE singleton = 1)
+                        AND json_type(prior.subject, '$.state') IS 'text'
+                      ORDER BY prior.seq DESC LIMIT 1) = 'idle'
+                 AND EXISTS (SELECT 1 FROM events ready INDEXED BY events_agent
+                             WHERE ready.agent = a.id AND ready.generation = a.generation
+                               AND ready.seq < restart.seq AND ready.kind = 'session.ready'
+                               AND ready.source = 'stream'
+                               AND json_extract(ready.data, '$.native_scope') = a.native_scope
+                               AND json_extract(ready.data, '$.native_ref') = a.native_ref)))
         AND json_type(restart.data, '$.turn_id') IS NULL AND gap_turn.seq IS NULL)
 )";
 const RESTART_UNDELIVERED_INPUT: &str = "json_extract(restart.data, '$.undelivered_input') IS 1";
@@ -110,7 +125,7 @@ fn restart_resume_base_eligibility() -> String {
     AND NOT EXISTS (SELECT 1 FROM agent_successors handed WHERE handed.agent = a.id)
     AND json_extract(a.profile_snapshot, '$._provider_probe') IS NOT 1
     AND json_type(a.profile_snapshot, '$._harness_check') IS NULL
-    AND a.state IN ('lost', 'stopped')
+    AND a.state IN ('lost', 'stopped') AND a.active_turn IS NULL
     AND NOT EXISTS (SELECT 1 FROM broken_native_sessions b
                     WHERE b.agent = a.id AND b.generation = a.generation)
     AND (({interrupted_work}) OR ({clean_idle_session}) OR ({undelivered_input}))
@@ -118,7 +133,7 @@ fn restart_resume_base_eligibility() -> String {
     AND a.harness IN (SELECT value FROM json_each(?3))
     AND TRIM(COALESCE(a.native_scope, '')) <> ''
     AND TRIM(COALESCE(a.native_ref, '')) <> ''
-    AND EXISTS (
+    AND (EXISTS (
         SELECT 1 FROM events custody_event INDEXED BY events_generation_custody
         WHERE custody_event.agent = a.id
           AND custody_event.generation = a.generation
@@ -127,6 +142,16 @@ fn restart_resume_base_eligibility() -> String {
               'restart_custody_closed', 'owned_control_exit', 'owned_exit_os_closed'
           )
           AND json_extract(custody_event.data, '$.orphan_possible') = 0
+    ) OR (
+        {windows_owned_exit} AND ({clean_idle_session})
+        AND EXISTS (SELECT 1 FROM owned_exits owned
+                    WHERE owned.agent = a.id AND owned.generation = a.generation)
+        AND NOT EXISTS (
+            SELECT 1 FROM events released INDEXED BY events_generation_custody
+            WHERE released.agent = a.id AND released.generation = a.generation
+              AND released.kind = 'capacity.released'
+        )
+    )
     )
     AND NOT EXISTS (
         SELECT 1 FROM commands c
@@ -136,9 +161,7 @@ fn restart_resume_base_eligibility() -> String {
                    AND NOT EXISTS (SELECT 1 FROM restart_deferred_sends d WHERE d.command_id=c.id))
                OR (c.verb = 'stop' AND c.principal = 'owner' AND c.state = 'applied')
                OR (c.verb = 'stop' AND c.state = 'cancelled'
-                   AND json_extract(c.outcome, '$.reason') = 'generation_lost')
-               OR (c.verb = 'resume' AND c.state IN ('rejected', 'failed')
-                   AND EXISTS (SELECT 1 FROM restart_resume_intents r WHERE r.command_id = c.id)))
+                   AND json_extract(c.outcome, '$.reason') = 'generation_lost'))
     )
     AND NOT EXISTS (
         SELECT 1 FROM events stopped
@@ -163,6 +186,10 @@ fn restart_resume_base_eligibility() -> String {
         interrupted_work = RESTART_INTERRUPTED_WORK,
         clean_idle_session = RESTART_CLEAN_IDLE_SESSION,
         undelivered_input = RESTART_UNDELIVERED_INPUT,
+        // Legacy Windows owned Jobs provide exact exit independently of whether
+        // a capacity release event was emitted. Admission still checks OS/source
+        // closure and the recorded family. Honor any explicit degraded release.
+        windows_owned_exit = cfg!(windows),
     )
 }
 
@@ -204,12 +231,10 @@ fn restart_resume_eligibility() -> String {
 pub(super) struct StartupRecovery {
     pub through: i64,
     resume: bool,
-    selecting: bool,
 }
 
-/// The startup pass gets first choice only for an exact retained generation
-/// it can still resume. Live losses and generations with a recorded startup
-/// refusal go through the normal handoff rules.
+/// An exact retained generation that can still Resume keeps priority even
+/// between passes. A failed scan or preparation does not establish session loss.
 pub(super) fn startup_resume_pending(
     connection: &Connection,
     agent: i64,
@@ -219,14 +244,11 @@ pub(super) fn startup_resume_pending(
     let Some(startup) = startup else {
         return Ok(false);
     };
-    if startup.resume && !startup.selecting {
-        return Ok(false);
-    }
     let eligibility = restart_resume_eligibility();
     let query = format!(
         "SELECT EXISTS(SELECT 1 FROM agents a {RESTART_RESUME_EVENT}
          WHERE a.id = ?1 AND a.generation = ?2 AND restart.seq <= ?5
-           AND (NOT ?4 OR ({eligibility} AND {STARTUP_RESUME_UNDECIDED}
+           AND (NOT ?4 OR ({eligibility}
                AND (json_type(restart.data, '$.undelivered_send_id') IS NULL
                     OR ({RESTART_LINKED_LAUNCH_INPUT_VALID})))))"
     );
@@ -456,15 +478,8 @@ impl Store {
         self.startup_recovery = Some(StartupRecovery {
             through: self.high_water()?,
             resume,
-            selecting: resume,
         });
         Ok(())
-    }
-
-    pub fn set_startup_resume_selecting(&mut self, selecting: bool) {
-        if let Some(startup) = &mut self.startup_recovery {
-            startup.selecting = selecting;
-        }
     }
 
     /// Reopen only a fully drained, previously idle native session. This

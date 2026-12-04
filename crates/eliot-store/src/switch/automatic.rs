@@ -1403,7 +1403,7 @@ impl Store {
             else {
                 return Ok(Vec::new());
             };
-            let (waiting_turn, resume_blocker) = match candidate.reason {
+            let (waiting_turn, mut resume_blocker) = match candidate.reason {
                 HandoffReason::SessionLost | HandoffReason::SessionBroken => {
                     let broken = super::super::native_session_failure::is_broken(
                         &tx,
@@ -1432,26 +1432,43 @@ impl Store {
                     };
                     (
                         handoff::last_unfinished_turn(&tx, source, agent.generation)?,
-                        owed.resume_blocker,
+                        owed.resume_blocker.map(str::to_owned),
                     )
                 }
                 _ => (None, None),
             };
-            if fallback_empty && let Some(resume_blocker) = resume_blocker {
+            if fallback_empty && let Some(reason) = resume_blocker.as_mut() {
                 let blocker = format!("handoff:agent:{}:{}", agent.id, agent.generation);
-                let owner_action = if candidate.reason == HandoffReason::SessionBroken {
+                let mut resume = SubmitCommand::new(String::new(), "resume");
+                resume.expected_generation = Some(agent.generation);
+                let available =
+                    match admission::require_resume_admission_tx(&tx, &agent, &resume, true)
+                        .and_then(|()| {
+                            config_overlay::require_settled_native_configure(&tx, &agent, source)
+                        })
+                        .and_then(|()| definitions::require_current_route(&tx, &agent))
+                    {
+                        Ok(()) => safe_failed_resume_predecessor(&tx, &agent)?.is_none(),
+                        Err(error) if error.code == ErrorCode::Internal => return Err(error),
+                        Err(error) => {
+                            *reason = *error.message;
+                            false
+                        }
+                    };
+                let configure = format!(
+                    "Configure routing.handoff_fallback to continue Agent {} in a fresh session.",
+                    agent.id
+                );
+                let owner_action = if available {
                     format!(
-                        "Configure a fallback route or switch Agent {} to a fresh session. `swarm resume {}` requires usable native history.",
-                        agent.id, agent.id
+                        "Run `swarm resume {}` to reopen the retained session. {configure}",
+                        agent.id
                     )
                 } else {
-                    format!(
-                        "When the retained native session is available, resume Agent {} with `swarm resume {}`.",
-                        agent.id, agent.id
-                    )
+                    configure
                 };
                 let wait = core::api::OwnerWait {
-                    reason: resume_blocker.to_owned(),
+                    reason: reason.clone(),
                     next_step: format!(
                         "The handoff for Agent {} is waiting because no fallback route is configured.",
                         agent.id,

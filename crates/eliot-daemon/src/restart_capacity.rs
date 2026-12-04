@@ -132,43 +132,35 @@ pub(crate) async fn reconcile(
 /// Each pass re-pages the Store with a cursor instead of holding the fleet,
 /// so later passes also converge generations lost after startup. A failed
 /// page read is logged and retried on the next tick; it never ends the loop.
-pub(crate) async fn recheck(context: Reconcile) {
+pub(crate) async fn recheck(context: Reconcile, mut retry_resume: bool) {
     loop {
         #[expect(
             clippy::disallowed_methods,
             reason = "This bounded wait is owned by the surrounding operation."
         )]
         tokio::time::sleep(RECHECK).await;
-        // Own startup Resume selection before publishing a delayed custody
-        // release. Between passes, the exact admitted commands carry the fence.
-        context
-            .store
-            .lock()
-            .await
-            .set_startup_resume_selecting(true);
         let reconciled = reconcile_pass(&context, false).await;
-        if let Ok(report) = &reconciled
-            && report.processed > report.retained
-            && let Err(error) = context
+        retry_resume |= reconciled
+            .as_ref()
+            .map_or(true, |report| report.processed > report.retained);
+        if retry_resume {
+            let resumed = context
                 .router
                 .recover_restart_agents(context.on_restart)
-                .await
-        {
-            logging::record(
-                &context.policy,
-                "daemon.restart_agent_recovery_failed",
-                &[],
-                Some(&error),
-            );
+                .await;
+            retry_resume = resumed.is_err();
+            if let Err(error) = resumed {
+                logging::record(
+                    &context.policy,
+                    "daemon.restart_agent_recovery_failed",
+                    &[],
+                    Some(&error),
+                );
+            }
         }
-        context
-            .store
-            .lock()
-            .await
-            .set_startup_resume_selecting(false);
         match reconciled {
             Ok(report) => {
-                if report.retained == 0 {
+                if report.retained == 0 && !retry_resume {
                     break;
                 }
             }
