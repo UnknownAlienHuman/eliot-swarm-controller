@@ -1852,7 +1852,7 @@ impl DesktopApp {
                 Main::Task => self.task_view(context),
                 Main::Inbox => self.inbox_view(context),
                 Main::Agents => self.monitor_view(context),
-                Main::Automations => self.automations_page(context),
+                Main::Automations => self.triggers_page(context),
                 Main::Conversation | Main::Settings => self.settings_view(context),
             };
             // Opaque over the transcript beneath: the card's background on

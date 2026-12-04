@@ -3666,11 +3666,6 @@ pub(super) fn request_workspace_cancel_tx(
                 "workspace cancellation was already committed",
             ));
     }
-    if rules::gate_rule_action_dispatch_tx(tx, stop_id, now, events)?
-        != rules::RuleActionDispatchGate::Ready
-    {
-        return Ok(());
-    }
     let old = workspace.clone();
     let outcome = workspace.outcome.get_or_insert_with(|| json!({}));
     outcome["cancel_requested"] = json!(true);

@@ -2560,18 +2560,13 @@ fn steer_deliverable_tx(
     now: i64,
     events: &mut Vec<Event>,
 ) -> Result<bool> {
-    let refusal = match rules::gate_rule_action_dispatch_tx(tx, &record.command.id, now, events) {
-        Ok(rules::RuleActionDispatchGate::Ready) if in_flight_stop => Some(Error::new(
+    let refusal = if in_flight_stop {
+        Some(Error::new(
             ErrorCode::BadState,
             "steer cannot be delivered while a stop is in flight",
-        )),
-        Ok(rules::RuleActionDispatchGate::Ready) => {
-            check_pending_steer_dispatch(tx, record, agent).err()
-        }
-        Ok(rules::RuleActionDispatchGate::Held | rules::RuleActionDispatchGate::Cancelled) => {
-            return Ok(false);
-        }
-        Err(error) => Some(error),
+        ))
+    } else {
+        check_pending_steer_dispatch(tx, record, agent).err()
     };
     let Some(error) = refusal else {
         return Ok(true);

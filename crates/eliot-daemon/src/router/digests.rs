@@ -198,13 +198,7 @@ impl Router {
         request.validate()?;
         match principal {
             Principal::Owner | Principal::Agent { .. } => {}
-            Principal::Run { .. } | Principal::MemoryInference { .. } => {
-                return Err(Error::new(
-                    ErrorCode::NotAllowed,
-                    "Run credentials may call only command.get",
-                ));
-            }
-            Principal::ProjectRule { .. }
+            Principal::MemoryInference { .. }
             | Principal::RemoteManager(_)
             | Principal::Attempt(..) => {
                 return Err(Error::new(

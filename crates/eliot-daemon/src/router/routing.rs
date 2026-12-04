@@ -30,11 +30,7 @@ pub(super) struct LaunchRouting<'a> {
 
 impl LaunchRouting<'_> {
     fn automatic(self, principal: &Principal) -> bool {
-        self.owner_automation
-            || matches!(
-                principal,
-                Principal::Agent { .. } | Principal::ProjectRule { .. }
-            )
+        self.owner_automation || matches!(principal, Principal::Agent { .. })
     }
 }
 
@@ -770,14 +766,6 @@ impl Router {
                         .iter()
                         .any(|name_value| name_value.as_str() == Some(name))
                 })
-        {
-            return Ok(Err(RouteSkipReason::Unauthorized));
-        }
-        if let Principal::ProjectRule { registration } = principal
-            && !registration
-                .profiles
-                .iter()
-                .any(|approved| approved == name)
         {
             return Ok(Err(RouteSkipReason::Unauthorized));
         }

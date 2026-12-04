@@ -100,6 +100,17 @@ pub(super) fn prepare_profile(
             "Muse plugin received a profile for another harness",
         ));
     }
+    if uses_task_source
+        && profile
+            .get("pass_agent_identity_to_shell")
+            .and_then(Value::as_bool)
+            == Some(false)
+    {
+        return Err(Error::new(
+            ErrorCode::ProfileError,
+            "Muse Tasks require Attempt-scoped Swarm CLI access in the native shell",
+        ));
+    }
     if profile.get("native_subagents").and_then(Value::as_str) != Some("allow") {
         return Err(Error::new(
             ErrorCode::Unsupported,

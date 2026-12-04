@@ -3,7 +3,7 @@
 use super::*;
 use eliot_core::ErrorCode;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 
 const PROJECT_PRINCIPAL_PREFIX: &str = "project:";
 const PROJECT_POLICY_USAGE_WINDOW_MS: i64 = 24 * 60 * 60 * 1_000;
@@ -16,8 +16,6 @@ pub struct ProjectRegistrationInput {
     pub git: Option<core::api::ProjectGitView>,
     pub profiles: Vec<String>,
     pub actions: Vec<String>,
-    pub interpreters: BTreeMap<String, core::api::ScriptInterpreter>,
-    pub run_env: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -311,20 +309,6 @@ pub(super) fn validate_project_rule_admission_tx(
     let registration = load_project_registration(tx, &project_id)?
         .ok_or_else(|| Error::new(ErrorCode::NotAllowed, "project registration is absent"))?;
     project_binding_for_agent_tx(tx, &registration, target_agent, generation, action)?;
-    Ok(Some(registration))
-}
-
-pub(super) fn validate_project_rule_launch_action_tx(
-    tx: &Transaction<'_>,
-    principal: &str,
-    args: &Value,
-) -> Result<Option<core::api::ProjectRegistrationView>> {
-    let Some(project_id) = project_id_from_principal(principal)? else {
-        return Ok(None);
-    };
-    let registration = load_project_registration(tx, &project_id)?
-        .ok_or_else(|| Error::new(ErrorCode::NotAllowed, "project registration is absent"))?;
-    validate_project_launch_args(&registration, args)?;
     Ok(Some(registration))
 }
 
@@ -689,9 +673,6 @@ pub(super) fn capture_project_command_binding_tx(
         let frozen = decode_frozen_git_fetch(command.args)?;
         validate_git_fetch_intent_tx(tx, command.principal, &frozen)?;
         targetless_project_command_binding(registration.revision)
-    } else if command.verb == "run" {
-        require_project_registration_action(&registration, "run")?;
-        targetless_project_command_binding(registration.revision)
     } else if matches!(command.verb, "notify" | "emit" | "mail.send" | "var.set") {
         require_project_registration_action(&registration, command.verb)?;
         targetless_project_command_binding(registration.revision)
@@ -799,16 +780,6 @@ pub(super) fn validate_project_command_dispatch_tx(
             return Err(Error::new(
                 ErrorCode::NotAllowed,
                 "Project git.fetch binding does not match its saved registration",
-            ));
-        }
-        return Ok(());
-    }
-    if command.target.is_none() && command.command.verb == "run" {
-        require_project_registration_action(&registration, "run")?;
-        if binding != targetless_project_command_binding(registration.revision) {
-            return Err(Error::new(
-                ErrorCode::NotAllowed,
-                "project run binding does not match its saved registration",
             ));
         }
         return Ok(());
@@ -1293,21 +1264,8 @@ fn normalize_registration(input: &ProjectRegistrationInput) -> Result<ProjectReg
     let mut profiles = input.profiles.clone();
     let mut actions = input.actions.clone();
     let git = input.git.clone();
-    let interpreters = input.interpreters.clone();
-    let mut run_env = input.run_env.clone();
     normalize_allowset(&mut profiles, "project profiles")?;
     normalize_allowset(&mut actions, "project actions")?;
-    normalize_allowset(&mut run_env, "project run_env")?;
-    for (reference, interpreter) in &interpreters {
-        require_nonempty(reference, "project interpreter reference")?;
-        if reference.trim() != reference || reference.contains('\0') {
-            return Err(Error::new(
-                ErrorCode::Invalid,
-                "project interpreter reference is malformed",
-            ));
-        }
-        interpreter.validate()?;
-    }
     if actions
         .iter()
         .any(|action| !is_supported_project_registration_action(action))
@@ -1324,8 +1282,6 @@ fn normalize_registration(input: &ProjectRegistrationInput) -> Result<ProjectReg
         git: git.clone(),
         profiles: profiles.clone(),
         actions: actions.clone(),
-        interpreters: interpreters.clone(),
-        run_env: run_env.clone(),
         revision: 1,
         policy_usage: core::api::ProjectPolicyUsageView::default(),
         origin: None,
@@ -1341,8 +1297,6 @@ fn normalize_registration(input: &ProjectRegistrationInput) -> Result<ProjectReg
         git,
         profiles,
         actions,
-        interpreters,
-        run_env,
     })
 }
 
@@ -1370,8 +1324,7 @@ fn is_supported_project_action(action: &str) -> bool {
 }
 
 fn is_supported_project_registration_action(action: &str) -> bool {
-    is_supported_project_action(action)
-        || matches!(action, "run" | core::api::PROJECT_ASSIGNMENT_CLAIM_ACTION)
+    is_supported_project_action(action) || action == core::api::PROJECT_ASSIGNMENT_CLAIM_ACTION
 }
 
 fn normalize_allowset(values: &mut [String], name: &str) -> Result<()> {
@@ -1399,8 +1352,6 @@ fn upsert_project_registration_tx(
             && existing.git == input.git
             && existing.profiles == input.profiles
             && existing.actions == input.actions
-            && existing.interpreters == input.interpreters
-            && existing.run_env == input.run_env
         {
             return Ok(existing);
         }
@@ -1420,20 +1371,16 @@ fn upsert_project_registration_tx(
     let profiles = encode_json(&input.profiles)?;
     let actions = encode_json(&input.actions)?;
     let git = input.git.as_ref().map(encode_json).transpose()?;
-    let interpreters = encode_json(&input.interpreters)?;
-    let run_env = encode_json(&input.run_env)?;
     tx.execute(
         "INSERT INTO project_registrations(
-             id, checkout, repo_common_dir, profiles, actions, interpreters, run_env, git
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+             id, checkout, repo_common_dir, profiles, actions, git
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
         params![
             input.id,
             input.checkout,
             input.repo_common_dir,
             profiles,
             actions,
-            interpreters,
-            run_env,
             git,
         ],
     )
@@ -1464,7 +1411,7 @@ fn list_project_registrations_tx(
 ) -> Result<Vec<core::api::ProjectRegistrationView>> {
     let mut statement = connection
         .prepare(
-            "SELECT revision, id, checkout, repo_common_dir, profiles, actions, interpreters, run_env, git
+            "SELECT revision, id, checkout, repo_common_dir, profiles, actions, git
              FROM project_registrations
              WHERE ?1 IS NULL OR id > ?1
              ORDER BY id LIMIT ?2",
@@ -1489,7 +1436,7 @@ fn load_project_registration(
 ) -> Result<Option<core::api::ProjectRegistrationView>> {
     connection
         .query_row(
-            "SELECT revision, id, checkout, repo_common_dir, profiles, actions, interpreters, run_env, git
+            "SELECT revision, id, checkout, repo_common_dir, profiles, actions, git
              FROM project_registrations WHERE id = ?1",
             [id],
             project_registration_from_row,
@@ -1519,9 +1466,7 @@ fn project_registration_from_row(
     let repo_common_dir: String = row.get(3)?;
     let profiles_text: String = row.get(4)?;
     let actions_text: String = row.get(5)?;
-    let interpreters_text: String = row.get(6)?;
-    let run_env_text: String = row.get(7)?;
-    let git_text: Option<String> = row.get(8)?;
+    let git_text: Option<String> = row.get(6)?;
     let profiles = serde_json::from_str(&profiles_text).map_err(|_| {
         rusqlite::Error::FromSqlConversionFailure(
             4,
@@ -1542,31 +1487,11 @@ fn project_registration_from_row(
             )),
         )
     })?;
-    let interpreters = serde_json::from_str(&interpreters_text).map_err(|_| {
-        rusqlite::Error::FromSqlConversionFailure(
-            6,
-            rusqlite::types::Type::Text,
-            Box::new(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "invalid project interpreters",
-            )),
-        )
-    })?;
-    let run_env = serde_json::from_str(&run_env_text).map_err(|_| {
-        rusqlite::Error::FromSqlConversionFailure(
-            7,
-            rusqlite::types::Type::Text,
-            Box::new(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "invalid project run environment",
-            )),
-        )
-    })?;
     let git = git_text
         .map(|text| {
             serde_json::from_str::<core::api::ProjectGitView>(&text).map_err(|_| {
                 rusqlite::Error::FromSqlConversionFailure(
-                    8,
+                    6,
                     rusqlite::types::Type::Text,
                     Box::new(std::io::Error::new(
                         std::io::ErrorKind::InvalidData,
@@ -1583,8 +1508,6 @@ fn project_registration_from_row(
         git,
         profiles,
         actions,
-        interpreters,
-        run_env,
         revision,
         policy_usage: core::api::ProjectPolicyUsageView::default(),
         origin: None,

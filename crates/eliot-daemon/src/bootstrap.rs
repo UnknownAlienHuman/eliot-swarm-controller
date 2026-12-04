@@ -504,8 +504,6 @@ fn upsert_discovered_project(
         git: definition.git,
         profiles: definition.profiles,
         actions: definition.actions,
-        interpreters: definition.interpreters,
-        run_env: definition.run_env,
     };
     store
         .upsert_project_registration("owner", &input, crate::common::now_ms())

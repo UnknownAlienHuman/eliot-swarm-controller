@@ -19,7 +19,6 @@
 use std::collections::{BTreeMap, HashMap};
 
 mod advanced;
-mod automations;
 mod cloud_mcp;
 mod daemon;
 mod external_sessions;
@@ -33,7 +32,7 @@ mod worktrees;
 
 use super::*;
 use crate::settings::{Access, Startup, ThemeChoice};
-use crate::settings_model::{self as model, AssignmentField};
+use crate::settings_model::{self as model};
 use eliot_core::ErrorCode;
 use eliot_core::api::{
     HarnessQuotaResponse, SettingsClientSource, SettingsHistoryEntry, SettingsReadIssue,
@@ -61,9 +60,6 @@ pub(super) enum Page {
     Daemon,
     Retention,
     Advanced,
-    /// The Automations page's brief queues (`[automation]`): a save scope
-    /// of the one settings store, shown on that page, not in Settings.
-    Automations,
     ExternalSessions,
 }
 
@@ -198,7 +194,6 @@ impl Page {
             Self::Daemon => "Daemon",
             Self::Retention => "Retention",
             Self::Advanced => "Settings file & history",
-            Self::Automations => "Automations",
             Self::ExternalSessions => "External sessions",
         }
     }
@@ -219,7 +214,6 @@ impl Page {
             Self::Daemon => controls::glyph::DAEMON,
             Self::Retention => controls::glyph::HISTORY,
             Self::Advanced => controls::glyph::FILE,
-            Self::Automations => controls::glyph::AUTOMATION,
             Self::ExternalSessions => controls::glyph::HISTORY,
         }
     }
@@ -250,7 +244,7 @@ fn settings_issue_visible(page: Page, section: Option<Section>) -> bool {
         Some(Section::Profiles) => page == Page::Models,
         Some(Section::Routing) => page == Page::Routing,
         Some(Section::Projects) => page == Page::Projects,
-        Some(Section::Automation) => page == Page::Automations,
+        Some(Section::Automation) => false,
         Some(Section::CloudMcp) => page == Page::CloudMcp,
         Some(Section::Desktop) => page == Page::General,
         Some(Section::Daemon) => matches!(page, Page::Attention | Page::Daemon | Page::Retention),
@@ -572,7 +566,6 @@ pub(super) struct SettingsState {
     pub(super) notes: HashMap<Page, Note>,
     routing: Value,
     projects: Value,
-    automation: Value,
     cloud: Value,
     /// The `[daemon]` section (Attention, Daemon and Retention edit it)
     /// and `[owner_rules]`.
@@ -731,7 +724,6 @@ impl SettingsState {
         };
         follow(&mut self.routing, Section::Routing, Page::Routing);
         follow(&mut self.projects, Section::Projects, Page::Projects);
-        follow(&mut self.automation, Section::Automation, Page::Automations);
         follow(&mut self.cloud, Section::CloudMcp, Page::CloudMcp);
         follow(&mut self.daemon, Section::Daemon, Page::Daemon);
         follow(&mut self.owner_rules, Section::OwnerRules, Page::OwnerRules);
@@ -809,7 +801,6 @@ impl SettingsState {
             ),
             Page::Routing => one(Section::Routing, model::routing_for_save(&self.routing)),
             Page::Projects => one(Section::Projects, self.projects.clone()),
-            Page::Automations => one(Section::Automation, self.automation.clone()),
             Page::CloudMcp => {
                 let cloud = self.cloud.clone();
                 // A fresh template is a local draft, never a save: its
@@ -879,7 +870,6 @@ impl SettingsState {
                 &self.base(Section::Routing),
             ),
             Page::Projects => self.projects != self.base(Section::Projects),
-            Page::Automations => self.automation != self.base(Section::Automation),
             Page::CloudMcp => self.cloud != self.base(Section::CloudMcp),
             Page::Advanced => self.all != self.all_base,
             Page::Attention | Page::Daemon | Page::Retention => {
@@ -903,7 +893,6 @@ impl SettingsState {
         match page {
             Page::Routing => self.routing = self.base(Section::Routing),
             Page::Projects => self.projects = self.base(Section::Projects),
-            Page::Automations => self.automation = self.base(Section::Automation),
             Page::CloudMcp => self.cloud = self.base(Section::CloudMcp),
             Page::Advanced => {
                 self.all = self.all_base.clone();
@@ -1155,34 +1144,7 @@ impl DesktopApp {
                             self.prefs = crate::settings::Preferences::from_reply(&read);
                         }
                         self.take_profiles(&read);
-                        let automation_changed = self.settings.base.get(&Section::Automation)
-                            != read.sections.get(&Section::Automation);
                         self.settings.take(read);
-                        if automation_changed {
-                            self.automation.global_rules_current = false;
-                            self.load_rules(context);
-                        }
-                        if let Some(form) = self.automation.form.as_mut().filter(|form| form.saving)
-                        {
-                            if let Some(note) = self.settings.notes.get(&Page::Automations)
-                                && note.text == CHANGED_ELSEWHERE
-                            {
-                                form.saving = false;
-                                form.error = Some(note.text.clone());
-                            } else if form.error.is_some() {
-                                // An uncertain reply was followed by a fresh settings read.
-                                if self.settings.dirty(Page::Automations) {
-                                    form.saving = false;
-                                    self.settings.discard(Page::Automations);
-                                } else {
-                                    self.automation.form = None;
-                                }
-                            } else if !self.settings.dirty(Page::Automations)
-                                && self.settings.saving != Some(Page::Automations)
-                            {
-                                self.automation.form = None;
-                            }
-                        }
                         // Saves refused as stale go again first, on this
                         // revision, unless this read showed their edited
                         // section changed (then their drafts are the stored
@@ -1200,20 +1162,6 @@ impl DesktopApp {
                     }
                     Err(error) => {
                         self.settings.error = Some(format!("Settings not read: {error}"));
-                        if let Some(form) = self.automation.form.as_mut().filter(|form| form.saving)
-                            && (form.error.is_some()
-                                || self.settings.retry.contains(&Page::Automations))
-                        {
-                            form.saving = false;
-                            form.error = self.settings.error.clone();
-                            self.settings
-                                .retry
-                                .retain(|page| *page != Page::Automations);
-                            self.settings
-                                .queued
-                                .retain(|page| *page != Page::Automations);
-                            self.settings.discard(Page::Automations);
-                        }
                     }
                 }
                 self.drain_saves(context);
@@ -1242,18 +1190,6 @@ impl DesktopApp {
                     self.policy_saved(page, true, &result);
                     return;
                 }
-                if page == Page::Automations
-                    && let Some(form) = self.automation.form.as_mut().filter(|form| form.saving)
-                {
-                    match &result {
-                        Ok(_) => self.automation.form = None,
-                        Err(error) if error.code == ErrorCode::Conflict => {}
-                        Err(error) => {
-                            form.error = Some(Note::of(false, &result).text);
-                            form.saving = crate::state::uncertain(error);
-                        }
-                    }
-                }
                 match &result {
                     Ok(reply) => {
                         if repairing && reply.saved {
@@ -1266,13 +1202,6 @@ impl DesktopApp {
                             if page == Page::Models {
                                 self.editor.saved(sent_draft, sent_edit);
                             }
-                        }
-                        if page == Page::Automations
-                            || reply.changed_sections.contains(&Section::Automation)
-                        {
-                            self.automation.global_rules_current = false;
-                            self.load_rules(context);
-                            self.reload_rules_soon(context);
                         }
                         self.after_settings_saved(context);
                     }
@@ -2064,12 +1993,6 @@ impl DesktopApp {
                 }
             }
             Page::Routing | Page::Projects => self.load_profile_list(context),
-            Page::Automations => {
-                self.load_rules(context);
-                if !self.scripts.listed {
-                    self.load_scripts(context);
-                }
-            }
             Page::Usage => {
                 self.read_usage(context);
                 self.load_fleet(context);
@@ -2189,7 +2112,6 @@ impl DesktopApp {
                 Page::Daemon => self.daemon_page(context),
                 Page::Retention => self.retention_page(context),
                 Page::Advanced => self.advanced_section(context),
-                Page::Automations => self.automations_page(context),
                 Page::ExternalSessions => self.external_sessions_page(context),
             })
         } else if self.settings.error.is_none() {

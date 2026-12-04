@@ -28,7 +28,7 @@ pub(super) enum Main {
     Inbox,
     /// The fleet: every Agent as a tree, with the summary and autonomy.
     Agents,
-    /// Rules, timers and brief queues, and the scripts.
+    /// Accepted scheduled and event triggers.
     Automations,
     Settings,
 }
@@ -1530,7 +1530,7 @@ impl DesktopApp {
     /// Show Inbox, Agents or Automations in the main card. Agents runs the
     /// fleet's refresh chain while it shows (with the open Agent's
     /// details); the Inbox reads with the sidebar's poll; Automations
-    /// reads its rules and the settings it edits.
+    /// reads the accepted trigger definition and scheduler checkpoints.
     pub(super) fn open_place(&mut self, place: page_ui::Place, context: &ComponentContext<Self>) {
         self.close_popover();
         let main = match place {
@@ -1558,10 +1558,7 @@ impl DesktopApp {
                 }
             }
             page_ui::Place::Automations => {
-                if !self.settings.loaded {
-                    self.load_settings(context);
-                }
-                self.load_rules(context);
+                self.load_triggers(context);
             }
         }
     }

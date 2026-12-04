@@ -226,6 +226,32 @@ unreachable_polls = 3          # N неудачных опросов подря�
 
 Формат записи включает `[[trigger]]`, уникальный `id`, `enabled` (по умолчанию true), `workflow` (`default`), ровно одно из `cron` или `on_event` и `action`. Cron задаёт пятичастное `expression` и обязательную IANA `timezone`. On_event задаёт `kind` и фильтр равенств разрешённых полей. Для `action.kind = "task"` CLI принимает `template` с путём к JSON-определению Task относительно файла триггеров либо встроенное `definition`. `triggers.edit` получает готовое определение Task и фиксирует его в принятой ревизии. Действие `message` принимает `to` с каноническим ID агента и `text`. `triggers.get` возвращает принятые определения и checkpoint.
 
+A cron trigger that creates a direct change Task can select a folder brief.
+Set `trigger.folder.key` to the original assignment key, `trigger.folder.path`
+to the absolute brief directory and `trigger.folder.max_busy` to its active
+Task limit. The accepted Task template supplies the registered Project, scope,
+goal and required workflow checks. Intake binds the brief text to
+`source_request`. Use
+`swarm triggers folder-intake ID --expected-rev REV [--include BRIEF]`
+for an explicit admission and retain the printed mutation ID for receipt replay.
+[Folder intake and deduplication](task-controller.md#folder-intake)
+
+Before upgrading a Store that uses legacy automation, pause its owner and project
+Rules and folder assignments with the previous release. Reconcile outstanding
+Rule, timer and Run effects by their original command IDs on that release. The
+new daemon refuses cutover while it finds unresolved effects or active legacy
+automation configuration. Keep the legacy data and the previous executable
+available until the new configuration is accepted.
+
+Express scheduled Task creation as cron. Express event-driven Task creation and
+delivery to a fixed Agent as `on_event`, using supported equality filters.
+Move required check and review behavior to the accepted workflow and Project
+policy. Enter a folder's new cron schedule explicitly and keep its assignment
+key and required checks. Interval or one-shot timers, dynamic Rule actions
+and arbitrary executable actions require an explicit replacement or retirement
+decision before switching. The trigger API accepts complete definitions with
+an expected revision and a mutation ID.
+
 Идентичность срабатывания — (trigger id, ревизия, плановое время UTC) для cron или (trigger id, ревизия, Event.seq) для события; из неё получается устойчивый admission id. Scheduler хранит в Store курсор и не больше одного pending firing на trigger id. Правка сохраняет прежний pending с исходной ревизией и источником. До отправки pending сохраняется. Обычный Task или Envelope, его admission receipt и продвижение курсора фиксируются одной транзакцией Store. Окончательный отказ продвигает курсор при закрытии pending. После принятия действие принадлежит обычной Task/Delivery. Её последующая предметная неудача не отключает trigger.
 
 `backlog_full` до admission сохраняет pending и повторяется с тем же id после retry_after; `unavailable`, timeout или неизвестный COMMIT сначала сверяются по этому id. Новый id для повтора не создаётся. При неизвестном исходе pending и исходные ссылки сохраняются, trigger не отключается. Исходные definition/template/Event и нужный admission receipt не удаляются retention до закрытия pending; пропуск Event cursor при восстановлении виден как gap и не изображается успешной обработкой. Это не расширяет admission лимиты и не создаёт неограниченную очередь срабатываний.

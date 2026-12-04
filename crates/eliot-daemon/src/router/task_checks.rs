@@ -240,7 +240,7 @@ impl Router {
     }
 
     async fn watch_frozen_check(&self, run: &TaskCheckRun, mut shutdown: watch::Receiver<bool>) {
-        let mut events = self.subscribe_rule_events();
+        let mut events = self.subscribe_events();
         let mut probes = tokio::time::interval(Duration::from_secs(1));
         probes.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {

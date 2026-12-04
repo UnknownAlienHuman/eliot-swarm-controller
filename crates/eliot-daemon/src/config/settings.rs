@@ -1045,11 +1045,7 @@ pub(crate) fn automation_config_snapshot_for_settings(
     let projected = project_source_sections(source, &["automation", "proxies"]);
     let config = parse_config(&projected)?;
     validate_parsed(&config, &projected)?;
-    let credentials = super::configured_route_credential_env_names(&config.proxies);
-    let automation = config
-        .automation
-        .clone()
-        .validate(&projected, &credentials)?;
+    let automation = config.automation.clone().validate(&projected)?;
     Ok((revision, automation))
 }
 
@@ -1539,11 +1535,7 @@ fn validate_parsed(config: &FileConfig, source: &str) -> core::Result<()> {
         resolve_profile_in(config, source, name)?;
     }
     project_registrations_in(config, source)?;
-    let route_credentials = configured_route_credential_env_names(&config.proxies);
-    config
-        .automation
-        .clone()
-        .validate(source, &route_credentials)?;
+    config.automation.clone().validate(source)?;
     config.daemon.clone().validate()?;
     config.mail.clone().validate()?;
     if let Some(cloud) = &config.cloud_mcp {

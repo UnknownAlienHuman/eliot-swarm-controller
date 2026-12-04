@@ -48,11 +48,10 @@ use windows_sys::Win32::Security::{
     SECURITY_ATTRIBUTES,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    BY_HANDLE_FILE_INFORMATION, CREATE_NEW, CreateDirectoryW, CreateFileW, FILE_ALL_ACCESS,
-    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_BACKUP_SEMANTICS,
+    CREATE_NEW, CreateDirectoryW, CreateFileW, FILE_ALL_ACCESS, FILE_ATTRIBUTE_NORMAL,
     FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, FILE_SHARE_DELETE, FILE_SHARE_READ,
-    FILE_SHARE_WRITE, GetDiskFreeSpaceExW, GetFileInformationByHandle, MOVEFILE_REPLACE_EXISTING,
-    MOVEFILE_WRITE_THROUGH, MoveFileExW, OPEN_EXISTING, READ_CONTROL, WRITE_DAC,
+    FILE_SHARE_WRITE, GetDiskFreeSpaceExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+    MoveFileExW, READ_CONTROL, WRITE_DAC,
 };
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
@@ -1925,49 +1924,6 @@ pub(crate) fn available_disk_space(path: &Path) -> Result<u64> {
         ));
     }
     Ok(available)
-}
-
-/// The current account's Local AppData folder from the Known Folder API.
-/// The process environment cannot redirect it.
-/// Stable identity for a watched directory: the volume serial plus file
-/// index of the open handle, so a rename-away plus fresh-directory
-/// replacement is detectable even though the path never goes absent. `None`
-/// when the path cannot be opened (it raced a removal) or is not a
-/// directory.
-pub(crate) fn directory_identity(path: &Path) -> Option<(u64, u64)> {
-    let verbatim = verbatim_file_path(path);
-    // SAFETY: verbatim is NUL-terminated and lives through the call; zero
-    // access only queries metadata, backup semantics allow opening
-    // directories, and the handle is uniquely owned when valid.
-    let handle = unsafe {
-        CreateFileW(
-            verbatim.as_ptr(),
-            0,
-            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-            null(),
-            OPEN_EXISTING,
-            FILE_FLAG_BACKUP_SEMANTICS,
-            null_mut(),
-        )
-    };
-    if handle == INVALID_HANDLE_VALUE {
-        return None;
-    }
-    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
-    // SAFETY: the handle is valid and info is writable storage for the call.
-    let identity = if unsafe { GetFileInformationByHandle(handle, &mut info) } == 0
-        || info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY == 0
-    {
-        None
-    } else {
-        Some((
-            u64::from(info.dwVolumeSerialNumber),
-            (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
-        ))
-    };
-    // SAFETY: the handle came from CreateFileW and closes exactly once here.
-    unsafe { CloseHandle(handle) };
-    identity
 }
 
 #[link(name = "ntdll")]
