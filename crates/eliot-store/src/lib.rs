@@ -368,7 +368,14 @@ mod context;
 mod coordination;
 pub use coordination::MAX_VAR_WRITE_GROUP;
 pub const MAX_OWNER_SUBMISSION_GROUP: usize = MAX_VAR_WRITE_GROUP;
-pub const MAX_COMMAND_SUBMIT_GROUP: usize = MAX_VAR_WRITE_GROUP;
+/// Bounded so one grouped admission hold stays near a single admission hold:
+/// a command item costs roughly a millisecond of preflight and transaction
+/// body, and rare single-acquisition operations must not wait behind a long
+/// atomic group. The shared FULL-WAL COMMIT keeps most of its amortization.
+pub const MAX_COMMAND_SUBMIT_GROUP: usize = 8;
+/// Backpressure bound for submissions waiting for a group. Larger than the
+/// group cap: bursts wait for the next short group instead of failing.
+pub const MAX_COMMAND_SUBMIT_QUEUE: usize = 128;
 mod digests;
 mod dispatch;
 pub use dispatch::HARNESS_UPGRADE_PRINCIPAL;

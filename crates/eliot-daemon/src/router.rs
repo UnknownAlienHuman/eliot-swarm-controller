@@ -2540,7 +2540,7 @@ impl Router {
         workspace: Option<WorkspacePreparationInput>,
         context: SubmissionContext<'_>,
     ) -> Result<Admission> {
-        use eliot_store::MAX_COMMAND_SUBMIT_GROUP;
+        use eliot_store::MAX_COMMAND_SUBMIT_QUEUE;
 
         let queue = &self.inner.command_submits;
         let immediate = {
@@ -2573,7 +2573,7 @@ impl Router {
         {
             let mut pending = queue.pending.lock_recover();
             pending.retain(|write| !write.reply.is_closed());
-            if pending.len() >= MAX_COMMAND_SUBMIT_GROUP * 2 {
+            if pending.len() >= MAX_COMMAND_SUBMIT_QUEUE {
                 return Err(Error::new(
                     ErrorCode::Busy,
                     "command admission queue is full; nothing admitted",
