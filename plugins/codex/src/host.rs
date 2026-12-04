@@ -4098,8 +4098,11 @@ impl CodexPlugin {
             environment: plan.environment.clone(),
         };
         let launch = crate::discovery::pinned_launch_for_binding(&launch, &plan.frozen_store)?;
-        let mut native =
-            NativeProcess::spawn(launch, SecretPolicy::new(plan.secrets.iter().cloned())).await?;
+        let mut native = NativeProcess::spawn_backpressured(
+            launch,
+            SecretPolicy::new(plan.secrets.iter().cloned()),
+        )
+        .await?;
         let frames = native.take_frames()?;
         let stream = native.stream_state();
         let native_client = native.client();
