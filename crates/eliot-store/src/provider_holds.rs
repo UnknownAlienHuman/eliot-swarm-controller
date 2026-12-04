@@ -3,7 +3,7 @@
 use super::{
     Change, Error, ProviderProbeCandidate, Result, Store, canonical, command_binding,
     commit_transaction, decode_json, encode_json, insert_write_tx, load_agent_by_num,
-    require_nonempty, sql_error, validate_id_age, write_binding,
+    require_nonempty, validate_id_age, write_binding,
 };
 use eliot_core::ErrorCode;
 mod admin;
@@ -98,12 +98,12 @@ pub(super) fn arm_task_auth_probes_tx(
                  (SELECT scope,updated_at FROM harness_auth_holds WHERE harness=?1)
              RETURNING scope",
             )
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         statement
             .query_map(params![harness, now], |row| row.get::<_, String>(0))
-            .map_err(sql_error)?
+            .map_err(sql_error!())?
             .collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(sql_error)?
+            .map_err(sql_error!())?
     };
     scopes
         .into_iter()
@@ -134,7 +134,7 @@ pub(super) fn reserve_task_probe_tx(
            AND next_probe_at<=?3 AND retry_after IS NULL AND probe_outcome_unknown=0",
             params![hold, scope.op_id, now],
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     if changed != 1 {
         return Err(Error::new(
             ErrorCode::Conflict,
@@ -167,7 +167,7 @@ pub(super) fn task_route_hold_on(
         |row| Ok((row.get(0)?, row.get(1)?)),
     )
     .optional()
-    .map_err(sql_error)
+    .map_err(sql_error!())
 }
 
 pub(super) fn is_task_probe_on(connection: &Connection, op: &str) -> Result<bool> {
@@ -177,7 +177,7 @@ pub(super) fn is_task_probe_on(connection: &Connection, op: &str) -> Result<bool
             [op],
             |row| row.get(0),
         )
-        .map_err(sql_error)
+        .map_err(sql_error!())
 }
 
 pub(super) fn refresh_unknown_task_probes_tx(tx: &Transaction<'_>) -> Result<()> {
@@ -192,7 +192,7 @@ pub(super) fn refresh_unknown_task_probes_tx(tx: &Transaction<'_>) -> Result<()>
          )",
         [],
     )
-    .map_err(sql_error)?;
+    .map_err(sql_error!())?;
     Ok(())
 }
 
@@ -251,7 +251,7 @@ pub(super) fn read_task_turn_outcomes(
             |row| row.get::<_, i64>(0),
         )
         .optional()
-        .map_err(sql_error)?
+        .map_err(sql_error!())?
         .unwrap_or_default();
     let mut statement = connection
         .prepare_cached(
@@ -259,14 +259,14 @@ pub(super) fn read_task_turn_outcomes(
           AND source='runtime' AND task_id IS NOT NULL AND native_id IS NOT NULL
          ORDER BY seq LIMIT 128",
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     let rows = statement
         .query_map([after], |row| {
             Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
         })
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     rows.map(|row| {
-        let (seq, raw) = row.map_err(sql_error)?;
+        let (seq, raw) = row.map_err(sql_error!())?;
         let outcome = serde_json::from_str(&raw).map_err(|_| {
             Error::new(
                 ErrorCode::SourceIntegrity,
@@ -292,7 +292,7 @@ pub(super) fn task_turn_start_receipt_pending(
         params![turn.runtime_id, turn.scope.rev],
         |row| row.get(0),
     )
-    .map_err(sql_error)
+    .map_err(sql_error!())
 }
 
 fn record_task_hold_tx(
@@ -335,7 +335,7 @@ fn record_task_hold_tx(
                 encode_json(&source)?,
             ],
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     if changed == 0 {
         return Ok(None);
     }
@@ -363,7 +363,7 @@ fn settle_task_provider_probe_tx(
              WHERE scope=?1 AND task_probe_op=?2",
             params![hold, binding],
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
         return Ok(Change {
             value: None,
             events,
@@ -377,12 +377,12 @@ fn settle_task_provider_probe_tx(
            AND updated_at=(SELECT created_at FROM task_runtime_intents WHERE op_id=?2)",
                 params![hold, binding],
             )
-            .map_err(sql_error)?
+            .map_err(sql_error!())?
             == 1;
     if lifted {
         close_hold_wait_tx(tx, hold, now)?;
         tx.execute("DELETE FROM provider_route_streaks WHERE scope=?1", [hold])
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         events.push(super::insert_daemon_event(
             tx,
             now,
@@ -434,7 +434,7 @@ pub(super) fn settle_absent_task_probe_tx(
             [&scope.op_id],
             |row| row.get(0),
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     reschedule_task_probe_tx(tx, &hold, scope, false, &task_probe_policy(tx)?, now)
 }
 
@@ -452,7 +452,7 @@ fn reschedule_task_probe_tx(
             params![hold, &scope.op_id],
             |row| row.get(0),
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     let attempts = attempts.saturating_add(1);
     let next = (!auth).then(|| task_probe_at(now, attempts, policy));
     tx.execute(
@@ -463,7 +463,7 @@ fn reschedule_task_probe_tx(
              WHERE scope=?1 AND task_probe_op=?2",
         params![hold, &scope.op_id, next, now, auth, attempts],
     )
-    .map_err(sql_error)?;
+    .map_err(sql_error!())?;
     if let Some(provider_hold) = get(tx, hold)? {
         sync_hold_wait_tx(tx, &provider_hold, None, now)?;
     }
@@ -501,7 +501,7 @@ pub(super) fn apply_task_turn_outcome_tx(
         params![outcome.runtime_id, scope.task, scope.r#gen, scope.attempt_id,
             outcome.turn_id, scope.rev, scope.op_id],
         |row| Ok((row.get(0)?, row.get(1)?)),
-    ).optional().map_err(sql_error)?;
+    ).optional().map_err(sql_error!())?;
     let Some((route, current)) = route else {
         return Ok(Change {
             value: None,
@@ -517,7 +517,7 @@ pub(super) fn apply_task_turn_outcome_tx(
             |row| row.get(0),
         )
         .optional()
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     if let Some(held) = trial {
         return settle_task_provider_probe_tx(tx, &held, outcome, policy, now);
     }
@@ -552,7 +552,7 @@ pub(super) fn apply_task_turn_outcome_tx(
                 ],
                 |row| row.get(0),
             )
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         (u64::try_from(count).unwrap_or_default() >= policy.breaker_turns)
             .then_some(ProviderRestrictionKind::Breaker)
     } else {
@@ -560,7 +560,7 @@ pub(super) fn apply_task_turn_outcome_tx(
             "DELETE FROM provider_route_streaks WHERE scope=?1",
             [&route_scope],
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
         restriction.map(|restriction| restriction.kind)
     };
     let Some(kind) = kind else {
@@ -631,15 +631,15 @@ fn failed_task_turns_on_route(
                AND json_extract(e.data,'$.outcome')='failure'
              ORDER BY t.id",
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     let rows = statement
         .query_map(params![route.route_id, seq, triggering_task], |row| {
             Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
         })
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     let mut attempts = Vec::new();
     for row in rows {
-        let (scope, binding) = row.map_err(sql_error)?;
+        let (scope, binding) = row.map_err(sql_error!())?;
         let binding = decode_task_route(&binding)?;
         if binding.scope()? == route_scope {
             attempts.push(serde_json::from_str(&scope).map_err(|_| {
@@ -659,7 +659,7 @@ pub(super) fn record_task_provider_cursor_tx(tx: &Transaction<'_>, seq: i64) -> 
          ON CONFLICT(id) DO UPDATE SET seq=excluded.seq",
         [seq],
     )
-    .map_err(sql_error)?;
+    .map_err(sql_error!())?;
     Ok(())
 }
 
@@ -683,7 +683,7 @@ pub(super) fn migrate_route_holds_tx(
             WHERE h.scope LIKE 'profile:%' OR h.scope LIKE 'account:%'
                OR h.scope LIKE 'model:%'",
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     let attributed = rows
         .query_map([], |row| {
             Ok((
@@ -693,9 +693,9 @@ pub(super) fn migrate_route_holds_tx(
                 row.get::<_, Option<i64>>(3)?,
             ))
         })
-        .map_err(sql_error)?
+        .map_err(sql_error!())?
         .collect::<rusqlite::Result<Vec<_>>>()
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     for (scope, probe, agent, generation) in attributed {
         let Some(agent) = agent
             .map(|id| load_agent_by_num(tx, id))
@@ -741,13 +741,13 @@ pub(super) fn migrate_route_holds_tx(
                 "UPDATE provider_holds SET scope = ?1 WHERE scope = ?2",
                 params![mapped, scope],
             )
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         } else {
             tx.execute(
                 "UPDATE provider_holds SET mapped_scope = ?1 WHERE scope = ?2",
                 params![mapped, scope],
             )
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         }
     }
     Ok(())
@@ -809,7 +809,7 @@ fn probe_hold(connection: &Connection, command: &str) -> Result<Option<ProviderH
             |row| row.get(0),
         )
         .optional()
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     match scope {
         Some(scope) => get(connection, &scope),
         None => Ok(None),
@@ -832,7 +832,7 @@ pub(super) fn migrate_legacy_holds(tx: &Transaction<'_>) -> Result<()> {
             core::MAX_PROVIDER_RESET_HORIZON_MS,
         ],
     )
-    .map_err(sql_error)?;
+    .map_err(sql_error!())?;
     // Only the last refusal on the same uninterrupted hold can attribute a
     // legacy account scope. A probe on the old shared scope may belong to a
     // different harness. Preserve that uncertainty without transferring its claim.
@@ -869,7 +869,7 @@ pub(super) fn migrate_legacy_holds(tx: &Transaction<'_>) -> Result<()> {
          UPDATE provider_holds SET next_probe_at = NULL
          WHERE scope LIKE 'account:%' AND instr(substr(scope, 9), '.') = 0;",
     )
-    .map_err(sql_error)?;
+    .map_err(sql_error!())?;
     Ok(())
 }
 
@@ -886,7 +886,7 @@ impl Store {
             let tx = self
                 .connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             let due = {
                 let mut query = tx.prepare(
                     "SELECT scope, kind, probe_outcome_unknown FROM provider_holds
@@ -898,7 +898,7 @@ impl Store {
                        )
                        AND (probe_outcome_unknown = 1 OR (retry_after IS NULL AND automatic_probes >= ?1))
                      ORDER BY held_since, scope LIMIT 4",
-                ).map_err(sql_error)?;
+                ).map_err(sql_error!())?;
                 query
                     .query_map([core::MAX_AUTOMATIC_PROVIDER_PROBES], |row| {
                         Ok((
@@ -907,9 +907,9 @@ impl Store {
                             row.get::<_, bool>(2)?,
                         ))
                     })
-                    .map_err(sql_error)?
+                    .map_err(sql_error!())?
                     .collect::<rusqlite::Result<Vec<_>>>()
-                    .map_err(sql_error)?
+                    .map_err(sql_error!())?
             };
             let mut admitted = Vec::with_capacity(due.len());
             for (scope, kind, unknown) in due {
@@ -939,7 +939,7 @@ impl Store {
                     "UPDATE provider_holds SET attention_notified = 1 WHERE scope = ?1",
                     [&scope],
                 )
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
                 admitted.push(admission);
             }
             commit_transaction(tx, &self.write_faulted)?;
@@ -1048,7 +1048,7 @@ impl Store {
             let tx = self
                 .connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             if get(&tx, &expected.scope)?.as_ref() != Some(expected)
                 || !admin::clear_hold_tx(&tx, &expected.scope, None)?
             {
@@ -1093,7 +1093,7 @@ impl Store {
             let tx = self
                 .connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             let candidates = {
                 let mut statement = tx
                     .prepare(
@@ -1103,7 +1103,7 @@ impl Store {
                            AND probe_outcome_unknown = 0
                          ORDER BY held_since, scope",
                     )
-                    .map_err(sql_error)?;
+                    .map_err(sql_error!())?;
                 let rows = statement
                     .query_map([], |row| {
                         Ok((
@@ -1112,9 +1112,9 @@ impl Store {
                             row.get::<_, Option<String>>(2)?,
                         ))
                     })
-                    .map_err(sql_error)?;
+                    .map_err(sql_error!())?;
                 rows.collect::<rusqlite::Result<Vec<_>>>()
-                    .map_err(sql_error)?
+                    .map_err(sql_error!())?
             };
 
             let mut events = Vec::new();
@@ -1137,7 +1137,7 @@ impl Store {
                            AND probe_outcome_unknown = 0",
                         params![scope, held_since, source],
                     )
-                    .map_err(sql_error)?;
+                    .map_err(sql_error!())?;
                 if changed == 1 {
                     close_hold_wait_tx(&tx, &scope, now)?;
                     events.push(super::insert_daemon_event(
@@ -1183,15 +1183,15 @@ impl Store {
                AND json_extract(profile_snapshot, '$._provider_probe') = 1
              ORDER BY id LIMIT 64",
             )
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let rows = query
             .query_map(params![after, encode_json(&json!(harnesses))?], |row| {
                 row.get::<_, i64>(0)
             })
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         rows.map(|row| {
             row.map(|id| (id, super::format_agent_id(id)))
-                .map_err(sql_error)
+                .map_err(sql_error!())
         })
         .collect()
     }
@@ -1209,7 +1209,7 @@ impl Store {
             let tx = self
                 .connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             let Some(agent) = load_agent_by_num(&tx, num)? else {
                 return Err(Error::new(
                     ErrorCode::NotFound,
@@ -1245,7 +1245,7 @@ impl Store {
                    AND c.ordinal=0 AND p.target=c.target AND p.verb='launch'
                    AND json_type(p.args,'$._provider_probe')='text'",
                 [num], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?)),
-            ).optional().map_err(sql_error)?;
+            ).optional().map_err(sql_error!())?;
             let mut events = Vec::new();
             if let Some((id, state, generation)) = linked {
                 if matches!(state.as_str(), "accepted" | "queued") {
@@ -1283,7 +1283,7 @@ impl Store {
     pub fn pause_unresolved_launch_probes(&mut self, now: i64) -> Result<Vec<core::Event>> {
         self.ensure_writer_healthy()?;
         let result = (|| {
-            let tx = self.connection.transaction().map_err(sql_error)?;
+            let tx = self.connection.transaction().map_err(sql_error!())?;
             let candidates = {
                 let mut statement = tx
                     .prepare(
@@ -1318,7 +1318,7 @@ impl Store {
                        )
                      ORDER BY h.scope LIMIT 64",
                     )
-                    .map_err(sql_error)?;
+                    .map_err(sql_error!())?;
                 let rows = statement
                     .query_map([], |row| {
                         Ok((
@@ -1328,9 +1328,9 @@ impl Store {
                             row.get::<_, i64>(3)?,
                         ))
                     })
-                    .map_err(sql_error)?;
+                    .map_err(sql_error!())?;
                 rows.collect::<rusqlite::Result<Vec<_>>>()
-                    .map_err(sql_error)?
+                    .map_err(sql_error!())?
             };
             let mut events = Vec::with_capacity(candidates.len());
             for (scope, id, target, generation) in candidates {
@@ -1372,7 +1372,7 @@ impl Store {
                            AND retry_after IS NOT NULL AND retry_after <= ?1
                          ORDER BY retry_after, scope LIMIT ?2",
                     )
-                    .map_err(sql_error)?;
+                    .map_err(sql_error!())?;
                 let rows = statement
                     .query_map(params![now, limit as i64], |row| {
                         Ok((
@@ -1381,9 +1381,9 @@ impl Store {
                             row.get::<_, i64>(2)?,
                         ))
                     })
-                    .map_err(sql_error)?;
+                    .map_err(sql_error!())?;
                 rows.collect::<rusqlite::Result<Vec<_>>>()
-                    .map_err(sql_error)?
+                    .map_err(sql_error!())?
             };
             if due.is_empty() {
                 return Ok(Vec::new());
@@ -1391,7 +1391,7 @@ impl Store {
             let tx = self
                 .connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             let mut events = Vec::with_capacity(due.len());
             for (scope, kind, retry_after) in due {
                 let changed = tx
@@ -1402,7 +1402,7 @@ impl Store {
                            AND retry_after <= ?3",
                         params![scope, retry_after, now],
                     )
-                    .map_err(sql_error)?;
+                    .map_err(sql_error!())?;
                 if changed == 1 {
                     close_hold_wait_tx(&tx, &scope, now)?;
                     events.push(super::insert_daemon_event(
@@ -1453,7 +1453,7 @@ impl Store {
                    AND (updated_at < next_probe_at OR updated_at <= ?4)
                  ORDER BY next_probe_at, scope LIMIT ?2",
             )
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let rows = statement
             .query_map(
                 params![
@@ -1469,9 +1469,9 @@ impl Store {
                     })
                 },
             )
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         rows.collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(sql_error)
+            .map_err(sql_error!())
     }
 
     /// Read the last refusal's exact generation for a passive quota check.
@@ -1489,7 +1489,7 @@ impl Store {
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let Some((agent, generation)) = binding else {
             return Ok(None);
         };
@@ -1523,7 +1523,7 @@ impl Store {
             let tx = self
                 .connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             if get(&tx, &expected.scope)?.as_ref() != Some(expected)
                 || !admin::clear_hold_tx(&tx, &expected.scope, None)?
             {
@@ -1569,7 +1569,7 @@ impl Store {
             let tx = self
                 .connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             let next_probe_at: Option<i64> = tx
                 .query_row(
                     "UPDATE provider_holds SET updated_at = ?1
@@ -1588,7 +1588,7 @@ impl Store {
                     |row| row.get(0),
                 )
                 .optional()
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             let mut events = Vec::new();
             if let Some(next_probe_at) = next_probe_at {
                 events.push(super::insert_daemon_event(
@@ -1676,7 +1676,7 @@ impl Store {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
 
         if command_binding(&tx, &request.id)?.is_some() {
             return Err(Error::new(
@@ -1762,7 +1762,7 @@ impl Store {
             &result_json,
             now,
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
         commit_transaction(tx, &self.write_faulted)?;
         Ok(Change { value, events })
     }
@@ -1787,7 +1787,7 @@ fn has_model_holds(connection: &Connection) -> Result<bool> {
             [],
             |row| row.get(0),
         )
-        .map_err(sql_error)
+        .map_err(sql_error!())
 }
 
 fn model_hold(connection: &Connection, agent: &Agent) -> Result<Option<ProviderHold>> {
@@ -1831,7 +1831,7 @@ pub(super) fn require_automatic_probe_due_tx(
             |row| row.get(0),
         )
         .optional()
-        .map_err(sql_error)?
+        .map_err(sql_error!())?
         .flatten();
     if probe_profile.as_deref() != Some(agent.profile.as_str()) {
         return Err(provider_held());
@@ -1955,7 +1955,7 @@ pub(super) fn admit_send_tx(
                 [command_id],
                 |row| row.get(0),
             )
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         if !owner {
             return Err(Error::new(
                 ErrorCode::NotAllowed,
@@ -1973,7 +1973,7 @@ pub(super) fn admit_send_tx(
             params![command_id, agent_num, generation],
             |row| row.get(0),
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     if !command_is_probe {
         return Err(Error::new(
             ErrorCode::SourceIntegrity,
@@ -2000,7 +2000,7 @@ pub(super) fn admit_send_tx(
                 core::MAX_AUTOMATIC_PROVIDER_PROBES
             ],
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     if changed != 1 {
         return Err(provider_held());
     }
@@ -2116,7 +2116,7 @@ pub(super) fn require_dispatch_tx(
                     params![hold.probe_command, command.id, parse_agent_id(&agent.id)?],
                     |row| row.get(0),
                 )
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             if owns_probe {
                 return Ok(());
             }
@@ -2255,7 +2255,7 @@ pub(super) fn terminal_tx(
                        AND kind IN ('rate_limit','quota')",
                     params![scope, command_id],
                 )
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             if changed != 1 {
                 return Err(Error::new(
                     ErrorCode::SourceIntegrity,
@@ -2349,7 +2349,7 @@ pub(super) fn command_terminal_tx(
                 |row| row.get(0),
             )
             .optional()
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let (probe_id, outcome) = match launch_probe {
             Some(probe_id) => (probe_id, "launch_failed"),
             None => (command_id.to_owned(), "send_failed"),
@@ -2361,7 +2361,7 @@ pub(super) fn command_terminal_tx(
                 |row| row.get(0),
             )
             .optional()
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         if let Some(scope) = scope
             && release_probe_claim_tx(tx, &probe_id, now)?
         {
@@ -2415,7 +2415,7 @@ pub(super) fn model_mismatch_tx(
          WHERE agent = ?1 AND generation = ?2 AND turn_id = ?3",
         params![parse_agent_id(&agent.id)?, agent.generation, turn_id],
     )
-    .map_err(sql_error)?;
+    .map_err(sql_error!())?;
     let restriction = ProviderRestriction {
         kind: ProviderRestrictionKind::ModelMismatch,
         retry_after: None,
@@ -2452,7 +2452,7 @@ fn record_restriction_tx(
                 |row| row.get(0),
             )
             .optional()
-            .map_err(sql_error)?
+            .map_err(sql_error!())?
         {
             scope = original;
         }
@@ -2501,7 +2501,7 @@ fn record_restriction_tx(
                     [&scope],
                     |row| row.get(0),
                 )
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             (hold.probe_command, hold.state, attempts, hold.held_since)
         }
         None => (None, ProviderHoldState::Held, 0, now),
@@ -2514,7 +2514,7 @@ fn record_restriction_tx(
     let active_task_probe: bool = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM provider_holds WHERE scope=?1 AND task_probe_op IS NOT NULL)",
         [&scope], |row| row.get(0),
-    ).map_err(sql_error)?;
+    ).map_err(sql_error!())?;
     let next_probe_at = if matches!(
         restriction.kind,
         ProviderRestrictionKind::RateLimit | ProviderRestrictionKind::Quota
@@ -2571,7 +2571,7 @@ fn record_restriction_tx(
             encode_json(&hold.source)?,
         ],
     )
-    .map_err(sql_error)?;
+    .map_err(sql_error!())?;
     sync_hold_wait_tx(tx, &hold, None, now)?;
     Ok(Some(super::insert_daemon_event(
         tx,
@@ -2603,7 +2603,7 @@ fn release_probe_claim_tx(tx: &Transaction<'_>, command_id: &str, now: i64) -> R
          WHERE probe_command = ?2 AND state = 'probing'",
             params![now, command_id],
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     Ok(changed == 1)
 }
 
@@ -2674,12 +2674,12 @@ fn retained_hold_sources(
                AND json_type(data, '$.source.harness') = 'text'
              ORDER BY seq",
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     let rows = statement
         .query_map(params![scope, held_since], |row| row.get::<_, String>(0))
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     rows.collect::<rusqlite::Result<Vec<_>>>()
-        .map_err(sql_error)
+        .map_err(sql_error!())
 }
 
 fn provider_scope_conflicts(scope: &str, harness: &str) -> bool {
@@ -2714,7 +2714,7 @@ fn pause_unknown_probe_tx(
              WHERE scope=?2 AND state='probing' AND probe_command=?3",
             params![now, scope, command_id],
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     if changed == 0 {
         return Ok(None);
     }
@@ -2745,7 +2745,7 @@ fn reschedule_failed_probe_tx(tx: &Transaction<'_>, scope: &str, now: i64) -> Re
                  updated_at = ?1 WHERE scope = ?2 AND state = 'held'",
             params![now, scope],
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
         return Ok(None);
     }
     let attempts: i64 = tx
@@ -2754,7 +2754,7 @@ fn reschedule_failed_probe_tx(tx: &Transaction<'_>, scope: &str, now: i64) -> Re
             [scope],
             |row| row.get(0),
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     let attempts = attempts.saturating_add(1);
     let next_probe_at =
         (!automatic_probe_paused(&hold)).then(|| next_automatic_probe_at(now, attempts));
@@ -2763,7 +2763,7 @@ fn reschedule_failed_probe_tx(tx: &Transaction<'_>, scope: &str, now: i64) -> Re
              updated_at = ?3 WHERE scope = ?4 AND state = 'held'",
         params![next_probe_at, attempts, now, scope],
     )
-    .map_err(sql_error)?;
+    .map_err(sql_error!())?;
     Ok(next_probe_at)
 }
 
@@ -2789,7 +2789,7 @@ fn has_intervening_same_scope_restriction_tx(
             params![probe_agent, generation, probe_command],
             |row| row.get(0),
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     // A pruned admission event fails here instead of clearing a hold on
     // incomplete history: pruning deletes a contiguous prefix, so a surviving
     // accepted event means the whole (accepted, terminal] range survives and
@@ -2817,7 +2817,7 @@ fn has_intervening_same_scope_restriction_tx(
             |row| row.get(0),
         )
         .optional()
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     let terminal_seq = terminal_seq.ok_or_else(|| {
         Error::new(
             ErrorCode::SourceIntegrity,
@@ -2838,7 +2838,7 @@ fn has_intervening_same_scope_restriction_tx(
                        AND json_type(e.data, '$.provider_restriction') = 'object'
                      ORDER BY e.seq LIMIT ?3",
                 )
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             let rows = statement
                 .query_map(
                     params![after, terminal_seq, INTERVENING_RESTRICTION_BATCH],
@@ -2851,10 +2851,10 @@ fn has_intervening_same_scope_restriction_tx(
                         ))
                     },
                 )
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             let mut candidates = Vec::new();
             for row in rows {
-                candidates.push(row.map_err(sql_error)?);
+                candidates.push(row.map_err(sql_error!())?);
             }
             candidates
         };

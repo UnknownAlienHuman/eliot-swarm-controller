@@ -3408,17 +3408,6 @@ impl PluginHost {
         if crash_nonce_stdin && let Some(value) = std::env::var_os("ELIOT_DEBUG_PLUGIN_PANIC") {
             command.env("ELIOT_DEBUG_PLUGIN_PANIC", value);
         }
-        #[cfg(debug_assertions)]
-        if crash_nonce_stdin
-            && self
-                .state
-                .data_root
-                .join(crate::stand_cleanup::STAND_MARKER)
-                .is_file()
-            && let Some(value) = std::env::var_os(eliot_core::limits::DEBUG_NATIVE_INACTIVITY_ENV)
-        {
-            command.env(eliot_core::limits::DEBUG_NATIVE_INACTIVITY_ENV, value);
-        }
         Ok(command)
     }
 
@@ -4078,10 +4067,26 @@ fn record_store_batch_rejection(
         "unknown" | "busy" | "not_allowed" | "stale_generation" => error.code.as_str(),
         _ => "rejected",
     };
-    // Only the Store's fixed fence diagnostic is safe here. Other
-    // persistence and validation messages can contain batch data.
-    let writer_fence =
-        (error.failure_where.as_deref() == Some("store.writer_fence")).then_some(error);
+    let mut safe_error = error.clone();
+    // These Store locations carry fixed diagnostics or a SQLite result code.
+    // Other messages may quote rejected event data.
+    let safe_store_detail = matches!(
+        error.failure_where.as_deref(),
+        Some(
+            "store.sqlite.persistence"
+                | "store.sqlite.constraint"
+                | "store.sqlite.statement"
+                | "store.sqlite.mapping"
+                | "store.source_batch.message"
+                | "store.source_batch.receipt"
+                | "store.writer_fence"
+        )
+    );
+    if !safe_store_detail {
+        *safe_error.message = validation.clone();
+    }
+    safe_error.diagnostics.clear();
+    safe_error.origin_evidence = None;
     crate::logging::record(
         &policy,
         code.as_str(),
@@ -4094,7 +4099,7 @@ fn record_store_batch_rejection(
             ("validation", &validation),
             ("outcome", outcome),
         ],
-        writer_fence,
+        Some(&safe_error),
     );
 }
 

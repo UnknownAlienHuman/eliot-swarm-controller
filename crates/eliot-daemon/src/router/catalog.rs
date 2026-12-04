@@ -407,6 +407,7 @@ impl Router {
         };
         let snapshot = if profile == crate::adhoc::adhoc_profile_name(&route.harness) {
             crate::adhoc::adhoc_snapshot(
+                &self.inner.data_root,
                 &route.harness,
                 None,
                 None,
@@ -613,6 +614,7 @@ impl Router {
             (cmd, None)
         };
         let mut snapshot = crate::adhoc::adhoc_snapshot(
+            &self.inner.data_root,
             harness,
             None,
             None,
@@ -1829,6 +1831,7 @@ impl Router {
                 let scope = cmd
                     .and_then(|cmd| {
                         crate::adhoc::adhoc_snapshot(
+                            root,
                             harness,
                             None,
                             None,

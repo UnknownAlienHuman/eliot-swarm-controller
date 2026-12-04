@@ -959,7 +959,7 @@ fn prove_runtime_command(
                     return Ok(false);
                 }
                 match data["code"].as_str() {
-                    Some("runtime_deadline") if rev == fact_rev => {}
+                    Some("task_budget_wall_exhausted" | "runtime_deadline") if rev == fact_rev => {}
                     Some("task_shutdown_interrupt") => {
                         let scope = eliot_core::CommandScope {
                             op_id: command.op_id.clone(),

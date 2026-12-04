@@ -65,7 +65,7 @@ impl Store {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let current = load_agent_by_num(&tx, agent_num)?.ok_or_else(|| {
             Error::new(ErrorCode::NotFound, format!("Agent {agent} was not found"))
         })?;
@@ -93,7 +93,7 @@ impl Store {
                 "SELECT family, source, mechanism FROM source_owners
                  WHERE agent = ?1 AND generation = ?2 ORDER BY family",
             )
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let rows = statement
             .query_map(params![agent_num, generation], |row| {
                 Ok((
@@ -102,10 +102,10 @@ impl Store {
                     row.get::<_, String>(2)?,
                 ))
             })
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let mut existing = rows
             .collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         drop(statement);
         // Compare only registered native-family ownership: Monitoring may
         // already have installed OS/Git/daemon rows for this generation, and

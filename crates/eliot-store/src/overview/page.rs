@@ -96,7 +96,10 @@ impl Store {
             .map(|value| Cursor::decode(value, filter))
             .transpose()?;
         self.ensure_committed_reads()?;
-        let tx = self.connection.unchecked_transaction().map_err(sql_error)?;
+        let tx = self
+            .connection
+            .unchecked_transaction()
+            .map_err(sql_error!())?;
         let access = DetailAccess::resolve(&tx, principal)?;
         if let Some(project) = filter
             && list_overview_projects(&tx, Some(project), None)?.is_empty()
@@ -157,7 +160,7 @@ impl Store {
         response.next_cursor = continuation.as_ref().map(encode_json).transpose()?;
         response.page_complete = continuation.is_none();
         request.validate_response(&response)?;
-        tx.commit().map_err(sql_error)?;
+        tx.commit().map_err(sql_error!(@ "COMMIT"))?;
         Ok(response)
     }
 }

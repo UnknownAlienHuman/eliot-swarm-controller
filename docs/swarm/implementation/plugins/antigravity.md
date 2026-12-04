@@ -21,7 +21,7 @@
 
 ## Инварианты, пределы и отказы
 
-- Пределы кадров и runtime deadlines заданы [runtime.md](../runtime.md); адаптер не расширяет их.
+- Пределы кадров и progress-stall contract заданы [runtime.md](../runtime.md); адаптер не расширяет их.
 - Неизвестный hook event, ошибка API или незаявленная capability дают явный unsupported/permanent error, а не тихое продолжение как successful delivery.
 - При потерянном ответе на отправку или отмену effect = unknown до сверки; вторая сессия не запускается автоматически.
 - Ключи входа и данные квоты не читаются адаптером; см. [security.md](../security.md).

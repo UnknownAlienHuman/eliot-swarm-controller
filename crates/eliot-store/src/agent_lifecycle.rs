@@ -5,19 +5,25 @@ use eliot_core::ErrorCode;
 use eliot_core::NativeChildActivityState;
 use eliot_core::api::AgentTreeResponse;
 
-fn delete_sql_error(error: rusqlite::Error) -> Error {
+fn delete_sql_error(error: rusqlite::Error, statement: &'static str) -> Error {
     if error.sqlite_error_code() == Some(rusqlite::ErrorCode::ConstraintViolation) {
         return Error::new(
             ErrorCode::SourceIntegrity,
             "Agent deletion violates a Store constraint",
         );
     }
-    sql_error(error)
+    translate_sql_error(error, statement, false)
+}
+
+macro_rules! delete_sql_error {
+    () => {
+        |error| delete_sql_error(error, sql_site!())
+    };
 }
 
 macro_rules! delete_db {
     ($expression:expr) => {
-        $expression.map_err(delete_sql_error)?
+        $expression.map_err(delete_sql_error!())?
     };
 }
 
@@ -206,7 +212,7 @@ fn current_agent_tree_tx(
                 "SELECT EXISTS(SELECT 1 FROM provider_holds h JOIN commands c ON c.id=h.probe_command
                                WHERE c.target=?1)",
                 [num], |r| r.get(0),
-            ).map_err(sql_error)?;
+            ).map_err(sql_error!())?;
             if bound {
                 return Err(Error::new(
                     ErrorCode::Busy,
@@ -240,7 +246,7 @@ fn current_agent_tree_tx(
             && unknown_generations_drained(tx, *num)?;
         let command: Option<(String, String, Option<i64>)> = tx
             .prepare_cached(&blocking_command_sql)
-            .map_err(sql_error)?
+            .map_err(sql_error!())?
             .query_row(
                 params![
                     num,
@@ -252,7 +258,7 @@ fn current_agent_tree_tx(
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .optional()
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         if let Some((command, state, generation)) = command {
             let generation =
                 generation.map_or_else(|| "unassigned".to_owned(), |value| value.to_string());
@@ -284,7 +290,7 @@ fn current_agent_tree_tx(
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .optional()
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         if let Some((turn, state, generation)) = turn {
             return Err(Error::new(
                 ErrorCode::Busy,
@@ -343,14 +349,14 @@ fn unknown_generations_drained(tx: &Transaction<'_>, agent: i64) -> Result<bool>
              UNION SELECT generation FROM turns WHERE agent=?1 AND state='unknown'
              LIMIT ?2",
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     let generations = statement
         .query_map(params![agent, MAX_PAGE_ENTRIES as i64 + 1], |row| {
             row.get::<_, Option<i64>>(0)
         })
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     for (index, generation) in generations.enumerate() {
-        let Some(generation) = generation.map_err(sql_error)? else {
+        let Some(generation) = generation.map_err(sql_error!())? else {
             return Ok(false);
         };
         if index == MAX_PAGE_ENTRIES
@@ -404,7 +410,7 @@ impl Store {
             let tx = self
                 .connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             if let Some(receipt) = agent_delete_receipt_tx(&tx, id, &digest)? {
                 return agent_delete_replay_result(receipt)
                     .map(|result| (Some(result), Vec::new()));
@@ -413,7 +419,7 @@ impl Store {
             let root = parse_agent_id(agent)?;
             let (members, current) = current_agent_tree_tx(&tx, root, None, true)?;
             prepare_delete_tree_tx(&tx, &members)?;
-            tx.rollback().map_err(sql_error)?;
+            tx.rollback().map_err(sql_error!(@ "ROLLBACK"))?;
             Ok((None, current))
         })();
         if outcome.is_err() && !self.connection.is_autocommit() {
@@ -474,7 +480,7 @@ impl Store {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         if let Some(receipt) = agent_delete_receipt_tx(&tx, id, &digest)? {
             return match receipt {
                 AgentDeleteReceipt::Pending => Err(Error::new(
@@ -494,10 +500,10 @@ impl Store {
         verify_agent_delete_snapshot(expected, &current)?;
         prepare_delete_tree_tx(&tx, &members)?;
         tx.execute_batch("DELETE FROM deleted_agents; DELETE FROM deleted_commands;")
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let result = encode_json(&agent_delete_pending_value())?;
         insert_write_tx(&tx, id, "owner", "agent.delete", &digest, &result, now)
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         commit_transaction(tx, &self.write_faulted)
     }
 
@@ -544,7 +550,7 @@ impl Store {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         match agent_delete_receipt_tx(&tx, id, &digest)? {
             Some(AgentDeleteReceipt::Pending) => {}
             Some(AgentDeleteReceipt::Completed(result)) => return Ok(result),
@@ -578,7 +584,7 @@ impl Store {
                     encode_json(&agent_delete_pending_value())?
                 ],
             )
-            .map_err(delete_sql_error)?;
+            .map_err(delete_sql_error!())?;
         if changed != 1 {
             return Err(Error::new(
                 ErrorCode::BadState,
@@ -590,12 +596,9 @@ impl Store {
                 && error.sqlite_error_code() != Some(rusqlite::ErrorCode::ConstraintViolation)
             {
                 self.write_faulted.set(true);
-                return Err(Error::new(
-                    ErrorCode::Unknown,
-                    "Agent deletion commit outcome is unknown",
-                ));
+                return Err(sql_error!(error, "COMMIT").with_code(ErrorCode::Unknown));
             }
-            return Err(delete_sql_error(error));
+            return Err(delete_sql_error(error, sql_site!("COMMIT")));
         }
         Ok(result)
     }
@@ -639,7 +642,7 @@ impl Store {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         match agent_delete_receipt_tx(&tx, id, &digest)? {
             Some(AgentDeleteReceipt::Pending) => {}
             Some(AgentDeleteReceipt::Completed(_) | AgentDeleteReceipt::Refused(_)) => {
@@ -671,7 +674,7 @@ impl Store {
                     encode_json(&agent_delete_pending_value())?
                 ],
             )
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         if changed != 1 {
             return Err(Error::new(
                 ErrorCode::BadState,
@@ -689,11 +692,11 @@ impl Store {
         let command: Option<String> = self.connection.query_row(
             "SELECT id FROM commands WHERE target=?1 AND state='unknown' ORDER BY created_at,id LIMIT 1",
             [num], |row| row.get(0),
-        ).optional().map_err(sql_error)?;
+        ).optional().map_err(sql_error!())?;
         let turn: Option<(i64, String)> = self.connection.query_row(
             "SELECT generation,turn_id FROM turns WHERE agent=?1 AND state='unknown' ORDER BY generation,turn_id LIMIT 1",
             [num], |row| Ok((row.get(0)?, row.get(1)?)),
-        ).optional().map_err(sql_error)?;
+        ).optional().map_err(sql_error!())?;
         Ok((
             command
                 .map(|id| self.get_command(&id))
@@ -729,7 +732,7 @@ impl Store {
             let tx = self
                 .connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             if let Some(result) =
                 super::cleanup::replay_cleanup_write(&tx, "owner", id, METHOD, &digest)?
             {
@@ -808,12 +811,12 @@ pub(crate) fn default_list_custody_agents(connection: &Connection) -> Result<Vec
             "SELECT DISTINCT owner FROM processes INDEXED BY processes_live_owner
              WHERE state IN ('running','unknown')",
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     let owners = statement
         .query_map([], |row| row.get::<_, String>(0))
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     for owner in owners {
-        let owner = owner.map_err(sql_error)?;
+        let owner = owner.map_err(sql_error!())?;
         let num = owner
             .strip_prefix("agent:a")
             .or_else(|| owner.strip_prefix("workspace:a"))
@@ -828,12 +831,12 @@ pub(crate) fn default_list_custody_agents(connection: &Connection) -> Result<Vec
             "SELECT DISTINCT agent FROM artifacts INDEXED BY artifacts_unknown_agent
              WHERE json_extract(body,'$.state')='unknown'",
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     let rows = statement
         .query_map([], |row| row.get::<_, i64>(0))
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     for row in rows {
-        agents.insert(row.map_err(sql_error)?);
+        agents.insert(row.map_err(sql_error!())?);
     }
     let mut statement = connection
         .prepare(
@@ -841,12 +844,12 @@ pub(crate) fn default_list_custody_agents(connection: &Connection) -> Result<Vec
              WHERE state='open' AND source!='daemon'
                AND source NOT IN ('os','git','workspace_process')",
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     let rows = statement
         .query_map([], |row| row.get::<_, i64>(0))
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     for row in rows {
-        agents.insert(row.map_err(sql_error)?);
+        agents.insert(row.map_err(sql_error!())?);
     }
     Ok(agents.into_iter().collect())
 }
@@ -882,7 +885,7 @@ pub(super) fn custody_blocker_tx(
         }),
     )
     .optional()
-    .map_err(sql_error)
+    .map_err(sql_error!())
 }
 
 fn prepare_delete_tree_tx(tx: &Transaction<'_>, members: &[i64]) -> Result<Vec<String>> {
@@ -987,7 +990,7 @@ fn prepare_delete_tree_tx(tx: &Transaction<'_>, members: &[i64]) -> Result<Vec<S
             ),
         ));
     }
-    let latest: i64=tx.query_row("SELECT COALESCE(MAX(seq),0) FROM events WHERE agent IN (SELECT id FROM deleted_agents)",[],|r|r.get(0)).map_err(delete_sql_error)?;
+    let latest: i64=tx.query_row("SELECT COALESCE(MAX(seq),0) FROM events WHERE agent IN (SELECT id FROM deleted_agents)",[],|r|r.get(0)).map_err(delete_sql_error!())?;
     // Rules traverse the global log. Per-Agent sources consume only their own
     // generation's history; the stopped-and-drained guard already excludes
     // every live source in the selected tree.
@@ -1019,11 +1022,11 @@ fn prepare_delete_tree_tx(tx: &Transaction<'_>, members: &[i64]) -> Result<Vec<S
                  WHERE t.depth<1000
              ) SELECT id FROM tree ORDER BY depth DESC",
         )
-        .map_err(delete_sql_error)?
+        .map_err(delete_sql_error!())?
         .query_map([], |r| r.get(0))
-        .map_err(delete_sql_error)?
+        .map_err(delete_sql_error!())?
         .collect::<rusqlite::Result<_>>()
-        .map_err(delete_sql_error)?;
+        .map_err(delete_sql_error!())?;
     if ids.len() != command_count {
         return Err(Error::new(
             ErrorCode::SourceIntegrity,
@@ -1222,15 +1225,15 @@ impl Store {
                AND json_extract(a.profile_snapshot,'$.route_binding') IS json_extract(?3,'$.route_binding')
                AND json_extract(e.data,'$.observation.observedAtMs') <= ?4
              ORDER BY json_extract(e.data,'$.observation.observedAtMs') DESC,e.seq DESC LIMIT 1",
-            ).map_err(sql_error)?;
+            ).map_err(sql_error!())?;
             let rows = query
                 .query_map(
                     params![harness, route_identity, encode_json(snapshot)?, now,],
                     |row| row.get::<_, String>(0),
                 )
-                .map_err(sql_error)?
+                .map_err(sql_error!())?
                 .collect::<rusqlite::Result<Vec<_>>>()
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             return complete(
                 rows.into_iter()
                     .rev()
@@ -1268,7 +1271,7 @@ impl Store {
                     AND ready.kind='session.ready' AND ready.source='stream'
                     AND ready.seq<e.seq AND ready.ts>?5))
              ORDER BY json_extract(e.data,'$.observation.observedAtMs') ASC,e.seq ASC LIMIT ?8",
-            ).map_err(sql_error)?;
+            ).map_err(sql_error!())?;
             let rows = query
                 .query_map(
                     params![
@@ -1283,9 +1286,9 @@ impl Store {
                     ],
                     |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
                 )
-                .map_err(sql_error)?
+                .map_err(sql_error!())?
                 .collect::<rusqlite::Result<Vec<_>>>()
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             let page_full = rows.len() >= MAX_QUOTA_ROWS_PER_PAGE as usize;
             for (data, seq) in rows {
                 let observation = decode_quota_observation(data)?;

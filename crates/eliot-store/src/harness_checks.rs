@@ -7,9 +7,7 @@
 //! while inconclusive outcomes can retry once. A repeated attributable failure
 //! blocks automatic routing until a subsequent pass.
 
-use super::{
-    Error, Result, Store, agent_from_record, agent_record_from_row, commit_transaction, sql_error,
-};
+use super::{Error, Result, Store, agent_from_record, agent_record_from_row, commit_transaction};
 use eliot_core::ErrorCode;
 use eliot_core::{
     self as core, HARNESS_CHECK_QUOTA_RETRY_SECS, MAX_HARNESS_CHECK_ERROR_BYTES,
@@ -170,18 +168,18 @@ impl Store {
                    AND json_type(profile_snapshot, '$._harness_check.version') = 'text'
                  ORDER BY id LIMIT ?2"
             ))
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let rows = statement
             .query_map(
                 params![after_num, (limit + 1) as i64],
                 agent_record_from_row,
             )
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let mut inspected = Vec::new();
         for row in rows {
             inspected.push(agent_from_record(
                 &self.connection,
-                row.map_err(sql_error)?,
+                row.map_err(sql_error!())?,
             )?);
         }
         let more = inspected.len() > limit;
@@ -216,7 +214,7 @@ impl Store {
             let tx = self
                 .connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             let current: Option<HarnessCheckRow> = tx
                 .query_row(
                     &format!("SELECT {COLUMNS} FROM harness_checks WHERE harness = ?1"),
@@ -224,7 +222,7 @@ impl Store {
                     row,
                 )
                 .optional()
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             let previous = current
                 .as_ref()
                 .and_then(|row| row.installed_version.clone());
@@ -256,7 +254,7 @@ impl Store {
                                 current.failure_error,
                             ],
                         )
-                        .map_err(sql_error)?;
+                        .map_err(sql_error!())?;
                     }
                     tx.execute(
                         "UPDATE harness_checks SET installed_version = ?2,
@@ -274,7 +272,7 @@ impl Store {
                             now
                         ],
                     )
-                    .map_err(sql_error)?;
+                    .map_err(sql_error!())?;
                     tx.execute(
                         "UPDATE harness_checks
                          SET (checked_version, checked_at, outcome, check_profile,
@@ -287,7 +285,7 @@ impl Store {
                            AND history.version_key = ?2",
                         params![harness, core::normalize_harness_version(harness, version)],
                     )
-                    .map_err(sql_error)?;
+                    .map_err(sql_error!())?;
                 }
             } else {
                 tx.execute(
@@ -302,7 +300,7 @@ impl Store {
                         now
                     ],
                 )
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             }
             let due: HarnessCheckRow = tx
                 .query_row(
@@ -310,7 +308,7 @@ impl Store {
                     params![harness],
                     row,
                 )
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             commit_transaction(tx, &self.write_faulted)?;
             Ok(due.check_due(now))
         })();
@@ -344,7 +342,7 @@ impl Store {
             let tx = self
                 .connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             let current: Option<HarnessCheckRow> = tx
                 .query_row(
                     &format!("SELECT {COLUMNS} FROM harness_checks WHERE harness = ?1"),
@@ -352,7 +350,7 @@ impl Store {
                     row,
                 )
                 .optional()
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             let Some(current) = current else {
                 return Err(Error::new(
                     ErrorCode::Invalid,
@@ -365,7 +363,7 @@ impl Store {
                     params![harness],
                     |row| row.get(0),
                 )
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             if attempted.is_some()
                 || !current.check_due(now)
                 || current
@@ -391,7 +389,7 @@ impl Store {
                         now,
                     ],
                 )
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             if reserved == 0 {
                 commit_transaction(tx, &self.write_faulted)?;
                 return Ok(false);
@@ -401,7 +399,7 @@ impl Store {
                      check_profile = ?4, updated_at = ?3 WHERE harness = ?1",
                 params![harness, version, now, profile],
             )
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
             commit_transaction(tx, &self.write_faulted)?;
             Ok(true)
         })();
@@ -424,7 +422,7 @@ impl Store {
             let tx = self
                 .connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             let (outcome, reason, step, message) = if let Some(failure) = failure {
                 check_step(failure.step)?;
                 let version_key = core::normalize_harness_version(harness, &version);
@@ -435,7 +433,7 @@ impl Store {
                         params![harness, version_key],
                         |row| Ok((row.get(0)?, row.get(1)?)),
                     )
-                    .map_err(sql_error)?;
+                    .map_err(sql_error!())?;
                 let confirmed = !failure.quota
                     && !failure.auth_pending
                     && attempts == core::HARNESS_CHECK_MAX_ATTEMPTS
@@ -478,7 +476,7 @@ impl Store {
                             failure.key, without_effect,
                         ],
                     )
-                    .map_err(sql_error)?;
+                    .map_err(sql_error!())?;
                     (OUTCOME_NOT_CHECKED, Some(reason), None, None)
                 }
             } else {
@@ -510,7 +508,7 @@ impl Store {
                         version,
                     ],
                 )
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             if changed != 1 {
                 return Err(Error::new(
                     ErrorCode::Invalid,
@@ -565,7 +563,7 @@ impl Store {
             )
             .optional()
             .map(Option::flatten)
-            .map_err(sql_error)
+            .map_err(sql_error!())
     }
 
     /// Read one harness self-check fact.
@@ -579,7 +577,7 @@ impl Store {
                 row,
             )
             .optional()
-            .map_err(sql_error)
+            .map_err(sql_error!())
     }
 
     /// Read every harness self-check fact, ordered by harness.
@@ -590,11 +588,11 @@ impl Store {
             .prepare_cached(&format!(
                 "SELECT {COLUMNS} FROM harness_checks ORDER BY harness"
             ))
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         stmt.query_map([], row)
-            .map_err(sql_error)?
+            .map_err(sql_error!())?
             .collect::<std::result::Result<Vec<_>, _>>()
-            .map_err(sql_error)
+            .map_err(sql_error!())
     }
 
     /// Find a live diagnostic Agent for the exact installed version.
@@ -614,7 +612,7 @@ impl Store {
                 |row| Ok(super::format_agent_id(row.get(0)?)),
             )
             .optional()
-            .map_err(sql_error)
+            .map_err(sql_error!())
     }
 
     /// True after a failed check, until a later run passes.
@@ -628,7 +626,7 @@ impl Store {
                 |row| row.get(0),
             )
             .optional()
-            .map_err(sql_error)
+            .map_err(sql_error!())
             .map(Option::unwrap_or_default)
     }
 
@@ -658,7 +656,7 @@ impl Store {
                         |row| row.get::<_, bool>(0),
                     )
                     .optional()
-                    .map_err(sql_error)?
+                    .map_err(sql_error!())?
                     .unwrap_or(true);
                 if available {
                     due.push((row.harness, version));
@@ -676,18 +674,18 @@ impl Store {
             let tx = self
                 .connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             let released = {
                 let mut stmt = tx
                     .prepare_cached(
                         "UPDATE harness_checks SET attempted_version = NULL, attempted_at = 0,
                          updated_at = ?1 WHERE attempted_version IS NOT NULL RETURNING harness",
                     )
-                    .map_err(sql_error)?;
+                    .map_err(sql_error!())?;
                 stmt.query_map([now], |row| row.get(0))
-                    .map_err(sql_error)?
+                    .map_err(sql_error!())?
                     .collect::<std::result::Result<Vec<_>, _>>()
-                    .map_err(sql_error)?
+                    .map_err(sql_error!())?
             };
             commit_transaction(tx, &self.write_faulted)?;
             Ok(released)
@@ -713,7 +711,7 @@ impl Store {
                 params![harness, reason, now],
             )
             .map(|_| ())
-            .map_err(sql_error);
+            .map_err(sql_error!());
         self.fault_on_persistence_error(&result);
         result
     }
@@ -732,7 +730,7 @@ impl Store {
                 |row| row.get(0),
             )
             .optional()
-            .map_err(sql_error)
+            .map_err(sql_error!())
             .map(|calls| calls.unwrap_or(0))
     }
 }
@@ -743,5 +741,5 @@ fn harness_check_idle(db: &rusqlite::Connection, harness: &str) -> Result<bool> 
         [harness],
         |row| row.get(0),
     )
-    .map_err(sql_error)
+    .map_err(sql_error!())
 }

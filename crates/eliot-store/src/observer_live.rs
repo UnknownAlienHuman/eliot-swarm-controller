@@ -40,7 +40,7 @@ pub(super) fn require_transcript_families(
         let owner: Option<(String,String)> = connection.query_row(
             "SELECT source, mechanism FROM source_owners WHERE agent = ?1 AND generation = ?2 AND family = ?3",
             params![id,agent.generation,family], |row| Ok((row.get(0)?,row.get(1)?)),
-        ).optional().map_err(sql_error)?;
+        ).optional().map_err(sql_error!())?;
         if owner
             .as_ref()
             .is_none_or(|(owner, mechanism)| owner != source || mechanism != "rollout_tail")
@@ -318,7 +318,7 @@ impl Store {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let agent = load_agent_by_num(&tx, id)?
             .ok_or_else(|| Error::new(ErrorCode::NotFound, "health Agent was not found"))?;
         match expected_subject {
@@ -407,7 +407,7 @@ pub(super) fn update_open_source_health(
              WHERE agent = ?3 AND generation = ?4 AND source = ?5 AND state = 'open'",
             params![health, now, agent, generation, source],
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     if changed != 1 {
         return Err(Error::new(
             ErrorCode::SourceIntegrity,

@@ -145,15 +145,15 @@ impl Store {
                 let mut statement = self
                     .connection
                     .prepare_cached(&page.sql)
-                    .map_err(sql_error)?;
+                    .map_err(sql_error!())?;
                 let rows = statement
                     .query_map(
                         rusqlite::params_from_iter(page.params.iter()),
                         agent_record_from_row,
                     )
-                    .map_err(sql_error)?;
+                    .map_err(sql_error!())?;
                 rows.collect::<rusqlite::Result<Vec<_>>>()
-                    .map_err(sql_error)?
+                    .map_err(sql_error!())?
             };
             let summaries = self.summaries_from_records(records, now_ms)?;
             if let Some(revision) = revision
@@ -171,12 +171,12 @@ impl Store {
         let total: i64 = self
             .connection
             .prepare_cached(&total_page.sql)
-            .map_err(sql_error)?
+            .map_err(sql_error!())?
             .query_row(
                 rusqlite::params_from_iter(total_page.params.iter()),
                 |row| row.get(0),
             )
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let state_totals = if filter.states.is_some() {
             let mut all_states = filter.clone();
             all_states.states = None;
@@ -184,18 +184,18 @@ impl Store {
             let mut statement = self
                 .connection
                 .prepare_cached(&select.sql)
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             let rows = statement
                 .query_map(rusqlite::params_from_iter(select.params.iter()), |row| {
                     Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
                 })
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             let mut totals: Vec<_> = AGENT_LIST_STATES
                 .into_iter()
                 .map(|state| AgentStateTotal { state, total: 0 })
                 .collect();
             for row in rows {
-                let (state, total) = row.map_err(sql_error)?;
+                let (state, total) = row.map_err(sql_error!())?;
                 let state: AgentState = parse_enum(&state, "Agent state")?;
                 let entry = totals
                     .iter_mut()
@@ -542,7 +542,7 @@ impl Store {
             organization::organization_group(),
             agent_preview("a", "?2", self.has_first_owner_message)
         );
-        let mut statement = self.connection.prepare_cached(&sql).map_err(sql_error)?;
+        let mut statement = self.connection.prepare_cached(&sql).map_err(sql_error!())?;
         statement
             .query_map(
                 params![
@@ -557,9 +557,9 @@ impl Store {
                     ))
                 },
             )
-            .map_err(sql_error)?
+            .map_err(sql_error!())?
             .collect::<rusqlite::Result<_>>()
-            .map_err(sql_error)
+            .map_err(sql_error!())
     }
 }
 

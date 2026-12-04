@@ -3,7 +3,7 @@
 use super::{
     Error, Result, Store, canonical, command_binding, commit_transaction, digest_id_bound,
     encode_json, format_agent_id, insert_write_tx, load_agent_by_num, load_command_record,
-    load_turn, parse_agent_id, process_record_from_row, sql_error, validate_id_age, validate_limit,
+    load_turn, parse_agent_id, process_record_from_row, validate_id_age, validate_limit,
     validate_ulid, workspace, write_binding, write_exists,
 };
 use eliot_core::ErrorCode;
@@ -133,7 +133,7 @@ impl Store {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         if let Some((old_principal, old_method, old_digest, old_result)) =
             write_binding(&tx, &request.id)?
         {
@@ -186,7 +186,7 @@ impl Store {
                 [],
                 |row| row.get(0),
             )
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         if active >= MAX_ACTIVE_AGENT_WAKES {
             return Err(Error::new(
                 ErrorCode::Capacity,
@@ -202,7 +202,7 @@ impl Store {
                 params![agent_num, generation],
                 |row| row.get(0),
             )
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         if open_for_agent {
             return Err(Error::new(
                 ErrorCode::Conflict,
@@ -242,7 +242,7 @@ impl Store {
                 expires_at,
             ],
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
         insert_write_tx(
             &tx,
             &request.id,
@@ -252,7 +252,7 @@ impl Store {
             &result,
             now,
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
         commit_transaction(tx, &self.write_faulted)?;
         Ok(response)
     }
@@ -291,18 +291,18 @@ impl Store {
                      ORDER BY created_at, id LIMIT ?3"
                 }
             })
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let raw = match after {
             None => statement
                 .query_map([limit as i64], wake_row)
-                .map_err(sql_error)?,
+                .map_err(sql_error!())?,
             Some((created_at, id)) => statement
                 .query_map(params![created_at, id, limit as i64], wake_row)
-                .map_err(sql_error)?,
+                .map_err(sql_error!())?,
         };
         let mut rows = Vec::new();
         for row in raw {
-            rows.push(decode_wake_row(row.map_err(sql_error)?)?);
+            rows.push(decode_wake_row(row.map_err(sql_error!())?)?);
         }
         Ok(rows)
     }
@@ -360,7 +360,7 @@ impl Store {
                 process_record_from_row,
             )
             .optional()
-            .map_err(sql_error)
+            .map_err(sql_error!())
     }
 
     /// Read the retained result of one already-authorized Run command.
@@ -419,7 +419,7 @@ impl Store {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let Some(agent_num) = wake_agent_num(&tx, id, generation)? else {
             return Ok(false);
         };
@@ -430,7 +430,7 @@ impl Store {
                  WHERE id = ?2 AND generation = ?3 AND state = 'waiting'",
                 params![now, id, generation],
             )
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
             commit_transaction(tx, &self.write_faulted)?;
             return Ok(false);
         }
@@ -447,7 +447,7 @@ impl Store {
                    ))",
                 params![fact, now, id, generation, allow_equal_seconds_deadline],
             )
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         commit_transaction(tx, &self.write_faulted)?;
         Ok(changed == 1)
     }
@@ -473,7 +473,7 @@ impl Store {
             let tx = self
                 .connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             let current: Option<(i64, Option<String>)> = tx
                 .query_row(
                     "SELECT delivery_attempts, fact FROM agent_wakes
@@ -482,7 +482,7 @@ impl Store {
                     |row| Ok((row.get(0)?, row.get(1)?)),
                 )
                 .optional()
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             let Some((attempts, fact)) = current else {
                 return Ok(false);
             };
@@ -502,7 +502,7 @@ impl Store {
                      WHERE id = ?4 AND generation = ?5 AND state = 'satisfied'",
                     params![next_attempt, failed_fact, now, id, generation],
                 )
-                .map_err(sql_error)?
+                .map_err(sql_error!())?
             } else {
                 let delay_ms = 500_i64.saturating_mul(1_i64 << attempts.min(6)).min(30_000);
                 tx.execute(
@@ -511,7 +511,7 @@ impl Store {
                      WHERE id = ?3 AND generation = ?4 AND state = 'satisfied'",
                     params![next_attempt, now.saturating_add(delay_ms), id, generation],
                 )
-                .map_err(sql_error)?
+                .map_err(sql_error!())?
             };
             commit_transaction(tx, &self.write_faulted)?;
             Ok(changed == 1)
@@ -545,7 +545,7 @@ impl Store {
                AND state IN ('waiting','satisfied','delivery_pending')",
             params![state, now, id, generation, command_id],
         );
-        let outcome = result.map_err(sql_error);
+        let outcome = result.map_err(sql_error!());
         self.fault_on_persistence_error(&outcome);
         outcome.map(|changed| changed == 1)
     }
@@ -558,7 +558,7 @@ impl Store {
                AND state IN ('waiting','satisfied')",
             params![now, id, generation],
         );
-        let outcome = result.map_err(sql_error);
+        let outcome = result.map_err(sql_error!());
         self.fault_on_persistence_error(&outcome);
         outcome.map(|changed| changed == 1)
     }
@@ -590,7 +590,7 @@ impl Store {
              )",
             params![cutoff, limit as i64],
         );
-        let outcome = result.map_err(sql_error);
+        let outcome = result.map_err(sql_error!());
         self.fault_on_persistence_error(&outcome);
         outcome
     }
@@ -615,7 +615,7 @@ impl Store {
                AND state IN ('satisfied','delivery_pending')",
             params![id, generation, command_id],
         );
-        let outcome = result.map_err(sql_error);
+        let outcome = result.map_err(sql_error!());
         self.fault_on_persistence_error(&outcome);
         outcome.map(|changed| changed == 1)
     }
@@ -706,7 +706,7 @@ fn validate_condition_scope(
                     ],
                     |row| row.get(0),
                 )
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             if !found {
                 return Err(Error::new(
                     ErrorCode::NotAllowed,
@@ -953,7 +953,7 @@ fn wake_agent_num(tx: &Transaction<'_>, id: &str, generation: i64) -> Result<Opt
         |row| row.get(0),
     )
     .optional()
-    .map_err(sql_error)
+    .map_err(sql_error!())
 }
 
 pub(super) fn unique_wake_command_id(tx: &Transaction<'_>, wake_id: &str) -> Result<String> {
@@ -971,7 +971,7 @@ pub(super) fn unique_wake_command_id(tx: &Transaction<'_>, wake_id: &str) -> Res
                 [&id],
                 |row| row.get(0),
             )
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         if id != wake_id
             && command_binding(tx, &id)?.is_none()
             && write_binding(tx, &id)?.is_none()

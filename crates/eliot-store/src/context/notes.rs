@@ -1,4 +1,4 @@
-use crate::{Result, sql_error};
+use crate::Result;
 use eliot_core::{BACKGROUND_WAKE_NOTE_KIND, ContextNoteCounters};
 use rusqlite::{Connection, params};
 
@@ -83,7 +83,7 @@ pub(crate) fn read_counters(
                     ) THEN 1 ELSE 0 END)
          FROM outcomes AS outcome JOIN commands AS c ON c.id = outcome.id
          GROUP BY kind ORDER BY kind"
-    )).map_err(sql_error)?;
+    )).map_err(sql_error!())?;
     let rows = statement
         .query_map(params![since, until, PROBE_LIMIT], |row| {
             Ok(ContextNoteCounters {
@@ -95,10 +95,10 @@ pub(crate) fn read_counters(
                 expired: 0,
             })
         })
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     let mut counts = rows
         .collect::<std::result::Result<Vec<_>, _>>()
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     let settled = counts
         .iter()
         .map(|count| count.delivered + count.cancelled)
@@ -122,7 +122,7 @@ pub(crate) fn read_counters(
             params![since, until, PROBE_LIMIT],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     if bg_total > 0 {
         counts.push(ContextNoteCounters {
             kind: BACKGROUND_WAKE_NOTE_KIND.to_owned(),

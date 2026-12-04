@@ -361,7 +361,7 @@ impl Store {
             let tx = self
                 .connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             if let Some(value) = write.replay(&tx)? {
                 return Ok(Change {
                     value,
@@ -443,7 +443,7 @@ fn load_row(conn: &Connection, project: &str) -> Result<Option<AssignmentRow>> {
         "SELECT manager, manager_generation, epoch, revision FROM project_assignments WHERE project=?1",
         [project],
         |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-    ).optional().map_err(sql_error)
+    ).optional().map_err(sql_error!())
 }
 
 fn startup_blocks_release(conn: &Connection, assignment: &ProjectAssignment) -> Result<bool> {
@@ -481,7 +481,7 @@ pub(super) fn read_assignment(conn: &Connection, project: &str) -> Result<Projec
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         )
         .optional()
-        .map_err(sql_error)?
+        .map_err(sql_error!())?
         .unwrap_or_default();
     let (manager, state) = if let Some(remote) = remote {
         (
@@ -590,14 +590,14 @@ pub(super) fn bind_manager_workspace(
          UNION ALL SELECT worktree_path FROM workspaces WHERE phase <> 'removed'
          AND (?2 OR worktree_path <> ?3)",
     )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     for other in rows
         .query_map(params![project, adopted, path], |row| {
             row.get::<_, String>(0)
         })
-        .map_err(sql_error)?
+        .map_err(sql_error!())?
     {
-        if workspaces_overlap(path, &other.map_err(sql_error)?) {
+        if workspaces_overlap(path, &other.map_err(sql_error!())?) {
             return Err(Error::new(
                 ErrorCode::IdConflict,
                 "bound worktree overlaps a retained worktree",
@@ -637,12 +637,12 @@ fn require_no_adoption_writers(tx: &Transaction<'_>, path: &str) -> Result<()> {
                          AND p.owner IN ('agent:a' || a.id || '#' || a.generation,
                                          'workspace:a' || a.id || '#' || a.generation)))",
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     for other in statement
         .query_map([], |row| row.get::<_, String>(0))
-        .map_err(sql_error)?
+        .map_err(sql_error!())?
     {
-        if workspaces_overlap(path, &other.map_err(sql_error)?) {
+        if workspaces_overlap(path, &other.map_err(sql_error!())?) {
             return Err(Error::new(
                 ErrorCode::IdConflict,
                 "adopted checkout overlaps a live Agent workspace",
@@ -665,7 +665,7 @@ pub(super) fn workspace_path_bound(conn: &Connection, path: &str) -> Result<bool
         [path],
         |row| row.get(0),
     )
-    .map_err(sql_error)
+    .map_err(sql_error!())
 }
 
 pub(super) fn reserve_launch(

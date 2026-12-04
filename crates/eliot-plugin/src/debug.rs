@@ -10,6 +10,8 @@
 //! strips them from retained stderr tails and routes them to the daemon
 //! log in debug mode; in standard mode they are diagnostic loss only.
 
+use std::io::Write;
+
 /// One parsed debug line, after the `ELIOT_DEBUG ` prefix.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DebugRecord {
@@ -108,6 +110,7 @@ pub fn record(code: &'static str, ids: &[(&str, &str)], fields: &[(&str, u64)]) 
     if let Ok(line) = serde_json::to_string(&serde_json::Value::Object(map))
         && line.len() <= 4096
     {
-        eprintln!("ELIOT_DEBUG {line}");
+        // A detached Runtime can outlive the daemon that owns this pipe.
+        let _ = writeln!(std::io::stderr().lock(), "ELIOT_DEBUG {line}");
     }
 }

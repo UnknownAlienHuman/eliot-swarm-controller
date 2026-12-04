@@ -19,31 +19,35 @@
 
 The detached Runtime keeps the original start binding for `AgentGeneration`
 and `TaskAttempt`. Its owned OpenCode server uses the existing bounded HTTP,
-SSE and message history readers. A Task Attempt uses its own native store and
-Attempt-scoped Swarm MCP transport. Task readiness proves the session identity,
+SSE and message history readers. A Task Attempt uses Attempt-scoped Swarm
+MCP transport and a retained native scope. Task readiness proves the session identity,
 Workspace, frozen model and native subagent denial before business input.
 
-Named native integration profiles use one connection reported by OpenCode in
-the exact catalogue or launch store and environment. For a new isolated
-store, configure the provider's native credential environment name in the
-profile's `pass_env`. OpenCode resolves it in the child process. A retained
-session uses its original store and can keep its existing native login.
-An absent or ambiguous selected integration refuses readiness. The Console
+Native integration profiles use one connection reported by OpenCode in the
+exact catalogue or launch database and environment. `swarm auth login opencode`
+opens a standalone login for the selected daemon. OpenCode saves that login in
+`native-login/opencode/opencode.db` under the daemon data directory. Native-login
+launches use that database with separate config, processes and exact session
+bindings. The adapter uses foreground `serve`. A fresh launch checks approved
+`pass_env` credentials in its isolated store before trying the native login.
+A retained session uses its original database. A missing connection before
+`serve` holds the Task for Owner sign-in and explicit resume once process exit
+is proven. An ambiguous selected integration refuses readiness. The Console
 uses the native auth-list metadata, and typed local-provider launches use
 their own approved environment reference.
 
 Task turn steering, in-place Task revision and credential rotation, per-send
 effort overrides and interactive Task-native approval and form handling are
 unsupported. Ordinary chat keeps its existing native approvals and settings.
-The ordinary OpenCode Runtime uses the default daemon-loss bound. It does not
-advertise configurable Agent Runtime turn and tool deadlines.
+The ordinary OpenCode Runtime uses the shared Runtime progress-stall detector
+for Agent and Task turns, together with the default daemon-loss bound.
 
 ## Инварианты, пределы и отказы
 
 - Вызов prompt без доступного idempotency key подчиняется автомату Delivery. При потерянном ответе исход unknown; автоматического второго prompt нет.
 - Только ответ HTTP/RPC с проверенным структурным статусом может поставить Hold. Ошибка только текстом может дать Stop reason = provider_hint, не Hold.
 - Сессия и очередь prompt принадлежат server API. Поведение при рестарте сервера не предполагается; после reconnect адаптер сначала читает status/session state.
-- Общие пределы кадров и runtime deadlines: [runtime.md](../runtime.md). Hook timeout и его fail-open путь: [hooks.md](../hooks.md).
+- Общие пределы кадров и progress-stall contract: [runtime.md](../runtime.md). Hook timeout и его fail-open путь: [hooks.md](../hooks.md).
 - Local provider сохраняет проверку provider/model id, явного URL и имён передаваемого env; config headers сравниваются по digest без экспорта значений. Permission/form replies привязаны к session/turn и предложенным choices, применяются один раз. Неизвестный MCP status не равен connected, неизвестный context limit не равен нулю. Владельческие native approvals и tools проходят обычный native путь без второго Swarm разрешения.
 
 ## Внешние факты и проверка
