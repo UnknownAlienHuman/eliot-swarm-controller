@@ -18,8 +18,23 @@ mod preview;
 
 const MS_PER_SECOND: i64 = 1_000;
 const MS_PER_DAY: i64 = 24 * 60 * 60 * MS_PER_SECOND;
+const EXTERNAL_CALL_RETENTION_MS: i64 = EXTERNAL_CALL_RETRY_WINDOW_MS + RETRY_CLOCK_SKEW_MS + 1;
+// A delivery's lookup may include both admission and readback clock skew.
+const DELIVERY_RETENTION_MS: i64 = EXTERNAL_CALL_RETENTION_MS + RETRY_CLOCK_SKEW_MS;
 /// Event retention amortizes commit overhead over one bounded sequence range.
 const RETENTION_EVENT_BATCH_ENTRIES: i64 = 512;
+// Task readers use these immutable decision facts even after the general
+// Event replay floor advances past them.
+const PRUNABLE_EVENT_KIND: &str = "kind NOT IN (
+    'task.stop','task.stop_confirmed','task.stop_unknown',
+    'task.integration_stop_after_merge','task.integration_stop_applied',
+    'task.verdict_recorded','task.verdict_gate','task.review_accepted','task.review_rejected',
+    'task.gate_opened','task.gate_auto_approved','task.gate_approved','task.gate_rejected',
+    'task.gate_superseded','task.budget_gate_opened','task.budget_gate_approved',
+    'task.dependency_proposed','task.dependency_edit_rejected',
+    'task.workspace_cleanup_wait','task.workspace_cleanup_approved','task.workspace_cleanup_rejected'
+)";
+const OWNER_WAIT_CLOSED: &str = "(recipient<>0 OR owner_wait_closed_at IS NOT NULL)";
 /// Process, command and write retention delete at most this many rows
 /// of each kind per Store-lock acquisition. The daemon releases it between calls.
 const RETENTION_BATCH_ENTRIES: i64 = 128;
@@ -148,6 +163,8 @@ struct RetentionCutoffs {
     processes: Option<i64>,
     commands: Option<i64>,
     mail: Option<i64>,
+    deliveries: i64,
+    writes: i64,
 }
 
 fn retention_cutoffs(
@@ -183,8 +200,10 @@ fn retention_cutoffs(
             // millisecond so the integer-millisecond boundary favors
             // retention: a ULID generated exactly the skew ahead of its
             // row still reads expired after pruning.
-            let retry_floor = RETRY_WINDOW_MS + RETRY_CLOCK_SKEW_MS + 1;
-            Some(now.saturating_sub(days.saturating_mul(MS_PER_DAY).max(retry_floor)))
+            let window = days
+                .saturating_mul(MS_PER_DAY)
+                .max(EXTERNAL_CALL_RETENTION_MS);
+            Some(now.saturating_sub(window))
         }
         None => None,
     };
@@ -215,6 +234,8 @@ fn retention_cutoffs(
         processes: processes_seconds.map(seconds_cutoff),
         commands: commands_cutoff,
         mail: mail_cutoff,
+        deliveries: now.saturating_sub(DELIVERY_RETENTION_MS),
+        writes: now.saturating_sub(EXTERNAL_CALL_RETENTION_MS),
     })
 }
 
@@ -314,18 +335,13 @@ impl Store {
         };
         let (cleanup_plans_deleted, artifact_tombstones_deleted) =
             self.prune_cleanup_metadata(now)?;
-        let (commands_deleted, writes_deleted) = match cutoffs.commands {
-            Some(cutoff) => self.prune_commands_and_writes(cutoff)?,
-            None => (0, 0),
-        };
-        let mail_deleted = match cutoffs.mail {
-            Some(cutoff) => self.prune_mail(cutoff)?,
+        let commands_deleted = match cutoffs.commands {
+            Some(cutoff) => self.prune_commands(cutoff)?,
             None => 0,
         };
-        let digests_deleted = match cutoffs.commands {
-            Some(cutoff) => self.prune_delivered_digests(cutoff)?,
-            None => 0,
-        };
+        let writes_deleted = self.prune_writes(cutoffs.writes)?;
+        let mail_deleted = self.prune_mail(cutoffs.deliveries, cutoffs.mail)?;
+        let digests_deleted = self.prune_delivered_digests(cutoffs.deliveries)?;
         // Exited child rows have an independent, shorter age window.
         let (processes_deleted, processes_examined, process_scan_more) = match cutoffs.processes {
             Some(cutoff) => self.prune_exited_processes(cutoff)?,
@@ -422,9 +438,12 @@ impl Store {
         // A large expired prefix must not be scanned again on every batch.
         let batch_end: Option<i64> = tx
             .query_row(
-                "SELECT MAX(seq) FROM (
-                     SELECT seq FROM events WHERE seq > ?1 ORDER BY seq LIMIT ?2
-                 )",
+                &format!(
+                    "SELECT MAX(seq) FROM (
+                         SELECT seq FROM events WHERE seq > ?1 AND {PRUNABLE_EVENT_KIND}
+                         ORDER BY seq LIMIT ?2
+                     )"
+                ),
                 params![pruned_through, RETENTION_EVENT_BATCH_ENTRIES],
                 |row| row.get(0),
             )
@@ -438,9 +457,10 @@ impl Store {
             commit_transaction(tx, &self.write_faulted)?;
             return Ok((0, pruned_through));
         }
+        let filter = format!("seq > ?1 AND seq <= ?2 AND {PRUNABLE_EVENT_KIND}");
         let last_deleted: Option<i64> = tx
             .query_row(
-                "SELECT MAX(seq) FROM events WHERE seq > ?1 AND seq <= ?2",
+                &format!("SELECT MAX(seq) FROM events WHERE {filter}"),
                 params![pruned_through, end],
                 |row| row.get(0),
             )
@@ -451,11 +471,11 @@ impl Store {
         };
         db!(crate::event_coverage::record_event_pruning_tx(
             &tx,
-            "seq > ?1 AND seq <= ?2",
+            &filter,
             params![pruned_through, last_deleted],
         ));
         let deleted = db!(tx.execute(
-            "DELETE FROM events WHERE seq > ?1 AND seq <= ?2",
+            &format!("DELETE FROM events WHERE {filter}"),
             params![pruned_through, last_deleted],
         ));
         // The allocator row in sqlite_sequence is deliberately untouched: event
@@ -474,7 +494,7 @@ impl Store {
         Ok((deleted as i64, last_deleted))
     }
 
-    fn prune_commands_and_writes(&mut self, cutoff: i64) -> Result<(i64, i64)> {
+    fn prune_commands(&mut self, cutoff: i64) -> Result<i64> {
         // Bounded candidate sweep through the persistent keyset cursor:
         // successive passes resume past the last examined expired root instead
         // of restarting at the oldest, so kept roots are not revisited every
@@ -577,9 +597,21 @@ impl Store {
                 .map(|member| member.id.as_str()),
         )
         .map_err(sql_error)?;
-        let writes = prune_writes_tx(&tx, cutoff)?;
+        if deleted > 0 {
+            advance_external_call_id_fence_tx(&tx, cutoff).map_err(sql_error)?;
+        }
         commit_transaction(tx, &self.write_faulted)?;
-        Ok((deleted, writes))
+        Ok(deleted)
+    }
+
+    fn prune_writes(&mut self, cutoff: i64) -> Result<i64> {
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(sql_error)?;
+        let deleted = prune_writes_tx(&tx, cutoff)?;
+        commit_transaction(tx, &self.write_faulted)?;
+        Ok(deleted)
     }
 
     /// Delete one bounded batch of delivered digests whose delivery is older
@@ -589,7 +621,7 @@ impl Store {
     /// replays an effect: the digest mail row is untouched, and a later
     /// re-registration of a pruned id reads `id_expired` through the
     /// write-id age rule instead of a new row.
-    fn prune_delivered_digests(&mut self, cutoff: i64) -> Result<i64> {
+    fn prune_delivered_digests(&mut self, delivery_cutoff: i64) -> Result<i64> {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -599,7 +631,7 @@ impl Store {
                 "DELETE FROM completion_digests WHERE id IN ({})",
                 prune_digest_select()
             ),
-            params![cutoff, MAX_PAGE_ENTRIES as i64],
+            params![delivery_cutoff, MAX_PAGE_ENTRIES as i64],
         ));
         commit_transaction(tx, &self.write_faulted)?;
         Ok(deleted as i64)
@@ -661,13 +693,10 @@ impl Store {
         Ok((deleted as i64, examined, more))
     }
 
-    /// Delete one bounded mail batch: acknowledged messages whose read time is
-    /// older than the mail cutoff, followed by legacy unread advisory messages
-    /// admitted before that cutoff for terminal Agents. Other unread rows never
-    /// match. Deletion is silent: no events are emitted. Later reads of a
-    /// removed delivery return `history_gap` through the shared absent-id age
-    /// rule, and a retried ack treats it as already acked.
-    fn prune_mail(&mut self, cutoff: i64) -> Result<i64> {
+    /// Delete one bounded batch of terminal Delivery rows by their ack time,
+    /// then apply the configured legacy mail window to unread advisory rows.
+    /// Ordinary unread mail and pending owner-wait deliveries remain retained.
+    fn prune_mail(&mut self, delivery_cutoff: i64, legacy_mail_cutoff: Option<i64>) -> Result<i64> {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -675,14 +704,14 @@ impl Store {
         let deleted = db!(tx.execute(
             &format!(
                 "DELETE FROM messages WHERE delivery_id IN ({})",
-                prune_acknowledged_mail_select()
+                prune_acknowledged_mail_select(OWNER_WAIT_CLOSED)
             ),
-            params![cutoff, MAX_PAGE_ENTRIES as i64],
+            params![delivery_cutoff, MAX_PAGE_ENTRIES as i64],
         ));
         let advisory_limit = MAX_PAGE_ENTRIES.saturating_sub(deleted);
         let mut advisory_cursor = self.retention_attention_advisory_cursor;
         let mut advisory_deleted = 0;
-        if advisory_limit > 0 {
+        if let Some(cutoff) = legacy_mail_cutoff.filter(|_| advisory_limit > 0) {
             let (after_time, after_id) = advisory_cursor.unwrap_or((i64::MIN, i64::MIN));
             let candidates: Vec<(i64, i64, bool)> = {
                 let mut statement = tx
@@ -767,11 +796,11 @@ fn prune_digest_select() -> String {
     )
 }
 
-fn prune_acknowledged_mail_select() -> String {
+fn prune_acknowledged_mail_select(owner_wait_closed: &str) -> String {
     format!(
         "SELECT delivery_id FROM messages
         WHERE {MAIL_ACKNOWLEDGED} AND {ACK_AGE} AND {ACK_UNPINNED}
-          AND (recipient<>0 OR owner_wait_closed_at IS NOT NULL)
+          AND {owner_wait_closed}
         ORDER BY read_at, delivery_id LIMIT ?2"
     )
 }
@@ -908,12 +937,7 @@ fn event_prune_end(
             blocker = Some(reason);
         }
     }
-    let has_triggers: bool = db!(tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='trigger_checkpoints' AND type='table')",
-        [],
-        |row| row.get(0),
-    ));
-    if has_triggers {
+    if has_trigger_checkpoints(tx)? {
         let trigger_pin: Option<i64> = db!(tx.query_row(
             "SELECT MIN(pending_event_seq) - 1 FROM trigger_checkpoints",
             [],
@@ -1257,29 +1281,53 @@ fn prune_writes_tx(tx: &Transaction<'_>, cutoff: i64) -> Result<i64> {
     // reclaims a settled plan, its receipt becomes eligible for pruning and
     // exact retries read back as retained (plan present) or history-gap
     // (receipt pruned after reclaim).
-    Ok(db!(tx.execute(
+    let deleted = db!(tx.execute(
         &format!(
             "DELETE FROM writes WHERE id IN ({})",
-            prune_write_select("cleanup_plans")
+            prune_write_select("cleanup_plans", true)
         ),
         rusqlite::named_params! {
             ":write_cutoff": cutoff,
             ":write_limit": RETENTION_BATCH_ENTRIES,
             ":running_goal": super::goals::goal_round_running_outcome_json()?,
         },
-    )) as i64)
+    )) as i64;
+    if deleted > 0 {
+        advance_external_call_id_fence_tx(tx, cutoff).map_err(sql_error)?;
+    }
+    Ok(deleted)
 }
 
 const WRITE_AGE: &str = "created_at <= :write_cutoff";
 const WRITE_INCLUDED: &str = "method NOT LIKE 'inference.%'";
 
-fn prune_write_select(plans: &str) -> String {
+fn has_trigger_checkpoints(connection: &Connection) -> Result<bool> {
+    connection
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='trigger_checkpoints' AND type='table')",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(sql_error)
+}
+
+fn prune_write_select(plans: &str, has_triggers: bool) -> String {
+    let trigger_pin = if has_triggers {
+        "AND NOT EXISTS (SELECT 1 FROM trigger_checkpoints t WHERE t.pending_id = writes.id)"
+    } else {
+        ""
+    };
     format!(
         "SELECT id FROM writes WHERE {WRITE_AGE}
                AND {WRITE_INCLUDED}
                AND NOT EXISTS (SELECT 1 FROM launch_intents q WHERE q.id = writes.id)
                AND NOT EXISTS (SELECT 1 FROM checkpoint_restore_intents r WHERE r.id = writes.id)
-               AND NOT EXISTS (SELECT 1 FROM trigger_checkpoints t WHERE t.pending_id = writes.id)
+               {trigger_pin}
+               AND NOT EXISTS (SELECT 1 FROM commands c WHERE c.id = writes.id
+                               AND c.state IN ('accepted','queued','dispatched','unknown'))
+               AND NOT (method = 'mail.send' AND EXISTS (
+                   SELECT 1 FROM messages m WHERE m.delivery_id = writes.id AND m.read_at IS NULL
+               ))
                AND NOT (method = 'goal.round'
                         AND json_extract(result, '$.outcome') IS json_extract(:running_goal, '$'))
                AND NOT (method = 'cleanup.apply' AND EXISTS(

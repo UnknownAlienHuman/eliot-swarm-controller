@@ -1305,7 +1305,7 @@ impl Store {
         {
             return Ok(value);
         }
-        validate_id_age(&request.id, now)?;
+        validate_external_call_id(&self.connection, &request.id, now)?;
         if let Some(expires_at) = request.expires_at
             && (expires_at <= 0 || expires_at > now.saturating_add(MAX_ARTIFACT_TTL_MS))
         {
@@ -1506,7 +1506,7 @@ impl Store {
         {
             return Ok(replay);
         }
-        validate_id_age(&request.id, now)?;
+        validate_external_call_id(&self.connection, &request.id, now)?;
         let mut artifact = self.unknown_cleanup_artifact(&request.artifact)?;
         if encode_json(&artifact)? != encode_json(observed)? {
             return Err(Error::new(
@@ -1765,7 +1765,7 @@ impl Store {
             return Ok((plan, response, None));
         }
         let mut plan = self.cleanup_plan(principal, &request.plan_id)?;
-        validate_id_age(&request.id, now)?;
+        validate_external_call_id(&self.connection, &request.id, now)?;
         let mut selected_plan = None;
         if let Some(selected) = &request.artifacts
             && selected.iter().any(|id| {

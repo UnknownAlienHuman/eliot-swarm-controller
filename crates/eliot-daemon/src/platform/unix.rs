@@ -52,7 +52,7 @@ pub(crate) fn can_create_in(dir: &Path) -> bool {
     unsafe { libc::access(native.as_ptr(), libc::W_OK | libc::X_OK) == 0 }
 }
 
-pub(crate) fn available_disk_space(path: &Path) -> Result<u64> {
+pub(crate) fn disk_space(path: &Path) -> Result<(u64, u64)> {
     use std::os::unix::ffi::OsStrExt;
     let path = std::ffi::CString::new(path.as_os_str().as_bytes())
         .map_err(|_| Error::new(ErrorCode::Invalid, "Store directory contains NUL"))?;
@@ -72,7 +72,10 @@ pub(crate) fn available_disk_space(path: &Path) -> Result<u64> {
         stats.f_frsize
     };
     let bytes = u128::from(stats.f_bavail) * u128::from(block_size);
-    Ok(u64::try_from(bytes).unwrap_or(u64::MAX))
+    let available = u64::try_from(bytes).unwrap_or(u64::MAX);
+    let total =
+        u64::try_from(u128::from(stats.f_blocks) * u128::from(block_size)).unwrap_or(u64::MAX);
+    Ok((available, total))
 }
 
 pub(crate) fn ensure_private_root(path: &Path) -> Result<()> {

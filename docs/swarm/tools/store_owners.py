@@ -30,6 +30,7 @@ MIGRATION_HELPERS = {
 # These retained tables have no direct Rust production DML. The last three
 # are projections maintained by triggers installed during migration.
 WITHOUT_DIRECT_WRITER = {
+    "agent_result_reads": "src/schema.rs",
     "assignment_legacy_floors": "src/assignment.rs",
     "repeat_failure_alerts": "src/schema.rs",
     "schema_migrations": "src/schema.rs",

@@ -17,7 +17,8 @@ use super::{
     commit_transaction, decode_json, digest_id_bound, encode_json, enforce_page_bytes,
     has_pending_send_input, has_unknown_gate, history_expired, insert_daemon_event_for_command,
     insert_daemon_event_input, insert_write_tx, load_agent_by_num, load_command_record,
-    provider_holds, sql_error, validate_id_age, validate_limit, validate_ulid, write_binding,
+    provider_holds, sql_error, validate_external_call_id, validate_limit, validate_ulid,
+    write_binding,
 };
 use crate::LEGACY_ATTENTION_ADVISORY_MAIL_PREDICATE;
 use eliot_core::ErrorCode;
@@ -1745,7 +1746,7 @@ impl Store {
             // atomically below so a restart never recomputes a changed body.
             validate_ulid(&request.id)?;
         } else {
-            validate_id_age(&request.id, now)?;
+            validate_external_call_id(&tx, &request.id, now)?;
         }
 
         let definition = MailDefinitionArgs {
@@ -1899,7 +1900,7 @@ impl Store {
                 events: Vec::new(),
             });
         }
-        validate_id_age(&request.id, now)?;
+        validate_external_call_id(&tx, &request.id, now)?;
 
         for delivery in &request.deliveries {
             let found: bool = tx
@@ -2003,7 +2004,7 @@ impl Store {
                 events: Vec::new(),
             });
         }
-        validate_id_age(&request.id, now)?;
+        validate_external_call_id(tx, &request.id, now)?;
 
         super::project_assignment::authorize_coordination(tx, principal, None)?;
         let definition = VarDefinitionArgs {

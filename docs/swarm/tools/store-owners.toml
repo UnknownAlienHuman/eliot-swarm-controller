@@ -49,9 +49,9 @@ callers = ["src/router.rs"]
 
 [[table]]
 name = "agent_result_reads"
-owner = "src/agent_retirement.rs"
+owner = "src/schema.rs"
 legacy_writers = []
-callers = ["src/router/agent_retirement.rs"]
+callers = []
 
 [[table]]
 name = "agent_successors"
@@ -71,7 +71,6 @@ owner = "src/lib.rs"
 legacy_writers = [
     "src/admission.rs",
     "src/agent_lifecycle.rs",
-    "src/agent_retirement.rs",
     "src/capacity.rs",
     "src/dispatch.rs",
     "src/lifecycle.rs",
@@ -1005,6 +1004,12 @@ callers = [
     "src/stand_cleanup.rs",
     "src/workspaces.rs",
 ]
+
+[[table]]
+name = "external_call_id_policy"
+owner = "src/retention.rs"
+legacy_writers = []
+callers = ["src/schema.rs", "src/lib.rs", "src/admission.rs"]
 
 [[table]]
 name = "writes"

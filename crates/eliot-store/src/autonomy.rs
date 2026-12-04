@@ -146,13 +146,16 @@ impl Store {
 }
 
 fn event_window_pruned(connection: &Connection, since: i64) -> Result<bool> {
-    if crate::retention::coverage_pruned_through(connection)? == 0 {
+    let floor = crate::retention::coverage_pruned_through(connection)?;
+    if floor == 0 {
         return Ok(false);
     }
     let first: Option<i64> = connection
-        .query_row("SELECT ts FROM events ORDER BY seq LIMIT 1", [], |row| {
-            row.get(0)
-        })
+        .query_row(
+            "SELECT ts FROM events WHERE seq>?1 ORDER BY seq LIMIT 1",
+            [floor],
+            |row| row.get(0),
+        )
         .optional()
         .map_err(sql_error)?;
     Ok(first.is_none_or(|ts| ts >= since))

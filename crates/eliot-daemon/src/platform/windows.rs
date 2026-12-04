@@ -1826,17 +1826,18 @@ fn current_user_pipe_descriptor() -> Result<*mut c_void> {
     }
 }
 
-pub(crate) fn available_disk_space(path: &Path) -> Result<u64> {
+pub(crate) fn disk_space(path: &Path) -> Result<(u64, u64)> {
     let path = wide_path(path);
     let mut available = 0;
-    // SAFETY: the path is NUL-terminated and the one requested output is writable.
-    if unsafe { GetDiskFreeSpaceExW(path.as_ptr(), &mut available, null_mut(), null_mut()) } == 0 {
+    let mut total = 0;
+    // SAFETY: the path is NUL-terminated and both requested outputs are writable.
+    if unsafe { GetDiskFreeSpaceExW(path.as_ptr(), &mut available, &mut total, null_mut()) } == 0 {
         return Err(io_error(
             "query available disk space",
             std::io::Error::last_os_error(),
         ));
     }
-    Ok(available)
+    Ok((available, total))
 }
 
 /// The current account's Local AppData folder from the Known Folder API.

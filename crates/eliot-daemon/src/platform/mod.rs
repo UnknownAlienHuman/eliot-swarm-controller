@@ -36,13 +36,19 @@ fn io_error(action: &str, error: std::io::Error) -> Error {
 /// Return free bytes available to the current owner on the filesystem that
 /// contains `path`.
 pub(crate) fn available_disk_space(path: &Path) -> Result<u64> {
+    disk_space(path).map(|(available, _)| available)
+}
+
+/// Return free bytes available to the current owner and total bytes on the
+/// filesystem containing `path`.
+pub(crate) fn disk_space(path: &Path) -> Result<(u64, u64)> {
     #[cfg(windows)]
     {
-        windows::available_disk_space(path)
+        windows::disk_space(path)
     }
     #[cfg(unix)]
     {
-        unix::available_disk_space(path)
+        unix::disk_space(path)
     }
     #[cfg(not(any(windows, unix)))]
     {

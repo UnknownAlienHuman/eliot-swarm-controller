@@ -18,7 +18,10 @@ use eliot_store::{
 };
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::time::Duration;
+use std::{
+    sync::atomic::{AtomicI64, Ordering},
+    time::Duration,
+};
 use tokio::sync::{broadcast, watch};
 use tokio::task::JoinSet;
 use tokio::time::{Instant, sleep_until};
@@ -28,6 +31,8 @@ const BATCH: usize = 32;
 const DISPATCH_LIMIT: usize = 4;
 const WAKE_RECOVERY_INTERVAL: Duration = Duration::from_secs(30);
 const TASK_INITIAL_INPUT: &str = "Read .swarm/task.md and carry out the task in this workspace. Keep the task file outside your changes.";
+const DISK_WARNING_INTERVAL_MS: i64 = 60 * 60 * 1_000;
+static LAST_DISK_WARNING_MS: AtomicI64 = AtomicI64::new(0);
 
 #[derive(Clone)]
 enum TaskDispatch {
@@ -50,6 +55,36 @@ impl TaskDispatch {
             Self::Steer(steer) => &steer.scope.task,
         }
     }
+}
+
+fn warn_low_disk_space(
+    policy: &eliot_core::SecretPolicy,
+    location: &str,
+    available_bytes: u64,
+    total_bytes: u64,
+) {
+    if total_bytes == 0 || u128::from(available_bytes) * 100 >= u128::from(total_bytes) * 5 {
+        return;
+    }
+    let now = now_ms();
+    let previous = LAST_DISK_WARNING_MS.load(Ordering::Relaxed);
+    if now.saturating_sub(previous) < DISK_WARNING_INTERVAL_MS
+        || LAST_DISK_WARNING_MS
+            .compare_exchange(previous, now, Ordering::Relaxed, Ordering::Relaxed)
+            .is_err()
+    {
+        return;
+    }
+    crate::logging::record(
+        policy,
+        "daemon.disk_space_below_five_percent",
+        &[
+            ("location", location),
+            ("available_bytes", &available_bytes.to_string()),
+            ("total_bytes", &total_bytes.to_string()),
+        ],
+        None,
+    );
 }
 
 #[derive(Default)]
@@ -361,6 +396,8 @@ impl Router {
         let Some(candidate) = candidate else {
             return Ok(());
         };
+        self.ensure_disk_reserve_for_new_claim(&candidate.project_id)
+            .await?;
         let choices = self
             .qualified_independent_task_routes(
                 &candidate.project_id,
@@ -401,6 +438,8 @@ impl Router {
         let Some(admission) = admission else {
             return Ok(());
         };
+        self.ensure_disk_reserve_for_new_claim(&admission.route.project_id)
+            .await?;
         let scope = CommandScope {
             op_id: operation_id(),
             ..admission.scan_scope
@@ -458,6 +497,8 @@ impl Router {
         let Some(admission) = admission else {
             return Ok(());
         };
+        self.ensure_disk_reserve_for_new_claim(&admission.project_id)
+            .await?;
         let choices = self
             .task_independent_route_choices(
                 &admission.project_id,
@@ -1726,7 +1767,7 @@ impl Router {
         let Some(task) = self.inner.store.lock().await.ready_direct_task(task_id)? else {
             return Ok(());
         };
-        let input = self.task_claim_input(&task).await;
+        let input = self.task_claim_input(&task).await?;
         let mut store = self.inner.store.lock().await;
         store.ensure_task_control_durable()?;
         match store.claim_task(&input, now_ms()) {
@@ -1747,7 +1788,7 @@ impl Router {
         else {
             return Ok(());
         };
-        let input = self.task_claim_input(&task).await;
+        let input = self.task_claim_input(&task).await?;
         let events = self
             .inner
             .store
@@ -1816,7 +1857,7 @@ impl Router {
         request: &TaskManagerStartRequest,
         task: &TaskClaimCandidate,
     ) -> Result<TaskManagerStartResponse> {
-        let input = self.task_claim_input(task).await;
+        let input = self.task_claim_input(task).await?;
         let mut store = self.inner.store.lock().await;
         store.ensure_task_control_durable()?;
         let change = store.admit_task_manager(principal, request, &input, now_ms())?;
@@ -1824,7 +1865,7 @@ impl Router {
         Ok(change.value)
     }
 
-    async fn task_claim_input(&self, task: &TaskClaimCandidate) -> TaskClaimInput {
+    async fn task_claim_input(&self, task: &TaskClaimCandidate) -> Result<TaskClaimInput> {
         let mut input = TaskClaimInput {
             task_id: task.task_id.clone(),
             expected_rev: task.rev,
@@ -1834,6 +1875,19 @@ impl Router {
             qualification_binding: None,
             external_blockers: Vec::new(),
         };
+        let (reserve_bytes, low_space_locations) =
+            self.disk_reserve_low_locations(&task.project_id).await?;
+        if !low_space_locations.is_empty() {
+            input.external_blockers.push(ClaimBlocker {
+                reason: ClaimBlockerReason::QueuePressure,
+                blocking_ids: Vec::new(),
+                retry_at_ms: Some(now_ms().saturating_add(30_000)),
+                detail: Some(format!(
+                    "The configured disk reserve requires {reserve_bytes} free bytes on {}",
+                    low_space_locations.join(" and ")
+                )),
+            });
+        }
         match self
             .select_task_route(&task.task_id, &task.project_id)
             .await
@@ -1859,7 +1913,63 @@ impl Router {
                 .external_blockers
                 .push(self.task_claim_route_error(task.project_id.clone(), &error)),
         }
-        input
+        Ok(input)
+    }
+
+    async fn ensure_disk_reserve_for_new_claim(&self, project_id: &str) -> Result<()> {
+        let (_, locations) = self.disk_reserve_low_locations(project_id).await?;
+        if locations.is_empty() {
+            return Ok(());
+        }
+        Err(Error::new(
+            ErrorCode::InsufficientDiskSpace,
+            format!(
+                "The configured disk reserve is low on {}",
+                locations.join(" and ")
+            ),
+        ))
+    }
+
+    async fn disk_reserve_low_locations(
+        &self,
+        project_id: &str,
+    ) -> Result<(u64, Vec<&'static str>)> {
+        let workflow = self
+            .inner
+            .store
+            .lock()
+            .await
+            .workflow_definition()?
+            .definition
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorCode::BadState,
+                    "no accepted workflow; Owner can use workflow.edit",
+                )
+            })?;
+        let reserve_bytes = workflow.limits.disk_reserve_mb.saturating_mul(1024 * 1024);
+        let mut disk_paths = vec![("store", self.inner.data_root.clone())];
+        let project_path = crate::config::load_project_registration_config(&self.inner.data_root)?
+            .into_iter()
+            .find(|project| project.id == project_id)
+            .map(|project| std::path::PathBuf::from(project.path));
+        if let Some(project_path) = project_path {
+            disk_paths.push(("workspace", project_path));
+        }
+        let mut low_space_locations = Vec::new();
+        for (location, path) in disk_paths {
+            let (available_bytes, total_bytes) = crate::platform::disk_space(&path)?;
+            warn_low_disk_space(
+                &self.secret_policy_snapshot(),
+                location,
+                available_bytes,
+                total_bytes,
+            );
+            if available_bytes < reserve_bytes {
+                low_space_locations.push(location);
+            }
+        }
+        Ok((reserve_bytes, low_space_locations))
     }
 
     fn task_claim_route_error(&self, id: String, error: &Error) -> ClaimBlocker {

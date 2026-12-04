@@ -76,13 +76,14 @@ impl Store {
 
         let write_ledger = "SELECT id,created_at FROM writes";
         let digest_ledger = "SELECT id,created_at FROM completion_digests";
-        if let Some(cutoff) = cutoffs.commands {
+        {
+            let cutoff = cutoffs.writes;
             let mut write_row = summary(
                 db,
                 "writes",
                 "mutation receipts",
                 write_ledger,
-                &prune_write_select(&kept_plans),
+                &prune_write_select(&kept_plans, has_trigger_checkpoints(db)?),
                 named_params! {
                     ":write_cutoff": cutoff,
                     ":write_limit": ALL_ROWS,
@@ -105,60 +106,41 @@ impl Store {
             )?;
             let kept = old - write_row.would_delete - separate;
             protect(&mut write_row, "live_receipt", kept);
-            protect(&mut write_row, "separate_inference_policy", separate);
-            if let Some(days) = request.commands_days {
-                let proposed = now.saturating_sub(days.saturating_mul(MS_PER_DAY));
-                protect(
-                    &mut write_row,
-                    "retry",
-                    count(
-                        db,
-                        "SELECT COUNT(*) FROM writes WHERE created_at>?1 AND created_at<=?2",
-                        params![cutoff, proposed],
-                    )?,
-                );
-            }
-            rows.push(write_row);
-
-            let mut digests = summary(
-                db,
-                "completion_digests",
-                "completion digests",
-                digest_ledger,
-                &prune_digest_select(),
-                params![cutoff, ALL_ROWS],
-            )?;
             protect(
-                &mut digests,
-                "pending_delivery",
+                &mut write_row,
+                "unresolved_command_effect",
                 count(
                     db,
-                    &format!(
-                        "SELECT COUNT(*) FROM completion_digests WHERE NOT ({DIGEST_DELIVERED}) AND created_at<=?1"
-                    ),
-                    [cutoff],
+                    "SELECT COUNT(*) FROM writes w WHERE w.created_at<=:write_cutoff
+                     AND EXISTS (SELECT 1 FROM commands c WHERE c.id=w.id
+                       AND c.state IN ('accepted','queued','dispatched','unknown'))",
+                    named_params! {":write_cutoff": cutoff},
                 )?,
             );
-            rows.push(digests);
-        } else {
-            rows.push(summary(
-                db,
-                "writes",
-                "mutation receipts",
-                write_ledger,
-                NONE,
-                [],
-            )?);
-            rows.push(summary(
-                db,
-                "completion_digests",
-                "completion digests",
-                digest_ledger,
-                NONE,
-                [],
-            )?);
+            protect(&mut write_row, "separate_inference_policy", separate);
+            rows.push(write_row);
         }
-        mail(db, cutoffs.mail, &mut rows)?;
+        let mut digests = summary(
+            db,
+            "completion_digests",
+            "completion digests",
+            digest_ledger,
+            &prune_digest_select(),
+            params![cutoffs.deliveries, ALL_ROWS],
+        )?;
+        protect(
+            &mut digests,
+            "pending_delivery",
+            count(
+                db,
+                &format!(
+                    "SELECT COUNT(*) FROM completion_digests WHERE NOT ({DIGEST_DELIVERED}) AND created_at<=?1"
+                ),
+                [cutoffs.deliveries],
+            )?,
+        );
+        rows.push(digests);
+        mail(db, cutoffs.deliveries, cutoffs.mail, &mut rows)?;
 
         Ok(RetentionPreviewResponse {
             as_of_ms: now,
@@ -234,7 +216,11 @@ fn summary(
 type EventPreview = (RetentionPreviewRow, i64, Option<(i64, i64)>);
 
 fn events(db: &Connection, current: i64, cutoff: Option<i64>) -> Result<EventPreview> {
-    let high_water = count(db, "SELECT COALESCE(MAX(seq),?1) FROM events", [current])?;
+    let high_water = count(
+        db,
+        "SELECT MAX(COALESCE(MAX(seq),?1),?1) FROM events",
+        [current],
+    )?;
     let boundary = match cutoff {
         Some(cutoff) => event_prune_end(db, current, high_water, cutoff)?,
         None => EventPruneBoundary {
@@ -244,14 +230,20 @@ fn events(db: &Connection, current: i64, cutoff: Option<i64>) -> Result<EventPre
     };
     let (deleted, projected): (i64, i64) = db
         .query_row(
-            "SELECT count(*),COALESCE(MAX(seq),?1) FROM events WHERE seq>?1 AND seq<=?2",
+            &format!(
+                "SELECT count(*),COALESCE(MAX(seq),?1) FROM events
+                 WHERE seq>?1 AND seq<=?2 AND {PRUNABLE_EVENT_KIND}"
+            ),
             params![current, boundary.end],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .map_err(sql_error)?;
     let (total, oldest): (i64, Option<i64>) = db
         .query_row(
-            "SELECT count(*),min(CASE WHEN seq<=?1 OR seq>?2 THEN ts END) FROM events",
+            &format!(
+                "SELECT count(*),min(CASE WHEN seq<=?1 OR seq>?2 OR NOT ({PRUNABLE_EVENT_KIND})
+                          THEN ts END) FROM events"
+            ),
             params![current, projected],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
@@ -277,8 +269,21 @@ fn events(db: &Connection, current: i64, cutoff: Option<i64>) -> Result<EventPre
             "below_current_floor",
             count(
                 db,
-                "SELECT count(*) FROM events WHERE seq<=?1 AND ts<=?2",
+                &format!(
+                    "SELECT count(*) FROM events WHERE seq<=?1 AND ts<=?2 AND {PRUNABLE_EVENT_KIND}"
+                ),
                 params![current, cutoff],
+            )?,
+        );
+        protect(
+            &mut result,
+            "retained_task_decision",
+            count(
+                db,
+                &format!(
+                    "SELECT count(*) FROM events WHERE ts<=?1 AND NOT ({PRUNABLE_EVENT_KIND})"
+                ),
+                [cutoff],
             )?,
         );
     }
@@ -288,7 +293,9 @@ fn events(db: &Connection, current: i64, cutoff: Option<i64>) -> Result<EventPre
             reason,
             count(
                 db,
-                "SELECT count(*) FROM events WHERE seq>?1 AND ts<=?2",
+                &format!(
+                    "SELECT count(*) FROM events WHERE seq>?1 AND ts<=?2 AND {PRUNABLE_EVENT_KIND}"
+                ),
                 params![projected, cutoff],
             )?,
         );
@@ -396,9 +403,13 @@ fn commands(
     })
 }
 
-fn mail(db: &Connection, cutoff: Option<i64>, rows: &mut Vec<RetentionPreviewRow>) -> Result<()> {
-    let acknowledged =
-        format!("SELECT delivery_id,admitted_at FROM messages WHERE {MAIL_ACKNOWLEDGED}");
+fn mail(
+    db: &Connection,
+    delivery_cutoff: i64,
+    legacy_mail_cutoff: Option<i64>,
+    rows: &mut Vec<RetentionPreviewRow>,
+) -> Result<()> {
+    let acknowledged = "SELECT delivery_id,read_at FROM messages WHERE read_at IS NOT NULL";
     let advisory = format!(
         "SELECT delivery_id,admitted_at FROM messages WHERE {MAIL_UNREAD} AND {LEGACY_ATTENTION_ADVISORY_MAIL_PREDICATE}"
     );
@@ -406,15 +417,66 @@ fn mail(db: &Connection, cutoff: Option<i64>, rows: &mut Vec<RetentionPreviewRow
         "SELECT delivery_id,admitted_at FROM messages WHERE {MAIL_UNREAD} AND NOT ({LEGACY_ATTENTION_ADVISORY_MAIL_PREDICATE})"
     );
     let wake_ledger = "SELECT rowid,woken_at FROM attention_wakes";
-    let Some(cutoff) = cutoff else {
-        rows.push(summary(
+    let has_owner_wait_closed: bool = db!(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('messages')
+                       WHERE name='owner_wait_closed_at')",
+        [],
+        |row| row.get(0),
+    ));
+    let owner_wait_closed = if has_owner_wait_closed {
+        OWNER_WAIT_CLOSED
+    } else {
+        "recipient<>0"
+    };
+    let ack_selected = prune_acknowledged_mail_select(owner_wait_closed);
+    let legacy_candidates = legacy_advisory_retention_candidates(false);
+    let mut ack = summary(
+        db,
+        "messages",
+        "acknowledged Delivery",
+        acknowledged,
+        &ack_selected,
+        params![delivery_cutoff, ALL_ROWS],
+    )?;
+    protect(
+        &mut ack,
+        "inline_ack_or_open_owner_wait",
+        count(
+            db,
+            &format!(
+                "SELECT count(*) FROM messages WHERE {MAIL_ACKNOWLEDGED} AND read_at<=?1
+                 AND (NOT ({ACK_UNPINNED}) OR NOT ({owner_wait_closed}))"
+            ),
+            [delivery_cutoff],
+        )?,
+    );
+    rows.push(ack);
+    let (legacy_selected, wake_params) = if let Some(cutoff) = legacy_mail_cutoff {
+        let selected = format!("SELECT delivery_id FROM ({legacy_candidates}) WHERE eligible");
+        let mut legacy = summary(
             db,
             "messages",
-            "acknowledged",
-            &acknowledged,
-            NONE,
-            [],
-        )?);
+            "legacy advisories",
+            &advisory,
+            &selected,
+            [cutoff],
+        )?;
+        let held = count(
+            db,
+            &format!("SELECT count(*) FROM ({legacy_candidates}) WHERE NOT eligible"),
+            [cutoff],
+        )?;
+        protect(&mut legacy, "live_recipient", held);
+        rows.push(legacy);
+        (
+            selected.replace("?1", "?3"),
+            vec![
+                rusqlite::types::Value::from(delivery_cutoff),
+                rusqlite::types::Value::from(ALL_ROWS),
+                rusqlite::types::Value::from(cutoff),
+            ],
+        )
+    } else {
         rows.push(summary(
             db,
             "messages",
@@ -423,71 +485,19 @@ fn mail(db: &Connection, cutoff: Option<i64>, rows: &mut Vec<RetentionPreviewRow
             NONE,
             [],
         )?);
-        rows.push(summary(
-            db,
-            "messages",
-            "ordinary unread",
-            &unread,
-            NONE,
-            [],
-        )?);
-        rows.push(summary(
-            db,
-            "attention_wakes",
-            "thread wake ledger",
-            wake_ledger,
-            NONE,
-            [],
-        )?);
-        return Ok(());
+        (
+            "SELECT NULL WHERE 0".to_owned(),
+            vec![
+                rusqlite::types::Value::from(delivery_cutoff),
+                rusqlite::types::Value::from(ALL_ROWS),
+            ],
+        )
     };
-    let legacy_candidates = legacy_advisory_retention_candidates(false);
-    let legacy_selected = format!("SELECT delivery_id FROM ({legacy_candidates}) WHERE eligible");
-    let ack_selected = prune_acknowledged_mail_select();
-    let mut ack = summary(
-        db,
-        "messages",
-        "acknowledged",
-        &acknowledged,
-        &ack_selected,
-        params![cutoff, ALL_ROWS],
-    )?;
-    protect(
-        &mut ack,
-        "inline_ack",
-        count(
-            db,
-            &format!(
-                "SELECT count(*) FROM messages WHERE {MAIL_ACKNOWLEDGED} AND {ACK_AGE} AND NOT ({ACK_UNPINNED})"
-            ),
-            [cutoff],
-        )?,
-    );
-    rows.push(ack);
-    let mut legacy = summary(
-        db,
-        "messages",
-        "legacy advisories",
-        &advisory,
-        &legacy_selected,
-        [cutoff],
-    )?;
-    let held = count(
-        db,
-        &format!("SELECT count(*) FROM ({legacy_candidates}) WHERE NOT eligible"),
-        [cutoff],
-    )?;
-    protect(&mut legacy, "live_recipient", held);
-    rows.push(legacy);
     let mut ordinary = summary(db, "messages", "ordinary unread", &unread, NONE, [])?;
     protect(
         &mut ordinary,
         "unread",
-        count(
-            db,
-            &format!("SELECT count(*) FROM ({unread}) a WHERE {UNREAD_AGE}"),
-            [cutoff],
-        )?,
+        count(db, &format!("SELECT count(*) FROM ({unread}) a"), [])?,
     );
     rows.push(ordinary);
 
@@ -502,7 +512,7 @@ fn mail(db: &Connection, cutoff: Option<i64>, rows: &mut Vec<RetentionPreviewRow
         "thread wake ledger",
         wake_ledger,
         &orphan_attention_wake_select(&remaining),
-        params![cutoff, ALL_ROWS],
+        rusqlite::params_from_iter(wake_params.iter()),
     )?);
     Ok(())
 }

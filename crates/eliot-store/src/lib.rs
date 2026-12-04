@@ -143,6 +143,7 @@ const LEGACY_ATTENTION_ADVISORY_MAIL_PREDICATE: &str =
 const MAX_PAGE_BYTES: usize = 900 * 1024;
 const MAX_NATIVE_FAMILIES: i64 = 9;
 const RETRY_WINDOW_MS: i64 = 24 * 60 * 60 * 1_000;
+const EXTERNAL_CALL_RETRY_WINDOW_MS: i64 = 7 * 24 * 60 * 60 * 1_000;
 /// Allowed generator-clock skew for ULID age checks. A mutation id timestamp
 /// may run ahead of the Store commit clock by up to this margin; admission
 /// refuses anything further ahead, and retention keeps rows long enough that
@@ -359,8 +360,6 @@ pub use native_children::{
 };
 mod agent_lifecycle;
 pub use agent_lifecycle::AGENT_DELETE_RULE_CURSOR;
-mod agent_retirement;
-pub use agent_retirement::AgentRetirementPolicy;
 mod auth_login;
 mod native_events;
 mod native_session_failure;
@@ -1535,7 +1534,7 @@ impl Store {
                 _ => {}
             }
         }
-        validate_id_age(id, now)?;
+        validate_external_call_id(&tx, id, now)?;
         insert_write_tx(&tx, id, principal, method, &digest, &result_json, now)
             .map_err(sql_error)?;
         let committed = if seal {
@@ -8571,6 +8570,54 @@ fn validate_id_age(id: &str, now: i64) -> Result<()> {
             "ULID with a timestamp within 5 minutes of the daemon clock; check the caller clock and mint a fresh ULID",
         ));
     }
+    Ok(())
+}
+
+/// Validate a caller-supplied external call ID that has no retained receipt.
+/// Migration 184 fences every pre-upgrade ID whose receipt may already have
+/// been pruned under the former 24-hour policy. Exact retained bindings are
+/// read back before this check so an existing operation can still be settled.
+pub(crate) fn validate_external_call_id(connection: &Connection, id: &str, now: i64) -> Result<()> {
+    validate_ulid(id)?;
+    let created_at = ulid_timestamp_ms(id).unwrap_or(i64::MAX);
+    let expired_through: i64 = connection
+        .query_row(
+            "SELECT expired_through_ms FROM external_call_id_policy WHERE singleton=1",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(sql_error)?;
+    if created_at <= expired_through
+        || now.saturating_sub(created_at) > EXTERNAL_CALL_RETRY_WINDOW_MS
+    {
+        return Err(Error::new(
+            ErrorCode::IdExpired,
+            "external call id is outside the retry window or below the retained expiry fence",
+        )
+        .with_field(
+            "params.id",
+            "reuse the original id only while its receipt is retained; otherwise resolve the outcome before starting new work",
+        ));
+    }
+    if created_at.saturating_sub(now) > RETRY_CLOCK_SKEW_MS {
+        return Err(Error::new(
+            ErrorCode::Invalid,
+            "external call id is more than the allowed clock skew in the future",
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn advance_external_call_id_fence_tx(
+    tx: &Transaction<'_>,
+    cutoff: i64,
+) -> rusqlite::Result<()> {
+    tx.execute(
+        "UPDATE external_call_id_policy
+         SET expired_through_ms = ?1
+         WHERE singleton=1 AND expired_through_ms < ?1",
+        [cutoff.saturating_add(RETRY_CLOCK_SKEW_MS)],
+    )?;
     Ok(())
 }
 
