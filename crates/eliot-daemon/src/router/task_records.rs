@@ -271,13 +271,19 @@ impl Router {
             return Ok(None);
         };
         launch.validate_no_agent_bindings("Task launch omits Agent, turn and request bindings")?;
-        let unsupported = |detail: &str| {
-            Error::new(
+        let explicit_goal = launch.args.get("goal").is_some();
+        let unmapped_goal = |detail: &str| {
+            if !explicit_goal {
+                // The native launch freezes the inherited project check with
+                // the caller's checkout and route.
+                return Ok(None);
+            }
+            Err(Error::new(
                 ErrorCode::Unsupported,
                 format!(
                     "Managed Git Goal cannot launch as a Task: {detail}. Use swarm task create with an approved definition."
                 ),
-            )
+            ))
         };
         if [
             "profile",
@@ -297,7 +303,7 @@ impl Router {
                 .as_str()
                 .is_some_and(|name| !name.is_empty())
         {
-            return Err(unsupported("the launch selects a native route or checkout"));
+            return unmapped_goal("the launch selects a native route or checkout");
         }
         if let Some((field, _)) = [
             ("max_turns", goal.max_turns),
@@ -306,9 +312,9 @@ impl Router {
         .into_iter()
         .find(|(_, bound)| bound.is_some())
         {
-            return Err(unsupported(&format!(
+            return unmapped_goal(&format!(
                 "the Task workflow does not enforce the Goal's {field} limit"
-            )));
+            ));
         }
         if goal.check_cwd.is_some()
             || goal.check_timeout_retry_safe
@@ -318,11 +324,8 @@ impl Router {
             || !goal.check_inputs.is_empty()
             || !goal.policy_scope.is_empty()
         {
-            return Err(unsupported(
-                "a legacy Goal override has no exact Task mapping",
-            ));
+            return unmapped_goal("a legacy Goal override has no exact Task mapping");
         }
-        let registration = self.verify_folder_task_project(&project).await?;
         let (policy, check) = {
             let store = self.inner.store.lock().await;
             let policy = store.current_workflow_policy()?;
@@ -339,13 +342,12 @@ impl Router {
                     name
                 }
                 _ => {
-                    return Err(unsupported(
-                        "the Goal must match one required workflow check",
-                    ));
+                    return unmapped_goal("the Goal must match one required workflow check");
                 }
             };
             (policy, check)
         };
+        let registration = self.verify_folder_task_project(&project).await?;
         let definition = TaskDefinition {
             project_id: project.clone(),
             source_request: launch.args["text"]
