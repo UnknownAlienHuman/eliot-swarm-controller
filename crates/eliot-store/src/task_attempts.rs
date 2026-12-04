@@ -1368,11 +1368,14 @@ fn task_terminal_outcome(
     runtime_id: &str,
     turn: &str,
 ) -> Result<Option<String>> {
+    // The native session binding is immutable for an Attempt. A promptless
+    // resume can retain its exact turn while changing the Runtime start ID.
     Ok(db!(conn
         .query_row(
             "SELECT json_extract(data,'$.outcome') FROM events
-         WHERE task_id=?1 AND task_gen=?2 AND attempt_id=?3 AND runtime_id=?4
-           AND source IN ('runtime','native_readback','runtime_exit') AND kind='turn.completed'
+         WHERE task_id=?1 AND task_gen=?2 AND attempt_id=?3 AND kind='turn.completed'
+           AND ((source IN ('runtime','native_readback') AND runtime_id IS NOT NULL)
+                OR (source='runtime_exit' AND runtime_id=?4))
            AND json_extract(data,'$.turn_id')=?5
            AND json_extract(data,'$.outcome') IN ('success','failure','interrupted')
          ORDER BY (source='runtime_exit'),seq DESC LIMIT 1",

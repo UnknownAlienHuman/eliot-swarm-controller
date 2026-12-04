@@ -750,9 +750,7 @@ impl Router {
                     }
                     Ok(_) => None,
                     Err(error) => {
-                        if readback_error.is_none() {
-                            readback_error = Some(error);
-                        }
+                        readback_error = Some(error);
                         None
                     }
                 }
