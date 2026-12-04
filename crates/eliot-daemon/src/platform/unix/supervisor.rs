@@ -5,8 +5,8 @@
     reason = "Signals are restricted to the supervisor's own child."
 )]
 
+use super::super::data_dir::{DaemonRestartBudget, RestartManager, record_restart_failure};
 use super::super::runtime_protocol::{Bootstrap, read_record, write_record};
-use crate::crash::{DaemonRestartBudget, RestartManager, record_restart_failure};
 use eliot_client::data_dir::{DaemonInfo, OWNER_STOP_FILE, read_existing_owner_token};
 use eliot_core::{Error, ErrorCode, ProcessIdentity, Result, task_revision_digest};
 use serde::{Deserialize, Serialize};

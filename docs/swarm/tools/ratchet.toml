@@ -21,6 +21,6 @@ spec = "docs/swarm/implementation/automata.md"
 [cycle_members]
 # Initial membership measured from main e251d0da; later PRs may only narrow it.
 "crates/eliot-core/src" = [["api", "context", "presentation", "routing"]]
-"crates/eliot-daemon/src" = [["adhoc", "automation", "bootstrap", "config", "daemon", "fs_invalidation", "git_actions", "git_integration", "git_monitor", "maintenance", "monitor", "operator", "restart_capacity", "router", "scripts", "setup", "stand_cleanup", "work_truth", "work_truth_repo", "workspace_git", "workspaces"], ["crash", "logging", "platform"]]
+"crates/eliot-daemon/src" = [["adhoc", "automation", "bootstrap", "config", "daemon", "fs_invalidation", "git_actions", "git_integration", "git_monitor", "maintenance", "monitor", "operator", "restart_capacity", "router", "scripts", "setup", "stand_cleanup", "work_truth", "work_truth_repo", "workspace_git", "workspaces"]]
 "crates/eliot-plugin/src" = [["native_cli", "native_lifecycle", "native_transport", "session"]]
 "crates/eliot-store/src" = [["agent_lifecycle", "cleanup", "coordination", "provider_holds"], ["auth_login", "owner_decisions", "owner_inbox"]]
