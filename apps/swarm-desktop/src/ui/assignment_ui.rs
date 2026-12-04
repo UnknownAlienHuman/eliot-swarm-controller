@@ -545,7 +545,14 @@ impl DesktopApp {
             .projects
             .iter()
             .find(|registered| registered.id == project)
-            .map(|registered| registered.profiles.clone())
+            .map(|registered| {
+                registered
+                    .profiles
+                    .iter()
+                    .filter(|profile| eliot_core::api::cloud_route_selector(profile).is_none())
+                    .cloned()
+                    .collect()
+            })
             .unwrap_or_default()
     }
 

@@ -18,6 +18,14 @@ fn valid_id(value: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
 }
 
+/// Return the exact route ID selected by a project cloud-route allowlist entry.
+///
+/// The suffix uses the same bounded identifier syntax as RouteDefinition::id.
+pub fn cloud_route_selector(value: &str) -> Option<&str> {
+    let route_id = value.strip_prefix("cloud:")?;
+    valid_id(route_id).then_some(route_id)
+}
+
 fn require_id(value: &str, field: &str) -> Result<()> {
     if valid_id(value) {
         Ok(())

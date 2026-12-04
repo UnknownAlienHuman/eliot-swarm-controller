@@ -1903,7 +1903,9 @@ impl Router {
         let Some(task) = self.inner.store.lock().await.ready_direct_task(task_id)? else {
             return Ok(());
         };
-        let input = self.task_claim_input(&task, true).await?;
+        let input = self
+            .task_claim_input(&task, Some(AttemptRole::Executor))
+            .await?;
         let mut store = self.inner.store.lock().await;
         store.ensure_task_control_durable()?;
         match store.claim_task(&input, now_ms()) {
@@ -1924,7 +1926,9 @@ impl Router {
         else {
             return Ok(());
         };
-        let input = self.task_claim_input(&task, true).await?;
+        let input = self
+            .task_claim_input(&task, Some(AttemptRole::Executor))
+            .await?;
         let events = self
             .inner
             .store
@@ -1997,7 +2001,9 @@ impl Router {
         task: &TaskClaimCandidate,
         needs_owner: bool,
     ) -> Result<TaskManagerStartResponse> {
-        let input = self.task_claim_input(task, !needs_owner).await?;
+        let input = self
+            .task_claim_input(task, (!needs_owner).then_some(AttemptRole::Manager))
+            .await?;
         let mut store = self.inner.store.lock().await;
         store.ensure_task_control_durable()?;
         let change = store.admit_task_manager(principal, request, &input, now_ms())?;
@@ -2008,7 +2014,7 @@ impl Router {
     async fn task_claim_input(
         &self,
         task: &TaskClaimCandidate,
-        prepare_route: bool,
+        role: Option<AttemptRole>,
     ) -> Result<TaskClaimInput> {
         let mut input = TaskClaimInput {
             task_id: task.task_id.clone(),
@@ -2019,9 +2025,9 @@ impl Router {
             qualification_binding: None,
             external_blockers: Vec::new(),
         };
-        if !prepare_route {
+        let Some(role) = role else {
             return Ok(input);
-        }
+        };
         if let Some(detail) = self.project_disk_reserve_blocker(&task.project_id).await? {
             input.external_blockers.push(ClaimBlocker {
                 reason: ClaimBlockerReason::QueuePressure,
@@ -2031,12 +2037,14 @@ impl Router {
             });
             return Ok(input);
         }
-        let routes = self
-            .inner
-            .store
-            .lock()
-            .await
-            .select_task_manager_routes(&task.task_id, &task.project_id);
+        let routes = {
+            let store = self.inner.store.lock().await;
+            if role == AttemptRole::Manager {
+                store.select_task_manager_routes(&task.task_id, &task.project_id)
+            } else {
+                store.select_task_executor_routes(&task.task_id, &task.project_id)
+            }
+        };
         match routes {
             Ok(routes) if routes.is_empty() => {
                 let mut store = self.inner.store.lock().await;
@@ -2049,7 +2057,7 @@ impl Router {
                         retry_at_ms: None,
                         detail: Some(
                             "Save `swarm routes get` output to a TOML file. Set the route `id` to a \
-                             Task-capable local profile allowed by the Project, use its `harness`, set an \
+                             Task-capable native profile, or allow a Copilot route with `cloud:<id>` in the Project profiles. Use its `harness`, set an \
                              explicit `model` and an existing `account`, and omit `legacy_profile`. Give \
                              it the unique highest `priority`, or add it to the previous route's `fallback` \
                              for a provider replacement. Apply with `swarm routes edit <file> --expected-rev \
