@@ -25,6 +25,7 @@ use crate::{
 };
 use eliot_core::ErrorCode;
 use eliot_core::TaskSourceBatch;
+use eliot_core::api::TaskHookSurface::{CodexAppServer0172, CodexAppServer0173};
 use eliot_core::api::native_profile::{CollaborationMode, SandboxPermissions};
 use eliot_core::api::{
     TaskTurnAction, TaskTurnCommand, TaskTurnControlReceipt, TaskTurnControlState,
@@ -2831,13 +2832,17 @@ impl CodexPlugin {
             NativeProcess::spawn(launch, SecretPolicy::new(secrets.iter().cloned())).await?;
         let frames = native.take_frames()?;
         let client = native.client();
+        let task_hooks_enabled = matches!(
+            params.task_hook_surface,
+            Some(CodexAppServer0172 | CodexAppServer0173)
+        );
         let (selected, native_scope, codex_home) = Self::initialize_native(
             &client,
             &workspace,
             requested_model.as_deref(),
             daemon_model.as_deref(),
             requested_effort.as_deref(),
-            params.task_hook_surface.is_some(),
+            task_hooks_enabled,
             NativeStartContext {
                 route: &route,
                 store: &frozen_store,
@@ -2914,7 +2919,9 @@ impl CodexPlugin {
                 "Codex TaskAttempt thread params could not be encoded",
             )
         })?;
-        task_hooks::configure(params.task_hook_surface, &mut thread_params);
+        if task_hooks_enabled {
+            task_hooks::configure(&mut thread_params);
+        }
         let response = client
             .call(thread_method, thread_params, Instant::now() + RPC_TIMEOUT)
             .await?;
@@ -2936,11 +2943,10 @@ impl CodexPlugin {
                 "Codex TaskAttempt thread identity did not match its exact binding",
             ));
         }
-        let hooks = match params.task_hook_surface {
-            Some(eliot_core::api::TaskHookSurface::CodexAppServer0172) => {
-                Some(TaskHooks::read(&client, &native_ref).await)
-            }
-            None => None,
+        let hooks = if task_hooks_enabled {
+            Some(TaskHooks::read(&client, &native_ref).await)
+        } else {
+            None
         };
         // The native shell sandbox can deny local IPC. Verify that the
         // separate managed reporting path is usable before sending Task input.

@@ -7,7 +7,9 @@ use eliot_core::api::harness::{
     ProfileFieldDeclaration, QuotaResetUnit, QuotaWindowProjection, QuotaWindowSlot,
 };
 use eliot_core::api::native_profile::{COMMON_EFFORTS, NativeSubagentsPolicy};
-use eliot_core::api::{HarnessCapabilities, InputTokenAccounting, TaskRouteCapability};
+use eliot_core::api::{
+    HarnessCapabilities, InputTokenAccounting, TaskHookSurface, TaskRouteCapability,
+};
 use eliot_core::{InjectPoint, McpPolicy};
 use eliot_plugin::capabilities::{adhoc_launch, quota_readback, sandbox_permissions};
 use serde_json::Value;
@@ -89,10 +91,14 @@ pub(super) fn is_route_selector_env_name(name: &str) -> bool {
 pub fn declaration() -> HarnessCapabilities {
     HarnessCapabilities {
         task_route_minimum: Some([0, 172, 0]),
-        task_hook_surface: cfg!(windows).then_some((
-            "0.172.0",
-            eliot_core::api::TaskHookSurface::CodexAppServer0172,
-        )),
+        task_hook_surfaces: if cfg!(windows) {
+            &[
+                ("0.172.0", TaskHookSurface::CodexAppServer0172),
+                ("0.173.0", TaskHookSurface::CodexAppServer0173),
+            ]
+        } else {
+            &[]
+        },
         launch_capabilities: Some(eliot_core::api::HarnessLaunchCapabilities {
             launch: true,
             resume: true,
