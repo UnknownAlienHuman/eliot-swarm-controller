@@ -11,6 +11,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 pub use crate::daemon::run_for_update_with_agent_mcp_url;
+pub use crate::platform::binary_sha256;
 pub use crate::platform::data_dir::{DaemonLock, OperatorLock};
 pub use crate::stand_cleanup::{
     LocatedRegistration, PinnedStandRoot, STAND_MARKER, StandBranchOutcome, StandEntry,
@@ -570,42 +571,6 @@ pub fn replacement_data_dir(path: &Path, info: &DaemonInfo) -> Result<PathBuf> {
     #[cfg(not(windows))]
     let _ = info;
     Ok(path.to_owned())
-}
-
-pub fn binary_sha256(path: &Path) -> Result<String> {
-    let file = std::fs::File::open(path).map_err(|error| {
-        Error::new(
-            ErrorCode::PlatformIo,
-            format!("open release binary: {error}"),
-        )
-    })?;
-    binary_reader_sha256(file)
-}
-
-pub(crate) fn binary_reader_sha256(file: impl std::io::Read) -> Result<String> {
-    use sha2::{Digest, Sha256};
-    use std::io::{BufRead, BufReader};
-    let mut reader = BufReader::new(file);
-    let mut hash = Sha256::new();
-    loop {
-        let bytes = reader.fill_buf().map_err(|error| {
-            Error::new(
-                ErrorCode::PlatformIo,
-                format!("hash release binary: {error}"),
-            )
-        })?;
-        if bytes.is_empty() {
-            break;
-        }
-        hash.update(bytes);
-        let len = bytes.len();
-        reader.consume(len);
-    }
-    Ok(hash
-        .finalize()
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect())
 }
 
 /// Private updater staging and deletion within the selected data directory.

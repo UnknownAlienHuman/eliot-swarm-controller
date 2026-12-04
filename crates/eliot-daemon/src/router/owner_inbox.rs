@@ -299,8 +299,12 @@ impl Router {
             }
             store.missing_work(&request, &item, super::now_ms())?
         };
+        crate::git_monitor::GitProbe::check_work_commit_request(&request)?;
+        let (_, common) = crate::workspace_git::WorkspaceGit::new()?
+            .repository_identity(&work.repo)
+            .await?;
         let ref_tip = crate::git_monitor::GitProbe::new()?
-            .verify_work_commit(&work, &request)
+            .verify_work_commit(&work, &request, &common)
             .await?;
         let proof = WorkCommitProof {
             observation_seq: request.observation_seq,

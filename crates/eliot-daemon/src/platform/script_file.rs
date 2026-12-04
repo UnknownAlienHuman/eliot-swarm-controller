@@ -730,7 +730,7 @@ impl Directory {
             ));
         }
         if let Some(expected) = expected_digest
-            && crate::operator::binary_reader_sha256(&mut file)? != expected
+            && super::binary_reader_sha256(&mut file)? != expected
         {
             return Ok(false);
         }
@@ -921,8 +921,7 @@ impl CleanupTree {
         };
         if stand.is_some()
             && depth != 0
-            && (has(crate::stand_cleanup::STAND_MARKER)
-                || (has("owner.token") && has("daemon.lock")))
+            && (has(STAND_MARKER) || (has("owner.token") && has("daemon.lock")))
         {
             return Err(Error::new(
                 ErrorCode::NestedDaemonLock,
@@ -950,9 +949,7 @@ impl CleanupTree {
             if stand.is_none() {
                 cleanup_name(text)?;
             }
-            if text.eq_ignore_ascii_case("daemon.lock")
-                || text.eq_ignore_ascii_case(crate::stand_cleanup::STAND_MARKER)
-            {
+            if text.eq_ignore_ascii_case("daemon.lock") || text.eq_ignore_ascii_case(STAND_MARKER) {
                 self.contains_daemon_lock = true;
             }
             let child_relative = (links.is_some() || stand.is_some()).then(|| relative.join(&name));
@@ -990,8 +987,7 @@ impl CleanupTree {
                         return Err(stand_identity_changed());
                     }
                 }
-                let marker =
-                    depth == 0 && text.eq_ignore_ascii_case(crate::stand_cleanup::STAND_MARKER);
+                let marker = depth == 0 && text.eq_ignore_ascii_case(STAND_MARKER);
                 if daemon_lock || marker {
                     let len = cleanup_file_size(&child)?;
                     require_single_cleanup_link(&child)?;
@@ -1190,11 +1186,13 @@ fn cleanup_name(name: &str) -> Result<()> {
     Ok(())
 }
 
+pub const STAND_MARKER: &str = ".eliot-stand.json";
+
 pub(crate) fn protected_cleanup_name(name: &str) -> bool {
     [".git", ".config", ".ssh"]
         .into_iter()
         .chain(
-            crate::config::profile_environments()
+            crate::harness_capabilities::profile_environments()
                 .flat_map(|native| native.protected_cleanup_names.iter().copied()),
         )
         .any(|reserved| name.eq_ignore_ascii_case(reserved))
