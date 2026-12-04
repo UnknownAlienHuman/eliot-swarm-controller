@@ -29,6 +29,7 @@ const PRUNABLE_EVENT_KIND: &str = "kind NOT IN (
     'task.stop','task.stop_confirmed','task.stop_unknown',
     'task.integration_stop_after_merge','task.integration_stop_applied',
     'task.verdict_recorded','task.verdict_gate','task.review_accepted','task.review_rejected',
+    'task.plan_replayed',
     'task.gate_opened','task.gate_auto_approved','task.gate_approved','task.gate_rejected',
     'task.gate_superseded','task.budget_gate_opened','task.budget_gate_approved',
     'task.dependency_proposed','task.dependency_edit_rejected',

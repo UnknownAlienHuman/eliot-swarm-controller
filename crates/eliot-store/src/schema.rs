@@ -1,7 +1,7 @@
 use super::*;
 use eliot_core::ErrorCode;
 
-pub(super) const CURRENT_SCHEMA_VERSION: i64 = DAEMON_PANIC_EVIDENCE_VERSION;
+pub(super) const CURRENT_SCHEMA_VERSION: i64 = FIRST_OWNER_MESSAGE_REPIN_VERSION;
 const HARNESS_CHECK_SCHEMA_VERSION: i64 = 112;
 const WORK_TRUTH_VERSION: i64 = 113;
 const WORK_TRUTH_INTENT_VERSION: i64 = 114;
@@ -85,6 +85,8 @@ const REPAIR_STRINGIFIED_ROUTES_VERSION: i64 = 192;
 const TASK_COUNTER_BUDGET_REMOVAL_VERSION: i64 = 193;
 const FIRST_OWNER_MESSAGE_HANDOFF_VERSION: i64 = 194;
 const DAEMON_PANIC_EVIDENCE_VERSION: i64 = 195;
+const DEFINITIONS_OBJECT_CHECK_VERSION: i64 = 196;
+const FIRST_OWNER_MESSAGE_REPIN_VERSION: i64 = 197;
 
 pub(super) fn validate_read_only_schema(connection: &Connection) -> Result<()> {
     let has_versions: bool = connection
@@ -4075,6 +4077,58 @@ impl Store {
                 "ALTER TABLE messages ADD COLUMN panic_evidence_json TEXT
                      CHECK(panic_evidence_json IS NULL OR json_valid(panic_evidence_json));",
                 Some(DAEMON_PANIC_EVIDENCE_VERSION),
+            )?;
+        }
+        if current < DEFINITIONS_OBJECT_CHECK_VERSION {
+            // New (codec-1) rows decode straight into structs, so they must be
+            // objects; codec-0 rows keep grandfathered legacy encodings, which
+            // decode_accepted still reads. Existing rows all satisfy the new
+            // CHECK, so the rebuild copies everything.
+            self.migrate_sql(
+                "CREATE TABLE accepted_definitions_v196 (
+                     kind TEXT NOT NULL CHECK (kind IN ('routes', 'workflow', 'triggers', 'config')),
+                     revision INTEGER NOT NULL CHECK (revision > 0),
+                     definition TEXT NOT NULL,
+                     codec_version INTEGER NOT NULL CHECK (codec_version >= 0),
+                     CHECK (codec_version = 0 OR json_type(definition) = 'object'),
+                     PRIMARY KEY (kind, revision)
+                 ) WITHOUT ROWID;
+                 INSERT INTO accepted_definitions_v196 SELECT * FROM accepted_definitions;
+                 DROP TABLE accepted_definitions;
+                 ALTER TABLE accepted_definitions_v196 RENAME TO accepted_definitions;",
+                Some(DEFINITIONS_OBJECT_CHECK_VERSION),
+            )?;
+        }
+        if current < FIRST_OWNER_MESSAGE_REPIN_VERSION {
+            // Correct pins that a pre-handoff predicate left on a later SEND:
+            // when the oldest eligible handoff brief predates the pinned
+            // command (or the pin dangles), the brief is the real first Owner
+            // input. Already-correct pins are untouched; unpinned agents were
+            // covered by migration 194.
+            self.migrate_sql(
+                &format!(
+                    "CREATE TEMP TABLE pin_repoint(agent_id INTEGER PRIMARY KEY, brief_id TEXT);
+                     INSERT INTO pin_repoint(agent_id, brief_id)
+                     SELECT a.id, (
+                         SELECT c.id FROM commands c INDEXED BY commands_target
+                         WHERE c.target = a.id AND {} AND c.link_kind = 'handoff'
+                         ORDER BY c.created_at, c.rowid LIMIT 1
+                     ) FROM agents a
+                     WHERE (a.parent IS NULL OR a.chat = 1) AND a.first_owner_command IS NOT NULL;
+                     DELETE FROM pin_repoint WHERE brief_id IS NULL;
+                     DELETE FROM pin_repoint WHERE EXISTS (
+                         SELECT 1 FROM agents a
+                         JOIN commands pinned ON pinned.id = a.first_owner_command
+                         JOIN commands brief ON brief.id = pin_repoint.brief_id
+                         WHERE a.id = pin_repoint.agent_id
+                           AND (pinned.created_at, pinned.rowid) <= (brief.created_at, brief.rowid));
+                     UPDATE agents SET first_owner_command = (
+                         SELECT brief_id FROM pin_repoint WHERE agent_id = agents.id
+                     ) WHERE id IN (SELECT agent_id FROM pin_repoint);
+                     DROP TABLE pin_repoint;",
+                    admission::FIRST_OWNER_MESSAGE_PREDICATE
+                ),
+                Some(FIRST_OWNER_MESSAGE_REPIN_VERSION),
             )?;
         }
         Ok(())

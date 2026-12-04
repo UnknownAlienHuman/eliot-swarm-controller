@@ -383,13 +383,24 @@ fn restart_deadline_error() -> Error {
 struct CodexAuth {
     path: PathBuf,
     stamp: Option<(std::time::SystemTime, u64)>,
+    principal: Option<CodexPrincipal>,
+}
+
+#[derive(PartialEq, Eq)]
+enum CodexPrincipal {
+    ChatGpt(String),
+    FrozenProxyKey,
 }
 
 impl CodexAuth {
     fn at_launch(store: &NativeStoreBinding) -> Self {
         let path = Path::new(&store.home).join("auth.json");
         let stamp = Self::stamp(&path).ok().flatten();
-        Self { path, stamp }
+        Self {
+            path,
+            stamp,
+            principal: None,
+        }
     }
 
     fn changed(&self) -> bool {
@@ -403,6 +414,44 @@ impl CodexAuth {
             Err(error) => Err(error),
         }
     }
+
+    fn verify_replacement(&self, replacement: &Self) -> Result<()> {
+        if self.principal.is_some() && self.principal == replacement.principal {
+            return replacement.verify_current();
+        }
+        Err(account_fence_error())
+    }
+
+    fn verify_current(&self) -> Result<()> {
+        if matches!(self.principal, Some(CodexPrincipal::FrozenProxyKey))
+            || Self::stamp(&self.path).is_ok_and(|stamp| stamp == self.stamp)
+        {
+            return Ok(());
+        }
+        Err(account_fence_error())
+    }
+}
+
+fn account_fence_error() -> Error {
+    Error::new(
+        ErrorCode::NativeNotDispatched,
+        "Codex could not prove the original provider Account. Restore that login or use an admitted route for the new Account.",
+    )
+    .with_where(eliot_core::api::harness::CODEX_ACCOUNT_FENCE_LOCATION)
+}
+
+fn chatgpt_principal(account: &Value) -> Option<CodexPrincipal> {
+    let user = account["userId"]
+        .as_str()
+        .filter(|id| !id.trim().is_empty())?;
+    let workspace = account
+        .pointer("/workspaceRouting/chatgptAccountId")?
+        .as_str()
+        .filter(|id| !id.trim().is_empty())?;
+    // Only an in-memory digest is retained. Do not retain display names or raw identities.
+    Some(CodexPrincipal::ChatGpt(
+        eliot_core::api::inference::sha256_hex(json!([user, workspace]).to_string().as_bytes()),
+    ))
 }
 
 struct AgentDeadlineGuard {
@@ -2645,9 +2694,16 @@ impl CodexPlugin {
         let params: TaskAttemptStartParams =
             decode(raw, "Codex TaskAttempt start params are invalid")?;
         let start_scope = params.scope.clone();
-        let session = self
-            .open_task_session(params, &start_scope, None, peer)
-            .await?;
+        let session = Self::open_task_session(
+            self.initialized.as_ref(),
+            self.daemon_peer.as_ref(),
+            params,
+            &start_scope,
+            None,
+            None,
+            peer,
+        )
+        .await?;
         let result =
             json!({"native_scope": session.native_scope, "native_ref": session.native_ref});
         self.task_session = Some(session);
@@ -2655,17 +2711,16 @@ impl CodexPlugin {
     }
 
     async fn open_task_session(
-        &self,
+        initialized: Option<&Initialized>,
+        daemon_peer: Option<&watch::Receiver<Option<PeerClient>>>,
         params: TaskAttemptStartParams,
         start_scope: &CommandScope,
         retained_turn: Option<&str>,
+        previous: Option<&mut TaskSession>,
         peer: &PeerClient,
     ) -> Result<TaskSession> {
         params.validate()?;
-        let initialized = self
-            .initialized
-            .as_ref()
-            .ok_or_else(|| not_initialized("Codex"))?;
+        let initialized = initialized.ok_or_else(|| not_initialized("Codex"))?;
         let journal_root = Path::new(&initialized.instance_dir)
             .parent()
             .ok_or_else(|| {
@@ -2899,7 +2954,7 @@ impl CodexPlugin {
             environment: target.variables,
         };
         let launch = crate::discovery::pinned_launch_for_binding(&launch, &frozen_store)?;
-        let auth = CodexAuth::at_launch(&frozen_store);
+        let mut auth = CodexAuth::at_launch(&frozen_store);
         let mut native =
             NativeProcess::spawn(launch, SecretPolicy::new(secrets.iter().cloned())).await?;
         let frames = native.take_frames()?;
@@ -2908,7 +2963,7 @@ impl CodexPlugin {
             params.task_hook_surface,
             Some(CodexAppServer0172 | CodexAppServer0173)
         );
-        let (selected, native_scope, codex_home) = Self::initialize_native(
+        let (selected, native_scope, codex_home, principal) = Self::initialize_native(
             &client,
             &workspace,
             requested_model.as_deref(),
@@ -2927,7 +2982,35 @@ impl CodexPlugin {
                 cyber_access_program,
             },
         )
-        .await?;
+        .await
+        .map_err(|error| {
+            if previous.is_some()
+                && error.failure_where.as_deref()
+                    == Some(eliot_core::api::harness::CODEX_ACCOUNT_FENCE_LOCATION)
+            {
+                error.with_code(ErrorCode::NativeNotDispatched)
+            } else {
+                error
+            }
+        })?;
+        auth.principal = principal;
+        if let Some(previous) = previous {
+            if (previous.auth_changed() || previous.auth.principal.is_some())
+                && let Err(error) = previous.auth.verify_replacement(&auth)
+            {
+                native.terminate(true, Instant::now() + RPC_TIMEOUT).await?;
+                return Err(error);
+            }
+            previous.require_deadline_turn_authority()?;
+            let until = Instant::now() + RPC_TIMEOUT;
+            previous.native.terminate(false, until).await?;
+            let drained = timeout_at(until, wait_task_events(previous.event_actor.as_mut()))
+                .await
+                .map_err(|_| Error::new(ErrorCode::Unknown, "Task fact source did not drain"))?;
+            previous.event_actor = None;
+            drained?;
+            auth.verify_current()?;
+        }
         let developer_instructions = format!(
             "Use this Attempt's MCP server `{server}`. In Code Mode the tool is `mcp__{server}__swarm_run`.\n\n{TASK_REPORTING_INSTRUCTIONS}"
         );
@@ -3062,7 +3145,7 @@ impl CodexPlugin {
             runtime: std::sync::Arc::new(TaskFactRuntime {
                 scope: params.scope.clone(),
                 limits: params.deadlines,
-                daemon_peer: self.daemon_peer.clone().ok_or_else(|| {
+                daemon_peer: daemon_peer.cloned().ok_or_else(|| {
                     Error::new(
                         ErrorCode::Internal,
                         "Task daemon connection monitor is missing",
@@ -3353,21 +3436,17 @@ impl CodexPlugin {
             native_ref: session.native_ref.clone(),
         });
         launch.validate()?;
-        let until = Instant::now() + RPC_TIMEOUT;
-        session.native.terminate(false, until).await?;
-        let drained = timeout_at(until, wait_task_events(session.event_actor.as_mut()))
-            .await
-            .map_err(|_| Error::new(ErrorCode::Unknown, "Task fact source did not drain"))?;
-        session.event_actor = None;
-        drained?;
         let start_scope = session.start_scope.clone();
-        let mut replacement = self
-            .open_task_session(launch, &start_scope, retained_turn.as_deref(), peer)
-            .await?;
-        let session = self
-            .task_session
-            .as_mut()
-            .expect("replacement retains the old session");
+        let mut replacement = Self::open_task_session(
+            self.initialized.as_ref(),
+            self.daemon_peer.as_ref(),
+            launch,
+            &start_scope,
+            retained_turn.as_deref(),
+            Some(&mut *session),
+            peer,
+        )
+        .await?;
         replacement.start_scope = start_scope;
         replacement.resumed = session.resumed;
         replacement.last_turn = session.last_turn.take();
@@ -3391,12 +3470,17 @@ impl CodexPlugin {
                 "Codex Task has no retained Runtime",
             )
         })?;
+        if session.auth.principal.is_none() {
+            return Err(account_fence_error());
+        }
         let mut launch = session.launch.clone();
         launch.scope = session.authorized_scope.clone();
-        timeout_at(deadline, self.replace_task_session(launch, peer))
+        let session = timeout_at(deadline, self.replace_task_session(launch, peer))
             .await
             .map_err(|_| restart_deadline_error())?
-            .map_err(|error| error.with_code(ErrorCode::NativeNotDispatched))
+            .map_err(|error| error.with_code(ErrorCode::NativeNotDispatched))?;
+        session.auth.verify_current()?;
+        Ok(session)
     }
 
     /// Read-only exact replay of a previously retained revision ACK.
@@ -4406,7 +4490,7 @@ impl CodexPlugin {
         params: AgentStartParams,
         plan: ValidatedStartPlan,
     ) -> Result<Value> {
-        let (selected, native_scope, codex_home) = match Self::initialize_native(
+        let (selected, native_scope, codex_home, principal) = match Self::initialize_native(
             &session.native_client,
             &plan.workspace,
             plan.requested_model.as_deref(),
@@ -4435,6 +4519,7 @@ impl CodexPlugin {
                 );
             }
         };
+        session.auth.principal = principal;
         if let Err(error) = session.events.set_codex_home(codex_home).await {
             let error = discard_failed_start(&mut session, error).await;
             return self.settle_pre_dispatch_outcome(
@@ -4919,18 +5004,19 @@ impl CodexPlugin {
         requested_effort: Option<&str>,
         experimental_api: bool,
         context: NativeStartContext<'_>,
-    ) -> Result<(SelectedModel, String, PathBuf)> {
+    ) -> Result<(SelectedModel, String, PathBuf, Option<CodexPrincipal>)> {
         let init_params = NativeInitializeParams {
             client_info: NativeClientInfo {
                 name: "eliot".to_owned(),
                 version: env!("CARGO_PKG_VERSION").to_owned(),
                 title: Some("Eliot".to_owned()),
             },
-            capabilities: (experimental_api || context.cyber_access_program.is_some()).then_some(
-                NativeInitializeCapabilities {
-                    experimental_api: true,
-                },
-            ),
+            capabilities: (experimental_api
+                || context.cyber_access_program.is_some()
+                || context.route.requires_chatgpt())
+            .then_some(NativeInitializeCapabilities {
+                experimental_api: true,
+            }),
         };
         let init_value = serde_json::to_value(init_params).map_err(|_| {
             Error::new(
@@ -5008,7 +5094,7 @@ impl CodexPlugin {
         let native_scope = context.store.native_scope.clone();
         let codex_home = PathBuf::from(&initialized.codex_home);
 
-        if context.route.requires_chatgpt() {
+        let principal = if context.route.requires_chatgpt() {
             let account = client
                 .call(
                     "account/read",
@@ -5023,6 +5109,7 @@ impl CodexPlugin {
                         ErrorCode::ProfileError,
                         "Codex account/read failed",
                     )
+                    .with_where(eliot_core::api::harness::CODEX_ACCOUNT_FENCE_LOCATION)
                 })?;
             if account
                 .get("account")
@@ -5033,9 +5120,18 @@ impl CodexPlugin {
                 return Err(Error::new(
                     ErrorCode::ProfileError,
                     "Codex profile requires an authenticated ChatGPT account",
-                ));
+                )
+                .with_where(eliot_core::api::harness::CODEX_ACCOUNT_FENCE_LOCATION));
             }
-        }
+            chatgpt_principal(&account)
+        } else {
+            match context.route {
+                CodexRoute::Responses(binding) if binding.client_key_env_name.is_some() => {
+                    Some(CodexPrincipal::FrozenProxyKey)
+                }
+                _ => None,
+            }
+        };
 
         let catalogue_changed = context
             .route
@@ -5092,6 +5188,7 @@ impl CodexPlugin {
                 },
                 native_scope,
                 codex_home,
+                principal,
             ));
         }
 
@@ -5144,6 +5241,7 @@ impl CodexPlugin {
             },
             native_scope,
             codex_home,
+            principal,
         ))
     }
 
@@ -5702,6 +5800,9 @@ impl CodexPlugin {
     }
 
     async fn restart_agent(session: &mut AgentSession, peer: &PeerClient) -> Result<()> {
+        if session.auth.principal.is_none() {
+            return Err(account_fence_error());
+        }
         let restart = session.restart.as_ref().ok_or_else(|| {
             Error::new(
                 ErrorCode::BadState,
@@ -5720,6 +5821,43 @@ impl CodexPlugin {
         let latest = read_latest_native_turn_status(client, thread_id).await?;
         let retained_turn = latest.as_ref().map(|(id, _)| id.as_str());
         verify_resume_preflight(client, thread_id, retained_turn, false).await?;
+        let mut auth = CodexAuth::at_launch(&plan.frozen_store);
+        let mut replacement = NativeProcess::spawn_backpressured(
+            session.launch.clone(),
+            SecretPolicy::new(session.secrets.iter().cloned()),
+        )
+        .await?;
+        let client = replacement.client();
+        let (selected, scope, _, principal) = Self::initialize_native(
+            &client,
+            &plan.workspace,
+            Some(&session.selected_model),
+            plan.daemon_model.as_deref(),
+            session.selected_effort.as_deref(),
+            plan.collaboration_mode.is_some(),
+            NativeStartContext {
+                route: &plan.route,
+                store: &plan.frozen_store,
+                catalogue_digest: plan.catalogue_digest.as_deref(),
+                metadata_secrets: &plan.metadata_secrets,
+                resuming: true,
+                cyber_access_program: plan.cyber_access_program,
+            },
+        )
+        .await?;
+        auth.principal = principal;
+        if let Err(error) = session.auth.verify_replacement(&auth) {
+            replacement
+                .terminate(true, Instant::now() + RPC_TIMEOUT)
+                .await?;
+            return Err(error);
+        }
+        if scope != session.native_scope {
+            return Err(Error::new(
+                ErrorCode::NativeScopeUnverified,
+                "Codex replacement is outside the retained native scope",
+            ));
+        }
         session.events.begin_restart().await?;
         session.phase = SessionPhase::Unknown;
         let until = Instant::now() + RPC_TIMEOUT;
@@ -5731,13 +5869,7 @@ impl CodexPlugin {
         session.native.await_output_drained(until).await?;
         session.events.drain_native().await?;
 
-        let auth = CodexAuth::at_launch(&plan.frozen_store);
-        session.native = NativeProcess::spawn_backpressured(
-            session.launch.clone(),
-            SecretPolicy::new(session.secrets.iter().cloned()),
-        )
-        .await?;
-        let client = session.native.client();
+        session.native = replacement;
         session
             .events
             .replace_transport(
@@ -5758,34 +5890,12 @@ impl CodexPlugin {
             RPC_TIMEOUT,
         )
         .await?;
-        let (selected, scope, _) = Self::initialize_native(
-            &client,
-            &plan.workspace,
-            Some(&session.selected_model),
-            plan.daemon_model.as_deref(),
-            session.selected_effort.as_deref(),
-            plan.collaboration_mode.is_some(),
-            NativeStartContext {
-                route: &plan.route,
-                store: &plan.frozen_store,
-                catalogue_digest: plan.catalogue_digest.as_deref(),
-                metadata_secrets: &plan.metadata_secrets,
-                resuming: true,
-                cyber_access_program: plan.cyber_access_program,
-            },
-        )
-        .await?;
-        if scope != session.native_scope {
-            return Err(Error::new(
-                ErrorCode::NativeScopeUnverified,
-                "Codex replacement is outside the retained native scope",
-            ));
-        }
         #[cfg(windows)]
         if plan.sandbox_mode == NativeSandboxMode::WorkspaceWrite {
             verify_windows_sandbox_ready(&client).await?;
         }
         verify_resume_preflight(&client, thread_id, retained_turn, false).await?;
+        auth.verify_current()?;
         let config = NativeThreadConfigOverrides::from_profile(
             selected.effort.clone(),
             plan.native_subagents.as_deref(),
@@ -5919,6 +6029,7 @@ impl CodexPlugin {
                     return Err(restart_deadline_error());
                 }
             }
+            session.auth.verify_current()?;
         }
         let command_id = params.command_id.clone();
         // A retained `configure` overlay rides the per-turn fields the
