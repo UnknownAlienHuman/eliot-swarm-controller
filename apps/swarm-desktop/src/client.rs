@@ -1225,9 +1225,13 @@ pub async fn enqueue_launch(
     text: Option<String>,
     goal: Option<LaunchGoal>,
 ) -> Result<LaunchIntentView> {
+    let mut args = launch_args(target, place, text, goal)?;
+    if !matches!(place, LaunchPlace::Chat) {
+        args["task_intake"] = Value::Bool(true);
+    }
     let request = LaunchQueueRequest {
         id: mutation_id,
-        args: launch_args(target, place, text, goal)?,
+        args,
     };
     request.validate()?;
     let reply: LaunchIntentView =

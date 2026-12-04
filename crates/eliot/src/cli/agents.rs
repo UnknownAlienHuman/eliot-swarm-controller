@@ -443,7 +443,7 @@ pub(crate) async fn run_launch(
         owner_override: owner_override.then_some(true),
         ..Default::default()
     });
-    if !queue && !chat && args.get("parent").is_none() {
+    if !chat && args.get("parent").is_none() {
         args["task_intake"] = json!(true);
     }
     if queue {

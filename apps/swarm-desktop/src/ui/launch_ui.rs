@@ -1686,11 +1686,7 @@ impl DesktopApp {
                 launch_rev,
             }) => {
                 self.clear_admitted_launch_draft(launch_rev, &goal);
-                self.set_status(format!("Task {task_id} admitted."));
-                self.shell_update(
-                    ShellMsg::Task(super::task_ui::TaskMsg::Open(task_id)),
-                    context,
-                );
+                self.open_admitted_task_launch(task_id, context);
             }
             Ok(AdmittedLaunch::Agent(outcome)) => {
                 let label = starting.map(|(_, label)| label);
@@ -1803,6 +1799,14 @@ impl DesktopApp {
         });
     }
 
+    fn open_admitted_task_launch(&mut self, task_id: String, context: &ComponentContext<Self>) {
+        self.set_status(format!("Task {task_id} admitted."));
+        self.shell_update(
+            ShellMsg::Task(super::task_ui::TaskMsg::Open(task_id)),
+            context,
+        );
+    }
+
     fn queued(
         &mut self,
         outcome: MutationResult<eliot_core::api::LaunchIntentView>,
@@ -1828,9 +1832,15 @@ impl DesktopApp {
                     if offer.goal.is_some() && self.launch.goal == offer.goal {
                         self.launch.goal = None;
                     }
-                    self.launch.watched.push((intent.id.clone(), offer.text));
+                    if intent.task_id.is_none() {
+                        self.launch.watched.push((intent.id.clone(), offer.text));
+                    }
                 }
                 self.alert = None;
+                if let Some(task_id) = intent.task_id {
+                    self.open_admitted_task_launch(task_id, context);
+                    return;
+                }
                 let wait = intent
                     .reason
                     .as_ref()
@@ -1925,6 +1935,10 @@ impl DesktopApp {
                 LaunchIntentState::Queued => {}
                 LaunchIntentState::Admitted => {
                     self.launch.watched.remove(index);
+                    if let Some(task_id) = intent.task_id {
+                        self.open_admitted_task_launch(task_id, context);
+                        continue;
+                    }
                     admitted = true;
                     self.set_status(format!(
                         "Queued launch {} started ({}).",
