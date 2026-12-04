@@ -4,8 +4,9 @@ use crate::common::now_ms;
 use crate::router::Router;
 use crate::router::plugin_host::{TaskAttemptRuntime, TaskRuntimeState};
 use eliot_core::api::{
-    RouteDefinition, RouteQualificationBinding, RouteQualificationStatus, RouteQualifyRequest,
-    TaskManagerStartRequest, TaskManagerStartResponse, TaskStatus,
+    ProjectRegistrationView, RouteDefinition, RouteQualificationBinding, RouteQualificationStatus,
+    RouteQualifyRequest, TaskAdoptRequest, TaskManagerStartRequest, TaskManagerStartResponse,
+    TaskStatus,
 };
 use eliot_core::{
     AcceptedRouteBinding, AttemptRole, ClaimBlocker, ClaimBlockerReason, CommandScope, Error,
@@ -1238,7 +1239,7 @@ impl Router {
         Option<TaskNativeSession>,
     )> {
         let resume_session = match (&intent.native_scope, &intent.native_ref) {
-            (None, None) => None,
+            (None, None) => intent.external_adoption.clone(),
             (Some(native_scope), Some(native_ref)) => {
                 let session = TaskNativeSession {
                     native_scope: native_scope.clone(),
@@ -1257,6 +1258,9 @@ impl Router {
         let task_md = self.task_card_for_intent(intent).await?;
         let (project, route) = {
             let store = self.inner.store.lock().await;
+            if intent.external_adoption.is_some() {
+                store.require_task_adoption_project(&intent.scope)?;
+            }
             let project = store
                 .get_project_registration("owner", &intent.project_id)?
                 .ok_or_else(|| {
@@ -1644,33 +1648,11 @@ impl Router {
         Ok(())
     }
 
-    async fn task_attempt_runtime(
+    fn task_process_profile(
         &self,
-        intent: TaskRuntimeIntent,
-        qualification: RouteQualificationBinding,
-        executable: eliot_core::api::RouteExecutableIdentity,
-        (workspace, handoff): (
-            std::path::PathBuf,
-            Option<eliot_store::TaskWorkspaceHandoff>,
-        ),
-        card_digest: String,
-        resume_session: Option<TaskNativeSession>,
-    ) -> Result<TaskAttemptRuntime> {
-        let workflow = self
-            .inner
-            .store
-            .lock()
-            .await
-            .workflow_definition()?
-            .definition
-            .ok_or_else(|| {
-                Error::new(
-                    ErrorCode::BadState,
-                    "no accepted workflow; Owner can use workflow.edit",
-                )
-            })?;
-        let deadlines = RuntimeDeadlines::from(&workflow.limits);
-        let binding = &intent.attempt.route_binding;
+        binding: &AcceptedRouteBinding,
+        executable: &eliot_core::api::RouteExecutableIdentity,
+    ) -> Result<Value> {
         let mut profile =
             if binding.process_profile_id == crate::adhoc::adhoc_profile_name(&binding.harness) {
                 crate::adhoc::adhoc_snapshot(
@@ -1706,6 +1688,37 @@ impl Router {
             self.inner.stand_store_root.as_deref(),
         )?;
         crate::config::capture_build_inputs(&mut profile, |name| std::env::var_os(name))?;
+        Ok(profile)
+    }
+
+    async fn task_attempt_runtime(
+        &self,
+        intent: TaskRuntimeIntent,
+        qualification: RouteQualificationBinding,
+        executable: eliot_core::api::RouteExecutableIdentity,
+        (workspace, handoff): (
+            std::path::PathBuf,
+            Option<eliot_store::TaskWorkspaceHandoff>,
+        ),
+        card_digest: String,
+        resume_session: Option<TaskNativeSession>,
+    ) -> Result<TaskAttemptRuntime> {
+        let workflow = self
+            .inner
+            .store
+            .lock()
+            .await
+            .workflow_definition()?
+            .definition
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorCode::BadState,
+                    "no accepted workflow; Owner can use workflow.edit",
+                )
+            })?;
+        let deadlines = RuntimeDeadlines::from(&workflow.limits);
+        let binding = &intent.attempt.route_binding;
+        let mut profile = self.task_process_profile(binding, &executable)?;
         let target_environment = Value::Object(
             crate::router::plugin_host::build_process_environment(&profile)?,
         );
@@ -1861,6 +1874,7 @@ impl Router {
             stop_op_id: operation_id(),
             initial_input,
             resume_session,
+            external_adoption: intent.external_adoption.is_some(),
         })
     }
 
@@ -1921,6 +1935,94 @@ impl Router {
             Err(error) => return Err(error),
         }
         Ok(())
+    }
+
+    pub(in crate::router) async fn prepare_external_task_adoption(
+        &self,
+        request: &TaskAdoptRequest,
+    ) -> Result<(ProjectRegistrationView, TaskClaimInput)> {
+        let project_id = &request.definition.project_id;
+        let (project, routes_rev, route) = {
+            let store = self.inner.store.lock().await;
+            let project = store
+                .get_project_registration("owner", project_id)?
+                .ok_or_else(|| {
+                    Error::new(
+                        ErrorCode::NotFound,
+                        "The selected Project is not registered",
+                    )
+                })?;
+            let (revision, route) = store
+                .select_initial_task_executor_route(project_id)?
+                .filter(|(_, route)| route.id == request.route_id)
+                .ok_or_else(|| {
+                    Error::new(
+                        ErrorCode::ScopeMismatch,
+                        "The adoption route must be the selected Project executor route",
+                    )
+                })?;
+            (project, revision, route)
+        };
+        if !eliot_core::api::HarnessCapabilities::of(&route.harness).task_external_adoption
+            || route.legacy_profile.is_some()
+        {
+            return Err(Error::new(
+                ErrorCode::Unsupported,
+                "External Task adoption requires a qualified local Muse route",
+            ));
+        }
+        self.ensure_disk_reserve_for_new_claim(project_id).await?;
+        crate::automation::verify_project_registration(&self.inner.data_root, &project).await?;
+        let qualification = self.task_route_qualification(&route, false).await?;
+        let binding = accepted_task_route(routes_rev, &qualification).ok_or_else(|| {
+            Error::new(
+                ErrorCode::ProfileError,
+                "Adoption requires a complete Task route qualification",
+            )
+        })?;
+        let executable = qualification.target.executable.as_ref().ok_or_else(|| {
+            Error::new(
+                ErrorCode::ProfileError,
+                "Qualified Muse executable evidence is missing",
+            )
+        })?;
+        if crate::adhoc::uses_qualified_executable(&binding.harness) {
+            crate::adhoc::verify_qualified_executable(
+                executable,
+                std::time::Instant::now() + crate::adhoc::DISCOVERY_BUDGET,
+            )
+            .await?;
+        }
+        let profile = self.task_process_profile(&binding, executable)?;
+        let environment = crate::router::plugin_host::build_process_environment(&profile)?;
+        crate::config::verify_stand_native_route(
+            self.inner.stand_store_root.as_deref(),
+            &binding.harness,
+            &profile,
+            Some(&environment),
+        )?;
+        crate::proxy::check_profile_ready(&profile).await?;
+        self.inner
+            .plugin_host
+            .probe_external_task_session(
+                profile,
+                &project.checkout,
+                &request.native,
+                &binding.model,
+            )
+            .await?;
+        Ok((
+            project,
+            TaskClaimInput {
+                task_id: request.id.clone(),
+                expected_rev: 1,
+                op_id: operation_id(),
+                attempt_id: operation_id(),
+                route_binding: Some(binding),
+                qualification_binding: Some(qualification),
+                external_blockers: Vec::new(),
+            },
+        ))
     }
 
     async fn reconcile_task_executor_replacement(&self, task_id: &str) -> Result<()> {

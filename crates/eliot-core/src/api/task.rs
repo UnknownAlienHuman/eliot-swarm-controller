@@ -165,6 +165,25 @@ pub struct TaskCreateRequest {
 
 #[derive(Clone, Debug, JsonSchema, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
+pub struct TaskAdoptRequest {
+    /// Caller-retained adoption ID, also the ID of the new Task.
+    pub id: String,
+    pub definition: TaskDefinition,
+    pub route_id: String,
+    pub native: crate::TaskNativeSession,
+}
+
+#[derive(Clone, Debug, JsonSchema, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct TaskAdoptResponse {
+    pub id: String,
+    pub task_id: String,
+    pub attempt_id: String,
+    pub start_id: String,
+}
+
+#[derive(Clone, Debug, JsonSchema, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct TaskEditRequest {
     /// Caller-retained ULID for this edit.
     pub id: String,
@@ -1286,6 +1305,42 @@ impl TaskCreateRequest {
                 && (reply.status != TaskStatus::Held
                     || reply.held_reason.as_deref() != Some("children")))
             || (!aggregate && (reply.status != TaskStatus::Ready || reply.held_reason.is_some()))
+        {
+            return Err(invalid_reply());
+        }
+        Ok(())
+    }
+}
+
+impl TaskAdoptRequest {
+    pub fn validate(&self) -> Result<()> {
+        validate_ulid(&self.id)?;
+        self.definition.validate()?;
+        self.native.validate()?;
+        if self.definition.mode != TaskMode::Direct || !self.definition.depends.is_empty() {
+            return Err(Error::invalid_field(
+                "definition",
+                "a direct Task without dependencies",
+            ));
+        }
+        if !valid_text(&self.route_id)
+            || self.route_id.len() > 256
+            || self.native.native_ref.len() > 512
+            || self.native.native_scope.len() > 512
+        {
+            return Err(Error::invalid_field(
+                "native",
+                "bounded route and native identifiers",
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn validate_response(&self, reply: &TaskAdoptResponse) -> Result<()> {
+        if reply.id != self.id
+            || reply.task_id != self.id
+            || validate_ulid(&reply.attempt_id).is_err()
+            || validate_ulid(&reply.start_id).is_err()
         {
             return Err(invalid_reply());
         }

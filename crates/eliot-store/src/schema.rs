@@ -1,7 +1,7 @@
 use super::*;
 use eliot_core::ErrorCode;
 
-pub(super) const CURRENT_SCHEMA_VERSION: i64 = FIRST_OWNER_MESSAGE_REPIN_VERSION;
+pub(super) const CURRENT_SCHEMA_VERSION: i64 = TASK_ADOPTION_RECEIPT_VERSION;
 const HARNESS_CHECK_SCHEMA_VERSION: i64 = 112;
 const WORK_TRUTH_VERSION: i64 = 113;
 const WORK_TRUTH_INTENT_VERSION: i64 = 114;
@@ -87,6 +87,7 @@ const FIRST_OWNER_MESSAGE_HANDOFF_VERSION: i64 = 194;
 const DAEMON_PANIC_EVIDENCE_VERSION: i64 = 195;
 const DEFINITIONS_OBJECT_CHECK_VERSION: i64 = 196;
 const FIRST_OWNER_MESSAGE_REPIN_VERSION: i64 = 197;
+const TASK_ADOPTION_RECEIPT_VERSION: i64 = 198;
 
 pub(super) fn validate_read_only_schema(connection: &Connection) -> Result<()> {
     let has_versions: bool = connection
@@ -4123,6 +4124,35 @@ impl Store {
                     admission::FIRST_OWNER_MESSAGE_PREDICATE
                 ),
                 Some(FIRST_OWNER_MESSAGE_REPIN_VERSION),
+            )?;
+        }
+        if current < TASK_ADOPTION_RECEIPT_VERSION {
+            self.migrate_sql(
+                "CREATE TABLE task_adoption_receipts (
+                     task_id TEXT NOT NULL,
+                     gen INTEGER NOT NULL CHECK (gen > 0),
+                     attempt_id TEXT NOT NULL UNIQUE,
+                     adoption_id TEXT NOT NULL UNIQUE,
+                     start_op_id TEXT NOT NULL UNIQUE,
+                     request_digest BLOB NOT NULL,
+                     native_scope TEXT NOT NULL,
+                     native_ref TEXT NOT NULL,
+                     project_id TEXT NOT NULL,
+                     project_revision INTEGER NOT NULL CHECK (project_revision > 0),
+                     project_checkout TEXT NOT NULL,
+                     project_common_dir TEXT NOT NULL,
+                     claim_input_json TEXT NOT NULL CHECK (json_valid(claim_input_json)),
+                     state TEXT NOT NULL CHECK (state IN ('admitted','refused')),
+                     created_at INTEGER NOT NULL,
+                     updated_at INTEGER NOT NULL,
+                     PRIMARY KEY(task_id, gen, attempt_id),
+                     UNIQUE(native_scope, native_ref),
+                     FOREIGN KEY(task_id, gen, attempt_id)
+                         REFERENCES task_attempts(task_id, gen, attempt_id) ON DELETE CASCADE
+                 ) WITHOUT ROWID;
+                 CREATE INDEX task_adoption_receipts_task_state
+                     ON task_adoption_receipts(task_id, state);",
+                Some(TASK_ADOPTION_RECEIPT_VERSION),
             )?;
         }
         Ok(())

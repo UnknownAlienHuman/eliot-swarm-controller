@@ -5,11 +5,12 @@ use super::{
 };
 use eliot_core::api::discovery::Checked;
 use eliot_core::api::{
-    TaskCancelRequest, TaskControlResponse, TaskCreateRequest, TaskDefinition, TaskEditRequest,
-    TaskGateDecisionRequest, TaskGateGetRequest, TaskGateGetResponse, TaskGetRequest,
-    TaskGetResponse, TaskInfraFixedRequest, TaskInterruptRequest, TaskListRequest,
-    TaskListResponse, TaskMutationResponse, TaskResumeRequest, TaskSteerRequest, TaskStopRequest,
-    TaskTurnControlGetRequest, TaskTurnControlReceipt, TaskTurnControlState,
+    TaskAdoptRequest, TaskAdoptResponse, TaskCancelRequest, TaskControlResponse, TaskCreateRequest,
+    TaskDefinition, TaskEditRequest, TaskGateDecisionRequest, TaskGateGetRequest,
+    TaskGateGetResponse, TaskGetRequest, TaskGetResponse, TaskInfraFixedRequest,
+    TaskInterruptRequest, TaskListRequest, TaskListResponse, TaskMutationResponse,
+    TaskResumeRequest, TaskSteerRequest, TaskStopRequest, TaskTurnControlGetRequest,
+    TaskTurnControlReceipt, TaskTurnControlState,
 };
 use eliot_core::{TaskFactKind, TaskFactReceipt, TaskFactRequest};
 use std::path::PathBuf;
@@ -224,6 +225,22 @@ async fn run_command(
                 "task.create",
                 request,
                 TaskMutationResponse
+            )
+        }
+        TaskCommand::Adopt { request } => {
+            let body = load_text(None, Some(&request))?
+                .ok_or_else(|| Failure::new(2, "An adoption request is required"))?;
+            let request: TaskAdoptRequest = serde_json::from_str(&body)
+                .map_err(|_| Failure::new(2, "The file must contain a valid adoption request"))?;
+            if supplied_id.as_ref().is_some_and(|id| id != &request.id) {
+                return Err(Failure::new(2, "--id must match the adoption request ID"));
+            }
+            mutate_and_print!(
+                &data_dir,
+                json_output,
+                "task.adopt",
+                request,
+                TaskAdoptResponse
             )
         }
         TaskCommand::Edit {

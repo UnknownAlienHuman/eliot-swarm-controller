@@ -411,6 +411,9 @@ macro_rules! swarm_methods {
             TaskCreate: "task.create", $crate::api::TaskCreateRequest => $crate::api::TaskMutationResponse,
                 true, [Owner, RemoteManager], true, 30, direct task_create(request, principal, context),
                 "Commit a new Task definition under a registered Project. Retain the mutation ID for exact replay.", {"id":$crate::api::discovery::EXAMPLE_ID,"definition":{"project_id":"project-1","source_request":"Update the guide.","goal":"Document setup","criteria":["C1: Setup is documented"],"scope":["docs/**"],"kind":"change"}};
+            TaskAdopt: "task.adopt", $crate::api::TaskAdoptRequest => $crate::api::TaskAdoptResponse,
+                true, [Owner], false, 60, direct task_adopt(request, principal),
+                "Admit a released native session as the first Attempt of a direct Task. Replay this request with the same ID to recover the original start ID.", {"id":$crate::api::discovery::EXAMPLE_ID,"route_id":"local-executor","native":{"native_scope":"native:scope","native_ref":"019b070f-0000-7000-8000-000000000001"},"definition":{"project_id":"project-1","source_request":"Finish setup notes.","goal":"Report on setup","criteria":["C1: Include setup instructions"],"kind":"report"}};
             TaskEdit: "task.edit", $crate::api::TaskEditRequest => $crate::api::TaskMutationResponse,
                 true, [Owner], false, 30, direct task_edit(request, principal),
                 "Replace a ready, claimed, running, or held Task definition at its expected revision.", {"id":$crate::api::discovery::EXAMPLE_ID,"task_id":$crate::api::discovery::EXAMPLE_ID,"expected_rev":1,"definition":{"source_request":"Update the guide.","goal":"Document setup","criteria":["C1: Setup is documented"],"scope":["docs/**"],"kind":"change"}};
@@ -989,6 +992,7 @@ checked_requests! {
     super::BindingListRequest => super::BindingListResponse, BindingList;
     super::BindingGetRequest => super::BindingGetResponse, BindingGet;
     super::TaskCreateRequest => super::TaskMutationResponse, TaskCreate;
+    super::TaskAdoptRequest => super::TaskAdoptResponse, TaskAdopt;
     super::TaskEditRequest => super::TaskMutationResponse, TaskEdit;
     super::TaskCancelRequest => super::TaskMutationResponse, TaskCancel;
     super::TaskStopRequest => super::TaskControlResponse, TaskStop;

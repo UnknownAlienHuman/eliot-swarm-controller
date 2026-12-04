@@ -48,6 +48,7 @@ pub(crate) struct TaskAttemptRuntime {
     pub stop_op_id: String,
     /// Required to resume a previously recorded native session; never inferred.
     pub resume_session: Option<TaskNativeSession>,
+    pub external_adoption: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -675,7 +676,11 @@ impl PluginHost {
             process: None,
             pre_native_auth_exit: None,
             exit_code: None,
-            native_session: request.resume_session.clone(),
+            native_session: if request.external_adoption {
+                None
+            } else {
+                request.resume_session.clone()
+            },
             first_turn_id: None,
             state: TaskRuntimeState::Refused,
         };
@@ -984,6 +989,7 @@ impl PluginHost {
             task_data_scope: eliot_client::identity_data_scope(&self.state.data_root),
             native_session: request.resume_session.clone(),
             task_hook_surface: request.qualification.task_hook_surface(),
+            external_adoption: request.external_adoption,
         };
         let native = self
             .retained_task_plugin(&request.scope)?
@@ -1026,6 +1032,12 @@ impl PluginHost {
                 .to_owned(),
         };
         native_session.validate()?;
+        if request.external_adoption && request.resume_session.as_ref() != Some(&native_session) {
+            return Err(Error::new(
+                ErrorCode::SourceIntegrity,
+                "Task adoption returned a different native session",
+            ));
+        }
         let revised = self
             .record_native_session(&request.scope, &native_session)
             .await?;
@@ -1109,7 +1121,9 @@ impl PluginHost {
 
         let send = {
             let mut store = self.state.store.lock().await;
-            let text = if request.resume_session.is_some() {
+            let text = if request.resume_session.is_some()
+                && (!request.external_adoption || intent.retained_resume)
+            {
                 self.prepare_task_input_context(&store, &request.scope, &request.initial_input)
             } else if intent.attempt.role == AttemptRole::Executor {
                 store

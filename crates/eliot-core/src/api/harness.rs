@@ -694,6 +694,8 @@ pub struct HarnessCapabilities {
     pub frozen_store_environment: Option<FrozenStoreEnvironment>,
     /// Supports discovering existing native sessions through a dedicated reader.
     pub native_discovery: bool,
+    /// This adapter can verify external writer release and load into a Task Workspace.
+    pub task_external_adoption: bool,
     /// Native archive support and the binding required by its reader.
     pub native_archive: Option<NativeArchiveBinding>,
     /// Read quota evidence retained from an actual turn.
