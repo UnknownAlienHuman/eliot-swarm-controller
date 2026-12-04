@@ -989,6 +989,7 @@ impl PluginHost {
             task_data_scope: eliot_client::identity_data_scope(&self.state.data_root),
             native_session: request.resume_session.clone(),
             task_hook_surface: request.qualification.task_hook_surface(),
+            task_hook_config: request.qualification.task_hook_config,
             external_adoption: request.external_adoption,
         };
         let native = self

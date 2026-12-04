@@ -48,13 +48,22 @@ impl Router {
     ) -> Result<OwnerProjection> {
         let readers = Arc::clone(&self.inner.projection_readers);
         let confirmed = self.confirmed_stuck();
-        tokio::task::spawn_blocking(move || {
+        let mut projection = tokio::task::spawn_blocking(move || {
             readers.read(|store| {
                 store.owner_projection_from_snapshot(super::now_ms(), &confirmed, page)
             })
         })
         .await
-        .map_err(|_| Error::new(ErrorCode::Internal, "owner projection reader failed"))?
+        .map_err(|_| Error::new(ErrorCode::Internal, "owner projection reader failed"))??;
+        for item in &mut projection.items {
+            if item.kind == OwnerInboxKind::HarnessAuth
+                && !super::auth_login::supports_login(&item.subject)
+            {
+                item.choices.retain(|choice| choice.method != "auth.login");
+                item.detail = Some("Use the harness's own sign-in to restore access.".to_owned());
+            }
+        }
+        Ok(projection)
     }
 
     pub(super) async fn read_owner_inbox_counts(

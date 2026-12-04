@@ -1019,6 +1019,13 @@ impl Store {
             let cursor = (index + 1 == events.len())
                 .then_some(safe_batch.cursor.as_deref())
                 .flatten();
+            let mut data = event.data.clone();
+            if stale
+                && event.kind == "turn.completed"
+                && let Some(fields) = data.as_object_mut()
+            {
+                fields.remove("task_hook_diagnostics");
+            }
             let stored = insert_task_native_event(
                 &tx,
                 EventInsert {
@@ -1033,7 +1040,7 @@ impl Store {
                     payload_digest: Some(&event_payload_digests[index]),
                     subject: None,
                     cause: None,
-                    data: event.data.clone(),
+                    data,
                 },
                 &scope,
                 &runtime.op_id,

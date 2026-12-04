@@ -4348,15 +4348,6 @@ edits = [
 ]
 
 [[entry]]
-path = "crates/eliot-store/src/owner_decisions/"
-fate = "keep"
-stage = 7
-target = "daemon.md"
-take = "Keep Agent work proof and settlement with its original scope."
-why = "Ordinary Agent work-not-in-Git diagnosis needs exact Workspace and Git proof."
-src = "checked"
-
-[[entry]]
 path = "crates/eliot-store/src/owner_decisions/work_not_in_git.rs"
 fate = "donor"
 stage = 4
@@ -5367,11 +5358,9 @@ edits = [{ stage = 0, what = "оставить credentials_file; убрать cr
 
 [[entry]]
 path = "plugins/claude/src/native/auth.rs"
-fate = "keep"
-stage = 0
-target = "plugins/claude-code.md"
-take = "проверка статуса аутентификации через команду CLI, без чтения файлов учётных данных"
-why = "читает статус через CLI, а не файл; не в списке удаляемого reuse-map; проверено чтением head"
+fate = "delete"
+stage = 10
+why = "Решение владельца 04.12.2026: Claude проверяет свой вход при нативном запуске, отдельная проверка CLI удалена."
 src = "checked"
 
 [[entry]]
@@ -6505,10 +6494,9 @@ path = "plugins/claude/src/native/mod.rs"
 fate = "keep"
 stage = 0
 target = "plugins/claude-code.md"
-take = "module/re-export structure only; preserve native client/auth/config/model module boundary"
+take = "native client, config and model module boundaries"
 why = "source-reviewed per-file native behavior is part of the qualified provider adapter and must not be hidden behind a blanket directory fate"
 src = "checked"
-edits = [{ stage = 0, what = "удалить re-export auth_status после удаления единственного внешнего caller quota.rs; функцию сохранить внутри native/auth.rs для require_auth", refs = ["plugins/claude/src/native/mod.rs:7", "plugins/claude/src/native/auth.rs:24-29"], symbols = ["auth_status", "require_auth"] }]
 
 [[entry]]
 path = "plugins/claude/src/native/types.rs"

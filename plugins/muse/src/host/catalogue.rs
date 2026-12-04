@@ -2,9 +2,9 @@ use super::{Initialized, contextual_error, native_initialize_params};
 use crate::native::{
     NativeClient, NativeLaunch, NativeProcess,
     types::{
-        NativeAccountState, NativeInitializeResult, NativeModelCatalogEntry,
-        NativeModelEffortVariants, NativeModelListParams, NativeModelListResult,
-        is_contributor_model, is_reasoning_effort_tier,
+        NativeInitializeResult, NativeModelCatalogEntry, NativeModelEffortVariants,
+        NativeModelListParams, NativeModelListResult, is_contributor_model,
+        is_reasoning_effort_tier,
     },
 };
 use eliot_core::ErrorCode;
@@ -317,10 +317,6 @@ async fn read_snapshot(
     deadline: Instant,
     initialize: super::NativeInitializeParams,
 ) -> Result<(NativeInitializeResult, NativeModelListResult)> {
-    let observe_models = initialize
-        .capabilities
-        .as_ref()
-        .is_some_and(|capabilities| capabilities.experimental_api == Some(true));
     let init = serde_json::to_value(initialize).map_err(|_| {
         Error::new(
             ErrorCode::Internal,
@@ -353,35 +349,6 @@ async fn read_snapshot(
                 "Muse session host did not accept initialized",
             )
         })?;
-    if observe_models {
-        let account = client
-            .call("account/read", serde_json::json!({}), deadline)
-            .await
-            .map_err(|error| {
-                contextual_error(
-                    error,
-                    ErrorCode::NativeReadback,
-                    "Muse account state could not be read",
-                )
-            })?;
-        let account: NativeAccountState = serde_json::from_value(account).map_err(|_| {
-            Error::new(
-                ErrorCode::NativeReadback,
-                "Muse account state response was invalid",
-            )
-        })?;
-        if account.credential_required && account.state == "loggedOut" {
-            return Err(Error::new(
-                ErrorCode::AuthRequired,
-                "Muse requires sign-in or an API key for this profile",
-            )
-            .with_where("plugin.muse.start.account")
-            .with_origin(
-                eliot_core::FailureOrigin::Environment,
-                "MSP account/read reported loggedOut for a credential-required endpoint",
-            ));
-        }
-    }
     let params =
         serde_json::to_value(NativeModelListParams { session_id: None }).map_err(|_| {
             Error::new(

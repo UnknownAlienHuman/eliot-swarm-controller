@@ -73,7 +73,7 @@ pub(crate) async fn run_canonical_models(
 }
 
 /// Exact argv for the read-only native model inventory. OpenCode runs this
-/// against the reader's isolated XDG config/data roots and selected environment.
+/// against the reader's config, selected store and environment.
 pub(crate) fn model_list_argv() -> [&'static str; 3] {
     ["api", "model.list", "--standalone"]
 }
@@ -103,7 +103,8 @@ pub(crate) struct NativeModelMetadata {
 pub(crate) struct ReaderContext<'a> {
     pub workspace: &'a Path,
     pub environment: &'a [(std::ffi::OsString, std::ffi::OsString)],
-    pub xdg: Option<(&'a Path, &'a Path)>,
+    pub config_home: Option<&'a Path>,
+    pub data_home: Option<&'a Path>,
     pub database: Option<&'a Path>,
     /// Typed local-provider reads must not accept native config overrides.
     pub local_provider: bool,
@@ -114,22 +115,21 @@ impl ReaderContext<'_> {
         clippy::disallowed_types,
         reason = "This builder configures an OpenCode native model-query command."
     )]
-    pub(super) fn command(&self, program: &OsStr) -> Command {
+    pub(crate) fn command(&self, program: &OsStr) -> Command {
         #[expect(
             clippy::disallowed_methods,
             reason = "This statement constructs a process owned by this module."
         )]
         let mut command = Command::new(program);
         command.current_dir(self.workspace);
-        if self.xdg.is_some() {
-            command.env_clear();
-        }
+        command.env_clear();
         apply_environment(&mut command, self.environment, self.local_provider);
-        if let Some((config_home, data_home)) = self.xdg {
-            super::apply_store_roots(&mut command, config_home, data_home, self.database);
-        } else if let Some(database) = self.database {
-            super::apply_login_database(&mut command, database);
-        }
+        super::apply_store_roots(
+            &mut command,
+            self.config_home,
+            self.data_home,
+            self.database,
+        );
         command
     }
 }

@@ -635,10 +635,8 @@ pub(crate) struct LaunchArgs {
     /// reject it.
     #[arg(long, value_name = "EFFORT")]
     pub(crate) effort: Option<String>,
-    /// Ad-hoc auth integration; OpenCode-only. An explicit selector freezes
-    /// verbatim like the profile's auth_integration; omitted defaults to
-    /// the model provider prefix when the native auth list holds exactly
-    /// that id. Requires --harness.
+    /// Optional OpenCode integration label, like the profile's auth_integration.
+    /// OpenCode resolves credentials through its native configuration. Requires --harness.
     #[arg(long, value_name = "INTEGRATION")]
     pub(crate) auth: Option<String>,
     /// Ad-hoc access level: ask routes approvals to the Owner, auto uses the

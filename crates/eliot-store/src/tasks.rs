@@ -896,6 +896,9 @@ impl Store {
             let Some((reason, child)) = cancelled_child(tx)? else {
                 return Ok(Vec::new());
             };
+            if settled_plan_child_subtree_on(tx, task_id, &child)?.is_none() {
+                return Ok(Vec::new());
+            }
             db!(tx.execute(
                 "UPDATE tasks SET plan_ready=0,updated_at=?2 WHERE id=?1",
                 params![task_id, now],
@@ -1804,13 +1807,12 @@ fn insert_task_plan_child_tx(
     )
 }
 
-fn remove_task_plan_child_tx(
-    tx: &Transaction<'_>,
+fn settled_plan_child_subtree_on(
+    conn: &Connection,
     parent: &str,
     child: &str,
-    cancel_child: &impl Fn(&Transaction<'_>, &str) -> Result<Vec<Event>>,
-) -> Result<Vec<Event>> {
-    let mut descendants = db!(tx.prepare_cached(
+) -> Result<Option<Vec<String>>> {
+    let mut descendants = db!(conn.prepare_cached(
         "WITH RECURSIVE subtree(id,parent,depth) AS (
             SELECT id,parent,0 FROM tasks WHERE id=?1 AND parent=?2
             UNION ALL
@@ -1830,24 +1832,46 @@ fn remove_task_plan_child_tx(
             "Plan child membership changed",
         ));
     }
-    let mut events = Vec::new();
-    for id in descendants {
-        let busy: bool = db!(tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM task_attempts WHERE task_id=?1
-              AND NOT (status='stopped' OR (status='lost' AND native_work='confirmed_absent')))
+    for id in &descendants {
+        // Old cancelled Tasks may still have planned business dispatches.
+        // Their cancellation already revoked sender authority.
+        let busy: bool = db!(conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM task_attempts a WHERE a.task_id=?1
+              AND NOT (a.status='stopped' OR (a.status='lost' AND a.native_work='confirmed_absent')
+                OR (a.status='parked' AND EXISTS(SELECT 1 FROM tasks WHERE id=?1 AND status='done')
+                  AND EXISTS(SELECT 1 FROM task_attempt_custody c
+                    WHERE c.task_id=a.task_id AND c.gen=a.gen AND c.attempt_id=a.attempt_id
+                      AND c.stop_proof_json IS NOT NULL))))
               OR EXISTS(SELECT 1 FROM task_runtime_intents WHERE task_id=?1
-                AND (state IN ('planned','sending','unknown')))
+                AND state IN ('planned','sending','unknown')
+                AND NOT (state='planned' AND kind IN ('start','revision_changed')
+                    AND EXISTS(SELECT 1 FROM tasks WHERE id=?1 AND status='cancelled')))
               OR EXISTS(SELECT 1 FROM check_runs WHERE task_id=?1 AND status IN ('queued','running'))
               OR EXISTS(SELECT 1 FROM tasks WHERE id=?1 AND (plan_pending_id IS NOT NULL OR status='integrating'))",
-            [&id],
+            [id],
             |row| row.get(0),
         ));
         if busy {
-            return Err(Error::new(
-                ErrorCode::Conflict,
-                format!("Child Task {id} has unsettled work."),
-            ));
+            return Ok(None);
         }
+    }
+    Ok(Some(descendants))
+}
+
+fn remove_task_plan_child_tx(
+    tx: &Transaction<'_>,
+    parent: &str,
+    child: &str,
+    cancel_child: &impl Fn(&Transaction<'_>, &str) -> Result<Vec<Event>>,
+) -> Result<Vec<Event>> {
+    let Some(descendants) = settled_plan_child_subtree_on(tx, parent, child)? else {
+        return Err(Error::new(
+            ErrorCode::Conflict,
+            format!("Child Task {child} has unsettled work."),
+        ));
+    };
+    let mut events = Vec::new();
+    for id in descendants {
         events.extend(cancel_child(tx, &id)?);
     }
     Ok(events)
@@ -2581,7 +2605,7 @@ pub(super) fn task_owner_wait_on(
         if let Some(plan_id) = split {
             let mut wait = task_owner_wait("analysis_split_draining");
             wait.next_step = format!(
-                "Swarm will verify Runtime drain and final accounting before applying approved child plan {plan_id}."
+                "Swarm will verify Runtime drain and the terminal receipts before applying approved child plan {plan_id}."
             );
             return Ok(wait);
         }
@@ -2737,6 +2761,17 @@ pub(super) fn replay<T: serde::de::DeserializeOwned>(
     method: &str,
     digest: &[u8],
 ) -> Result<Option<T>> {
+    replay_with(conn, id, principal, method, digest, serde_json::from_value)
+}
+
+pub(super) fn replay_with<T>(
+    conn: &Connection,
+    id: &str,
+    principal: &str,
+    method: &str,
+    digest: &[u8],
+    decode_response: impl FnOnce(Value) -> std::result::Result<T, serde_json::Error>,
+) -> Result<Option<T>> {
     let binding: Option<(String, String, Vec<u8>, String)> = conn
         .query_row(
             "SELECT principal,method,digest,receipt FROM task_admissions WHERE id=?1",
@@ -2763,7 +2798,7 @@ pub(super) fn replay<T: serde::de::DeserializeOwned>(
     } else {
         value
     };
-    Ok(Some(serde_json::from_value(value).map_err(|_| {
+    Ok(Some(decode_response(value).map_err(|_| {
         Error::new(
             ErrorCode::SourceIntegrity,
             "Task admission receipt is invalid",

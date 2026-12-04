@@ -52,7 +52,7 @@ Swarm — оркестратор харнессов (Claude Code, Codex, OpenCod
 ## Технология и границы
 
 - Rust, tokio; крейты eliot-core (типы и reducer без IO) → eliot-store (единственный rusqlite) → eliot-daemon; eliot-plugin и плагины-процессы по NDJSON; eliot-client — единственный путь CLI, MCP и desktop в демон; его перенос и реестр — этап 1.
-- CLI-маршрутизатор `swarm` по одному реестру METHODS; MCP из двух инструментов (swarm_search, swarm_run).
+- CLI-маршрутизатор `swarm` по одному реестру METHODS; MCP из трёх инструментов (swarm_search, swarm_run, swarm_read).
 - Hooks и injects доставляют сообщения в ход, но барьер — это действие кода (interrupt, новое поколение, отказ интегратора), а не текст.
 - GitHub и другие forge нужны только интегратору; задача стартует и работает без них.
 - Обычный режим `local`: текущая учётная запись владельца, доступные native logins, локальный Git или настроенный owner credential для remote. GitHub App, remote ruleset, отдельная ОС-учётка и запрет сети требуются только явно выбранным возможностям режима `hardened`; неподдержанная изоляция не выдаётся за работающую. [security.md](implementation/security.md).

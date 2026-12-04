@@ -16,6 +16,7 @@
 
 - Linux x64: Owner запускает `swarm routes qualify <route>`. Doctor следует по `agy` до канонического файла и сверяет SHA-256 с содержимым актуального официального CLI-архива Google после проверки SHA-512 архива. Store сохраняет digest, inode и время изменения метаданных в квалификации маршрута. Запуск сверяет этот файл с сохранённой квалификацией. После замены бинарника Owner повторяет квалификацию.
 - describe включает ACP operations, resume, hooks и interrupt только после проверки их наличия в закреплённой версии.
+- Antigravity exposes no Swarm login action or native signed-in check. Route qualification sends a bounded ACP `initialize` only. Launch and resume use the native `agy` CLI identity and surface its typed result.
 - `swarm doctor` shows the Task route qualification and any admission refusal. Antigravity Task steering and native readback of a lost ACP prompt reply are unavailable. A missing native reply leaves native completion unproven.
 - Before an update is accepted, Antigravity validates the frozen launch or resume plan, the selected executable, and the scoped MCP entry. The check leaves native sessions and hook configuration untouched.
 - start создаёт локальную ACP session; send передаёт Envelope; cancel прерывает prompt через ACP cancel. Итог cancelled подтверждает прерывание хода; mode=stop дополнительно завершает принадлежащие runtime процессы и дочитывает stream по общему контракту. ACP transport находится в eliot-plugin, зависимости на соседний vendor plugin нет.

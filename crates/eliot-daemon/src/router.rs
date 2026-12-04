@@ -3970,10 +3970,8 @@ impl Router {
                 }
             };
             let deadline = std::time::Instant::now() + crate::adhoc::DISCOVERY_BUDGET;
-            let data_root = self.inner.data_root.clone();
             let mut snapshot = crate::adhoc::blocking_discovery(deadline, move || {
                 crate::adhoc::adhoc_snapshot(
-                    &data_root,
                     &harness,
                     model.as_deref(),
                     effort.as_deref(),
@@ -4580,7 +4578,7 @@ impl Router {
             )
             .await?;
         crate::adhoc::write_profile_command_snapshot(&mut profile, candidate)?;
-        crate::config::capture_observation_store_inputs(
+        crate::config::capture_native_store_inputs(
             &mut profile,
             self.inner.stand_store_root.as_deref(),
         )?;
@@ -7968,7 +7966,7 @@ async fn freeze_attach_profile(
         crate::adhoc::resolve_profile_command(profile_name, &harness, command).await?
     };
     crate::adhoc::write_profile_command_snapshot(&mut snapshot, candidate)?;
-    crate::config::capture_observation_store_inputs(&mut snapshot, stand_store_root)?;
+    crate::config::capture_native_store_inputs(&mut snapshot, stand_store_root)?;
     install_frozen_profile(request, &harness, snapshot, true)
 }
 

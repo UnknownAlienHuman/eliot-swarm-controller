@@ -213,10 +213,6 @@ fn native_auth_reply(request: NativeAuthHelperRequest) -> Result<NativeAuthHelpe
             "native auth helper does not recognize the harness",
         )
     })?;
-    let environment = capabilities
-        .auth_inventory
-        .and_then(|inventory| inventory.environment)
-        .map_or_else(Vec::new, |environment| environment(&data_dir));
     let capabilities = capabilities.native_auth;
     match operation {
         NativeAuthOperation::ResolveLogin => {
@@ -227,7 +223,7 @@ fn native_auth_reply(request: NativeAuthHelperRequest) -> Result<NativeAuthHelpe
                 .map(|(executable, args)| NativeAuthInvocationData {
                     executable,
                     args,
-                    environment,
+                    environment: Vec::new(),
                 });
             Ok(NativeAuthHelperReply::ResolveLogin {
                 protocol_version,
@@ -248,7 +244,7 @@ fn native_auth_reply(request: NativeAuthHelperRequest) -> Result<NativeAuthHelpe
                             &executable,
                             &args,
                             None,
-                            &environment,
+                            &[],
                             64 * 1024,
                             Duration::from_secs(20),
                         ))

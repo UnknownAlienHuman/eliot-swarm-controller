@@ -165,7 +165,7 @@ impl PluginHost {
         if let Some(executable) = &target.executable {
             profile["cmd"] = json!(executable.path);
         }
-        crate::config::capture_observation_store_inputs(
+        crate::config::capture_native_store_inputs(
             &mut profile,
             self.state.stand_store_root.as_deref(),
         )?;
@@ -653,6 +653,73 @@ impl PluginHost {
         self.read_models(profile, environment, None, deadline, true)
             .await?;
         Ok(())
+    }
+
+    pub(crate) async fn qualify_task_hook_config(
+        &self,
+        profile: Value,
+        environment: Value,
+        deadline: Instant,
+    ) -> Result<Option<[u8; 32]>> {
+        let slot = tokio::time::timeout_at(deadline, self.discovery_slot())
+            .await
+            .map_err(|_| crate::adhoc::discovery_timeout())??;
+        let (id, mut stop, done) = self.register_metadata_reader_slot(slot)?;
+        let host = self.clone();
+        let (reply, response) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            const METHOD: &str = "task.hooks.qualify";
+            let harness = profile["harness"].as_str().unwrap_or_default();
+            let opened = host
+                .open_reader_with_cleanup(
+                    &AgentKey {
+                        id: "task-hook-qualification".into(),
+                        generation: 0,
+                    },
+                    harness,
+                    &profile,
+                    &environment,
+                    None,
+                )
+                .await;
+            let completion = match opened.result {
+                Ok(mut reader) => {
+                    let read = async {
+                        let manifest = reader.initialize(harness, deadline).await?;
+                        require_proxy_capability(&profile, &manifest)?;
+                        let request =
+                            json!({"profile": profile, "target_environment": environment});
+                        let value = reader.client.call(METHOD, request, deadline).await?;
+                        reject_reserved_metadata(&value, &reader.metadata_secrets, METHOD)?;
+                        serde_json::from_value(value["configuration_digest"].clone()).map_err(
+                            |_| {
+                                Error::new(
+                                    ErrorCode::SourceIntegrity,
+                                    "Task hook proof is malformed",
+                                )
+                            },
+                        )
+                    };
+                    let result = tokio::select! {
+                        result = tokio::time::timeout_at(deadline, read) =>
+                            result.unwrap_or_else(|_| Err(crate::adhoc::discovery_timeout())),
+                        _ = stop.changed() =>
+                            Err(Error::new(ErrorCode::Cancelled, "Task hook qualification cancelled")),
+                    };
+                    host.close_metadata_reader(reader, &stop, result, METHOD)
+                        .await
+                }
+                Err(error) => failed_metadata_open(error, opened.cleanup_confirmed, METHOD),
+            };
+            host.finish_metadata_reader(&id, done, completion.cleanup);
+            let _ = reply.send(completion.result);
+        });
+        response.await.map_err(|_| {
+            Error::new(
+                ErrorCode::Unavailable,
+                "Task hook qualification reader stopped",
+            )
+        })?
     }
 
     async fn read_models(
