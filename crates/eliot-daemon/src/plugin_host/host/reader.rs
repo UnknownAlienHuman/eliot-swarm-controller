@@ -105,6 +105,25 @@ impl PluginHost {
         .await
     }
 
+    pub(super) async fn open_task_turn_reader(
+        &self,
+        key: &AgentKey,
+        harness: &str,
+        profile: &Value,
+        environment: &Value,
+    ) -> ReaderOpen {
+        // Terminal readback uses the verified native store without an inference route.
+        self.open_reader_with_policy(
+            key,
+            harness,
+            profile,
+            environment,
+            None,
+            ReaderPurpose::Observation,
+        )
+        .await
+    }
+
     pub(super) async fn open_discovery_reader(
         &self,
         key: &AgentKey,

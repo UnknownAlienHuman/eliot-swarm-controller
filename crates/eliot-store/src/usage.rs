@@ -82,7 +82,7 @@ fn median_tokens(tokens: &mut [i64]) -> Option<i64> {
 }
 
 /// Counter positions shared by the turn aggregation below.
-const TURN_COUNTERS: usize = 7;
+pub(super) const TURN_COUNTERS: usize = 7;
 
 const MAX_QUOTA_RETAINED_TURNS: usize = 4096;
 const QUOTA_ROUTE_MATCH: &str = "
@@ -96,7 +96,7 @@ const QUOTA_ROUTE_MATCH: &str = "
     AND json_extract(a.profile_snapshot, '$.api_key_env') IS json_extract(?3, '$.api_key_env')
     AND json_extract(a.profile_snapshot, '$.cmd') IS json_extract(?3, '$.cmd')";
 
-fn turn_counter(usage: &TurnUsage, index: usize) -> Option<i64> {
+pub(super) fn turn_counter(usage: &TurnUsage, index: usize) -> Option<i64> {
     match index {
         0 => usage.input_tokens,
         1 => usage.output_tokens,
@@ -108,7 +108,7 @@ fn turn_counter(usage: &TurnUsage, index: usize) -> Option<i64> {
     }
 }
 
-fn counter_totals(
+pub(super) fn counter_totals(
     sums: &[i128; TURN_COUNTERS],
     supplied: &[usize; TURN_COUNTERS],
 ) -> TurnCounterTotals {

@@ -116,6 +116,7 @@ impl Store {
             now,
             CLAIM_SCAN_ROWS,
             false,
+            principal == "owner",
         )?;
         let scan_capped = claims.len() >= CLAIM_SCAN_ROWS as usize;
         claims.truncate((CLAIM_SCAN_ROWS - 1) as usize);
@@ -135,18 +136,22 @@ impl Store {
         project: Option<&str>,
     ) -> Result<(Vec<WhoWorkerRow>, bool)> {
         let scope = self.resolve_who_scope(principal, project)?;
+        // Registered Agents retain both the Project ID and the checkout scope.
+        // An Owner selecting a Project by ID must see that Project's roster.
         let mut statement = self
             .connection
             .prepare(
-                "SELECT id, generation, state, COALESCE(project_scope, project), workspace, chat FROM agents
+                "SELECT id, generation, state, COALESCE(?1, project_scope, project), workspace, chat FROM agents
                  WHERE state NOT IN ('stopped','failed','lost')
-                   AND (?1 IS NULL OR COALESCE(project_scope, project) = ?1)
+                   AND (?1 IS NULL OR COALESCE(project_scope, project) = ?1
+                        OR (?3 AND project = ?1 AND EXISTS (
+                            SELECT 1 FROM project_registrations r WHERE r.id = ?1)))
                  ORDER BY id ASC LIMIT ?2",
             )
             .map_err(sql_error!())?;
         let limit = i64::try_from(MAX_WHO_WORKERS + 1).unwrap_or(i64::MAX);
         let rows = statement
-            .query_map(params![scope, limit], |row| {
+            .query_map(params![scope, limit, principal == "owner"], |row| {
                 let num: i64 = row.get(0)?;
                 let state: String = row.get(2)?;
                 Ok((
@@ -432,6 +437,7 @@ impl Store {
         now: i64,
         limit: i64,
         include_terminal: bool,
+        include_registered_project: bool,
     ) -> Result<Vec<ClaimView>> {
         let mut statement = connection
             .prepare(
@@ -440,14 +446,23 @@ impl Store {
                  WHERE c.expires_at > ?1
                    AND c.generation = a.generation
                    AND (?5 OR a.state NOT IN ('stopped','failed','lost'))
-                   AND (?2 IS NULL OR COALESCE(a.project_scope, a.project) = ?2)
+                   AND (?2 IS NULL OR COALESCE(a.project_scope, a.project) = ?2
+                        OR (?6 AND a.project = ?2 AND EXISTS (
+                            SELECT 1 FROM project_registrations r WHERE r.id = ?2)))
                    AND (?3 IS NULL OR c.agent = ?3)
                  ORDER BY c.agent ASC, c.glob ASC LIMIT ?4",
             )
             .map_err(sql_error!())?;
         let rows = statement
             .query_map(
-                params![now, project, agent, limit, include_terminal],
+                params![
+                    now,
+                    project,
+                    agent,
+                    limit,
+                    include_terminal,
+                    include_registered_project
+                ],
                 |row| {
                     let num: i64 = row.get(0)?;
                     Ok(ClaimView {
@@ -626,7 +641,8 @@ impl Store {
         glob: &str,
         now: i64,
     ) -> Result<(Vec<ClaimConflict>, bool)> {
-        let candidates = Self::live_claims(tx, Some(project), None, now, CLAIM_SCAN_ROWS, false)?;
+        let candidates =
+            Self::live_claims(tx, Some(project), None, now, CLAIM_SCAN_ROWS, false, false)?;
         let mut truncated = candidates.len() >= CLAIM_SCAN_ROWS as usize;
         let mut conflicts = Vec::new();
         for candidate in candidates {
@@ -755,6 +771,7 @@ pub(super) fn transfer_claims_tx(
         now,
         MAX_CLAIMS_PER_AGENT as i64 + 1,
         true,
+        false,
     )?;
     let destination = Store::live_claims(
         tx,
@@ -762,6 +779,7 @@ pub(super) fn transfer_claims_tx(
         Some(to_num),
         now,
         MAX_CLAIMS_PER_AGENT as i64 + 1,
+        false,
         false,
     )?;
     if claims.len() + destination.len() > MAX_CLAIMS_PER_AGENT {
