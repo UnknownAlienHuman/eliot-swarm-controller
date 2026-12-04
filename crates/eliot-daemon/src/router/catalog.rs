@@ -624,7 +624,6 @@ impl Router {
         };
         let snapshot = if profile == crate::adhoc::adhoc_profile_name(&route.harness) {
             crate::adhoc::adhoc_snapshot(
-                &self.inner.data_root,
                 &route.harness,
                 None,
                 None,
@@ -869,7 +868,6 @@ impl Router {
             (cmd, None)
         };
         let mut snapshot = crate::adhoc::adhoc_snapshot(
-            &self.inner.data_root,
             harness,
             None,
             None,
@@ -2101,7 +2099,6 @@ impl Router {
                 let scope = cmd
                     .and_then(|cmd| {
                         crate::adhoc::adhoc_snapshot(
-                            root,
                             harness,
                             None,
                             None,
@@ -2894,12 +2891,10 @@ fn qualification_credential_selector(
         capabilities.native_route,
         eliot_core::api::harness::NativeRoute::AuthIntegration
     ) {
-        // The adapter checks nonsecret native auth metadata at the exact
-        // launch boundary. A path to the owner's login would not prove it.
+        // OpenCode owns provider availability. Qualification binds profile metadata.
         let integration = profile["auth_integration"]
             .as_str()
             .filter(|name| !name.trim().is_empty());
-        let local_provider = profile["local_provider"].as_object();
         let selected_refs: Vec<_> = crate::config::harness_secret_refs(profile).collect();
         return Ok(CredentialRouteSelector {
             identity: qualification_metadata_digest(&json!([
@@ -2908,10 +2903,7 @@ fn qualification_credential_selector(
                 profile["local_provider"]["id"],
                 selected_refs
             ]))?,
-            applicable: (integration.is_some() || local_provider.is_some())
-                && selected_refs
-                    .iter()
-                    .all(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty())),
+            applicable: true,
         });
     }
     let mut environment = serde_json::Map::new();
@@ -3148,9 +3140,8 @@ pub(crate) fn describe_snapshot(
                 if provider["api_key_env"].is_string() {
                     credential = "local-provider-env".to_owned();
                 }
-            } else if profile_label == "adhoc" {
-                scope.push_str(" auth:available");
-                credential = "auth:available".to_owned();
+            } else {
+                credential = "native_login".to_owned();
             }
         }
         NativeRoute::FixedCredential(label) => credential = label.to_owned(),

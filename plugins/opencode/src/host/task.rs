@@ -721,7 +721,6 @@ impl OpenCodePlugin {
             )
         })?;
         let local_provider = start_local_provider(profile)?;
-        let auth = start_auth_selector(profile, local_provider.is_some())?;
         let TargetEnvironment {
             variables,
             mut secrets,
@@ -772,7 +771,6 @@ impl OpenCodePlugin {
                     .map(|session| session.native_scope.clone()),
                 environment,
                 model: requested_model,
-                auth,
                 local_provider,
                 owner_rules: None,
                 frozen_pass_env: profile.get("pass_env").cloned(),

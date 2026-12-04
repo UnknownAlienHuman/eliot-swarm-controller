@@ -1703,7 +1703,6 @@ impl Router {
         let mut profile =
             if binding.process_profile_id == crate::adhoc::adhoc_profile_name(&binding.harness) {
                 crate::adhoc::adhoc_snapshot(
-                    &self.inner.data_root,
                     &binding.harness,
                     None,
                     None,

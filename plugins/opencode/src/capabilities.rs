@@ -33,15 +33,8 @@ pub fn declaration() -> HarnessCapabilities {
         model_catalogue_presentation: Some(
             crate::catalog_presentation::model_catalogue_presentation,
         ),
-        auth_inventory: Some(eliot_core::api::harness::NativeAuthInventory {
-            arguments: &AUTH_LIST_ARGS,
-            decode_ids: decode_auth_ids,
-            environment: Some(crate::native_login_environment),
-        }),
         native_auth: Some(NativeAuthCapability {
-            login: Some(NativeAuthCommand {
-                resolve: || auth_command(&["auth", "login", "--standalone"]),
-            }),
+            login: None,
             signed_in_check: Some(NativeAuthCheck {
                 command: NativeAuthCommand {
                     resolve: || auth_command(&AUTH_LIST_ARGS),
@@ -178,16 +171,4 @@ fn classify_auth_status(code: Option<i32>, stdout: &[u8], _: &[u8]) -> NativeAut
         Ok(_) => NativeAuthState::SignedOut,
         Err(_) => NativeAuthState::Unknown,
     }
-}
-
-fn decode_auth_ids(stdout: &[u8]) -> Option<Vec<String>> {
-    let entries: Vec<serde_json::Value> = serde_json::from_slice(stdout).ok()?;
-    Some(
-        entries
-            .iter()
-            .filter_map(|entry| entry.get("id")?.as_str())
-            .filter(|id| !id.is_empty())
-            .map(str::to_owned)
-            .collect(),
-    )
 }
