@@ -548,7 +548,7 @@ fn write_config_backup(root: &Path, id: &str, store_hash: &str) -> Result<()> {
 }
 
 fn config_backup_name(id: &str) -> String {
-    format!(".config.toml.update-{id}.json")
+    format!("config.toml.update-{id}.json")
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
