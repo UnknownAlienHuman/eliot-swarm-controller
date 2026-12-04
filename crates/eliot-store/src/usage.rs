@@ -20,7 +20,7 @@ pub(crate) mod context;
 mod role;
 
 pub(super) use assignment::send_assignment_usage;
-use eliot_core::ErrorCode;
+use eliot_core::{ErrorCode, TurnUsage};
 pub(crate) use role::{RoleUsage, manager_at_sql};
 
 use super::*;
@@ -30,14 +30,15 @@ use eliot_core::api::harness::{
     QuotaWindowBounds, QuotaWindowUsage,
 };
 use eliot_core::api::{
-    FirstCallInput, MAX_FIRST_CALL_TURNS, MAX_NATIVE_CHILD_TURN_MARKERS, NativeChildTurnMarker,
-    PROFILE_FIRST_CALL_WINDOW, ProfileFirstCallInput, ProfileNativeChildUsage, ProjectUsageView,
-    SessionCostTotal, SessionCumulativeTotals, SessionFacts, SessionTokenSubtotal,
-    TurnCounterMissing, TurnCounterTotals, TurnExpenditure, TurnScopeTotals, UsageScopeView,
-    UsageSummaryRequest, UsageSummaryResponse,
+    AgentUsageTurn, FirstCallInput, MAX_FIRST_CALL_TURNS, MAX_NATIVE_CHILD_TURN_MARKERS,
+    MAX_USAGE_RECENT_TURNS, NativeChildTurnMarker, PROFILE_FIRST_CALL_WINDOW,
+    ProfileFirstCallInput, ProfileNativeChildUsage, ProjectUsageView, SessionCostTotal,
+    SessionCumulativeTotals, SessionFacts, SessionTokenSubtotal, TurnCounterMissing,
+    TurnCounterTotals, TurnExpenditure, TurnScopeTotals, UsageCost, UsageScopeView,
+    UsageSummaryRequest, UsageSummaryResponse, UsageTurn,
 };
 use rusqlite::{Connection, params, params_from_iter};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 /// One resolved usage scope: retained (agent, generation) pairs with the
 /// expansion bound already applied.
@@ -53,6 +54,7 @@ type NativeChildTurnKey = (i64, i64, String);
 struct NativeChildBindings {
     by_turn: HashMap<NativeChildTurnKey, usize>,
     unbound_by_generation: HashMap<(i64, i64), usize>,
+    registered_children: HashSet<i64>,
     unbound_total: usize,
 }
 
@@ -221,9 +223,14 @@ struct ScopedUsageTurn {
     agent: i64,
     generation: i64,
     state: String,
+    status: Option<String>,
+    outcome: Option<String>,
+    resolution_source: Option<String>,
     usage: Option<String>,
     harness: String,
     turn_id: String,
+    model: Option<String>,
+    insertion_seq: i64,
     settled_at: i64,
     manager: bool,
 }
@@ -246,8 +253,9 @@ fn for_each_scoped_usage_turn(
     };
     let mut statement = conn
         .prepare_cached(&format!(
-            "SELECT t.agent, t.generation, t.state, t.usage, a.harness, t.turn_id,
-                    {completed}, {manager}
+            "SELECT t.agent, t.generation, t.state, t.status, t.outcome,
+                    t.resolution_source, t.usage, a.harness, t.turn_id,
+                    t.effective_model, t.insertion_seq, {completed}, {manager}
              FROM json_each(?1) p
              CROSS JOIN turns t ON t.agent = json_extract(p.value, '$[0]')
                                AND t.generation = json_extract(p.value, '$[1]')
@@ -260,11 +268,16 @@ fn for_each_scoped_usage_turn(
                 agent: row.get(0)?,
                 generation: row.get(1)?,
                 state: row.get(2)?,
-                usage: row.get(3)?,
-                harness: row.get(4)?,
-                turn_id: row.get(5)?,
-                settled_at: row.get(6)?,
-                manager: row.get(7)?,
+                status: row.get(3)?,
+                outcome: row.get(4)?,
+                resolution_source: row.get(5)?,
+                usage: row.get(6)?,
+                harness: row.get(7)?,
+                turn_id: row.get(8)?,
+                model: row.get(9)?,
+                insertion_seq: row.get(10)?,
+                settled_at: row.get(11)?,
+                manager: row.get(12)?,
             })
         })
         .map_err(sql_error)?;
@@ -513,7 +526,7 @@ impl Store {
         if pairs.is_empty() {
             return Ok(NativeChildBindings::default());
         }
-        let pairs = encode_json(&pairs)?;
+        let encoded_pairs = encode_json(&pairs)?;
         let mut statement = self
             .connection
             .prepare(
@@ -530,7 +543,7 @@ impl Store {
             )
             .map_err(sql_error)?;
         let rows = statement
-            .query_map([pairs], |row| {
+            .query_map([encoded_pairs.as_str()], |row| {
                 Ok((
                     row.get::<_, i64>(0)?,
                     row.get::<_, i64>(1)?,
@@ -555,6 +568,22 @@ impl Store {
                     .or_default() += child_count;
                 bindings.unbound_total = bindings.unbound_total.saturating_add(child_count);
             }
+        }
+        let mut statement = self
+            .connection
+            .prepare(
+                "SELECT DISTINCT r.child
+             FROM native_child_registrations r
+             JOIN json_each(?1) scope
+               ON CAST(json_extract(scope.value, '$[0]') AS INTEGER) = r.child
+             ORDER BY r.child",
+            )
+            .map_err(sql_error)?;
+        let rows = statement
+            .query_map([encoded_pairs.as_str()], |row| row.get::<_, i64>(0))
+            .map_err(sql_error)?;
+        for row in rows {
+            bindings.registered_children.insert(row.map_err(sql_error)?);
         }
         Ok(bindings)
     }
@@ -700,6 +729,8 @@ impl Store {
         let mut first_calls_truncated = false;
         let mut native_child_turns = BTreeMap::new();
         let mut native_child_turns_truncated = false;
+        let mut recent_turns = BTreeMap::new();
+        let mut recent_turns_truncated = false;
         let mut observed_native_agents = 0i64;
         if !agent_ids.is_empty() {
             let placeholders = agent_ids.iter().map(|_| "?").collect::<Vec<_>>().join(",");
@@ -719,12 +750,63 @@ impl Store {
                     agent,
                     generation,
                     state,
+                    status,
+                    outcome,
+                    resolution_source,
                     usage,
                     harness,
                     turn_id,
+                    model,
+                    insertion_seq,
                     settled_at,
                     manager,
                 } = row;
+                let has_room = recent_turns.len() < MAX_USAGE_RECENT_TURNS;
+                if has_room
+                    || recent_turns
+                        .first_key_value()
+                        .is_some_and(|(oldest, _)| insertion_seq > *oldest)
+                {
+                    let turn_state = parse_enum(&state, "turn state")?;
+                    let resolution_source = resolution_source
+                        .as_deref()
+                        .map(|source| parse_enum(source, "turn resolution source"))
+                        .transpose()?;
+                    let raw_usage = usage
+                        .as_deref()
+                        .map(decode_reported_turn_usage)
+                        .transpose()?;
+                    recent_turns.insert(
+                        insertion_seq,
+                        AgentUsageTurn {
+                            agent: format_agent_id(agent),
+                            generation,
+                            native_child: native_child_bindings
+                                .registered_children
+                                .contains(&agent),
+                            turn: UsageTurn {
+                                turn_id: turn_id.clone(),
+                                state: turn_state,
+                                outcome: decode_turn_outcome(
+                                    &harness,
+                                    turn_state,
+                                    status.as_deref(),
+                                    outcome.as_deref(),
+                                    resolution_source,
+                                )?,
+                                model,
+                                tokens: TurnCounterTotals::from_reported(raw_usage.as_ref()),
+                                cost: UsageCost::from_reported(raw_usage.as_ref()),
+                            },
+                        },
+                    );
+                }
+                if !has_room {
+                    if recent_turns.len() > MAX_USAGE_RECENT_TURNS {
+                        recent_turns.pop_first();
+                    }
+                    recent_turns_truncated = true;
+                }
                 let has_native_children = if native_child_bindings.by_turn.contains_key(&(
                     agent,
                     generation,
@@ -806,6 +888,8 @@ impl Store {
             native_child_registrations_unbound: native_child_bindings.unbound_total,
             swarm_mcp,
             swarm_mcp_truncated,
+            recent_turns: recent_turns.into_values().rev().collect(),
+            recent_turns_truncated,
         })
     }
 

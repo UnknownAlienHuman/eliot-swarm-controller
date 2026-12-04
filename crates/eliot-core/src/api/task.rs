@@ -1662,6 +1662,8 @@ pub struct TaskGetResponse {
 #[serde(deny_unknown_fields)]
 pub struct TaskDetailState {
     pub budget: TaskBudgetView,
+    #[serde(default)]
+    pub usage: super::TaskUsageView,
     pub gate: Option<TaskGateView>,
     pub stop: Option<TaskStopView>,
     pub wait: Option<super::OwnerWait>,
@@ -1830,6 +1832,7 @@ impl TaskGetRequest {
             return Err(invalid_reply());
         }
         if let Some(detail) = &reply.detail {
+            detail.usage.validate()?;
             TaskBudgetGetRequest {
                 task_id: self.task_id.clone(),
             }

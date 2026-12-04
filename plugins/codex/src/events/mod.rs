@@ -1,4 +1,6 @@
 mod children;
+mod task_child_usage;
+pub(crate) use task_child_usage::{TaskChildFrame, TaskChildUsageTracker};
 mod warnings;
 use self::children::{
     ChildState, ChildThreads, UnavailableChild, spawned_item_id, spawned_parent_thread,
@@ -87,9 +89,110 @@ pub(crate) fn task_active_elapsed_ms(started_at: TaskClock, observed_at: TaskClo
 
 pub(crate) struct TaskFactState {
     started_at: TaskClock,
-    turn_usage: Option<(NativeTokenUsageDelta, NativeTokenUsageDelta)>,
+    turn_usage: Option<TurnUsageSnapshots>,
     pub(crate) terminal: bool,
     tools: BTreeMap<String, TaskClock>,
+}
+
+pub(crate) struct TurnUsageSnapshots {
+    baseline: NativeTokenUsageDelta,
+    latest: NativeTokenUsageDelta,
+}
+
+impl TurnUsageSnapshots {
+    fn new(total: NativeTokenUsageDelta, last: &NativeTokenUsageDelta) -> Self {
+        Self {
+            baseline: usage_baseline(&total, last),
+            latest: total,
+        }
+    }
+
+    pub(crate) fn expenditure(&self) -> Option<TurnUsage> {
+        turn_expenditure(&self.baseline, &self.latest)
+    }
+}
+
+pub(crate) fn observe_turn_usage(
+    snapshots: &mut Option<TurnUsageSnapshots>,
+    report: &NativeThreadTokenUsage,
+) -> bool {
+    let Some(total) = report
+        .total
+        .as_ref()
+        .filter(|_| report.last.has_response_counters())
+    else {
+        return false;
+    };
+    match snapshots {
+        Some(snapshots) if &snapshots.latest == total => return false,
+        Some(snapshots) => snapshots.latest = total.clone(),
+        None => *snapshots = Some(TurnUsageSnapshots::new(total.clone(), &report.last)),
+    }
+    true
+}
+
+/// Read model evidence through the exact child-owned native thread and its
+/// own rollout header. This is shared with normal Codex child registration.
+pub(crate) async fn read_child_turn_model(
+    native: &NativeClient,
+    codex_home: &std::path::Path,
+    native_ref: &str,
+    child_thread: &str,
+    turn_id: &str,
+    secrets: &[String],
+) -> Option<String> {
+    let deadline = Instant::now() + std::time::Duration::from_secs(2);
+    let value = native
+        .call(
+            "thread/read",
+            json!({"threadId": child_thread, "includeTurns": false}),
+            deadline,
+        )
+        .await
+        .ok()?;
+    let thread = serde_json::from_value::<crate::native::types::ThreadReadback>(value)
+        .ok()?
+        .thread;
+    if thread.get("id").and_then(Value::as_str) != Some(child_thread) {
+        return None;
+    }
+    let path = thread.get("path").and_then(Value::as_str)?;
+    if path.len() > 4096 || path.chars().any(char::is_control) {
+        return None;
+    }
+    let path = std::path::PathBuf::from(path);
+    let home = codex_home.to_path_buf();
+    let native_ref = native_ref.to_owned();
+    let turn_id = turn_id.to_owned();
+    let secrets = secrets.to_vec();
+    tokio::time::timeout_at(
+        deadline,
+        tokio::task::spawn_blocking(move || {
+            crate::observe::read_turn_model(
+                &path,
+                &home,
+                &native_ref,
+                &turn_id,
+                &secrets,
+                deadline.into(),
+            )
+        }),
+    )
+    .await
+    .ok()?
+    .ok()?
+    .ok()
+    .flatten()
+}
+
+fn late_turn_report(thread: &str, turn: &str, usage: &TurnUsage) -> Result<(String, Value)> {
+    let digest = crate::discovery::fingerprint(json!({
+        "domain": "eliot/codex/late-turn-usage/v1",
+        "turn_id": turn,
+        "usage": usage,
+    }))?;
+    let native_id = event_id(thread, turn, &digest, "turn.usage")?;
+    Ok((native_id, json!({"turn_id": turn, "usage": usage})))
 }
 
 const MAX_ACTIVE_TASK_TOOLS: usize = 1_000;
@@ -189,6 +292,7 @@ pub(crate) struct EventConfig {
     pub generation: i64,
     pub secrets: Vec<String>,
     pub native_scope: String,
+    pub codex_home: Option<std::path::PathBuf>,
     pub publish_account_quota: bool,
     pub deadline_activity: Option<watch::Sender<AgentDeadlineActivity>>,
     pub runtime_source: Option<(
@@ -202,6 +306,10 @@ pub(crate) struct EventHandle {
 }
 
 enum Control {
+    CodexHome {
+        path: std::path::PathBuf,
+        reply: oneshot::Sender<Result<()>>,
+    },
     Ready {
         native_scope: String,
         thread_id: String,
@@ -313,7 +421,8 @@ struct EventProcessor {
     /// The terminal `turn.completed` reports latest-minus-baseline, so a
     /// repeated notification cannot double count and raw `last` values are
     /// never summed.
-    turn_usage: Option<(String, NativeTokenUsageDelta, NativeTokenUsageDelta)>,
+    turn_usage: Option<TurnUsageSnapshots>,
+    late_turn_usage: Option<(String, Option<TurnUsageSnapshots>)>,
     first_call_usage: FirstCallUsage,
     thread_model: Option<String>,
     usage_window: ContextWindowTracker,
@@ -330,6 +439,7 @@ struct EventProcessor {
     publish_account_quota: bool,
     last_quota: Option<eliot_core::api::harness::QuotaObservation>,
     native_scope: String,
+    codex_home: Option<std::path::PathBuf>,
     child_bindings: HashMap<String, ChildBinding>,
     child_states: HashMap<String, ChildState>,
     child_buffers: HashMap<String, VecDeque<BufferedNativeFrame>>,
@@ -368,6 +478,12 @@ pub(crate) fn spawn(
 }
 
 impl EventHandle {
+    pub(crate) async fn set_codex_home(&self, path: std::path::PathBuf) -> Result<()> {
+        self.actor
+            .call(|reply| Control::CodexHome { path, reply })
+            .await?
+    }
+
     pub(crate) async fn current_status(&self, deadline: Instant) -> Result<EventStatus> {
         self.actor
             .call_by(deadline, |reply| Control::CurrentStatus { reply })
@@ -574,6 +690,7 @@ impl EventProcessor {
             turn_has_work_or_uncertain_effects: false,
             open_tools: BTreeMap::new(),
             turn_usage: None,
+            late_turn_usage: None,
             first_call_usage: FirstCallUsage::default(),
             thread_model: None,
             usage_window: ContextWindowTracker::default(),
@@ -584,6 +701,7 @@ impl EventProcessor {
             publish_account_quota: config.publish_account_quota,
             last_quota: None,
             native_scope: config.native_scope.clone(),
+            codex_home: config.codex_home,
             child_bindings: HashMap::new(),
             child_states: HashMap::new(),
             child_buffers: HashMap::new(),
@@ -601,6 +719,11 @@ impl EventProcessor {
 
     async fn handle_control(&mut self, control: Control) -> bool {
         match control {
+            Control::CodexHome { path, reply } => {
+                self.codex_home = Some(path);
+                let _ = reply.send(Ok(()));
+                true
+            }
             Control::Ready {
                 native_scope,
                 thread_id,
@@ -2361,19 +2484,17 @@ impl EventProcessor {
             response,
             call_input_tokens("codex", last.input_tokens, None, None),
         );
-        if response
-            && self.status.active_turn_id.as_deref() == Some(notification.turn_id.as_str())
-            && let Some(total) = notification.token_usage.total.clone()
+        if self.status.active_turn_id.as_deref() == Some(notification.turn_id.as_str()) {
+            observe_turn_usage(&mut self.turn_usage, &notification.token_usage);
+        }
+        if let Some((turn_id, snapshots)) = self.late_turn_usage.as_mut()
+            && turn_id == &notification.turn_id
+            && observe_turn_usage(snapshots, &notification.token_usage)
+            && let Some(usage) = snapshots.as_ref().and_then(TurnUsageSnapshots::expenditure)
         {
-            match self.turn_usage.as_mut() {
-                Some((turn_id, _, latest)) if turn_id == &notification.turn_id => {
-                    *latest = total;
-                }
-                _ => {
-                    let baseline = usage_baseline(&total, &notification.token_usage.last);
-                    self.turn_usage = Some((notification.turn_id.clone(), baseline, total));
-                }
-            }
+            let (native_id, data) =
+                late_turn_report(&notification.thread_id, &notification.turn_id, &usage)?;
+            self.commit_event("turn.usage", native_id, data).await?;
         }
         let sample_turn = self.status.active_turn_id.clone();
         if sample_turn
@@ -2558,11 +2679,10 @@ impl EventProcessor {
         // notification leaves the difference unchanged instead of double
         // counting, and raw `last` deltas are never summed; a missing or
         // foreign-turn baseline leaves `data.usage` unset.
-        let turn_usage = self
-            .turn_usage
-            .take()
-            .filter(|(turn_id, _, _)| *turn_id == notification.turn.id)
-            .and_then(|(_, baseline, latest)| turn_expenditure(&baseline, &latest));
+        let turn_usage_snapshot = self.turn_usage.take();
+        let turn_usage = turn_usage_snapshot
+            .as_ref()
+            .and_then(TurnUsageSnapshots::expenditure);
         if let Some(usage) = self.first_call_usage.finish("turn", turn_usage) {
             data["usage"] = serde_json::to_value(&usage).unwrap_or(Value::Null);
         }
@@ -2588,6 +2708,9 @@ impl EventProcessor {
             }
             Err(error) => return Err(error),
         };
+        if terminal_committed {
+            self.late_turn_usage = Some((notification.turn.id.clone(), turn_usage_snapshot));
+        }
         let closed_requests = self
             .transport_requests
             .iter()
@@ -2731,6 +2854,7 @@ impl EventProcessor {
         self.status.active_command_id = None;
         self.status.active_turn_id = None;
         self.turn_usage = None;
+        self.late_turn_usage = None;
         self.first_call_usage = FirstCallUsage::default();
         Ok(())
     }
@@ -2892,8 +3016,8 @@ pub(crate) fn task_native_fact(
                 "active_elapsed_ms": observed_at.and_then(|observed_at| task_active_elapsed_ms(state.started_at, observed_at)),
                 "usage": state
                     .turn_usage
-                    .take()
-                    .and_then(|(baseline, latest)| turn_expenditure(&baseline, &latest)),
+                    .as_ref()
+                    .and_then(TurnUsageSnapshots::expenditure),
             });
             if notification.turn.status == NativeTurnStatus::Failed
                 && let Some(error) = notification.turn.error.as_ref()
@@ -3001,16 +3125,21 @@ pub(crate) fn task_native_fact(
             if !exact(&notification.thread_id, &notification.turn_id) {
                 return Ok(None);
             }
-            if notification.token_usage.last.has_response_counters()
-                && let Some(total) = notification.token_usage.total.clone()
+            let changed = observe_turn_usage(&mut state.turn_usage, &notification.token_usage);
+            if state.terminal
+                && changed
+                && let Some(usage) = state
+                    .turn_usage
+                    .as_ref()
+                    .and_then(TurnUsageSnapshots::expenditure)
             {
-                match state.turn_usage.as_mut() {
-                    Some((_, latest)) => *latest = total,
-                    None => {
-                        let baseline = usage_baseline(&total, &notification.token_usage.last);
-                        state.turn_usage = Some((baseline, total));
-                    }
-                }
+                let digest = crate::discovery::fingerprint(json!({"usage": usage}))?;
+                return event(
+                    "turn.usage",
+                    &digest,
+                    json!({"turn_id": expected_turn, "usage": usage}),
+                    None,
+                );
             }
             let mut context = ContextWindowTracker::default();
             let Some(usage) = session_usage_from_token_usage(

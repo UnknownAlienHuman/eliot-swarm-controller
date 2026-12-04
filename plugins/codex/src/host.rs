@@ -228,12 +228,21 @@ enum TaskEventTurn {
     },
 }
 
+struct TaskParentTurnBinding {
+    scope: CommandScope,
+    thread_id: String,
+    turn_id: String,
+    started_retained: bool,
+}
+
 struct TaskFactRuntime {
     scope: CommandScope,
     limits: RuntimeDeadlines,
     daemon_peer: watch::Receiver<Option<PeerClient>>,
     journal: eliot_plugin::peer::journal::Journal,
     secrets: SecretPolicy,
+    codex_home: PathBuf,
+    model_secrets: Vec<String>,
     completed_turn: watch::Sender<Option<String>>,
     deadline_dispatch_closed: watch::Sender<bool>,
 }
@@ -895,9 +904,12 @@ async fn observe_task_facts(
     // exact turn ID is unknown and release it only after binding succeeds.
     let mut pending = VecDeque::new();
     let mut pending_bytes = 0;
-    let mut fact_state = None;
-    let mut bound_turn = None;
+    let mut fact_state: Option<events::TaskFactState> = None;
+    let mut bound_turn: Option<(CommandScope, String)> = None;
+    let mut previous_terminal = None;
     let mut interrupted_at = None;
+    let mut child_usage = events::TaskChildUsageTracker::new(thread_id.clone());
+    let mut parent_binding: Option<TaskParentTurnBinding> = None;
     loop {
         let turn = turns.borrow_and_update().clone();
         if let TaskEventTurn::Bound {
@@ -911,20 +923,44 @@ async fn observe_task_facts(
                 .as_ref()
                 .is_none_or(|(bound_scope, bound_id)| bound_scope != scope || bound_id != turn_id)
             {
+                if let (Some((scope, turn_id)), Some(state)) =
+                    (bound_turn.take(), fact_state.take())
+                    && state.terminal
+                {
+                    previous_terminal = Some((scope, turn_id, state));
+                }
                 bound_turn = Some((scope.clone(), turn_id.clone()));
                 fact_state = Some(events::TaskFactState::new(*started_at));
                 interrupted_at = None;
+                parent_binding = Some(TaskParentTurnBinding {
+                    scope: scope.clone(),
+                    thread_id: thread_id.clone(),
+                    turn_id: turn_id.clone(),
+                    started_retained: false,
+                });
             }
             while let Some(frame) = pending.pop_front() {
+                let (pending_method, pending_params, _) = &frame;
                 retain_task_notification(
                     source,
                     scope,
                     (&thread_id, turn_id),
                     fact_state.as_mut().expect("task fact state initialized"),
                     hooks.as_mut(),
-                    frame,
+                    frame.clone(),
                 )
                 .await?;
+                if let Some(parent_binding) = parent_binding.as_mut() {
+                    track_task_child_binding(
+                        source,
+                        &native,
+                        &mut child_usage,
+                        parent_binding,
+                        pending_method,
+                        pending_params,
+                    )
+                    .await?;
+                }
             }
             pending_bytes = 0;
         }
@@ -1109,6 +1145,7 @@ async fn observe_task_facts(
                 | "item/started"
                 | "item/completed"
                 | "thread/tokenUsage/updated"
+                | "model/rerouted"
                 | "error"
         ) {
             continue;
@@ -1122,6 +1159,49 @@ async fn observe_task_facts(
         let observed_at = matches!(method.as_str(), "turn/completed" | "item/started")
             .then(events::task_clock_now)
             .transpose()?;
+        let observed_thread = params
+            .get("threadId")
+            .or_else(|| params.pointer("/thread/id"))
+            .and_then(Value::as_str);
+        if let Some(child_thread) = observed_thread.filter(|id| *id != thread_id) {
+            retain_task_child_observation(
+                source,
+                &native,
+                &mut child_usage,
+                vec![events::TaskChildFrame {
+                    thread: child_thread.to_owned(),
+                    method,
+                    params,
+                }],
+            )
+            .await?;
+            continue;
+        }
+        if method == "thread/tokenUsage/updated" && params["threadId"] == thread_id {
+            let observed_turn = params["turnId"].as_str();
+            let original = match (bound_turn.as_ref(), fact_state.as_mut()) {
+                (Some((scope, id)), Some(state))
+                    if state.terminal && observed_turn == Some(id.as_str()) =>
+                {
+                    Some((scope, id.as_str(), state))
+                }
+                _ => previous_terminal.as_mut().and_then(|(scope, id, state)| {
+                    (observed_turn == Some(id.as_str())).then_some((&*scope, id.as_str(), state))
+                }),
+            };
+            if let Some((scope, id, state)) = original {
+                retain_task_notification(
+                    source,
+                    scope,
+                    (&thread_id, id),
+                    state,
+                    None,
+                    (method, params, observed_at),
+                )
+                .await?;
+                continue;
+            }
+        }
         match turn {
             TaskEventTurn::Idle => {}
             TaskEventTurn::Pending { .. } => {
@@ -1147,6 +1227,8 @@ async fn observe_task_facts(
                 ref turn_id,
                 ..
             } => {
+                let method_for_child = method.clone();
+                let params_for_child = params.clone();
                 retain_task_notification(
                     source,
                     scope,
@@ -1156,6 +1238,17 @@ async fn observe_task_facts(
                     (method, params, observed_at),
                 )
                 .await?;
+                if let Some(parent_binding) = parent_binding.as_mut() {
+                    track_task_child_binding(
+                        source,
+                        &native,
+                        &mut child_usage,
+                        parent_binding,
+                        &method_for_child,
+                        &params_for_child,
+                    )
+                    .await?;
+                }
             }
         }
     }
@@ -1411,6 +1504,72 @@ async fn retain_task_notification(
     Ok(())
 }
 
+async fn track_task_child_binding(
+    source: &TaskFactSink,
+    native: &NativeClient,
+    tracker: &mut events::TaskChildUsageTracker,
+    parent: &mut TaskParentTurnBinding,
+    method: &str,
+    params: &Value,
+) -> Result<()> {
+    if matches!(method, "turn/started" | "turn/completed")
+        && params.get("threadId").and_then(Value::as_str) == Some(parent.thread_id.as_str())
+        && params.pointer("/turn/id").and_then(Value::as_str) == Some(parent.turn_id.as_str())
+    {
+        parent.started_retained = true;
+    }
+    if !parent.started_retained {
+        return Ok(());
+    }
+    let released = tracker.confirm_spawn(
+        &parent.thread_id,
+        &parent.turn_id,
+        (&parent.scope, &parent.turn_id),
+        method,
+        params,
+    );
+    retain_task_child_observation(source, native, tracker, released).await
+}
+
+async fn retain_task_child_observation(
+    source: &TaskFactSink,
+    native: &NativeClient,
+    tracker: &mut events::TaskChildUsageTracker,
+    frames: Vec<events::TaskChildFrame>,
+) -> Result<()> {
+    let mut pending = VecDeque::from(frames);
+    while let Some(frame) = pending.pop_front() {
+        pending.extend(tracker.confirm_descendants(&frame));
+        let events::TaskChildFrame {
+            thread,
+            method,
+            params,
+        } = frame;
+        let Some(mut event) = tracker.observe(&thread, &method, params)? else {
+            continue;
+        };
+        if method == "turn/completed"
+            && event.data.get("effective_model").is_none()
+            && let Some(turn) = event.data["child_turn_id"].as_str()
+            && let Some(model) = events::read_child_turn_model(
+                native,
+                &source.runtime.codex_home,
+                &thread,
+                &thread,
+                turn,
+                &source.runtime.model_secrets,
+            )
+            .await
+            && let Some(updated) = tracker.set_model_readback(&thread, turn, model)?
+        {
+            event = updated;
+        }
+        if let Some(scope) = tracker.scope(&thread) {
+            source.retain(scope, event).await?;
+        }
+    }
+    Ok(())
+}
 impl TaskFactSink {
     async fn retain_correction_receipt(
         &self,
@@ -2690,7 +2849,7 @@ impl CodexPlugin {
             NativeProcess::spawn(launch, SecretPolicy::new(secrets.iter().cloned())).await?;
         let frames = native.take_frames()?;
         let client = native.client();
-        let (selected, native_scope) = Self::initialize_native(
+        let (selected, native_scope, codex_home) = Self::initialize_native(
             &client,
             &workspace,
             requested_model.as_deref(),
@@ -2825,6 +2984,8 @@ impl CodexPlugin {
                 })?,
                 journal: journal.clone(),
                 secrets: SecretPolicy::new(secrets.iter()),
+                codex_home,
+                model_secrets: secrets.clone(),
                 completed_turn: commit_boundary,
                 deadline_dispatch_closed: close_deadline_dispatch,
             }),
@@ -4010,6 +4171,7 @@ impl CodexPlugin {
                 generation: params.generation,
                 secrets: plan.secrets.clone(),
                 native_scope: String::new(),
+                codex_home: None,
                 publish_account_quota: matches!(&plan.route, CodexRoute::Direct),
                 deadline_activity: deadlines.as_ref().map(|deadline| deadline.activity.clone()),
                 runtime_source: journal.zip(self.daemon_peer.clone()),
@@ -4079,7 +4241,7 @@ impl CodexPlugin {
         params: AgentStartParams,
         plan: ValidatedStartPlan,
     ) -> Result<Value> {
-        let (selected, native_scope) = match Self::initialize_native(
+        let (selected, native_scope, codex_home) = match Self::initialize_native(
             &session.native_client,
             &plan.workspace,
             plan.requested_model.as_deref(),
@@ -4107,6 +4269,15 @@ impl CodexPlugin {
                 );
             }
         };
+        if let Err(error) = session.events.set_codex_home(codex_home).await {
+            let error = discard_failed_start(&mut session, error).await;
+            return self.settle_pre_dispatch_outcome(
+                session,
+                &params,
+                error,
+                "owned app-server cleanup is unconfirmed; no thread or input was sent",
+            );
+        }
         session.selected_model = selected.id.clone();
         session.selected_effort = selected.effort.clone();
         session.native_scope = native_scope;
@@ -4599,7 +4770,7 @@ impl CodexPlugin {
         requested_effort: Option<&str>,
         experimental_api: bool,
         context: NativeStartContext<'_>,
-    ) -> Result<(SelectedModel, String)> {
+    ) -> Result<(SelectedModel, String, PathBuf)> {
         let init_params = NativeInitializeParams {
             client_info: NativeClientInfo {
                 name: "eliot".to_owned(),
@@ -4684,6 +4855,7 @@ impl CodexPlugin {
             }
         })?;
         let native_scope = context.store.native_scope.clone();
+        let codex_home = PathBuf::from(&initialized.codex_home);
 
         if context.route.requires_chatgpt() {
             let account = client
@@ -4760,6 +4932,7 @@ impl CodexPlugin {
                     catalogue_omits_model,
                 },
                 native_scope,
+                codex_home,
             ));
         }
 
@@ -4808,6 +4981,7 @@ impl CodexPlugin {
                 catalogue_omits_model: selection.catalogue_omits_model(),
             },
             native_scope,
+            codex_home,
         ))
     }
 

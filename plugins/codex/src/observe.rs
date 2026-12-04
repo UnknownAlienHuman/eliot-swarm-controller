@@ -3,6 +3,7 @@
 
 #[path = "rollout.rs"]
 mod rollout;
+pub(crate) use rollout::{read_turn_model, valid_model_evidence};
 
 use crate::{
     discovery::{

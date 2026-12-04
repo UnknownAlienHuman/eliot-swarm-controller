@@ -58,6 +58,8 @@ An owner-forced daemon stop and a refused adoption stop the exact retained Windo
 | events.put | source, cursor, id, digest, ограниченная пачка; ACK после COMMIT Store возвращает source cursor и диапазон Store Event.seq |
 | delivery.applied / unknown | id доставки и исходный immutable ExecutionScope owner identity; TaskAttempt дополнительно несёт frozen scope_rev/gen/attempt_id fence; applied содержит receipt от аутентифицированного adapter/supervisor источника по нативному ходу/RPC |
 | turn_start / turn_end | Нативный turn, first_running, cumulative elapsed, usage, outcome; turn_end не равен done Task |
+| turn.usage | Late usage for a terminal turn under its original source and native turn ID. It updates usage readback without running turn settlement again. |
+| turn.native_child_usage | A Codex child turn snapshot under the original parent Attempt and turn. The child's own session and turn identify the model, counters and outcome shown in usage reads. |
 | tool_start / tool_end | Инструмент и подконтрольный процесс, если он есть; для дедлайна и наблюдения |
 | error | class, retry_after, structured, effect none/applied/unknown; класс причины не заменяет исход эффекта |
 | exit | code, ограниченный очищенный stderr_tail и identity runtime |

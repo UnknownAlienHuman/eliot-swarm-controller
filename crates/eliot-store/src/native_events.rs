@@ -307,6 +307,9 @@ pub(super) fn persist_effects(
     };
     let mut command_events = Vec::new();
     let mut provider_events = Vec::new();
+    if native_event.kind == "turn.usage" {
+        persist_late_turn_usage(scope)?;
+    }
     if native_event.kind == "turn.model_observed"
         && let Some(event) = provider_holds::model_mismatch_tx(tx, next_agent, native_event, now)?
     {
@@ -449,6 +452,43 @@ pub(super) fn persist_effects(
         confirm_inline_mail_tx(tx, agent_num, generation, turn_id, now)?;
     }
     Ok((command_events, provider_events))
+}
+
+fn persist_late_turn_usage(scope: EffectScope<'_, '_>) -> Result<()> {
+    let (turn_id, report) = late_turn_usage(scope.native_event)?;
+    let previous: Option<Option<String>> = db!(scope
+        .tx
+        .query_row(
+            "SELECT usage FROM turns
+          WHERE agent=?1 AND generation=?2 AND turn_id=?3 AND state='completed'",
+            params![scope.agent_num, scope.generation, turn_id],
+            |row| row.get(0)
+        )
+        .optional());
+    let previous = previous.ok_or_else(|| {
+        Error::new(
+            ErrorCode::SourceIntegrity,
+            "Agent usage report has no terminal turn in this generation",
+        )
+    })?;
+    let mut usage = previous
+        .as_deref()
+        .map(serde_json::from_str::<TurnUsage>)
+        .transpose()
+        .map_err(|_| Error::new(ErrorCode::SourceIntegrity, "retained turn usage is invalid"))?
+        .unwrap_or_default();
+    usage.merge_late(report);
+    db!(scope.tx.execute(
+        "UPDATE turns SET usage=?4
+          WHERE agent=?1 AND generation=?2 AND turn_id=?3 AND state='completed'",
+        params![
+            scope.agent_num,
+            scope.generation,
+            turn_id,
+            encode_json(&usage)?
+        ]
+    ));
+    Ok(())
 }
 
 fn persist_turn_associated(

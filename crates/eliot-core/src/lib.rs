@@ -1119,9 +1119,32 @@ pub struct TurnUsage {
     /// writes counted once. Session and whole-turn totals cannot fill it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub first_call_input_tokens: Option<i64>,
+    /// A provider-reported charge for this exact turn in its original unit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_cost: Option<SessionCost>,
 }
 
 impl TurnUsage {
+    /// Add a later report for the same native turn. Only replace token
+    /// counters when both reports describe the same attribution scope.
+    pub fn merge_late(&mut self, late: Self) {
+        if self.scope.is_none() || late.scope.is_none() || self.scope == late.scope {
+            self.scope = late.scope.or(self.scope.take());
+            self.message_id = late.message_id.or(self.message_id.take());
+            self.input_tokens = late.input_tokens.or(self.input_tokens);
+            self.output_tokens = late.output_tokens.or(self.output_tokens);
+            self.reasoning_tokens = late.reasoning_tokens.or(self.reasoning_tokens);
+            self.thinking_tokens = late.thinking_tokens.or(self.thinking_tokens);
+            self.cache_read_tokens = late.cache_read_tokens.or(self.cache_read_tokens);
+            self.cache_write_tokens = late.cache_write_tokens.or(self.cache_write_tokens);
+            self.total_tokens = late.total_tokens.or(self.total_tokens);
+            self.first_call_input_tokens = late
+                .first_call_input_tokens
+                .or(self.first_call_input_tokens);
+        }
+        self.provider_cost = late.provider_cost.or(self.provider_cost.take());
+    }
+
     /// Project the retained vendor counters onto uncached input, cached
     /// input, and output. Native totals can include overlapping categories.
     pub fn normalized(mut self, harness: &str) -> Self {
@@ -3292,6 +3315,8 @@ pub fn apply(agent: &Agent, event: &NativeEvent, now: i64) -> Result<(Agent, Vec
             }
             effects.push(Effect::SessionUsageUpdated { usage });
         }
+        // Store verifies the original terminal turn before merging usage.
+        "turn.usage" => {}
         "session.context.compacted" => {
             if event.data.get("turn_id").is_some() {
                 require_live_turn(agent, event)?;

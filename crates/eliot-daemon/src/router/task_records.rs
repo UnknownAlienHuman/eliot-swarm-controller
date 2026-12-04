@@ -683,6 +683,7 @@ impl Router {
                 Some(eliot_core::api::TaskDetailState {
                     stop,
                     budget: store.task_budget(&request.task_id)?,
+                    usage: store.task_attempt_usage(&request.task_id)?,
                     gate,
                     wait: store.task_current_wait(&request.task_id, now_ms())?,
                     decisions: store.task_decisions(&request.task_id, now_ms())?,
