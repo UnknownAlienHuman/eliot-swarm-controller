@@ -89,7 +89,8 @@ const DEFINITIONS_OBJECT_CHECK_VERSION: i64 = 196;
 const FIRST_OWNER_MESSAGE_REPIN_VERSION: i64 = 197;
 const TASK_ADOPTION_RECEIPT_VERSION: i64 = 198;
 const SUPERSEDED_READBACK_SETTLE_VERSION: i64 = 199;
-const TASK_ADOPTION_PENDING_VERSION: i64 = 200;
+const TASK_PLAN_REPLAY_PROOF_VERSION: i64 = 200;
+const TASK_ADOPTION_PENDING_VERSION: i64 = 201;
 
 pub(super) fn validate_read_only_schema(connection: &Connection) -> Result<()> {
     let has_versions: bool = connection
@@ -4183,6 +4184,20 @@ impl Store {
                                  AND (s.created_at, s.op_id) >
                                      (task_runtime_intents.created_at, task_runtime_intents.op_id));",
                 Some(SUPERSEDED_READBACK_SETTLE_VERSION),
+            )?;
+        }
+        if current < TASK_PLAN_REPLAY_PROOF_VERSION {
+            // Keep the first observed reply of each kind and its original sequence.
+            self.migrate_sql(
+                "DELETE FROM events WHERE kind='task.plan_replayed' AND seq NOT IN (
+                     SELECT MIN(seq) FROM events WHERE kind='task.plan_replayed'
+                     GROUP BY json_extract(data,'$.receipt.plan_pending_id'),
+                              json_extract(data,'$.receipt.status'));
+                 CREATE UNIQUE INDEX events_task_plan_replay_reply ON events(
+                     json_extract(data,'$.receipt.plan_pending_id'),
+                     json_extract(data,'$.receipt.status'))
+                 WHERE kind='task.plan_replayed';",
+                Some(TASK_PLAN_REPLAY_PROOF_VERSION),
             )?;
         }
         if current < TASK_ADOPTION_PENDING_VERSION {

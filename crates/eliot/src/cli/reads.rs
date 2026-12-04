@@ -628,16 +628,27 @@ pub(super) fn print_task_usage(task: &str, usage: &eliot_core::api::TaskUsageVie
             wall_time,
         );
         if let Some(totals) = &attempt.totals {
+            let coverage = if totals.recent_only {
+                "Recent turns"
+            } else {
+                "Retained turns"
+            };
             outln!(
-                "    {} terminal turns, reported tokens input={} output={} total={}, USD {}",
+                "    {coverage}: {} terminal, reported tokens input={} output={} total={}",
                 totals.terminal_turns,
                 usage_token(totals.tokens.input_tokens),
                 usage_token(totals.tokens.output_tokens),
                 usage_token(totals.tokens.total_tokens),
-                totals
-                    .usd
-                    .map_or_else(|| "unknown".to_owned(), |usd| format!("{usd:.8}")),
             );
+            if let Some(usd) = totals.billed_usd {
+                outln!("    Billed USD {usd:.8}");
+            }
+            if let Some(usd) = totals.estimated_usd {
+                outln!("    Estimated USD {usd:.8}");
+            }
+            if !totals.usd_complete {
+                outln!("    Total USD unknown");
+            }
         }
         if attempt.turns.is_empty() {
             outln!("    No retained turns; usage is unknown.");

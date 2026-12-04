@@ -382,7 +382,7 @@ fn current_stop_turn(conn: &Connection, callback: &TaskStopCallback) -> Result<b
     if task_source_runtime_on(conn, scope)?.as_ref() != Some(&callback.runtime) {
         return Ok(false);
     }
-    Ok(db!(conn.query_row(
+    let current: bool = db!(conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM tasks t
            JOIN task_attempts a ON a.attempt_id=t.current_attempt_id
            JOIN task_attempt_custody c ON c.attempt_id=a.attempt_id
@@ -391,11 +391,7 @@ fn current_stop_turn(conn: &Connection, callback: &TaskStopCallback) -> Result<b
            AND t.status='running' AND a.role='executor' AND a.status='running'
            AND c.turn_id=?5 AND c.turn_start_state='applied'
            AND c.native_scope=?6 AND c.native_ref=?7
-           AND r.scope_json=?8 AND r.kind IN ('start','revision_changed') AND r.state='applied'
-           AND NOT EXISTS(SELECT 1 FROM events e WHERE e.runtime_id=?9 AND e.task_id=t.id
-               AND e.attempt_id=a.attempt_id AND e.task_gen=t.gen
-               AND e.source='runtime' AND e.kind='turn.completed'
-               AND json_extract(e.data,'$.turn_id')=c.turn_id))",
+           AND r.scope_json=?8 AND r.kind IN ('start','revision_changed') AND r.state='applied')",
         params![
             scope.task,
             scope.rev,
@@ -405,10 +401,12 @@ fn current_stop_turn(conn: &Connection, callback: &TaskStopCallback) -> Result<b
             callback.session.native_scope,
             callback.session.native_ref,
             encode_json(scope)?,
-            callback.runtime.op_id,
         ],
         |row| row.get(0),
-    )))
+    ));
+    Ok(current
+        && task_terminal_outcome(conn, scope, &callback.runtime.op_id, &callback.turn_id)?
+            .is_none())
 }
 
 fn retained_stop_decision(

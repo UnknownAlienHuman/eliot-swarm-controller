@@ -6,7 +6,7 @@ use eliot_core::{Error, Result};
 use eliot_plugin::text_inference::TextInferenceAdapter;
 pub use eliot_plugin::text_inference::TextResult;
 use serde::Deserialize;
-use std::{ffi::OsString, path::Path};
+use std::ffi::OsString;
 
 pub const MODEL: &str = "claude-haiku-5-5";
 
@@ -14,7 +14,6 @@ pub const ADAPTER: TextInferenceAdapter = TextInferenceAdapter {
     executable_key: "claude_executable",
     decode_route,
     invalid_executable: "inference requires the installed absolute Claude executable",
-    credentials_file: ".credentials.json",
     arguments,
     environment,
     result,
@@ -31,15 +30,20 @@ fn decode_route(bytes: &[u8]) -> Option<std::path::PathBuf> {
         .map(|route| route.claude_executable)
 }
 
-fn environment(native_home: &Path) -> Vec<(&'static str, OsString)> {
+fn environment() -> Vec<(&'static str, OsString)> {
     // The native refusal predicate has separate switches from HTTP retry.
-    vec![
+    let mut environment = vec![
         ("CLAUDE_CODE_MAX_RETRIES", "0".into()),
         ("CLAUDE_CODE_NONSTREAMING_TIMEOUT_RETRIES", "0".into()),
         ("CLAUDE_CODE_DISABLE_REFUSAL_RETRY", "1".into()),
         ("CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK", "1".into()),
-        ("CLAUDE_CONFIG_DIR", native_home.as_os_str().to_owned()),
-    ]
+    ];
+    if let Some(config_dir) =
+        std::env::var_os("CLAUDE_CONFIG_DIR").filter(|config_dir| !config_dir.is_empty())
+    {
+        environment.push(("CLAUDE_CONFIG_DIR", config_dir));
+    }
+    environment
 }
 
 pub fn arguments() -> Vec<String> {

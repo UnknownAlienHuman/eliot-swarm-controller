@@ -80,15 +80,21 @@ The request entries join the CLI overrides before project trust is resolved.
 Put the path inside the table or map as a single key. The CLI override builder
 splits dotted override keys. [Request overlay](https://github.com/openai/codex/blob/0a94398fa60c4fac0e7659e4213a0a36e613dd46/codex-rs/app-server/src/config_manager.rs#L695-L719) · [Trust-layer precedence](https://github.com/openai/codex/blob/0a94398fa60c4fac0e7659e4213a0a36e613dd46/codex-rs/config/src/loader/mod.rs#L343-L386) · [Override keys](https://github.com/openai/codex/blob/0a94398fa60c4fac0e7659e4213a0a36e613dd46/codex-rs/config/src/overrides.rs#L9-L25)
 
-[Private stands](../spec/api.md#cli) give every daemon-launched app-server its
-stand-owned home. Swarm pins the SQLite root there before metadata as well as
-Agent startup. Codex can persist trust and session artifacts within the stand's
-cleanup boundary using the requested permissions and approval policy.
+[Private stands](../spec/api.md#cli) keep the Owner's native Codex home for
+ordinary launches and pin the effective SQLite root to the stand before
+metadata reads and Agent startup. Adopted proxy profiles use the stand's
+private Codex home as well. Codex v0.174.0 stores native rollout files under
+`CODEX_HOME/sessions`, so direct-login stands share that rollout location with
+the Owner's CLI. The read-only sandbox used for stand qualification suppresses
+Codex's automatic trust write.
+[Codex SQLite config](https://github.com/openai/codex/blob/rust-v0.174.0/codex-rs/config/src/config_toml.rs#L352-L359) · [Rollout location](https://github.com/openai/codex/blob/rust-v0.174.0/codex-rs/rollout/src/recorder.rs#L1587-L1607)
 
 ## First useful path
 
 Use an existing authenticated `CODEX_HOME` and a disposable existing workspace.
 No proxy, native Goal, subagent, worktree creation or transcript handoff is needed yet.
+Codex owns sign-in through its native CLI; Swarm neither probes login status nor
+reads or copies Codex credential files.
 
 1. Spawn `codex app-server --listen stdio://` inside Agent custody and start its reader.
    The Windows plugin and app-server use redirected stdin, stdout, and stderr.

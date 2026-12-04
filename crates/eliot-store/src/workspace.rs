@@ -1595,6 +1595,23 @@ pub(super) fn resolve_legacy_removal_tx(
     Ok(marker)
 }
 
+/// Record an owner-verified work commit proof on the Agent workspace
+/// outcome. The caller owns the decision receipt and staleness checks.
+pub(crate) fn record_work_commit_outcome_tx(
+    tx: &Transaction<'_>,
+    agent: i64,
+    generation: i64,
+    proof_json: &str,
+) -> Result<()> {
+    tx.execute(
+        "UPDATE workspaces SET outcome = json_set(outcome, '$.work_in_git', json(?3))
+         WHERE agent = ?1 AND target_generation = ?2",
+        params![agent, generation, proof_json],
+    )
+    .map_err(sql_error!())?;
+    Ok(())
+}
+
 pub(crate) fn reconcile_no_write_removal_tx(
     tx: &Transaction<'_>,
     proof: &WorkspacePreparation,

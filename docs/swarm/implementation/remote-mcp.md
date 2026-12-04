@@ -29,6 +29,12 @@ Remote MCP выключен в локальном профиле одной ма
 4. Daemon проверяет реестр, principal, флаг `remote`, текущий Grant и область Project до вызова метода. При действующем Grant запрос за пределами области метода или проекта получает структурированную ошибку MCP tool с `code = not_allowed`. Project для Task определяется по Store. Явный `project_id` вне Grant отклоняется, а `task.list` без фильтра возвращает только Tasks разрешённых проектов. Отказ не создаёт изменений в Store.
 5. Мутация получает клиентский id до эффекта; Store фиксирует результат и Event в одной транзакции. Повтор с тем же id возвращает сохранённый результат, изменённый запрос с тем же id получает id_conflict. The Store rechecks the effective Grant revision, expiry and resolved project scope at mutation admission, in the same transaction that admits the action.
 
+## Инструмент только чтения
+
+Клиент с read-only доступом к custom MCP не может вызывать `swarm_run`: его дескриптор помечен `readOnlyHint=false`, а ограниченный Grant дескриптор не меняет. Пример — персональный ChatGPT Pro: по справке OpenAI полный MCP доступен только Business и Enterprise/Edu, а Pro подключает custom MCP-серверы «with read/fetch permissions» ([Connecting custom MCP servers in ChatGPT](https://help.openai.com/en/articles/12584461-connecting-custom-mcp-servers-in-chatgpt), сверено 2026-12-04; поведение клиента ChatGPT Pro с этим инструментом не запускалось).
+
+Для таких клиентов origin отдаёт `swarm_read(command, args)` с `readOnlyHint=true, destructiveHint=false, openWorldHint=false` в списке инструментов. Инструмент принимает только методы чтения по реестру — записи METHODS с `mutates=false`, включая `task.list`, `task.get`, `api.methods`, `api.help`. Мутация или неизвестный метод отклоняется структурированным `not_allowed` до диспетчеризации, без эффекта в Store. Разрешённое чтение идёт через тот же вызов диспетчера, что и `swarm_run`: действующий Grant для метода/проекта, проверка principal и аудит применяются одинаково; отказ вне Grant или вне проекта — тот же `not_allowed` от демона (шаг 4 выше).
+
 ## Инварианты
 
 - Origin слушает только 127.0.0.1; наружу доступен только через исходящий tunnel. Нет HTTP MCP моста без JWT-проверки.
@@ -60,6 +66,7 @@ Remote MCP выключен в локальном профиле одной ма
 - На машине владельца подтверждены loopback bind, Access JWT verification, JWKS refresh, Grant revocation, session identity binding и отсутствие доступа к методам без remote=true.
 - Настоящие клиенты проходят login, вызов разрешённого метода и отказ запрещённого метода; claude.ai и Muse допускаются в список только после отдельного запуска.
 - В той же сессии с действующим Grant проверьте `not_allowed` для метода вне Grant и для `task.create` в другом зарегистрированном Project. По исходному ID проверьте отсутствие новой Task, квитанции о мутации и Event. После отзыва Grant следующий запрос с действующей Access identity получает HTTP 403. Проверьте отсутствие изменений в Store и для этого запроса.
+- В той же сессии список инструментов показывает `swarm_read` с `readOnlyHint=true, destructiveHint=false, openWorldHint=false`; `task.list` и `task.get` через него возвращают только разрешённые Grant проекты, а `task.create` и метод вне Grant дают `not_allowed` без данных и без эффекта в Store.
 - Verify that alternate path forms, including encoded separators, dot segments and semicolon parameters, pass the same Access and origin checks as the protected endpoint or are rejected. Use the qualified cloudflared release with ingress normalization explicitly enabled.
 - Повтор после потерянного ответа возвращает сохранённый результат; в Store нет второго Event/побочного эффекта.
 - Конечные defaults и owner overrides body, request-rate, Grant/session limits из config.md отклоняют превышение до метода; новый пользователь не обязан выдумывать эти значения для первого запуска.

@@ -215,11 +215,13 @@ did not name a model.” Agent and turn readbacks show the requested model
 with `model_verified: false` in that case. The native result and its text
 still settle normally.
 
-Owned startup checks `account/read` before catalogue selection. If the
-endpoint requires credentials and Muse reports `loggedOut`, Swarm fails
-the launch with `auth_required` before creating or resuming a session.
-The read keeps only credential state and requirement. A keyless endpoint
-can launch without sign-in.
+Swarm does not check Muse sign-in state before starting or resuming a
+session, and it does not expose a Muse login action. Start and resume reach
+the native host; native authentication errors remain typed native outcomes.
+The model catalogue is still read for frozen selectors and deliberate model
+selection, not as a login check. Catalogue freshness does not track Muse
+authentication or settings files. Native quota and usage are separate,
+explicit readbacks and do not gate session launch.
 
 An explicit mismatch clears the effective model, suppresses that turn's
 response and records a durable [profile model hold](../spec/monitoring.md#provider-holds)

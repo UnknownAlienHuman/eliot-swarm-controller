@@ -739,42 +739,43 @@ fn task_attempt_usage_turns(
     use eliot_core::{TurnOutcome, TurnState, TurnUsage};
 
     let mut query = db!(conn.prepare_cached(
-        "WITH receipts AS (
-             SELECT seq,kind,source,runtime_id,task_rev,data,json_extract(data,'$.turn_id') AS turn_id,
-                    json_extract(data,'$.scope.op_id') AS op_id
-             FROM events
-             WHERE task_id=?1 AND task_gen=?2 AND attempt_id=?3 AND family='turn'
-               AND ((source='runtime' AND native_id IS NOT NULL)
-                    OR (source IN ('native_readback','runtime_exit') AND kind='turn.completed')
-                    OR (source='daemon' AND kind='turn.unknown' AND json_extract(data,'$.reason')=?4))
-               AND kind IN ('turn.started','turn.completed','turn.unknown','turn.usage')
-               AND json_type(data,'$.turn_id')='text' AND json_extract(data,'$.turn_id')<>''
-         ), ranked AS (
-             SELECT *,ROW_NUMBER() OVER (PARTITION BY runtime_id,turn_id
+        "WITH ranked AS (
+             SELECT seq,ROW_NUMBER() OVER (PARTITION BY runtime_id,json_extract(data,'$.turn_id')
                  ORDER BY CASE WHEN kind='turn.completed' AND source='runtime' THEN 0
                                WHEN kind='turn.completed' THEN 1
                                WHEN kind='turn.unknown' THEN 2 ELSE 3 END,seq) AS rank
-             FROM receipts WHERE kind<>'turn.usage'
+             FROM events INDEXED BY events_task_turn_progress
+             WHERE task_id=?1 AND task_gen=?2 AND attempt_id=?3
+               AND task_id IS NOT NULL AND family IN ('turn','message','tool','request') AND family='turn'
+               AND ((source='runtime' AND native_id IS NOT NULL)
+                    OR (source IN ('native_readback','runtime_exit') AND kind='turn.completed')
+                    OR (source='daemon' AND kind='turn.unknown' AND json_extract(data,'$.reason')=?4))
+               AND kind IN ('turn.started','turn.completed','turn.unknown')
+               AND json_type(data,'$.turn_id')='text' AND json_extract(data,'$.turn_id')<>''
+         ), recent AS (
+             SELECT seq FROM ranked WHERE rank=1 ORDER BY seq DESC LIMIT ?5
          )
-         SELECT r.kind,r.turn_id,r.data,r.seq,r.runtime_id,r.task_rev,r.op_id,
-                EXISTS(SELECT 1 FROM receipts u WHERE u.kind='turn.usage'
-                   AND u.runtime_id=r.runtime_id AND u.task_rev=r.task_rev AND u.op_id=r.op_id
-                   AND u.turn_id=r.turn_id AND u.seq>r.seq)
-         FROM ranked r WHERE r.rank=1 ORDER BY r.seq DESC"
+         SELECT e.kind,json_extract(e.data,'$.turn_id'),e.data,e.seq,e.runtime_id,e.task_rev,
+                json_extract(e.data,'$.scope.op_id')
+         FROM recent JOIN events e USING(seq) ORDER BY e.seq DESC"
     ));
     let mut rows = db!(query.query(params![
         task,
         generation,
         attempt,
         core::limits::NATIVE_PROGRESS_STALLED_REASON,
+        (MAX_ATTEMPT_USAGE_TURNS + 1) as i64,
     ]));
     let mut totals = AttemptUsageTotals::default();
     let mut sums = [0; TURN_COUNTERS];
     let mut supplied = [0; TURN_COUNTERS];
-    let mut usd = 0.0;
     let mut turns = Vec::new();
     let mut turns_truncated = false;
     while let Some(row) = db!(rows.next()) {
+        if turns.len() == MAX_ATTEMPT_USAGE_TURNS {
+            turns_truncated = true;
+            break;
+        }
         let kind: String = db!(row.get(0));
         let turn_id: String = db!(row.get(1));
         let data: Value = runtime::decode_runtime_json(&db!(row.get::<_, String>(2)))?;
@@ -784,14 +785,16 @@ fn task_attempt_usage_turns(
             _ => TurnState::Unknown,
         };
         let mut usage: Option<TurnUsage> = serde_json::from_value(data["usage"].clone()).ok();
-        if db!(row.get::<_, bool>(7)) {
+        if let (Some(runtime_id), Some(source_revision), Some(op_id)) = (
+            db!(row.get::<_, Option<String>>(4)),
+            db!(row.get::<_, Option<i64>>(5)),
+            db!(row.get::<_, Option<String>>(6)),
+        ) {
             let terminal: i64 = db!(row.get(3));
-            let runtime_id: String = db!(row.get(4));
-            let source_revision: i64 = db!(row.get(5));
-            let op_id: String = db!(row.get(6));
             let mut reports = db!(conn.prepare_cached(
-                "SELECT json_extract(data,'$.usage') FROM events
+                "SELECT json_extract(data,'$.usage') FROM events INDEXED BY events_task_turn_progress
                  WHERE task_id=?1 AND task_gen=?2 AND attempt_id=?3 AND runtime_id=?4 AND native_id IS NOT NULL
+                   AND task_id IS NOT NULL AND family IN ('turn','message','tool','request')
                    AND source='runtime' AND family='turn' AND kind='turn.usage' AND seq>?5
                    AND task_rev=?6 AND json_extract(data,'$.scope.op_id')=?7
                    AND json_extract(data,'$.turn_id')=?8
@@ -832,18 +835,14 @@ fn task_attempt_usage_turns(
                 }
             }
             match &cost {
-                UsageCost::Estimate { usd: amount } => usd += amount,
+                UsageCost::Estimate { usd } => *totals.estimated_usd.get_or_insert(0.0) += usd,
                 UsageCost::Provider { amount, unit } if unit.eq_ignore_ascii_case("usd") => {
-                    usd += amount;
+                    *totals.billed_usd.get_or_insert(0.0) += amount;
                 }
                 _ => totals.unpriced_turns += 1,
             }
         } else if state == TurnState::Unknown {
             totals.unresolved_turns += 1;
-        }
-        if turns.len() == MAX_ATTEMPT_USAGE_TURNS {
-            turns_truncated = true;
-            continue;
         }
         let outcome = (state == TurnState::Completed).then(|| {
             data["outcome"]
@@ -870,11 +869,14 @@ fn task_attempt_usage_turns(
         });
     }
     totals.tokens = counter_totals(&sums, &supplied);
-    totals.usd = (totals.terminal_turns != 0
+    totals.usd_complete = totals.terminal_turns != 0
         && totals.unpriced_turns == 0
         && totals.unresolved_turns == 0
-        && usd.is_finite())
-    .then_some(usd);
+        && totals.billed_usd.is_none_or(f64::is_finite)
+        && totals.estimated_usd.is_none_or(f64::is_finite);
+    totals.billed_usd = totals.billed_usd.filter(|usd| usd.is_finite());
+    totals.estimated_usd = totals.estimated_usd.filter(|usd| usd.is_finite());
+    totals.recent_only = turns_truncated;
     Ok((totals, turns, turns_truncated))
 }
 
@@ -2872,6 +2874,18 @@ pub(super) mod runtime {
             }
             let state = load_task_execution_state_on(tx, &scope.task)?;
             let edited_start = scope.rev < intent.attempt.authorized_rev;
+            let initial_local_route = match refusal {
+                TaskLaunchRefusal::LocalRoute(wait)
+                    if state.status == TaskStatus::Claimed
+                        && intent.attempt.role == AttemptRole::Executor
+                        && intent.attempt.status == AttemptStatus::Starting
+                        && intent.dispatch_state == TaskDispatchState::Planned
+                        && native_work == NativeWorkEvidence::ConfirmedAbsent
+                        && intent.initial_turn_state.is_none()
+                        && !edited_start => Some(wait),
+                _ => None,
+            };
+            let adoption_wait = initial_local_route.filter(|_| intent.external_adoption.is_some());
             let events = if current_start_absent && edited_start {
                 if matches!(state.status, TaskStatus::Claimed | TaskStatus::Running)
                     && (state.status == TaskStatus::Running || now < intent.attempt.deadline_ms)
@@ -2924,23 +2938,25 @@ pub(super) mod runtime {
                 }
                 let mut gate_events = Vec::new();
                 let gate_superseded = if state.status == TaskStatus::Claimed && intent.attempt.role == AttemptRole::Executor
-                    && intent.dispatch_state == TaskDispatchState::Planned && current_start_absent {
+                    && intent.dispatch_state == TaskDispatchState::Planned && current_start_absent
+                    && adoption_wait.is_none() {
                     super::admission_gate::supersede_unsent_start_tx(tx, &intent, now, &mut gate_events)?
                 } else { None };
-                let transition = reduce_task_execution(
-                    &state,
-                    &TaskExecutionEvent::LaunchRefused {
+                let initial_route_wait = initial_local_route.is_some() && gate_superseded.is_none();
+                let event = if initial_route_wait {
+                    TaskExecutionEvent::InitialRouteRefused { scope: scope.clone(), adoption_wait }
+                } else {
+                    TaskExecutionEvent::LaunchRefused {
                         scope: scope.clone(),
-                        route_failure: provider_failure.is_some()
-                            || (matches!(refusal, TaskLaunchRefusal::LocalRoute(_))
-                                && state.status == TaskStatus::Claimed && current_start_absent),
+                        route_failure: provider_failure.is_some(),
                         auth_required,
                         native_work,
                         stop_op_id: stop_op_id.to_owned(),
                         auxiliary_exhausted,
                         gate_superseded,
-                    },
-                )?;
+                    }
+                };
+                let transition = reduce_task_execution(&state, &event)?;
                 let mut events = Vec::new();
                 if gate_superseded.is_none()
                     && let Some(kind) = provider_failure
@@ -2958,7 +2974,7 @@ pub(super) mod runtime {
                 }
                 events.extend(persist_task_execution_transition_tx(tx, &transition, intent.qualification_binding.as_ref(), now)?);
                 events.extend(gate_events);
-                if provider_failure.is_some() && gate_superseded.is_none() {
+                if initial_route_wait || (provider_failure.is_some() && gate_superseded.is_none()) {
                     events
                 } else {
                 let message = if gate_superseded.is_some() {
@@ -2991,7 +3007,7 @@ pub(super) mod runtime {
                 ],
             )
             .map_err(sql_error!())?;
-            if current_start_absent && intent.external_adoption.is_some() {
+            if current_start_absent && intent.external_adoption.is_some() && adoption_wait.is_none() {
                 tx.execute(
                     "UPDATE task_adoption_receipts SET state='refused',updated_at=?2
                      WHERE task_id=?1 AND gen=?3 AND attempt_id=?4
@@ -5037,10 +5053,17 @@ impl TaskRuntimeIntent {
                     qualification.target.executable.as_ref() == Some(executable)
                 });
         }
-        let mut target = qualification.target.clone();
-        target.executable.clone_from(&previous.target.executable);
-        target == previous.target
+        retained_route_matches(previous, qualification)
     }
+}
+
+fn retained_route_matches(
+    previous: &RouteQualificationBinding,
+    current: &RouteQualificationBinding,
+) -> bool {
+    let mut target = current.target.clone();
+    target.executable.clone_from(&previous.target.executable);
+    target == previous.target
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -5473,6 +5496,22 @@ pub(crate) fn load_task_execution_state_on(
     })
 }
 
+// Cancellation revokes sends that have not started, including on replay of a
+// stored child plan. Stop and readback still own custody.
+fn supersede_cancelled_task_dispatches_tx(
+    tx: &Transaction<'_>,
+    task: &str,
+    now: i64,
+) -> Result<()> {
+    db!(tx.execute(
+        "UPDATE task_runtime_intents SET state='superseded',updated_at=?2
+         WHERE task_id=?1 AND state='planned' AND kind IN ('start','revision_changed')
+           AND EXISTS (SELECT 1 FROM tasks WHERE id=?1 AND status='cancelled')",
+        params![task, now],
+    ));
+    Ok(())
+}
+
 pub(crate) fn persist_task_execution_transition_tx(
     tx: &Transaction<'_>,
     transition: &eliot_core::TaskExecutionTransition,
@@ -5482,6 +5521,9 @@ pub(crate) fn persist_task_execution_transition_tx(
     infra::observe_local_transition_tx(tx, transition, now)?;
     let manager_failed = record_manager_exit_tx(tx, transition, now)?;
     super::tasks::apply_task_execution_state_tx(tx, &transition.state, now)?;
+    if transition.state.status == TaskStatus::Cancelled {
+        supersede_cancelled_task_dispatches_tx(tx, &transition.state.task_id, now)?;
+    }
     corrections::supersede_revoked_corrections_tx(tx, &transition.state.task_id)?;
     if transition
         .state
@@ -6584,15 +6626,26 @@ impl Store {
             let Some(intent) = retained_route_wait_on(tx, &refused.task)? else {
                 return Ok(Vec::new());
             };
+            let compatible = if intent.retained_resume {
+                intent.accepts_start_qualification(qualification)
+            } else {
+                intent
+                    .qualification_binding
+                    .as_ref()
+                    .is_some_and(|previous| {
+                        retained_route_matches(previous, qualification)
+                            && qualification.version == previous.version
+                    })
+            };
             if intent.scope != *refused
-                || !intent.accepts_start_qualification(qualification)
+                || !compatible
                 || crate::definitions::check_task_route_qualification(tx, qualification)?
                     != RouteQualificationStatus::Qualified
             {
                 return Ok(Vec::new());
             }
             let state = load_task_execution_state_on(tx, &refused.task)?;
-            continue_parked_task_tx(tx, &state, &intent.attempt, None, true, now)
+            continue_parked_task_tx(tx, &state, &intent.attempt, None, Some(qualification), now)
         })
     }
 }
@@ -6601,13 +6654,16 @@ fn retained_route_wait_on(conn: &Connection, task: &str) -> Result<Option<TaskRu
     let raw: Option<String> = db!(conn
         .query_row(
             "SELECT i.scope_json FROM tasks t
-             JOIN task_runtime_intents i ON i.task_id=t.id AND i.rev=t.rev AND i.gen=t.gen
+             JOIN task_runtime_intents i ON i.task_id=t.id AND i.gen=t.gen AND i.rev<=t.rev
                 AND i.attempt_id=t.current_attempt_id AND i.kind='start' AND i.state='refused'
-             JOIN task_attempts a ON a.attempt_id=i.attempt_id AND a.status='parked'
-                AND a.role='executor' AND a.native_work='observed'
+             JOIN task_attempts a ON a.task_id=t.id AND a.gen=t.gen AND a.attempt_id=i.attempt_id
+                AND a.authorized_rev=t.rev AND a.status='parked' AND a.role='executor'
              WHERE t.id=?1 AND t.status='held'
                 AND t.held_reason IN ('blocked:route_missing','blocked:route_qualification')
-             ORDER BY i.created_at DESC,i.op_id DESC LIMIT 1",
+                AND (a.native_work='observed' OR (a.native_work='confirmed_absent' AND EXISTS(
+                    SELECT 1 FROM task_adoption_receipts ar WHERE ar.task_id=t.id AND ar.gen=t.gen
+                      AND ar.attempt_id=a.attempt_id AND ar.state='admitted')))
+             ORDER BY i.rev DESC,i.created_at DESC,i.op_id DESC LIMIT 1",
             [task],
             |row| row.get(0),
         )
@@ -6617,7 +6673,13 @@ fn retained_route_wait_on(conn: &Connection, task: &str) -> Result<Option<TaskRu
     };
     let scope = runtime::decode_runtime_json(&raw)?;
     let intent = runtime::load_task_runtime_intent_on(conn, &scope)?;
-    Ok(intent.filter(|intent| intent.retained_resume))
+    Ok(intent.filter(|intent| {
+        intent.retained_resume
+            || (intent.external_adoption.is_some()
+                && intent.attempt.native_work == NativeWorkEvidence::ConfirmedAbsent
+                && intent.process_identity.is_none()
+                && intent.initial_turn_state.is_none())
+    }))
 }
 
 pub(super) fn continue_task_provider_tx(
@@ -6637,7 +6699,7 @@ pub(super) fn continue_task_provider_tx(
     {
         return Ok(Vec::new());
     }
-    continue_parked_task_tx(tx, &state, attempt, probe_hold, false, now)
+    continue_parked_task_tx(tx, &state, attempt, probe_hold, None, now)
 }
 
 fn continue_parked_task_tx(
@@ -6645,10 +6707,12 @@ fn continue_parked_task_tx(
     state: &core::TaskExecutionState,
     attempt: &TaskAttempt,
     probe_hold: Option<&str>,
-    local_route: bool,
+    route_qualification: Option<&RouteQualificationBinding>,
     now: i64,
 ) -> Result<Vec<Event>> {
     let task = state.task_id.as_str();
+    let adopted =
+        route_qualification.filter(|_| attempt.native_work == NativeWorkEvidence::ConfirmedAbsent);
     let route = attempt.route_binding.scope()?;
     let account = AcceptedRouteBinding::account_scope(&attempt.route_binding.account_id);
     let provider_hold: Option<String> = db!(tx
@@ -6660,16 +6724,16 @@ fn continue_parked_task_tx(
             |row| row.get(0)
         )
         .optional());
-    if !local_route && provider_hold.is_some() {
+    if provider_hold.is_some() && (route_qualification.is_none() || adopted.is_some()) {
         return Ok(Vec::new());
     }
     let blocked: bool = db!(tx.query_row(
-        "SELECT NOT EXISTS(SELECT 1 FROM task_attempt_custody
-            WHERE task_id=?1 AND attempt_id=?2 AND native_ref IS NOT NULL AND stop_proof_json IS NOT NULL)
+        "SELECT (NOT ?3 AND NOT EXISTS(SELECT 1 FROM task_attempt_custody
+            WHERE task_id=?1 AND attempt_id=?2 AND native_ref IS NOT NULL AND stop_proof_json IS NOT NULL))
           OR EXISTS(SELECT 1 FROM tasks t WHERE id=?1 AND EXISTS (
             SELECT 1 FROM json_each(t.depends) dep
             WHERE NOT EXISTS(SELECT 1 FROM tasks d WHERE d.id=dep.value AND d.status='done'))) ",
-        params![task, attempt.id],
+        params![task, attempt.id, adopted.is_some()],
         |row| row.get(0)
     ));
     if blocked {
@@ -6694,7 +6758,7 @@ fn continue_parked_task_tx(
         rev: state.rev,
         attempt_id: attempt.id.clone(),
     };
-    let event = if local_route {
+    let event = if route_qualification.is_some() {
         TaskExecutionEvent::RetainedRouteRechecked {
             scope: scope.clone(),
             provider_held: provider_hold.is_some(),
@@ -6714,6 +6778,26 @@ fn continue_parked_task_tx(
         None,
         now,
     )?);
+    if let Some(qualification) = adopted {
+        let (_, workflow) = super::tasks::accepted_task_workflow(tx)?;
+        let ttl = i64::try_from(workflow.limits.claim_ttl_min)
+            .map_err(|_| {
+                Error::new(
+                    ErrorCode::SourceIntegrity,
+                    "Task claim TTL exceeds Store range",
+                )
+            })?
+            .saturating_mul(60_000);
+        db!(tx.execute(
+            "UPDATE task_attempts SET deadline_ms=?3 WHERE task_id=?1 AND attempt_id=?2",
+            params![task, attempt.id, now.saturating_add(ttl)],
+        ));
+        db!(tx.execute(
+            "UPDATE task_attempt_custody SET qualification_binding_json=?3,qualified_executable_json=NULL
+             WHERE task_id=?1 AND attempt_id=?2",
+            params![task, attempt.id, encode_json(qualification)?],
+        ));
+    }
     if provider_hold.is_some() {
         return Ok(events);
     }
@@ -7319,36 +7403,35 @@ impl Store {
         }
         let digest = canonical::digest(&payload)?;
         let principal = format!("attempt:{}", scope.attempt_id);
-        self.task_write(|tx| {
-            if let Some(previous) = super::tasks::replay::<TaskPlanAdmission>(
-                tx,
-                &request.id,
-                &principal,
-                "task.plan",
-                &digest,
-            )? {
-                if task_plan_replay_scope_on(tx, credential_digest, request)?.as_ref()
-                    != Some(scope)
-                {
-                    return Err(Error::new(
-                        ErrorCode::NotAllowed,
-                        "Task plan receipt belongs to another credential",
-                    ));
-                }
-                let event = insert_daemon_event(
-                    tx,
-                    now,
-                    "task.plan_replayed",
-                    "task",
-                    None,
-                    None,
-                    json!({"task_id":scope.task,"receipt":previous.receipt}),
-                )?;
-                return Ok(Change {
-                    value: previous.receipt,
-                    events: vec![event],
-                });
+        self.ensure_committed_reads()?;
+        if let Some(previous) = super::tasks::replay::<TaskPlanAdmission>(
+            &self.connection,
+            &request.id,
+            &principal,
+            "task.plan",
+            &digest,
+        )? {
+            if task_plan_replay_scope_on(&self.connection, credential_digest, request)?.as_ref()
+                != Some(scope)
+            {
+                return Err(Error::new(
+                    ErrorCode::NotAllowed,
+                    "Task plan receipt belongs to another credential",
+                ));
             }
+            // Replay evidence is optional. A failure to record it cannot undo the
+            // committed reply, and the Store's SQLite diagnostics report the failure.
+            let events = self
+                .record_task_plan_replay(&scope.task, &previous.receipt, now)
+                .unwrap_or_default()
+                .into_iter()
+                .collect();
+            return Ok(Change {
+                value: previous.receipt,
+                events,
+            });
+        }
+        self.task_write(|tx| {
             if Self::task_credential_scope_on(tx, credential_digest)? != *scope {
                 return Err(Error::new(
                     ErrorCode::NotAllowed,
@@ -7375,6 +7458,39 @@ impl Store {
                 events,
             })
         })
+    }
+
+    fn record_task_plan_replay(
+        &mut self,
+        task_id: &str,
+        receipt: &TaskPlanResponse,
+        now: i64,
+    ) -> Result<Option<Event>> {
+        // The accepted-pending reply and the single immutable terminal reply are
+        // the only possible responses for one proposal, so status identifies the reply.
+        let status = enum_text(receipt.status)?;
+        let seen: bool = db!(self.connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM events WHERE kind='task.plan_replayed'
+               AND json_extract(data,'$.receipt.plan_pending_id')=?1
+               AND json_extract(data,'$.receipt.status')=?2)",
+            params![receipt.plan_pending_id, status],
+            |row| row.get(0),
+        ));
+        if seen {
+            return Ok(None);
+        }
+        self.task_write(|tx| {
+            insert_daemon_event(
+                tx,
+                now,
+                "task.plan_replayed",
+                "task",
+                None,
+                None,
+                json!({"task_id":task_id,"receipt":receipt}),
+            )
+        })
+        .map(Some)
     }
 
     /// Read retained plan replies without exposing the proposal body or its credential binding.
@@ -7421,33 +7537,23 @@ impl Store {
                      WHERE kind='task.plan_replayed' AND seq>?1
                        AND json_extract(data,'$.task_id')=?2
                        AND json_extract(data,'$.receipt.plan_pending_id')=?3
-                     ORDER BY seq LIMIT ?4"
+                     ORDER BY seq"
                 ));
-                let rows = db!(query.query_map(
-                    params![after, task_id, id, QUERY_LIMIT],
-                    |row| Ok((
-                        row.get::<_, i64>(0)?,
-                        row.get::<_, i64>(1)?,
-                        row.get::<_, String>(2)?
-                    ))
-                ));
+                let rows = db!(query.query_map(params![after, task_id, id], |row| Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, String>(2)?
+                ))));
                 let mut replays = Vec::new();
-                let mut last_seq = None;
-                let mut next_after = None;
                 for row in rows {
                     let (seq, at_ms, raw) = db!(row);
-                    if replays.len() == PAGE {
-                        next_after = last_seq;
-                        break;
-                    }
                     replays.push(
                         json!({"seq":seq,"at_ms":at_ms,"receipt":decode_task_plan_reply(&raw,id)?}),
                     );
-                    last_seq = Some(seq);
                 }
                 Ok(json!({
                     "proposal_id":id, "created_at_ms":created_at,
-                    "initial":initial, "current":current, "replays":replays, "next_after":next_after
+                    "initial":initial, "current":current, "replays":replays, "next_after":null
                 }))
             }
         }
@@ -10140,7 +10246,11 @@ fn cancel_quiescent_plan_child_tx(
     now: i64,
 ) -> Result<Vec<Event>> {
     let state = load_task_execution_state_on(tx, child)?;
-    if matches!(state.status, TaskStatus::Done | TaskStatus::Cancelled) {
+    if state.status == TaskStatus::Cancelled {
+        supersede_cancelled_task_dispatches_tx(tx, child, now)?;
+        return Ok(Vec::new());
+    }
+    if state.status == TaskStatus::Done {
         return Ok(Vec::new());
     }
     let transition = reduce_task_execution(
