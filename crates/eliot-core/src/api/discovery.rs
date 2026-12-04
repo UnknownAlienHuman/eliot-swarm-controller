@@ -630,7 +630,7 @@ macro_rules! swarm_methods {
                 "Read Agent state, native capabilities and source health.", {"id":"a1"};
             AgentDiscover: "agent.discover", $crate::api::AgentDiscoverRequest => $crate::api::DiscoverPage,
                 false, [Owner], false, 45, direct agent_discover(request, principal),
-                "Discover native metadata through an installed profile without creating Agents.", {"profile":$crate::api::discovery::EXAMPLE_HARNESS,"limit":20};
+                "Discover native metadata or preflight a selected session for Task adoption without creating Agents or Tasks.", {"profile":$crate::api::discovery::EXAMPLE_HARNESS,"limit":20};
             HarnessList: "harness.list", $crate::api::HarnessListRequest => $crate::api::HarnessListResponse,
                 false, [Owner], false, 95, direct harness_list(request, principal),
                 "List installed harness executables with versions.", {};

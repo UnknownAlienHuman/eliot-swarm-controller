@@ -35,7 +35,7 @@ dedupe. [Trigger configuration and migration](config.md#триггеры-рас�
 
 ### Наблюдение и атрибуция
 
-- Наблюдение нативных сессий (вторая волна): discover читает каталоги сессий харнессов на машине и показывает их в desktop только для чтения. Взять сессию под управление — swarm adopt: создаётся Task и Attempt с gen 1, дальше обычный цикл. Процессы, которые Swarm не запускал, он не сигналит никогда.
+- External session inventory uses the selected profile's bounded native discovery and is read-only. To recheck a selected row, run `swarm discover --profile PROFILE --scope NATIVE_SCOPE --check-adoption NATIVE_REF --project PROJECT --route ROUTE`. Supply the same `--after`, `--limit` and archive selection used for that page. The Owner preflight checks the exact row, Project checkout and qualified Task route. When discovery cannot establish writer release, the preflight reports a custody refusal. Task adoption requires that proof before committing the Task, Attempt and adoption receipt. Swarm never signals an external process.
 - Атрибуция (этап 12): подтверждённый stop сохраняет секрет-сканированный WIP-коммит Task с трейлерами Swarm-Task и Swarm-Gen; `swarm who --project PROJECT` сохраняет обычный обзор Agents и дополнительно показывает ограниченный список областей Task и точных WIP/merge OID только после проверки Git-трейлеров в checkout и common-dir зарегистрированного проекта. Это project selector, не фильтр по пути; отсутствующие или недоказанные коммиты остаются без атрибуции.
 
 ### Учёт, хранение и диск

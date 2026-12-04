@@ -220,7 +220,9 @@ pub use native_pages::{
     MAX_DISCOVER_PAGE_ENTRIES, MAX_OBSERVATION_CURSOR_BYTES, MAX_OBSERVATION_PAGE_BYTES,
     MAX_OBSERVATION_PAGE_ENTRIES, ObservationPage, ObservationQuery,
 };
-pub use native_requests::{AgentDiscoverRequest, AgentHistoryRequest};
+pub use native_requests::{
+    AgentDiscoverRequest, AgentHistoryRequest, ExternalSessionAdoptionPreflight,
+};
 pub use notify::{
     ATTENTION_EVENT_KIND, ATTENTION_TOPIC, AttentionEventBinding, EmitDefinitionArgs,
     NotifyDefinitionArgs, OwnerWait, UserEventCommand,

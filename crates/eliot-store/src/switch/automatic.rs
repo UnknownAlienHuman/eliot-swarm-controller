@@ -530,6 +530,7 @@ struct OwedWork {
     commands: Vec<String>,
     /// More input is waiting than one transfer can carry.
     overflow: bool,
+    resume_blocker: Option<String>,
 }
 
 pub(super) fn hold_is_current(tx: &Connection, agent: &Agent, held_since: i64) -> Result<bool> {
@@ -656,6 +657,34 @@ fn safe_failed_resume_predecessor(connection: &Connection, agent: &Agent) -> Res
     Ok(unfinished.then_some(previous))
 }
 
+fn session_lost_resume_blocker(
+    connection: &Connection,
+    agent: &Agent,
+    num: i64,
+    startup: Option<capacity::StartupRecovery>,
+) -> Result<String> {
+    if let Some(startup) = startup
+        && let Some(blocked) =
+            capacity::restart_resume_blocked_on(connection, num, agent.generation, startup.through)?
+        && let Some(message) = blocked.get("detail").and_then(Value::as_str)
+    {
+        return Ok(message.to_owned());
+    }
+    if !core::api::is_supported_harness(&agent.harness) {
+        return Ok("The harness does not support Resume.".to_owned());
+    }
+    if [&agent.native_scope, &agent.native_ref]
+        .iter()
+        .any(|value| value.as_deref().is_none_or(|value| value.trim().is_empty()))
+    {
+        return Ok("No retained native session is bound to this Agent.".to_owned());
+    }
+    if safe_failed_resume_predecessor(connection, agent)?.is_some() {
+        return Ok("The native harness refused to reopen the retained session.".to_owned());
+    }
+    Ok("Automatic Resume is unavailable for this lost generation.".to_owned())
+}
+
 /// The input a successor must carry, when this generation still owes work.
 fn owed_work(
     connection: &Connection,
@@ -663,6 +692,7 @@ fn owed_work(
     reason: HandoffReason,
     withheld_turn: Option<&str>,
     limits: core::api::HierarchyLimits,
+    startup_recovery: Option<capacity::StartupRecovery>,
     now: i64,
 ) -> Result<Option<OwedWork>> {
     if !attempt_allowed(connection, agent, now)? {
@@ -689,6 +719,30 @@ fn owed_work(
             return Ok(None);
         }
     }
+    let resume_blocker = match reason {
+        HandoffReason::SessionLost => {
+            if capacity::owner_stop_fences_restart_resume_tx(connection, num, agent.generation)?
+                || capacity::startup_resume_pending(
+                    connection,
+                    num,
+                    agent.generation,
+                    startup_recovery,
+                )?
+            {
+                return Ok(None);
+            }
+            Some(session_lost_resume_blocker(
+                connection,
+                agent,
+                num,
+                startup_recovery,
+            )?)
+        }
+        HandoffReason::SessionBroken => {
+            Some("The native harness reported broken session history.".to_owned())
+        }
+        _ => None,
+    };
     let mut statement = connection
         .prepare(
             "SELECT id FROM commands INDEXED BY commands_target
@@ -820,6 +874,7 @@ fn owed_work(
         task: task.unwrap_or_default(),
         commands,
         overflow,
+        resume_blocker,
     }))
 }
 
@@ -832,6 +887,7 @@ impl Store {
         now: i64,
         limit: usize,
         include_ordinary: bool,
+        lost_after_id: &mut i64,
     ) -> Result<Vec<AutomaticHandoff>> {
         self.ensure_committed_reads()?;
         let mut candidates = Vec::new();
@@ -933,6 +989,7 @@ impl Store {
                 HandoffReason::ProviderResponseWithheld,
                 Some(&turn_id),
                 self.hierarchy_limits,
+                self.startup_recovery,
                 now,
             )?
             .is_some()
@@ -1000,11 +1057,24 @@ impl Store {
             .map_err(sql_error!())?;
         let mut lost = self
             .connection
-            .prepare_cached(
+            .prepare_cached(concat!(
                 "SELECT id FROM agents
-                 WHERE state IN ('lost','failed') AND chat = 0 AND observe_only = 0
+                 WHERE id > ?5 AND state IN ('lost','failed') AND chat = 0 AND observe_only = 0
                    AND archived = 0 AND project <> '' AND (
                        updated_at BETWEEN ?1 AND ?2
+                       OR EXISTS (
+                           SELECT 1 FROM events loss INDEXED BY events_agent_lost
+                           WHERE loss.agent = agents.id AND loss.generation = agents.generation
+                             AND loss.kind = 'agent.lost' AND loss.seq <= ?4
+                             AND json_extract(loss.data, '$.reason') IN (",
+                capacity::restart_loss_reasons!(),
+                ")
+                       )
+                       OR EXISTS (
+                           SELECT 1 FROM events blocked INDEXED BY events_diagnose_resume_blocked
+                           WHERE blocked.agent = agents.id AND blocked.generation = agents.generation
+                             AND blocked.kind = 'agent.restart_resume_blocked' AND blocked.seq > ?4
+                       )
                        OR EXISTS (
                            SELECT 1 FROM commands c
                            WHERE c.target = agents.id
@@ -1025,12 +1095,18 @@ impl Store {
                                    AND json_extract(e.data, '$.command_id') = c.id)
                        )
                    )
-                 ORDER BY updated_at DESC LIMIT ?3",
-            )
+                 ORDER BY id LIMIT ?3",
+            ))
             .map_err(sql_error!())?;
         let lost = lost
             .query_map(
-                params![losses_since, now - LOSS_GRACE_MS, LOST_SCAN_LIMIT],
+                params![
+                    losses_since,
+                    now - LOSS_GRACE_MS,
+                    LOST_SCAN_LIMIT,
+                    self.startup_recovery.map(|startup| startup.through),
+                    *lost_after_id,
+                ],
                 |row| {
                     Ok((
                         row.get::<_, i64>(0)?,
@@ -1043,9 +1119,15 @@ impl Store {
             .map_err(sql_error!())?
             .collect::<rusqlite::Result<Vec<_>>>()
             .map_err(sql_error!())?;
+        let last_lost_id = lost.last().map(|row| row.0);
+        let last_page = lost.len() < LOST_SCAN_LIMIT as usize;
+        let mut inspected_lost_id = None;
         for (id, kind, held_since, reason) in broken.into_iter().chain(held).chain(lost) {
             if candidates.len() == limit {
                 break;
+            }
+            if reason == HandoffReason::SessionLost {
+                inspected_lost_id = Some(id);
             }
             if withheld_agents.contains(&id) {
                 continue;
@@ -1098,6 +1180,7 @@ impl Store {
                 reason,
                 None,
                 self.hierarchy_limits,
+                self.startup_recovery,
                 now,
             )?
             .is_some()
@@ -1110,6 +1193,13 @@ impl Store {
                     withheld_event_seq: None,
                 });
             }
+        }
+        // Advance past every inspected loss, even if it failed eligibility or
+        // retry checks. Keep the rest of a partially consumed page for next tick.
+        if last_page && inspected_lost_id == last_lost_id {
+            *lost_after_id = 0;
+        } else if let Some(id) = inspected_lost_id {
+            *lost_after_id = id;
         }
         Ok(candidates)
     }
@@ -1184,6 +1274,7 @@ impl Store {
                 candidate.reason,
                 withheld_turn.as_deref(),
                 self.hierarchy_limits,
+                self.startup_recovery,
                 now,
             )?
             else {
@@ -1299,6 +1390,7 @@ impl Store {
                     "task_command": request.task_command,
                     "reason": candidate.reason,
                     "kind": candidate.kind,
+                    "resume_blocker": owed.resume_blocker,
                 }),
             )?);
             commit_transaction(tx, &self.write_faulted)?;
@@ -1317,6 +1409,7 @@ impl Store {
         candidate: &AutomaticHandoff,
         message: &str,
         withheld_routes_blocked: bool,
+        fallback_empty: bool,
         now: i64,
     ) -> Result<Vec<Event>> {
         self.ensure_writer_healthy()?;
@@ -1326,11 +1419,86 @@ impl Store {
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(sql_error!())?;
             let source = parse_agent_id(&candidate.agent.id)?;
-            let waiting_turn = if candidate.reason == HandoffReason::SessionLost {
-                handoff::last_unfinished_turn(&tx, source, candidate.agent.generation)?
-            } else {
-                None
+            let Some(agent) = load_agent_by_num(&tx, source)?
+                .filter(|agent| agent.generation == candidate.agent.generation && !agent.archived)
+            else {
+                return Ok(Vec::new());
             };
+            let (waiting_turn, mut resume_blocker) = match candidate.reason {
+                HandoffReason::SessionLost | HandoffReason::SessionBroken => {
+                    let broken = super::super::native_session_failure::is_broken(
+                        &tx,
+                        source,
+                        agent.generation,
+                    )?;
+                    let current = if candidate.reason == HandoffReason::SessionBroken {
+                        broken
+                    } else {
+                        !broken && matches!(agent.state, AgentState::Lost | AgentState::Failed)
+                    };
+                    if !current || handoff::current_successor(&tx, source)?.is_some() {
+                        return Ok(Vec::new());
+                    }
+                    let Some(owed) = owed_work(
+                        &tx,
+                        &agent,
+                        candidate.reason,
+                        None,
+                        self.hierarchy_limits,
+                        self.startup_recovery,
+                        now,
+                    )?
+                    else {
+                        return Ok(Vec::new());
+                    };
+                    (
+                        handoff::last_unfinished_turn(&tx, source, agent.generation)?,
+                        owed.resume_blocker,
+                    )
+                }
+                _ => (None, None),
+            };
+            if fallback_empty && let Some(reason) = resume_blocker.as_mut() {
+                let blocker = format!("handoff:agent:{}:{}", agent.id, agent.generation);
+                let mut resume = SubmitCommand::new(String::new(), "resume");
+                resume.expected_generation = Some(agent.generation);
+                let available =
+                    match admission::require_resume_admission_tx(&tx, &agent, &resume, true)
+                        .and_then(|()| {
+                            config_overlay::require_settled_native_configure(&tx, &agent, source)
+                        })
+                        .and_then(|()| definitions::require_current_route(&tx, &agent))
+                    {
+                        Ok(()) => safe_failed_resume_predecessor(&tx, &agent)?.is_none(),
+                        Err(error) if error.code == ErrorCode::Internal => return Err(error),
+                        Err(error) => {
+                            *reason = *error.message;
+                            false
+                        }
+                    };
+                let configure = format!(
+                    "Configure routing.handoff_fallback to continue Agent {} in a fresh session.",
+                    agent.id
+                );
+                let owner_action = if available {
+                    format!(
+                        "Run `swarm resume {}` to reopen the retained session. {configure}",
+                        agent.id
+                    )
+                } else {
+                    configure
+                };
+                let wait = core::api::OwnerWait {
+                    reason: reason.clone(),
+                    next_step: format!(
+                        "The handoff for Agent {} is waiting because no fallback route is configured.",
+                        agent.id,
+                    ),
+                    next_at_ms: None,
+                    owner_action: Some(owner_action),
+                };
+                super::super::coordination::sync_owner_wait_tx(&tx, &blocker, Some(&wait), now)?;
+            }
             let event = insert_daemon_event(
                 &tx,
                 now,
@@ -1344,6 +1512,7 @@ impl Store {
                     "message": core::bound_chars(message, 512),
                     "withheld_routes_blocked": withheld_routes_blocked,
                     "waiting_turn": waiting_turn,
+                    "resume_blocker": resume_blocker,
                 }),
             )?;
             commit_transaction(tx, &self.write_faulted)?;

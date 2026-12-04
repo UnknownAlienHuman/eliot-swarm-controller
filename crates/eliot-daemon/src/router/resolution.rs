@@ -291,13 +291,27 @@ impl Router {
                 SettleStoppedRequest::validate,
             )
         })?;
-        let change = {
+        let (change, restart_ids) = {
             let mut store = self.inner.store.lock().await;
             super::owner_inbox::check_binding(&store)?;
             let change = store.settle_stopped(&request, now_ms())?;
             self.publish_locked(&change.events);
-            change
+            let mut restart_ids = std::collections::BTreeSet::new();
+            if !change.events.is_empty() {
+                for stop in &change.value.stops {
+                    if let Some(command) = store.get_command(&stop.command_id)?
+                        && let Some(restart_id) =
+                            command.args[eliot_core::UPDATE_STOP_PREPARATION_ARG].as_str()
+                    {
+                        restart_ids.insert(restart_id.to_owned());
+                    }
+                }
+            }
+            (change, restart_ids)
         };
+        for restart_id in restart_ids {
+            self.spawn_cancelled_update_recovery(Some(restart_id));
+        }
         if change.value.applied {
             self.signal_progress();
         }
