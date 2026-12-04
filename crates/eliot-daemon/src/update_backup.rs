@@ -35,6 +35,7 @@ const BACKUP_MANIFEST_VERSION: u8 = 2;
 const MAX_BACKUP_MANIFEST_BYTES: u64 = 64 * 1024 * 1024;
 const CONFIG_FILE: &str = "config.toml";
 const CONFIG_BACKUP_PREFIX: &str = "config.toml.update-";
+const LEGACY_CONFIG_BACKUP_PREFIX: &str = ".config.toml.update-";
 const MAX_CONFIG_BACKUP_BYTES: usize = MAX_CONFIG_BYTES * 6 + 1024;
 
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
@@ -381,6 +382,7 @@ pub(crate) fn copy_store_to_private_root(
 
 pub fn verify_update_backup(root: &Path, id: &str) -> Result<()> {
     let point = RuntimeRestorePoint::open(root, id.to_owned())?;
+    adopt_legacy_config_backup(root, id, &point.manifest.backup_hash)?;
     ConfigBackup::read_for_store(
         &root.join(config_backup_name(id)),
         &point.manifest.backup_hash,
@@ -405,6 +407,7 @@ pub fn complete_legacy_update_backup(
 ) -> Result<()> {
     verify_update_unpublished(root, previous, lock)?;
     let point = RuntimeRestorePoint::open(root, id.to_owned())?;
+    adopt_legacy_config_backup(root, id, &point.manifest.backup_hash)?;
     let config_path = root.join(config_backup_name(id));
     if !existing_store_file(&config_path)? {
         write_config_backup(root, id, &point.manifest.backup_hash)?;
@@ -552,6 +555,33 @@ fn config_backup_name(id: &str) -> String {
     format!("{CONFIG_BACKUP_PREFIX}{id}.json")
 }
 
+/// Dotted snapshot name sealed by releases before the rename. Adopted on
+/// read (validated, then moved to the current name), never written.
+fn legacy_config_backup_name(id: &str) -> String {
+    format!("{LEGACY_CONFIG_BACKUP_PREFIX}{id}.json")
+}
+
+/// Adopt a dotted config snapshot sealed before the rename: validate its
+/// bytes against the manifest hash, publish them under the current name,
+/// then remove the legacy file. Returns whether an adoption happened. A
+/// missing legacy file is not an error; an invalid one fails loud so a
+/// corrupt snapshot can never back a restore.
+fn adopt_legacy_config_backup(root: &Path, id: &str, store_hash: &str) -> Result<bool> {
+    if existing_store_file(&root.join(config_backup_name(id)))? {
+        return Ok(false);
+    }
+    let legacy = root.join(legacy_config_backup_name(id));
+    if !existing_store_file(&legacy)? {
+        return Ok(false);
+    }
+    let bytes = read_private_bytes(&legacy, MAX_CONFIG_BACKUP_BYTES)?;
+    ConfigBackup::decode(&bytes, store_hash)?;
+    replace_file_atomically(root, &config_backup_name(id), &bytes, true)?;
+    fs::remove_file(&legacy).map_err(|error| io_error("remove legacy config snapshot", error))?;
+    sync_directory(root)?;
+    Ok(true)
+}
+
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ConfigBackup {
@@ -589,7 +619,11 @@ impl ConfigBackup {
 
     fn read_for_store(path: &Path, store_hash: &str) -> Result<(Self, String)> {
         let bytes = read_private_bytes(path, MAX_CONFIG_BACKUP_BYTES)?;
-        let backup: Self = serde_json::from_slice(&bytes)
+        Self::decode(&bytes, store_hash)
+    }
+
+    fn decode(bytes: &[u8], store_hash: &str) -> Result<(Self, String)> {
+        let backup: Self = serde_json::from_slice(bytes)
             .map_err(|_| restore_gap("invalid config.toml rollback backup"))?;
         if backup.store_hash != store_hash
             || backup
@@ -606,7 +640,7 @@ impl ConfigBackup {
                 "config.toml backup does not match the retained Store backup",
             ));
         }
-        Ok((backup, eliot_core::task_revision_digest(&bytes)))
+        Ok((backup, eliot_core::task_revision_digest(bytes)))
     }
 
     fn restore(&self, root: &Path) -> Result<()> {
@@ -682,7 +716,8 @@ fn update_backup_manifest_id(name: &str) -> Option<&str> {
 }
 
 fn config_backup_id(name: &str) -> Option<&str> {
-    name.strip_prefix(CONFIG_BACKUP_PREFIX)?
+    name.strip_prefix(CONFIG_BACKUP_PREFIX)
+        .or_else(|| name.strip_prefix(LEGACY_CONFIG_BACKUP_PREFIX))?
         .strip_suffix(".json")
 }
 
@@ -1275,6 +1310,7 @@ pub fn restore_update_backup(
     require_absent(&intent_path)?;
     require_absent(&root.join(RUNTIME_RESTORE))?;
     let point = RuntimeRestorePoint::open(root, id.to_owned())?;
+    adopt_legacy_config_backup(root, id, &point.manifest.backup_hash)?;
     let (config, config_hash) = ConfigBackup::read_for_store(
         &root.join(config_backup_name(id)),
         &point.manifest.backup_hash,
@@ -1542,7 +1578,11 @@ pub fn discard_update_backup(root: &Path, id: &str) -> Result<()> {
             removed = true;
         }
     }
-    for name in [backup_manifest_name(id), config_backup_name(id)] {
+    for name in [
+        backup_manifest_name(id),
+        config_backup_name(id),
+        legacy_config_backup_name(id),
+    ] {
         let file = root.join(name);
         if existing_store_file(&file)? {
             validate_private_file(&file)?;
@@ -1651,7 +1691,11 @@ fn update_backup_bytes(root: &Path, id: &str) -> u64 {
                 .unwrap_or(0);
         }
     }
-    for name in [backup_manifest_name(id), config_backup_name(id)] {
+    for name in [
+        backup_manifest_name(id),
+        config_backup_name(id),
+        legacy_config_backup_name(id),
+    ] {
         bytes += fs::symlink_metadata(root.join(name))
             .map(|metadata| metadata.len())
             .unwrap_or(0);

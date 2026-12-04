@@ -2072,7 +2072,9 @@ pub(super) mod runtime {
                      OR park.op_id GLOB 'verdict-stop-*' OR park.op_id GLOB 'edit-stop-*'
                      OR (i.state='applied' AND c.stop_proof_json IS NOT NULL
                        AND CASE WHEN json_valid(park.reason) THEN json_extract(park.reason,'$.reason')
-                                ELSE park.reason END = 'cancel'))
+                                ELSE park.reason END = 'cancel')
+                     OR CASE WHEN json_valid(park.reason)
+                             THEN json_extract(park.reason,'$.recovery_exit.kind') END = 'process_exited')
                    AND park.state IN ('planned','sending','unknown'))
                AND i.op_id=(SELECT newest.op_id FROM task_runtime_intents newest
                  WHERE newest.task_id=i.task_id AND newest.gen=i.gen
@@ -2914,6 +2916,14 @@ pub(super) mod runtime {
             if existing.is_some() || matches!(proof, TaskStopProof::ProcessExited { .. }) {
                 require_task_terminal_turn(tx, scope, None, [])?;
             }
+            let stop_reason = TaskIntentReason::read(tx.query_row(
+                "SELECT reason FROM task_runtime_intents WHERE op_id=?1",
+                [&scope.op_id], |row| row.get(0),
+            ).map_err(sql_error!())?)?;
+            if stop_reason.recovery_exit.as_ref().is_some_and(|retained| retained != proof) {
+                return Err(Error::new(ErrorCode::IdConflict,
+                    "Task stop proof does not match its retained process exit"));
+            }
             if let Some(existing) = &existing {
                 if *existing != encoded {
                     return Err(Error::new(ErrorCode::IdConflict, "Task Attempt already has different stop proof"));
@@ -2981,11 +2991,7 @@ pub(super) mod runtime {
                 params![scope.task, scope.r#gen, scope.attempt_id],
                 |row| row.get(0),
             ).map_err(sql_error!())?;
-            let stop_reason = TaskIntentReason::read(tx.query_row(
-                "SELECT reason FROM task_runtime_intents WHERE op_id=?1",
-                [&scope.op_id], |row| row.get(0),
-            ).map_err(sql_error!())?)?.reason;
-            let result_stop = matches!(stop_reason.as_deref(), Some("task_result" | "false_done"));
+            let result_stop = matches!(stop_reason.reason.as_deref(), Some("task_result" | "false_done"));
             let park = native_session
                 && result_stop && !matches!(state.status, TaskStatus::Ready | TaskStatus::Cancelled | TaskStatus::Done)
                 && state.current_attempt.as_ref().is_some_and(|attempt|
@@ -3019,13 +3025,13 @@ pub(super) mod runtime {
             retire_unknown_task_starts(tx, scope, now)?;
             events.extend(settle_parked_executor_budget_tx(tx, &scope.task, now)?);
             super::super::coordination::sync_owner_wait_tx(tx, &task_custody_wait_thread(scope), None, now)?;
-            if stop_reason.as_deref() == Some("analysis_verdict") {
+            if stop_reason.reason.as_deref() == Some("analysis_verdict") {
                 events.extend(super::analysis::resolve_analysis_stop_tx(tx,scope,now)?);
             }
-            if stop_reason.as_deref() == Some("review_verdict") {
+            if stop_reason.reason.as_deref() == Some("review_verdict") {
                 events.extend(super::analysis::resolve_review_stop_tx(tx, scope, now)?);
             }
-            if stop_reason.as_deref() == Some("false_done") && transition.state.status == TaskStatus::Running {
+            if stop_reason.reason.as_deref() == Some("false_done") && transition.state.status == TaskStatus::Running {
                 let continuation = park.then(|| {
                     let detail = if task_summary(tx, &scope.task)?.kind == core::api::TaskKind::Report {
                         super::super::check_runs::MISSING_REPORT_DETAIL
@@ -3270,6 +3276,63 @@ pub(super) mod runtime {
                     write_task_intent_reason_tx(tx, &readback.op_id, &reason)?;
                 }
                 Ok(())
+            })
+        }
+
+        /// Retain an exact Stop exit proof before WIP capture can fail.
+        /// This leaves custody open so the original Stop can finish normally.
+        pub fn retain_task_stop_exit(
+            &mut self,
+            scope: &CommandScope,
+            proof: &TaskStopProof,
+        ) -> Result<()> {
+            let TaskStopProof::ProcessExited { identity, .. } = proof else {
+                return Err(Error::new(
+                    ErrorCode::ProcessCustodyUnproven,
+                    "Task stop recovery requires a recorded process exit",
+                ));
+            };
+            scope.validate()?;
+            validate_process_identity(identity)?;
+            self.task_write(|tx| {
+                require_stop_receipt_state(tx, scope, &["sending"])?;
+                let stored: Option<ProcessIdentity> = tx
+                    .query_row(
+                        "SELECT process_identity_json FROM task_attempt_custody
+                     WHERE task_id=?1 AND gen=?2 AND attempt_id=?3",
+                        params![scope.task, scope.r#gen, scope.attempt_id],
+                        |row| row.get::<_, Option<String>>(0),
+                    )
+                    .map_err(sql_error!())?
+                    .as_deref()
+                    .map(decode_runtime_json)
+                    .transpose()?;
+                if stored.as_ref() != Some(identity) {
+                    return Err(Error::new(
+                        ErrorCode::Conflict,
+                        "Task stop exit does not match the recorded process",
+                    ));
+                }
+                require_task_terminal_turn(tx, scope, None, [])?;
+                let mut reason = TaskIntentReason::read(
+                    tx.query_row(
+                        "SELECT reason FROM task_runtime_intents WHERE op_id=?1",
+                        [&scope.op_id],
+                        |row| row.get(0),
+                    )
+                    .map_err(sql_error!())?,
+                )?;
+                match reason.recovery_exit.as_ref() {
+                    Some(retained) if retained == proof => Ok(()),
+                    Some(_) => Err(Error::new(
+                        ErrorCode::IdConflict,
+                        "Task stop already has different retained exit evidence",
+                    )),
+                    None => {
+                        reason.recovery_exit = Some(proof.clone());
+                        write_task_intent_reason_tx(tx, &scope.op_id, &reason)
+                    }
+                }
             })
         }
 

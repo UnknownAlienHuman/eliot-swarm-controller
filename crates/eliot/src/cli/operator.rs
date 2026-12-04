@@ -474,6 +474,7 @@ pub(super) async fn wait_for_supervised_daemon(
         since_ms,
         false,
         publication_only,
+        || Ok(()),
     )
     .await
 }
@@ -512,7 +513,7 @@ async fn start_owned_inner(
         .ok_or_else(|| Failure::new(2, "invalid release path"))?;
     let working_directory = working_directory.unwrap_or(default_working_directory);
     #[cfg(windows)]
-    let (pid, birth) = {
+    let (pid, birth, mut child) = if use_stand_owner {
         let pid = eliot_daemon::operator::start_detached_in_directory(
             binary,
             working_directory,
@@ -521,17 +522,16 @@ async fn start_owned_inner(
             None,
         )
         .map_err(Failure::for_read)?;
-        let birth = match eliot_daemon::operator::candidate_birth(pid) {
-            Ok(birth) => birth,
-            Err(error) if error.code == ErrorCode::ProcessGone => {
-                return Err(Failure::new(
-                    1,
-                    format!("replacement PID {pid} exited during startup"),
-                ));
-            }
-            Err(error) => return Err(Failure::for_read(error)),
-        };
-        (pid, birth)
+        let birth = eliot_daemon::operator::candidate_birth(pid).map_err(Failure::for_read)?;
+        (pid, birth, None)
+    } else {
+        let child = eliot_client::platform::windows::start_update_daemon_executable(
+            binary,
+            working_directory,
+            &args,
+        )
+        .map_err(Failure::for_read)?;
+        (child.pid(), child.birth(), Some(child))
     };
     #[cfg(unix)]
     let (pid, mut child) = {
@@ -574,6 +574,8 @@ async fn start_owned_inner(
         ))?
     };
 
+    #[cfg(windows)]
+    let mut stderr = StartupStderr::default();
     let result = wait_for_ready(
         data_dir,
         pid,
@@ -581,6 +583,19 @@ async fn start_owned_inner(
         start_ms,
         use_stand_owner,
         attempt.is_some(),
+        || {
+            #[cfg(windows)]
+            if let Some(child) = &mut child {
+                stderr.read(child, 1);
+                if child.has_exited().map_err(Failure::for_read)? {
+                    return Err(Failure::new(
+                        1,
+                        format!("replacement PID {pid} exited during startup"),
+                    ));
+                }
+            }
+            Ok(())
+        },
     )
     .await;
     let identity_matches = |info: &DaemonInfo| {
@@ -610,6 +625,8 @@ async fn start_owned_inner(
                         {
                             return Ok(info);
                         }
+                        #[cfg(windows)]
+                        stderr.add_to(&mut failure, child.as_mut());
                         return Err(failure);
                     }
                 }
@@ -632,7 +649,66 @@ async fn start_owned_inner(
                     failure.message, cleanup.message
                 );
             }
+            #[cfg(windows)]
+            stderr.add_to(&mut failure, child.as_mut());
             Err(failure)
+        }
+    }
+}
+
+#[cfg(windows)]
+#[derive(Default)]
+struct StartupStderr {
+    bytes: Vec<u8>,
+    truncated: bool,
+}
+
+#[cfg(windows)]
+impl StartupStderr {
+    fn read(
+        &mut self,
+        child: &mut eliot_client::platform::windows::UpdateDaemonProcess,
+        max_chunks: usize,
+    ) {
+        const LIMIT: usize = 64 * 1024;
+        for _ in 0..max_chunks {
+            let Ok(bytes) = child.read_stderr() else {
+                break;
+            };
+            if bytes.is_empty() {
+                break;
+            }
+            let available = LIMIT - self.bytes.len();
+            self.bytes
+                .extend_from_slice(&bytes[..bytes.len().min(available)]);
+            self.truncated |= bytes.len() > available;
+        }
+    }
+
+    fn add_to(
+        &mut self,
+        failure: &mut Failure,
+        child: Option<&mut eliot_client::platform::windows::UpdateDaemonProcess>,
+    ) {
+        if let Some(child) = child {
+            self.read(child, 17);
+        }
+        // Drop a cut-off line before redaction so partial credential shapes
+        // cannot be persisted. The decision only needs the startup diagnostic.
+        let bytes = if self.truncated {
+            &self.bytes[..self
+                .bytes
+                .iter()
+                .rposition(|&byte| byte == b'\n')
+                .unwrap_or(0)]
+        } else {
+            &self.bytes
+        };
+        let text = String::from_utf8_lossy(bytes);
+        let text = eliot_core::SecretPolicy::default().redact_bounded(text.trim(), 4096);
+        if !text.is_empty() {
+            failure.message.push_str("\nreplacement stderr: ");
+            failure.message.push_str(&text);
         }
     }
 }
@@ -644,6 +720,7 @@ async fn wait_for_ready(
     start_ms: u128,
     use_stand_owner: bool,
     publication_only: bool,
+    mut check_process: impl FnMut() -> Result<(), Failure>,
 ) -> Result<DaemonInfo, Failure> {
     let deadline = Instant::now() + STARTUP_WAIT;
     let log_path = data_dir.join("logs").join("daemon.log");
@@ -688,6 +765,7 @@ async fn wait_for_ready(
         if let Some(failure) = eliot_client::daemon_failure_since(data_dir, start_ms) {
             return Err(startup_failure(failure, data_dir, &log_path));
         }
+        check_process()?;
         if Instant::now() >= deadline {
             return Err(Failure::new(
                 5,
