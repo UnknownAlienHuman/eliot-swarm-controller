@@ -1187,14 +1187,15 @@ impl WorkspaceManager {
             let expected_identity = eliot_plugin::file_identity(&observed).map_err(|_| {
                 problem(ErrorCode::IdentityChanged, "scratch file identity changed")
             })?;
+            // The Windows cleanup handle requires exclusive sharing.
+            drop(observed);
             let (parent, name) = file
                 .parent()
                 .zip(file.file_name())
                 .ok_or_else(|| problem(ErrorCode::NotAllowed, "scratch candidate has no parent"))?;
             let parent = crate::platform::script_file::Directory::open(parent)?;
             let pinned = parent
-                .open_cleanup_file(name)
-                .map_err(|_| problem(ErrorCode::Unknown, "scratch candidate changed"))?
+                .open_cleanup_file(name)?
                 .ok_or_else(|| problem(ErrorCode::Unknown, "scratch candidate disappeared"))?;
             let current_identity = eliot_plugin::file_identity(&pinned).map_err(|_| {
                 problem(ErrorCode::IdentityChanged, "scratch file identity changed")
@@ -1231,10 +1232,9 @@ impl WorkspaceManager {
         let agent = store
             .get_agent(&preparation.agent)?
             .ok_or_else(|| problem(ErrorCode::NotFound, "workspace owner disappeared"))?;
-        if current != *preparation {
-            return Ok(None);
-        }
-        if !store.managed_worktree_scratch_reclaim_allowed(preparation)? {
+        if current != *preparation
+            || !store.managed_worktree_scratch_reclaim_allowed(preparation)?
+        {
             return Ok(None);
         }
         Ok(Some(agent.profile_snapshot))
