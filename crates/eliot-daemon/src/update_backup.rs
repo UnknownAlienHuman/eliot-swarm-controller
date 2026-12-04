@@ -8,11 +8,11 @@ use eliot_core::{Error, Result};
 use eliot_plugin::peer::journal::{self, Batch, Binding, Journal, RestoreRecord};
 use eliot_store::{RuntimeSourceWatermark, Store};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use eliot_client::DaemonInfo;
 
@@ -536,6 +536,10 @@ impl RuntimeRestorePoint {
 
 fn update_backup_id(name: &str) -> Option<&str> {
     name.strip_prefix(".eliot.db.update-")?.strip_suffix(".tmp")
+}
+
+fn update_backup_manifest_id(name: &str) -> Option<&str> {
+    name.strip_prefix("control-backup-")?.strip_suffix(".json")
 }
 
 /// Check restore evidence before ordinary restart recovery can replay a source
@@ -1370,6 +1374,97 @@ pub fn discard_update_backup(root: &Path, id: &str) -> Result<()> {
         sync_directory(root)?;
     }
     Ok(())
+}
+
+/// A sealed update Store backup (plus sidecars and manifest) removed as stale.
+pub(crate) struct StaleBackupDiscard {
+    pub id: String,
+    pub bytes: u64,
+}
+
+/// Outcome of one stale-restore-point sweep. Per-id failures are reported,
+/// never fatal: one unreadable file must not protect every other orphan.
+pub(crate) struct StaleBackupSweep {
+    pub discarded: Vec<StaleBackupDiscard>,
+    pub failed: Vec<(String, String)>,
+}
+
+/// Remove sealed update Store backups no pending restore can consume.
+///
+/// Only candidates older than a day are removed, and ids named by the pending
+/// store-replacement intent or runtime-restore marker are always kept
+/// (`discard_update_backup` refuses those as well). Orphaned manifests without
+/// a surviving `.tmp` are reclaimed the same way. Call after
+/// `resume_store_replacement` so a pending restore consumes its backup first.
+pub(crate) fn discard_stale_update_backups(root: &Path) -> Result<StaleBackupSweep> {
+    const STALE_UPDATE_BACKUP_AGE: Duration = Duration::from_secs(24 * 60 * 60);
+    let replacement = read_store_replacement(root)?.map(|intent| intent.id);
+    let runtime_marker = root.join(RUNTIME_RESTORE);
+    let restoring = if existing_store_file(&runtime_marker)? {
+        Some(read_runtime_restore_id(&runtime_marker)?)
+    } else {
+        None
+    };
+    let mut candidates = BTreeSet::new();
+    let entries = fs::read_dir(root)
+        .map_err(|error| io_error("list data root for stale update backups", error))?;
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(_) => continue,
+        };
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        let Some(id) = update_backup_id(name).or_else(|| update_backup_manifest_id(name)) else {
+            continue;
+        };
+        // Unknown names are never touched; only canonical update ids qualify.
+        if update_backup_path(root, id).is_err() {
+            continue;
+        }
+        if Some(id) == replacement.as_deref() || Some(id) == restoring.as_deref() {
+            continue;
+        }
+        let stale = fs::symlink_metadata(entry.path())
+            .and_then(|metadata| metadata.modified())
+            .ok()
+            .and_then(|modified| SystemTime::now().duration_since(modified).ok())
+            .is_some_and(|age| age >= STALE_UPDATE_BACKUP_AGE);
+        if stale {
+            candidates.insert(id.to_owned());
+        }
+    }
+    let mut sweep = StaleBackupSweep {
+        discarded: Vec::new(),
+        failed: Vec::new(),
+    };
+    for id in candidates {
+        let bytes = update_backup_bytes(root, &id);
+        match discard_update_backup(root, &id) {
+            Ok(()) => sweep.discarded.push(StaleBackupDiscard { id, bytes }),
+            Err(error) => sweep.failed.push((id, error.to_string())),
+        }
+    }
+    Ok(sweep)
+}
+
+fn update_backup_bytes(root: &Path, id: &str) -> u64 {
+    let mut bytes = 0;
+    if let Ok(path) = update_backup_path(root, id) {
+        for suffix in ["-wal", "-shm", "-journal", ""] {
+            let mut file = path.as_os_str().to_os_string();
+            file.push(suffix);
+            bytes += fs::symlink_metadata(&file)
+                .map(|metadata| metadata.len())
+                .unwrap_or(0);
+        }
+    }
+    bytes += fs::symlink_metadata(root.join(backup_manifest_name(id)))
+        .map(|metadata| metadata.len())
+        .unwrap_or(0);
+    bytes
 }
 
 fn io_error(context: &str, error: std::io::Error) -> Error {
