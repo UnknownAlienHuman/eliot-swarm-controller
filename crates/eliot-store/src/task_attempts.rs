@@ -1421,13 +1421,15 @@ pub(super) mod runtime {
                       WHERE s.task_id=i.task_id AND s.gen=i.gen AND s.attempt_id=i.attempt_id
                         AND s.kind='stop' AND s.state='confirmed_absent'
                       ORDER BY s.created_at DESC,s.op_id DESC LIMIT 1),
-                    (SELECT json_object('native_scope',ar.native_scope,'native_ref',ar.native_ref)
-                       FROM task_adoption_receipts ar
-                      WHERE ar.task_id=i.task_id AND ar.gen=i.gen AND ar.attempt_id=i.attempt_id LIMIT 1)
+                    CASE WHEN ar.start_op_id=i.op_id AND i.kind='start'
+                         THEN json_object('native_scope',ar.native_scope,'native_ref',ar.native_ref) END,
+                    ar.start_op_id IS NOT NULL
              FROM task_runtime_intents i
              JOIN tasks t ON t.id=i.task_id
              JOIN task_attempts a ON a.task_id=i.task_id AND a.gen=i.gen AND a.attempt_id=i.attempt_id
              JOIN task_attempt_custody c ON c.task_id=i.task_id AND c.gen=i.gen AND c.attempt_id=i.attempt_id
+             LEFT JOIN task_adoption_receipts ar ON ar.task_id=i.task_id
+                 AND ar.gen=i.gen AND ar.attempt_id=i.attempt_id
              LEFT JOIN export_pending w ON w.task_id=i.task_id AND w.rev=a.authorized_rev
              WHERE i.op_id=?1",
             [&scope.op_id],
@@ -1468,6 +1470,7 @@ pub(super) mod runtime {
                     row.get::<_, bool>(32)?,
                     row.get::<_, Option<String>>(33)?,
                     row.get::<_, Option<String>>(34)?,
+                    row.get::<_, bool>(35)?,
                 ))
             },
         )
@@ -1509,6 +1512,7 @@ pub(super) mod runtime {
             retained_resume,
             wip_json,
             external_adoption_json,
+            adopted_attempt,
         )) = row
         else {
             return Ok(None);
@@ -1623,6 +1627,7 @@ pub(super) mod runtime {
             native_ref,
             retained_resume,
             external_adoption,
+            adopted_attempt,
             turn_id,
             initial_turn_op_id: turn_start_op_id,
             initial_turn_state: turn_start_state
@@ -2285,7 +2290,7 @@ pub(super) mod runtime {
             if intent.attempt.role == AttemptRole::Manager {
                 require_task_manager_authority(&self.connection, &scope.task, &scope.attempt_id)?;
             }
-            if intent.external_adoption.is_some() {
+            if intent.adopted_attempt {
                 Self::require_task_adoption_project_on(&self.connection, scope)?;
             }
             route_qualification_is_exact(
@@ -2769,7 +2774,11 @@ pub(super) mod runtime {
                 TaskLaunchRefusal::Provider(kind) => Some(kind),
                 _ => None,
             };
-            let allowed_states: &[&str] = if native_work == NativeWorkEvidence::ConfirmedAbsent {
+            let restored = refusal == TaskLaunchRefusal::RestoredAdoption;
+            let permanent = restored || refusal == TaskLaunchRefusal::AdoptionProject;
+            let allowed_states: &[&str] = if restored {
+                &["unknown"]
+            } else if native_work == NativeWorkEvidence::ConfirmedAbsent {
                 &["planned", "sending", "superseded"]
             } else {
                 &["sending", "unknown"]
@@ -2779,6 +2788,12 @@ pub(super) mod runtime {
                 Error::new(ErrorCode::NotFound, "Task start intent was not found")
             })?;
             let current_start_absent = native_work == NativeWorkEvidence::ConfirmedAbsent;
+            if restored && (!current_start_absent || !intent.is_unbound_restored_adoption_start()) {
+                return Err(Error::new(
+                    ErrorCode::ProcessCustodyUnproven,
+                    "Restored Task start no longer matches the unbound adoption",
+                ));
+            }
             if intent.dispatch_state == TaskDispatchState::Superseded {
                 return Ok(Change { value: false, events: Vec::new() });
             }
@@ -2957,7 +2972,8 @@ pub(super) mod runtime {
                     super::super::tasks::remember_review_hold_tx(tx, &scope.task)?;
                 }
                 let mut gate_events = Vec::new();
-                let gate_superseded = if state.status == TaskStatus::Claimed && intent.attempt.role == AttemptRole::Executor
+                let gate_superseded = if !permanent
+                    && state.status == TaskStatus::Claimed && intent.attempt.role == AttemptRole::Executor
                     && intent.dispatch_state == TaskDispatchState::Planned && current_start_absent
                     && adoption_wait.is_none() {
                     super::admission_gate::supersede_unsent_start_tx(tx, &intent, now, &mut gate_events)?
@@ -2968,6 +2984,7 @@ pub(super) mod runtime {
                 } else {
                     TaskExecutionEvent::LaunchRefused {
                         scope: scope.clone(),
+                        permanent,
                         route_failure: provider_failure.is_some(),
                         auth_required,
                         native_work,
@@ -2997,7 +3014,11 @@ pub(super) mod runtime {
                 if initial_route_wait || (provider_failure.is_some() && gate_superseded.is_none()) {
                     events
                 } else {
-                let message = if gate_superseded.is_some() {
+                let message = if restored {
+                    "The restored adoption had no dispatched Runtime. Review the original adoption receipt and its native session."
+                } else if refusal == TaskLaunchRefusal::AdoptionProject {
+                    "The Project registration changed after Task adoption. Review the accepted Project before restarting this Task."
+                } else if gate_superseded.is_some() {
                     "The approved executor basis changed before launch. Swarm will recheck admission before trying another start."
                 } else if transition.state.status == TaskStatus::Held {
                     "Repeated launch failures held the Task. Review its Workspace and launch configuration."
@@ -3637,6 +3658,7 @@ pub(super) mod runtime {
                     // Keep the previous Attempt charge and use the bounded resume failure path.
                     TaskExecutionEvent::LaunchRefused {
                         scope: start.clone(), route_failure: false,
+                         permanent: false,
                         auth_required: false,
                         native_work: intent.attempt.native_work, stop_op_id: stop_op_id.to_owned(),
                         auxiliary_exhausted: false,
@@ -4360,7 +4382,7 @@ pub(super) mod runtime {
         if intent.attempt.role == AttemptRole::Manager {
             require_task_manager_authority(tx, &scope.task, &scope.attempt_id)?;
         }
-        if intent.external_adoption.is_some() {
+        if intent.adopted_attempt {
             Store::require_task_adoption_project_on(tx, scope)?;
         }
         if intent.attempt.role == AttemptRole::Executor
@@ -5046,9 +5068,11 @@ pub struct TaskRuntimeIntent {
     pub native_ref: Option<String>,
     /// A new start against a settled Runtime and its retained session.
     pub retained_resume: bool,
-    /// This Attempt was admitted around a previously observed native session.
-    /// The marker follows every same-Attempt start/resume intent.
+    /// The external session selected for the original adoption start.
+    /// Continuation starts resume from the Attempt's retained custody.
     pub external_adoption: Option<core::TaskNativeSession>,
+    #[serde(default)]
+    pub adopted_attempt: bool,
     pub turn_id: Option<String>,
     pub initial_turn_op_id: Option<String>,
     pub initial_turn_state: Option<TaskDispatchState>,
@@ -5063,6 +5087,20 @@ pub struct TaskRuntimeIntent {
 }
 
 impl TaskRuntimeIntent {
+    /// An adoption replay can fence its original start before there is any
+    /// Workspace or custody. Ordinary dispatch requires a prepared Workspace.
+    pub fn is_unbound_restored_adoption_start(&self) -> bool {
+        self.intent_kind == TaskIntentKind::Start
+            && self.dispatch_state == TaskDispatchState::Unknown
+            && self.external_adoption.is_some()
+            && self.workspace.is_none()
+            && self.process_identity.is_none()
+            && self.native_scope.is_none()
+            && self.native_ref.is_none()
+            && self.initial_turn_op_id.is_none()
+            && self.attempt.native_work == NativeWorkEvidence::NotObserved
+    }
+
     pub fn accepts_start_qualification(&self, qualification: &RouteQualificationBinding) -> bool {
         let Some(previous) = &self.qualification_binding else {
             return false;
@@ -5090,8 +5128,12 @@ fn retained_route_matches(
 pub enum TaskLaunchRefusal {
     Provider(core::ProviderRestrictionKind),
     LocalRoute(core::TaskRouteWait),
+    AdoptionProject,
+    RestoredAdoption,
     Other,
 }
+
+pub const TASK_ADOPTION_PROJECT_DRIFT: &str = "task.adoption.project_drift";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum TaskIntentWork {
@@ -8970,18 +9012,20 @@ impl Store {
         let current =
             super::projects::project_registration_tx(connection, &id)?.ok_or_else(|| {
                 Error::new(
-                    ErrorCode::StaleRevision,
+                    ErrorCode::NotAllowed,
                     "Adopted Task Project registration was removed",
                 )
+                .with_where(TASK_ADOPTION_PROJECT_DRIFT)
             })?;
         if current.revision != revision
             || current.checkout != checkout
             || current.repo_common_dir != common_dir
         {
             return Err(Error::new(
-                ErrorCode::StaleRevision,
+                ErrorCode::NotAllowed,
                 "Adopted Task Project registration changed before Workspace or runtime start",
-            ));
+            )
+            .with_where(TASK_ADOPTION_PROJECT_DRIFT));
         }
         Ok(())
     }
