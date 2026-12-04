@@ -1,9 +1,9 @@
 //! Existing Muse profile, transport, settings and readiness phases.
 
 use super::{
-    AgentSession, Initialized, InitializedNative, MusePlugin, RPC_TIMEOUT, SessionPhase,
-    catalogue::CatalogueHost, contextual_error, muse_scope, muse_serve_args, new_command_id,
-    read_effective_reasoning_effort,
+    AgentSession, Initialized, InitializedNative, MusePlugin, RPC_TIMEOUT, RuntimeSource,
+    SessionPhase, catalogue::CatalogueHost, contextual_error, muse_scope, muse_serve_args,
+    new_command_id, read_effective_reasoning_effort,
 };
 use crate::{
     events::{self, EventConfig},
@@ -22,7 +22,7 @@ use eliot_core::ErrorCode;
 use eliot_core::{Error, Result};
 use eliot_plugin::session::ModelSelection;
 use eliot_plugin::{
-    AgentStartParams, PeerClient,
+    AgentStartParams, CommitSink, PeerClient,
     session::{
         ResumeSubject, TargetEnvironment, optional_profile_text, parse_resume_subject,
         target_environment, validate_source_plan,
@@ -48,6 +48,7 @@ pub(super) struct PreparedStart {
 pub(super) fn prepare_profile(
     params: &AgentStartParams,
     initialized: &Initialized,
+    uses_task_source: bool,
 ) -> Result<PreparedStart> {
     if params.initial.is_some() {
         return Err(Error::new(
@@ -74,11 +75,13 @@ pub(super) fn prepare_profile(
             }
             error
         })?;
-    validate_source_plan(
-        "Muse",
-        &["session", "turn", "message", "tool", "request"],
-        params.source_plan.as_ref(),
-    )?;
+    if !uses_task_source {
+        validate_source_plan(
+            "Muse",
+            &["session", "turn", "message", "tool", "request"],
+            params.source_plan.as_ref(),
+        )?;
+    }
     let frozen_profile = params.profile.as_ref().ok_or_else(|| {
         Error::new(
             ErrorCode::ProfileError,
@@ -245,28 +248,31 @@ pub(super) fn skill_pointer(params: &AgentStartParams) -> Result<String> {
 
 pub(super) fn bind_owned_session(
     params: &AgentStartParams,
-    initialized: &Initialized,
     mut native: NativeProcess,
-    secrets: Vec<String>,
-    model_hold_settings_path: Option<PathBuf>,
-    skill_pointer: String,
+    event_config: EventConfig,
+    skill_pointer: Option<String>,
     peer: &PeerClient,
+    source: Option<RuntimeSource>,
 ) -> Result<AgentSession> {
     let frames = native.take_frames()?;
     let stream = native.stream_state();
     let native_client = native.client();
+    let mut sink = CommitSink::new(peer.clone(), event_config.credential.clone());
+    let secrets = event_config.secrets.clone();
+    if let Some(source) = source {
+        sink.bind_agent_journal(
+            source.journal,
+            source.daemon,
+            eliot_core::SecretPolicy::new(secrets.iter()),
+        );
+    }
     let events = events::spawn(
         frames,
         stream,
         native_client.clone(),
         peer.clone(),
-        EventConfig {
-            credential: initialized.credential.clone(),
-            agent_id: params.agent_id.clone(),
-            generation: params.generation,
-            secrets: secrets.clone(),
-            model_hold_settings_path,
-        },
+        sink,
+        event_config,
     );
     Ok(AgentSession {
         agent_id: params.agent_id.clone(),
@@ -284,7 +290,7 @@ pub(super) fn bind_owned_session(
         events,
         current_turn: None,
         stop_command_id: None,
-        skill_pointer: Some(skill_pointer),
+        skill_pointer,
         configure_operation_id: None,
     })
 }

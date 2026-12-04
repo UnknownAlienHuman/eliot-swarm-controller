@@ -178,6 +178,7 @@ pub(crate) enum AdhocAuth<'a> {
 /// list holds exactly that id, and anything else refuses before spawning.
 /// Catalogue snapshots (`AdhocAuth::Skip`) never touch auth.
 pub(crate) fn adhoc_snapshot(
+    data_dir: &Path,
     harness: &str,
     model: Option<&str>,
     effort: Option<&str>,
@@ -255,7 +256,7 @@ pub(crate) fn adhoc_snapshot(
                 Some(selector) => selector,
                 None => {
                     let ids = core::api::HarnessCapabilities::of(&harness).auth_inventory
-                        .and_then(|inventory| native_auth_ids(&validated, inventory))
+                        .and_then(|inventory| native_auth_ids(&validated, inventory, data_dir))
                         .ok_or_else(|| core::Error::new(
                             ErrorCode::ProfileError,
                             format!("ad-hoc {harness} launch needs --auth <integration>; the native auth list could not be read"),
@@ -1258,6 +1259,7 @@ fn probe_version_uncached(
         &["--version"],
         Some(&cwd),
         deadline.min(Instant::now() + VERSION_PROBE_TIMEOUT),
+        &[],
     )?
     .filter(|capture| capture.status.success() && capture.stdout_complete)
     .map(|capture| capture.stdout);
@@ -1291,17 +1293,6 @@ fn version_probe_directory(program: &Path) -> core::Result<PathBuf> {
     Ok(directory)
 }
 
-/// Bridge synchronous installation/profile resolution to the same bounded
-/// process owner used by inference and actions. A joined thread permits calls
-/// both inside a Tokio runtime and during synchronous configuration loading.
-/// No process handle, pipe reader or runtime survives this call.
-fn native_read(program: &str, args: &[&str], deadline: Instant) -> Option<Vec<u8>> {
-    native_capture(program, args, None, deadline)
-        .ok()
-        .flatten()
-        .map(|capture| capture.stdout)
-}
-
 #[expect(
     clippy::disallowed_types,
     reason = "This discovery helper captures one native command through bounded custody."
@@ -1311,6 +1302,7 @@ fn native_capture(
     args: &[&str],
     cwd: Option<&Path>,
     deadline: Instant,
+    environment: &[(std::ffi::OsString, std::ffi::OsString)],
 ) -> core::Result<Option<crate::scripts::process::ProcessCapture>> {
     use crate::scripts::process::{ProcessFailure, ProcessOutcome, run_owned_process};
     if !Path::new(program).is_absolute() || !is_native_executable(Path::new(program)) {
@@ -1341,7 +1333,8 @@ fn native_capture(
                     command
                         .args(args)
                         .env_clear()
-                        .envs(crate::router::minimal_plugin_environment());
+                        .envs(crate::router::minimal_plugin_environment())
+                        .envs(environment.iter().map(|(name, value)| (name, value)));
                     if let Some(cwd) = cwd {
                         command.current_dir(cwd);
                     }
@@ -1380,23 +1373,34 @@ const AUTH_LIST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10
 const MAX_AUTH_LIST_BYTES: usize = 64 * 1024;
 
 /// Read-only native integration ids from `<exe> auth list --format json
-/// --standalone`: the canonical store the plugin's pre-serve transfer also
-/// reads. Only nonsecret ids leave this function; connection bodies stay
-/// unread. `None` when the helper cannot be spawned, times out, exits
-/// non-zero, or its document is unreadable.
+/// --standalone`. Harness capabilities may direct the reader to an Owner
+/// login store under this daemon's data directory. Only nonsecret ids leave
+/// this function; connection bodies stay unread. `None` when the helper
+/// cannot be spawned, times out, exits non-zero, or its document is unreadable.
 pub(crate) fn native_auth_ids(
     program: &str,
     inventory: eliot_core::api::harness::NativeAuthInventory,
+    data_dir: &Path,
 ) -> Option<Vec<String>> {
-    let stdout = native_read(
+    let environment = inventory
+        .environment
+        .map_or_else(Vec::new, |environment| environment(data_dir));
+    let capture = native_capture(
         program,
         inventory.arguments,
+        None,
         Instant::now() + AUTH_LIST_TIMEOUT,
-    )?;
-    if stdout.len() > MAX_AUTH_LIST_BYTES {
+        &environment,
+    )
+    .ok()
+    .flatten()?;
+    if !capture.status.success()
+        || !capture.stdout_complete
+        || capture.stdout.len() > MAX_AUTH_LIST_BYTES
+    {
         return None;
     }
-    (inventory.decode_ids)(&stdout)
+    (inventory.decode_ids)(&capture.stdout)
 }
 
 /// Human-countable integration list for refusal messages: ids only, no

@@ -4398,8 +4398,10 @@ impl Router {
                 }
             };
             let deadline = std::time::Instant::now() + crate::adhoc::DISCOVERY_BUDGET;
+            let data_root = self.inner.data_root.clone();
             let mut snapshot = crate::adhoc::blocking_discovery(deadline, move || {
                 crate::adhoc::adhoc_snapshot(
+                    &data_root,
                     &harness,
                     model.as_deref(),
                     effort.as_deref(),
