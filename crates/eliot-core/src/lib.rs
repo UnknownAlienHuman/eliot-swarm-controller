@@ -2283,6 +2283,7 @@ error_codes! {
     ProcessHandleUnavailable => "process_handle_unavailable",
     ProcessIdentity => "process_identity",
     ProcessIdentityUnsupported => "process_identity_unsupported",
+    ProcessNestedJob => "process_nested_job",
     ProcessObservation => "process_observation",
     ProcessPipes => "process_pipes",
     ProcessRegistration => "process_registration",
@@ -2577,6 +2578,14 @@ fn bound_invalid_param_schema(schema: serde_json::Value) -> serde_json::Value {
 pub const STORE_WRITER_RECOVERING: &str = "store.writer_recovering";
 
 impl Error {
+    pub fn windows_nested_job() -> Self {
+        Self::new(
+            ErrorCode::ProcessNestedJob,
+            "Windows Job containment prevents Swarm from establishing independent process custody. Start the daemon from a terminal outside the enclosing Job, then retry.",
+        )
+        .with_where("platform.windows.job")
+    }
+
     /// A bounded, schema-owned field path and expectation; never a rejected value.
     pub fn invalid_field(field: impl Into<String>, expected: impl Into<String>) -> Self {
         Self::new(ErrorCode::Invalid, "invalid parameters").with_field(field, expected)

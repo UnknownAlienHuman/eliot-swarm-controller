@@ -214,6 +214,10 @@ async fn run_with_update(
     agent_mcp_url: Option<String>,
 ) -> Result<()> {
     eliot_core::api::HarnessCapabilities::require_registered()?;
+    #[cfg(windows)]
+    if eliot_client::platform::windows::current_process_in_job()? {
+        return Err(Error::windows_nested_job());
+    }
     // Refuse before any state is created: process birth identity, custody
     // signals and the socket length limit exist only for Linux and Windows.
     if cfg!(not(any(windows, target_os = "linux"))) {
