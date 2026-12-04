@@ -1,4 +1,4 @@
-//! Owner-managed Cloudflare Tunnel for the loopback StreamableHTTP MCP server.
+//! Locally managed Cloudflare Tunnel for the loopback StreamableHTTP MCP server.
 //!
 //! The module owns exactly two children: the configured `swarm mcp --http`
 //! command and one `cloudflared tunnel run`. Cloudflare Access performs the
@@ -59,16 +59,8 @@ pub struct CloudMcpConfig {
     pub hostname: String,
     pub access_team_name: String,
     pub access_audience_tag: String,
-    pub tunnel_config_source: TunnelConfigSource,
-    /// The dashboard route needs a stable port. Local ingress can use port zero.
+    /// Port zero lets the origin select an available loopback port.
     pub origin_port: u16,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, serde::Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum TunnelConfigSource {
-    Local,
-    Cloudflare,
 }
 
 /// Core's typed daemon-status view is also this module's current snapshot.
@@ -451,24 +443,16 @@ fn write_tunnel_config(
     ready: &McpHttpReady,
 ) -> Result<PrivateTunnelConfig> {
     let credentials_path = credentials_path_scalar(&config.credentials_file)?;
-    let mut contents = format!(
-        "tunnel: {}\ncredentials-file: {}\ningress:\n",
+    let origin = format!("http://{}", ready.address);
+    let contents = format!(
+        "tunnel: {}\ncredentials-file: {}\ningress:\n  - hostname: {}\n    service: {}\n    originRequest:\n      access:\n        required: true\n        teamName: {}\n        audTag:\n          - {}\n  - service: http_status:404\n",
         yaml_scalar(&config.tunnel_id),
         yaml_scalar(&credentials_path),
+        yaml_scalar(&config.hostname),
+        yaml_scalar(&origin),
+        yaml_scalar(&config.access_team_name),
+        yaml_scalar(&config.access_audience_tag),
     );
-    if config.tunnel_config_source == TunnelConfigSource::Local {
-        let origin = format!("http://{}", ready.address);
-        contents.push_str(&format!(
-            "  - hostname: {}\n    service: {}\n    originRequest:\n      access:\n        required: true\n        teamName: {}\n        audTag:\n          - {}\n",
-            yaml_scalar(&config.hostname),
-            yaml_scalar(&origin),
-            yaml_scalar(&config.access_team_name),
-            yaml_scalar(&config.access_audience_tag),
-        ));
-    }
-    // Select only dashboard ingress in remote mode. The explicit file also keeps
-    // cloudflared from discovering another tunnel's default local configuration.
-    contents.push_str("  - service: http_status:404\n");
 
     let path = data_root.join(format!(".cloud-mcp-{}.yml", ulid::Ulid::generate()));
     let mut file = create_private_file(&path).map_err(|_| {
@@ -527,8 +511,6 @@ pub(crate) fn validate_config(config: &CloudMcpConfig) -> Result<String> {
         || !valid_tunnel_id(&config.tunnel_id)
         || !valid_hostname(&config.hostname)
         || !valid_label(&config.access_team_name)
-        || (config.tunnel_config_source == TunnelConfigSource::Cloudflare
-            && config.origin_port == 0)
         || config.access_audience_tag.len() != 64
         || !config
             .access_audience_tag

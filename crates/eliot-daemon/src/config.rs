@@ -1021,7 +1021,8 @@ struct CloudMcpSettings {
     hostname: String,
     access_team_name: String,
     access_audience_tag: String,
-    tunnel_config_source: crate::cloud_mcp::TunnelConfigSource,
+    #[serde(rename = "tunnel_config_source")]
+    _tunnel_config_source: TunnelConfigSource,
     origin_port: u16,
     jwks_cache_max_s: u32,
     jwks_refresh_min_s: u32,
@@ -1045,8 +1046,8 @@ impl Default for CloudMcpSettings {
             hostname: String::new(),
             access_team_name: String::new(),
             access_audience_tag: String::new(),
-            tunnel_config_source: crate::cloud_mcp::TunnelConfigSource::Local,
-            origin_port: 0,
+            _tunnel_config_source: TunnelConfigSource::Local,
+            origin_port: 3617,
             jwks_cache_max_s: 3_600,
             jwks_refresh_min_s: 30,
             body_limit_kib: 1_024,
@@ -1059,6 +1060,13 @@ impl Default for CloudMcpSettings {
             manager_grants: HashMap::new(),
         }
     }
+}
+
+/// Swarm writes ingress for its locally managed connector.
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum TunnelConfigSource {
+    Local,
 }
 
 /// Access application binding and resource limits for the managed origin.
@@ -2799,7 +2807,6 @@ impl CloudMcpSettings {
             hostname: self.hostname.clone(),
             access_team_name: self.access_team_name.clone(),
             access_audience_tag: self.access_audience_tag.clone(),
-            tunnel_config_source: self.tunnel_config_source,
             origin_port: self.origin_port,
         };
         crate::cloud_mcp::validate_config(&config)?;

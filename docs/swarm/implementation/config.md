@@ -104,8 +104,8 @@ security_mode = "local"
 
 [cloud_mcp]                     # по умолчанию выключен; независим от local/hardened Project
  enabled = false
- tunnel_config_source = "cloudflare"
- origin_port = 8787
+ tunnel_config_source = "local"
+ origin_port = 3617
  jwks_cache_max_s = 3600
  jwks_refresh_min_s = 30
  body_limit_kib = 1024
@@ -124,7 +124,7 @@ rev = 1
 expires_utc = "2027-01-01T00:00:00Z"
 ```
 
-Для `tunnel_config_source = "cloudflare"` значение `origin_port` совпадает с портом опубликованного маршрута на `127.0.0.1`. Для режима `"local"` (по умолчанию) нулевой порт позволяет супервизору выбрать свободный порт и передать его в локальную ingress-конфигурацию. Супервизор в обоих режимах передаёт cloudflared путь к файлу credentials и включает нормализацию ingress. Значения Access остаются в локальной конфигурации владельца.
+По умолчанию `tunnel_config_source = "local"`. Swarm пишет локальный ingress для защищённого Access hostname на `127.0.0.1` и возвращает 404 для остальных hostname. Порт по умолчанию — 3617. Нулевой порт позволяет выбрать свободный порт и передать его в ingress после запуска origin. Супервизор передаёт cloudflared путь к файлу credentials и явно включает нормализацию ingress. Значения Access остаются в локальной конфигурации владельца.
 
 Смена или отзыв Grant требует новой ревизии. Для отзыва можно очистить `methods` и увеличить `rev`; полный отзыв также удаляет запись. Discovery использует явно разрешённые `api.methods` и `api.help`. Доступные методы Task ограничивает реестр METHODS. Включение и настройки ingress требуют перезапуска процесса; правки Grant действуют со следующего вызова.
 
