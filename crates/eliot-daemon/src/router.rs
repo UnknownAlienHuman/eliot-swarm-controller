@@ -4573,8 +4573,8 @@ impl Router {
             .plugin_host
             .discover(
                 profile,
-                request.native_scope,
-                request.cursor,
+                request.native_scope.clone(),
+                request.cursor.clone(),
                 request.archived,
                 request.limit,
             )
@@ -4585,8 +4585,107 @@ impl Router {
                 "plugin returned an invalid discovery page",
             )
         })?;
+        if let Some(selection) = &request.adoption_preflight {
+            request.validate_response(&page)?;
+            self.check_external_session_adoption(&request.profile, &page, selection)
+                .await?;
+        }
         RpcReply::encode(page)
             .map_err(|_| Error::new(ErrorCode::Internal, "discovery page could not be encoded"))
+    }
+
+    async fn check_external_session_adoption(
+        &self,
+        profile: &str,
+        page: &DiscoverPage,
+        selection: &eliot_core::api::ExternalSessionAdoptionPreflight,
+    ) -> Result<()> {
+        let subject = page
+            .subjects
+            .iter()
+            .find(|subject| subject.native_ref == selection.native_ref)
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorCode::NotFound,
+                    "The selected session is absent from the reread page. Refresh the inventory.",
+                )
+            })?;
+        let (project, route, qualified) = {
+            let store = self.inner.store.lock().await;
+            let project = store
+                .get_project_registration("owner", &selection.project_id)?
+                .ok_or_else(|| {
+                    Error::new(
+                        ErrorCode::NotFound,
+                        "The selected Project is not registered",
+                    )
+                })?;
+            let route = store.selected_route(&selection.route_id)?;
+            let qualified = if let Some(qualification) = store.route_qualification(&route.id)? {
+                store.check_route_qualification(&qualification.binding)?
+                    == eliot_core::api::RouteQualificationStatus::Qualified
+            } else {
+                false
+            };
+            (project, route, qualified)
+        };
+        if route.harness != page.harness
+            || route.legacy_profile.is_some()
+            || route.qualification_profile() != profile
+            || eliot_core::api::HarnessCapabilities::of(&route.harness)
+                .task_route_minimum
+                .is_none()
+            || (!project.profiles.is_empty()
+                && !project.profiles.iter().any(|name| name == profile))
+        {
+            return Err(Error::new(
+                ErrorCode::ScopeMismatch,
+                "The selected Task route does not match the discovery profile and Project policy",
+            ));
+        }
+        if !qualified {
+            return Err(Error::new(
+                ErrorCode::ProfileError,
+                "The selected Task route needs a current Owner qualification",
+            ));
+        }
+        let workspace = subject.workspace.as_deref().ok_or_else(|| {
+            Error::new(
+                ErrorCode::ScopeMismatch,
+                "The selected session has no reported workspace",
+            )
+        })?;
+        crate::automation::verify_project_registration(&self.inner.data_root, &project).await?;
+        let mut projects = [project];
+        self.project_git_readbacks(&mut projects, true, true).await;
+        let [project] = projects;
+        let key = eliot_core::workspace_path_key(workspace);
+        if key != eliot_core::workspace_path_key(&project.checkout)
+            && !project
+                .checkouts
+                .iter()
+                .any(|checkout| key == eliot_core::workspace_path_key(&checkout.path))
+        {
+            return Err(Error::new(
+                ErrorCode::ScopeMismatch,
+                "The selected session workspace is not a verified checkout of the Project",
+            ));
+        }
+        if subject.ephemeral == Some(true) {
+            return Err(Error::new(
+                ErrorCode::Unsupported,
+                "An ephemeral session has no durable session to adopt",
+            ));
+        }
+        let detail = match subject.state.as_str() {
+            "busy" | "waiting" => {
+                "The native reader reports active work or pending input in the selected session."
+            }
+            _ => {
+                "The native reader cannot prove that the selected session's writer has stopped. Task admission requires evidence of writer release."
+            }
+        };
+        Err(Error::new(ErrorCode::CustodyUnproven, detail).with_where("task.adopt.custody"))
     }
 
     /// Fleet heavy-work readback over a window: closed `activity.heavy`
