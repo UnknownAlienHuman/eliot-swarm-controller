@@ -105,7 +105,14 @@ pub use observe::{
     harness_doc_section, merge_heavy_episodes, normalize_harness_version, resolve_heavy_category,
     same_harness_version, split_unix_cmdline, split_windows_command_line, unwrap_shell_command,
 };
-pub(crate) use presentation::fenced_untrusted_len;
+pub(crate) fn fence_width(text: &str) -> usize {
+    let longest = text.split(|ch| ch != '`').map(str::len).max().unwrap_or(0);
+    3.max(longest + 1)
+}
+
+pub(crate) fn fenced_untrusted_len(text: &str) -> usize {
+    text.len() + 2 * fence_width(text) + "text\n\n".len()
+}
 pub use presentation::{
     count_words, elapsed_milliseconds_words, fence_untrusted_prefix, fence_untrusted_text,
     origin_words, parse_elapsed_duration, parse_rfc3339_epoch_nanos, parse_rfc3339_timestamp_ms,
@@ -116,13 +123,142 @@ pub use restart::{
     CONTINUE_FROM_STOP_ARG, RESTART_PRINCIPAL, UPDATE_STOP_PREPARATION_ARG, UPDATE_STOP_RESUME_ARG,
     format_restart_interrupted_turn_note_body,
 };
-pub(crate) use routing::validate_provider_scope;
+pub(crate) fn validate_provider_scope(
+    scope: &str,
+    is_supported_harness: fn(&str) -> bool,
+) -> Result<()> {
+    if let Some(route) = scope.strip_prefix("route:") {
+        return crate::is_lowercase_hex(route, 64)
+            .then_some(())
+            .ok_or_else(invalid_provider_scope);
+    }
+    if let Some(account) = scope.strip_prefix("account-id:") {
+        return valid_name(account)
+            .then_some(())
+            .ok_or_else(invalid_provider_scope);
+    }
+    if let Some(profile) = scope.strip_prefix("model:") {
+        return if valid_name(profile) {
+            Ok(())
+        } else {
+            Err(invalid_provider_scope())
+        };
+    }
+    if let Some(account) = scope.strip_prefix("account:")
+        && let Some((name, harness)) = account.split_once('.')
+    {
+        // Profile/account names cannot contain '.', so this delimiter keeps
+        // the harness-qualified key disjoint from legacy `account:<name>` keys.
+        return if valid_name(name) && is_supported_harness(harness) {
+            Ok(())
+        } else {
+            Err(invalid_provider_scope())
+        };
+    }
+
+    CapacityScope {
+        scope: scope.to_owned(),
+        max_live: None,
+    }
+    .validate()
+}
+
+const MAX_NAME_BYTES: usize = 128;
+
+fn valid_name(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= MAX_NAME_BYTES
+        && value
+            .chars()
+            .all(|character| character.is_ascii_alphanumeric() || matches!(character, '-' | '_'))
+}
+
+fn invalid_provider_scope() -> Error {
+    Error::new(ErrorCode::Invalid, "frozen provider scope is invalid")
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CapacityScope {
+    /// Stable local key, such as `profile:codex-luna` or `proxy:opencodex`.
+    pub scope: String,
+    /// `None` is unlimited; zero disables admission to the scope.
+    #[serde(default)]
+    pub max_live: Option<u64>,
+}
+
+impl CapacityScope {
+    pub fn validate(&self) -> Result<()> {
+        let Some((kind, name)) = self.scope.split_once(':') else {
+            return Err(invalid_capacity_scope());
+        };
+        match kind {
+            "profile" | "account" | "proxy" => {
+                if !valid_name(name) {
+                    return Err(invalid_capacity_scope());
+                }
+            }
+            "global" => {
+                if name != "swarm" {
+                    return Err(invalid_capacity_scope());
+                }
+            }
+            "project" | "manager_assignment" => {
+                if !valid_project_scope_name(name) {
+                    return Err(invalid_capacity_scope());
+                }
+            }
+            _ => return Err(invalid_capacity_scope()),
+        }
+        Ok(())
+    }
+
+    /// Stable scope key for this daemon's controlled load.
+    pub fn global_scope() -> String {
+        "global:swarm".to_owned()
+    }
+
+    /// Stable scope key for one registered project.
+    pub fn is_daemon_owned(scope: &str) -> bool {
+        scope == "global:swarm"
+            || scope.starts_with("project:")
+            || scope.starts_with("manager_assignment:")
+    }
+
+    pub fn project_scope(project: &str) -> String {
+        format!("project:{project}")
+    }
+
+    /// Stable scope key for one project manager assignment.
+    pub fn manager_assignment_scope(project: &str) -> String {
+        format!("manager_assignment:{project}")
+    }
+}
+
+/// Project and manager-assignment scope names ride the registered project id
+/// when one is discovered, else the launch scope label, which defaults to the
+/// canonical workspace path. Names only need to be non-empty, bounded and
+/// free of control characters; the kind/name split is always the first colon.
+/// Project and manager-assignment scope names ride the registered project id
+/// when one is discovered, else the launch scope label, which defaults to the
+/// canonical workspace path. Names only need to be non-empty, bounded and
+/// free of control characters; the kind/name split is always the first colon.
+fn valid_project_scope_name(value: &str) -> bool {
+    if value.is_empty() || value.len() > 1024 {
+        return false;
+    }
+    !value.contains(char::is_control)
+}
+
+fn invalid_capacity_scope() -> Error {
+    Error::new(ErrorCode::Invalid, "invalid capacity scope")
+}
 pub use routing::{
-    AcceptedRouteBinding, CapacityScope, MAX_AUTOMATIC_PROVIDER_PROBES,
-    MAX_PROVIDER_RESET_HORIZON_MS, PROVIDER_LAUNCH_OVERRIDE_FIELDS, PROVIDER_MODEL_UNNAMED,
-    PROVIDER_PROBE_LAUNCH_ARG, PROVIDER_PROBE_PROMPT, ProviderHold, ProviderHoldSource,
-    ProviderHoldState, ProviderModelMismatch, ProviderRestriction, ProviderRestrictionKind,
-    RouteBinding, RouteQuotaStatus, RouteSkip, RouteSkipReason, RoutingDecision,
+    AcceptedRouteBinding, MAX_AUTOMATIC_PROVIDER_PROBES, MAX_PROVIDER_RESET_HORIZON_MS,
+    PROVIDER_LAUNCH_OVERRIDE_FIELDS, PROVIDER_MODEL_UNNAMED, PROVIDER_PROBE_LAUNCH_ARG,
+    PROVIDER_PROBE_PROMPT, ProviderHold, ProviderHoldSource, ProviderHoldState,
+    ProviderModelMismatch, ProviderRestriction, ProviderRestrictionKind, RouteBinding,
+    RouteQuotaStatus, RouteSkip, RouteSkipReason, RoutingDecision,
     UNATTRIBUTED_PROVIDER_HOLD_REASON, frozen_provider_scope, frozen_provider_scope_for,
     growth_switch_authority_matches, handoff_authority_refusal, is_unattributed_provider_hold,
     model_hold_scope, provider_profile_refusal_marker, provider_response_route_key,
