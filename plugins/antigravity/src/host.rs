@@ -1,10 +1,11 @@
 use eliot_core::ErrorCode;
 use std::{collections::BTreeMap, path::PathBuf};
 
-use eliot_core::{Error, Result};
+use eliot_core::{CommandScope, Error, Result, TaskAttemptStartParams, TaskNativeSession};
 use eliot_plugin::{
     AgentCommandParams, AgentCommandVerb, AgentSnapshotParams, AgentStartParams, AgentStopParams,
     InitializeParams, Peer, PeerClient, PluginManifest, RpcRequest,
+    peer::journal::{self, Binding, Journal},
     protocol::{ManifestFeatures, stream_sources},
     session::{
         decode, initialize_fields_valid, model_catalogue_profile, not_initialized,
@@ -13,7 +14,7 @@ use eliot_plugin::{
 };
 use serde_json::{Value, json};
 use tokio::{
-    sync::mpsc,
+    sync::{mpsc, watch},
     time::{Duration, Instant},
 };
 
@@ -21,14 +22,18 @@ use crate::{
     events::FAMILIES,
     hooks::HookServer,
     session::{DeferredSteer, Session, SteerStart, unknown_steer},
+    task,
 };
 
 pub(crate) const TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Default)]
 struct Plugin {
+    binding: Option<Binding>,
+    daemon: Option<watch::Receiver<Option<PeerClient>>>,
     initialized: Option<InitializeParams>,
     session: Option<Session>,
+    task: Option<task::TaskRuntime>,
     /// Set once the start reaches its pre-spawn latch; the daemon sends
     /// agent.start exactly once per plugin process and never replays it.
     start: Option<()>,
@@ -40,6 +45,7 @@ enum DispatchOutcome {
 }
 
 struct DeferredCompletion {
+    peer: PeerClient,
     request_id: Value,
     generation: i64,
     command_id: String,
@@ -48,17 +54,41 @@ struct DeferredCompletion {
 }
 
 pub(crate) async fn run() -> Result<()> {
-    let mut peer = Peer::stdio();
-    let client = peer.client();
-    let (tx, mut requests) = mpsc::channel(16);
+    let (tx, requests) = mpsc::channel(16);
     let reader = tokio::spawn(async move {
-        while let Some(request) = peer.next_request().await {
-            if tx.send(request).await.is_err() {
-                break;
-            }
-        }
+        Peer::stdio().forward_requests(tx).await;
     });
-    let mut plugin = Plugin::default();
+    let result = run_attached(None, requests, None).await;
+    reader.abort();
+    let _ = reader.await;
+    result
+}
+
+pub(crate) async fn run_attached_antigravity(
+    binding: Binding,
+    requests: mpsc::Receiver<(RpcRequest, PeerClient)>,
+    daemon: watch::Receiver<Option<PeerClient>>,
+) -> Result<()> {
+    run_attached(Some(binding), requests, Some(daemon)).await
+}
+
+async fn run_attached(
+    binding: Option<Binding>,
+    requests: mpsc::Receiver<(RpcRequest, PeerClient)>,
+    daemon: Option<watch::Receiver<Option<PeerClient>>>,
+) -> Result<()> {
+    let mut plugin = Plugin {
+        binding,
+        daemon,
+        ..Plugin::default()
+    };
+    run_loop(&mut plugin, requests).await
+}
+
+async fn run_loop(
+    plugin: &mut Plugin,
+    mut requests: mpsc::Receiver<(RpcRequest, PeerClient)>,
+) -> Result<()> {
     let (deferred_tx, mut deferred_rx) = mpsc::channel(16);
     let mut deferred_count = 0_usize;
     let mut shutdown_requested = false;
@@ -70,7 +100,7 @@ pub(crate) async fn run() -> Result<()> {
     while !shutdown_requested || deferred_count > 0 {
         enum Next {
             NativeExit,
-            Request(Option<RpcRequest>),
+            Request(Option<(RpcRequest, PeerClient)>),
             Deferred(Option<DeferredCompletion>),
         }
         let next = if let Some(request) = pending_request.take() {
@@ -81,6 +111,7 @@ pub(crate) async fn run() -> Result<()> {
                 () = async {
                     match plugin.session.as_mut() {
                         Some(session) => session.wait_for_native_exit().await,
+                        None if let Some(task) = plugin.task.as_mut() => task.session.wait_for_native_exit().await,
                         None => std::future::pending().await,
                     }
                 }, if !shutdown_requested => Next::NativeExit,
@@ -92,11 +123,13 @@ pub(crate) async fn run() -> Result<()> {
             Next::NativeExit => {
                 if let Some(session) = plugin.session.as_mut() {
                     native_retirement = session.retire_native_exit().await;
+                } else if let Some(task) = plugin.task.as_mut() {
+                    native_retirement = task.session.retire_native_exit().await;
                 }
                 native_endpoint_retired = true;
                 shutdown_requested = true;
             }
-            Next::Request(Some(request)) => {
+            Next::Request(Some((request, client))) => {
                 let stopping = request.method == "shutdown";
                 let dispatch = if request.method == "agent.snapshot" {
                     match eliot_plugin::preemptible_snapshot(
@@ -107,21 +140,25 @@ pub(crate) async fn run() -> Result<()> {
                     {
                         eliot_plugin::SnapshotDispatch::Ready(result) => result,
                         eliot_plugin::SnapshotDispatch::Preempted(next) => {
-                            let preempted = client
+                            let result = client
                                 .respond(
-                                    request.id.clone(),
+                                    request.id,
                                     Err(Error::new(
                                         ErrorCode::Busy,
-                                        "status snapshot was preempted by a host request",
+                                        "Antigravity snapshot was preempted by a host request",
                                     )),
                                     Instant::now() + TIMEOUT,
                                 )
                                 .await;
-                            if preempted.is_err() {
+                            if result.is_err() && !(plugin.binding.is_some() && client.is_retired())
+                            {
                                 transport_closed = true;
                                 break;
                             }
-                            let Some(next) = next else { break };
+                            let Some(next) = next else {
+                                transport_closed = true;
+                                break;
+                            };
                             pending_request = Some(next);
                             continue;
                         }
@@ -136,6 +173,9 @@ pub(crate) async fn run() -> Result<()> {
                             .await
                             .is_err()
                         {
+                            if plugin.binding.is_some() && client.is_retired() {
+                                continue;
+                            }
                             transport_closed = true;
                             break;
                         }
@@ -162,6 +202,7 @@ pub(crate) async fn run() -> Result<()> {
                             };
                             let _ = sender
                                 .send(DeferredCompletion {
+                                    peer: client.clone(),
                                     request_id,
                                     generation,
                                     command_id,
@@ -177,6 +218,9 @@ pub(crate) async fn run() -> Result<()> {
                             .await
                             .is_err()
                         {
+                            if plugin.binding.is_some() && client.is_retired() {
+                                continue;
+                            }
                             transport_closed = true;
                             break;
                         }
@@ -195,11 +239,15 @@ pub(crate) async fn run() -> Result<()> {
                     &completion.turn_id,
                     completion.outcome,
                 );
-                if client
+                if completion
+                    .peer
                     .respond(completion.request_id, outcome, Instant::now() + TIMEOUT)
                     .await
                     .is_err()
                 {
+                    if plugin.binding.is_some() && completion.peer.is_retired() {
+                        continue;
+                    }
                     transport_closed = true;
                     break;
                 }
@@ -213,8 +261,9 @@ pub(crate) async fn run() -> Result<()> {
     if !native_endpoint_retired && let Some(session) = &mut plugin.session {
         let _ = session.terminate(true).await;
     }
-    reader.abort();
-    let _ = reader.await;
+    if !native_endpoint_retired && let Some(task) = &mut plugin.task {
+        let _ = task.session.terminate(true).await;
+    }
     if native_endpoint_retired && !transport_closed {
         native_retirement
     } else if shutdown && !transport_closed {
@@ -252,6 +301,20 @@ impl Plugin {
                 .map(DispatchOutcome::Immediate),
             "agent.start" => self
                 .start(&request.params, peer)
+                .await
+                .map(DispatchOutcome::Immediate),
+            "task.start" => self
+                .task_start(&request.params, peer)
+                .await
+                .map(DispatchOutcome::Immediate),
+            "task.start_readback"
+            | "task.initial_send"
+            | "task.initial_readback"
+            | "task.revision_ready"
+            | "task.revision_changed"
+            | "task.revision_readback"
+            | "task.turn_control" => self
+                .task_dispatch(&request.method, &request.params)
                 .await
                 .map(DispatchOutcome::Immediate),
             "agent.command" => {
@@ -305,6 +368,25 @@ impl Plugin {
             "shutdown" => {
                 if let Some(session) = &mut self.session {
                     session.terminate(true).await?;
+                }
+                if let Some(task) = &mut self.task {
+                    let scope: CommandScope =
+                        decode(&request.params, "invalid Antigravity Task shutdown")?;
+                    if scope.task != task.scope.task
+                        || scope.r#gen != task.scope.r#gen
+                        || scope.attempt_id != task.scope.attempt_id
+                        || scope.rev != task.scope.rev
+                    {
+                        return Err(Error::new(
+                            ErrorCode::ScopeMismatch,
+                            "Antigravity Task shutdown names another Attempt",
+                        ));
+                    }
+                    let stop_result = task.session.task_stop(&scope.op_id).await;
+                    let settled_result = task.source.require_settled().await;
+                    task.session.terminate(true).await?;
+                    stop_result?;
+                    settled_result?;
                 }
                 Ok(DispatchOutcome::Immediate(json!({"state": "shutdown"})))
             }
@@ -482,6 +564,39 @@ impl Plugin {
                     "Antigravity skill staging requires the Agent-bound Eliot data root",
                 )
             })?;
+        let runtime_binding = if let Some(binding) = &self.binding {
+            let offered = Binding {
+                scope: eliot_core::ExecutionScope::AgentGeneration {
+                    agent_id: params.agent_id.clone(),
+                    generation: params.generation,
+                },
+                start_op_id: params.command_id.clone(),
+                start_rev: None,
+            };
+            if binding != &offered {
+                return Err(Error::new(
+                    ErrorCode::ScopeMismatch,
+                    "Antigravity Agent start differs from its Runtime binding",
+                ));
+            }
+            let journal = Journal::open(binding.path(&data_dir)?, binding.clone(), false)
+                .await?
+                .ok_or_else(|| {
+                    Error::new(
+                        ErrorCode::SourceIntegrity,
+                        "Antigravity Agent Runtime journal is missing",
+                    )
+                })?;
+            let daemon = self.daemon.clone().ok_or_else(|| {
+                Error::new(
+                    ErrorCode::TransportClosed,
+                    "Antigravity Runtime attachment monitor is missing",
+                )
+            })?;
+            Some((journal, daemon))
+        } else {
+            None
+        };
         let hook_config =
             crate::session::stage_hook_config(&instance_dir, &workspace_path, &helper, &data_dir)
                 .map_err(|error| error.with_code(ErrorCode::NativeNotDispatched))?;
@@ -508,6 +623,9 @@ impl Plugin {
                 let session = self.session.as_mut().ok_or_else(|| {
                     Error::new(ErrorCode::Internal, "Antigravity session disappeared")
                 })?;
+                if let Some((journal, daemon)) = runtime_binding {
+                    session.bind_agent_journal(journal, daemon).await;
+                }
                 let result = session.start(&plan, peer, &credential).await;
                 match result {
                     Err(error) if error.code == ErrorCode::NativeModelUnavailable => {
@@ -534,6 +652,201 @@ impl Plugin {
                 }
             }
             Err(error) => Err(error),
+        }
+    }
+
+    async fn task_start(&mut self, raw: &Value, peer: &PeerClient) -> Result<Value> {
+        let params: TaskAttemptStartParams = decode(raw, "invalid Antigravity Task start")?;
+        params.validate()?;
+        let binding = Binding::from(&params.scope);
+        if self.binding.as_ref() != Some(&binding) {
+            return Err(Error::new(
+                ErrorCode::ScopeMismatch,
+                "Antigravity Task start differs from its Runtime binding",
+            ));
+        }
+        let digest = journal::digest(raw)?;
+        if let Some(task) = &self.task {
+            if task.start_digest != digest {
+                return Err(Error::new(
+                    ErrorCode::IdConflict,
+                    "Antigravity Task start ID was reused with different input",
+                ));
+            }
+            return task.start_receipt().await;
+        }
+        if self.session.is_some() || self.start.is_some() {
+            return Err(Error::new(
+                ErrorCode::BadState,
+                "Antigravity plugin already received an Agent start",
+            ));
+        }
+        let initialized = self
+            .initialized
+            .as_ref()
+            .ok_or_else(|| not_initialized("Antigravity"))?;
+        let instance_dir = PathBuf::from(&initialized.instance_dir);
+        let data_dir = PathBuf::from(&params.task_data_root);
+        let workspace_path = PathBuf::from(&params.workspace);
+        if !data_dir.is_absolute()
+            || !data_dir.is_dir()
+            || !workspace_path.is_absolute()
+            || !workspace_path.is_dir()
+        {
+            return Err(Error::new(
+                ErrorCode::ScopeMismatch,
+                "Antigravity Task workspace or data root is unavailable",
+            ));
+        }
+        let hooks = HookServer::bind().await?;
+        let helper = crate::session::hook_helper_path()?;
+        let hook_config =
+            crate::session::stage_hook_config(&instance_dir, &workspace_path, &helper, &data_dir)
+                .map_err(|error| error.with_code(ErrorCode::NativeNotDispatched))?;
+        let mut agent_params = AgentStartParams::new(
+            params.scope.attempt_id.clone(),
+            params.scope.r#gen,
+            params.scope.op_id.clone(),
+        );
+        agent_params.deadlines = Some(params.deadlines);
+        agent_params.profile = Some(params.profile.clone());
+        agent_params.workspace = Some(params.workspace.clone());
+        agent_params.target_environment = Some(params.target_environment.clone());
+        agent_params.mcp_environment = Some(json!({"ELIOT_HOME": params.task_data_root}));
+        let plan = crate::profile::Plan::for_task(
+            &agent_params,
+            &initialized.credential,
+            hooks.token(),
+            hook_config.root(),
+            &params,
+        )?;
+        let mcp_config = crate::mcp::install(&plan, &instance_dir)
+            .map_err(|error| error.with_code(ErrorCode::NativeNotDispatched))?;
+        let daemon = self.daemon.clone().ok_or_else(|| {
+            Error::new(
+                ErrorCode::TransportClosed,
+                "Antigravity Task Runtime attachment monitor is missing",
+            )
+        })?;
+        let (source, publisher) = task::TaskSource::open(
+            params.scope.clone(),
+            &data_dir,
+            initialized.credential.clone(),
+            params.task_credential.clone(),
+            peer.clone(),
+            daemon,
+        )
+        .await?;
+        let session = match Session::spawn_task(
+            &params,
+            &agent_params,
+            &plan,
+            peer,
+            (hook_config, hooks),
+            mcp_config,
+            source.clone(),
+        )
+        .await
+        {
+            Ok(session) => session,
+            Err(error) => {
+                publisher.abort();
+                return Err(error);
+            }
+        };
+        self.start = Some(());
+        let task_runtime = task::TaskRuntime {
+            scope: params.scope.clone(),
+            native: None,
+            start_digest: digest,
+            source,
+            publisher,
+            initial_send: None,
+            revision: None,
+            session,
+            workspace: workspace_path,
+        };
+        self.task = Some(task_runtime);
+        let task = self.task.as_mut().expect("Task Runtime was installed");
+        let result = task
+            .session
+            .start(&plan, peer, &params.task_credential)
+            .await?;
+        let native_scope = result
+            .get("native_scope")
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorCode::NativeReadback,
+                    "Antigravity Task start did not prove its native scope",
+                )
+            })?
+            .to_owned();
+        let native_ref = result
+            .get("native_ref")
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorCode::NativeReadback,
+                    "Antigravity Task start did not prove its native session",
+                )
+            })?
+            .to_owned();
+        let native = TaskNativeSession {
+            native_scope,
+            native_ref,
+        };
+        native.validate()?;
+        task.native = Some(native);
+        task.start_receipt().await
+    }
+
+    async fn task_dispatch(&mut self, method: &str, raw: &Value) -> Result<Value> {
+        let Some(task) = self.task.as_mut() else {
+            return if method.ends_with("readback") {
+                Ok(Value::Null)
+            } else {
+                Err(Error::new(
+                    ErrorCode::BadState,
+                    "Antigravity Task has no retained native session",
+                ))
+            };
+        };
+        match method {
+            "task.start_readback" => {
+                let scope: CommandScope = decode(raw, "invalid Antigravity Task start readback")?;
+                task.readback(&scope)
+            }
+            "task.initial_send" => task.send(raw).await,
+            "task.initial_readback" => task.initial_readback(raw).await,
+            "task.revision_ready" => {
+                let scope: CommandScope =
+                    decode(raw, "invalid Antigravity Task revision readiness")?;
+                task.revision_ready(&scope).await
+            }
+            "task.revision_changed" => {
+                let mut request = raw.clone();
+                if let Some(fields) = request.as_object_mut() {
+                    fields.remove("task_credential");
+                }
+                task.revision(&request).await
+            }
+            "task.revision_readback" => {
+                let mut raw = raw.clone();
+                if let Some(fields) = raw.as_object_mut() {
+                    fields.remove("task_credential");
+                }
+                let request: eliot_core::TaskRevisionChangedParams =
+                    decode(&raw, "invalid Antigravity Task revision readback")?;
+                task.revision_readback(&request)
+            }
+            "task.turn_control" => task.control(raw).await,
+            _ => Err(Error::new(
+                ErrorCode::Unsupported,
+                "Antigravity Task operation is unsupported",
+            )),
         }
     }
 }

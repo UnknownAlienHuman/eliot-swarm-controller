@@ -42,6 +42,7 @@ use crate::{
         default_permission_option, parse_permission_request, permission_option_grants,
         prompt_turn_usage, session_usage_from_update,
     },
+    task::TaskSource,
 };
 
 mod checkpoints;
@@ -312,6 +313,8 @@ struct AcceptedHook {
 pub(crate) struct State {
     host: PeerClient,
     sink: CommitSink,
+    task_source: Option<TaskSource>,
+    task_association: Option<(String, String)>,
     credential: String,
     agent: String,
     generation: i64,
@@ -430,6 +433,8 @@ impl State {
         let (settlement, _) = watch::channel(None);
         Self {
             sink: CommitSink::new(host.clone(), credential.clone()),
+            task_source: None,
+            task_association: None,
             host,
             credential,
             agent,
@@ -482,6 +487,31 @@ impl State {
             checkpoint_root: None,
             checkpoint_resume: false,
         }
+    }
+
+    pub(crate) fn bind_task_source(&mut self, source: TaskSource) {
+        self.task_source = Some(source);
+    }
+
+    pub(crate) fn bind_agent_journal(
+        &mut self,
+        journal: eliot_plugin::peer::journal::Journal,
+        daemon: watch::Receiver<Option<PeerClient>>,
+    ) {
+        self.host = self.host.clone().following(daemon.clone());
+        self.sink
+            .bind_agent_journal(journal, daemon, self.policy.clone());
+    }
+
+    pub(crate) fn is_task(&self) -> bool {
+        self.task_source.is_some()
+    }
+
+    pub(crate) fn task_turn_for_command(&self, op_id: &str) -> Option<&str> {
+        self.task_association
+            .as_ref()
+            .filter(|(command, _)| command == op_id)
+            .map(|(_, turn)| turn.as_str())
     }
 
     pub fn subscribe_settlement(&self) -> watch::Receiver<Option<(String, bool)>> {
@@ -1326,6 +1356,13 @@ impl State {
             data["context_outcomes"] = json!(next_input_outcomes(&pending.context, command));
         }
         let result = self.commit("turn.started", &turn, "started", data).await;
+        if result.is_ok() && self.is_task() {
+            self.task_association = self
+                .pending
+                .as_ref()
+                .and_then(|pending| pending.command.clone())
+                .map(|command| (command, turn));
+        }
         if let Some(pending) = self.pending.as_mut() {
             pending.associated = result.is_ok();
             if let Some(reply) = pending.reply.take() {
@@ -1389,6 +1426,24 @@ impl State {
                     native_id,
                     Some(&ask),
                     "Antigravity permission tool correlation is invalid",
+                )
+                .await;
+        }
+        if self.is_task() {
+            // ACP permission prompts have no Task-scoped approval response path.
+            // A refusal settles the native ask without granting tool access.
+            self.associate().await?;
+            self.commit(
+                "turn.notice",
+                &turn_id,
+                &format!("permission-{}", ask.tool_call_id),
+                json!({"turn_id": turn_id, "code": "permission_unavailable", "message": "Antigravity Task could not request interactive approval"}),
+            ).await?;
+            return client
+                .respond_permission(
+                    native_id,
+                    fallback_permission_outcome(&ask),
+                    Instant::now() + EVENT_DEADLINE,
                 )
                 .await;
         }
@@ -1628,10 +1683,7 @@ impl State {
         ask: Option<&PermissionAsk>,
         reason: &str,
     ) -> Result<()> {
-        let mut source = self.source();
-        let _ = source
-            .record_gap_until(reason, Instant::now() + EVENT_DEADLINE)
-            .await;
+        let _ = self.record_coverage_gap(reason, FAMILIES).await;
         let outcome = ask.map(fallback_permission_outcome);
         client
             .respond_permission(
@@ -1650,10 +1702,7 @@ impl State {
         native_id: Value,
         reason: &str,
     ) -> Result<()> {
-        let mut source = self.source();
-        let _ = source
-            .record_gap_until(reason, Instant::now() + EVENT_DEADLINE)
-            .await;
+        let _ = self.record_coverage_gap(reason, FAMILIES).await;
         client
             .respond_permission(
                 native_id,
@@ -2357,6 +2406,9 @@ impl State {
         }
         self.session_usage = Some(usage.clone());
         self.session_usage_turn = turn.clone();
+        if self.is_task() {
+            return;
+        }
         if self
             .pending
             .as_ref()
@@ -2432,7 +2484,11 @@ impl State {
             data["command_id"] = json!(command);
         }
         self.policy.redact_values(&mut data);
-        self.source().commit_message(native_id, data).await?;
+        if let Some(source) = &self.task_source {
+            source.retain("message.completed", native_id, data).await?;
+        } else {
+            self.source().commit_message(native_id, data).await?;
+        }
         Ok(())
     }
 
@@ -2921,6 +2977,9 @@ impl State {
             ));
         }
         let id = event_id(&self.conversation, turn, item, kind, "agy", "Antigravity")?;
+        if let Some(source) = &self.task_source {
+            return source.retain(kind, id, data).await;
+        }
         self.source().commit_event(kind, id, data).await
     }
 
@@ -2992,10 +3051,14 @@ impl State {
             self.record_settlement(turn, false);
         }
         if report_gap && !self.gap_reported && !self.writes_blocked {
-            let mut source = self.source();
-            let _ = source.record_gap(reason).await;
+            if self.is_task() {
+                let _ = self.record_coverage_gap(reason, FAMILIES).await;
+            } else {
+                let _ = self.source().record_gap(reason).await;
+            }
         }
-        if report_gap && !std::mem::replace(&mut self.stream_loss_reported, true) {
+        if report_gap && !self.is_task() && !std::mem::replace(&mut self.stream_loss_reported, true)
+        {
             let update = SourceHealthUpdate::new(&self.agent, self.generation, "stream", "stale");
             if let Ok(mut request) = serde_json::to_value(update) {
                 request["credential"] = json!(self.credential);
@@ -3015,6 +3078,15 @@ impl State {
     }
 
     async fn record_coverage_gap(&mut self, reason: &str, families: &[&str]) -> Result<()> {
+        if self.is_task() {
+            self.gap_reported = true;
+            let item = format!("gap-{}", Ulid::generate());
+            let turn = self.active_turn().map(str::to_owned);
+            return self.commit(
+                "turn.notice", turn.as_deref().unwrap_or("session"), &item,
+                json!({"code": "native_source_gap", "turn_id": turn, "reason": reason, "families": families}),
+            ).await;
+        }
         self.source().record_coverage_gap(reason, families).await
     }
 
@@ -3247,6 +3319,10 @@ async fn handle_hook_callback(
                 .observe_stop(&input, origin, client)
                 .await?;
         }
+        return Ok(());
+    }
+    if state.lock().await.is_task() {
+        let _ = callback.respond(HookOutput::empty()).await;
         return Ok(());
     }
     let opened = if origin_is_live && input.starts_execution() {

@@ -4,12 +4,19 @@
 
 use eliot_core as core;
 use eliot_core::ErrorCode;
+use eliot_core::api::{RouteExecutableIdentity, TaskRouteCapability};
 use eliot_plugin::install::{
     InstallDiscovery, InstallIdentity, InstallStrategy, find_on_path, is_script_wrapper,
     local_roots,
 };
-use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::{
+    future::Future,
+    path::{Path, PathBuf},
+    pin::Pin,
+    process::Stdio,
+    time::{Duration, Instant},
+};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 /// Required CLI file stem: only `agy` implements the native ACP/model CLI.
 pub const CLI_STEM: &str = "agy";
@@ -17,6 +24,175 @@ pub const CLI_STEM: &str = "agy";
 /// Local-roots-relative IDE subpath, named for guidance only when no CLI is
 /// found. The IDE is never returned, executed or version-probed.
 pub const IDE_HINT_SUBPATH: &[&str] = &["Programs", "Antigravity", "Antigravity.exe"];
+
+const ACP_PROBE_OUTPUT_LIMIT: usize = 64 * 1024;
+const ACP_PROBE_ENVIRONMENT: &[&str] = &[
+    "HOME",
+    "LOCALAPPDATA",
+    "APPDATA",
+    "PATH",
+    "SystemRoot",
+    "TEMP",
+    "TMP",
+    "USERPROFILE",
+    "WINDIR",
+];
+
+/// Negotiate the pinned Antigravity CLI's Task capabilities without creating
+/// or loading a session. The probe never reads native credential stores.
+pub fn task_route_capability_probe(
+    executable: RouteExecutableIdentity,
+    deadline: Instant,
+) -> Pin<Box<dyn Future<Output = core::Result<Vec<TaskRouteCapability>>> + Send>> {
+    Box::pin(async move { probe_task_route_capabilities(executable, deadline).await })
+}
+
+#[expect(
+    clippy::disallowed_types,
+    reason = "This bounded probe owns the selected Antigravity ACP child."
+)]
+async fn probe_task_route_capabilities(
+    executable: RouteExecutableIdentity,
+    deadline: Instant,
+) -> core::Result<Vec<TaskRouteCapability>> {
+    if Instant::now() >= deadline || !route_executable_matches(&executable) {
+        return Err(task_route_probe_error());
+    }
+
+    let request = serde_json::to_vec(&serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": 1,
+            "clientCapabilities": {
+                "fs": {"readTextFile": false, "writeTextFile": false},
+                "terminal": false,
+                "auth": {"terminal": false}
+            },
+            "clientInfo": {"name": "eliot-route-doctor", "version": env!("CARGO_PKG_VERSION")}
+        }
+    }))
+    .map_err(|_| task_route_probe_error())?;
+
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "This statement starts the owned Antigravity capability probe."
+    )]
+    let mut command = tokio::process::Command::new(&executable.path);
+    command
+        .arg("acp")
+        .current_dir(std::env::temp_dir())
+        .env_clear()
+        .envs(
+            ACP_PROBE_ENVIRONMENT
+                .iter()
+                .filter_map(|name| std::env::var_os(name).map(|value| (*name, value))),
+        )
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    let mut child = command.spawn().map_err(|_| task_route_probe_error())?;
+    let stdin = child.stdin.take().ok_or_else(task_route_probe_error)?;
+    let stdout = child.stdout.take().ok_or_else(task_route_probe_error)?;
+    let stderr = child.stderr.take().ok_or_else(task_route_probe_error)?;
+    let mut request = request;
+    request.push(b'\n');
+
+    let exchange = async {
+        let write = async move {
+            let mut stdin = stdin;
+            stdin.write_all(&request).await
+        };
+        let read_stdout = async move {
+            let mut limited = stdout.take((ACP_PROBE_OUTPUT_LIMIT + 1) as u64);
+            let mut bytes = Vec::new();
+            limited.read_to_end(&mut bytes).await.map(|_| bytes)
+        };
+        let read_stderr = async move {
+            let mut limited = stderr.take((ACP_PROBE_OUTPUT_LIMIT + 1) as u64);
+            let mut bytes = Vec::new();
+            limited.read_to_end(&mut bytes).await.map(|_| bytes)
+        };
+        tokio::join!(write, read_stdout, read_stderr, child.wait())
+    };
+    let (write_result, stdout_result, stderr_result, status) =
+        match tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), exchange).await {
+            Ok(result) => result,
+            Err(_) => {
+                kill_and_reap_probe(&mut child).await;
+                return Err(task_route_probe_error());
+            }
+        };
+    let stdout = stdout_result.map_err(|_| task_route_probe_error())?;
+    let _stderr = stderr_result.map_err(|_| task_route_probe_error())?;
+    if write_result.is_err()
+        || stdout.len() > ACP_PROBE_OUTPUT_LIMIT
+        || _stderr.len() > ACP_PROBE_OUTPUT_LIMIT
+        || !status.map_err(|_| task_route_probe_error())?.success()
+        || !route_executable_matches(&executable)
+    {
+        return Err(task_route_probe_error());
+    }
+
+    let initialize = stdout
+        .split(|byte| *byte == b'\n')
+        .filter_map(|line| serde_json::from_slice::<serde_json::Value>(line).ok())
+        .find(|frame| frame.get("id") == Some(&serde_json::json!(1)))
+        .and_then(|frame| frame.get("result").cloned())
+        .and_then(|result| serde_json::from_value::<crate::native::InitializeResult>(result).ok())
+        .ok_or_else(task_route_probe_error)?;
+    if initialize.protocol_version != 1 {
+        return Err(task_route_probe_error());
+    }
+
+    let mut capabilities = vec![
+        TaskRouteCapability::StartWithExplicitEnvironment,
+        TaskRouteCapability::StructuredTurnCompletion,
+        TaskRouteCapability::Stop,
+    ];
+    if initialize.supports_load() {
+        capabilities.extend([
+            TaskRouteCapability::ReadSessionById,
+            TaskRouteCapability::ResumeSessionById,
+        ]);
+    }
+    Ok(capabilities)
+}
+
+#[expect(
+    clippy::disallowed_types,
+    reason = "This helper kills and reaps the owned Antigravity capability probe."
+)]
+async fn kill_and_reap_probe(child: &mut tokio::process::Child) {
+    let _ = child.start_kill();
+    let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+}
+
+fn route_executable_matches(executable: &RouteExecutableIdentity) -> bool {
+    let path = Path::new(&executable.path);
+    let Ok(metadata) = path.metadata() else {
+        return false;
+    };
+    let Ok(modified) = metadata.modified() else {
+        return false;
+    };
+    let Ok(modified) = modified.duration_since(std::time::UNIX_EPOCH) else {
+        return false;
+    };
+    path.is_absolute()
+        && metadata.is_file()
+        && metadata.len() == executable.size
+        && (modified.as_secs(), modified.subsec_nanos()) == executable.modified
+}
+
+fn task_route_probe_error() -> core::Error {
+    core::Error::new(
+        ErrorCode::NativeReadback,
+        "Antigravity ACP task capability negotiation could not be verified",
+    )
+}
 
 /// The Antigravity install declaration read by shared install code.
 pub fn discovery() -> InstallDiscovery {

@@ -5,7 +5,7 @@ use std::{
 };
 
 use crate::ANTIGRAVITY_MODES;
-use eliot_core::{Error, Result, SecretPolicy};
+use eliot_core::{Error, Result, SecretPolicy, TaskAttemptStartParams};
 use eliot_plugin::{
     AgentStartParams,
     native_cli::{WORKER_SWARM_MCP_SERVER_NAME, require_agent_mcp_root, worker_swarm_mcp_args},
@@ -60,6 +60,7 @@ pub(crate) struct SwarmMcp {
     command: PathBuf,
     data_dir: PathBuf,
     environment: Vec<(OsString, OsString)>,
+    task_attempt: bool,
 }
 
 impl SwarmMcp {
@@ -92,6 +93,39 @@ impl SwarmMcp {
             command,
             data_dir,
             environment: environment.to_vec(),
+            task_attempt: false,
+        })
+    }
+
+    fn for_task(params: &TaskAttemptStartParams) -> Result<Self> {
+        let data_dir = PathBuf::from(&params.task_data_root);
+        if !data_dir.is_absolute() || !data_dir.is_dir() {
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "Antigravity Task MCP requires the Attempt data root",
+            ));
+        }
+        let command = std::env::current_exe().map_err(|_| {
+            Error::new(
+                ErrorCode::PlatformIo,
+                "could not locate Eliot for Antigravity Task MCP",
+            )
+        })?;
+        Ok(Self {
+            name: WORKER_SWARM_MCP_SERVER_NAME.to_owned(),
+            command,
+            data_dir,
+            environment: [
+                ("ELIOT_TASK_CREDENTIAL", params.task_credential.as_str()),
+                ("ELIOT_TASK_DATA_SCOPE", params.task_data_scope.as_str()),
+                ("ELIOT_TASK_ID", params.scope.task.as_str()),
+                ("ELIOT_TASK_ATTEMPT_ID", params.scope.attempt_id.as_str()),
+                ("ELIOT_TASK_OP_ID", params.scope.op_id.as_str()),
+            ]
+            .into_iter()
+            .map(|(name, value)| (name.into(), value.into()))
+            .collect(),
+            task_attempt: true,
         })
     }
 
@@ -109,10 +143,14 @@ impl SwarmMcp {
                 "Antigravity MCP data-root path is not UTF-8",
             )
         })?;
+        let mut args = worker_swarm_mcp_args(data_dir);
+        if self.task_attempt {
+            args[3] = "--require-attempt".to_owned();
+        }
         Ok(json!({
             "name": self.name,
             "command": command,
-            "args": worker_swarm_mcp_args(data_dir),
+            "args": args,
             "env": self.environment.iter().map(|(name, value)| json!({
                 "name": name.to_string_lossy(),
                 "value": value.to_string_lossy(),
@@ -171,13 +209,42 @@ impl Plan {
         hook_token: &str,
         hook_discovery_dir: &Path,
     ) -> Result<Self> {
+        Self::build(params, credential, hook_token, hook_discovery_dir, None)
+    }
+
+    pub fn for_task(
+        params: &AgentStartParams,
+        credential: &str,
+        hook_token: &str,
+        hook_discovery_dir: &Path,
+        task: &TaskAttemptStartParams,
+    ) -> Result<Self> {
+        task.validate()?;
+        Self::build(
+            params,
+            credential,
+            hook_token,
+            hook_discovery_dir,
+            Some(task),
+        )
+    }
+
+    fn build(
+        params: &AgentStartParams,
+        credential: &str,
+        hook_token: &str,
+        hook_discovery_dir: &Path,
+        task: Option<&TaskAttemptStartParams>,
+    ) -> Result<Self> {
         if params.initial.is_some() {
             return Err(Error::new(
                 ErrorCode::Unsupported,
                 "Antigravity starts before input; submit a separate send",
             ));
         }
-        validate_source_plan("Antigravity", FAMILIES, params.source_plan.as_ref())?;
+        if task.is_none() {
+            validate_source_plan("Antigravity", FAMILIES, params.source_plan.as_ref())?;
+        }
         let profile = params
             .profile
             .as_ref()
@@ -257,24 +324,29 @@ impl Plan {
             prepend_system32_to_path(&mut environment.variables)?;
             environment
         };
-        let mcp_environment = eliot_plugin::session::agent_mcp_environment(
-            params.mcp_environment.as_ref(),
-            params.target_environment.as_ref(),
-            params.pass_agent_identity_to_shell,
-            &params.agent_id,
-            params.generation,
-            "Antigravity",
-        )?;
-        let swarm_mcp = SwarmMcp::require(
-            &mcp_environment.variables,
-            &params.agent_id,
-            params.generation,
-        )?;
         let mut secrets = environment.secrets;
-        secrets.extend(mcp_environment.secrets.iter().cloned());
+        let swarm_mcp = if let Some(task) = task {
+            secrets.push(task.task_credential.clone());
+            SwarmMcp::for_task(task)?
+        } else {
+            let mcp_environment = eliot_plugin::session::agent_mcp_environment(
+                params.mcp_environment.as_ref(),
+                params.target_environment.as_ref(),
+                params.pass_agent_identity_to_shell,
+                &params.agent_id,
+                params.generation,
+                "Antigravity",
+            )?;
+            secrets.extend(mcp_environment.secrets.iter().cloned());
+            SwarmMcp::require(
+                &mcp_environment.variables,
+                &params.agent_id,
+                params.generation,
+            )?
+        };
         secrets.push(credential.to_owned());
         secrets.push(hook_token.to_owned());
-        let resume = params
+        let agent_resume = params
             .resume_from
             .as_ref()
             .map(|resume| {
@@ -287,6 +359,14 @@ impl Plan {
                 )
             })
             .transpose()?;
+        let resume = task
+            .and_then(|task| task.native_session.as_ref())
+            .map(|retained| (retained.native_scope.as_str(), retained.native_ref.as_str()))
+            .or_else(|| {
+                agent_resume
+                    .as_ref()
+                    .map(|retained| (retained.native_scope.as_str(), retained.native_ref.as_str()))
+            });
         let mut scope = config_scope(&environment.variables)?;
         let mcp_root = if mcp_policy == eliot_core::McpPolicy::Minimal {
             if !params
@@ -305,13 +385,21 @@ impl Plan {
                     "Antigravity config parent is unavailable",
                 )
             })?;
-            Some(isolated_gemini_root(
-                parent,
-                &params.agent_id,
-                params.generation,
-                &scope,
-                resume.as_ref().map(|subject| subject.native_scope.as_str()),
-            )?)
+            let root = if task.is_some() {
+                // A replacement Task Runtime retains the Attempt and its
+                // generation. The namespace comparison below also binds the
+                // resumed session to this exact derived private location.
+                parent.join(format!("{}-g{}-agy", params.agent_id, params.generation))
+            } else {
+                isolated_gemini_root(
+                    parent,
+                    &params.agent_id,
+                    params.generation,
+                    &scope,
+                    resume.map(|(native_scope, _)| native_scope),
+                )?
+            };
+            Some(root)
         } else {
             None
         };
@@ -329,16 +417,13 @@ impl Plan {
                 }
             ));
         }
-        if resume
-            .as_ref()
-            .is_some_and(|subject| subject.native_scope != scope)
-        {
+        if resume.is_some_and(|(native_scope, _)| native_scope != scope) {
             return Err(Error::new(
                 ErrorCode::ProfileError,
                 "Antigravity resume scope differs from the selected config namespace",
             ));
         }
-        let resume = resume.map(|subject| subject.native_ref);
+        let resume = resume.map(|(_, native_ref)| native_ref.to_owned());
         if !hook_discovery_dir.is_absolute() || !hook_discovery_dir.is_dir() {
             return Err(Error::new(
                 ErrorCode::Invalid,
@@ -431,14 +516,6 @@ impl Plan {
             return Err(Error::new(
                 ErrorCode::Unknown,
                 "Antigravity ACP session did not prove the requested conversation",
-            ));
-        }
-        if self.resume.is_some()
-            && init.agent_capabilities.get("loadSession") != Some(&Value::Bool(true))
-        {
-            return Err(Error::new(
-                ErrorCode::Unknown,
-                "Antigravity ACP agent does not advertise session load",
             ));
         }
         let options = session.config_options.as_ref().ok_or_else(|| {

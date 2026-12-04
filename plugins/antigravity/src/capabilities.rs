@@ -5,7 +5,9 @@ use eliot_core::api::harness::{
     NativeRoute, ProfileCapabilities, ProfileFieldDeclaration,
 };
 use eliot_core::api::native_profile::NativeSubagentsPolicy;
-use eliot_core::api::{ConfigureSessionMode, HarnessCapabilities, OwnerRulesDeliveryMethod};
+use eliot_core::api::{
+    ConfigureSessionMode, HarnessCapabilities, OwnerRulesDeliveryMethod, TaskRouteCapability,
+};
 use eliot_core::{CommandVerb, InjectPoint, McpPolicy};
 use eliot_plugin::capabilities::adhoc_launch;
 use serde_json::Value;
@@ -16,6 +18,10 @@ pub(crate) const STEER_TURN_REFUSAL: &str =
 
 pub fn declaration() -> HarnessCapabilities {
     HarnessCapabilities {
+        task_route_minimum: Some([1, 5, 23]),
+        task_route_capabilities: &TaskRouteCapability::REQUIRED,
+        task_route_capability_probe: Some(crate::install::task_route_capability_probe),
+        detached_runtime: true,
         legacy_pre_write_refusals: &[
             LegacyPreWriteRefusal::StaleTurn(CommandVerb::Interrupt, CANCEL_TURN_REFUSAL),
             LegacyPreWriteRefusal::StaleTurn(CommandVerb::Steer, STEER_TURN_REFUSAL),

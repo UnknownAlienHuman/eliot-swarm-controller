@@ -1,3 +1,4 @@
+pub mod acp;
 mod bounded_file;
 pub mod capabilities;
 pub mod debug;

@@ -6,12 +6,14 @@
 
 **Вход/выход.** Общие команды [README.md](README.md); внешний профиль использует agy acp. Runtime kind = local.
 
-**Статус проверки.** Документация hooks/замены Gemini CLI сверена 2026-12-01; Antigravity CLI не запускался.
+**Статус проверки.** Windows, 04.12.2026, Antigravity CLI `1.5.23`. Нативная ACP-проба согласовала v1 и `loadSession`, открыла сессию с `gemini-4-neon` и загрузила тот же ID в новом процессе после закрытия. Эта проба проверяет протокол запуска и загрузки. Квалификация Scoped Runtime требует отдельного прогона на приватном стенде.
 
 ## Контракт API
 
 - describe включает ACP operations, resume, hooks и interrupt только после проверки их наличия в закреплённой версии.
 - start создаёт локальную ACP session; send передаёт Envelope; cancel прерывает prompt через ACP cancel. Итог cancelled подтверждает прерывание хода; mode=stop дополнительно завершает принадлежащие runtime процессы и дочитывает stream по общему контракту. ACP transport находится в eliot-plugin, зависимости на соседний vendor plugin нет.
+- `task.start` закрепляет `ExecutionScope` и исходный ID запуска. Первый prompt передаётся отдельным запросом после записи native ID. Runtime сохраняет коррелированные события под исходной командой и передаёт их после повторного подключения демона. При потере ответа без подтверждения ход остаётся неопределённым до сверки, без повторной отправки.
+- ACP `session/new` и `session/load` получают Swarm MCP для исходного AgentGeneration или TaskAttempt. Agent approvals сохраняют прежний путь. Для Task интерактивная ACP permission без Task-утверждения получает явный отказ. Поддержку списка подключённых MCP-серверов ACP этого выпуска не объявляет.
 - Stop hook переводит нативное решение continue в общий ответ «block»; иное решение разрешает завершение хода. Сообщение и счёт блокировок формирует [hooks.md](../hooks.md).
 - Документация не описывает onFailure для hooks. До проверки конкретной версии адаптер не рассчитывает на fail-closed реакцию; все обязательные запреты выполняются действиями демона и интегратора.
 - Ошибка квоты, представленная лишь текстом «Individual quota reached», завершает нативный ход как Failure. В данных `turn.completed` записывается `provider_hint = {kind: "quota_exhausted", retry_after_ms?, source: "text_warning"}`. Задержка берётся из нативного `reset_delay_ms`; при её отсутствии поле опускается. Hint предназначен для диагностики в событии/журнале: роутер его не читает, ProviderRestriction и квотный Hold из него не создаются. Существующая обычная ошибка хода остаётся видна владельцу; её нельзя маркировать как требующее Hold провайдерское уведомление. Структурированный ответ с HTTP/RPC code и retry_after идёт в общую классификацию routing. При подключении этого пути на этапе 12 убрать временный `clear_retired_text_quota_holds` и его startup/maintenance callers, чтобы новые структурные Hold не попадали под очистку старых текстовых предупреждений.
@@ -28,7 +30,7 @@
 
 - Google объявил, что Antigravity CLI заменяет Gemini CLI для подписок Google AI Pro и Ultra с 2026-06-18; Enterprise Code Assist сохраняет Gemini CLI. Источник: https://developers.googleblog.com/an-important-update-transitioning-gemini-cli-to-antigravity-cli/, проверено 2026-12-01.
 - Документация Antigravity hooks указывает default timeout 30 секунд и Stop decision: continue возвращает агента в цикл, иные значения разрешают остановку; onFailure не найдено. Источник: https://antigravity.google/docs/hooks?tab=cli, сверено 2026-12-01. Версия CLI и фактический запуск не проверялись.
-- Antigravity CLI не запускался в доступной проверке; параметры ACP, resume, hook failure и quota mapping остаются незакрытыми до этапа 12.
+- ACP v1 требует `loadSession` до `session/load`. `session/cancel` отправляет уведомление, а исходный ответ `session/prompt` подтверждает прерывание через `stopReason`. [Session Setup](https://agentclientprotocol.com/protocol/v1/session-setup), [Prompt Turn](https://agentclientprotocol.com/protocol/v1/prompt-turn), сверено 04.12.2026.
 
 ## Приёмка
 
