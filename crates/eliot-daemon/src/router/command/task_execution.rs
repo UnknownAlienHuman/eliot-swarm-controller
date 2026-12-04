@@ -1,8 +1,8 @@
 //! Reconciles Task wakes against Store and dispatches committed Attempt intents.
 
 use crate::common::now_ms;
-use crate::router::Router;
 use crate::router::plugin_host::{TaskAttemptRuntime, TaskRuntimeState};
+use crate::router::{Principal, Router};
 use eliot_core::api::{
     ProjectRegistrationView, RouteDefinition, RouteQualificationBinding, RouteQualificationStatus,
     RouteQualifyRequest, TaskAdoptRequest, TaskManagerStartRequest, TaskManagerStartResponse,
@@ -2161,17 +2161,23 @@ impl Router {
 
     pub(in crate::router) async fn admit_task_manager(
         &self,
-        principal: &str,
+        principal: &Principal,
         request: &TaskManagerStartRequest,
     ) -> Result<TaskManagerStartResponse> {
         request.validate()?;
         let (task, needs_owner) = {
-            let store = self.inner.store.lock().await;
+            let mut store = self.inner.store.lock().await;
             store.ensure_task_control_durable()?;
-            if let Some(receipt) = store.task_manager_start_receipt(principal, request)? {
-                return Ok(receipt);
+            let ready = crate::router::auth::store_as(&mut store, principal, |store, name| {
+                match store.task_manager_start_receipt(name, request)? {
+                    Some(receipt) => Ok(Err(receipt)),
+                    None => Ok(Ok(store.ready_task_manager(&request.task_id, Some(name))?)),
+                }
+            })?;
+            match ready {
+                Ok(ready) => ready,
+                Err(receipt) => return Ok(receipt),
             }
-            store.ready_task_manager(&request.task_id, Some(principal))?
         }
         .ok_or_else(|| {
             Error::new(
@@ -2191,7 +2197,7 @@ impl Router {
 
     async fn submit_task_manager(
         &self,
-        principal: Option<&str>,
+        principal: Option<&Principal>,
         request: &TaskManagerStartRequest,
         task: &TaskClaimCandidate,
         needs_owner: bool,
@@ -2201,7 +2207,14 @@ impl Router {
             .await?;
         let mut store = self.inner.store.lock().await;
         store.ensure_task_control_durable()?;
-        let change = store.admit_task_manager(principal, request, &input, now_ms())?;
+        let change = match principal {
+            Some(principal) => {
+                crate::router::auth::store_as(&mut store, principal, |store, name| {
+                    store.admit_task_manager(Some(name), request, &input, now_ms())
+                })?
+            }
+            None => store.admit_task_manager(None, request, &input, now_ms())?,
+        };
         self.publish_locked(&change.events);
         Ok(change.value)
     }

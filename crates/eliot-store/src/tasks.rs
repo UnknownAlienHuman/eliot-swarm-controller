@@ -393,6 +393,7 @@ pub(super) struct TaskAdmission<'a> {
     payload: Value,
     digest: Vec<u8>,
     trigger: Option<crate::TriggerAdmission<'a>>,
+    remote: Option<RemoteFence>,
 }
 
 pub(super) struct TaskAdmissionOutcome<T> {
@@ -427,6 +428,7 @@ impl<'a> TaskAdmission<'a> {
             payload,
             digest,
             trigger: None,
+            remote: None,
         })
     }
 
@@ -474,6 +476,7 @@ impl<'a> TaskAdmission<'a> {
             payload,
             digest,
             trigger,
+            remote,
         } = self;
         if let Some(value) = replay(tx, id, principal, method, &digest)? {
             return Ok(Change {
@@ -499,7 +502,17 @@ impl<'a> TaskAdmission<'a> {
                 "Task definition contains a credential",
             ));
         }
-        let mut control = task_control_context(tx, principal, method, &payload)?;
+        RemoteFence::refuse_unfenced(principal)?;
+        let remote = remote
+            .map(|fence| {
+                let project = fence.admit_tx(tx, method, RemoteScope::Task(&payload))?;
+                Ok::<_, Error>((fence, project))
+            })
+            .transpose()?;
+        let mut control = match remote {
+            Some(_) => None,
+            None => task_control_context(tx, principal, method, &payload)?,
+        };
         let TaskAdmissionOutcome {
             response: value,
             task_id,
@@ -532,6 +545,11 @@ impl<'a> TaskAdmission<'a> {
             record_task_queue_ticket_tx(tx, &task_id, event.seq)?;
         }
         events.push(event);
+        if let Some((fence, project)) = remote {
+            let outcome =
+                json!({"task_id": &task_id, "event": event_kind, "status": receipt.get("status")});
+            events.push(fence.audit_tx(tx, now, id, method, &project, outcome)?);
+        }
         record_task_control_tx(
             tx, control, principal, method, &digest, payload, secrets, &value, &events, now,
         )?;
@@ -617,6 +635,178 @@ pub(super) fn create_folder_task_tx(
 pub(super) type RemoteAccessGrantLoader =
     dyn Fn(&core::RemoteIdentity) -> Result<core::RemoteAccessGrant> + Send + Sync;
 
+/// One remote manager mutation: the verified Access identity and the Grant
+/// revision the daemon authorized. A remote manager acts with delegated Owner
+/// authority narrowed by its Grant: the admitting transaction rechecks the
+/// current Grant, resolves every Project the request touches and commits a
+/// redacted `remote.mutation` Event with the outcome.
+#[derive(Clone)]
+pub(super) struct RemoteFence {
+    identity: core::RemoteIdentity,
+    expires_at: u64,
+    grant_revision: u64,
+    load: std::sync::Arc<RemoteAccessGrantLoader>,
+}
+
+/// The Projects one remote mutation touches; all must be in the Grant.
+pub(super) enum RemoteScope<'a> {
+    /// Task id, definition Project and dependencies named in the payload.
+    Task(&'a Value),
+    /// Mail recipients by their registered Agent Project.
+    Agents(&'a [String]),
+}
+
+impl RemoteFence {
+    /// A remote principal acts only through [`Store::as_remote_manager`].
+    pub(super) fn refuse_unfenced(principal: &str) -> Result<()> {
+        if principal.starts_with(core::REMOTE_ACCESS_PRINCIPAL_PREFIX) {
+            return Err(Error::new(
+                ErrorCode::NotAllowed,
+                "remote mutation requires its Access Grant",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Admit mail whose recipients must all belong to granted Projects.
+    pub(super) fn admit_recipients_tx(
+        &self,
+        tx: &Transaction<'_>,
+        method: &str,
+        agents: &[String],
+    ) -> Result<String> {
+        self.admit_tx(tx, method, RemoteScope::Agents(agents))
+    }
+
+    /// Recheck the current Grant inside the admitting transaction and return
+    /// the primary Project for the audit Event.
+    pub(super) fn admit_tx(
+        &self,
+        tx: &Transaction<'_>,
+        method: &str,
+        scope: RemoteScope<'_>,
+    ) -> Result<String> {
+        let grant = (self.load)(&self.identity)?;
+        let admitted_at: i64 = db!(tx.query_row(
+            "SELECT CAST(unixepoch('subsec') * 1000 AS INTEGER)",
+            [],
+            |row| row.get(0),
+        ));
+        if !grant.matches_identity(&self.identity)
+            || grant.revision != self.grant_revision
+            || self.expires_at.saturating_mul(1_000) <= admitted_at.max(0) as u64
+            || !grant.allows(method, admitted_at)
+        {
+            return Err(Error::new(
+                ErrorCode::NotAllowed,
+                "remote access grant does not authorize this mutation",
+            ));
+        }
+        let mut projects = Vec::new();
+        match scope {
+            RemoteScope::Task(payload) => {
+                if let Some(task) = payload.get("task_id").and_then(Value::as_str) {
+                    projects.push(remote_task_project_tx(tx, task)?);
+                }
+                let definition = &payload["definition"];
+                if let Some(project) = definition.get("project_id").and_then(Value::as_str) {
+                    require_registered_task_project(tx, project)?;
+                    projects.push(project.to_owned());
+                }
+                for task in definition["depends"].as_array().into_iter().flatten() {
+                    projects.push(remote_task_project_tx(
+                        tx,
+                        task.as_str().unwrap_or_default(),
+                    )?);
+                }
+                if definition["review"] == Value::Bool(false)
+                    && accepted_task_workflow(tx)?.1.review.enabled
+                {
+                    return Err(Error::new(
+                        ErrorCode::NotAllowed,
+                        "A remote manager must preserve the workflow review requirement",
+                    ));
+                }
+            }
+            RemoteScope::Agents(agents) => {
+                for agent in agents {
+                    let project: Option<String> = db!(tx
+                        .query_row(
+                            "SELECT project FROM agents WHERE num=?1",
+                            [core::parse_agent_id(agent)?],
+                            |row| row.get(0),
+                        )
+                        .optional());
+                    projects.push(project.ok_or_else(remote_scope_refusal)?);
+                }
+            }
+        }
+        if projects.is_empty()
+            || projects
+                .iter()
+                .any(|project| !grant.allows_project(project))
+        {
+            return Err(remote_scope_refusal());
+        }
+        projects.sort();
+        projects.dedup();
+        for project in &projects {
+            project_transfer::require_no_intent(tx, project)?;
+        }
+        Ok(projects.swap_remove(0))
+    }
+
+    pub(super) fn identity_sha256(&self) -> String {
+        self.identity.digest()
+    }
+
+    pub(super) fn grant_revision(&self) -> u64 {
+        self.grant_revision
+    }
+
+    /// Commit the redacted audit Event in the admitting transaction. Access
+    /// values, tokens and call arguments are not retained.
+    pub(super) fn audit_tx(
+        &self,
+        tx: &Transaction<'_>,
+        now: i64,
+        request_id: &str,
+        method: &str,
+        project: &str,
+        outcome: Value,
+    ) -> Result<Event> {
+        insert_daemon_event(
+            tx,
+            now,
+            "remote.mutation",
+            "task",
+            None,
+            None,
+            json!({
+                "request_id": request_id,
+                "principal_type": "remote_manager",
+                "identity_sha256": self.identity.digest(),
+                "method": method,
+                "project_id": project,
+                "outcome": outcome,
+            }),
+        )
+    }
+}
+
+fn remote_task_project_tx(tx: &Transaction<'_>, task: &str) -> Result<String> {
+    let project: Option<String> = db!(tx
+        .query_row("SELECT project_id FROM tasks WHERE id=?1", [task], |row| {
+            row.get(0)
+        })
+        .optional());
+    project.ok_or_else(remote_scope_refusal)
+}
+
+fn remote_scope_refusal() -> Error {
+    Error::new(ErrorCode::NotAllowed, "outside the remote project Grant")
+}
+
 impl Store {
     pub fn set_remote_access_grant_policy(
         &mut self,
@@ -625,113 +815,52 @@ impl Store {
         self.remote_access_grant_policy = Some(std::sync::Arc::new(load));
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "Remote Task admission carries the verified Access identity and current Grant fence"
-    )]
-    pub fn create_remote_task(
+    /// Run one synchronous Store mutation as a remote manager. `mutate`
+    /// receives the delegated Owner principal; its admitting transaction
+    /// applies the fence for the verified Access identity and the Grant
+    /// revision the daemon authorized. The Owner control journal does not
+    /// record fenced mutations.
+    pub fn as_remote_manager<T>(
         &mut self,
         remote: &core::RemoteCallContext,
         grant_revision: u64,
-        request: &TaskCreateRequest,
-        policy: Result<AcceptedWorkflowPolicy>,
-        scope_admission: Result<()>,
-        secrets: &core::SecretPolicy,
+        mutate: impl FnOnce(&mut Self, &str) -> Result<T>,
+    ) -> Result<T> {
+        let load = self.remote_access_grant_policy.clone().ok_or_else(|| {
+            Error::new(
+                ErrorCode::NotAllowed,
+                "remote access grants are unavailable",
+            )
+        })?;
+        self.remote_fence = Some(RemoteFence {
+            identity: remote.identity.clone(),
+            expires_at: remote.expires_at,
+            grant_revision,
+            load,
+        });
+        let result = mutate(self, "owner");
+        self.remote_fence = None;
+        result
+    }
+
+    /// The fence of the remote manager mutation in progress, if any.
+    pub(super) fn remote_fence(&self) -> Option<RemoteFence> {
+        self.remote_fence.clone()
+    }
+
+    /// Prepare a Task admission; a remote manager's carries its fence.
+    pub(super) fn task_admission<'a>(
+        &self,
+        principal: &'a str,
+        id: &'a str,
+        method: &'a str,
+        request: &impl serde::Serialize,
+        secrets: &'a core::SecretPolicy,
         now: i64,
-    ) -> Result<Change<TaskMutationResponse>> {
-        let identity = &remote.identity;
-        let identity_key = encode_json(&(&identity.issuer, &identity.subject))?;
-        let identity_digest = core::api::inference::sha256_hex(identity_key.as_bytes());
-        let principal = format!("remote_access:{identity_digest}");
-        let admission = TaskAdmission::prepare(
-            &principal,
-            &request.id,
-            "task.create",
-            request,
-            secrets,
-            now,
-        )?;
-        let policy_loader = self.remote_access_grant_policy.clone();
-        self.task_write(|tx| {
-            let load = policy_loader.as_ref().ok_or_else(|| {
-                Error::new(
-                    ErrorCode::NotAllowed,
-                    "remote access grants are unavailable",
-                )
-            })?;
-            let grant = load(identity)?;
-            let admitted_at: i64 = db!(tx.query_row(
-                "SELECT CAST(unixepoch('subsec') * 1000 AS INTEGER)",
-                [],
-                |row| row.get(0),
-            ));
-            let project = &request.definition.project_id;
-            if !grant.matches_identity(identity)
-                || grant.revision != grant_revision
-                || remote.expires_at.saturating_mul(1_000) <= admitted_at.max(0) as u64
-                || !grant.allows("task.create", admitted_at)
-                || !grant.allows_project(project)
-            {
-                return Err(Error::new(
-                    ErrorCode::NotAllowed,
-                    "remote access grant does not authorize this Task",
-                ));
-            }
-            require_registered_task_project(tx, project)?;
-            admission.commit_with(tx, |tx, _| {
-                project_transfer::require_no_intent(tx, project)?;
-                let dependencies = encode_json(&request.definition.depends)?;
-                let allowed_projects = encode_json(&grant.projects)?;
-                let outside_grant: bool = db!(tx.query_row(
-                    "SELECT EXISTS (
-                        SELECT 1 FROM json_each(?1) d LEFT JOIN tasks t ON t.id = d.value
-                        WHERE t.project_id IS NULL OR t.project_id NOT IN (SELECT value FROM json_each(?2))
-                    )",
-                    params![dependencies, allowed_projects],
-                    |row| row.get(0),
-                ));
-                if outside_grant {
-                    return Err(Error::new(
-                        ErrorCode::NotAllowed,
-                        "Task dependency is outside the remote project Grant",
-                    ));
-                }
-                if request.definition.review == Some(false)
-                    && policy.as_ref().is_ok_and(|policy| policy.review.enabled)
-                {
-                    return Err(Error::new(
-                        ErrorCode::NotAllowed,
-                        "Remote Task creation must preserve the workflow review requirement",
-                    ));
-                }
-                let response =
-                    create_task_definition_tx(tx, request, policy, scope_admission, now)?;
-                let audit = insert_daemon_event(
-                    tx,
-                    now,
-                    "remote.mutation",
-                    "task",
-                    None,
-                    None,
-                    json!({
-                        "request_id": &request.id,
-                        "principal_type": "remote_manager",
-                        "identity_sha256": identity_digest,
-                        "method": "task.create",
-                        "project_id": &request.definition.project_id,
-                        "outcome": {"task_id": &response.task_id, "status": response.status}
-                    }),
-                )?;
-                Ok(TaskAdmissionOutcome {
-                    task_id: response.task_id.clone(),
-                    receipt: admission_response(&response)?,
-                    response,
-                    event_kind: "task.created",
-                    events: vec![audit],
-                    requeue: false,
-                })
-            })
-        })
+    ) -> Result<TaskAdmission<'a>> {
+        let mut admission = TaskAdmission::prepare(principal, id, method, request, secrets, now)?;
+        admission.remote = self.remote_fence();
+        Ok(admission)
     }
 
     /// Commit a manual or trigger-backed folder intake through the shared Task
@@ -995,7 +1124,7 @@ impl Store {
         now: i64,
         apply: impl FnOnce(&Transaction<'_>) -> Result<TaskMutationResponse>,
     ) -> Result<Change<TaskMutationResponse>> {
-        let admission = TaskAdmission::prepare(principal, id, method, request, secrets, now)?;
+        let admission = self.task_admission(principal, id, method, request, secrets, now)?;
         self.ensure_committed_reads()?;
         if let Some(value) = replay(&self.connection, id, principal, method, &admission.digest)? {
             return Ok(Change {

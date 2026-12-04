@@ -6873,9 +6873,9 @@ impl Store {
         secrets: &core::SecretPolicy,
         now: i64,
     ) -> Result<Change<TaskMutationResponse>> {
-        use super::tasks::{TaskAdmission, TaskAdmissionOutcome};
+        use super::tasks::TaskAdmissionOutcome;
         let admission =
-            TaskAdmission::prepare(principal, &request.id, "task.edit", request, secrets, now)?;
+            self.task_admission(principal, &request.id, "task.edit", request, secrets, now)?;
         self.ensure_committed_reads()?;
         if let Some(value) = admission.replay_on(&self.connection)? {
             return Ok(Change {
@@ -7582,6 +7582,8 @@ impl Store {
             ));
         }
         let digest = canonical::digest(&payload)?;
+        let remote = self.remote_fence();
+        super::tasks::RemoteFence::refuse_unfenced(principal)?;
         self.ensure_committed_reads()?;
         if let Some(value) = super::tasks::replay::<TaskMutationResponse>(
             &self.connection,
@@ -7609,6 +7611,28 @@ impl Store {
                 });
             }
             validate_id_age(&request.id, now)?;
+            let remote = remote
+                .map(|fence| {
+                    let scope = super::tasks::RemoteScope::Task(&payload);
+                    let project = fence.admit_tx(tx, "task.cancel", scope)?;
+                    Ok::<_, Error>((fence, project))
+                })
+                .transpose()?;
+            let control = match remote {
+                Some(_) => None,
+                None => {
+                    super::tasks::task_control_context(tx, principal, "task.cancel", &payload)?
+                }
+            };
+            let audit = |value: &TaskMutationResponse, pending: bool| {
+                remote
+                    .as_ref()
+                    .map(|(fence, project)| {
+                        let outcome = json!({"task_id": &value.task_id, "status": value.status, "pending": pending});
+                        fence.audit_tx(tx, now, &request.id, "task.cancel", project, outcome)
+                    })
+                    .transpose()
+            };
             let state = load_task_execution_state_on(tx, &request.task_id)?;
             if state.rev != request.expected_rev {
                 return Err(Error::new(
@@ -7649,8 +7673,6 @@ impl Store {
                     &value,
                     now,
                 )?;
-                let control =
-                    super::tasks::task_control_context(tx, principal, "task.cancel", &payload)?;
                 let event = insert_daemon_event(
                     tx,
                     now,
@@ -7672,13 +7694,11 @@ impl Store {
                     std::slice::from_ref(&event),
                     now,
                 )?;
-                return Ok(Change {
-                    value,
-                    events: vec![event],
-                });
+                let events = std::iter::once(event)
+                    .chain(audit(&value, true)?)
+                    .collect();
+                return Ok(Change { value, events });
             }
-            let control =
-                super::tasks::task_control_context(tx, principal, "task.cancel", &payload)?;
             let transition = reduce_task_execution(
                 &state,
                 &TaskExecutionEvent::Cancel {
@@ -7686,7 +7706,7 @@ impl Store {
                     stop_op_id: request.id.clone(),
                 },
             )?;
-            let events = if transition.state != state {
+            let mut events = if transition.state != state {
                 persist_task_execution_transition_tx(tx, &transition, None, now)?
             } else {
                 Vec::new()
@@ -7723,6 +7743,7 @@ impl Store {
                 &events,
                 now,
             )?;
+            events.extend(audit(&value, false)?);
             Ok(Change { value, events })
         })
     }
@@ -7759,12 +7780,15 @@ impl Store {
             return Ok(None);
         };
         let (revision, workflow) = manager_workflow_on(&self.connection)?;
-        let authority = task_manager_authority_on(
-            &self.connection,
-            principal.unwrap_or(TASK_MANAGER_CONTROLLER),
-            &candidate.project_id,
-            revision,
-        )?;
+        let authority = match self.remote_fence() {
+            Some(fence) => TaskManagerAuthority::remote(&fence),
+            None => task_manager_authority_on(
+                &self.connection,
+                principal.unwrap_or(TASK_MANAGER_CONTROLLER),
+                &candidate.project_id,
+                revision,
+            )?,
+        };
         let needs_owner = manager_claim_needs_owner(&workflow, &authority);
         Ok(Some((candidate, needs_owner)))
     }
@@ -7838,6 +7862,8 @@ impl Store {
         let digest = canonical::digest_serializable(request)?;
         let explicit = caller.is_some();
         let principal = caller.unwrap_or(TASK_MANAGER_CONTROLLER);
+        super::tasks::RemoteFence::refuse_unfenced(principal)?;
+        let remote = self.remote_fence();
         self.task_write(|tx| {
             if let Some(record) = super::tasks::replay::<TaskManagerAdmission>(
                 tx, &request.id, principal, "task.manager.start", &digest,
@@ -7845,6 +7871,12 @@ impl Store {
                 return Ok(Change { value: record.response, events: Vec::new() });
             }
             validate_id_age(&request.id, now)?;
+            let remote = remote.map(|fence| {
+                let payload = serde_json::to_value(request)
+                    .map_err(|_| Error::new(ErrorCode::Internal, "Manager assignment encoding failed"))?;
+                let project = fence.admit_tx(tx, "task.manager.start", super::tasks::RemoteScope::Task(&payload))?;
+                Ok::<_, Error>((fence, project))
+            }).transpose()?;
             if super::command_binding(tx, &request.id)?.is_some() || super::write_exists(tx, &request.id)? {
                 return Err(Error::new(ErrorCode::IdConflict, "Manager assignment id is already bound"));
             }
@@ -7857,7 +7889,10 @@ impl Store {
                 Error::new(ErrorCode::Conflict, "Task already has a manager or pending plan, or cannot start planning")
             })?;
             let (workflow_rev, workflow) = manager_workflow_on(tx)?;
-            let authority = task_manager_authority_on(tx, principal, &candidate.project_id, workflow_rev)?;
+            let authority = match &remote {
+                Some((fence, _)) => TaskManagerAuthority::remote(fence),
+                None => task_manager_authority_on(tx, principal, &candidate.project_id, workflow_rev)?,
+            };
             let mut blocker = input.external_blockers.first().cloned();
             let mut events = Vec::new();
             let mut attempt = None;
@@ -7900,6 +7935,10 @@ impl Store {
                     tx, &request.id, principal, "task.manager.start", &digest, &response.task_id,
                     &TaskManagerAdmission { response: response.clone(), authority }, now,
                 )?;
+            }
+            if let Some((fence, project)) = &remote {
+                let outcome = json!({"task_id": &response.task_id, "attempt_id": response.attempt.as_ref().map(|attempt| &attempt.id), "claim_blocked": response.claim_blocker.is_some()});
+                events.push(fence.audit_tx(tx, now, &request.id, "task.manager.start", project, outcome)?);
             }
             Ok(Change { value: response, events })
         })
@@ -9074,6 +9113,20 @@ enum TaskManagerAuthority {
         epoch: i64,
         revision: i64,
     },
+    /// Delegated by a remote manager Grant; an Owner claim Gate still holds.
+    RemoteGrant {
+        identity_sha256: String,
+        revision: u64,
+    },
+}
+
+impl TaskManagerAuthority {
+    fn remote(fence: &super::tasks::RemoteFence) -> Self {
+        Self::RemoteGrant {
+            identity_sha256: fence.identity_sha256(),
+            revision: fence.grant_revision(),
+        }
+    }
 }
 
 fn manager_claim_needs_owner(
@@ -9162,6 +9215,9 @@ pub(super) fn require_task_manager_authority(
                 && current.revision == revision
                 && current.manager.as_ref() == Some(&manager)
                 && manager_workflow_on(conn)?.1.gate.claim == "auto"
+        }
+        TaskManagerAuthority::RemoteGrant { .. } => {
+            manager_workflow_on(conn)?.1.gate.claim == "auto"
         }
     };
     if !live {
