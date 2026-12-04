@@ -2278,7 +2278,19 @@ fn admit_start_postlude_tx(
                 .checked_add(1)
                 .ok_or_else(|| Error::new(ErrorCode::BadState, "generation overflow"))?
         };
-        capacity::reserve_tx(tx, &agent, generation, policy, interactive_owner_launch)?;
+        if let Some(warning) =
+            capacity::reserve_tx(tx, &agent, generation, policy, interactive_owner_launch)?
+        {
+            events.push(insert_daemon_command_event(
+                tx,
+                now,
+                "route.binding_repaired",
+                Some(agent_num),
+                command.generation,
+                &request.id,
+                warning,
+            )?);
+        }
     }
     Ok((command, linked_command))
 }

@@ -720,7 +720,7 @@ pub(super) fn migrate_route_holds_tx(
         {
             continue;
         }
-        let Ok(binding) = super::definitions::resolve_route(revision, routes, &agent) else {
+        let Ok(binding) = super::definitions::resolve_route(tx, revision, routes, &agent) else {
             continue;
         };
         let mapped = if model_hold {
@@ -764,7 +764,7 @@ fn route_binding(
     let Some(routes) = accepted.definition else {
         return Ok(None);
     };
-    match super::definitions::resolve_route(accepted.routes_rev, &routes, agent) {
+    match super::definitions::resolve_route(connection, accepted.routes_rev, &routes, agent) {
         Ok(binding) => Ok(Some(binding)),
         Err(error) if error.code == ErrorCode::ProfileError => Ok(None),
         Err(error) => Err(error),
@@ -780,10 +780,16 @@ pub(super) fn applicable_holds(
 
 pub(super) fn applicable_scopes(connection: &Connection, agent: &Agent) -> Result<Vec<String>> {
     if let Some(binding) = route_binding(connection, agent)? {
-        Ok(vec![
+        let mut scopes = vec![
             core::AcceptedRouteBinding::account_scope(&binding.account_id),
             binding.scope()?,
-        ])
+        ];
+        if let Some(alias) =
+            super::definitions::current_agent_route_alias(connection, agent, &binding)?
+        {
+            scopes.push(alias.scope()?);
+        }
+        Ok(scopes)
     } else {
         Ok(vec![format!("profile:{}", agent.profile)])
     }
@@ -1787,12 +1793,22 @@ fn has_model_holds(connection: &Connection) -> Result<bool> {
 }
 
 fn model_hold(connection: &Connection, agent: &Agent) -> Result<Option<ProviderHold>> {
-    Ok(
-        admin::projected_scopes(connection, &[model_scope(connection, agent)?])?
-            .into_values()
-            .next()
-            .filter(|hold| hold.kind == ProviderRestrictionKind::ModelMismatch),
-    )
+    let scopes = model_hold_scopes(&applicable_scopes(connection, agent)?, &agent.profile);
+    Ok(admin::projected_scopes(connection, &scopes)?
+        .into_values()
+        .find(|hold| hold.kind == ProviderRestrictionKind::ModelMismatch))
+}
+
+pub(super) fn model_hold_scopes(provider_scopes: &[String], profile: &str) -> Vec<String> {
+    let mut scopes: Vec<_> = provider_scopes
+        .iter()
+        .filter_map(|scope| scope.strip_prefix("route:"))
+        .map(core::model_hold_scope)
+        .collect();
+    if scopes.is_empty() {
+        scopes.push(core::model_hold_scope(profile));
+    }
+    scopes
 }
 
 pub(super) fn require_model_unheld(connection: &rusqlite::Connection, agent: &Agent) -> Result<()> {

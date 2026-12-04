@@ -577,13 +577,14 @@ pub(super) fn refreshed_resume_profile_snapshot(
         )
     })?;
     let (routes_rev, routes) = require_routing_policy(conn)?;
-    let mut accepted = resolve_route(routes_rev, &routes, agent)?;
+    let mut accepted = resolve_route(conn, routes_rev, &routes, agent)?;
     let effective_model = if route.legacy_profile.is_some() {
         profile_model(&agent.profile_snapshot).unwrap_or(NATIVE_DEFAULT_ROUTE_MODEL)
     } else {
         route.model.as_str()
     };
-    if accepted.route_id != target.route_id
+    if frozen_binding(agent)?.is_some_and(|original| original.route_id != accepted.route_id)
+        || accepted.route_id != target.route_id
         || accepted.harness != target.harness
         || accepted.model != effective_model
         || accepted.account_id != target.account_id
@@ -973,9 +974,42 @@ pub(super) fn require_routing_policy(conn: &Connection) -> Result<(i64, RoutesDe
     Ok((accepted.routes_rev, routes))
 }
 
-pub(super) fn require_current_route(conn: &Connection, agent: &Agent) -> Result<()> {
+pub(super) fn resolve_current_route(
+    conn: &Connection,
+    agent: &Agent,
+) -> Result<AcceptedRouteBinding> {
     let (rev, routes) = require_routing_policy(conn)?;
-    resolve_route(rev, &routes, agent).map(|_| ())
+    resolve_route(conn, rev, &routes, agent)
+}
+
+/// An equivalent current route can authorize a start while the original
+/// binding still identifies the retained session and its provider restrictions.
+pub(super) fn current_agent_route_alias(
+    conn: &Connection,
+    agent: &Agent,
+    original: &AcceptedRouteBinding,
+) -> Result<Option<AcceptedRouteBinding>> {
+    if revision(conn, ROUTES)? == original.routes_rev {
+        return Ok(None);
+    }
+    let accepted = routes(conn)?;
+    let Some(routes) = accepted.definition else {
+        return Ok(None);
+    };
+    if routes
+        .route
+        .iter()
+        .any(|route| route.id == original.route_id)
+    {
+        return Ok(None);
+    }
+    match resolve_route(conn, accepted.routes_rev, &routes, agent) {
+        Ok(current) => Ok(Some(current)),
+        Err(error) if matches!(error.code, ErrorCode::ProfileError | ErrorCode::Conflict) => {
+            Ok(None)
+        }
+        Err(error) => Err(error),
+    }
 }
 
 pub(super) fn legacy_account(routes: &RoutesDefinition, harness: &str, legacy: &str) -> String {
@@ -1021,63 +1055,16 @@ fn agent_process_profile_revision(snapshot: &Value) -> Result<String> {
 }
 
 pub(super) fn resolve_route(
+    conn: &Connection,
     routes_rev: i64,
     routes: &RoutesDefinition,
     agent: &Agent,
 ) -> Result<AcceptedRouteBinding> {
-    let frozen = frozen_binding(agent)?;
-    let legacy = agent
-        .profile_snapshot
-        .get("account")
-        .and_then(Value::as_str)
-        .map(|legacy| legacy_account(routes, &agent.harness, legacy));
     let model = profile_model(&agent.profile_snapshot);
-    let legacy_profile_account = legacy
-        .clone()
-        .unwrap_or_else(|| default_legacy_profile_account_id(&agent.harness, &agent.profile));
-    let route_matches = |route: &&core::api::RouteDefinition| {
-        route.harness == agent.harness
-            && route.legacy_profile.is_none()
-            && model.is_none_or(|model| route.model == model)
-            && legacy
-                .as_ref()
-                .is_none_or(|account| route.account == *account)
-    };
-    let route = if let Some(binding) = &frozen {
-        routes
-            .route
-            .iter()
-            .find(|route| route.id == binding.route_id)
-    } else {
-        let seeded = routes.route.iter().find(|route| {
-            route.legacy_profile.as_deref() == Some(agent.profile.as_str())
-                && route.harness == agent.harness
-                && route.account == legacy_profile_account
-        });
-        let named = routes
-            .route
-            .iter()
-            .filter(route_matches)
-            .find(|route| route.id == agent.profile);
-        named.or(seeded).or_else(|| {
-            let mut matching = routes.route.iter().filter(route_matches);
-            let first = matching.next()?;
-            matching.next().is_none().then_some(first)
-        })
-    }
-    .ok_or_else(|| {
-        Error::new(
-            ErrorCode::ProfileError,
-            format!(
-                "profile {} has no unambiguous accepted route; Owner can use routes.edit",
-                agent.profile
-            ),
-        )
-    })?;
     // Authority changes have their own admission checks. The automatic probe
     // uses narrower authority while keeping the same executable and route.
     let process_profile_rev = agent_process_profile_revision(&agent.profile_snapshot)?;
-    let current = AcceptedRouteBinding {
+    let bind = |route: &RouteDefinition| AcceptedRouteBinding {
         route_id: route.id.clone(),
         routes_rev,
         harness: route.harness.clone(),
@@ -1089,21 +1076,112 @@ pub(super) fn resolve_route(
         },
         account_id: route.account.clone(),
         process_profile_id: agent.profile.clone(),
-        process_profile_rev,
+        process_profile_rev: process_profile_rev.clone(),
     };
-    if let Some(original) = frozen {
-        if original.scope()? != current.scope()? {
-            return Err(Error::new(
-                ErrorCode::Conflict,
-                "accepted route changed since this Agent was bound",
-            ));
+    if let Some(original) = frozen_binding(agent)? {
+        if let Some(route) = routes
+            .route
+            .iter()
+            .find(|route| route.id == original.route_id)
+        {
+            if original.scope()? != bind(route).scope()? {
+                return Err(Error::new(
+                    ErrorCode::Conflict,
+                    "accepted route changed since this Agent was bound; restore its compatible route with routes.edit or launch a new Agent",
+                ));
+            }
+            return Ok(original);
         }
-        return Ok(original);
-    } else if model.is_none() && route.legacy_profile.is_none() {
+        let mut compatible = routes
+            .route
+            .iter()
+            .filter(|route| match route.legacy_profile.as_deref() {
+                Some(profile) => profile == agent.profile,
+                None => model.is_some(),
+            })
+            .map(bind)
+            .filter(|candidate| {
+                candidate.harness == original.harness
+                    && candidate.verified_version == original.verified_version
+                    && candidate.model == original.model
+                    && candidate.account_id == original.account_id
+                    && candidate.process_profile_id == original.process_profile_id
+                    && candidate.process_profile_rev == original.process_profile_rev
+            });
+        if let Some(current) = compatible.next()
+            && compatible.next().is_none()
+        {
+            return Ok(current);
+        }
+        return Err(Error::new(
+            ErrorCode::ProfileError,
+            format!(
+                "Agent's frozen route {} is absent and has no unique compatible replacement; Owner can restore the route with routes.edit or launch a new Agent",
+                original.route_id
+            ),
+        ));
+    }
+    let retained_account = if agent.generation > 0 {
+        conn.query_row(
+            "SELECT routing_account FROM agents WHERE id = ?1",
+            [parse_agent_id(&agent.id)?],
+            |row| row.get::<_, Option<String>>(0),
+        )
+        .optional()
+        .map_err(sql_error!())?
+        .flatten()
+    } else {
+        None
+    };
+    let legacy = retained_account.or_else(|| {
+        agent
+            .profile_snapshot
+            .get("account")
+            .and_then(Value::as_str)
+            .map(|legacy| legacy_account(routes, &agent.harness, legacy))
+    });
+    let legacy_profile_account = legacy
+        .clone()
+        .unwrap_or_else(|| default_legacy_profile_account_id(&agent.harness, &agent.profile));
+    let route_matches = |route: &&core::api::RouteDefinition| {
+        route.harness == agent.harness
+            && route.legacy_profile.is_none()
+            && model.is_none_or(|model| route.model == model)
+            && legacy
+                .as_ref()
+                .is_none_or(|account| route.account == *account)
+    };
+    let seeded = routes.route.iter().find(|route| {
+        route.legacy_profile.as_deref() == Some(agent.profile.as_str())
+            && route.harness == agent.harness
+            && route.account == legacy_profile_account
+    });
+    let named = routes
+        .route
+        .iter()
+        .filter(route_matches)
+        .find(|route| route.id == agent.profile);
+    let route = named
+        .or(seeded)
+        .or_else(|| {
+            let mut matching = routes.route.iter().filter(route_matches);
+            let first = matching.next()?;
+            matching.next().is_none().then_some(first)
+        })
+        .ok_or_else(|| {
+            Error::new(
+                ErrorCode::ProfileError,
+                format!(
+                    "profile {} has no unambiguous accepted route; Owner can use routes.edit",
+                    agent.profile
+                ),
+            )
+        })?;
+    if model.is_none() && route.legacy_profile.is_none() {
         return Err(Error::new(
             ErrorCode::ProfileError,
             "accepted route requires an explicit matching profile model",
         ));
     }
-    Ok(current)
+    Ok(bind(route))
 }

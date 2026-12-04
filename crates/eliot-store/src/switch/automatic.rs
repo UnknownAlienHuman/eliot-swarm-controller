@@ -1467,9 +1467,9 @@ impl Store {
                         .and_then(|()| {
                             config_overlay::require_settled_native_configure(&tx, &agent, source)
                         })
-                        .and_then(|()| definitions::require_current_route(&tx, &agent))
+                        .and_then(|()| definitions::resolve_current_route(&tx, &agent))
                     {
-                        Ok(()) => safe_failed_resume_predecessor(&tx, &agent)?.is_none(),
+                        Ok(_) => safe_failed_resume_predecessor(&tx, &agent)?.is_none(),
                         Err(error) if error.code == ErrorCode::Internal => return Err(error),
                         Err(error) => {
                             *reason = *error.message;
