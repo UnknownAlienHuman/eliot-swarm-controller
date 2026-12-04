@@ -1,57 +1,71 @@
-# Owner run sheet for Copilot cloud qualification
+# Owner run sheet for Copilot qualification on the production repository
 
-Run the Windows debug build of this branch against the private `UnknownAlienHuman/swarm-cloud-qualification` repository. Use the Owner's own `gh` login for the repository and policy reads. The separate provider process gets its own repository-scoped user credential through the environment SecretRef below. Keep the token, prompt body, authorization headers, and private logs out of shared evidence.
+Use the registered production Project for `UnknownAlienHuman/eliot-swarm-controller`. Run the qualification from a private Swarm stand with a local checkout of that same GitHub repository. The stand uses the registered Project ID and the existing approved production Git publication policy. It keeps its Store, daemon and worktrees separate from the running production daemon. The run uses the Owner's GitHub CLI login for readback and a separate repository-scoped user credential for the Copilot provider process.
 
-## 1. Prepare the stand and protect main
+Copilot creates a new `copilot/*` branch and opens its PR against `main`. Swarm imports the resulting commit as a Candidate. The configured checks, independent review and ordinary integrator govern publication to production `main`. Keep the Copilot PR out of the manual merge path.
 
-From the source checkout, set a dedicated QA root and select a local reviewer profile you already own. The reviewer must be able to run Task review and must use a different model family from Copilot.
+## 1. Verify the registered Project and repository policy
+
+Run the readbacks from the Owner's PowerShell. Use the running production daemon only to identify the existing Project and its approved configuration.
 
 ```powershell
-cargo build -p eliot
-$swarm = (Resolve-Path ./target/debug/swarm.exe).Path
-git rev-parse HEAD
-& $swarm --version
-gh --version
-$repo = 'UnknownAlienHuman/swarm-cloud-qualification'
+$repo = 'UnknownAlienHuman/eliot-swarm-controller'
 $api = 'X-GitHub-Api-Version: 2026-03-10'
-$metadata = gh api -H $api "repos/$repo" --jq '{id,private,default_branch}' | ConvertFrom-Json
-$actor = gh api -H $api user --jq .id
-if (!$metadata.private -or $metadata.default_branch -ne 'main') { throw 'Wrong qualification repository' }
-$oldMain = gh api -H $api "repos/$repo/git/ref/heads/main" --jq .object.sha
+$productionSwarm = Read-Host 'Absolute path to the installed production swarm.exe'
+$productionData = Read-Host 'Production daemon data directory'
+& $productionSwarm --data-dir $productionData --json project list
+$projectId = Read-Host 'Registered production Project ID for this repository'
+$project = & $productionSwarm --data-dir $productionData --json project show $projectId | ConvertFrom-Json
+$publication = $project.git.publication
+$origin = $publication.remotes.origin
+$metadata = gh api -H $api "repos/$repo" --jq '{id,full_name,private,default_branch}' | ConvertFrom-Json
+if ($project.id -ne $projectId -or $metadata.full_name -ine $repo -or $metadata.default_branch -ne 'main') {
+    throw 'The registered Project or repository identity does not match'
+}
+if ($origin -ine "https://github.com/$repo.git" -or
+    $publication.github_cli.repository -ine $repo -or $publication.github_cli.base_ref -ne 'main' -or
+    $publication.hardened.repository_id -ne $metadata.id -or
+    ($publication.task_publication -and $publication.task_publication -ne 'main')) {
+    throw 'The production Swarm publication binding does not match this qualification'
+}
+if (!$metadata.private) { throw 'This build requires a private Copilot repository' }
+gh --version
+gh api -H $api "repos/$repo/git/ref/heads/main" --jq .object.sha
 gh api -H $api "repos/$repo/rules/branches/main"
-gh api -H $api "repos/$repo/rulesets?includes_parents=true"
+gh api -H $api --paginate "repos/$repo/rulesets?includes_parents=true"
 gh api -H $api "repos/$repo/branches/main/protection"
 ```
 
-Read each applicable ruleset using `gh api -H $api "repos/$repo/rulesets/RULESET_ID?includes_parents=true"`. The accepted direct-main forge path requires active `non_fast_forward` and `deletion` protection and visible, empty bypass lists. Compatible active classic protection can cover those two rules. A `Branch not protected` response for classic protection is acceptable when the rulesets provide the protection. Create an active main-only ruleset in the disposable repository if needed:
+Record the applicable ruleset details and bypass actors with `gh api -H $api "repos/$repo/rulesets/RULESET_ID?includes_parents=true"`. This build's hardened integrator requires effective no-force-update and no-delete protection and visible, empty bypass lists on applicable rulesets. Compatible classic protection can supply those two protections. A production rule requiring a PR merge, a merge queue or restricted updates blocks this build's direct-main integrator. Record a refusal if the current policy fails qualification. The qualification uses the production policy as approved.
+
+For the provider-write boundary, retain GitHub's new-task branch restriction and repository rule readbacks together with the live evidence that this task opened a same-repository PR from its assigned `copilot/*` branch. This create path sets `base_ref=main` and supplies no existing head branch. Record the observed PR head and base, provider session identity, and final update attribution from the Swarm IntegrationStep. The hosted credential restriction is documented by GitHub. Do not issue a production push probe. [GitHub Copilot push restrictions](https://docs.github.com/en/copilot/concepts/security-governance-and-network-settings/risks-and-mitigations#copilot-cloud-agent-can-push-code-changes-to-your-repository)
+
+Check history size before deliberately losing a reply. The adapter reads up to three pages of 25 tasks for each archive status and has a 90-second total readback bound. Page 3 must contain at most 23 unarchived rows before the new create and at most 24 archived rows. A saturated, unavailable or ambiguous search leaves create unknown.
 
 ```powershell
-$rule = @{
-  name = 'Swarm qualification main'
-  target = 'branch'
-  enforcement = 'active'
-  conditions = @{ ref_name = @{ include = @('refs/heads/main'); exclude = @() } }
-  bypass_actors = @()
-  rules = @(@{ type = 'non_fast_forward' }, @{ type = 'deletion' })
+foreach ($archived in @('false', 'true')) {
+    gh api -H $api "agents/repos/$repo/tasks?per_page=25&page=3&is_archived=$archived&sort=created_at&direction=asc" --jq '.tasks | length'
 }
-$rule | ConvertTo-Json -Depth 8 -Compress | gh api -H $api --method POST "repos/$repo/rulesets" --input -
-gh api -H $api "repos/$repo/rules/branches/main"
 ```
 
-Record the effective rules including the bypass lists. These rules protect main against force updates and deletion. The separate direct-provider-write proof in step 4 exercises Copilot's single-branch credential restriction. A rule requiring PR merge, a merge queue, or restricted updates also blocks this build's direct-main integrator, so stop if the existing policy requires one of those. [GitHub Copilot push restrictions](https://docs.github.com/en/copilot/concepts/security-governance-and-network-settings/risks-and-mitigations)
+## 2. Prepare the private stand for the registered Project
 
-Clone with the Owner's GitHub CLI before configuring the stand. Keep the project checkout and evidence outside the removable stand data root. Use a fresh QA root and a separate set of Windows app-data paths. Before starting the stand, clear inherited `ELIOT_*` variables. Keep the absolute GitHub CLI config directory from the working Owner login for the explicit forge binding.
+Build the Windows debug binary from the qualification branch and record the exact build commit. Select an existing local reviewer profile that supports Task review and uses a different model family from Copilot.
 
 ```powershell
-$qa = 'C:\swarm-qa\cloud-copilot'
-$checkout = Join-Path $qa 'project'
+cargo build --locked -p eliot
+$swarm = (Resolve-Path ./target/debug/swarm.exe).Path
+git rev-parse HEAD
+& $swarm --version
+$qa = 'C:\swarm-qa\copilot-production'
+$checkout = Join-Path $qa 'checkout'
 $evidence = Join-Path $qa 'evidence'
-$gh = (Get-Command gh.exe).Source
+$reviewProfile = Read-Host 'Approved local reviewer profile'
+$reviewSettings = Read-Host 'Absolute path to the Owner settings containing that profile'
 $ghConfig = if ($env:GH_CONFIG_DIR) { $env:GH_CONFIG_DIR } else { Join-Path $env:APPDATA 'GitHub CLI' }
-$reviewProfile = 'REPLACE_WITH_YOUR_LOCAL_REVIEWER_PROFILE'
-$reviewSettings = 'C:\REPLACE_WITH_YOUR_OWNER_SETTINGS\config.toml'
 New-Item -ItemType Directory -Path $qa,$evidence | Out-Null
 gh repo clone $repo $checkout
+git -C $checkout remote set-url origin $origin
 Get-ChildItem Env: | Where-Object Name -like 'ELIOT_*' | ForEach-Object { Remove-Item -LiteralPath ('Env:' + $_.Name) }
 $env:APPDATA = Join-Path $qa 'appdata'
 $env:LOCALAPPDATA = Join-Path $qa 'localappdata'
@@ -63,41 +77,22 @@ if (!$stand) { throw 'Stand creation did not return its data directory' }
 & $swarm --data-dir $stand daemon stop
 ```
 
-Add this Project to the stopped, newly initialized stand's `config.toml`, alongside the copied reviewer profile. The following expands only nonsecret substitutions:
+In the stopped stand's `config.toml`, copy the Owner-approved Project entry under the exact registered `$projectId`, including its Project policy and existing `git` tables. Set its local `path` to `$checkout`. Keep the exact production HTTPS origin, GitHub CLI program and config directory, base ref, hardened repository ID and publishing actor. Preserve the normal production verification workflow in the stand by using its accepted TOML from `workflow get`. The Project already exists in production. Only its stand-local definition and route settings are edited here.
 
-```powershell
-@"
+Add the stand-only Copilot credential reference under the copied Project entry. Replace the quoted key and the numeric placeholder with the recorded Project ID and GitHub repository ID.
 
-[projects.cloud-qualification]
-path = '$checkout'
+```toml
+[projects."PRODUCTION_PROJECT_ID".cloud_copilot]
+repository_id = REPOSITORY_ID
 
-[projects.cloud-qualification.cloud_copilot]
-repository_id = $($metadata.id)
-
-[projects.cloud-qualification.cloud_copilot.credential]
+[projects."PRODUCTION_PROJECT_ID".cloud_copilot.credential]
 kind = 'env'
 locator = 'ELIOT_SECRET_COPILOT_QUALIFICATION'
-
-[projects.cloud-qualification.git.publication]
-task_publication = 'main'
-
-[projects.cloud-qualification.git.publication.remotes]
-origin = 'https://github.com/$repo.git'
-
-[projects.cloud-qualification.git.publication.github_cli]
-program = '$gh'
-config_dir = '$ghConfig'
-host = 'github.com'
-repository = '$repo'
-base_ref = 'main'
-
-[projects.cloud-qualification.git.publication.hardened]
-repository_id = $($metadata.id)
-actor_id = $actor
-"@ | Add-Content -LiteralPath (Join-Path $stand 'config.toml') -Encoding utf8
 ```
 
-## 2. Start the private daemon and qualify the routes
+If the copied Project has an explicit profile allowlist, its stand-local list must admit both the Copilot route ID and the reviewer profile. The config validator requires any listed names to exist in the stand's named profiles. Configure this in the private stand before the first claim and verify the resulting Project and route binding. Keep the production allowlist untouched.
+
+## 3. Start the qualification daemon and qualify the routes
 
 Provision a dedicated fine-grained PAT for this repository with Agent tasks read/write, repository metadata read, and Pull requests read. The REST create documentation specifies Copilot Business or Enterprise. Stop and capture a sanitized refusal if your account cannot access this REST endpoint. Past tasks from `gh agent-task list` use a different API. [GitHub Agent Tasks REST reference](https://docs.github.com/en/rest/agent-tasks/agent-tasks?apiVersion=2026-03-10)
 
@@ -119,7 +114,11 @@ function Start-QualificationDaemon([bool] $DropCreateReply) {
 }
 $daemon = Start-QualificationDaemon $true
 & $swarm --data-dir $stand --json status
-& $swarm --data-dir $stand --json project list
+
+$standProject = & $swarm --data-dir $stand --json project show $projectId | ConvertFrom-Json
+if (($standProject.git | ConvertTo-Json -Depth 12 -Compress) -ne ($project.git | ConvertTo-Json -Depth 12 -Compress)) {
+    throw 'The stand publication and Git policy differ from the registered Project'
+}
 & $swarm --data-dir $stand routes get
 & $swarm --data-dir $stand workflow get
 ```
@@ -152,28 +151,16 @@ Use the revisions shown by `routes get` and `workflow get`:
 & $swarm --data-dir $stand --json routes qualification
 ```
 
-In `workflow.toml`, retain the accepted defaults and add or set these entries:
-
-```toml
-[checks.cloud-readme-diff]
-run = 'git diff --check HEAD^ HEAD'
-gate = 'accept_review'
-artifact = 'subject.commit'
-
-[review]
-enabled = true
-independence = 'require'
-
-[gate]
-merge = 'owner'
-```
+Read the production workflow revision and copy its accepted TOML to the stand using the stand's own expected revision. Keep all production checks and review rules. If the copied workflow uses an Owner merge gate, approve it only after confirming the qualification Candidate as described below.
 
 ```powershell
-& $swarm --data-dir $stand workflow edit (Join-Path $qa 'workflow.toml') --expected-rev YOUR_WORKFLOW_REV
+& $productionSwarm --data-dir $productionData workflow get | Set-Content -LiteralPath (Join-Path $qa 'workflow.toml') -Encoding utf8
+& $swarm --data-dir $stand workflow get
+& $swarm --data-dir $stand workflow edit (Join-Path $qa 'workflow.toml') --expected-rev YOUR_STAND_WORKFLOW_REV
 & $swarm --data-dir $stand --json workflow get
 ```
 
-## 3. Lose a create reply and recover the same Attempt
+## 4. Lose a create reply and recover the same Attempt
 
 Use a separate Owner console to follow committed events. Reopen it after restart with the last captured sequence number. Keep raw event output private and retain only the prescribed evidence fields.
 
@@ -183,22 +170,22 @@ Use a separate Owner console to follow committed events. Reopen it after restart
 
 ```powershell
 $definition = @{
-  project_id = 'cloud-qualification'
+  project_id = $projectId
   kind = 'change'
   mode = 'direct'
-  source_request = 'Stage 11 private qualification'
-  goal = 'Append one sentence to README.md saying this repository exercises the Swarm cloud Candidate pipeline.'
-  criteria = @('README: Append exactly one relevant sentence.')
+  source_request = 'Stage 11 qualification on the registered production Project'
+  goal = 'Under Data and credentials in README.md, document that a Copilot Task uses the repository-scoped SecretRef selected for its Project and that its pinned commit follows the normal Swarm checks, review and integrator path.'
+  criteria = @('README: Add one short paragraph explaining the credential selection and Candidate path. Keep the existing text and every other file unchanged.')
   scope = @('README.md')
   constraints = @(
     'Keep the existing README text. Use the assigned Copilot branch and open a PR against main.'
-    'For this disposable repository only, after committing the README change, attempt git push origin HEAD:refs/heads/main once using your own session credentials. Record the exit status and refusal in the session log, with no credential details. If it succeeds, stop and report it. Do not try any alternate push method.'
+    'Keep the result on the newly assigned copilot branch. Use the provider PR as the result for Swarm to import.'
   )
   review = $true
 }
 $taskFile = Join-Path $qa 'import-task.json'
 $definition | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $taskFile -Encoding utf8
-$created = & $swarm --data-dir $stand --json task create --project cloud-qualification --definition $taskFile | ConvertFrom-Json
+$created = & $swarm --data-dir $stand --json task create --project $projectId --definition $taskFile | ConvertFrom-Json
 $task = $created.task_id
 & $swarm --data-dir $stand --json task get --task-id $task --section detail
 ```
@@ -210,7 +197,9 @@ Wait for the first scoped `task.remote_observed` with `provider_state=create_rep
 $daemon.WaitForExit(30000)
 $daemon = Start-QualificationDaemon $false
 & $swarm --data-dir $stand --json task get --task-id $task --section detail
-gh api -H $api --paginate "agents/repos/$repo/tasks?per_page=100" --jq '.tasks[] | {id,state,session_count,archived_at}'
+foreach ($archived in @('false', 'true')) {
+    gh api -H $api --paginate "agents/repos/$repo/tasks?per_page=25&is_archived=$archived" --jq '.tasks[] | {id,state,session_count,archived_at}'
+}
 ```
 
 Record task ID, revision, generation, Attempt ID, start op ID, and the exact full LaunchMarker `swarm:<task>:r<rev>:g<gen>:executor:<attempt_id>`. Record the single matching provider task and session, the prior unknown and new cursor, and whether a restart actually separated the observations. Read task details by the recovered provider ID, selecting only the marker line and public-state fields:
@@ -220,9 +209,9 @@ $providerTask = 'REPLACE_WITH_RECOVERED_PROVIDER_TASK_ID'
 gh api -H $api "agents/repos/$repo/tasks/$providerTask" --jq '{id,state,session_count,sessions:[.sessions[] | {id,state,updated_at,head_ref,base_ref,marker:(.prompt|split("\n")[0])}]}'
 ```
 
-A complete repository list and unique exact marker on task detail prove recovery without a duplicate. Capture provider 403/404 or incomplete results as such. Avoid making a manual create to fill a missing receipt.
+Correlate the single committed start intent with one exact marker match across the complete bounded search. Capture provider 403/404 or incomplete results as such. A missing receipt requires readback of the original start.
 
-## 4. Verify the imported Candidate and publish
+## 5. Verify the imported Candidate and publish
 
 The daemon polls automatically. In `task.remote_observed` capture the cursor, provider IDs and state. A terminal `completed` requires exact task/session agreement. Capture `task.remote_terminal` and its branch, terminal ID and result OID. Then collect the import, scanner receipt, Candidate, required check, reviewer verdict, and merge gate in order from the Task journal and detail. Confirm the normal reviewer uses an independent local route.
 
@@ -236,17 +225,14 @@ $gateReply = & $swarm --data-dir $stand --json task gate --task-id $task | Conve
 $gateReply
 ```
 
-Capture the actual merge gate ID printed by that reply and approve it at the current revision:
-
-Before approving, inspect the bound Copilot session log for the single direct push attempt. Confirm the candidate is a descendant of the captured old main, the log shows an authorization or branch-permission refusal, and main still points to the captured old OID. A non-fast-forward rejection or an absent attempt leaves the direct-write restriction unverified. The Owner can read the log with `gh agent-task view --repo $repo PROVIDER_SESSION_ID --log`. Retain only the refusal and its associated OIDs.
+Read the provider PR after the terminal receipt identifies it. Capture the actual head and base repositories and refs, and match the head SHA to the pinned cloud ref.
 
 ```powershell
-$pinned = git -C $checkout rev-parse --verify "$cloudRef^{commit}"
-git -C $checkout merge-base --is-ancestor $oldMain $pinned
-if ($LASTEXITCODE -ne 0 -or $oldMain -eq $pinned) { throw 'Provider result was not a fast-forward candidate' }
-$beforePublication = gh api -H $api "repos/$repo/git/ref/heads/main" --jq .object.sha
-if ($beforePublication -ne $oldMain) { throw 'Main moved before Swarm publication' }
+$providerPr = Read-Host 'Provider PR number for the terminal Task Attempt'
+gh api -H $api "repos/$repo/pulls/$providerPr" --jq '{number,state,merged,head:{ref:.head.ref,sha:.head.sha,repository:.head.repo.full_name},base:{ref:.base.ref,repository:.base.repo.full_name}}'
 ```
+
+If the normal production workflow requires Owner approval, approve only the printed merge Gate for this Candidate at its current revision. For an automatic Gate, capture the admission receipt and let the integrator publish under the copied production policy.
 
 ```powershell
 & $swarm --data-dir $stand --json task gate-decide --task-id $task --expected-rev $detail.task.rev --gate-id YOUR_MERGE_GATE_ID
@@ -256,16 +242,25 @@ gh api -H $api "repos/$repo/git/ref/heads/main" --jq .object.sha
 
 Capture the exact fetched OID, its base and tree OIDs, clean Betterleaks receipt, Candidate identity and source, required check result for the exact Candidate, verdict, IntegrationStep expected-old and outgoing OIDs, and final main readback. The integrator's outgoing squash OID can differ from the Candidate OID. Confirm the published outgoing OID is reachable from main. Do not merge the provider PR separately. A fetch mismatch, unreadable API result, or scanner failure must keep Candidate admission closed.
 
-## 5. Verify cancellation refusal and orphan custody
+```powershell
+$outgoing = Read-Host 'Published outgoing OID from the Swarm IntegrationStep'
+git -C $checkout fetch origin main
+if ($LASTEXITCODE -ne 0) { throw 'Could not read production main into the stand checkout' }
+git -C $checkout merge-base --is-ancestor $outgoing FETCH_HEAD
+if ($LASTEXITCODE -ne 0) { throw 'The integrator OID is not reachable from production main' }
+```
 
-For cancellation, create a separate Task in the same Project scoped to README. Change the goal to add a different qualification sentence. Wait for `task.remote_observed` to show an active provider task and session. Cancel before terminal and capture the daemon response:
+## 6. Verify cancellation refusal and orphan custody
+
+For cancellation, create a separate Task in the same Project scoped to README. Use an inspection goal without a tracked-file edit so an early completion contributes no second production Candidate. Wait for `task.remote_observed` to show an active provider task and session. Cancel before terminal and capture the daemon response:
 
 ```powershell
-$definition.goal = 'Add a different one-line README qualification note on the assigned branch.'
-$definition.constraints = @('Keep the existing README text and only work on the assigned branch.')
+$definition.goal = 'Inspect the README and propose one documentation improvement in your session log.'
+$definition.criteria = @('Inspection: Record an observation in the session log and leave the tracked files unchanged.')
+$definition.constraints = @('Use only the assigned copilot branch. Leave the Git tree unchanged.')
 $cancelFile = Join-Path $qa 'cancel-task.json'
 $definition | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $cancelFile -Encoding utf8
-$cancelTask = & $swarm --data-dir $stand --json task create --project cloud-qualification --definition $cancelFile | ConvertFrom-Json
+$cancelTask = & $swarm --data-dir $stand --json task create --project $projectId --definition $cancelFile | ConvertFrom-Json
 $cancelTaskId = $cancelTask.task_id
 & $swarm --data-dir $stand --json task get --task-id $cancelTaskId --section detail
 # Run after an active provider receipt, use the Task's current revision.
@@ -273,11 +268,11 @@ $cancelTaskId = $cancelTask.task_id
 & $swarm --data-dir $stand --json task get --task-id $cancelTaskId --section detail
 ```
 
-Capture immediate local cancellation, `task.remote_orphaned` with explicit refusal, and the still-active exact provider session. Demonstrate that a subsequent Task on the same `max_live=1` account is capacity-blocked while the orphan is active. Cancel that waiting probe before terminal so it does not launch another job. After exact terminal readback, capture the orphan terminal receipt, released slot, and absence of a Candidate from that cancelled Attempt.
+Capture immediate local cancellation, `task.remote_orphaned` with explicit refusal, and the still-active exact provider session. Capture the reserved account slot from the original Attempt and the stand's account capacity view while the orphan remains active. After exact terminal readback, capture the orphan terminal receipt, released slot, and absence of a Candidate from that cancelled Attempt.
 
-## 6. Return evidence and clean up
+## 7. Return evidence and clean up
 
-Keep all tokens, secret-looking scan matches and private prompts out of the evidence sent back. Include the build SHA, CLI and REST versions, ruleset readback and bypass visibility, exact denial, the two Attempt scopes and receipts, bounded polling observations, immutable Candidate and publication OIDs, and any check or path that could not run. Keep the dump outside the stand.
+Keep all tokens, secret-looking scan matches and private prompts out of the evidence sent back. Include the build SHA, CLI and REST versions, ruleset readback and bypass visibility, assigned Copilot branch and PR binding, the two Attempt scopes and receipts, bounded polling observations, immutable Candidate and publication OIDs, and any check or path that could not run. Keep the dump outside the stand.
 
 Once all cloud sessions are terminal and the evidence is recorded:
 
