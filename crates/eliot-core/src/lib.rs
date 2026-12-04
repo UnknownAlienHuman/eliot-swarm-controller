@@ -128,8 +128,8 @@ pub use routing::{
 pub use secrets::SecretPolicy;
 pub use source_handoff::{SourceHandoff, SourceHandoffAck, SourceHandoffGap};
 pub use task_execution::{
-    AnalysisSubject, AttemptRole, AttemptStatus, BudgetCharge, ClaimBlocker, ClaimBlockerReason,
-    ClaimFacts, CommandScope, ExecutionScope, ExecutorGateRevocation, IntegrationTaskOutcome,
+    AnalysisSubject, AttemptRole, AttemptStatus, ClaimBlocker, ClaimBlockerReason, ClaimFacts,
+    CommandScope, ExecutionScope, ExecutorGateRevocation, IntegrationTaskOutcome,
     NativeWorkEvidence, RecoveryEvidence, RouteIndependence, TaskAttempt, TaskCheckContinuation,
     TaskCheckTransition, TaskDetectorAction, TaskDetectorCounters, TaskEditRuntime,
     TaskExecutionEvent, TaskExecutionFact, TaskExecutionIntent, TaskExecutionState,
@@ -286,7 +286,10 @@ pub struct WorkspaceBranchDrift {
     pub prior_generation_branch: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub native_from_branch: Option<String>,
-    /// Exact Codex completion event that proves this branch switch.
+    /// A committed Git HEAD ref transaction observed in the originating generation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_checkout: Option<WorkspaceGitCheckout>,
+    /// Exact native completion event that proves an older branch switch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub native_event_seq: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -297,6 +300,13 @@ pub struct WorkspaceBranchDrift {
     pub native_at_ms: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub native_started_at_ms: Option<i64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceGitCheckout {
+    pub start_command_id: String,
+    pub head: String,
+    pub at_ms: i64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -2283,6 +2293,7 @@ error_codes! {
     ProcessHandleUnavailable => "process_handle_unavailable",
     ProcessIdentity => "process_identity",
     ProcessIdentityUnsupported => "process_identity_unsupported",
+    ProcessNestedJob => "process_nested_job",
     ProcessObservation => "process_observation",
     ProcessPipes => "process_pipes",
     ProcessRegistration => "process_registration",
@@ -2577,6 +2588,14 @@ fn bound_invalid_param_schema(schema: serde_json::Value) -> serde_json::Value {
 pub const STORE_WRITER_RECOVERING: &str = "store.writer_recovering";
 
 impl Error {
+    pub fn windows_nested_job() -> Self {
+        Self::new(
+            ErrorCode::ProcessNestedJob,
+            "Windows Job containment prevents Swarm from establishing independent process custody. Start the daemon from a terminal outside the enclosing Job, then retry.",
+        )
+        .with_where("platform.windows.job")
+    }
+
     /// A bounded, schema-owned field path and expectation; never a rejected value.
     pub fn invalid_field(field: impl Into<String>, expected: impl Into<String>) -> Self {
         Self::new(ErrorCode::Invalid, "invalid parameters").with_field(field, expected)
@@ -2744,6 +2763,7 @@ impl Error {
             crate::ProviderRestrictionKind::ModelRemoved => ErrorCode::ModelUnavailable,
             crate::ProviderRestrictionKind::ModelMismatch => ErrorCode::ModelMismatch,
             crate::ProviderRestrictionKind::Breaker => ErrorCode::ProviderHeld,
+            crate::ProviderRestrictionKind::Outage => ErrorCode::ProviderHeld,
         };
         Self::new(
             code,
@@ -2757,6 +2777,7 @@ impl Error {
                         "no longer serves the model for",
                     crate::ProviderRestrictionKind::ModelMismatch => "changed the model for",
                     crate::ProviderRestrictionKind::Breaker => "held the route for",
+                    crate::ProviderRestrictionKind::Outage => "could not serve the request for",
                 }
             ),
         )

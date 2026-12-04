@@ -1616,7 +1616,16 @@ impl Router {
             .await
     }
 
-    pub(crate) async fn recover_accepted_commands(&self) -> Result<()> {
+    pub(crate) async fn recover_accepted_commands(
+        &self,
+        update_attempt: Option<&str>,
+    ) -> Result<()> {
+        if let Some(attempt) = update_attempt {
+            let mut store = self.inner.store.lock().await;
+            if let Some(event) = store.import_update_commit(attempt, now_ms())? {
+                self.publish_locked(&[event]);
+            }
+        }
         let mut after = None;
         loop {
             let keys = {
@@ -1624,7 +1633,7 @@ impl Router {
                 store.recover_accepted_command_keys(after, STATUS_BLOCKER_MAX)?
             };
             if keys.is_empty() {
-                self.spawn_cancelled_update_recovery(None);
+                self.spawn_update_stop_recovery(None);
                 return Ok(());
             }
             let mut resumes = Vec::with_capacity(RESTART_RESUME_BATCH_SIZE);
@@ -7247,7 +7256,7 @@ impl Router {
                 ShutdownMode::CancelRestart => {
                     *lease = None;
                     self.inner.mode.store(MODE_OPEN, Ordering::SeqCst);
-                    self.spawn_cancelled_update_recovery(request.restart_id);
+                    self.spawn_update_stop_recovery(request.restart_id);
                 }
                 ShutdownMode::Restart => {
                     // A definite pre-seal failure leaves native intake live.
@@ -7308,41 +7317,39 @@ impl Router {
                     Some(&error),
                 );
             }
-            self.spawn_cancelled_update_recovery(Some(id.to_owned()));
+            self.spawn_update_stop_recovery(Some(id.to_owned()));
             return;
         }
     }
 
-    fn spawn_cancelled_update_recovery(&self, restart_id: Option<String>) {
+    fn spawn_update_stop_recovery(&self, restart_id: Option<String>) {
         let router = self.clone();
         tokio::spawn(async move {
-            router
-                .recover_cancelled_update_stops(restart_id.as_deref())
-                .await;
+            router.recover_update_stops(restart_id.as_deref()).await;
         });
     }
 
-    /// A cancelled preparation owns the exact admitted Stops across a lost
-    /// updater reply or daemon boot. Normal Stops never enter this recovery.
-    async fn recover_cancelled_update_stops(&self, restart_id: Option<&str>) {
-        if let Err(error) = self.continue_cancelled_update_stops(restart_id).await {
+    /// A committed or cancelled update owns its exact admitted Stops across
+    /// daemon boot and a lost updater reply. Ordinary Stops stay out of recovery.
+    async fn recover_update_stops(&self, restart_id: Option<&str>) {
+        if let Err(error) = self.continue_update_stops(restart_id).await {
             crate::logging::record(
                 &self.secret_policy_snapshot(),
-                "daemon.cancelled_update_recovery_failed",
+                "daemon.update_stop_recovery_failed",
                 &[],
                 Some(&error),
             );
         }
     }
 
-    async fn continue_cancelled_update_stops(&self, restart_id: Option<&str>) -> Result<()> {
+    async fn continue_update_stops(&self, restart_id: Option<&str>) -> Result<()> {
         if crate::config::load_daemon_config(&self.inner.data_root)?.on_restart == OnRestart::Hold {
             return Ok(());
         }
         let mut cursor = None;
         let mut held = HashSet::new();
         loop {
-            let page = self.inner.store.lock().await.cancelled_update_stops(
+            let page = self.inner.store.lock().await.settled_update_stops(
                 restart_id,
                 cursor,
                 RESTART_RESUME_BATCH_SIZE,
@@ -7354,7 +7361,7 @@ impl Router {
             for layer in page.chunk_by(|(left, _), (right, _)| left.0 == right.0) {
                 let mut reads = Vec::with_capacity(layer.len());
                 for (_, stop) in layer {
-                    reads.push(self.continue_cancelled_update_stop(stop, &held));
+                    reads.push(self.continue_update_stop(stop, &held));
                 }
                 let results = futures_util::future::join_all(reads).await;
                 for result in results {
@@ -7366,7 +7373,7 @@ impl Router {
         }
     }
 
-    async fn continue_cancelled_update_stop(
+    async fn continue_update_stop(
         &self,
         stop: &Command,
         held_parents: &HashSet<String>,
@@ -7501,7 +7508,7 @@ impl Router {
             Err(error) => error,
         };
         let wait = eliot_core::api::OwnerWait {
-            reason: format!("Cancelled update could not restore {agent} generation {generation}"),
+            reason: format!("Update could not restore {agent} generation {generation}"),
             next_step: format!(
                 "Read the original Stop {} and its custody proof ({}) before continuing.",
                 stop.id,

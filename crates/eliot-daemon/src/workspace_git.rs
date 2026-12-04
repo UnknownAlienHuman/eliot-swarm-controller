@@ -57,6 +57,8 @@ struct CheckoutReflogEntry {
     from: String,
     to: String,
     at_ms: i64,
+    head: String,
+    record: String,
 }
 
 impl CheckoutReflogEntry {
@@ -65,6 +67,52 @@ impl CheckoutReflogEntry {
             && self.at_ms >= started_at_ms.saturating_sub(1_000)
             && self.at_ms <= completed_at_ms.saturating_add(1_000)
     }
+}
+
+fn read_checkout_evidence(worktree: &Repository, start: &str) -> Result<String> {
+    let key = eliot_core::api::inference::sha256_hex(start.as_bytes());
+    let path = worktree.git_dir.join(format!("swarm-checkouts-{key}"));
+    match fs::symlink_metadata(&path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(String::new()),
+        Ok(metadata) if metadata.is_file() => {}
+        _ => {
+            return Err(problem(
+                ErrorCode::WorkspaceBranchUnattributed,
+                "cannot read workspace checkout evidence",
+            ));
+        }
+    }
+    let mut evidence = String::new();
+    fs::File::open(path)
+        .and_then(|file| file.take(METADATA_BYTES + 1).read_to_string(&mut evidence))
+        .map_err(|_| {
+            problem(
+                ErrorCode::WorkspaceBranchUnattributed,
+                "cannot read workspace checkout evidence",
+            )
+        })?;
+    if evidence.len() as u64 > METADATA_BYTES {
+        return Err(problem(
+            ErrorCode::WorkspaceBranchUnattributed,
+            "workspace checkout evidence exceeds its read bound",
+        ));
+    }
+    Ok(evidence)
+}
+
+fn owned_checkout(
+    owned: &str,
+    reflog: &[CheckoutReflogEntry],
+    checkout: &CheckoutReflogEntry,
+) -> bool {
+    owned
+        .lines()
+        .any(|line| line.split_once('\t') == Some((&checkout.to, &checkout.record)))
+        && reflog
+            .iter()
+            .filter(|entry| entry.record == checkout.record)
+            .count()
+            == 1
 }
 
 #[derive(Clone)]
@@ -853,15 +901,7 @@ impl WorkspaceGit {
                                 ),
                             )
                         })?;
-                    self.verify_native_checkout_reflog(
-                        &subject.target.root,
-                        prior_drift.native_from_branch.as_deref().unwrap_or(""),
-                        &observed,
-                        prior_drift.native_started_at_ms.unwrap_or_default(),
-                        prior_drift.native_at_ms.unwrap_or_default(),
-                        deadline,
-                    )
-                    .await?;
+                    self.verify_checkout_reflog(&subject.target, prior_drift, deadline).await?;
                     let mut retained = prior_drift.clone();
                     retained.prior_generation_branch = Some(prior_branch.clone());
                     Some(retained)
@@ -877,6 +917,10 @@ impl WorkspaceGit {
                 };
                 let checkouts = self.checkout_reflog(&subject.target.root, deadline).await?;
                 let prior_generation = preparation.target_generation.saturating_sub(1);
+                let prior_start = preparation.outcome.as_ref()
+                    .and_then(|outcome| outcome["resume_previous"]["start_command_id"].as_str());
+                let owned = prior_start.map(|start| read_checkout_evidence(&subject.target, start))
+                    .transpose()?.unwrap_or_default();
                 let mut expected_to = observed.as_str();
                 let mut before_seq = i64::MAX;
                 let mut drift = None;
@@ -914,19 +958,30 @@ impl WorkspaceGit {
                         .find(|candidate| {
                             candidate.generation == prior_generation
                                 && candidate.terminal_seq < before_seq
-                        })
-                        .ok_or_else(unattributed)?;
-                    before_seq = evidence.start_seq;
+                        });
+                    let git_checkout = prior_start.filter(|_| owned_checkout(&owned, &checkouts, checkout))
+                        .map(|start| eliot_core::WorkspaceGitCheckout {
+                            start_command_id: start.to_owned(),
+                            head: checkout.head.clone(),
+                            at_ms: checkout.at_ms,
+                        });
+                    if git_checkout.is_none() && evidence.is_none() {
+                        return Err(unattributed());
+                    }
+                    if let Some(evidence) = evidence {
+                        before_seq = evidence.start_seq;
+                    }
                     drift.get_or_insert_with(|| eliot_core::WorkspaceBranchDrift {
                         original_branch: preparation.requested_branch.clone(),
                         observed_branch: observed.clone(),
                         prior_generation_branch: Some(prior_branch.clone()),
                         native_from_branch: Some(checkout.from.clone()),
-                        native_event_seq: Some(evidence.terminal_seq),
-                        native_start_seq: Some(evidence.start_seq),
-                        native_generation: Some(evidence.generation),
-                        native_at_ms: Some(evidence.completed_at_ms),
-                        native_started_at_ms: Some(evidence.started_at_ms),
+                        git_checkout,
+                        native_event_seq: evidence.map(|evidence| evidence.terminal_seq),
+                        native_start_seq: evidence.map(|evidence| evidence.start_seq),
+                        native_generation: Some(prior_generation),
+                        native_at_ms: evidence.map(|evidence| evidence.completed_at_ms),
+                        native_started_at_ms: evidence.map(|evidence| evidence.started_at_ms),
                     });
                     expected_to = &checkout.from;
                     if expected_to == prior_branch {
@@ -939,7 +994,7 @@ impl WorkspaceGit {
                 drift
             };
             if branch_drift.is_some() {
-                self.require_clean(&subject, deadline)
+                self.require_workspace_clean(&subject, deadline, true)
                     .await
                     .map_err(|mut error| {
                         error.message = format!(
@@ -965,24 +1020,36 @@ impl WorkspaceGit {
         readback.unwrap_or_else(unknown_workspace_readback)
     }
 
-    async fn verify_native_checkout_reflog(
+    async fn verify_checkout_reflog(
         &self,
-        worktree: &Path,
-        prior_branch: &str,
-        observed_branch: &str,
-        native_started_at_ms: i64,
-        native_completed_at_ms: i64,
+        worktree: &Repository,
+        drift: &eliot_core::WorkspaceBranchDrift,
         deadline: Instant,
     ) -> Result<()> {
-        let valid = self
-            .checkout_reflog(worktree, deadline)
-            .await?
+        let checkouts = self.checkout_reflog(&worktree.root, deadline).await?;
+        let prior_branch = drift.native_from_branch.as_deref().unwrap_or("");
+        let observed_branch = &drift.observed_branch;
+        let valid = if let Some(entry) = checkouts
             .first()
-            .is_some_and(|entry| {
-                entry.from == prior_branch
-                    && entry.to == observed_branch
-                    && entry.matches_time(native_started_at_ms, native_completed_at_ms)
-            });
+            .filter(|entry| entry.from == prior_branch && &entry.to == observed_branch)
+        {
+            if let Some(proof) = &drift.git_checkout {
+                entry.at_ms == proof.at_ms
+                    && entry.head == proof.head
+                    && owned_checkout(
+                        &read_checkout_evidence(worktree, &proof.start_command_id)?,
+                        &checkouts,
+                        entry,
+                    )
+            } else {
+                entry.matches_time(
+                    drift.native_started_at_ms.unwrap_or_default(),
+                    drift.native_at_ms.unwrap_or_default(),
+                )
+            }
+        } else {
+            false
+        };
         if !valid {
             return Err(problem(
                 ErrorCode::WorkspaceBranchUnattributed,
@@ -1007,7 +1074,7 @@ impl WorkspaceGit {
                     "reflog",
                     "show",
                     "--date=unix",
-                    "--format=%gs%x09%gD",
+                    "--format=%gs%x09%gD%x09%H",
                     "-n",
                     "32",
                     "HEAD",
@@ -1023,7 +1090,8 @@ impl WorkspaceGit {
         })?;
         // Git returns newest first. A current-branch rename also changes HEAD.
         let checkouts = text.lines().filter_map(|line| {
-            let (subject, selector) = line.split_once('\t')?;
+            let (subject, rest) = line.split_once('\t')?;
+            let (selector, head) = rest.split_once('\t')?;
             let epoch = selector.strip_prefix("HEAD@{")?.strip_suffix('}')?;
             let (from, to) = if let Some(checkout) = subject.strip_prefix("checkout: moving from ")
             {
@@ -1037,11 +1105,11 @@ impl WorkspaceGit {
                     to.strip_prefix("refs/heads/")?,
                 )
             };
-            Some((from, to, epoch))
+            Some((from, to, epoch, head, line))
         });
         checkouts
-            .filter(|(from, to, _)| from != to)
-            .map(|(from, to, epoch)| {
+            .filter(|(from, to, ..)| from != to)
+            .map(|(from, to, epoch, head, line)| {
                 let at_ms = epoch
                     .parse::<i64>()
                     .ok()
@@ -1056,6 +1124,8 @@ impl WorkspaceGit {
                     from: from.to_owned(),
                     to: to.to_owned(),
                     at_ms,
+                    head: head.to_owned(),
+                    record: line.to_owned(),
                 })
             })
             .collect()
@@ -1191,7 +1261,7 @@ impl WorkspaceGit {
             .await?;
         let root = &subject.target.root;
         if scratch.is_empty() {
-            if self.has_extra_files(root, deadline).await? {
+            if self.has_extra_files(root, deadline, false).await? {
                 return Err(problem(
                     ErrorCode::NotAllowed,
                     "untracked or ignored file lies outside allowed scratch",
@@ -2347,8 +2417,20 @@ impl WorkspaceGit {
     }
 
     async fn require_clean(&self, subject: &Subject, deadline: Instant) -> Result<()> {
+        self.require_workspace_clean(subject, deadline, false).await
+    }
+
+    async fn require_workspace_clean(
+        &self,
+        subject: &Subject,
+        deadline: Instant,
+        resume: bool,
+    ) -> Result<()> {
         self.require_tracked_clean(subject, deadline).await?;
-        if self.has_extra_files(&subject.target.root, deadline).await? {
+        if self
+            .has_extra_files(&subject.target.root, deadline, resume)
+            .await?
+        {
             return Err(problem(
                 ErrorCode::Dirty,
                 "workspace contains untracked or ignored files after scratch cleanup",
@@ -2357,7 +2439,7 @@ impl WorkspaceGit {
         Ok(())
     }
 
-    async fn has_extra_files(&self, root: &Path, deadline: Instant) -> Result<bool> {
+    async fn has_extra_files(&self, root: &Path, deadline: Instant, resume: bool) -> Result<bool> {
         for args in [UNTRACKED_ARGS, IGNORED_ARGS] {
             // Only presence matters. An ignored build directory does not need
             // a path record for every file to keep the checkout.
@@ -2367,7 +2449,9 @@ impl WorkspaceGit {
             if output.code != 0 {
                 return Err(problem(ErrorCode::Unavailable, "Git path listing failed"));
             }
-            if !output.stdout.is_empty() {
+            if output.stdout.split(|byte| *byte == 0).any(|path| {
+                !path.is_empty() && !(resume && args.contains(&"--ignored") && path == b"target/")
+            }) {
                 return Ok(true);
             }
         }
