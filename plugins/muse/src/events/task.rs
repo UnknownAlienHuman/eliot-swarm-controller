@@ -1,13 +1,14 @@
 //! Scoped journal intake for events produced by the MSP session.
 
 use eliot_core::{
-    CommandScope, Error, ErrorCode, NativeEvent, Result, SecretPolicy, TaskSourceBatch,
+    CommandScope, Error, ErrorCode, NativeEvent, Result, SecretPolicy, TaskInputCorrections,
+    TaskSourceBatch,
 };
 use eliot_plugin::{
     CommitSink, PeerClient,
     peer::journal::{Batch, Journal},
 };
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::{
     sync::{Arc, Mutex},
     time::Duration,
@@ -123,12 +124,53 @@ impl TaskSource {
         Ok(())
     }
 
-    pub(super) async fn retain(
+    pub(super) async fn retain(&self, kind: &str, native_id: String, data: Value) -> Result<()> {
+        self.retain_events(vec![NativeEvent {
+            kind: kind.to_owned(),
+            native_id,
+            data,
+            ts: None,
+        }])
+        .await
+    }
+
+    pub(super) async fn retain_turn_correction(
         &self,
-        kind: &str,
         native_id: String,
-        mut data: Value,
+        data: Value,
+        input: &TaskInputCorrections,
     ) -> Result<()> {
+        let turn_id = data["turn_id"]
+            .as_str()
+            .filter(|turn| !turn.is_empty())
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorCode::SourceIntegrity,
+                    "Muse Task correction requires an exact turn",
+                )
+            })?;
+        if data["command_id"] != input.operation_id {
+            return Err(Error::new(
+                ErrorCode::ScopeMismatch,
+                "Muse Task correction names a different input",
+            ));
+        }
+        let receipt = NativeEvent {
+            kind: "turn.notice".to_owned(),
+            native_id: input.native_id(),
+            data: json!({"code":"task_correction_receipt", "input":input, "turn_id":turn_id}),
+            ts: None,
+        };
+        let start = NativeEvent {
+            kind: "turn.started".to_owned(),
+            native_id,
+            data,
+            ts: None,
+        };
+        self.retain_events(vec![start, receipt]).await
+    }
+
+    async fn retain_events(&self, mut events: Vec<NativeEvent>) -> Result<()> {
         if self.0.publisher.is_finished() {
             return Err(Error::new(
                 ErrorCode::SourceIntegrity,
@@ -136,38 +178,38 @@ impl TaskSource {
             ));
         }
         let policy = &self.0.policy;
-        if policy.contains_native_key(&data) || policy.contains_native_secret(&native_id) {
-            return Err(Error::new(
-                ErrorCode::SecretInPayload,
-                "Muse Task event binding contains a credential",
-            ));
-        }
-        if kind == "turn.completed" {
-            let mut started_at = self.0.turn_started_at.lock().map_err(|_| {
-                Error::new(
-                    ErrorCode::SourceIntegrity,
-                    "Muse Runtime turn clock is unavailable",
-                )
-            })?;
-            if let Some(started) = *started_at {
-                data["active_elapsed_ms"] = Value::from(started.elapsed_ms()?);
-                *started_at = None;
+        for event in &mut events {
+            if policy.contains_native_key(&event.data)
+                || policy.contains_native_secret(&event.native_id)
+            {
+                return Err(Error::new(
+                    ErrorCode::SecretInPayload,
+                    "Muse Task event binding contains a credential",
+                ));
             }
+            if event.kind == "turn.completed" {
+                let mut started_at = self.0.turn_started_at.lock().map_err(|_| {
+                    Error::new(
+                        ErrorCode::SourceIntegrity,
+                        "Muse Runtime turn clock is unavailable",
+                    )
+                })?;
+                if let Some(started) = *started_at {
+                    event.data["active_elapsed_ms"] = Value::from(started.elapsed_ms()?);
+                    *started_at = None;
+                }
+            }
+            policy.redact_values(&mut event.data);
         }
-        policy.redact_values(&mut data);
+        let native_id = events[0].native_id.clone();
         let scope = self.scope();
         let batch = TaskSourceBatch {
             scope: scope.clone(),
             batch_id: eliot_core::task_revision_digest(
                 format!("{}\0{native_id}", scope.op_id).as_bytes(),
             ),
-            cursor: Some(native_id.clone()),
-            events: vec![NativeEvent {
-                kind: kind.to_owned(),
-                native_id,
-                data,
-                ts: None,
-            }],
+            cursor: Some(native_id),
+            events,
         };
         self.0.sink.retain_task(batch, &self.0.journal).await?;
         self.0

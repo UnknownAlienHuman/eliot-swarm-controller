@@ -56,7 +56,7 @@ mod control_failures;
 mod definitions;
 mod folder_intake;
 mod trigger_checkpoints;
-pub use definitions::AcceptedWorkflowPolicy;
+pub use definitions::{AcceptedWorkflowPolicy, is_definition_decode_failure};
 pub use folder_intake::FolderTaskInput;
 pub use trigger_checkpoints::{TriggerAdmission, TriggerSettlement};
 mod failed_custody;
@@ -444,9 +444,9 @@ pub use task_attempts::{
     RemoteProviderStateClass, TaskAnalysisAdmission, TaskAnalysisRoute, TaskClaimBlockerTransition,
     TaskClaimCandidate, TaskClaimInput, TaskClaimOutcome, TaskCorrectionReadback,
     TaskDetectorSteer, TaskDispatchState, TaskInfraProbe, TaskIntegrationRework, TaskIntentKind,
-    TaskIntentWork, TaskRemoteImportBinding, TaskRemoteRuntime, TaskRuntimeIntent, TaskStopProof,
-    TaskTerminalReadback, TaskTurnAdmission, TaskTurnCapture, TaskWip, TaskWorkspaceCustody,
-    TaskWorkspaceCustodyRow, TaskWorkspaceHandoff,
+    TaskIntentWork, TaskRemoteImportBinding, TaskRemoteRuntime, TaskRuntimeIntent,
+    TaskStopCallback, TaskStopDecision, TaskStopProof, TaskTerminalReadback, TaskTurnAdmission,
+    TaskTurnCapture, TaskWip, TaskWorkspaceCustody, TaskWorkspaceCustodyRow, TaskWorkspaceHandoff,
 };
 pub use task_integration::{
     IntegrationOutcome, IntegrationPhase, IntegrationRebuildInput, TaskCleanupEffect,
@@ -507,6 +507,7 @@ fn translate_sql_error(
     };
     let translated = map_sql_error(&error, failure, statement);
     if (translated.code == ErrorCode::Internal
+        || translated.is_persistence_failure()
         || (report_lock_failure && translated.code == ErrorCode::Busy))
         && let Some(observe) = SQLITE_ERROR_OBSERVER.get()
     {
@@ -569,14 +570,26 @@ fn map_sql_error(
         ErrorCode::Internal,
         format!("SQLite {failure} at {statement}"),
     );
+    if matches!(
+        failure.code,
+        SqliteCode::DatabaseCorrupt | SqliteCode::NotADatabase
+    ) || matches!(
+        failure.extended_code,
+        rusqlite::ffi::SQLITE_IOERR_DATA | rusqlite::ffi::SQLITE_IOERR_CORRUPTFS
+    ) {
+        return error
+            .with_where(SQLITE_CORRUPTION)
+            .with_persistence_failure();
+    }
     match failure.code {
         SqliteCode::SystemIoFailure
         | SqliteCode::DiskFull
         | SqliteCode::ReadOnly
         | SqliteCode::CannotOpen
-        | SqliteCode::DatabaseCorrupt
-        | SqliteCode::NotADatabase => error
-            .with_where("store.sqlite.persistence")
+        | SqliteCode::OutOfMemory
+        | SqliteCode::OperationInterrupted => error
+            .with_code(ErrorCode::Unavailable)
+            .with_where(core::STORE_WRITER_RECOVERING)
             .with_persistence_failure(),
         SqliteCode::ConstraintViolation => error.with_where("store.sqlite.constraint"),
         _ => error.with_where("store.sqlite.statement"),
@@ -612,24 +625,68 @@ fn event_high_water(conn: &Connection) -> Result<i64> {
     .map_err(sql_error!())
 }
 
-fn commit_transaction(tx: Transaction<'_>, write_faulted: &Cell<bool>) -> Result<()> {
+const SQLITE_CORRUPTION: &str = "store.sqlite.corruption";
+const WRITER_PROBE_INTERVAL: Duration = Duration::from_secs(1);
+
+#[derive(Clone, Copy)]
+struct WriterRecovery {
+    incident: Ulid,
+    probe_at: Instant,
+    undo_failed_seal: bool,
+}
+
+#[derive(Default)]
+struct WriterFault {
+    corrupt: Cell<bool>,
+    recovery: Cell<Option<WriterRecovery>>,
+}
+
+impl WriterFault {
+    fn ensure_not_corrupt(&self) -> Result<()> {
+        if self.corrupt.get() {
+            return Err(Error::new(
+                ErrorCode::Unavailable,
+                "Store corruption fenced writes and dispatch; restore the Store before resuming",
+            )
+            .with_where("store.writer_fence"));
+        }
+        Ok(())
+    }
+
+    fn defer_recovery(&self) {
+        if !self.corrupt.get() && self.recovery.get().is_none() {
+            self.recovery.set(Some(WriterRecovery {
+                incident: Ulid::generate(),
+                probe_at: Instant::now() + WRITER_PROBE_INTERVAL,
+                undo_failed_seal: false,
+            }));
+        }
+    }
+
+    fn record(&self, error: &Error) {
+        if error.failure_where.as_deref() == Some(SQLITE_CORRUPTION) {
+            self.corrupt.set(true);
+        } else if error.is_persistence_failure() {
+            self.defer_recovery();
+        }
+    }
+}
+
+fn commit_transaction(tx: Transaction<'_>, write_faulted: &WriterFault) -> Result<()> {
+    write_faulted.ensure_not_corrupt()?;
     let Err(error) = commit_sql(&tx) else {
         return Ok(());
     };
     let error = sql_error!(error, "COMMIT");
-    if error.is_persistence_failure() {
-        write_faulted.set(true);
+    write_faulted.record(&error);
+    if !tx.is_autocommit() {
+        match tx.rollback().map_err(sql_error!(@ "ROLLBACK")) {
+            Ok(()) => return Err(error),
+            Err(rollback) => write_faulted.record(&rollback),
+        }
     }
-    if !tx.is_autocommit() && tx.rollback().map_err(sql_error!(@ "ROLLBACK")).is_ok() {
-        return Err(error);
-    }
-    write_faulted.set(true);
-    if error.code == ErrorCode::Busy {
-        return Err(error
-            .with_code(ErrorCode::Internal)
-            .with_where("store.sqlite.statement"));
-    }
-    Err(error)
+    write_faulted.defer_recovery();
+    Err(error.with_code(ErrorCode::Unknown))
 }
 
 fn commit_sql(tx: &Transaction<'_>) -> rusqlite::Result<()> {
@@ -727,7 +784,7 @@ pub struct Store {
     connection: Connection,
     has_first_owner_message: bool,
     has_event_prune_coverage: bool,
-    write_faulted: Cell<bool>,
+    write_faulted: WriterFault,
     // Each admitted apply holds a clone until its effects and settlement end.
     // Reconciliation can only replace a fence with no live apply holder.
     cleanup_attempts: Arc<()>,
@@ -748,6 +805,7 @@ pub struct Store {
     /// from another holder is a crashed round: it reads as `unknown`.
     goal_holder: String,
     hierarchy_limits: core::api::HierarchyLimits,
+    startup_recovery: Option<capacity::StartupRecovery>,
     capacity_policy: Option<std::sync::Arc<capacity::PolicyLoader>>,
     remote_manager_policy: Option<std::sync::Arc<remote_managers::PolicyLoader>>,
     remote_access_grant_policy: Option<std::sync::Arc<tasks::RemoteAccessGrantLoader>>,
@@ -889,6 +947,7 @@ impl Store {
         connection
             .execute_batch("PRAGMA query_only = ON; BEGIN DEFERRED;")
             .map_err(sql_error!())?;
+        schema::validate_read_only_schema(&connection)?;
         // A read-only stand can contain an older Store, which it cannot migrate.
         let has_first_owner_message = connection
             .query_row(
@@ -909,7 +968,7 @@ impl Store {
             connection,
             has_first_owner_message,
             has_event_prune_coverage,
-            write_faulted: Cell::new(false),
+            write_faulted: WriterFault::default(),
             cleanup_attempts: Arc::new(()),
             autonomy_cache: RefCell::new(None),
             fleet_summaries: RefCell::new(None),
@@ -919,6 +978,7 @@ impl Store {
             retention_attention_advisory_cursor: None,
             goal_holder: String::new(),
             hierarchy_limits: core::api::HierarchyLimits::default(),
+            startup_recovery: None,
             capacity_policy: None,
             remote_manager_policy: None,
             remote_access_grant_policy: None,
@@ -1001,7 +1061,7 @@ impl Store {
             connection,
             has_first_owner_message: true,
             has_event_prune_coverage: true,
-            write_faulted: Cell::new(false),
+            write_faulted: WriterFault::default(),
             cleanup_attempts: Arc::new(()),
             autonomy_cache: RefCell::new(None),
             fleet_summaries: RefCell::new(None),
@@ -1012,6 +1072,7 @@ impl Store {
             git_observed_at: BTreeMap::new(),
             goal_holder: Ulid::generate().to_string(),
             hierarchy_limits: core::api::HierarchyLimits::default(),
+            startup_recovery: None,
             capacity_policy: None,
             remote_manager_policy: None,
             remote_access_grant_policy: None,
@@ -1032,28 +1093,30 @@ impl Store {
     }
 
     fn ensure_writer_healthy(&self) -> Result<()> {
-        if self.write_faulted.get() {
+        self.write_faulted.ensure_not_corrupt()?;
+        if self.write_faulted.recovery.get().is_some() || !self.connection.is_autocommit() {
+            self.write_faulted.defer_recovery();
             return Err(Error::new(
                 ErrorCode::Unavailable,
-                "Store writer is faulted; reopen the Store before writing or dispatching",
+                "Store writer recovery is pending; retry with the original operation ID",
             )
-            .with_where("store.writer_fence"));
+            .with_where(core::STORE_WRITER_RECOVERING));
         }
         Ok(())
     }
 
     fn fault_on_persistence_error<T>(&self, result: &Result<T>) {
-        if let Err(error) = result
-            && (error.is_persistence_failure() || !self.connection.is_autocommit())
-        {
-            self.write_faulted.set(true);
+        if let Err(error) = result {
+            self.write_faulted.record(error);
+            if !self.connection.is_autocommit() {
+                self.write_faulted.defer_recovery();
+            }
         }
     }
 
-    /// Whether a SQLite persistence failure or unsettled transaction fenced
-    /// this Store instance.
+    /// Whether corruption or pending recovery currently prevents writes and dispatch.
     pub fn is_write_faulted(&self) -> bool {
-        self.write_faulted.get()
+        self.write_faulted.corrupt.get() || self.write_faulted.recovery.get().is_some()
     }
 
     /// Connection-local revision for derived projections. Callers compare
@@ -1654,12 +1717,7 @@ impl Store {
             result,
             now,
         );
-        // A pre-commit statement failure rolls back the receipt and gaps.
-        // Only uncertain COMMIT/rollback or failure to reopen writes fences
-        // this connection; commit_transaction handles the COMMIT case.
-        if outcome.is_err() && !self.connection.is_autocommit() {
-            self.write_faulted.set(true);
-        }
+        self.fault_on_persistence_error(&outcome);
         outcome
     }
 
@@ -1809,11 +1867,17 @@ impl Store {
         };
         if seal
             && committed.is_err()
-            && !self.write_faulted.get()
+            && !self.write_faulted.corrupt.get()
             && let Err(error) = self.connection.pragma_update(None, "query_only", false)
         {
-            self.write_faulted.set(true);
-            return Err(sql_error!(error, "PRAGMA query_only = OFF").with_code(ErrorCode::Internal));
+            let error = sql_error!(error, "PRAGMA query_only = OFF");
+            self.write_faulted.record(&error);
+            self.write_faulted.defer_recovery();
+            if let Some(mut recovery) = self.write_faulted.recovery.get() {
+                recovery.undo_failed_seal = true;
+                self.write_faulted.recovery.set(Some(recovery));
+            }
+            return Err(error.with_code(ErrorCode::Unknown));
         }
         committed?;
         Ok((

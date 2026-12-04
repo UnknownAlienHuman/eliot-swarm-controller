@@ -10,7 +10,6 @@ use tokio::{
 };
 
 use super::Failure;
-use eliot_core::{Error, ErrorCode};
 
 const RPC: &str = "daemon.update.health";
 const OBSERVE_FOR: Duration = Duration::from_secs(30);
@@ -28,13 +27,9 @@ pub(super) async fn readiness(path: &Path) -> Result<(String, bool), Failure> {
             admission,
             store_write_faulted,
         }) => Ok((admission, store_write_faulted)),
-        Ok(_) => Err(Failure::for_read(
-            Error::new(
-                ErrorCode::Unknown,
-                "CLI older than daemon, install the new CLI",
-            )
-            .with_where("client.rpc.decode_result"),
-        )),
+        Ok(_) => Err(Failure::for_read(eliot_client::unreadable_daemon_result(
+            RPC,
+        ))),
         Err(error) => Err(Failure::for_read(error)),
     }
 }
@@ -142,6 +137,7 @@ async fn probes(
                     code: None,
                     origin: None,
                     command_id: None,
+                    message: None,
                 },
             }
         });

@@ -59,6 +59,8 @@ eliot-client зависит из внутренних крейтов тольк�
 
 Открытие существующего data-dir проверяет владельца/права и читает daemon-info и owner token только для владельческого клиента. Создание приватного каталога, ACL, daemon lock, listener и проверка peer принадлежат демону. Общие безопасные операции чтения не дублируются: демон может использовать eliot-client, обратной зависимости нет.
 
+Daemon discovery advertises the major RPC protocol version. The client checks it before sending a request and declares its version in the authenticated envelope. The daemon checks that version before dispatch. Unversioned peers use protocol 1. Releases on the same major may add optional status fields. Required shape or semantic changes need a new major or an explicitly versioned method.
+
 CLI передаёт точный путь собственного исполняемого файла; desktop — путь swarm рядом со своим бинарником. Неявного поиска другого swarm через PATH нет. Запуск: `swarm --data-dir <каталог> daemon --foreground`, остановка: `swarm --data-dir <каталог> daemon stop`. Desktop ожидает готовность до deadline, закрытие окна не останавливает демон.
 
 Два клиента при первом запуске могут одновременно породить демон; эксклюзивная блокировка одного data-dir оставляет один живой процесс. Клиенты ждут его готовности и не захватывают серверную блокировку. Перезапуск из UI остаётся явной операцией stop → start; desktop не выполняет серверный цикл в своём процессе.
@@ -200,7 +202,7 @@ Stop отличается от cancel: held(blocked:owner_stop) сохраняе
 | Метод | Допуск и аргументы | Результат |
 | --- | --- | --- |
 | task.create | owner, либо допустимый project trigger; устойчивый id, полная definition. `definition.mode` — `direct` по умолчанию или `aggregate`; aggregate имеет `kind=report` и создаётся в `held(children)` с `plan_ready=false` | Созданная Task с rev и budget_root_id; повтор id возвращает тот же результат |
-| task.done | Current authenticated Attempt. `{id, text?}`. CLI `swarm task done`. | Records the scoped completion submission and returns its Event sequence. Result verification belongs to Stage 3 item 6. |
+| task.done | Current authenticated executor Attempt. `{id, text?}`. CLI `swarm task done`. | Records the scoped completion submission and returns its Event sequence. Reviewer and analyst Attempts use `task.verdict`. Manager Attempts use `task.plan`. Other roles receive `not_allowed` before a new completion receipt is recorded. Result verification belongs to Stage 3 item 6. |
 | task.note | Current authenticated Attempt. `{id, text}`. CLI `swarm task note`. | Records the scoped note submission and returns its Event sequence. |
 | task.blocked | Current authenticated Attempt. `{id, text}`. CLI `swarm task blocked`. | Records the scoped blocker submission and returns its Event sequence. The controller interprets blocker types in a later slice. |
 | task.manager.start | Явное назначение; по умолчанию менеджера цели назначает controller. Owner либо текущий ProjectAssignment manager для проекта; `{id, task_id, expected_rev}`. Только второй вариант требует действующую project lease | Один bounded manager Attempt на том же goal budget; сохраняет источник полномочия, не создаёт analyst split или отдельный child Task |

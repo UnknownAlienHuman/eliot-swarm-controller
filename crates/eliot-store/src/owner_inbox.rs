@@ -4,7 +4,7 @@ use crate::context::UNDISPATCHED_SWARM_NOTE_SQL;
 use eliot_core::ErrorCode;
 use eliot_core::api::{
     GoalMode, GoalStatus, LaunchIntentState, LaunchIntentView, OwnerAction, OwnerInboxItem,
-    OwnerInboxKind, OwnerWait, SwarmLiveness, TaskGateState, TaskGateSubject,
+    OwnerInboxKind, OwnerWait, SwarmLiveness, TaskGateState, TaskGateSubject, TaskVerdictSubject,
 };
 use eliot_core::liveness::{self, AgentWaitEvidence, LivenessObject, Mover};
 use rusqlite::{CachedStatement, Connection, OptionalExtension, ToSql};
@@ -226,6 +226,7 @@ pub(crate) fn project_item(
     if kind == OwnerInboxKind::Stuck
         && (subject.starts_with("runtime-journal:")
             || subject.starts_with("runtime-adoption:")
+            || subject.starts_with("handoff:agent:")
             || subject.starts_with("disk-reserve:")
             || super::coordination::is_daemon_incident_subject(subject)
             || subject.starts_with("update-stop:"))
@@ -660,8 +661,10 @@ fn project_supervisor_waits(
             "SELECT thread,delivery_id,admitted_at,text FROM messages
          WHERE recipient=0 AND owner_wait_closed_at IS NULL
            AND (thread GLOB 'runtime-journal:*' OR thread GLOB 'runtime-adoption:*'
+                OR thread GLOB 'handoff:agent:*'
                 OR thread GLOB 'update-stop:*' OR thread GLOB 'daemon-restart:*'
-                OR thread GLOB 'daemon-panic:*' OR thread GLOB 'disk-reserve:*')
+                OR thread GLOB 'daemon-panic:*' OR thread GLOB 'disk-reserve:*'
+                OR thread GLOB 'store-writer:*')
            AND (?1 IS NULL OR thread=?1)",
         )
         .map_err(sql_error!())?;
@@ -675,6 +678,29 @@ fn project_supervisor_waits(
             crate::Error::new(ErrorCode::Corrupt, "Supervisor wait Envelope is invalid")
         })?;
         let (informational, actions) = match subject.split(':').collect::<Vec<_>>().as_slice() {
+            ["handoff", "agent", agent_id, generation] => {
+                let generation = generation.parse::<i64>().map_err(|_| {
+                    crate::Error::new(ErrorCode::Corrupt, "Handoff wait generation is invalid")
+                })?;
+                let agent = crate::parse_agent_id(agent_id)?;
+                if crate::load_agent_by_num(db, agent)?
+                    .is_none_or(|agent| agent.generation != generation || agent.archived)
+                {
+                    continue;
+                }
+                (
+                    false,
+                    vec![
+                        action("inspect", "agent.get", json!({"id": agent_id})),
+                        action(
+                            "resume",
+                            "command.submit",
+                            json!({"verb": "resume", "target": agent_id,
+                                   "expected_generation": generation, "args": {}}),
+                        ),
+                    ],
+                )
+            }
             [_, "agent", agent_id, _] => (
                 false,
                 vec![action("inspect", "agent.get", json!({"id": agent_id}))],
@@ -684,7 +710,9 @@ fn project_supervisor_waits(
                 vec![action("inspect", "task.get", json!({"task_id": task_id}))],
             ),
             [_, "retention", name] if !name.is_empty() => (true, Vec::new()),
-            ["daemon-restart" | "daemon-panic", id] if ulid::Ulid::from_string(id).is_ok() => {
+            ["daemon-restart" | "daemon-panic" | "store-writer", id]
+                if ulid::Ulid::from_string(id).is_ok() =>
+            {
                 (true, Vec::new())
             }
             ["disk-reserve", volume] if volume.parse::<u64>().is_ok() => (false, Vec::new()),
@@ -3074,15 +3102,31 @@ fn project_task_owner_wait(
     if row.status == TaskStatus::Held && wait.reason == "budget" {
         project_budget_gate(db, &row.task_id, &mut wait, &mut choices)?;
     }
+    let mut inspect_args = json!({"task_id": row.task_id});
     if matches!(
         wait.reason.as_str(),
-        "gate:accept_review" | "gate:analysis_verdict"
+        "gate" | "gate:accept_review" | "gate:analysis_verdict"
     ) && let Some(gate) = super::task_attempts::verdict_task_gate_on(db, &row.task_id)?
     {
+        let report_gate = matches!(
+            gate.subject,
+            TaskGateSubject::AcceptReview {
+                result: TaskVerdictSubject::Report { .. },
+                ..
+            }
+        );
+        if report_gate {
+            inspect_args["section"] = json!("result");
+            inspect_args["rev"] = json!(gate.rev);
+            wait.next_step = "Read the saved report to decide the acceptance Gate.".to_owned();
+            wait.owner_action = Some("Approve or reject the saved report.".to_owned());
+        }
         if super::tasks::task_infra_custody_open_on(db, &row.task_id)? {
             wait.next_step =
                 "Swarm will recheck the Gate after the assigned Runtime drains.".to_owned();
             wait.owner_action = None;
+        } else if report_gate {
+            append_task_gate_choices(&mut choices, &gate);
         } else {
             choices.push(approve_task_gate(&gate));
         }
@@ -3095,11 +3139,7 @@ fn project_task_owner_wait(
     {
         append_task_gate_choices(&mut choices, &gate);
     }
-    choices.push(action(
-        "inspect",
-        "task.get",
-        json!({"task_id": row.task_id}),
-    ));
+    choices.push(action("inspect", "task.get", inspect_args));
     let mut detail = row.detail;
     let mut executor_gate_id = None;
     if row.status == TaskStatus::Held

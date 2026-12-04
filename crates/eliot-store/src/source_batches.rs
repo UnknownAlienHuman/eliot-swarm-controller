@@ -2838,17 +2838,6 @@ fn source_batch_error(error: Error) -> Error {
 
 // If COMMIT fails, an explicit rollback proves no write. Otherwise preserve
 // the SQLite detail and let the source recover by its original batch id.
-fn commit_source_batch(tx: Transaction<'_>, write_faulted: &Cell<bool>) -> Result<()> {
-    let Err(error) = commit_sql(&tx) else {
-        return Ok(());
-    };
-    let error = source_batch_error(sql_error!(error, "COMMIT"));
-    if error.is_persistence_failure() {
-        write_faulted.set(true);
-    }
-    if !tx.is_autocommit() && tx.rollback().map_err(sql_error!(@ "ROLLBACK")).is_ok() {
-        return Err(error);
-    }
-    write_faulted.set(true);
-    Err(error.with_code(ErrorCode::Unknown))
+fn commit_source_batch(tx: Transaction<'_>, write_faulted: &WriterFault) -> Result<()> {
+    commit_transaction(tx, write_faulted).map_err(source_batch_error)
 }

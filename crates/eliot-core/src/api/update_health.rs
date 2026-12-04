@@ -73,6 +73,12 @@ pub struct UpdateStartEvidence {
     pub origin: Option<FailureOrigin>,
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub command_id: Option<String>,
+    /// Bounded refusal reason. Carries the exact field and reason so a
+    /// refused readiness probe never lands in the update report as a bare
+    /// code (D41: a removed worktree refused with `profile_error` and no
+    /// detail). Absent on ready rows and on evidence from older daemons.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub message: Option<String>,
 }
 
 #[derive(Default, JsonSchema, Clone, Debug, Serialize, Deserialize)]

@@ -456,6 +456,19 @@ async fn raw_client_call_measured(
     policy: &SecretPolicy,
     mut timings: Option<&mut CallTimings>,
 ) -> Result<Value> {
+    use eliot_core::rpc::{
+        DAEMON_RPC_PROTOCOL, DAEMON_RPC_PROTOCOL_FIELD, LEGACY_DAEMON_RPC_PROTOCOL,
+    };
+    let daemon_protocol = daemon.rpc_protocol.unwrap_or(LEGACY_DAEMON_RPC_PROTOCOL);
+    if daemon_protocol != DAEMON_RPC_PROTOCOL {
+        return Err(before_send(Error::new(
+            ErrorCode::Unsupported,
+            format!(
+                "Daemon RPC protocol {daemon_protocol} (release {}) differs from this CLI's protocol {DAEMON_RPC_PROTOCOL}. Use the CLI from the running daemon's release or start the matching daemon.",
+                daemon.diagnostic_version,
+            ),
+        )));
+    }
     let mut envelope = serde_json::Map::new();
     let id = auth
         .get("remote_call")
@@ -464,6 +477,12 @@ async fn raw_client_call_measured(
         .unwrap_or_else(|| Value::String(Ulid::generate().to_string()));
     envelope.insert("_auth".to_owned(), auth);
     envelope.insert("_payload".to_owned(), params.clone());
+    if daemon.rpc_protocol.is_some() {
+        envelope.insert(
+            DAEMON_RPC_PROTOCOL_FIELD.to_owned(),
+            json!(DAEMON_RPC_PROTOCOL),
+        );
+    }
     if timings.is_some() {
         envelope.insert("_timing".to_owned(), Value::Bool(true));
     }
@@ -804,19 +823,21 @@ pub async fn wait_command(
 
 fn decode_client_result<R: DeserializeOwned>(method: &str, result: Result<Value>) -> Result<R> {
     let result = result?;
-    let context = match method {
-        "events.bounds" => "events.bounds returned a malformed typed result",
-        "events.read" => "events.read returned a malformed typed result",
-        "events.subscribe" => "events.subscribe returned a malformed typed result",
-        "daemon.status" | "daemon.update.health" => "CLI older than daemon, install the new CLI",
-        _ => "daemon returned a malformed typed result",
-    };
-    let decode_error =
-        || Error::new(ErrorCode::Unknown, context).with_where("client.rpc.decode_result");
     if !result.is_object() && !result.is_null() {
-        return Err(decode_error());
+        return Err(unreadable_daemon_result(method));
     }
-    serde_json::from_value(result).map_err(|_| decode_error())
+    serde_json::from_value(result).map_err(|_| unreadable_daemon_result(method))
+}
+
+/// A reply arrived, but its shape cannot confirm the result for this client.
+pub fn unreadable_daemon_result(method: &str) -> Error {
+    let mut message = format!(
+        "The daemon replied to {method} with a result this CLI cannot read. Use the CLI from the running daemon's release."
+    );
+    if !is_read_only(method) {
+        message.push_str(" Read back the original mutation ID before retrying.");
+    }
+    Error::new(ErrorCode::Unknown, message).with_where("client.rpc.decode_result")
 }
 
 fn core_error(error: RpcError, policy: &SecretPolicy) -> Error {

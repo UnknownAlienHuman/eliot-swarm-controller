@@ -722,7 +722,7 @@ impl Router {
 
     /// Move owed work off a held or ended session or a withheld response.
     /// Nothing is reserved until a successor is actually eligible.
-    pub(crate) async fn run_automatic_handoffs(&self) -> Result<()> {
+    pub(crate) async fn run_automatic_handoffs(&self, lost_after_id: &mut i64) -> Result<()> {
         if self.inner.mode.load(Ordering::SeqCst) != MODE_OPEN {
             return Ok(());
         }
@@ -732,6 +732,7 @@ impl Router {
             now_ms(),
             HANDOFF_BATCH,
             routing.auto_handoff(),
+            lost_after_id,
         )?;
         for candidate in candidates {
             let enabled = match candidate.reason {
@@ -783,7 +784,13 @@ impl Router {
                 return Err(error);
             };
             let mut store = self.inner.store.lock().await;
-            let events = store.record_handoff_waiting(candidate, &message, blocked, now_ms())?;
+            let events = store.record_handoff_waiting(
+                candidate,
+                &message,
+                blocked,
+                super::routing::handoff_fallback_empty(&error),
+                now_ms(),
+            )?;
             self.publish_locked(&events);
             return Ok(());
         }

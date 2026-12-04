@@ -46,13 +46,14 @@ pub(crate) async fn run(
     let reactions_enabled = initial.attention.provider_refusal.enabled;
     tokio::try_join!(
         run_retention(
-            store,
+            store.clone(),
             data_root,
             Arc::clone(&policy),
             initial,
             shutdown.clone()
         ),
         run_provider_maintenance(
+            store,
             router.clone(),
             Arc::clone(&policy),
             shutdown.clone(),
@@ -229,6 +230,7 @@ async fn run_missing_worktree_reconciliation(
 }
 
 async fn run_provider_maintenance(
+    store: crate::rpc_latency::StoreHandle,
     router: crate::router::Router,
     policy: Arc<SecretPolicy>,
     mut shutdown: watch::Receiver<bool>,
@@ -239,15 +241,28 @@ async fn run_provider_maintenance(
     let mut provider_probe_tasks = tokio::task::JoinSet::new();
     let mut handoff_ticker = tokio::time::interval(AUTOMATIC_HANDOFF_INTERVAL);
     handoff_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut lost_after_id = 0;
     loop {
         tokio::select! {
             _ = handoff_ticker.tick() => {
-                if let Err(error) = router.run_automatic_handoffs().await {
+                if let Err(error) = router.run_automatic_handoffs(&mut lost_after_id).await {
                     logging::record(&policy, "daemon.automatic_handoffs_failed", &[], Some(&error));
                 }
                 continue;
             }
             _ = provider_ticker.tick() => {
+                let (recovered, writer_faulted) = {
+                    let mut store = store.lock().await;
+                    let recovered = matches!(store.recover_writer(now_ms()), Ok(true));
+                    (recovered, store.is_write_faulted())
+                };
+                if writer_faulted {
+                    continue;
+                }
+                if recovered {
+                    logging::record(&policy, "store.writer_recovered", &[], None);
+                    router.signal_launch_arbitration();
+                }
                 if let Err(error) = router.expire_next_input_contexts().await {
                     logging::record(&policy, "daemon.context_expiry_failed", &[], Some(&error));
                 }

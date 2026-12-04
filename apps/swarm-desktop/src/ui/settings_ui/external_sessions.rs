@@ -101,6 +101,7 @@ impl DesktopApp {
             cursor,
             archived: false,
             limit: 100,
+            adoption_preflight: None,
         };
         let _task = context.spawn_background(move |_| {
             let reply = client::block_on(client::call(&data_dir, &request))

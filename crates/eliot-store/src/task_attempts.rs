@@ -24,7 +24,7 @@ pub use analysis::{TaskAnalysisAdmission, TaskAnalysisRoute};
 pub use corrections::TaskCorrectionReadback;
 pub(super) use corrections::settle_task_input_corrections;
 pub(super) use detector::record_task_turn_observation_tx;
-pub use detector::{TaskDetectorSteer, TaskTurnCapture};
+pub use detector::{TaskDetectorSteer, TaskStopCallback, TaskStopDecision, TaskTurnCapture};
 use eliot_core::{
     AcceptedRouteBinding, AttemptRole, AttemptStatus, BudgetCharge, ClaimBlocker,
     ClaimBlockerReason, ClaimFacts, CommandScope, NativeWorkEvidence, ProcessIdentity, TaskAttempt,
@@ -485,12 +485,12 @@ fn task_turn_cost(
     if input < 0 || output < 0 {
         return Ok(None);
     }
-    let price: Option<String> = db!(conn.query_row(
-        "SELECT json_extract(entry.value,'$.price') FROM accepted_definitions d,json_each(d.definition,'$.route') entry
-         WHERE d.kind='routes' AND d.revision=?1 AND json_extract(entry.value,'$.id')=?2",
-        params![route.routes_rev,route.route_id], |row| row.get(0),
-    ).optional());
-    let Some(price) = price.and_then(|price| serde_json::from_str::<[f64; 2]>(&price).ok()) else {
+    let price = match definitions::route_at_binding(conn, route) {
+        Ok(route) => route.and_then(|route| serde_json::from_value::<[f64; 2]>(route.price).ok()),
+        Err(error) if definitions::is_definition_decode_failure(&error) => None,
+        Err(error) => return Err(error),
+    };
+    let Some(price) = price else {
         return Ok(None);
     };
     let cost = (input as f64 / 1_000_000.0) * price[0] + (output as f64 / 1_000_000.0) * price[1];
@@ -675,7 +675,7 @@ fn task_turn_receipts(
              FROM events
              WHERE task_id=?1 AND task_gen=?2 AND attempt_id=?3 AND family='turn'
                AND ((source='runtime' AND native_id IS NOT NULL)
-                    OR (source='native_readback' AND kind='turn.completed')
+                    OR (source IN ('native_readback','runtime_exit') AND kind='turn.completed')
                     OR (source='daemon' AND kind='turn.unknown'
                         AND json_extract(data,'$.reason')=?5))
                AND kind IN ('turn.started','turn.completed','turn.unknown')
@@ -788,7 +788,7 @@ fn task_attempt_usage_turns(
              FROM events
              WHERE task_id=?1 AND task_gen=?2 AND attempt_id=?3 AND family='turn'
                AND ((source='runtime' AND native_id IS NOT NULL)
-                    OR (source='native_readback' AND kind='turn.completed')
+                    OR (source IN ('native_readback','runtime_exit') AND kind='turn.completed')
                     OR (source='daemon' AND kind='turn.unknown' AND json_extract(data,'$.reason')=?5))
                AND kind IN ('turn.started','turn.completed','turn.unknown','turn.usage')
                AND json_type(data,'$.turn_id')='text' AND json_extract(data,'$.turn_id')<>''
@@ -1404,14 +1404,7 @@ fn require_task_terminal_turn<'a>(
         };
     };
     let runtime_id = runtime_id.ok_or_else(unproven_task_terminal_turn)?;
-    let committed: bool = db!(conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM events WHERE task_id=?1 AND task_gen=?2 AND attempt_id=?3
-          AND runtime_id=?4 AND source IN ('runtime','native_readback') AND kind='turn.completed'
-          AND json_extract(data,'$.turn_id')=?5
-          AND json_extract(data,'$.outcome') IN ('success','failure','interrupted'))",
-        params![scope.task, scope.r#gen, scope.attempt_id, runtime_id, turn],
-        |row| row.get(0),
-    ));
+    let committed = task_terminal_outcome(conn, scope, &runtime_id, &turn)?.is_some();
     let mut pending_terminal = false;
     if let Some(source) = pending_source {
         if source.op_id != runtime_id || source.execution_scope() != scope.execution_scope() {
@@ -1434,6 +1427,29 @@ fn require_task_terminal_turn<'a>(
     } else {
         Err(unproven_task_terminal_turn())
     }
+}
+
+fn task_terminal_outcome(
+    conn: &Connection,
+    scope: &CommandScope,
+    runtime_id: &str,
+    turn: &str,
+) -> Result<Option<String>> {
+    // The native session binding is immutable for an Attempt. A promptless
+    // resume can retain its exact turn while changing the Runtime start ID.
+    Ok(db!(conn
+        .query_row(
+            "SELECT json_extract(data,'$.outcome') FROM events
+         WHERE task_id=?1 AND task_gen=?2 AND attempt_id=?3 AND kind='turn.completed'
+           AND ((source IN ('runtime','native_readback') AND runtime_id IS NOT NULL)
+                OR (source='runtime_exit' AND runtime_id=?4))
+           AND json_extract(data,'$.turn_id')=?5
+           AND json_extract(data,'$.outcome') IN ('success','failure','interrupted')
+         ORDER BY (source='runtime_exit'),seq DESC LIMIT 1",
+            params![scope.task, scope.r#gen, scope.attempt_id, runtime_id, turn],
+            |row| row.get(0),
+        )
+        .optional()))
 }
 
 fn unproven_task_terminal_turn() -> Error {
@@ -1506,11 +1522,7 @@ fn task_terminal_readback_on(
     let start = runtime::load_task_runtime_intent_on(conn, &runtime)?
         .ok_or_else(unproven_task_terminal_turn)?;
     let harness = start.attempt.route_binding.harness;
-    if start.process_identity.as_ref() != Some(process)
-        || core::api::HarnessCapabilities::of(&harness)
-            .frozen_store_environment
-            .is_none()
-    {
+    if start.process_identity.as_ref() != Some(process) {
         return Ok(None);
     }
     Ok(start
@@ -1896,6 +1908,7 @@ pub(super) mod runtime {
                 .as_deref()
                 .map(decode_runtime_json)
                 .transpose()?,
+            recovery_exit: reason.recovery_exit,
             revision_boundary_deadline_ms: running_revision_created_at
                 .map(|created_at| created_at.saturating_add(REVISION_BOUNDARY_WAIT_MS)),
         }))
@@ -3328,10 +3341,14 @@ pub(super) mod runtime {
                 events.extend(super::analysis::resolve_review_stop_tx(tx, scope, now)?);
             }
             if stop_reason.as_deref() == Some("false_done") && transition.state.status == TaskStatus::Running {
-                let continuation = park.then(|| task_check_continuation_on(
-                    tx, &scope.task, format!("continue-{}",scope.op_id),
-                    "Swarm found no committed diff against the Workspace base. Commit the requested changes before submitting done again.".to_owned(),
-                )).transpose()?;
+                let continuation = park.then(|| {
+                    let detail = if task_summary(tx, &scope.task)?.kind == core::api::TaskKind::Report {
+                        super::super::check_runs::MISSING_REPORT_DETAIL
+                    } else {
+                        "Swarm found no committed diff against the Workspace base. Commit the requested changes before submitting done again."
+                    };
+                    task_check_continuation_on(tx, &scope.task, format!("continue-{}",scope.op_id), detail.to_owned())
+                }).transpose()?;
                 let next = reduce_task_execution(&transition.state, &TaskExecutionEvent::ContinueFalseDone {
                     scope: scope.clone(), continuation,
                 })?;
@@ -3520,6 +3537,55 @@ pub(super) mod runtime {
             }
             load_task_runtime_intent_on(tx, &scope)?.ok_or_else(|| Error::new(ErrorCode::SourceIntegrity, "Task readback was not persisted"))
         })
+        }
+
+        /// Retain the process and source readback before capturing Workspace WIP.
+        /// The readback stays open until the normal stop transaction settles it.
+        pub fn record_task_start_recovery_exit(
+            &mut self,
+            start: &CommandScope,
+            readback: &CommandScope,
+            proof: &TaskStopProof,
+        ) -> Result<()> {
+            let TaskStopProof::ProcessExited { identity, .. } = proof else {
+                return Err(Error::new(
+                    ErrorCode::ProcessCustodyUnproven,
+                    "Task recovery requires a recorded process exit",
+                ));
+            };
+            validate_process_identity(identity)?;
+            self.task_write(|tx| {
+                require_start_receipt_state(tx, start, &["sending", "unknown", "applied"])?;
+                let probe = load_task_runtime_intent_on(tx, readback)?.ok_or_else(|| {
+                    Error::new(ErrorCode::NotFound, "Task recovery readback was not found")
+                })?;
+                if readback.execution_scope() != start.execution_scope()
+                    || readback.rev != start.rev
+                    || probe.intent_kind != TaskIntentKind::Readback
+                    || !matches!(
+                        probe.dispatch_state,
+                        TaskDispatchState::Sending | TaskDispatchState::Unknown
+                    )
+                    || probe.process_identity.as_ref() != Some(identity)
+                    || wip_start_on(tx, start)?.0 != *start
+                {
+                    return Err(Error::new(
+                        ErrorCode::ScopeMismatch,
+                        "Task exit evidence does not match its retained Runtime readback",
+                    ));
+                }
+                require_task_terminal_turn(tx, start, None, [])?;
+                let mut reason = TaskIntentReason::read(db!(tx.query_row(
+                    "SELECT reason FROM task_runtime_intents WHERE op_id=?1",
+                    [&readback.op_id],
+                    |row| row.get(0),
+                )))?;
+                if reason.recovery_exit.is_none() {
+                    reason.recovery_exit = Some(proof.clone());
+                    write_task_intent_reason_tx(tx, &readback.op_id, &reason)?;
+                }
+                Ok(())
+            })
         }
 
         /// Settle the existing readback intent against the live Runtime.
@@ -3714,6 +3780,13 @@ pub(super) mod runtime {
                 && (stopping.status == TaskStatus::Running
                     || (stopping.status == TaskStatus::Claimed && now < intent.attempt.deadline_ms)
                     || retry_manager);
+            let interrupted_turn = if retry && let Some(turn) = intent.turn_id.as_deref()
+                && task_terminal_outcome(tx, start, &start.op_id, turn)?.as_deref() == Some("interrupted")
+            {
+                Some(turn)
+            } else {
+                None
+            };
             let current = stopping.current_attempt.as_ref().ok_or_else(||
                 Error::new(ErrorCode::SourceIntegrity, "Task recovery has no current Attempt"))?;
             stop_scope.validate_owner(current)?;
@@ -3726,11 +3799,23 @@ pub(super) mod runtime {
                 now_ms: now,
                 retry_start_op_id: retry.then(|| resume_op_id.to_owned()),
             })?;
+            if let Some(turn) = interrupted_turn {
+                let [TaskExecutionIntent::Start { scope }] = settled.intents.as_slice() else {
+                    return Err(Error::new(ErrorCode::SourceIntegrity, "Interrupted Task recovery did not plan a continuation"));
+                };
+                settled.intents = vec![TaskExecutionIntent::Continue {
+                    scope: scope.clone(),
+                    text: format!("Swarm recovered this Task after turn {turn} was interrupted. Read the current Task card and inspect the Workspace. Reconcile the interrupted turn's effects before continuing. Repeat an effect only after verifying it did not occur."),
+                }];
+            }
             for fact in &mut settled.facts {
                 if let TaskExecutionFact::StopConfirmed { scope } = fact {
                     *scope = stop_scope.clone();
                 }
             }
+            // Check the exiting writer's scanned WIP before the replacement
+            // start becomes the latest start for this Attempt.
+            let retained_wip = stop_wip_json(tx, &stop_scope, &proof, wip)?;
             events.extend(persist_task_execution_transition_tx(tx, &settled, None, now)?);
             tx.execute(
                 "UPDATE task_attempt_custody SET stop_proof_json=CASE WHEN ?6 THEN NULL ELSE ?4 END,
@@ -3741,7 +3826,7 @@ pub(super) mod runtime {
             tx.execute(
                 "UPDATE task_runtime_intents SET state='confirmed_absent',updated_at=?2,wip_json=?3
                  WHERE op_id=?1 AND kind='stop' AND state IN ('planned','sending','unknown')",
-                params![stop_scope.op_id, now, stop_wip_json(tx, &stop_scope, &proof, wip)?],
+                params![stop_scope.op_id, now, retained_wip],
             ).map_err(sql_error!())?;
             settle_task_readback_on(tx, start, now)?;
             retire_unknown_task_starts(tx, start, now)?;
@@ -3756,7 +3841,7 @@ pub(super) mod runtime {
                     "UPDATE task_attempt_custody SET turn_start_op_id=NULL,turn_start_state=NULL,
                        turn_id=NULL,updated_at=?5
                      WHERE task_id=?1 AND gen=?2 AND attempt_id=?3
-                       AND (?4 OR EXISTS (
+                       AND (?7 OR ((?4 OR EXISTS (
                          SELECT 1 FROM task_runtime_intents i
                          WHERE i.task_id=?1 AND i.gen=?2 AND i.attempt_id=?3 AND i.rev=?6
                            AND i.kind='revision_changed' AND i.state IN ('planned','sending','unknown','applied')
@@ -3766,8 +3851,9 @@ pub(super) mod runtime {
                          WHERE i.task_id=?1 AND i.gen=?2 AND i.attempt_id=?3 AND i.rev=?6
                            AND i.kind='revision_changed' AND i.state='applied'
                            AND task_attempt_custody.turn_start_op_id='task-turn-' || i.op_id
-                       )",
-                    params![start.task, start.r#gen, start.attempt_id, start.rev < stopping.rev, now, stopping.rev],
+                       )))",
+                    params![start.task, start.r#gen, start.attempt_id, start.rev < stopping.rev, now, stopping.rev,
+                        interrupted_turn.is_some()],
                 ).map_err(sql_error!())?;
             }
             // Process exit closes outstanding delivery to the old endpoint.
@@ -3897,7 +3983,7 @@ pub(super) mod runtime {
         pub fn rearm_task_planned_claims_on_boot(&mut self, now: i64) -> Result<usize> {
             self.task_write(|tx| {
             let attempts = tx.prepare_cached(
-                "SELECT a.task_id,a.gen,a.attempt_id,w.definition FROM task_attempts a
+                "SELECT a.task_id,a.gen,a.attempt_id,t.workflow_rev FROM task_attempts a
                  JOIN tasks t ON t.id=a.task_id AND t.current_attempt_id=a.attempt_id
                  JOIN accepted_definitions w ON w.kind='workflow' AND w.revision=t.workflow_rev
                  JOIN task_attempt_custody c ON c.attempt_id=a.attempt_id
@@ -3907,10 +3993,16 @@ pub(super) mod runtime {
                    AND EXISTS(SELECT 1 FROM task_runtime_intents i WHERE i.attempt_id=a.attempt_id AND i.kind='start' AND i.state='planned')
                    AND NOT EXISTS(SELECT 1 FROM task_runtime_intents i WHERE i.attempt_id=a.attempt_id AND i.kind='start' AND i.state!='planned')"
             ).map_err(sql_error!())?.query_map([now], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?, row.get::<_, String>(2)?, row.get::<_, String>(3)?))
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?, row.get::<_, String>(2)?, row.get::<_, i64>(3)?))
             }).map_err(sql_error!())?.collect::<rusqlite::Result<Vec<_>>>().map_err(sql_error!())?;
-            for (task, generation, attempt, workflow) in &attempts {
-                let workflow: core::api::WorkflowDefinition = decode_runtime_json(workflow)?;
+            let mut rearmed = 0;
+            for (task, generation, attempt, workflow_rev) in &attempts {
+                let workflow = match definitions::workflow_at_revision(tx, *workflow_rev) {
+                    Ok(Some(workflow)) => workflow,
+                    Ok(None) => continue,
+                    Err(error) if definitions::is_definition_decode_failure(&error) => continue,
+                    Err(error) => return Err(error),
+                };
                 let ttl = i64::try_from(workflow.limits.claim_ttl_min).map_err(|_| {
                     Error::new(ErrorCode::SourceIntegrity, "Task claim TTL exceeds Store range")
                 })?.saturating_mul(60_000);
@@ -3922,8 +4014,9 @@ pub(super) mod runtime {
                     "UPDATE task_attempt_custody SET claim_deadline_rearmed=1,updated_at=?4 WHERE task_id=?1 AND gen=?2 AND attempt_id=?3",
                     params![task, generation, attempt, now],
                 ).map_err(sql_error!())?;
+                rearmed += 1;
             }
-            Ok(attempts.len())
+            Ok(rearmed)
         })
         }
 
@@ -5044,6 +5137,8 @@ pub struct TaskRuntimeIntent {
     pub continuation: Option<String>,
     pub recovery_deferred: bool,
     pub recovery_start: Option<CommandScope>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery_exit: Option<TaskStopProof>,
     pub revision_boundary_deadline_ms: Option<i64>,
     pub changed_at_ms: i64,
 }
@@ -5160,6 +5255,8 @@ pub(super) struct TaskOwnerWaitRow {
 struct TaskIntentReason {
     reason: Option<String>,
     wait: Option<TaskIntentWait>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    recovery_exit: Option<TaskStopProof>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     corrections: Vec<corrections::CorrectionDelivery>,
 }
@@ -6789,12 +6886,14 @@ impl Store {
         task_terminal_readback_on(&self.connection, scope, original, process)
     }
 
-    pub fn record_task_terminal_readback(
+    /// The host has proved this Runtime family's exit and drained its source.
+    /// Missing native history settles the execution as interrupted by exit.
+    pub fn record_task_terminal_after_exit(
         &mut self,
         scope: &CommandScope,
         process: &ProcessIdentity,
         readback: &TaskTerminalReadback,
-        outcome: core::api::TurnResolveStatus,
+        native_outcome: Option<core::api::TurnResolveStatus>,
         now: i64,
     ) -> Result<Option<Event>> {
         self.task_write(|tx| {
@@ -6809,10 +6908,13 @@ impl Store {
                 Err(error) => return Err(error),
             }
             use eliot_core::{TurnOutcome, api::TurnResolveStatus};
-            let outcome = match outcome {
-                TurnResolveStatus::Completed => TurnOutcome::Success,
-                TurnResolveStatus::Failed => TurnOutcome::Failure,
-                TurnResolveStatus::Interrupted => TurnOutcome::Interrupted,
+            let (source, outcome) = match native_outcome {
+                Some(TurnResolveStatus::Completed) => ("native_readback", TurnOutcome::Success),
+                Some(TurnResolveStatus::Failed) => ("native_readback", TurnOutcome::Failure),
+                Some(TurnResolveStatus::Interrupted) => {
+                    ("native_readback", TurnOutcome::Interrupted)
+                }
+                None => ("runtime_exit", TurnOutcome::Interrupted),
             };
             let event = EventInsert {
                 ts: now,
@@ -6820,7 +6922,7 @@ impl Store {
                 family: Some(family_for_kind("turn.completed")?),
                 agent: None,
                 generation: Some(readback.runtime.r#gen),
-                source: "native_readback",
+                source,
                 native_id: None,
                 cursor: None,
                 payload_digest: None,
@@ -7020,17 +7122,27 @@ impl Store {
                 });
             }
             if kind == TaskFactKind::Done {
+                let role: AttemptRole = db!(tx.query_row(
+                    "SELECT role FROM task_attempts WHERE attempt_id=?1",
+                    [&scope.attempt_id],
+                    |row| read_task_enum(row, 0),
+                ));
+                let refusal = match role {
+                    AttemptRole::Executor => None,
+                    AttemptRole::Reviewer | AttemptRole::Analyst => Some(
+                        "Only the executor can submit task.done. Submit the verdict with task.verdict.",
+                    ),
+                    AttemptRole::Manager => Some(
+                        "Only the executor can submit task.done. Submit the plan with task.plan.",
+                    ),
+                };
+                if let Some(message) = refusal {
+                    return Err(Error::new(ErrorCode::NotAllowed, message)
+                        .with_where("store.task.done.role"));
+                }
                 let task = task_summary(tx, &scope.task)?;
                 if request.no_change && task.kind != core::api::TaskKind::Change {
                     return Err(Error::invalid_field("no_change", "a change Task"));
-                }
-                if task.kind == core::api::TaskKind::Report
-                    && request
-                        .text
-                        .as_deref()
-                        .is_none_or(|text| text.trim().is_empty())
-                {
-                    return Err(Error::invalid_field("text", "nonblank report artifact"));
                 }
                 let sql = format!(
                     "SELECT EXISTS(SELECT 1 {} AND t.id=?1)",
@@ -7693,12 +7805,11 @@ impl Store {
             }
             blockers.sort_by(|left,right| (left.reason as u8,&left.blocking_ids).cmp(&(right.reason as u8,&right.blocking_ids)));
             blockers.dedup_by(|left,right| left.reason==right.reason && left.blocking_ids==right.blocking_ids);
-            let workflow_row: Option<(i64,String)> = tx.query_row(
-                "SELECT revision,definition FROM accepted_definitions WHERE kind='workflow' ORDER BY revision DESC LIMIT 1",[],
-                |row|Ok((row.get(0)?,row.get(1)?))
-            ).optional().map_err(sql_error!())?;
-            let workflow_rev=workflow_row.as_ref().map(|(rev,_)|*rev);
-            let workflow = workflow_row.as_ref().and_then(|(_,raw)|serde_json::from_str::<eliot_core::api::WorkflowDefinition>(raw).ok());
+            let (workflow_rev, workflow) = match definitions::workflow_head(tx) {
+                Ok((rev, workflow)) => (Some(rev), workflow),
+                Err(error) if definitions::is_definition_decode_failure(&error) => (None, None),
+                Err(error) => return Err(error),
+            };
             if workflow.is_none() {
                 push_blocker(&mut blockers,ClaimBlockerReason::Definition,vec![input.task_id.clone()],
                     "Accepted workflow policy is unavailable",None);
@@ -7987,19 +8098,7 @@ enum TaskManagerAuthority {
 }
 
 fn manager_workflow_on(conn: &Connection) -> Result<(i64, WorkflowDefinition)> {
-    let (revision, raw): (i64, String) = db!(conn.query_row(
-        "SELECT revision,definition FROM accepted_definitions WHERE kind='workflow'
-         ORDER BY revision DESC LIMIT 1",
-        [],
-        |row| Ok((row.get(0)?, row.get(1)?)),
-    ));
-    let workflow = serde_json::from_str(&raw).map_err(|_| {
-        Error::new(
-            ErrorCode::SourceIntegrity,
-            "Accepted manager workflow is invalid",
-        )
-    })?;
-    Ok((revision, workflow))
+    tasks::budget_workflow(conn)
 }
 
 fn task_manager_authority_on(

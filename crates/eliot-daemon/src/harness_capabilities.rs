@@ -4,6 +4,13 @@ pub(crate) use eliot_core::api::HarnessCapabilities;
 pub(crate) use eliot_core::api::harness::ProfileCapabilities;
 use eliot_core::api::native_profile::NativeSubagentsPolicy;
 
+pub(crate) fn profile_environments()
+-> impl Iterator<Item = eliot_core::api::harness::ProfileEnvironment> {
+    eliot_core::api::HarnessCapabilities::declarations()
+        .iter()
+        .map(|(_, caps)| caps.profile.environment)
+}
+
 pub fn native_subagents_policy(harness: &str) -> Option<NativeSubagentsPolicy> {
     ProfileCapabilities::of(harness).native_subagents_policy
 }

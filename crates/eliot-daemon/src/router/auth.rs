@@ -9,6 +9,7 @@ use eliot_core::api::{
     TaskPlanRequest,
     discovery::{Method, MethodHandler, MethodPrincipal},
 };
+use eliot_core::rpc::{DAEMON_RPC_PROTOCOL, DAEMON_RPC_PROTOCOL_FIELD, LEGACY_DAEMON_RPC_PROTOCOL};
 use eliot_core::{Command, Error, Result, SubmitCommand};
 use eliot_plugin::sync::LockExt;
 use serde_json::Value;
@@ -26,6 +27,21 @@ impl Router {
                 "daemon params must contain an authentication envelope",
             )
         })?;
+        let protocol = match envelope.remove(DAEMON_RPC_PROTOCOL_FIELD) {
+            None => LEGACY_DAEMON_RPC_PROTOCOL,
+            Some(value) => value.as_u64().ok_or_else(|| {
+                Error::new(
+                    ErrorCode::Invalid,
+                    "Daemon RPC protocol must be a positive integer",
+                )
+            })?,
+        };
+        if protocol != DAEMON_RPC_PROTOCOL {
+            return Err(Error::new(
+                ErrorCode::Unsupported,
+                format!("CLI RPC protocol {protocol} differs from daemon protocol {DAEMON_RPC_PROTOCOL}. Use the CLI from the running daemon's release."),
+            ).with_where("daemon.rpc.protocol"));
+        }
         let auth = envelope.remove("_auth").ok_or_else(|| {
             Error::new(ErrorCode::NotAllowed, "daemon call is missing credentials")
         })?;

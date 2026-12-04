@@ -245,12 +245,26 @@ impl Store {
                 resolution: CommandResolution::Applied,
                 reason: "Owned processes exited and the native reader drained.".into(),
             };
+            // Cancelled update continuation uses the terminal Stop receipt as
+            // its proof gate. Historical settlement only reaches this branch
+            // after the exact generation's owned exit and reader drain were
+            // rechecked by historical_settlement_page above.
+            let outcome = record
+                .command
+                .args
+                .get(eliot_core::UPDATE_STOP_PREPARATION_ARG)
+                .map(|_| {
+                    json!({
+                        "process_custody_exit_proven": true,
+                        "native_source_drain_proven": true,
+                    })
+                });
             events.push(resolve_command_tx(
                 &tx,
                 &record,
                 &command,
                 CommandState::Applied,
-                None,
+                outcome,
                 now,
             )?);
             if let Some(fallback) = &stop.interrupt_fallback {

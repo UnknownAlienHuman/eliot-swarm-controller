@@ -33,6 +33,7 @@ pub mod journal;
 const WRITE_QUEUE_CAPACITY: usize = 16;
 const MAX_PENDING_CALLS: usize = 16;
 const INVALID_FRAME_RESPONSE_TIMEOUT: Duration = Duration::from_secs(30);
+const STORE_RECOVERY_RETRY: Duration = Duration::from_secs(1);
 
 /// Outcome of a low-priority snapshot that yields to the next host request.
 pub enum SnapshotDispatch<T, R = RpcRequest> {
@@ -542,6 +543,9 @@ impl CommitSink {
                 .await
             {
                 Ok(ack) => return Ok((ack, frame, digest)),
+                Err(error) if store_writer_recovering(&error) => {
+                    crate::retry::wait_until(Some(Instant::now() + STORE_RECOVERY_RETRY)).await;
+                }
                 Err(error) if error.failure_where.as_deref() == Some("plugin.events.put") => {
                     source.journal.reject(frame, digest).await?;
                     return Err(error);
@@ -574,14 +578,28 @@ impl CommitSink {
         journal: &journal::Journal,
         deadline: Instant,
     ) -> Result<BatchAck> {
-        if journal::digest(&batch_params(&batch)?)? != digest {
+        let params = batch_params(&batch)?;
+        if journal::digest(&params)? != digest {
             return Err(Error::new(
                 ErrorCode::SourceIntegrity,
                 "Retained Task batch digest does not match its journal frame",
             ));
         }
         let cursor = batch.cursor.clone();
-        let ack = self.put_batch(batch, deadline).await?;
+        let wire_budget = deadline.saturating_duration_since(Instant::now());
+        let mut deadline = deadline;
+        let ack = loop {
+            match self
+                .put_prepared_batch(params.clone(), digest, deadline)
+                .await
+            {
+                Err(error) if store_writer_recovering(&error) => {
+                    crate::retry::wait_until(Some(Instant::now() + STORE_RECOVERY_RETRY)).await;
+                    deadline = Instant::now() + wire_budget;
+                }
+                result => break result?,
+            }
+        };
         if ack.cursor != cursor
             || ack.first_seq < 0
             || ack.last_seq < ack.first_seq
@@ -657,6 +675,7 @@ impl CommitSink {
             })?;
         let value = match self.client.call_prepared(prepared, deadline, permit).await {
             Ok(value) => value,
+            Err(error) if store_writer_recovering(&error) => return Err(error),
             Err(error) if is_definite_batch_rejection(error.code.as_str()) => {
                 return Err(error.with_where("plugin.events.put"));
             }
@@ -677,6 +696,11 @@ impl CommitSink {
             "event batch acknowledgement unavailable",
         )
     }
+}
+
+fn store_writer_recovering(error: &Error) -> bool {
+    error.code == ErrorCode::Unavailable
+        && error.failure_where.as_deref() == Some(eliot_core::STORE_WRITER_RECOVERING)
 }
 
 fn batch_params(batch: impl Serialize) -> Result<Value> {

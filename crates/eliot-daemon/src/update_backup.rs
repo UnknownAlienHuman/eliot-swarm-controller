@@ -1,7 +1,8 @@
 //! Own the private temporary Store copy and the rollback/admission boundary.
 use crate::platform::data_dir::{
-    DaemonLock, DataDir, create_new_private_file, open_private_log_file, replace_file,
-    replace_file_atomically, sync_directory, validate_private_file,
+    DaemonLock, DataDir, MAX_CONFIG_BYTES, create_new_private_file, open_private_log_file,
+    read_private_bytes, replace_file, replace_file_atomically, sync_directory,
+    validate_private_file,
 };
 use eliot_core::ErrorCode;
 use eliot_core::{Error, Result};
@@ -22,9 +23,12 @@ pub(crate) use retention::sweep_runtime_retention;
 const CONTROL_LOG: &str = "control.log";
 const CONTROL_HEAD: &str = "control.head";
 const STORE_REPLACEMENT: &str = "store-replacement";
+pub const STORE_REPLACEMENT_PROTOCOL: u8 = 1;
 const RUNTIME_RESTORE: &str = "runtime-restore";
 const BACKUP_MANIFEST_VERSION: u8 = 2;
 const MAX_BACKUP_MANIFEST_BYTES: u64 = 64 * 1024 * 1024;
+const CONFIG_FILE: &str = "config.toml";
+const MAX_CONFIG_BACKUP_BYTES: usize = MAX_CONFIG_BYTES * 6 + 1024;
 
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -334,18 +338,19 @@ pub fn update_backup_path(root: &Path, id: &str) -> Result<PathBuf> {
     Ok(root.join(format!(".eliot.db.update-{id}.tmp")))
 }
 
-pub fn copy_store_for_update_check(
-    root: &Path,
-    id: &str,
-    retained_backup: Option<&str>,
-) -> Result<PathBuf> {
-    if let Some(backup_id) = retained_backup {
-        let data = DataDir::open_existing(root)?;
-        let point = RuntimeRestorePoint::open(data.path(), backup_id.to_owned())?;
-        copy_database(data.path(), id, &point.store)?;
-        return update_backup_path(data.path(), id);
-    }
+pub fn copy_store_for_update_check(root: &Path, id: &str) -> Result<PathBuf> {
     copy_store_to_private_root(root, root, id)
+}
+
+pub fn copy_rollback_store_for_update_check(
+    root: &Path,
+    backup_id: &str,
+    check_id: &str,
+) -> Result<PathBuf> {
+    let data = DataDir::open_existing(root)?;
+    let point = RuntimeRestorePoint::open(data.path(), backup_id.to_owned())?;
+    copy_database(data.path(), check_id, &point.store)?;
+    update_backup_path(data.path(), check_id)
 }
 
 pub(crate) fn copy_store_to_private_root(
@@ -398,6 +403,10 @@ pub(crate) fn create(root: &Path, id: &str, store: &Store) -> Result<()> {
                 "Store backup manifest exceeds its size limit",
             ));
         }
+        let config = ConfigBackup::capture(root, &manifest.backup_hash)?;
+        let config = serde_json::to_vec(&config)
+            .map_err(|_| restore_gap("could not encode the config.toml backup"))?;
+        replace_file_atomically(root, &config_backup_name(id), &config, true)?;
         // Atomic publication of this fsynced manifest completes the backup.
         replace_file_atomically(root, &backup_manifest_name(id), &raw, true)
     })();
@@ -492,6 +501,81 @@ fn hash_reader(reader: impl Read, operation: &str) -> Result<String> {
 
 fn backup_manifest_name(id: &str) -> String {
     format!("control-backup-{id}.json")
+}
+
+fn config_backup_name(id: &str) -> String {
+    format!(".config.toml.update-{id}.json")
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ConfigBackup {
+    store_hash: String,
+    config_hash: Option<String>,
+    config: Option<String>,
+}
+
+impl ConfigBackup {
+    fn capture(root: &Path, store_hash: &str) -> Result<Self> {
+        let path = root.join(CONFIG_FILE);
+        let config = if existing_store_file(&path)? {
+            let bytes = read_private_bytes(&path, MAX_CONFIG_BYTES).map_err(|error| {
+                Error::new(
+                    error.code,
+                    format!("Cannot back up config.toml: {}", error.message),
+                )
+            })?;
+            Some(
+                String::from_utf8(bytes)
+                    .map_err(|_| restore_gap("config.toml is not valid UTF-8"))?,
+            )
+        } else {
+            None
+        };
+        let config_hash = config
+            .as_deref()
+            .map(|source| eliot_core::task_revision_digest(source.as_bytes()));
+        Ok(Self {
+            store_hash: store_hash.to_owned(),
+            config_hash,
+            config,
+        })
+    }
+
+    fn read_for_store(path: &Path, store_hash: &str) -> Result<(Self, String)> {
+        let bytes = read_private_bytes(path, MAX_CONFIG_BACKUP_BYTES)?;
+        let backup: Self = serde_json::from_slice(&bytes)
+            .map_err(|_| restore_gap("invalid config.toml rollback backup"))?;
+        if backup.store_hash != store_hash
+            || backup
+                .config
+                .as_ref()
+                .is_some_and(|source| source.len() > MAX_CONFIG_BYTES)
+            || backup.config_hash
+                != backup
+                    .config
+                    .as_ref()
+                    .map(|source| eliot_core::task_revision_digest(source.as_bytes()))
+        {
+            return Err(restore_gap(
+                "config.toml backup does not match the retained Store backup",
+            ));
+        }
+        Ok((backup, eliot_core::task_revision_digest(&bytes)))
+    }
+
+    fn restore(&self, root: &Path) -> Result<()> {
+        let path = root.join(CONFIG_FILE);
+        let present = existing_store_file(&path)?;
+        if let Some(config) = &self.config {
+            replace_file_atomically(root, CONFIG_FILE, config.as_bytes(), true)
+        } else if present {
+            fs::remove_file(path).map_err(|error| io_error("restore absent config.toml", error))?;
+            sync_directory(root)
+        } else {
+            Ok(())
+        }
+    }
 }
 
 fn verified_backup_manifest(root: &Path, id: &str, backup: &Path) -> Result<BackupControlManifest> {
@@ -1126,10 +1210,16 @@ pub fn restore_update_backup(
     id: &str,
     previous: &DaemonInfo,
     previous_release_sha256: &str,
+    previous_replacement_protocol: u8,
     lock: &DaemonLock,
 ) -> Result<()> {
     let data = DataDir::open_existing(root)?;
     data.check_lock(lock)?;
+    if previous_replacement_protocol != STORE_REPLACEMENT_PROTOCOL {
+        return Err(restore_gap(
+            "previous release has not confirmed it can resume this Store replacement",
+        ));
+    }
     require_unpublished_candidate(root, previous)?;
     if !eliot_core::is_lowercase_hex(previous_release_sha256, 64) {
         return Err(restore_gap("previous release identity cannot be verified"));
@@ -1149,6 +1239,14 @@ pub fn restore_update_backup(
         id: id.to_owned(),
         previous: previous.clone(),
         previous_release_sha256: previous_release_sha256.to_owned(),
+        config_backup_hash: {
+            let path = root.join(config_backup_name(id));
+            if existing_store_file(&path)? {
+                Some(ConfigBackup::read_for_store(&path, &manifest.backup_hash)?.1)
+            } else {
+                None
+            }
+        },
         backup_hash: manifest.backup_hash,
     };
     let bytes = serde_json::to_vec(&intent)
@@ -1164,6 +1262,9 @@ struct StoreReplacement {
     previous: DaemonInfo,
     previous_release_sha256: String,
     backup_hash: String,
+    // Backups created by legacy releases retain the legacy intent shape.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    config_backup_hash: Option<String>,
 }
 
 fn read_runtime_restore_id(path: &Path) -> Result<String> {
@@ -1241,6 +1342,18 @@ fn finish_store_replacement(root: &Path, intent: &StoreReplacement) -> Result<()
             "Store replacement backup no longer matches its recorded evidence",
         ));
     }
+    let config = if let Some(expected_hash) = &intent.config_backup_hash {
+        let path = root.join(config_backup_name(&intent.id));
+        let (config, hash) = ConfigBackup::read_for_store(&path, &intent.backup_hash)?;
+        if &hash != expected_hash {
+            return Err(restore_gap(
+                "config.toml backup differs from the replacement intent",
+            ));
+        }
+        Some(config)
+    } else {
+        None
+    };
     let live = root.join("eliot.db");
     existing_store_file(&live)?;
     let marker = root.join(RUNTIME_RESTORE);
@@ -1267,13 +1380,12 @@ fn finish_store_replacement(root: &Path, intent: &StoreReplacement) -> Result<()
         )
     });
     if needs_replace {
-        for suffix in ["-wal", "-shm", "-journal"] {
-            let mut file = backup.as_os_str().to_owned();
-            file.push(suffix);
-            require_absent(Path::new(&file))?;
-        }
+        require_detached_backup(&backup)?;
         if manifest != verified_backup_manifest(root, &intent.id, &backup)? {
             return Err(restore_gap("Store backup differs from its manifest"));
+        }
+        if let Some(config) = config {
+            config.restore(root)?;
         }
         for (path, aside) in &sidecars {
             if existing_store_file(path)? {
@@ -1285,10 +1397,15 @@ fn finish_store_replacement(root: &Path, intent: &StoreReplacement) -> Result<()
         }
         sync_directory(root)?;
         replace_file(&backup, &live)?;
-    } else if hash_file(&live, "verify replaced Store")? != intent.backup_hash {
-        return Err(restore_gap(
-            "Store replacement outcome cannot be proven from the live file",
-        ));
+    } else {
+        if hash_file(&live, "verify replaced Store")? != intent.backup_hash {
+            return Err(restore_gap(
+                "Store replacement outcome cannot be proven from the live file",
+            ));
+        }
+        if let Some(config) = config {
+            config.restore(root)?;
+        }
     }
     // The source backup is gone only after the atomic replacement. A
     // current sidecar at this phase is ambiguous and must not be removed.
@@ -1306,6 +1423,15 @@ fn finish_store_replacement(root: &Path, intent: &StoreReplacement) -> Result<()
     fs::remove_file(root.join(STORE_REPLACEMENT))
         .map_err(|error| io_error("finish Store replacement", error))?;
     sync_directory(root)
+}
+
+fn require_detached_backup(backup: &Path) -> Result<()> {
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let mut path = backup.as_os_str().to_owned();
+        path.push(suffix);
+        require_absent(Path::new(&path))?;
+    }
+    Ok(())
 }
 
 fn require_absent(path: &Path) -> Result<()> {
@@ -1369,12 +1495,14 @@ pub fn discard_update_backup(root: &Path, id: &str) -> Result<()> {
             removed = true;
         }
     }
-    let manifest = root.join(backup_manifest_name(id));
-    if existing_store_file(&manifest)? {
-        validate_private_file(&manifest)?;
-        fs::remove_file(&manifest)
-            .map_err(|error| io_error("remove Store backup manifest", error))?;
-        removed = true;
+    for name in [backup_manifest_name(id), config_backup_name(id)] {
+        let file = root.join(name);
+        if existing_store_file(&file)? {
+            validate_private_file(&file)?;
+            fs::remove_file(&file)
+                .map_err(|error| io_error("remove Store backup evidence", error))?;
+            removed = true;
+        }
     }
     if removed {
         sync_directory(root)?;

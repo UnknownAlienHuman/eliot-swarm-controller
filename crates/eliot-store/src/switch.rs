@@ -2417,6 +2417,12 @@ impl Store {
                             ],
                         ));
                     }
+                    coordination::sync_owner_wait_tx(
+                        &tx,
+                        &format!("handoff:agent:{}:{}", request.from, request.from_generation),
+                        None,
+                        now,
+                    )?;
                     // An existing row (a menu write raced the handoff)
                     // moves to a new revision like any overlay write, so
                     // a menu that read it before the switch is refused.
