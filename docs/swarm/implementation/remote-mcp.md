@@ -21,14 +21,6 @@ Remote MCP выключен в локальном профиле одной ма
 - В реестре каждый метод имеет principals и отдельный флаг remote. Для вызова нужны оба условия: principals содержит закрытое значение remote_manager, remote = true, а текущий Grant разрешает MethodId и ProjectId. remote — свойство транспорта/доступа, не новый Principal variant.
 - При удалённой мутации Event хранит request id, principal type = remote_manager, SHA-256 от пары issuer и subject, method, ProjectId и outcome. SHA-256 позволяет сопоставлять события одной identity без записи значений Access. JWT, access token и аргументы вызова в Event не сохраняются.
 
-## Методы и поток запроса
-
-1. Клиент проходит Cloudflare Access. Наш MCP origin независимо проверяет подпись JWT по официальному JWKS команды, `aud` включает AUD приложения, `iss` совпадает с доменом команды, `exp` не истёк, `nbf` наступил, а `sub` непустой. Access документирует `aud`, `iss`, `exp`, `nbf` и `kid`; ключи публикуются на `https://<team>.cloudflareaccess.com/cdn-cgi/access/certs`. См. [валидацию JWT](https://developers.cloudflare.com/cloudflare-one/access-controls/applications/http-apps/authorization-cookie/validating-json/).
-2. JWKS кэшируется с ограниченным положительным TTL; время жизни учитывает HTTP cache metadata и настроенный максимальный срок. Запросы refresh объединяются; неизвестный `kid` вызывает не больше одного refresh за настроенный интервал на issuer, после чего неизвестный ключ отклоняется. Ошибка получения ключа без действующего кэшированного ключа даёт 503. Невалидный токен, не тот `aud`/`iss`, пустой `sub`, истёкший или ещё не действующий токен дают 401/unsupported principal.
-3. Origin проверяет привязку сессии и читает текущий Grant до передачи запроса в MCP. Другой `sub` или `iss` в существующей MCP-сессии даёт HTTP 401. Проверенная Access identity без действующего Grant получает общий HTTP 403. Это также относится к истёкшему Grant и Grant без методов.
-4. Daemon проверяет реестр, principal, флаг `remote`, текущий Grant и область Project до вызова метода. При действующем Grant запрос за пределами области метода или проекта получает структурированную ошибку MCP tool с `code = not_allowed`. Project для Task определяется по Store. Явный `project_id` вне Grant отклоняется, а `task.list` без фильтра возвращает только Tasks разрешённых проектов. Отказ не создаёт изменений в Store.
-5. Мутация получает клиентский id до эффекта; Store фиксирует результат и Event в одной транзакции. Повтор с тем же id возвращает сохранённый результат, изменённый запрос с тем же id получает id_conflict. The Store rechecks the effective Grant revision, expiry and resolved project scope at mutation admission, in the same transaction that admits the action.
-
 ## Набор менеджера
 
 Owner decision of 2026-12-04: ChatGPT Dot and the muse.ai Muse Agent are general project managers over Swarm. They lead Projects through Tasks and Agents (give, check, review, control) and also act as auditors. Muse Agent has only this remote path; Dot also has the local CLI with full Owner power. A remote manager therefore acts with delegated Owner authority, narrowed per call by its Grant's methods and Projects.
@@ -62,6 +54,14 @@ Owner-only, never remote:
 - `project.transfer` and `project.assignment.*`;
 - `provider.clear_hold`;
 - `task.adopt`, which reads local native sessions, and `task.infra_fixed`, which confirms a local infrastructure repair.
+
+## Методы и поток запроса
+
+1. Клиент проходит Cloudflare Access. Наш MCP origin независимо проверяет подпись JWT по официальному JWKS команды, `aud` включает AUD приложения, `iss` совпадает с доменом команды, `exp` не истёк, `nbf` наступил, а `sub` непустой. Access документирует `aud`, `iss`, `exp`, `nbf` и `kid`; ключи публикуются на `https://<team>.cloudflareaccess.com/cdn-cgi/access/certs`. См. [валидацию JWT](https://developers.cloudflare.com/cloudflare-one/access-controls/applications/http-apps/authorization-cookie/validating-json/).
+2. JWKS кэшируется с ограниченным положительным TTL; время жизни учитывает HTTP cache metadata и настроенный максимальный срок. Запросы refresh объединяются; неизвестный `kid` вызывает не больше одного refresh за настроенный интервал на issuer, после чего неизвестный ключ отклоняется. Ошибка получения ключа без действующего кэшированного ключа даёт 503. Невалидный токен, не тот `aud`/`iss`, пустой `sub`, истёкший или ещё не действующий токен дают 401/unsupported principal.
+3. Origin проверяет привязку сессии и читает текущий Grant до передачи запроса в MCP. Другой `sub` или `iss` в существующей MCP-сессии даёт HTTP 401. Проверенная Access identity без действующего Grant получает общий HTTP 403. Это также относится к истёкшему Grant и Grant без методов.
+4. Daemon проверяет реестр, principal, флаг `remote`, текущий Grant и область Project до вызова метода. При действующем Grant запрос за пределами области метода или проекта получает структурированную ошибку MCP tool с `code = not_allowed`. Project для Task определяется по Store. Явный `project_id` вне Grant отклоняется, а `task.list` без фильтра возвращает только Tasks разрешённых проектов. Отказ не создаёт изменений в Store.
+5. Мутация получает клиентский id до эффекта; Store фиксирует результат и Event в одной транзакции. Повтор с тем же id возвращает сохранённый результат, изменённый запрос с тем же id получает id_conflict. The Store rechecks the effective Grant revision, expiry and resolved project scope at mutation admission, in the same transaction that admits the action.
 
 ## Инварианты
 
