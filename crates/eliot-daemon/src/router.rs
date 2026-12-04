@@ -1221,6 +1221,16 @@ impl Router {
         process: &OwnerProcess,
     ) -> Result<()> {
         let mut store = self.inner.store.lock().await;
+        self.commit_owner_submission_locked(&mut store, method, mutation_id, process)
+    }
+
+    fn commit_owner_submission_locked(
+        &self,
+        store: &mut eliot_store::Store,
+        method: &str,
+        mutation_id: Option<&str>,
+        process: &OwnerProcess,
+    ) -> Result<()> {
         let event = store.record_owner_submission(method, mutation_id, process, now_ms())?;
         self.publish_locked(&[event]);
         Ok(())
@@ -1237,6 +1247,20 @@ impl Router {
         let queue = &self.inner.owner_submissions;
         let queued_at = std::time::Instant::now();
         let prior_wait = crate::rpc_latency::store_wait();
+        let immediate = {
+            let pending = queue.pending.lock_recover();
+            // Reserve the writer before unlocking the queue. A ready record
+            // already in the FIFO always precedes this submission.
+            if pending.is_empty() {
+                self.inner.store.try_lock().ok()
+            } else {
+                None
+            }
+        };
+        if let Some(mut store) = immediate {
+            crate::rpc_latency::set_store_wait(prior_wait + queued_at.elapsed());
+            return self.commit_owner_submission_locked(&mut store, method, mutation_id, process);
+        }
         let _slot = queue.slots.acquire().await.expect("audit slots stay open");
         let (reply, mut received) = oneshot::channel();
         {

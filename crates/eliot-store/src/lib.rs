@@ -1546,8 +1546,17 @@ impl Store {
         submissions: &[(String, Option<String>, OwnerProcess)],
         now: i64,
     ) -> Vec<Result<Event>> {
-        if submissions.is_empty() {
-            return Vec::new();
+        match submissions {
+            [] => return Vec::new(),
+            [(method, mutation_id, process)] => {
+                return vec![self.record_owner_submission(
+                    method,
+                    mutation_id.as_deref(),
+                    process,
+                    now,
+                )];
+            }
+            _ => {}
         }
         if submissions.len() > MAX_OWNER_SUBMISSION_GROUP {
             return submissions
