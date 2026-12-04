@@ -3557,10 +3557,16 @@ impl Router {
         {
             return Err(Error::new(ErrorCode::Invalid, "base requires worktree"));
         }
-        if self
+        let retained_profile = self
             .freeze_launch_profile(principal, request, routing)
-            .await?
-        {
+            .await?;
+        if request.args["profile_snapshot"]["harness"] == "copilot" {
+            return Err(Error::new(
+                ErrorCode::Unsupported,
+                "Copilot is available only as a remote Task executor",
+            ));
+        }
+        if retained_profile {
             self.freeze_project_command_guards(request).await?;
             return retained_preparation(&request.args);
         }

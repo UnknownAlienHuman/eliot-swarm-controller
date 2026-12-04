@@ -2500,6 +2500,9 @@ pub(crate) enum PluginCommand {
     /// Internal Antigravity plugin entry point (hidden).
     #[command(hide = true)]
     Antigravity,
+    /// Internal GitHub Copilot qualification plugin entry point (hidden).
+    #[command(hide = true)]
+    Copilot,
     /// Internal Antigravity command-hook entry point (hidden).
     #[command(name = "antigravity-hook", hide = true)]
     AntigravityHook,

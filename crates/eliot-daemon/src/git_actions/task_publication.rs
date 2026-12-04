@@ -286,6 +286,112 @@ pub(crate) fn origin_endpoint(registration: &ProjectRegistrationView) -> Option<
         .get("origin")
 }
 
+/// Fetch one immutable provider result branch through the registered Project
+/// transport. The provider's branch name is treated as data and the fetched
+/// tip must equal the independently read provider OID before this returns.
+pub(crate) async fn fetch_cloud_result_branch(
+    root: &Path,
+    registration: &ProjectRegistrationView,
+    branch: &str,
+    expected_oid: &str,
+    shutdown: watch::Receiver<bool>,
+) -> Result<String> {
+    if !is_git_oid(expected_oid)
+        || branch.is_empty()
+        || branch.len() > 240
+        || branch.starts_with('-')
+        || branch.contains("..")
+        || branch.chars().any(char::is_whitespace)
+        || branch.contains('\\')
+    {
+        return Err(not_allowed("Cloud result branch or OID is invalid"));
+    }
+    let full_ref = format!("refs/heads/{branch}");
+    let id = format!(
+        "cloud-{}",
+        sha256_hex(format!("{branch}:{expected_oid}").as_bytes())
+    );
+    // Keep the frozen policy binding on main. Hardened repository policy is
+    // main-only, while the private readback itself may fetch the exact agent
+    // branch with the same repository-scoped read credential.
+    let frozen = freeze_origin(registration, expected_oid).await?;
+    let readback = format!(
+        "refs/eliot/cloud-readback/{}",
+        &sha256_hex(full_ref.as_bytes())[..24]
+    );
+    frozen.validate()?;
+    let deadline = operation_deadline(frozen.timeout_ms)?;
+    let git = PublicationGit::open_transport(root, &id, &frozen, deadline, shutdown).await?;
+    let (tip, quiescent) = git
+        .fetch_ref_tip_until(&full_ref, &readback, deadline)
+        .await;
+    if quiescent {
+        cleanup(root, &id);
+    }
+    let tip = tip?;
+    if tip != expected_oid {
+        return Err(Error::new(
+            ErrorCode::Conflict,
+            "Provider result branch moved from its pinned OID",
+        ));
+    }
+    Ok(tip)
+}
+
+/// Resolve the approved local GitHub user and repository for a Copilot Attempt.
+pub(crate) fn cloud_forge_binding(
+    registration: &ProjectRegistrationView,
+) -> Result<eliot_core::api::HardenedGitHubBinding> {
+    let publication = registration
+        .git
+        .as_ref()
+        .and_then(|git| git.publication.as_ref())
+        .ok_or_else(missing_target)?;
+    let hardened = publication.hardened.as_ref().ok_or_else(|| {
+        hardened::refuse(
+            "policy",
+            "Cloud execution requires an approved hardened repository policy",
+        )
+    })?;
+    let cli = publication.github_cli.as_ref().ok_or_else(missing_target)?;
+    verify_github_integration(
+        cli,
+        origin_endpoint(registration).ok_or_else(missing_target)?,
+    )?;
+    if publication.task_publication != eliot_core::api::TaskPublicationMode::Main
+        || cli.base_ref != "main"
+    {
+        return Err(hardened::refuse(
+            "target",
+            "Cloud execution requires approved main publication",
+        ));
+    }
+    if hardened.app.is_some() {
+        return Err(hardened::refuse(
+            "actor",
+            "Copilot requires the approved GitHub CLI user login",
+        ));
+    }
+    let binding = eliot_core::api::HardenedGitHubBinding {
+        policy: hardened.clone(),
+        cli: cli.clone(),
+    };
+    binding.validate()?;
+    Ok(binding)
+}
+
+/// Read the configured repository policy before authorizing a cloud create.
+pub(crate) async fn qualify_cloud_policy(
+    binding: &eliot_core::api::HardenedGitHubBinding,
+    root: &Path,
+    policy: Arc<SecretPolicy>,
+    shutdown: watch::Receiver<bool>,
+) -> Result<()> {
+    hardened::qualify(binding, root, policy, shutdown)
+        .await
+        .map(|_| ())
+}
+
 /// Fetch the approved publication base into the registered repository's object
 /// database. The private ref belongs only to this observation.
 pub(crate) async fn fetch_workspace_base(
@@ -1183,13 +1289,7 @@ fn build_gh_command(gh: &ProjectGitHubCliView, args: &[&str], workspace: &str) -
     let mut command = local_process_command(&gh.program)?;
     command
         .current_dir(workspace)
-        .env("GH_CONFIG_DIR", &gh.config_dir)
-        .env("GH_HOST", &gh.host)
-        .env("GH_PROMPT_DISABLED", "1")
-        .env("GH_NO_UPDATE_NOTIFIER", "1")
-        .env("GH_PAGER", "")
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .envs(gh.native_login_environment())
         .args(args);
     Ok(command)
 }

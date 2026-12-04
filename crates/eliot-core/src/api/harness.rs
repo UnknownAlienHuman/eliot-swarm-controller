@@ -26,8 +26,15 @@ pub mod profile_blocks;
 
 pub use super::instructions::{ProjectInstructionRead, UserInstructionFiles};
 
-/// The native harness adapters the controller supports.
-pub const SUPPORTED_HARNESSES: &[&str] = &["codex", "claude", "muse", "opencode", "antigravity"];
+/// The native and remote execution adapters the controller supports.
+pub const SUPPORTED_HARNESSES: &[&str] = &[
+    "codex",
+    "claude",
+    "muse",
+    "opencode",
+    "antigravity",
+    "copilot",
+];
 
 /// How `configure` switches the live native session before Store records an overlay.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

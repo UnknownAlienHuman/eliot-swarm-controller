@@ -16,6 +16,8 @@ mod corrections;
 mod detector;
 mod infra;
 mod owner_control;
+mod remote;
+pub(crate) use remote::load_remote_runtime_on;
 mod turn_control;
 pub(crate) use analysis::enter_task_analysis_tx;
 pub use analysis::{TaskAnalysisAdmission, TaskAnalysisRoute};
@@ -38,7 +40,72 @@ use eliot_core::{
     },
     reduce_task_execution,
 };
+
+fn begin_remote_runtime_intent_tx(
+    tx: &Transaction<'_>,
+    scope: &CommandScope,
+    now: i64,
+) -> Result<bool> {
+    Ok(db!(tx.execute(
+        "UPDATE task_runtime_intents SET state='sending',updated_at=?2
+         WHERE op_id=?1 AND task_id=?3 AND rev=?4 AND gen=?5 AND attempt_id=?6
+           AND kind='start' AND state='planned' AND scope_json=?7",
+        params![
+            scope.op_id,
+            now,
+            scope.task,
+            scope.rev,
+            scope.r#gen,
+            scope.attempt_id,
+            encode_json(scope)?
+        ],
+    )) == 1)
+}
+
+fn settle_remote_start_intent_tx(
+    tx: &Transaction<'_>,
+    scope: &CommandScope,
+    state: &str,
+    reason: Option<&str>,
+    now: i64,
+) -> Result<()> {
+    db!(tx.execute(
+        "UPDATE task_runtime_intents SET state=?2,reason=COALESCE(?3,reason),updated_at=?4
+         WHERE op_id=?1 AND scope_json=?5 AND kind='start' AND state IN ('sending','unknown','applied')",
+        params![scope.op_id,state,reason,now,encode_json(scope)?],
+    ));
+    Ok(())
+}
+
+fn retain_remote_control_intents_tx(
+    tx: &Transaction<'_>,
+    scope: &CommandScope,
+    now: i64,
+) -> Result<()> {
+    db!(tx.execute(
+        "UPDATE task_runtime_intents SET state='unknown',reason=COALESCE(reason,'remote_orphaned'),updated_at=?4
+         WHERE task_id=?1 AND gen=?2 AND attempt_id=?3
+           AND kind IN ('stop','revision_changed') AND state IN ('planned','sending','unknown')",
+        params![scope.task,scope.r#gen,scope.attempt_id,now],
+    ));
+    Ok(())
+}
+
+fn settle_noncurrent_remote_attempt_tx(
+    tx: &Transaction<'_>,
+    scope: &CommandScope,
+    now: i64,
+) -> Result<()> {
+    db!(tx.execute(
+        "UPDATE task_attempts SET status='stopped',native_work='observed',
+            budget_charge=CASE WHEN budget_charge='reserved' THEN 'spent' ELSE budget_charge END,updated_at=?4
+         WHERE task_id=?1 AND gen=?2 AND attempt_id=?3 AND status IN ('starting','running','stopping','lost')",
+        params![scope.task,scope.r#gen,scope.attempt_id,now],
+    ));
+    Ok(())
+}
 pub use infra::TaskInfraProbe;
+pub use remote::{RemoteProviderStateClass, TaskRemoteImportBinding, TaskRemoteRuntime};
 use serde::{Deserialize, Serialize};
 pub use turn_control::TaskTurnAdmission;
 pub(super) use turn_control::validate_turn_control_fact;
@@ -1459,7 +1526,7 @@ fn task_terminal_readback_on(
         }))
 }
 
-mod runtime {
+pub(super) mod runtime {
     //! Exact-scope Task runtime outbox and native custody receipts.
 
     use super::*;
@@ -1486,7 +1553,9 @@ mod runtime {
                 AND a.status='starting')
             OR (t.status='review' AND a.role='reviewer' AND a.status IN ('starting','running'))
             OR (t.status='held' AND t.held_reason='analysis' AND a.role='analyst' AND a.status='starting'))
-          AND i.state IN ('planned','sending','unknown','applied','refused')";
+          AND i.state IN ('planned','sending','unknown','applied','refused')
+          AND NOT EXISTS (SELECT 1 FROM task_remote_runtimes rr
+              WHERE rr.swarm_task_id=i.task_id AND rr.gen=i.gen AND rr.attempt_id=i.attempt_id)";
 
     const TASK_RUNTIME_DISPATCH: &str = "
         WITH dispatch AS (
@@ -1508,7 +1577,11 @@ mod runtime {
           JOIN task_attempts a ON a.task_id=i.task_id AND a.gen=i.gen AND a.attempt_id=i.attempt_id
           JOIN task_attempt_custody c ON c.task_id=i.task_id AND c.gen=i.gen AND c.attempt_id=i.attempt_id
           WHERE (?3 IS NULL OR i.task_id=?3)
-          AND i.task_id NOT IN (SELECT value FROM json_each(?2)) AND (
+          AND i.task_id NOT IN (SELECT value FROM json_each(?2))
+          AND NOT EXISTS (SELECT 1 FROM task_remote_runtimes rr
+              WHERE rr.swarm_task_id=i.task_id AND rr.gen=i.gen AND rr.attempt_id=i.attempt_id
+                AND (i.kind NOT IN ('stop','revision_changed') OR rr.orphan=1 OR rr.terminal_id IS NOT NULL))
+          AND (
             i.state='planned' AND (i.kind='stop' OR
               (i.kind='start' AND a.status='starting' AND t.current_attempt_id=i.attempt_id AND (
                 (a.role='executor' AND t.status IN ('claimed','running'))
@@ -1517,6 +1590,11 @@ mod runtime {
                 OR (a.role='reviewer' AND t.status='review')
               )))
             OR (i.kind='stop' AND i.state IN ('sending','unknown'))
+            OR (i.kind='revision_changed' AND i.state='planned' AND EXISTS (
+              SELECT 1 FROM task_remote_runtimes rr
+              WHERE rr.swarm_task_id=i.task_id AND rr.gen=i.gen AND rr.attempt_id=i.attempt_id
+                AND rr.orphan=0 AND rr.terminal_id IS NULL
+            ))
             OR (
               i.kind='start' AND i.state IN ('sending','unknown') AND i.rev<t.rev
               AND t.current_attempt_id=i.attempt_id AND t.status IN ('claimed','running')
@@ -1821,6 +1899,58 @@ mod runtime {
             revision_boundary_deadline_ms: running_revision_created_at
                 .map(|created_at| created_at.saturating_add(REVISION_BOUNDARY_WAIT_MS)),
         }))
+    }
+
+    pub(super) fn validate_remote_start_dispatch_on(
+        tx: &Transaction<'_>,
+        scope: &CommandScope,
+        now: i64,
+    ) -> Result<bool> {
+        let Some(intent) = load_task_runtime_intent_on(tx, scope)? else {
+            return Ok(false);
+        };
+        let (status, current_attempt, held_reason): (TaskStatus, Option<String>, Option<String>) = tx
+            .query_row(
+                "SELECT status,current_attempt_id,held_reason FROM tasks WHERE id=?1 AND rev=?2 AND gen=?3",
+                params![scope.task,scope.rev,scope.r#gen],
+                |row| Ok((read_runtime_enum_from_row(row,0)?,row.get(1)?,row.get(2)?)),
+            ).optional().map_err(sql_error!())?
+            .unwrap_or((TaskStatus::Cancelled,None,None));
+        if intent.intent_kind != TaskIntentKind::Start
+            || intent.dispatch_state != TaskDispatchState::Planned
+            || intent.scope != *scope
+            || intent.attempt.role != AttemptRole::Executor
+            || intent.attempt.route_binding.harness != "copilot"
+            || intent.attempt.status != AttemptStatus::Starting
+            || !intent
+                .attempt
+                .role
+                .matches_task(status, held_reason.as_deref())
+            || current_attempt.as_deref() != Some(scope.attempt_id.as_str())
+            || (status != TaskStatus::Running && intent.attempt.deadline_ms <= now)
+        {
+            return Ok(false);
+        }
+        if !super::admission_gate::claim_sender_admitted_on(
+            tx,
+            scope,
+            &intent.attempt.route_binding,
+        )? {
+            return Ok(false);
+        }
+        let (Some(qualification), Some(executable)) = (
+            intent.qualification_binding.as_ref(),
+            intent.qualified_executable.as_ref(),
+        ) else {
+            return Ok(false);
+        };
+        route_qualification_is_exact(
+            tx,
+            &intent.attempt.route_binding,
+            qualification,
+            executable,
+            scope,
+        )
     }
 
     impl Store {
@@ -3955,7 +4085,7 @@ mod runtime {
         })
     }
 
-    fn scope_matches_attempt(scope: &CommandScope, attempt: &TaskAttempt) -> bool {
+    pub(super) fn scope_matches_attempt(scope: &CommandScope, attempt: &TaskAttempt) -> bool {
         scope.rev <= attempt.authorized_rev && scope.validate_owner(attempt).is_ok()
     }
 

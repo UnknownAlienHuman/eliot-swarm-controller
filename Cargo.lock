@@ -424,6 +424,7 @@ dependencies = [
  "eliot-plugin-antigravity",
  "eliot-plugin-claude",
  "eliot-plugin-codex",
+ "eliot-plugin-copilot",
  "eliot-plugin-muse",
  "eliot-plugin-opencode",
  "futures-util",
@@ -560,6 +561,17 @@ dependencies = [
  "tokio",
  "tokio-util",
  "ulid",
+]
+
+[[package]]
+name = "eliot-plugin-copilot"
+version = "0.2.0-dev"
+dependencies = [
+ "eliot-core",
+ "eliot-plugin",
+ "serde",
+ "serde_json",
+ "tokio",
 ]
 
 [[package]]
