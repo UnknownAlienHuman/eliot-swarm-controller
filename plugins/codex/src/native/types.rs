@@ -612,6 +612,9 @@ impl NativeTurnError {
     /// from upstream; sandbox/local protocol errors are not provider evidence.
     pub(crate) fn failure_origin(&self) -> eliot_core::FailureOrigin {
         use eliot_core::FailureOrigin;
+        if self.is_cyber_policy_refusal() {
+            return FailureOrigin::ProviderPolicy;
+        }
         let provider = match self.codex_error_info.as_ref() {
             Some(serde_json::Value::String(code)) => matches!(
                 code.as_str(),
@@ -619,7 +622,6 @@ impl NativeTurnError {
                     | "usageLimitExceeded"
                     | "unauthorized"
                     | "modelNotFound"
-                    | CYBER_POLICY_ERROR
                     | "serverOverloaded"
                     | "internalServerError"
             ),

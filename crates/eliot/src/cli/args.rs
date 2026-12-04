@@ -299,6 +299,9 @@ pub(crate) enum CleanupCommand {
         project: Option<String>,
         #[arg(long)]
         older_than: Option<i64>,
+        /// Verify and record the retired legacy OpenCode store of this archived Agent. Owner only.
+        #[arg(long, value_name = "AGENT")]
+        retire_native_store: Option<String>,
         /// Continue a truncated listing with the opaque token from the
         /// previous plan response. Legacy JSON text and continuation
         /// objects are accepted; the emitted token is PowerShell-safe.

@@ -173,13 +173,26 @@ pub struct TaskAdoptRequest {
     pub native: crate::TaskNativeSession,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, JsonSchema, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskAdoptionState {
+    Pending,
+    #[default]
+    Admitted,
+    Refused,
+}
+
 #[derive(Clone, Debug, JsonSchema, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct TaskAdoptResponse {
     pub id: String,
     pub task_id: String,
-    pub attempt_id: String,
-    pub start_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempt_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_id: Option<String>,
+    #[serde(default)]
+    pub state: TaskAdoptionState,
 }
 
 #[derive(Clone, Debug, JsonSchema, Deserialize, Serialize)]
@@ -1337,11 +1350,23 @@ impl TaskAdoptRequest {
     }
 
     pub fn validate_response(&self, reply: &TaskAdoptResponse) -> Result<()> {
-        if reply.id != self.id
-            || reply.task_id != self.id
-            || validate_ulid(&reply.attempt_id).is_err()
-            || validate_ulid(&reply.start_id).is_err()
-        {
+        if reply.id != self.id || reply.task_id != self.id {
+            return Err(invalid_reply());
+        }
+        let bound = match reply.state {
+            TaskAdoptionState::Pending => reply.attempt_id.is_none() && reply.start_id.is_none(),
+            TaskAdoptionState::Admitted | TaskAdoptionState::Refused => {
+                reply
+                    .attempt_id
+                    .as_deref()
+                    .is_some_and(|id| validate_ulid(id).is_ok())
+                    && reply
+                        .start_id
+                        .as_deref()
+                        .is_some_and(|id| validate_ulid(id).is_ok())
+            }
+        };
+        if !bound {
             return Err(invalid_reply());
         }
         Ok(())

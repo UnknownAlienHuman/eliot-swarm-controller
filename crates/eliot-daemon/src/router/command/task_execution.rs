@@ -715,6 +715,28 @@ impl Router {
         if intent.attempt.route_binding.harness == cloud::HARNESS {
             return Ok(());
         }
+        if intent.is_unbound_restored_adoption_start() {
+            if crate::update_backup::restored_task_start_has_journal(
+                &self.inner.data_root,
+                &intent.scope,
+            )? {
+                return Err(Error::new(
+                    ErrorCode::ProcessCustodyUnproven,
+                    "Restored adoption has Runtime journal evidence without its original custody. Restore the matching Store backup or WAL.",
+                ));
+            }
+            let mut store = self.inner.store.lock().await;
+            let change = store.settle_task_launch_refused(
+                &intent.scope,
+                TaskLaunchRefusal::RestoredAdoption,
+                None,
+                NativeWorkEvidence::ConfirmedAbsent,
+                &operation_id(),
+                now_ms(),
+            )?;
+            self.publish_locked(&change.events);
+            return Ok(());
+        }
         #[cfg(not(any(windows, target_os = "linux")))]
         let _ = adopt;
         let mut readback_scope = None;
@@ -1271,7 +1293,9 @@ impl Router {
         TaskStartInputError,
     > {
         let resume_session = match (&intent.native_scope, &intent.native_ref) {
-            (None, None) => intent.external_adoption.clone(),
+            (None, None) if !intent.adopted_attempt || intent.external_adoption.is_some() => {
+                intent.external_adoption.clone()
+            }
             (Some(native_scope), Some(native_ref)) => {
                 let session = TaskNativeSession {
                     native_scope: native_scope.clone(),
@@ -1291,7 +1315,7 @@ impl Router {
         let task_md = self.task_card_for_intent(intent).await?;
         let (project, route) = {
             let store = self.inner.store.lock().await;
-            if intent.external_adoption.is_some() {
+            if intent.adopted_attempt {
                 store.require_task_adoption_project(&intent.scope)?;
             }
             let project = store
@@ -1631,11 +1655,11 @@ impl Router {
             Ok(turn_id) => turn_id,
             Err(error) if eliot_core::api::harness::is_codex_account_fence(&error) => return Ok(()),
             Err(error) => {
-                self.inner
-                    .store
-                    .lock()
-                    .await
-                    .mark_task_turn_unknown(scope, now_ms())?;
+                self.inner.store.lock().await.mark_task_turn_unknown(
+                    scope,
+                    &turn_op_id,
+                    now_ms(),
+                )?;
                 crate::logging::record(
                     &self.secret_policy_snapshot(),
                     "task.revision_turn_unconfirmed",
@@ -1921,6 +1945,8 @@ impl Router {
             initial_input,
             resume_session,
             external_adoption: intent.external_adoption.is_some(),
+            retained_adopted_workspace: intent.adopted_attempt
+                && intent.external_adoption.is_none(),
         })
     }
 
@@ -1949,13 +1975,16 @@ impl Router {
         let auth_process_exit = auth_exit
             .as_ref()
             .map(|(identity, observed_at_ms, _)| (identity, *observed_at_ms));
-        let refusal = if auth_process_exit.is_some() {
-            TaskLaunchRefusal::Provider(ProviderRestrictionKind::Auth)
-        } else if let Some(kind) = task_provider_launch_failure(error) {
-            TaskLaunchRefusal::Provider(kind)
-        } else {
-            refusal
-        };
+        let refusal =
+            if error.failure_where.as_deref() == Some(eliot_store::TASK_ADOPTION_PROJECT_DRIFT) {
+                TaskLaunchRefusal::AdoptionProject
+            } else if auth_process_exit.is_some() {
+                TaskLaunchRefusal::Provider(ProviderRestrictionKind::Auth)
+            } else if let Some(kind) = task_provider_launch_failure(error) {
+                TaskLaunchRefusal::Provider(kind)
+            } else {
+                refusal
+            };
         let mut store = self.inner.store.lock().await;
         let change = store.settle_task_launch_refused(
             scope,
@@ -2121,6 +2150,12 @@ impl Router {
         else {
             return Ok(());
         };
+        let refusal = self
+            .inner
+            .store
+            .lock()
+            .await
+            .task_cyber_policy_refusal(task_id)?;
         let input = self
             .task_claim_input(&task, Some(AttemptRole::Executor))
             .await?;
@@ -2131,7 +2166,52 @@ impl Router {
             .await
             .reconcile_task_replacement(&input, now_ms())?;
         self.publish_locked(&events);
+        if let (Some(refusal), Some(route)) = (refusal, &input.route_binding)
+            && events
+                .iter()
+                .any(|event| event.kind == "task.gate_auto_approved")
+        {
+            let message = format!(
+                "Task {} Attempt {} on route {}: the provider refused turn {} with its structured cyber_policy refusal (\"{}\"). Swarm replaced the executor on route {} with the Task handoff. A refusal there is final.",
+                refusal.task_id,
+                refusal.attempt_id,
+                refusal.route_id,
+                refusal.turn_id,
+                refusal.message.as_deref().unwrap_or("no message"),
+                route.route_id,
+            );
+            self.notify_cyber_policy_reroute(
+                &json!(["task", refusal.task_id, refusal.seq]),
+                refusal.ts,
+                &message,
+            )
+            .await?;
+        }
         Ok(())
+    }
+
+    /// Keep only the refused route's cyber-verified fallbacks while a Task
+    /// waits on a cyber-policy refusal; a final refusal keeps none.
+    async fn cyber_policy_routes(
+        &self,
+        task: &str,
+        mut routes: Vec<(i64, RouteDefinition)>,
+    ) -> Result<Vec<(i64, RouteDefinition)>> {
+        let Some(refusal) = self
+            .inner
+            .store
+            .lock()
+            .await
+            .task_cyber_policy_refusal(task)?
+        else {
+            return Ok(routes);
+        };
+        if refusal.r#final {
+            return Ok(Vec::new());
+        }
+        let eligible = self.cyber_policy_fallbacks(&refusal.route_id).await?;
+        routes.retain(|(_, route)| eligible.iter().any(|(allowed, _)| allowed.id == route.id));
+        Ok(routes)
     }
 
     async fn reconcile_task_manager(&self, task_id: &str) -> Result<()> {
@@ -2252,6 +2332,12 @@ impl Router {
             } else {
                 store.select_task_executor_routes(&task.task_id, &task.project_id)
             }
+        };
+        let routes = match routes {
+            Ok(routes) if role == AttemptRole::Executor => {
+                self.cyber_policy_routes(&task.task_id, routes).await
+            }
+            routes => routes,
         };
         match routes {
             Ok(routes) if routes.is_empty() => {

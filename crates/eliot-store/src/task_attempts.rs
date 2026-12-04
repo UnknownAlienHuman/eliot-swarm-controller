@@ -1,9 +1,10 @@
 //! Durable Task Attempt execution, runtime outbox and recovery custody.
 
 use super::tasks::{
-    INFRA_TASK_CUSTODY_OPEN, LEGACY_LOCAL_INFRA_KIND, TASK_INFRA_PROBES,
-    TASK_INTEGRATION_RETRY_READY, TASK_LOCAL_INFRA_RETRIES, TaskAdmission, TaskAdmissionOutcome,
-    enum_text, insert_task_admission_tx, replay, task_summary,
+    CYBER_POLICY_ROUTE_WAIT, CYBER_POLICY_WAIT, INFRA_TASK_CUSTODY_OPEN, LEGACY_LOCAL_INFRA_KIND,
+    TASK_CYBER_POLICY_REFUSED, TASK_INFRA_PROBES, TASK_INTEGRATION_RETRY_READY,
+    TASK_LOCAL_INFRA_RETRIES, TaskAdmission, TaskAdmissionOutcome, enum_text,
+    insert_task_admission_tx, latest_task_cyber_policy_refusal_on, replay, task_summary,
 };
 use super::*;
 
@@ -30,14 +31,33 @@ use eliot_core::{
     TaskFactReceipt, TaskFactRequest, WorkspacePreparationInput,
     api::{
         ProjectRegistrationView, RouteExecutableIdentity, RouteQualificationBinding,
-        RouteQualificationStatus, TaskAdoptRequest, TaskAdoptResponse, TaskCancelRequest,
-        TaskCreateRequest, TaskDefinition, TaskEditRequest, TaskGateDecisionRequest,
-        TaskGateSubject, TaskGateView, TaskManagerStartRequest, TaskManagerStartResponse, TaskMode,
-        TaskMutationResponse, TaskPlanChild, TaskPlanRequest, TaskPlanResponse, TaskPlanSection,
-        TaskPlanStatus, TaskStatus, WorkflowDefinition,
+        RouteQualificationStatus, TaskAdoptRequest, TaskAdoptResponse, TaskAdoptionState,
+        TaskCancelRequest, TaskCreateRequest, TaskDefinition, TaskEditRequest,
+        TaskGateDecisionRequest, TaskGateSubject, TaskGateView, TaskManagerStartRequest,
+        TaskManagerStartResponse, TaskMode, TaskMutationResponse, TaskPlanChild, TaskPlanRequest,
+        TaskPlanResponse, TaskPlanSection, TaskPlanStatus, TaskStatus, WorkflowDefinition,
     },
     reduce_task_execution,
 };
+
+impl Store {
+    /// Project the Owner wait of a Task whose executor route set is empty.
+    /// A cyber-policy refusal names no Hold, so its wait is the Task's own.
+    pub fn activate_task_provider_wait(&mut self, task: &str, now: i64) -> Result<Vec<Event>> {
+        self.task_write(|tx| {
+            if let Some(refusal) = super::tasks::task_cyber_policy_wait_on(tx, task)? {
+                let wait = if refusal.r#final {
+                    CYBER_POLICY_WAIT
+                } else {
+                    CYBER_POLICY_ROUTE_WAIT
+                };
+                super::tasks::sync_task_wait_tx(tx, task, Some(wait), now)?;
+                return Ok(Vec::new());
+            }
+            provider_holds::activate_task_provider_wait_tx(tx, task, now)
+        })
+    }
+}
 
 fn begin_remote_runtime_intent_tx(
     tx: &Transaction<'_>,
@@ -1055,25 +1075,32 @@ pub(super) fn require_task_source_scope_on(
     runtime: &CommandScope,
     batch: &CommandScope,
 ) -> Result<()> {
-    if batch == runtime {
-        return Ok(());
-    }
-    let issue_matches: bool = db!(conn.query_row(
-        "SELECT EXISTS(
-             SELECT 1 FROM task_runtime_intents
-             WHERE op_id=?1 AND kind='revision_changed' AND state='applied'
-               AND source_runtime_id=?2 AND scope_json=?3
-         )",
-        params![batch.op_id, runtime.op_id, encode_json(batch)?],
-        |row| row.get(0),
-    ));
-    if !issue_matches {
+    if !task_source_scope_is_bound_on(conn, runtime, batch)? {
         return Err(Error::new(
             ErrorCode::SourceIntegrity,
             "Task native facts are not bound to a recorded start or revision intent",
         ));
     }
     Ok(())
+}
+
+fn task_source_scope_is_bound_on(
+    conn: &Connection,
+    runtime: &CommandScope,
+    scope: &CommandScope,
+) -> Result<bool> {
+    if scope == runtime {
+        return Ok(true);
+    }
+    Ok(db!(conn.query_row(
+        "SELECT EXISTS(
+             SELECT 1 FROM task_runtime_intents
+             WHERE op_id=?1 AND kind='revision_changed' AND state='applied'
+               AND source_runtime_id=?2 AND scope_json=?3
+         )",
+        params![scope.op_id, runtime.op_id, encode_json(scope)?],
+        |row| row.get(0),
+    )))
 }
 
 /// Identify the last admitted native turn using the retained Runtime identity.
@@ -1401,13 +1428,15 @@ pub(super) mod runtime {
                       WHERE s.task_id=i.task_id AND s.gen=i.gen AND s.attempt_id=i.attempt_id
                         AND s.kind='stop' AND s.state='confirmed_absent'
                       ORDER BY s.created_at DESC,s.op_id DESC LIMIT 1),
-                    (SELECT json_object('native_scope',ar.native_scope,'native_ref',ar.native_ref)
-                       FROM task_adoption_receipts ar
-                      WHERE ar.task_id=i.task_id AND ar.gen=i.gen AND ar.attempt_id=i.attempt_id LIMIT 1)
+                    CASE WHEN ar.start_op_id=i.op_id AND i.kind='start'
+                         THEN json_object('native_scope',ar.native_scope,'native_ref',ar.native_ref) END,
+                    ar.start_op_id IS NOT NULL
              FROM task_runtime_intents i
              JOIN tasks t ON t.id=i.task_id
              JOIN task_attempts a ON a.task_id=i.task_id AND a.gen=i.gen AND a.attempt_id=i.attempt_id
              JOIN task_attempt_custody c ON c.task_id=i.task_id AND c.gen=i.gen AND c.attempt_id=i.attempt_id
+             LEFT JOIN task_adoption_receipts ar ON ar.task_id=i.task_id
+                 AND ar.gen=i.gen AND ar.attempt_id=i.attempt_id
              LEFT JOIN export_pending w ON w.task_id=i.task_id AND w.rev=a.authorized_rev
              WHERE i.op_id=?1",
             [&scope.op_id],
@@ -1448,6 +1477,7 @@ pub(super) mod runtime {
                     row.get::<_, bool>(32)?,
                     row.get::<_, Option<String>>(33)?,
                     row.get::<_, Option<String>>(34)?,
+                    row.get::<_, bool>(35)?,
                 ))
             },
         )
@@ -1489,6 +1519,7 @@ pub(super) mod runtime {
             retained_resume,
             wip_json,
             external_adoption_json,
+            adopted_attempt,
         )) = row
         else {
             return Ok(None);
@@ -1603,6 +1634,7 @@ pub(super) mod runtime {
             native_ref,
             retained_resume,
             external_adoption,
+            adopted_attempt,
             turn_id,
             initial_turn_op_id: turn_start_op_id,
             initial_turn_state: turn_start_state
@@ -2265,7 +2297,7 @@ pub(super) mod runtime {
             if intent.attempt.role == AttemptRole::Manager {
                 require_task_manager_authority(&self.connection, &scope.task, &scope.attempt_id)?;
             }
-            if intent.external_adoption.is_some() {
+            if intent.adopted_attempt {
                 Self::require_task_adoption_project_on(&self.connection, scope)?;
             }
             route_qualification_is_exact(
@@ -2584,14 +2616,21 @@ pub(super) mod runtime {
             })
         }
 
-        pub fn mark_task_turn_unknown(&mut self, scope: &CommandScope, now: i64) -> Result<bool> {
+        pub fn mark_task_turn_unknown(
+            &mut self,
+            scope: &CommandScope,
+            turn_op_id: &str,
+            now: i64,
+        ) -> Result<bool> {
             scope.validate()?;
+            require_nonempty(turn_op_id, "Task turn operation ID")?;
             self.task_write(|tx| {
                 let changed = tx
                     .execute(
                         "UPDATE task_attempt_custody SET turn_start_state='unknown',updated_at=?4
-                     WHERE task_id=?1 AND gen=?2 AND attempt_id=?3 AND turn_start_state='sending'",
-                        params![scope.task, scope.r#gen, scope.attempt_id, now],
+                     WHERE task_id=?1 AND gen=?2 AND attempt_id=?3 AND turn_start_state='sending'
+                       AND turn_start_op_id=?5",
+                        params![scope.task, scope.r#gen, scope.attempt_id, now, turn_op_id],
                     )
                     .map_err(sql_error!())?;
                 Ok(changed == 1)
@@ -2749,7 +2788,11 @@ pub(super) mod runtime {
                 TaskLaunchRefusal::Provider(kind) => Some(kind),
                 _ => None,
             };
-            let allowed_states: &[&str] = if native_work == NativeWorkEvidence::ConfirmedAbsent {
+            let restored = refusal == TaskLaunchRefusal::RestoredAdoption;
+            let permanent = restored || refusal == TaskLaunchRefusal::AdoptionProject;
+            let allowed_states: &[&str] = if restored {
+                &["unknown"]
+            } else if native_work == NativeWorkEvidence::ConfirmedAbsent {
                 &["planned", "sending", "superseded"]
             } else {
                 &["sending", "unknown"]
@@ -2759,6 +2802,12 @@ pub(super) mod runtime {
                 Error::new(ErrorCode::NotFound, "Task start intent was not found")
             })?;
             let current_start_absent = native_work == NativeWorkEvidence::ConfirmedAbsent;
+            if restored && (!current_start_absent || !intent.is_unbound_restored_adoption_start()) {
+                return Err(Error::new(
+                    ErrorCode::ProcessCustodyUnproven,
+                    "Restored Task start no longer matches the unbound adoption",
+                ));
+            }
             if intent.dispatch_state == TaskDispatchState::Superseded {
                 return Ok(Change { value: false, events: Vec::new() });
             }
@@ -2937,7 +2986,8 @@ pub(super) mod runtime {
                     super::super::tasks::remember_review_hold_tx(tx, &scope.task)?;
                 }
                 let mut gate_events = Vec::new();
-                let gate_superseded = if state.status == TaskStatus::Claimed && intent.attempt.role == AttemptRole::Executor
+                let gate_superseded = if !permanent
+                    && state.status == TaskStatus::Claimed && intent.attempt.role == AttemptRole::Executor
                     && intent.dispatch_state == TaskDispatchState::Planned && current_start_absent
                     && adoption_wait.is_none() {
                     super::admission_gate::supersede_unsent_start_tx(tx, &intent, now, &mut gate_events)?
@@ -2948,6 +2998,7 @@ pub(super) mod runtime {
                 } else {
                     TaskExecutionEvent::LaunchRefused {
                         scope: scope.clone(),
+                        permanent,
                         route_failure: provider_failure.is_some(),
                         auth_required,
                         native_work,
@@ -2977,7 +3028,11 @@ pub(super) mod runtime {
                 if initial_route_wait || (provider_failure.is_some() && gate_superseded.is_none()) {
                     events
                 } else {
-                let message = if gate_superseded.is_some() {
+                let message = if restored {
+                    "The restored adoption had no dispatched Runtime. Review the original adoption receipt and its native session."
+                } else if refusal == TaskLaunchRefusal::AdoptionProject {
+                    "The Project registration changed after Task adoption. Review the accepted Project before restarting this Task."
+                } else if gate_superseded.is_some() {
                     "The approved executor basis changed before launch. Swarm will recheck admission before trying another start."
                 } else if transition.state.status == TaskStatus::Held {
                     "Repeated launch failures held the Task. Review its Workspace and launch configuration."
@@ -3617,6 +3672,7 @@ pub(super) mod runtime {
                     // Keep the previous Attempt charge and use the bounded resume failure path.
                     TaskExecutionEvent::LaunchRefused {
                         scope: start.clone(), route_failure: false,
+                         permanent: false,
                         auth_required: false,
                         native_work: intent.attempt.native_work, stop_op_id: stop_op_id.to_owned(),
                         auxiliary_exhausted: false,
@@ -4340,7 +4396,7 @@ pub(super) mod runtime {
         if intent.attempt.role == AttemptRole::Manager {
             require_task_manager_authority(tx, &scope.task, &scope.attempt_id)?;
         }
-        if intent.external_adoption.is_some() {
+        if intent.adopted_attempt {
             Store::require_task_adoption_project_on(tx, scope)?;
         }
         if intent.attempt.role == AttemptRole::Executor
@@ -5026,9 +5082,11 @@ pub struct TaskRuntimeIntent {
     pub native_ref: Option<String>,
     /// A new start against a settled Runtime and its retained session.
     pub retained_resume: bool,
-    /// This Attempt was admitted around a previously observed native session.
-    /// The marker follows every same-Attempt start/resume intent.
+    /// The external session selected for the original adoption start.
+    /// Continuation starts resume from the Attempt's retained custody.
     pub external_adoption: Option<core::TaskNativeSession>,
+    #[serde(default)]
+    pub adopted_attempt: bool,
     pub turn_id: Option<String>,
     pub initial_turn_op_id: Option<String>,
     pub initial_turn_state: Option<TaskDispatchState>,
@@ -5043,6 +5101,20 @@ pub struct TaskRuntimeIntent {
 }
 
 impl TaskRuntimeIntent {
+    /// An adoption replay can fence its original start before there is any
+    /// Workspace or custody. Ordinary dispatch requires a prepared Workspace.
+    pub fn is_unbound_restored_adoption_start(&self) -> bool {
+        self.intent_kind == TaskIntentKind::Start
+            && self.dispatch_state == TaskDispatchState::Unknown
+            && self.external_adoption.is_some()
+            && self.workspace.is_none()
+            && self.process_identity.is_none()
+            && self.native_scope.is_none()
+            && self.native_ref.is_none()
+            && self.initial_turn_op_id.is_none()
+            && self.attempt.native_work == NativeWorkEvidence::NotObserved
+    }
+
     pub fn accepts_start_qualification(&self, qualification: &RouteQualificationBinding) -> bool {
         let Some(previous) = &self.qualification_binding else {
             return false;
@@ -5070,8 +5142,12 @@ fn retained_route_matches(
 pub enum TaskLaunchRefusal {
     Provider(core::ProviderRestrictionKind),
     LocalRoute(core::TaskRouteWait),
+    AdoptionProject,
+    RestoredAdoption,
     Other,
 }
+
+pub const TASK_ADOPTION_PROJECT_DRIFT: &str = "task.adoption.project_drift";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum TaskIntentWork {
@@ -5248,6 +5324,8 @@ pub(super) fn owner_inbox_task_waits(
           a.attempt_id,a.gen,i.op_id,i.kind,i.state,
           COALESCE(i.updated_at,t.updated_at),i.reason,
           CASE WHEN json_extract(manager.text,'$.reason')='gate:manager_claim' THEN 'gate:manager_claim'
+            WHEN t.status='held' AND t.held_reason='provider' AND t.provider_wait_scope='cyber_policy'
+              THEN COALESCE(json_extract(m.text,'$.reason'),'cyber_policy_route')
             WHEN t.status='held' THEN COALESCE(t.held_reason,'provider')
             WHEN t.status='running' AND h.task_probe_op IS NOT NULL THEN 'provider'
             WHEN t.status IN ('queued','review','integrating','checking') AND m.delivery_id IS NOT NULL
@@ -6431,6 +6509,9 @@ impl Store {
                             events.extend(enter_task_provider_hold_tx(tx, &attempt, &scope, now)?);
                         }
                     }
+                    Some(provider_holds::TaskProviderTransition::CyberRefused { scope }) => {
+                        events.extend(enter_task_cyber_policy_tx(tx, &scope, turn, *seq, now)?);
+                    }
                     Some(provider_holds::TaskProviderTransition::AuxHeld { scope }) => {
                         let state = load_task_execution_state_on(tx, &scope.task)?;
                         let stop_op_id = format!("provider-stop-{}", scope.op_id);
@@ -6489,7 +6570,7 @@ impl Store {
                         AND a.task_id=t.id AND a.gen=t.gen AND a.authorized_rev=t.rev AND a.role='executor'
                      LEFT JOIN provider_holds h ON h.scope=t.provider_wait_scope
                      WHERE t.status='held' AND t.held_reason='provider'
-                       AND a.status='parked'
+                       AND a.status='parked' AND t.provider_wait_scope IS NOT ?3
                        AND (h.scope IS NULL OR (h.task_only=1
                          AND h.next_probe_at<=?1 AND h.task_probe_op IS NULL
                          AND h.state='held' AND h.probe_outcome_unknown=0))
@@ -6497,7 +6578,7 @@ impl Store {
                     )
                     .map_err(sql_error!())?;
                 stmt.query_map(
-                    params![now, crate::PROVIDER_PROBE_BATCH_LIMIT as i64],
+                    params![now, crate::PROVIDER_PROBE_BATCH_LIMIT as i64, CYBER_POLICY_WAIT],
                     |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?,
                               row.get::<_, Option<String>>(2)?, row.get::<_, Option<String>>(3)?)),
                 )
@@ -6680,6 +6761,60 @@ fn retained_route_wait_on(conn: &Connection, task: &str) -> Result<Option<TaskRu
                 && intent.process_identity.is_none()
                 && intent.initial_turn_state.is_none())
     }))
+}
+
+/// Stop the refused executor through the ordinary provider-hold transition,
+/// without a route Hold, and record the refusal with its one-hop decision.
+fn enter_task_cyber_policy_tx(
+    tx: &Transaction<'_>,
+    scope: &CommandScope,
+    turn: &provider_holds::TaskTurnOutcome,
+    turn_seq: i64,
+    now: i64,
+) -> Result<Vec<Event>> {
+    let state = load_task_execution_state_on(tx, &scope.task)?;
+    let Some(attempt) = state.current_attempt.as_ref().filter(|attempt| {
+        state.status == TaskStatus::Running
+            && attempt.status == AttemptStatus::Running
+            && scope.validate_for(attempt).is_ok()
+    }) else {
+        return Ok(Vec::new());
+    };
+    let rerouted = latest_task_cyber_policy_refusal_on(tx, &scope.task)?.is_some();
+    let message = turn
+        .cyber_policy_refusal()
+        .and_then(|error| error.message.as_deref())
+        .map(|message| core::bound_chars(message, 1024));
+    let mut events = vec![insert_daemon_event(
+        tx,
+        now,
+        TASK_CYBER_POLICY_REFUSED,
+        "task",
+        None,
+        None,
+        json!({
+            "task_id": scope.task,
+            "rev": scope.rev,
+            "gen": scope.r#gen,
+            "attempt_id": scope.attempt_id,
+            "turn_id": turn.turn_id(),
+            "turn_seq": turn_seq,
+            "route_id": attempt.route_binding.route_id,
+            "code": core::CYBER_POLICY_REFUSAL,
+            "message": message,
+            "final": rerouted,
+        }),
+    )?];
+    events.extend(enter_task_provider_hold_tx(
+        tx,
+        scope,
+        CYBER_POLICY_WAIT,
+        now,
+    )?);
+    if rerouted {
+        super::tasks::sync_task_wait_tx(tx, &scope.task, Some(CYBER_POLICY_WAIT), now)?;
+    }
+    Ok(events)
 }
 
 pub(super) fn continue_task_provider_tx(
@@ -7023,6 +7158,14 @@ impl Store {
     pub fn task_source_runtime(&self, scope: &CommandScope) -> Result<Option<CommandScope>> {
         self.ensure_committed_reads()?;
         task_source_runtime_on(&self.connection, scope)
+    }
+
+    /// A frozen input uses the open start or a revision acknowledged by that same Runtime.
+    pub fn task_input_uses_current_source(&self, scope: &CommandScope) -> Result<bool> {
+        let Some(runtime) = self.task_source_runtime(scope)? else {
+            return Ok(false);
+        };
+        task_source_scope_is_bound_on(&self.connection, &runtime, scope)
     }
 
     pub fn prove_task_stop_turn<'a>(
@@ -7711,6 +7854,14 @@ impl Store {
             } else {
                 Vec::new()
             };
+            if transition.state.status == TaskStatus::Cancelled {
+                // A cancelled adoption never binds: release its pending session.
+                tx.execute(
+                    "DELETE FROM task_adoption_pending WHERE task_id=?1",
+                    [&request.task_id],
+                )
+                .map_err(sql_error!())?;
+            }
             let summary = super::tasks::task_summary(tx, &request.task_id)?;
             let value = TaskMutationResponse {
                 id: request.id.clone(),
@@ -8143,15 +8294,59 @@ impl Store {
                     ));
                 }
                 let claim_change = Self::claim_task_tx(tx, claim, now, &claim_digest)?;
-                let attempt = claim_change.value.attempt.as_ref().ok_or_else(|| {
-                    let detail = claim_change
-                        .value
-                        .claim_blocker
-                        .as_ref()
-                        .and_then(|blocker| blocker.detail.as_deref())
-                        .unwrap_or("Task claim admission is waiting for an Owner gate or blocker");
-                    Error::new(ErrorCode::Conflict, detail)
-                })?;
+                let Some(attempt) = claim_change.value.attempt.as_ref() else {
+                    // The claim opened an Owner gate instead of admitting an
+                    // Attempt: keep the Task, gate and session binding and
+                    // wait for approval. Anything else without an Attempt is
+                    // still a conflict.
+                    if Self::claim_task_gate_on(tx, &request.id)?.is_none() {
+                        let detail = claim_change
+                            .value
+                            .claim_blocker
+                            .as_ref()
+                            .and_then(|blocker| blocker.detail.as_deref())
+                            .unwrap_or(
+                                "Task claim admission is waiting for an Owner gate or blocker",
+                            );
+                        return Err(Error::new(ErrorCode::Conflict, detail));
+                    }
+                    let response = TaskAdoptResponse {
+                        id: request.id.clone(),
+                        task_id: request.id.clone(),
+                        attempt_id: None,
+                        start_id: None,
+                        state: TaskAdoptionState::Pending,
+                    };
+                    tx.execute(
+                        "INSERT INTO task_adoption_pending(
+                            adoption_id,task_id,request_digest,native_scope,native_ref,
+                            project_id,project_revision,project_checkout,project_common_dir,
+                            claim_input_json,created_at,updated_at
+                         ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?11)",
+                        params![
+                            request.id,
+                            request.id,
+                            request_digest,
+                            request.native.native_scope,
+                            request.native.native_ref,
+                            accepted_project.id,
+                            accepted_project.revision,
+                            accepted_project.checkout,
+                            accepted_project.repo_common_dir,
+                            encode_json(claim)?,
+                            now,
+                        ],
+                    )
+                    .map_err(sql_error!())?;
+                    return Ok(TaskAdmissionOutcome {
+                        task_id: created.task_id.clone(),
+                        receipt: super::tasks::admission_response(&response)?,
+                        response,
+                        event_kind: "task.adoption_pending",
+                        events: claim_change.events,
+                        requeue: false,
+                    });
+                };
                 if &attempt.route_binding != binding
                     || attempt.task != request.id
                     || attempt.r#gen != 1
@@ -8166,8 +8361,9 @@ impl Store {
                 let response = TaskAdoptResponse {
                     id: request.id.clone(),
                     task_id: request.id.clone(),
-                    attempt_id: attempt.id.clone(),
-                    start_id: claim.op_id.clone(),
+                    attempt_id: Some(attempt.id.clone()),
+                    start_id: Some(claim.op_id.clone()),
+                    state: TaskAdoptionState::Admitted,
                 };
                 tx.execute(
                     "INSERT INTO task_adoption_receipts(
@@ -8178,8 +8374,8 @@ impl Store {
                     params![
                         response.task_id,
                         attempt.r#gen,
-                        response.attempt_id,
-                        response.start_id,
+                        attempt.id,
+                        claim.op_id,
                         request_digest,
                         request.native.native_scope,
                         request.native.native_ref,
@@ -8202,19 +8398,21 @@ impl Store {
                 })
                 })?
             };
-            if restoring {
+            if restoring && change.value.state != TaskAdoptionState::Pending {
+                let (Some(start_id), Some(attempt_id)) =
+                    (change.value.start_id.as_deref(), change.value.attempt_id.as_deref())
+                else {
+                    return Err(Error::new(
+                        ErrorCode::SourceIntegrity,
+                        "Restored Task adoption has no bound start intent",
+                    ));
+                };
                 let changed = tx
                     .execute(
                         "UPDATE task_runtime_intents SET state='unknown',updated_at=?4
                          WHERE op_id=?1 AND task_id=?2 AND gen=?3 AND attempt_id=?5
                            AND kind='start' AND state IN ('planned','sending','unknown','applied')",
-                        params![
-                            change.value.start_id,
-                            request.id,
-                            1,
-                            now,
-                            change.value.attempt_id,
-                        ],
+                        params![start_id, request.id, 1, now, attempt_id,],
                     )
                     .map_err(sql_error!())?;
                 if changed != 1 {
@@ -8262,13 +8460,7 @@ impl Store {
         connection: &Connection,
         id: &str,
     ) -> Result<TaskClaimInput> {
-        let (task_id, generation, attempt_id, start_op_id, raw): (
-            String,
-            i64,
-            String,
-            String,
-            String,
-        ) = connection
+        let bound: Option<(String, i64, String, String, String)> = connection
             .query_row(
                 "SELECT task_id,gen,attempt_id,start_op_id,claim_input_json
                  FROM task_adoption_receipts WHERE adoption_id=?1",
@@ -8284,10 +8476,45 @@ impl Store {
                 },
             )
             .optional()
-            .map_err(sql_error!())?
-            .ok_or_else(|| {
-                Error::new(ErrorCode::NotFound, "Task adoption claim input is missing")
+            .map_err(sql_error!())?;
+        if let Some((task_id, generation, attempt_id, start_op_id, raw)) = bound {
+            let claim: TaskClaimInput = serde_json::from_str(&raw).map_err(|_| {
+                Error::new(
+                    ErrorCode::SourceIntegrity,
+                    "Stored Task adoption claim input is invalid",
+                )
             })?;
+            validate_ulid(&claim.op_id)?;
+            validate_ulid(&claim.attempt_id)?;
+            if claim.task_id != task_id
+                || claim.task_id != id
+                || claim.expected_rev != 1
+                || generation != 1
+                || claim.attempt_id != attempt_id
+                || claim.op_id != start_op_id
+                || claim.op_id == id
+            {
+                return Err(Error::new(
+                    ErrorCode::SourceIntegrity,
+                    "Stored Task adoption claim input has an invalid start binding",
+                ));
+            }
+            return Ok(claim);
+        }
+        let pending: Option<(String, String)> = connection
+            .query_row(
+                "SELECT task_id,claim_input_json FROM task_adoption_pending WHERE adoption_id=?1",
+                [id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(sql_error!())?;
+        let Some((task_id, raw)) = pending else {
+            return Err(Error::new(
+                ErrorCode::NotFound,
+                "Task adoption claim input is missing",
+            ));
+        };
         let claim: TaskClaimInput = serde_json::from_str(&raw).map_err(|_| {
             Error::new(
                 ErrorCode::SourceIntegrity,
@@ -8299,9 +8526,6 @@ impl Store {
         if claim.task_id != task_id
             || claim.task_id != id
             || claim.expected_rev != 1
-            || generation != 1
-            || claim.attempt_id != attempt_id
-            || claim.op_id != start_op_id
             || claim.op_id == id
         {
             return Err(Error::new(
@@ -8319,10 +8543,15 @@ impl Store {
     ) -> Result<Option<TaskAdoptResponse>> {
         let row = connection
             .query_row(
-                "SELECT request_digest,task_id,attempt_id,start_op_id
+                "SELECT request_digest,task_id,attempt_id,start_op_id,state
              FROM task_adoption_receipts WHERE adoption_id=?1",
                 [id],
                 |row| {
+                    let state: String = row.get(4)?;
+                    let state = match state.as_str() {
+                        "refused" => TaskAdoptionState::Refused,
+                        _ => TaskAdoptionState::Admitted,
+                    };
                     Ok((
                         row.get::<_, Vec<u8>>(0)?,
                         TaskAdoptResponse {
@@ -8330,6 +8559,7 @@ impl Store {
                             task_id: row.get(1)?,
                             attempt_id: row.get(2)?,
                             start_id: row.get(3)?,
+                            state,
                         },
                     ))
                 },
@@ -8337,7 +8567,31 @@ impl Store {
             .optional()
             .map_err(sql_error!())?;
         match row {
-            Some((prior, receipt)) if prior == digest => Ok(Some(receipt)),
+            Some((prior, receipt)) if prior == digest => return Ok(Some(receipt)),
+            Some(_) => {
+                return Err(Error::new(
+                    ErrorCode::IdConflict,
+                    "Task adoption ID is already bound to another request",
+                ));
+            }
+            None => {}
+        }
+        let pending: Option<(Vec<u8>, String)> = connection
+            .query_row(
+                "SELECT request_digest,task_id FROM task_adoption_pending WHERE adoption_id=?1",
+                [id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(sql_error!())?;
+        match pending {
+            Some((prior, task_id)) if prior == digest => Ok(Some(TaskAdoptResponse {
+                id: id.to_owned(),
+                task_id,
+                attempt_id: None,
+                start_id: None,
+                state: TaskAdoptionState::Pending,
+            })),
             Some(_) => Err(Error::new(
                 ErrorCode::IdConflict,
                 "Task adoption ID is already bound to another request",
@@ -8796,6 +9050,11 @@ impl Store {
         } else {
             Vec::new()
         };
+        if transition.state.status == TaskStatus::Claimed
+            && let Some(attempt) = transition.state.current_attempt.as_ref()
+        {
+            Self::admit_pending_task_adoption_tx(tx, input, attempt.r#gen, now)?;
+        }
         super::tasks::insert_task_admission_tx(
             tx,
             &input.op_id,
@@ -8839,6 +9098,46 @@ impl Store {
         Ok(Change { value, events })
     }
 
+    /// Bind a gate-waiting adoption when its approval-time claim admits an
+    /// Attempt: move the pending row into the admitted receipts with the
+    /// real Attempt and start ids. No pending row means no adoption waits.
+    fn admit_pending_task_adoption_tx(
+        tx: &Transaction<'_>,
+        input: &TaskClaimInput,
+        r#gen: i64,
+        now: i64,
+    ) -> Result<()> {
+        let moved = tx
+            .execute(
+                "INSERT INTO task_adoption_receipts(
+                    task_id,gen,attempt_id,adoption_id,start_op_id,request_digest,native_scope,native_ref,
+                    project_id,project_revision,project_checkout,project_common_dir,
+                    claim_input_json,state,created_at,updated_at
+                 ) SELECT ?1,?2,?3,?1,?4,request_digest,native_scope,native_ref,
+                         project_id,project_revision,project_checkout,project_common_dir,
+                         ?5,'admitted',?6,?6
+                   FROM task_adoption_pending WHERE task_id=?1",
+                params![
+                    input.task_id,
+                    r#gen,
+                    input.attempt_id,
+                    input.op_id,
+                    encode_json(input)?,
+                    now,
+                ],
+            )
+            .map_err(sql_error!())?;
+        if moved == 0 {
+            return Ok(());
+        }
+        tx.execute(
+            "DELETE FROM task_adoption_pending WHERE task_id=?1",
+            [&input.task_id],
+        )
+        .map_err(sql_error!())?;
+        Ok(())
+    }
+
     fn require_external_session_unmanaged(
         connection: &Connection,
         native_scope: &str,
@@ -8848,7 +9147,10 @@ impl Store {
         .query_row(
             "SELECT EXISTS(SELECT 1 FROM agents WHERE native_scope=?1 AND native_ref=?2)
                 OR EXISTS(SELECT 1 FROM task_attempt_custody WHERE native_scope=?1 AND native_ref=?2)
-                OR EXISTS(SELECT 1 FROM task_adoption_receipts WHERE native_scope=?1 AND native_ref=?2)",
+                OR EXISTS(SELECT 1 FROM task_adoption_receipts WHERE native_scope=?1 AND native_ref=?2)
+                OR EXISTS(SELECT 1 FROM task_adoption_pending p JOIN tasks t ON t.id=p.task_id
+                          WHERE p.native_scope=?1 AND p.native_ref=?2
+                            AND t.status NOT IN ('done','cancelled'))",
             params![native_scope, native_ref],
             |row| row.get(0),
         )
@@ -8891,18 +9193,20 @@ impl Store {
         let current =
             super::projects::project_registration_tx(connection, &id)?.ok_or_else(|| {
                 Error::new(
-                    ErrorCode::StaleRevision,
+                    ErrorCode::NotAllowed,
                     "Adopted Task Project registration was removed",
                 )
+                .with_where(TASK_ADOPTION_PROJECT_DRIFT)
             })?;
         if current.revision != revision
             || current.checkout != checkout
             || current.repo_common_dir != common_dir
         {
             return Err(Error::new(
-                ErrorCode::StaleRevision,
+                ErrorCode::NotAllowed,
                 "Adopted Task Project registration changed before Workspace or runtime start",
-            ));
+            )
+            .with_where(TASK_ADOPTION_PROJECT_DRIFT));
         }
         Ok(())
     }

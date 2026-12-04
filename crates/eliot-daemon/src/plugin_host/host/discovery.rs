@@ -11,7 +11,7 @@ use eliot_core::{
 };
 use eliot_plugin::protocol::{
     ModelCatalogue, ModelListParams, ModelListPart, NativeArchiveParams, NativeTurnEvidenceRequest,
-    ProfileStoreParams, ProfileStoreResult,
+    ProfileStoreParams, ProfileStoreResult, RetiredNativeStore,
 };
 use eliot_plugin::sync::LockExt;
 use serde_json::{Value, json};
@@ -381,6 +381,38 @@ impl PluginHost {
         native_ref: &str,
         agent: &eliot_core::Agent,
     ) -> Result<()> {
+        self.run_native_archive(profile, native_ref, agent, false)
+            .await
+            .map(|_| ())
+    }
+
+    pub(crate) async fn verify_retired_native_store(
+        &self,
+        agent: &eliot_core::Agent,
+    ) -> Result<RetiredNativeStore> {
+        let native_ref = agent.native_ref.as_deref().ok_or_else(|| {
+            Error::new(
+                ErrorCode::NativeScopeUnverified,
+                "retired session binding is missing",
+            )
+        })?;
+        self.run_native_archive(agent.profile_snapshot.clone(), native_ref, agent, true)
+            .await?
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorCode::NativeScopeUnverified,
+                    "retired store proof is missing",
+                )
+            })
+    }
+
+    async fn run_native_archive(
+        &self,
+        profile: Value,
+        native_ref: &str,
+        agent: &eliot_core::Agent,
+        verify_retired_store: bool,
+    ) -> Result<Option<RetiredNativeStore>> {
         if HarnessCapabilities::of(profile["harness"].as_str().unwrap_or_default())
             .native_archive
             .is_none()
@@ -407,7 +439,14 @@ impl PluginHost {
         let (reply, response) = tokio::sync::oneshot::channel();
         tokio::spawn(async move {
             let completion = host
-                .read_archive(profile, environment, native_ref, &agent, stop_rx)
+                .read_archive(
+                    profile,
+                    environment,
+                    native_ref,
+                    &agent,
+                    verify_retired_store,
+                    stop_rx,
+                )
                 .await;
             host.finish_metadata_reader(&id, done_tx, completion.cleanup);
             let _ = reply.send(completion.result);
@@ -932,8 +971,9 @@ impl PluginHost {
         environment: Value,
         native_ref: String,
         agent: &eliot_core::Agent,
+        verify_retired_store: bool,
         mut stop: watch::Receiver<Option<Instant>>,
-    ) -> MetadataRead<()> {
+    ) -> MetadataRead<Option<RetiredNativeStore>> {
         if stop.borrow().is_some() {
             return MetadataRead {
                 result: Err(Error::new(
@@ -980,10 +1020,16 @@ impl PluginHost {
             require_proxy_capability(&profile, &manifest)?;
             // The OpenCode reader proves its served store derives this exact
             // retained scope before the delete; the workspace binds the
-            // server's directory context. Codex pins its store through the
+            // server's directory context and the prepared environment allows
+            // its native process to start. Codex pins its store through the
             // frozen binding inside the profile.
             let request = NativeArchiveParams {
-                target_environment: (!workspace_bound).then(|| history_environment(&profile)),
+                verify_retired_store,
+                target_environment: Some(if workspace_bound {
+                    environment
+                } else {
+                    history_environment(&profile)
+                }),
                 profile,
                 native_ref,
                 agent_id: workspace_bound.then(|| agent.id.clone()),
@@ -1013,7 +1059,21 @@ impl PluginHost {
                     "native archive did not confirm the session",
                 ));
             }
-            Ok(())
+            if verify_retired_store {
+                let proof = value.get("retired_store").cloned().ok_or_else(|| {
+                    Error::new(
+                        ErrorCode::NativeScopeUnverified,
+                        "retired store proof is missing",
+                    )
+                })?;
+                return serde_json::from_value(proof).map(Some).map_err(|_| {
+                    Error::new(
+                        ErrorCode::SourceIntegrity,
+                        "retired store proof is malformed",
+                    )
+                });
+            }
+            Ok(None)
         };
         let result = tokio::select! {
             result = tokio::time::timeout_at(until, read) =>
@@ -1022,7 +1082,7 @@ impl PluginHost {
         };
         let result = result.map_err(|error| {
             let refused = workspace_bound && error.code == ErrorCode::NativeArchiveRefused;
-            let error = if archive_dispatched && !refused {
+            let error = if archive_dispatched && !refused && !verify_retired_store {
                 Error::new(
                     ErrorCode::Unknown,
                     "native.archive may have taken effect; no replay",
