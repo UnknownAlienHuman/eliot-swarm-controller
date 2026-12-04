@@ -9,11 +9,11 @@ use eliot_core::{Error, Result};
 use eliot_plugin::peer::journal::{self, Batch, Binding, Journal, RestoreRecord};
 use eliot_store::{RuntimeSourceWatermark, Store};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use eliot_client::DaemonInfo;
 
@@ -24,10 +24,17 @@ const CONTROL_LOG: &str = "control.log";
 const CONTROL_HEAD: &str = "control.head";
 const STORE_REPLACEMENT: &str = "store-replacement";
 pub const STORE_REPLACEMENT_PROTOCOL: u8 = 1;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum StoreReplacementReplay {
+    Legacy,
+    WithConfig,
+}
 const RUNTIME_RESTORE: &str = "runtime-restore";
 const BACKUP_MANIFEST_VERSION: u8 = 2;
 const MAX_BACKUP_MANIFEST_BYTES: u64 = 64 * 1024 * 1024;
 const CONFIG_FILE: &str = "config.toml";
+const CONFIG_BACKUP_PREFIX: &str = "config.toml.update-";
 const MAX_CONFIG_BACKUP_BYTES: usize = MAX_CONFIG_BYTES * 6 + 1024;
 
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
@@ -372,6 +379,40 @@ pub(crate) fn copy_store_to_private_root(
     update_backup_path(target.path(), id)
 }
 
+pub fn verify_update_backup(root: &Path, id: &str) -> Result<()> {
+    let point = RuntimeRestorePoint::open(root, id.to_owned())?;
+    ConfigBackup::read_for_store(
+        &root.join(config_backup_name(id)),
+        &point.manifest.backup_hash,
+    )?;
+    Ok(())
+}
+
+pub fn verify_update_unpublished(
+    root: &Path,
+    previous: &DaemonInfo,
+    lock: &DaemonLock,
+) -> Result<()> {
+    DataDir::open_existing(root)?.check_lock(lock)?;
+    require_unpublished_candidate(root, previous)
+}
+
+pub fn complete_legacy_update_backup(
+    root: &Path,
+    id: &str,
+    previous: &DaemonInfo,
+    lock: &DaemonLock,
+) -> Result<()> {
+    verify_update_unpublished(root, previous, lock)?;
+    let point = RuntimeRestorePoint::open(root, id.to_owned())?;
+    let config_path = root.join(config_backup_name(id));
+    if !existing_store_file(&config_path)? {
+        write_config_backup(root, id, &point.manifest.backup_hash)?;
+    }
+    ConfigBackup::read_for_store(&config_path, &point.manifest.backup_hash)?;
+    Ok(())
+}
+
 pub fn check_update_store_copy(path: &Path) -> Result<()> {
     let id = path
         .file_name()
@@ -403,10 +444,7 @@ pub(crate) fn create(root: &Path, id: &str, store: &Store) -> Result<()> {
                 "Store backup manifest exceeds its size limit",
             ));
         }
-        let config = ConfigBackup::capture(root, &manifest.backup_hash)?;
-        let config = serde_json::to_vec(&config)
-            .map_err(|_| restore_gap("could not encode the config.toml backup"))?;
-        replace_file_atomically(root, &config_backup_name(id), &config, true)?;
+        write_config_backup(root, id, &manifest.backup_hash)?;
         // Atomic publication of this fsynced manifest completes the backup.
         replace_file_atomically(root, &backup_manifest_name(id), &raw, true)
     })();
@@ -503,8 +541,15 @@ fn backup_manifest_name(id: &str) -> String {
     format!("control-backup-{id}.json")
 }
 
+fn write_config_backup(root: &Path, id: &str, store_hash: &str) -> Result<()> {
+    let config = ConfigBackup::capture(root, store_hash)?;
+    let bytes = serde_json::to_vec(&config)
+        .map_err(|_| restore_gap("could not encode the config.toml backup"))?;
+    replace_file_atomically(root, &config_backup_name(id), &bytes, true)
+}
+
 fn config_backup_name(id: &str) -> String {
-    format!(".config.toml.update-{id}.json")
+    format!("{CONFIG_BACKUP_PREFIX}{id}.json")
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -630,6 +675,15 @@ impl RuntimeRestorePoint {
 
 fn update_backup_id(name: &str) -> Option<&str> {
     name.strip_prefix(".eliot.db.update-")?.strip_suffix(".tmp")
+}
+
+fn update_backup_manifest_id(name: &str) -> Option<&str> {
+    name.strip_prefix("control-backup-")?.strip_suffix(".json")
+}
+
+fn config_backup_id(name: &str) -> Option<&str> {
+    name.strip_prefix(CONFIG_BACKUP_PREFIX)?
+        .strip_suffix(".json")
 }
 
 /// Check restore evidence before ordinary restart recovery can replay a source
@@ -1210,44 +1264,37 @@ pub fn restore_update_backup(
     id: &str,
     previous: &DaemonInfo,
     previous_release_sha256: &str,
-    previous_replacement_protocol: u8,
+    replay: StoreReplacementReplay,
     lock: &DaemonLock,
 ) -> Result<()> {
-    let data = DataDir::open_existing(root)?;
-    data.check_lock(lock)?;
-    if previous_replacement_protocol != STORE_REPLACEMENT_PROTOCOL {
-        return Err(restore_gap(
-            "previous release has not confirmed it can resume this Store replacement",
-        ));
-    }
-    require_unpublished_candidate(root, previous)?;
+    verify_update_unpublished(root, previous, lock)?;
     if !eliot_core::is_lowercase_hex(previous_release_sha256, 64) {
         return Err(restore_gap("previous release identity cannot be verified"));
     }
     let intent_path = root.join(STORE_REPLACEMENT);
     require_absent(&intent_path)?;
     require_absent(&root.join(RUNTIME_RESTORE))?;
-    let backup = update_backup_path(root, id)?;
-    validate_private_file(&backup)?;
-    let manifest = BackupControlManifest::read(&root.join(backup_manifest_name(id)))?;
-    if manifest.version != BACKUP_MANIFEST_VERSION || manifest.runtime_sources.is_none() {
-        return Err(restore_gap(
-            "Store backup lacks ordered Runtime restore evidence",
-        ));
-    }
+    let point = RuntimeRestorePoint::open(root, id.to_owned())?;
+    let (config, config_hash) = ConfigBackup::read_for_store(
+        &root.join(config_backup_name(id)),
+        &point.manifest.backup_hash,
+    )?;
+    let backup_hash = point.manifest.backup_hash.clone();
+    drop(point);
+    let config_backup_hash = match replay {
+        StoreReplacementReplay::WithConfig => Some(config_hash),
+        StoreReplacementReplay::Legacy => {
+            // The older executable can replay the Store swap after config is durable.
+            config.restore(root)?;
+            None
+        }
+    };
     let intent = StoreReplacement {
         id: id.to_owned(),
         previous: previous.clone(),
         previous_release_sha256: previous_release_sha256.to_owned(),
-        config_backup_hash: {
-            let path = root.join(config_backup_name(id));
-            if existing_store_file(&path)? {
-                Some(ConfigBackup::read_for_store(&path, &manifest.backup_hash)?.1)
-            } else {
-                None
-            }
-        },
-        backup_hash: manifest.backup_hash,
+        config_backup_hash,
+        backup_hash,
     };
     let bytes = serde_json::to_vec(&intent)
         .map_err(|_| restore_gap("could not encode Store replacement intent"))?;
@@ -1508,6 +1555,161 @@ pub fn discard_update_backup(root: &Path, id: &str) -> Result<()> {
         sync_directory(root)?;
     }
     Ok(())
+}
+
+/// A sealed update Store backup (plus sidecars and manifest) removed as stale.
+pub(crate) struct StaleBackupDiscard {
+    pub id: String,
+    pub bytes: u64,
+}
+
+/// Outcome of one stale-restore-point sweep. Per-id failures are reported,
+/// never fatal: one unreadable file must not protect every other orphan.
+pub(crate) struct StaleBackupSweep {
+    pub discarded: Vec<StaleBackupDiscard>,
+    pub failed: Vec<(String, String)>,
+}
+
+/// Remove sealed update Store backups no pending restore can consume.
+///
+/// Only candidates older than a day are removed. Ids named by the pending
+/// store-replacement intent, the runtime-restore marker, or any retained
+/// update-health decision (a held or retained rollback replays from those
+/// records) are always kept (`discard_update_backup` refuses pending ones as
+/// well). Orphaned manifests and config snapshots without a surviving `.tmp`
+/// are reclaimed the same way. Call after `resume_store_replacement` so a
+/// pending restore consumes its backup first.
+pub(crate) fn discard_stale_update_backups(root: &Path) -> Result<StaleBackupSweep> {
+    const STALE_UPDATE_BACKUP_AGE: Duration = Duration::from_secs(24 * 60 * 60);
+    let replacement = read_store_replacement(root)?.map(|intent| intent.id);
+    let runtime_marker = root.join(RUNTIME_RESTORE);
+    let restoring = if existing_store_file(&runtime_marker)? {
+        Some(read_runtime_restore_id(&runtime_marker)?)
+    } else {
+        None
+    };
+    let health_retained = health_retained_backup_ids(root)?;
+    let mut candidates = BTreeSet::new();
+    let entries = fs::read_dir(root)
+        .map_err(|error| io_error("list data root for stale update backups", error))?;
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(_) => continue,
+        };
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        let Some(id) = update_backup_id(name)
+            .or_else(|| update_backup_manifest_id(name))
+            .or_else(|| config_backup_id(name))
+        else {
+            continue;
+        };
+        // Unknown names are never touched; only canonical update ids qualify.
+        if update_backup_path(root, id).is_err() {
+            continue;
+        }
+        if Some(id) == replacement.as_deref()
+            || Some(id) == restoring.as_deref()
+            || health_retained.contains(id)
+        {
+            continue;
+        }
+        let stale = fs::symlink_metadata(entry.path())
+            .and_then(|metadata| metadata.modified())
+            .ok()
+            .and_then(|modified| SystemTime::now().duration_since(modified).ok())
+            .is_some_and(|age| age >= STALE_UPDATE_BACKUP_AGE);
+        if stale {
+            candidates.insert(id.to_owned());
+        }
+    }
+    let mut sweep = StaleBackupSweep {
+        discarded: Vec::new(),
+        failed: Vec::new(),
+    };
+    for id in candidates {
+        let bytes = update_backup_bytes(root, &id);
+        match discard_update_backup(root, &id) {
+            Ok(()) => sweep.discarded.push(StaleBackupDiscard { id, bytes }),
+            Err(error) => sweep.failed.push((id, error.to_string())),
+        }
+    }
+    Ok(sweep)
+}
+
+fn update_backup_bytes(root: &Path, id: &str) -> u64 {
+    let mut bytes = 0;
+    if let Ok(path) = update_backup_path(root, id) {
+        for suffix in ["-wal", "-shm", "-journal", ""] {
+            let mut file = path.as_os_str().to_os_string();
+            file.push(suffix);
+            bytes += fs::symlink_metadata(&file)
+                .map(|metadata| metadata.len())
+                .unwrap_or(0);
+        }
+    }
+    for name in [backup_manifest_name(id), config_backup_name(id)] {
+        bytes += fs::symlink_metadata(root.join(name))
+            .map(|metadata| metadata.len())
+            .unwrap_or(0);
+    }
+    bytes
+}
+
+/// Backup ids still referenced by retained update-health decisions. A held or
+/// retained rollback replays from these records, so the sweep must keep every
+/// backup they name. Any unreadable decision aborts the sweep: a missing
+/// reference is unsafe to assume away.
+fn health_retained_backup_ids(root: &Path) -> Result<BTreeSet<String>> {
+    const UPDATE_HEALTH_PREFIX: &str = "update-health-";
+    const UPDATE_HEALTH_SUFFIX: &str = ".json";
+    let mut retained = BTreeSet::new();
+    let entries = fs::read_dir(root)
+        .map_err(|error| io_error("list data root for update health decisions", error))?;
+    for entry in entries {
+        let entry = entry.map_err(|error| io_error("read update health decision entry", error))?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        let Some(restart) = name
+            .strip_prefix(UPDATE_HEALTH_PREFIX)
+            .and_then(|name| name.strip_suffix(UPDATE_HEALTH_SUFFIX))
+        else {
+            continue;
+        };
+        if restart.parse::<ulid::Ulid>().is_err() {
+            continue;
+        }
+        let bytes = crate::platform::data_dir::read_private_bytes(
+            &entry.path(),
+            eliot_client::MAX_RPC_FRAME_BYTES,
+        )
+        .map_err(|error| {
+            Error::new(
+                error.code,
+                format!(
+                    "cannot read retained update health decision: {}",
+                    error.message
+                ),
+            )
+        })?;
+        let decision: serde_json::Value = serde_json::from_slice(&bytes)
+            .map_err(|_| restore_gap("invalid retained update health decision"))?;
+        let backup = decision
+            .get("backup")
+            .and_then(serde_json::Value::as_str)
+            .and_then(|path| Path::new(path).file_name())
+            .and_then(|name| name.to_str())
+            .and_then(update_backup_id);
+        if let Some(id) = backup.filter(|id| update_backup_path(root, id).is_ok()) {
+            retained.insert(id.to_owned());
+        }
+    }
+    Ok(retained)
 }
 
 fn io_error(context: &str, error: std::io::Error) -> Error {

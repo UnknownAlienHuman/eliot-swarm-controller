@@ -618,7 +618,7 @@ impl Router {
                 break;
             }
             for scope in intents {
-                if let Err(error) = self.recover_task_start(&scope).await
+                if let Err(error) = self.recover_task_start(&scope, true).await
                     && let Err(defer_error) = self
                         .defer_task_intent(
                             &scope,
@@ -642,24 +642,16 @@ impl Router {
         Ok(())
     }
 
-    async fn recover_task_start(&self, scope: &CommandScope) -> Result<()> {
+    async fn recover_task_start(&self, scope: &CommandScope, adopt: bool) -> Result<()> {
         let intent = {
             let store = self.inner.store.lock().await;
             store.ensure_task_control_durable()?;
             store.task_runtime_intent(scope)?
         };
         if let Some(intent) = intent {
-            self.reconcile_task_start(&intent).await?;
+            self.reconcile_task_start(&intent, adopt).await?;
         }
         Ok(())
-    }
-
-    async fn reconcile_task_start(&self, intent: &TaskRuntimeIntent) -> Result<()> {
-        if intent.attempt.route_binding.harness == cloud::HARNESS {
-            return Ok(());
-        }
-        self.reconcile_task_start_with_adoption(intent, cfg!(any(windows, target_os = "linux")))
-            .await
     }
 
     #[cfg(windows)]
@@ -686,8 +678,7 @@ impl Router {
                             .force_task_runtime_root(&intent)
                             .await?
                     {
-                        self.reconcile_task_start_with_adoption(&intent, false)
-                            .await?;
+                        self.reconcile_task_start(&intent, false).await?;
                     }
                     Ok(())
                 }
@@ -704,11 +695,10 @@ impl Router {
         }
     }
 
-    async fn reconcile_task_start_with_adoption(
-        &self,
-        intent: &TaskRuntimeIntent,
-        adopt: bool,
-    ) -> Result<()> {
+    async fn reconcile_task_start(&self, intent: &TaskRuntimeIntent, adopt: bool) -> Result<()> {
+        if intent.attempt.route_binding.harness == cloud::HARNESS {
+            return Ok(());
+        }
         #[cfg(not(any(windows, target_os = "linux")))]
         let _ = adopt;
         let mut readback_scope = None;
@@ -874,12 +864,12 @@ impl Router {
                 TaskIntentKind::Stop | TaskIntentKind::RevisionChanged => {
                     self.stop_cloud_runtime(&intent, shutdown).await
                 }
-                TaskIntentKind::Readback => self.recover_task_start(scope).await,
+                TaskIntentKind::Readback => self.recover_task_start(scope, true).await,
             };
         }
         match intent.intent_kind {
             TaskIntentKind::Start if intent.recovery_deferred => {
-                if let Err(error) = self.reconcile_task_start(&intent).await {
+                if let Err(error) = self.reconcile_task_start(&intent, true).await {
                     return self
                         .defer_task_intent(
                             &intent.scope,
@@ -903,7 +893,9 @@ impl Router {
                 {
                     return Ok(());
                 }
-                let error = match self.recover_task_start(&start).await {
+                // The committed Stop needs proof of closure. Reattaching the old
+                // Runtime would leave the Stop pending and its writer live.
+                let error = match self.recover_task_start(&start, false).await {
                     Err(error) => error,
                     Ok(()) => {
                         let store = self.inner.store.lock().await;
@@ -1015,7 +1007,7 @@ impl Router {
                     }
                 }
             }
-            TaskIntentKind::Readback => self.reconcile_task_start(&intent).await,
+            TaskIntentKind::Readback => self.reconcile_task_start(&intent, true).await,
             TaskIntentKind::RevisionChanged => self.dispatch_task_revision(intent).await,
         }
     }

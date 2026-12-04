@@ -704,6 +704,10 @@ async fn launch_runtime(
         clippy::disallowed_methods,
         reason = "The container supervisor owns the Runtime child."
     )]
+    #[expect(
+        clippy::disallowed_types,
+        reason = "The container supervisor owns this Runtime child command."
+    )]
     let mut command = Command::new(executable);
     command
         .arg("--data-dir")
@@ -908,6 +912,10 @@ fn spawn_daemon(
     #[expect(
         clippy::disallowed_methods,
         reason = "The container supervisor owns the daemon child."
+    )]
+    #[expect(
+        clippy::disallowed_types,
+        reason = "The container supervisor owns this daemon child command."
     )]
     let mut command = Command::new(executable);
     command

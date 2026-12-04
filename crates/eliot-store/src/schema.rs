@@ -83,7 +83,7 @@ const TASK_STOP_CALLBACKS_VERSION: i64 = 190;
 const DEFINITION_CODEC_VERSION: i64 = 191;
 const REPAIR_STRINGIFIED_ROUTES_VERSION: i64 = 192;
 const TASK_COUNTER_BUDGET_REMOVAL_VERSION: i64 = 193;
-const DEFINITIONS_OBJECT_CHECK_VERSION: i64 = 194;
+const DEFINITIONS_OBJECT_CHECK_VERSION: i64 = 195;
 
 pub(super) fn validate_read_only_schema(connection: &Connection) -> Result<()> {
     let has_versions: bool = connection
@@ -4059,7 +4059,7 @@ impl Store {
             // decode_accepted still reads. Existing rows all satisfy the new
             // CHECK, so the rebuild copies everything.
             self.migrate_sql(
-                "CREATE TABLE accepted_definitions_v194 (
+                "CREATE TABLE accepted_definitions_v195 (
                      kind TEXT NOT NULL CHECK (kind IN ('routes', 'workflow', 'triggers', 'config')),
                      revision INTEGER NOT NULL CHECK (revision > 0),
                      definition TEXT NOT NULL,
@@ -4067,9 +4067,9 @@ impl Store {
                      CHECK (codec_version = 0 OR json_type(definition) = 'object'),
                      PRIMARY KEY (kind, revision)
                  ) WITHOUT ROWID;
-                 INSERT INTO accepted_definitions_v194 SELECT * FROM accepted_definitions;
+                 INSERT INTO accepted_definitions_v195 SELECT * FROM accepted_definitions;
                  DROP TABLE accepted_definitions;
-                 ALTER TABLE accepted_definitions_v194 RENAME TO accepted_definitions;",
+                 ALTER TABLE accepted_definitions_v195 RENAME TO accepted_definitions;",
                 Some(DEFINITIONS_OBJECT_CHECK_VERSION),
             )?;
         }

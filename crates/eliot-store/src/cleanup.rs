@@ -102,6 +102,14 @@ pub struct CleanupInventoryPage {
     pub next_seq: Option<i64>,
 }
 
+/// Registered branch rows that decoded, plus the count fenced out. One
+/// corrupt ledger row must not fail the whole branch listing.
+#[derive(Clone, Debug)]
+pub struct RegisteredBranches {
+    pub rows: Vec<ArtifactView>,
+    pub unusable: usize,
+}
+
 pub enum CleanupJobReceipt {
     Apply(CleanupApplyResponse),
     Bulk(CleanupJobStatus),
@@ -745,12 +753,13 @@ impl Store {
 
     /// Registered branch rows for one agent generation, including the
     /// retained git binding used to re-resolve the live tip after the
-    /// worktree is gone.
+    /// worktree is gone. Rows that cannot be read or decoded are fenced out
+    /// and counted in `unusable` instead of failing the listing.
     pub fn registered_branches(
         &self,
         agent_id: &str,
         generation: i64,
-    ) -> Result<Vec<ArtifactView>> {
+    ) -> Result<RegisteredBranches> {
         let mut statement = self
             .connection
             .prepare(
@@ -763,14 +772,21 @@ impl Store {
             })
             .map_err(sql_error!())?;
         let mut out = Vec::new();
+        let mut unusable = 0;
         for body in rows {
-            let artifact: ArtifactView = serde_json::from_str(&body.map_err(sql_error!())?)
-                .map_err(|_| {
-                    Error::new(ErrorCode::SourceIntegrity, "invalid artifact ledger row")
-                })?;
-            out.push(artifact);
+            let Ok(body) = body.map_err(sql_error!()) else {
+                unusable += 1;
+                continue;
+            };
+            match serde_json::from_str(&body) {
+                Ok(artifact) => out.push(artifact),
+                Err(_) => unusable += 1,
+            }
         }
-        Ok(out)
+        Ok(RegisteredBranches {
+            rows: out,
+            unusable,
+        })
     }
     /// Frozen and live subtree membership without consulting the project
     /// assignment gate. Mirrors the membership half of

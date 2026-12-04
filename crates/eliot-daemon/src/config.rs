@@ -1994,7 +1994,12 @@ pub(crate) fn resolve_profile_cached(
 
 /// Launch-time profile resolution over already parsed source text. The same
 /// path validates an edited draft before `settings.save` replaces the file,
-/// so a saved profile is one the next launch can resolve.
+/// so a saved profile is one the next launch can resolve. Only the requested
+/// profile closure is validated here (the name itself plus the child, account
+/// and proxy references its own freeze steps check): one invalid sibling name
+/// must not fence resolving an unrelated valid profile. Unrelated names are
+/// reported lazily when they are resolved; `settings.save` still covers every
+/// profile by resolving each one.
 fn resolve_profile_in(config: &FileConfig, source: &str, name: &str) -> core::Result<Value> {
     validate_profile_name(name)?;
     if config.profiles.len() > MAX_PROFILES {
@@ -2002,39 +2007,6 @@ fn resolve_profile_in(config: &FileConfig, source: &str, name: &str) -> core::Re
             ErrorCode::ProfileError,
             "config.toml: profiles: profile count exceeds 256 entries",
         ));
-    }
-    for (profile_name, entry) in &config.profiles {
-        if validate_profile_name(profile_name).is_err() {
-            return Err(config_error_at(
-                source,
-                entry.span().start,
-                "profiles",
-                "invalid profile name",
-                ErrorCode::ProfileError,
-            ));
-        }
-    }
-    for (account_name, entry) in &config.accounts {
-        if validate_profile_name(account_name).is_err() {
-            return Err(config_error_at(
-                source,
-                entry.span().start,
-                "accounts",
-                "invalid account name",
-                ErrorCode::ProfileError,
-            ));
-        }
-    }
-    for (proxy_name, entry) in &config.proxies {
-        if validate_profile_name(proxy_name).is_err() {
-            return Err(config_error_at(
-                source,
-                entry.span().start,
-                "proxies",
-                "invalid proxy name",
-                ErrorCode::ProfileError,
-            ));
-        }
     }
     let entry = config.profiles.get(name).ok_or_else(|| {
         core::Error::new(

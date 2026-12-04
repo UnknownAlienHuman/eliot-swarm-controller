@@ -241,8 +241,7 @@ async fn run_with_update(
     #[cfg(windows)]
     drop(startup);
     if let Some(attempt) = attempt {
-        let backup = crate::update_backup::update_backup_path(data_dir.path(), attempt)?;
-        crate::platform::data_dir::validate_private_file(&backup)?;
+        crate::update_backup::verify_update_backup(data_dir.path(), attempt)?;
     }
     removed.extend(crate::skill::materialize(data_dir.path())?);
     // The log must be initialized before the periodic checks can report.
@@ -265,6 +264,36 @@ async fn run_with_update(
         )
         .with_where("update.rollback.store_replacement")
     })?;
+    // Reclaim sealed update backups no pending restore or retained rollback
+    // can consume. A leftover backup must never gate startup, so sweep
+    // failures are only logged.
+    match crate::update_backup::discard_stale_update_backups(data_dir.path()) {
+        Ok(sweep) => {
+            for discard in &sweep.discarded {
+                let bytes = discard.bytes.to_string();
+                logging::record(
+                    &policy,
+                    "daemon.stale_update_backup_discarded",
+                    &[("update", discard.id.as_str()), ("bytes", bytes.as_str())],
+                    None,
+                );
+            }
+            for (id, reason) in &sweep.failed {
+                logging::record(
+                    &policy,
+                    "daemon.stale_update_backup_retained",
+                    &[("update", id.as_str()), ("reason", reason.as_str())],
+                    None,
+                );
+            }
+        }
+        Err(error) => logging::record(
+            &policy,
+            "daemon.stale_update_backup_sweep_failed",
+            &[("producer", "daemon.process"), ("method", "daemon.run")],
+            Some(&error),
+        ),
+    }
     data_dir.initialize_retention_config(&daemon_lock)?;
     let unavailable = "unavailable";
     logging::record(

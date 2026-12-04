@@ -64,11 +64,7 @@ fn publication_text(
     };
     let (title, mut description) = match goal {
         Some(goal) => {
-            let end = if goal.len() <= 72 {
-                goal.len()
-            } else {
-                goal[..72].rfind(' ').unwrap_or(72)
-            };
+            let end = title_end(&goal);
             (goal[..end].to_owned(), format!("{goal}. {file_summary}"))
         }
         None => ("Update repository files".to_owned(), file_summary),
@@ -93,6 +89,32 @@ fn publication_text(
     TaskPublicationText { title, description }
 }
 
+/// Byte index where the title ends: at most 72 characters, cut back to the
+/// last space. Byte slicing would panic or split a multi-byte character now
+/// that non-ASCII prose passes the gate; counting characters keeps the
+/// 72-column convention for single-column scripts. For pure ASCII the cut
+/// matches the old byte window exactly.
+fn title_end(goal: &str) -> usize {
+    const TITLE_CHARS: usize = 72;
+    if goal.chars().count() <= TITLE_CHARS {
+        return goal.len();
+    }
+    let end = goal
+        .char_indices()
+        .nth(TITLE_CHARS)
+        .map_or(goal.len(), |(index, _)| index);
+    goal[..end].rfind(' ').unwrap_or(end)
+}
+
+/// Explicit bidirectional controls: rejected alongside Cc controls so a
+/// title cannot reorder its own rendering on the forge page.
+fn is_bidi_control(c: char) -> bool {
+    matches!(
+        c,
+        '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{200E}' | '\u{200F}'
+    )
+}
+
 fn public_prose(text: &str, local_identity: &[String], policy: &SecretPolicy) -> Option<String> {
     static PRIVATE_SHAPE: LazyLock<regex::Regex> = LazyLock::new(|| {
         regex::Regex::new(concat!(
@@ -104,10 +126,11 @@ fn public_prose(text: &str, local_identity: &[String], policy: &SecretPolicy) ->
         ))
         .expect("fixed publication privacy pattern")
     });
-    if !text.bytes().any(|byte| byte.is_ascii_alphabetic())
-        || !text
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || b" -_,.!?()+:#'".contains(&byte))
+    // Safe Unicode prose: at least one letter, no control characters and no
+    // bidirectional overrides, plus the sensitive-shape, native-secret and
+    // local-identity screens below. Punctuation, symbols and emoji pass.
+    if !text.chars().any(|c| c.is_alphabetic())
+        || text.chars().any(|c| c.is_control() || is_bidi_control(c))
         || PRIVATE_SHAPE.is_match(text)
         || policy.contains_native_secret(text)
     {

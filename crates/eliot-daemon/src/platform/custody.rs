@@ -415,10 +415,10 @@ impl OwnedChild {
 
     #[cfg(target_os = "linux")]
     pub(crate) fn linux_root_identity(&self) -> Option<eliot_core::ProcessIdentity> {
-        if self.detached_runtime {
-            if let UnixChild::Runtime(process) = &self.child {
-                return Some(process.identity().clone());
-            }
+        if self.detached_runtime
+            && let UnixChild::Runtime(process) = &self.child
+        {
+            return Some(process.identity().clone());
         }
         let group = self.identity?;
         Some(eliot_core::ProcessIdentity {
@@ -599,10 +599,10 @@ impl OwnedChild {
     /// Nonblocking, non-reaping Linux exit observation for timeout arbitration.
     #[cfg(target_os = "linux")]
     pub fn try_wait_exit_unreaped(&self) -> Result<bool> {
-        if self.detached_runtime {
-            if let UnixChild::Runtime(process) = &self.child {
-                return process.try_wait();
-            }
+        if self.detached_runtime
+            && let UnixChild::Runtime(process) = &self.child
+        {
+            return process.try_wait();
         }
         let identity = self.identity.ok_or_else(|| {
             Error::new(
@@ -873,10 +873,10 @@ impl OwnedChild {
         }
         #[cfg(unix)]
         {
-            if self.detached_runtime {
-                if let UnixChild::Runtime(process) = &self.child {
-                    return process.terminate();
-                }
+            if self.detached_runtime
+                && let UnixChild::Runtime(process) = &self.child
+            {
+                return process.terminate();
             }
             match self.identity.as_ref() {
                 Some(identity) => super::unix::terminate_process_group(identity),

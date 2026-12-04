@@ -10,7 +10,7 @@ pub(super) struct AgentStatusLookup {
     pub(super) active_turn: Option<String>,
     pub(super) last_progress_at: Option<i64>,
     pub(super) provider_scopes: Vec<String>,
-    pub(super) model_hold_scope: String,
+    pub(super) model_hold_scopes: Vec<String>,
 }
 
 pub(super) struct AgentStatusProjection {
@@ -30,13 +30,14 @@ impl Store {
         let agent_num = parse_agent_id(&agent.id)?;
         let last_progress_at =
             native_children::native_progress(&self.connection, agent_num, agent.generation)?;
+        let provider_scopes = provider_holds::applicable_scopes(&self.connection, agent)?;
         let lookup = AgentStatusLookup {
             agent_num,
             generation: agent.generation,
             active_turn: agent.active_turn.clone(),
             last_progress_at,
-            model_hold_scope: provider_holds::model_scope(&self.connection, agent)?,
-            provider_scopes: provider_holds::applicable_scopes(&self.connection, agent)?,
+            model_hold_scopes: provider_holds::model_hold_scopes(&provider_scopes, &agent.profile),
+            provider_scopes,
         };
         let mut projections = self.project_agent_statuses(std::slice::from_ref(&lookup))?;
         let projection = projections
@@ -61,8 +62,8 @@ impl Store {
                 lookup
                     .provider_scopes
                     .iter()
+                    .chain(&lookup.model_hold_scopes)
                     .cloned()
-                    .chain([lookup.model_hold_scope.clone()])
             })
             .collect::<BTreeSet<_>>()
             .into_iter()
@@ -80,8 +81,10 @@ impl Store {
             .iter()
             .zip(notices)
             .map(|(lookup, native_notice)| {
-                let mut provider_hold = holds
-                    .get(&lookup.model_hold_scope)
+                let mut provider_hold = lookup
+                    .model_hold_scopes
+                    .iter()
+                    .find_map(|scope| holds.get(scope))
                     .or_else(|| {
                         lookup
                             .provider_scopes
