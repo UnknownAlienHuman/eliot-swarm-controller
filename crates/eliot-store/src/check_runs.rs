@@ -13,12 +13,14 @@ use super::tasks::{
 };
 use super::*;
 use eliot_core::api::{
-    ProjectPolicyCheck, SecretScanKey, TaskKind, TaskReportScope, TaskResult, TaskStatus,
+    CheckEvidence, ProjectPolicyCheck, SecretScanKey, TaskKind, TaskReportScope, TaskResult,
+    TaskStatus,
 };
 use eliot_core::{
     AttemptStatus, CommandScope, TaskCheckTransition, TaskExecutionEvent, TaskFactRequest,
     TaskResultTransition, WorkspacePreparationInput, reduce_task_execution,
 };
+use std::num::NonZeroU64;
 
 const CURRENT_DONE: &str = "AND t.status='running' AND a.status='running'";
 
@@ -98,6 +100,7 @@ pub struct TaskCheckRun {
     pub local_receipt: Option<Box<TaskCheckReceipt>>,
     pub output_limit: u64,
     pub shared_cargo: bool,
+    pub evidence: Option<CheckEvidence>,
     last: bool,
 }
 
@@ -135,6 +138,8 @@ pub struct TaskCheckWork {
 pub enum TaskCheckOutcome {
     Passed {
         output_digest: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cargo_tests_passed: Option<NonZeroU64>,
     },
     Failed {
         exit_code: i32,
@@ -424,6 +429,7 @@ impl Store {
                 running: true,
                 output_limit: 0,
                 shared_cargo: false,
+                evidence: None,
                 last: false,
             })
         })
@@ -703,7 +709,7 @@ impl Store {
     ) -> Result<()> {
         self.write_local_check_receipt(run, |receipt| {
             if receipt.completed.is_none() {
-                receipt.completed = Some(require_output_evidence(outcome));
+                receipt.completed = Some(require_check_evidence(run, outcome));
             }
             Ok(())
         })?;
@@ -829,9 +835,10 @@ impl Store {
             };
             let (run, outcome) = match (work.step, completed) {
                 (TaskCheckStep::Run(current), Some((run, outcome))) if same_check(&current, run) => {
-                    (Some(current), require_output_evidence(outcome))
+                    let outcome = require_check_evidence(&current, outcome);
+                    (Some(current), outcome)
                 }
-                (TaskCheckStep::Empty, None) if force_review || scan.is_some() => (None, TaskCheckOutcome::Passed { output_digest: None }),
+                (TaskCheckStep::Empty, None) if force_review || scan.is_some() => (None, TaskCheckOutcome::Passed { output_digest: None, cargo_tests_passed: None }),
                 (TaskCheckStep::Rejected(detail), None) if scan.is_none() => (None, TaskCheckOutcome::Rejected(detail)),
                 (TaskCheckStep::Missing(reason), None) if scan.is_none() => (None, TaskCheckOutcome::Error(reason)),
                 _ => return Ok(Vec::new()),
@@ -839,7 +846,7 @@ impl Store {
             let state = load_task_execution_state_on(tx, task)?;
             let task_summary = task_summary(tx, task)?;
             let (status, exit_code, findings, reason, output_digest, disposition, event_kind) = match outcome {
-                TaskCheckOutcome::Passed { output_digest } => (
+                TaskCheckOutcome::Passed { output_digest, .. } => (
                     "passed", Some(0), None, None, output_digest,
                     if run.is_some() && !task_summary.review && !force_review { TaskCheckTransition::GreenQueue } else { TaskCheckTransition::GreenReview },
                     "task.checks_green",
@@ -1530,8 +1537,8 @@ pub(super) fn settle_integration_check_tx(
     now: i64,
 ) -> Result<bool> {
     let (status, exit_code, findings, reason, output_digest) =
-        match require_output_evidence(outcome) {
-            TaskCheckOutcome::Passed { output_digest } => {
+        match require_check_evidence(run, outcome) {
+            TaskCheckOutcome::Passed { output_digest, .. } => {
                 ("passed", Some(0), None, None, output_digest)
             }
             TaskCheckOutcome::Failed {
@@ -1556,12 +1563,18 @@ pub(super) fn settle_integration_check_tx(
     Ok(changed == 1)
 }
 
-fn require_output_evidence(outcome: TaskCheckOutcome) -> TaskCheckOutcome {
+fn require_check_evidence(run: &TaskCheckRun, outcome: TaskCheckOutcome) -> TaskCheckOutcome {
     match outcome {
-        TaskCheckOutcome::Passed { ref output_digest }
-            if !output_digest.as_deref().is_some_and(valid_output_digest) =>
-        {
+        TaskCheckOutcome::Passed {
+            ref output_digest, ..
+        } if !output_digest.as_deref().is_some_and(valid_output_digest) => {
             TaskCheckOutcome::Error("The check has no complete output evidence.".to_owned())
+        }
+        TaskCheckOutcome::Passed {
+            cargo_tests_passed: None,
+            ..
+        } if run.evidence == Some(CheckEvidence::CargoTests) => {
+            TaskCheckOutcome::Error("The required Cargo test evidence is missing.".to_owned())
         }
         _ => outcome,
     }
@@ -1722,12 +1735,12 @@ fn read_required_run(
                             "CheckRun workflow revision is missing",
                         )
                     })?;
+                    let definition = workflow.checks.get(&check_id);
                     next = Some(TaskCheckRun {
                         id: id.clone(),
-                        shared_cargo: workflow
-                            .checks
-                            .get(&check_id)
+                        shared_cargo: definition
                             .is_some_and(|check| check.exclusive.as_deref() == Some("cargo")),
+                        evidence: definition.and_then(|check| check.evidence),
                         check_id,
                         subject_key,
                         command: decode(&command)?,
