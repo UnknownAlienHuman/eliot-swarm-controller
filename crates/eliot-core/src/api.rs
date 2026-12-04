@@ -223,7 +223,7 @@ pub use mutations::{
     MAX_UPDATE_DRAIN_SECS, ShutdownMode,
 };
 pub use native_pages::{
-    DiscoverCoverage, DiscoverPage, DiscoverSubject, MAX_DISCOVER_PAGE_BYTES,
+    DiscoverCoverage, DiscoverCustody, DiscoverPage, DiscoverSubject, MAX_DISCOVER_PAGE_BYTES,
     MAX_DISCOVER_PAGE_ENTRIES, MAX_OBSERVATION_CURSOR_BYTES, MAX_OBSERVATION_PAGE_BYTES,
     MAX_OBSERVATION_PAGE_ENTRIES, ObservationPage, ObservationQuery,
 };

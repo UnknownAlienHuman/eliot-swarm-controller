@@ -1246,7 +1246,7 @@ impl PluginHost {
             };
         };
         let opened = self
-            .open_reader_with_policy(
+            .open_discovery_reader(
                 &AgentKey {
                     id: "discovery".to_owned(),
                     generation: 0,
@@ -1254,8 +1254,6 @@ impl PluginHost {
                 harness,
                 &profile,
                 &environment,
-                None,
-                true,
             )
             .await;
         let mut reader = match opened.result {

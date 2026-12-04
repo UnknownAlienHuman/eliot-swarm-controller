@@ -289,6 +289,7 @@ struct Initialized {
     credential: String,
     instance_dir: String,
     journal_root: Option<PathBuf>,
+    discovery_only: bool,
 }
 
 /// One start already settled failed: the daemon retires this plugin process
@@ -2138,8 +2139,23 @@ impl CodexPlugin {
     }
 
     async fn dispatch(&mut self, request: &RpcRequest, client: &PeerClient) -> Result<Value> {
+        if self
+            .initialized
+            .as_ref()
+            .is_some_and(|initialized| initialized.discovery_only)
+            && !matches!(
+                request.method.as_str(),
+                "discover" | "discover.initialize" | "shutdown"
+            )
+        {
+            return Err(Error::new(
+                ErrorCode::NotAllowed,
+                "credentialless Codex reader only supports discovery and shutdown",
+            ));
+        }
         let result = match request.method.as_str() {
             "initialize" => self.initialize(&request.params),
+            "discover.initialize" => self.initialize_discovery(&request.params),
             "discover" => self.discover(&request.params).await,
             "profile.store" => self.profile_store(&request.params).await,
             "model.list" => self.model_list(&request.params).await,
@@ -2208,11 +2224,46 @@ impl CodexPlugin {
                 "Codex plugin initialize requires protocol, private instance directory, and credential",
             ));
         }
+        self.initialize_instance(params, false)
+    }
+
+    fn initialize_discovery(&mut self, raw: &Value) -> Result<Value> {
+        let params: InitializeParams =
+            decode(raw, "Codex discovery initialize params are invalid")?;
+        if params.protocol != "eliot-plugin/1"
+            || !params.credential.is_empty()
+            || params.instance_dir.trim().is_empty()
+        {
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "Codex discovery initialize requires a private instance directory and no credential",
+            ));
+        }
+        if self.session.is_some()
+            || self.task_session.is_some()
+            || self.observer.is_some()
+            || self.failed_start.is_some()
+            || self.failed_attach.is_some()
+        {
+            return Err(Error::new(
+                ErrorCode::BadState,
+                "Codex discovery initialize is unavailable after session setup",
+            ));
+        }
+        self.initialize_instance(params, true)
+    }
+
+    fn initialize_instance(
+        &mut self,
+        params: InitializeParams,
+        discovery_only: bool,
+    ) -> Result<Value> {
         let journal_root = params.store_root.map(PathBuf::from);
         if let Some(existing) = &self.initialized {
             if existing.credential != params.credential
                 || existing.instance_dir != params.instance_dir
                 || existing.journal_root != journal_root
+                || existing.discovery_only != discovery_only
             {
                 return Err(Error::new(
                     ErrorCode::BadState,
@@ -2224,6 +2275,7 @@ impl CodexPlugin {
                 credential: params.credential,
                 instance_dir: params.instance_dir,
                 journal_root,
+                discovery_only,
             });
         }
         serde_json::to_value(codex_manifest()).map_err(|_| {
@@ -2235,6 +2287,14 @@ impl CodexPlugin {
     }
 
     async fn discover(&self, raw: &Value) -> Result<Value> {
+        if !self.initialized.as_ref().is_some_and(|initialized| {
+            initialized.discovery_only && initialized.credential.is_empty()
+        }) {
+            return Err(Error::new(
+                ErrorCode::NotAllowed,
+                "Codex discovery requires the credentialless read-only bootstrap",
+            ));
+        }
         ensure_dedicated_reader(
             self.session.is_some()
                 || self.failed_start.is_some()
@@ -2393,8 +2453,10 @@ impl CodexPlugin {
                 "discovery cannot receive Agent identity or tokens",
             ));
         }
-        secrets.push(initialized.credential.clone());
-        metadata_secrets.push(initialized.credential.clone());
+        if !initialized.credential.is_empty() {
+            secrets.push(initialized.credential.clone());
+            metadata_secrets.push(initialized.credential.clone());
+        }
         let native_subagents = profile.get("native_subagents").and_then(Value::as_str);
         let launch = NativeLaunch {
             program,

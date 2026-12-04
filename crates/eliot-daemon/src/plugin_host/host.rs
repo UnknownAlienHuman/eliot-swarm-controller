@@ -3006,16 +3006,36 @@ impl PluginHost {
     }
 
     fn create_instance_dir(&self, key: &AgentKey) -> Result<(PathBuf, String)> {
+        let (path, credential) = self.create_instance_dir_with_policy(key, true)?;
+        let credential = credential.ok_or_else(|| {
+            Error::new(
+                ErrorCode::Internal,
+                "standard plugin instance was created without its credential",
+            )
+        })?;
+        Ok((path, credential))
+    }
+
+    fn create_discovery_instance_dir(&self, key: &AgentKey) -> Result<PathBuf> {
+        self.create_instance_dir_with_policy(key, false)
+            .map(|(path, _)| path)
+    }
+
+    fn create_instance_dir_with_policy(
+        &self,
+        key: &AgentKey,
+        create_credential: bool,
+    ) -> Result<(PathBuf, Option<String>)> {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            self.create_instance_dir_with(key, |path| {
+            self.create_instance_dir_with(key, create_credential, |path| {
                 std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
             })
         }
         #[cfg(not(unix))]
         {
-            self.create_instance_dir_with(key, |_| Ok(()))
+            self.create_instance_dir_with(key, create_credential, |_| Ok(()))
         }
     }
 
@@ -3151,8 +3171,9 @@ impl PluginHost {
     fn create_instance_dir_with(
         &self,
         key: &AgentKey,
+        create_credential: bool,
         restrict: impl FnOnce(&Path) -> std::io::Result<()>,
-    ) -> Result<(PathBuf, String)> {
+    ) -> Result<(PathBuf, Option<String>)> {
         let parent = self.state.data_root.join("plugins");
         #[cfg(unix)]
         {
@@ -3250,7 +3271,8 @@ impl PluginHost {
                 format!("restrict plugin instance directory: {error}"),
             ));
         }
-        let credential = format!("{}{}", Ulid::generate(), Ulid::generate());
+        let credential =
+            create_credential.then(|| format!("{}{}", Ulid::generate(), Ulid::generate()));
         Ok((instance_dir, credential))
     }
 
