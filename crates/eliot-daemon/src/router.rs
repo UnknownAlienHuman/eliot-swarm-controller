@@ -257,7 +257,7 @@ struct RouterInner {
     attention: crate::config::AttentionConfig,
     attention_threshold_cache: Mutex<attention::ThresholdCache>,
     background_wake_max_wait_ms: i64,
-    /// Automatic handoff covers only sessions lost since this daemon started.
+    /// Ordinary live-loss handoff starts at this daemon's startup time.
     started_at_ms: i64,
     owner_token: String,
     secrets: SecretSet,
@@ -1732,11 +1732,7 @@ impl Router {
                 let Some(current) = store.get_agent(agent)? else {
                     return Ok(false);
                 };
-                if current.generation != generation
-                    || !current.is_terminal()
-                    || current.archived
-                    || store.restart_resume_blocked(agent, generation)?.as_ref() == Some(&data)
-                {
+                if current.generation != generation || !current.is_terminal() || current.archived {
                     return Ok(false);
                 }
                 let event = store.commit_observe_event(

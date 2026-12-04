@@ -657,26 +657,20 @@ fn safe_failed_resume_predecessor(connection: &Connection, agent: &Agent) -> Res
     Ok(unfinished.then_some(previous))
 }
 
-fn session_lost_resume_blocker(
-    connection: &Connection,
-    agent: &Agent,
-) -> Result<Option<&'static str>> {
+fn session_lost_resume_blocker(connection: &Connection, agent: &Agent) -> Result<&'static str> {
     if !core::api::is_supported_harness(&agent.harness) {
-        return Ok(Some("The harness does not support Resume."));
+        return Ok("The harness does not support Resume.");
     }
     if [&agent.native_scope, &agent.native_ref]
         .iter()
         .any(|value| value.as_deref().is_none_or(|value| value.trim().is_empty()))
     {
-        return Ok(Some("No retained native session is bound to this Agent."));
+        return Ok("No retained native session is bound to this Agent.");
     }
     if safe_failed_resume_predecessor(connection, agent)?.is_some() {
-        return Ok(Some(
-            "The native harness refused to reopen the retained session.",
-        ));
+        return Ok("The native harness refused to reopen the retained session.");
     }
-    // Losing the Runtime is independent of losing its retained native session.
-    Ok(None)
+    Ok("Automatic Resume is unavailable for this lost generation.")
 }
 
 /// The input a successor must carry, when this generation still owes work.
@@ -686,6 +680,7 @@ fn owed_work(
     reason: HandoffReason,
     withheld_turn: Option<&str>,
     limits: core::api::HierarchyLimits,
+    startup_recovery: Option<capacity::StartupRecovery>,
     now: i64,
 ) -> Result<Option<OwedWork>> {
     if !attempt_allowed(connection, agent, now)? {
@@ -714,10 +709,15 @@ fn owed_work(
     }
     let resume_blocker = match reason {
         HandoffReason::SessionLost => {
-            let Some(blocker) = session_lost_resume_blocker(connection, agent)? else {
+            if capacity::startup_resume_pending(
+                connection,
+                num,
+                agent.generation,
+                startup_recovery,
+            )? {
                 return Ok(None);
-            };
-            Some(blocker)
+            }
+            Some(session_lost_resume_blocker(connection, agent)?)
         }
         HandoffReason::SessionBroken => Some("The native harness reported broken session history."),
         _ => None,
@@ -967,6 +967,7 @@ impl Store {
                 HandoffReason::ProviderResponseWithheld,
                 Some(&turn_id),
                 self.hierarchy_limits,
+                self.startup_recovery,
                 now,
             )?
             .is_some()
@@ -1040,6 +1041,19 @@ impl Store {
                    AND archived = 0 AND project <> '' AND (
                        updated_at BETWEEN ?1 AND ?2
                        OR EXISTS (
+                           SELECT 1 FROM events loss INDEXED BY events_agent_lost
+                           WHERE loss.agent = agents.id AND loss.generation = agents.generation
+                             AND loss.kind = 'agent.lost' AND loss.seq <= ?4
+                             AND json_extract(loss.data, '$.reason') IN (
+                                 'daemon_restart', 'daemon_force_exit_without_session_terminal'
+                             )
+                       )
+                       OR EXISTS (
+                           SELECT 1 FROM events blocked INDEXED BY events_diagnose_resume_blocked
+                           WHERE blocked.agent = agents.id AND blocked.generation = agents.generation
+                             AND blocked.kind = 'agent.restart_resume_blocked' AND blocked.seq > ?4
+                       )
+                       OR EXISTS (
                            SELECT 1 FROM commands c
                            WHERE c.target = agents.id
                              AND c.generation = agents.generation
@@ -1064,7 +1078,12 @@ impl Store {
             .map_err(sql_error!())?;
         let lost = lost
             .query_map(
-                params![losses_since, now - LOSS_GRACE_MS, LOST_SCAN_LIMIT],
+                params![
+                    losses_since,
+                    now - LOSS_GRACE_MS,
+                    LOST_SCAN_LIMIT,
+                    self.startup_recovery.map(|startup| startup.through)
+                ],
                 |row| {
                     Ok((
                         row.get::<_, i64>(0)?,
@@ -1132,6 +1151,7 @@ impl Store {
                 reason,
                 None,
                 self.hierarchy_limits,
+                self.startup_recovery,
                 now,
             )?
             .is_some()
@@ -1218,6 +1238,7 @@ impl Store {
                 candidate.reason,
                 withheld_turn.as_deref(),
                 self.hierarchy_limits,
+                self.startup_recovery,
                 now,
             )?
             else {
@@ -1388,6 +1409,7 @@ impl Store {
                         candidate.reason,
                         None,
                         self.hierarchy_limits,
+                        self.startup_recovery,
                         now,
                     )?
                     else {

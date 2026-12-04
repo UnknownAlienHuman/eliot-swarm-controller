@@ -636,6 +636,10 @@ async fn initialize_runtime(
         .reconcile_switch_checkout_fences(now_ms())?;
     bus.publish(&switch_events);
     router.note_events(&switch_events);
+    store
+        .lock()
+        .await
+        .bind_startup_recovery(daemon_config.on_restart != crate::config::OnRestart::Hold)?;
     logging::record(&policy, "daemon.capacity_reconciled", &[], None);
     logging::record_debug(
         &policy,

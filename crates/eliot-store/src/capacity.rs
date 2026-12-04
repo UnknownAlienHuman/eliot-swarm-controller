@@ -26,7 +26,8 @@ const RESTART_RESUME_EVENT: &str = r#"
           AND ((e.kind = 'agent.lost'
                 AND json_extract(e.data, '$.reason') IN (
                     'daemon_restart', 'root_exited', 'stream_eof_without_session_terminal',
-                    'stream_task_failed', 'plugin_owner_closed_without_session_terminal'
+                    'stream_task_failed', 'plugin_owner_closed_without_session_terminal',
+                    'daemon_force_exit_without_session_terminal'
                 ))
             OR (e.kind = 'agent.stopped'
                 AND json_extract(e.data, '$.reason') = 'owned_exit_before_restart'))
@@ -70,6 +71,12 @@ const RESTART_CLEAN_IDLE_SESSION: &str = "(
         AND json_type(restart.data, '$.turn_id') IS NULL AND gap_turn.seq IS NULL)
 )";
 const RESTART_UNDELIVERED_INPUT: &str = "json_extract(restart.data, '$.undelivered_input') IS 1";
+// A Resume preparation refusal belongs to this startup pass, not future boots.
+const STARTUP_RESUME_UNDECIDED: &str = "NOT EXISTS (
+    SELECT 1 FROM events blocked INDEXED BY events_diagnose_resume_blocked
+    WHERE blocked.agent = a.id AND blocked.generation = a.generation
+      AND blocked.kind = 'agent.restart_resume_blocked' AND blocked.seq > ?5
+)";
 const RESTART_LINKED_LAUNCH_INPUT_VALID: &str = "EXISTS (
     SELECT 1 FROM commands send
     JOIN commands launch ON launch.id = send.parent_command
@@ -181,6 +188,49 @@ fn restart_resume_eligibility() -> String {
         restart_resume_base_eligibility(),
         restart_goal_blocker_predicate(),
     )
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct StartupRecovery {
+    pub through: i64,
+    resume: bool,
+}
+
+/// The startup pass gets first choice only for an exact retained generation
+/// it can still resume. Live losses and generations with a recorded startup
+/// refusal go through the normal handoff rules.
+pub(super) fn startup_resume_pending(
+    connection: &Connection,
+    agent: i64,
+    generation: i64,
+    startup: Option<StartupRecovery>,
+) -> Result<bool> {
+    let Some(startup) = startup else {
+        return Ok(false);
+    };
+    let eligibility = restart_resume_eligibility();
+    let query = format!(
+        "SELECT EXISTS(SELECT 1 FROM agents a {RESTART_RESUME_EVENT}
+         WHERE a.id = ?1 AND a.generation = ?2 AND restart.seq <= ?5
+           AND (NOT ?4 OR ({eligibility} AND {STARTUP_RESUME_UNDECIDED}
+               AND (json_type(restart.data, '$.undelivered_send_id') IS NULL
+                    OR ({RESTART_LINKED_LAUNCH_INPUT_VALID})))))"
+    );
+    let pending: bool = connection
+        .query_row(
+            &query,
+            params![
+                agent,
+                generation,
+                encode_json(&core::api::SUPPORTED_HARNESSES)?,
+                startup.resume,
+                startup.through
+            ],
+            |row| row.get(0),
+        )
+        .map_err(sql_error!())?;
+    Ok(pending
+        && (!startup.resume || has_owned_exit_and_reader_drain_tx(connection, agent, generation)?))
 }
 
 pub(super) fn owner_stop_fences_restart_resume_tx(
@@ -387,6 +437,15 @@ pub struct RecordedProcess {
 }
 
 impl Store {
+    /// Freeze the startup cohort before the daemon opens IPC to new work.
+    pub fn bind_startup_recovery(&mut self, resume: bool) -> Result<()> {
+        self.startup_recovery = Some(StartupRecovery {
+            through: self.high_water()?,
+            resume,
+        });
+        Ok(())
+    }
+
     /// Reopen only a fully drained, previously idle native session. This
     /// read and resume admission use the same serialized Store writer.
     pub fn process_loss_resume_evidence(
@@ -720,6 +779,9 @@ impl Store {
         &self,
         after: Option<&RestartResumeCandidate>,
     ) -> Result<Vec<RestartResumeCandidate>> {
+        let Some(startup) = self.startup_recovery.filter(|startup| startup.resume) else {
+            return Ok(Vec::new());
+        };
         let (depth, after_id) = match after {
             Some(candidate) => (candidate.depth, parse_agent_id(&candidate.agent)?),
             None => (0, 0),
@@ -736,6 +798,7 @@ impl Store {
                      WHERE send.id = json_extract(restart.data, '$.undelivered_send_id'))
              FROM agents a {RESTART_RESUME_EVENT}
              WHERE (a.depth, a.id) > (?1, ?2) AND {eligibility}
+               AND restart.seq <= ?5 AND {STARTUP_RESUME_UNDECIDED}
                AND (json_type(restart.data, '$.undelivered_send_id') IS NULL
                     OR ({linked_launch_input_valid}))
              ORDER BY a.depth, a.id LIMIT ?4"
@@ -747,7 +810,8 @@ impl Store {
                     depth,
                     after_id,
                     encode_json(&core::api::SUPPORTED_HARNESSES)?,
-                    RETAINED_PAGE_SIZE
+                    RETAINED_PAGE_SIZE,
+                    startup.through,
                 ],
                 |row| {
                     Ok(RestartResumeCandidate {

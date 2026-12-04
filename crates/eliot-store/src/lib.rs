@@ -746,6 +746,7 @@ pub struct Store {
     /// from another holder is a crashed round: it reads as `unknown`.
     goal_holder: String,
     hierarchy_limits: core::api::HierarchyLimits,
+    startup_recovery: Option<capacity::StartupRecovery>,
     capacity_policy: Option<std::sync::Arc<capacity::PolicyLoader>>,
     remote_manager_policy: Option<std::sync::Arc<remote_managers::PolicyLoader>>,
     /// Live readback watermark, including unchanged probes. This is not a
@@ -916,6 +917,7 @@ impl Store {
             retention_attention_advisory_cursor: None,
             goal_holder: String::new(),
             hierarchy_limits: core::api::HierarchyLimits::default(),
+            startup_recovery: None,
             capacity_policy: None,
             remote_manager_policy: None,
             git_observed_at: BTreeMap::new(),
@@ -1008,6 +1010,7 @@ impl Store {
             git_observed_at: BTreeMap::new(),
             goal_holder: Ulid::generate().to_string(),
             hierarchy_limits: core::api::HierarchyLimits::default(),
+            startup_recovery: None,
             capacity_policy: None,
             remote_manager_policy: None,
         };
