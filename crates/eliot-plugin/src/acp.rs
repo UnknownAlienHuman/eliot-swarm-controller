@@ -243,9 +243,29 @@ pub struct InitializeResult {
 }
 
 impl InitializeResult {
-    /// ACP advertises session loading as an agent capability.
+    /// ACP v1 uses `loadSession`; session-capability revisions use `load`.
     pub fn supports_load(&self) -> bool {
         self.agent_capabilities.get("loadSession") == Some(&Value::Bool(true))
+            || self
+                .agent_capabilities
+                .get("sessionCapabilities")
+                .and_then(|capabilities| capabilities.get("load"))
+                .is_some_and(Value::is_object)
+    }
+
+    /// ACP advertises session resume with an empty capability object.
+    pub fn supports_resume(&self) -> bool {
+        self.agent_capabilities
+            .get("sessionCapabilities")
+            .and_then(|capabilities| capabilities.get("resume"))
+            .is_some_and(Value::is_object)
+    }
+
+    /// Antigravity's ACP extension advertises its append field as a boolean.
+    pub fn supports_antigravity_system_prompt_append(&self) -> bool {
+        self.agent_capabilities
+            .pointer("/_meta/antigravity/systemPrompt/append")
+            == Some(&Value::Bool(true))
     }
 }
 
@@ -331,6 +351,8 @@ pub struct SessionNewParams {
     pub cwd: Value,
     #[serde(rename = "mcpServers")]
     pub mcp_servers: Vec<Value>,
+    #[serde(rename = "_meta", skip_serializing_if = "Option::is_none")]
+    pub meta: Option<Value>,
 }
 
 /// Common fields for an ACP `session/load` request.
@@ -341,11 +363,28 @@ pub struct SessionLoadParams {
     pub mcp_servers: Vec<Value>,
     #[serde(rename = "sessionId")]
     pub session_id: String,
+    #[serde(rename = "_meta", skip_serializing_if = "Option::is_none")]
+    pub meta: Option<Value>,
+}
+
+/// ACP session/resume request fields. The response does not replay history;
+/// callers bind the exact retained session id from this request.
+#[derive(Serialize)]
+pub struct SessionResumeParams {
+    pub cwd: Value,
+    #[serde(rename = "mcpServers")]
+    pub mcp_servers: Vec<Value>,
+    #[serde(rename = "sessionId")]
+    pub session_id: String,
+    #[serde(rename = "_meta", skip_serializing_if = "Option::is_none")]
+    pub meta: Option<Value>,
 }
 
 /// ACP `session/load` omits sessionId. The caller retains its correlated id.
 #[derive(Debug, serde::Deserialize)]
 pub struct LoadSessionResult {
+    #[serde(default, rename = "sessionId")]
+    pub session_id: Option<String>,
     #[serde(default)]
     pub modes: Option<ModeState>,
     #[serde(default, rename = "configOptions")]

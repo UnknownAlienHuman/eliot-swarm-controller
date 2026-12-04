@@ -10,7 +10,10 @@ use eliot_core::{Error, FailureOrigin, InjectPoint, Result, TaskAttemptStartPara
 use eliot_plugin::{
     AgentCommandParams, AgentCommandVerb, AgentSnapshotParams, AgentStartParams, AgentStopParams,
     MAX_FRAME_BYTES, MAX_TEXT_BYTES, PeerClient,
-    acp::{ClientInfo, InitializeParams as AcpInitialize, SessionLoadParams, SessionNewParams},
+    acp::{
+        ClientInfo, InitializeParams as AcpInitialize, SessionLoadParams, SessionNewParams,
+        SessionResumeParams,
+    },
     event_actor::wait_for_status,
     native_transport::process_birth_boundary,
     session::{
@@ -108,6 +111,29 @@ fn send_preparation_error(error: Error) -> Error {
     error
         .with_code(ErrorCode::NativeNotDispatched)
         .with_where("plugin.antigravity.send.prepare")
+}
+
+/// Configured Swarm owner rules are distinct from Antigravity's native
+/// workspace and user instruction files. Send only the frozen configured
+/// text, and only through the exact extension value advertised by initialize.
+fn owner_rules_session_meta(
+    init: &InitializeResult,
+    owner_rules: Option<&str>,
+) -> Result<Option<Value>> {
+    let Some(owner_rules) = owner_rules else {
+        return Ok(None);
+    };
+    if !init.supports_antigravity_system_prompt_append() {
+        return Err(Error::new(
+            ErrorCode::OwnerRulesUnavailable,
+            "Antigravity did not advertise its system prompt append extension",
+        ));
+    }
+    Ok(Some(json!({
+        "antigravity": {
+            "systemPrompt": {"append": owner_rules}
+        }
+    })))
 }
 
 pub(crate) struct OwnedHookConfig {
@@ -369,10 +395,11 @@ impl Session {
                 "Antigravity did not negotiate ACP v1",
             ));
         }
-        if (task || plan.resume().is_some()) && !init.supports_load() {
+        let owner_rules_meta = owner_rules_session_meta(&init, params.owner_rules.as_deref())?;
+        if (task || plan.resume().is_some()) && !init.supports_load() && !init.supports_resume() {
             return Err(Error::new(
                 ErrorCode::Unsupported,
-                "Antigravity ACP agent does not advertise exact session loading",
+                "Antigravity ACP agent does not advertise session load or resume",
             ));
         }
         let session = if let Some(resume) = plan.resume() {
@@ -381,15 +408,30 @@ impl Session {
             // matching-session history until that reply is consumed, and
             // only then publishes the outcome here. Never gate on the
             // bare RPC return, which can overtake queued history.
-            let prepared: PreparedFencedCall = self.client.prepare_fenced(
-                "session/load",
+            let mcp_server = plan.mcp_server_entry()?;
+            let resume_method = if init.supports_resume() {
+                "session/resume"
+            } else {
+                "session/load"
+            };
+            let resume_params = if init.supports_resume() {
+                json!(SessionResumeParams {
+                    cwd: json!(plan.launch.cwd),
+                    mcp_servers: vec![mcp_server],
+                    session_id: resume.to_owned(),
+                    meta: owner_rules_meta.clone(),
+                })
+            } else {
                 json!(SessionLoadParams {
                     cwd: json!(plan.launch.cwd),
-                    mcp_servers: vec![plan.mcp_server_entry()?],
+                    mcp_servers: vec![mcp_server],
                     session_id: resume.to_owned(),
-                }),
-                FencedKind::Load,
-            )?;
+                    meta: owner_rules_meta.clone(),
+                })
+            };
+            let prepared: PreparedFencedCall =
+                self.client
+                    .prepare_fenced(resume_method, resume_params, FencedKind::Load)?;
             let request_id = prepared.request_id().to_owned();
             let mut load_rx = {
                 let mut state = self.state.lock().await;
@@ -449,14 +491,24 @@ impl Session {
                 ));
             }
             let loaded = loaded?;
-            // `session/load` returns no session id by design: the exact
-            // retained id is the one from this correlated request.
+            // Both load and resume bind the requested id by this correlated
+            // call. If an Agent echoes one, it must be the exact retained id.
             let loaded: LoadSessionResult = serde_json::from_value(loaded).map_err(|_| {
                 Error::new(
                     ErrorCode::Unknown,
-                    "Antigravity ACP load response did not match its envelope",
+                    "Antigravity ACP session restore response did not match its envelope",
                 )
             })?;
+            if loaded
+                .session_id
+                .as_deref()
+                .is_some_and(|session_id| session_id != resume)
+            {
+                return Err(Error::new(
+                    ErrorCode::SourceIntegrity,
+                    "Antigravity ACP session restore returned a different conversation",
+                ));
+            }
             SessionResult {
                 session_id: resume.to_owned(),
                 modes: loaded.modes,
@@ -474,6 +526,7 @@ impl Session {
                     json!(SessionNewParams {
                         cwd: json!(plan.launch.cwd),
                         mcp_servers: vec![plan.mcp_server_entry()?],
+                        meta: owner_rules_meta,
                     }),
                     deadline,
                 )

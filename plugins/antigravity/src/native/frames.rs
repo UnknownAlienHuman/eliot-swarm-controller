@@ -44,9 +44,8 @@ const LABELS: NativeLabels = NativeLabels {
 pub(crate) use eliot_plugin::native_transport::StreamState;
 const ID_PREFIX: &str = "agy";
 
-/// Which ordered fence a fenced reply belongs to. The classifier emits
-/// the frame variant matching the pending call's kind, so a load reply
-/// can never be mistaken for a prompt terminal (or vice versa).
+/// Which ordered fence a fenced reply belongs to. Load and resume share the
+/// session-restore fence; neither can be mistaken for a prompt terminal.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum FencedKind {
     Prompt,
@@ -69,8 +68,8 @@ pub(crate) enum AgyFrame {
     },
     /// The terminal reply of a fenced `session/prompt` call.
     PromptResponse(Result<Value>),
-    /// The reply of a fenced `session/load` call: everything before it
-    /// on the wire is validated load history, everything after is live.
+    /// The reply of a fenced `session/load` or `session/resume` call.
+    /// Updates before it are consumed by the session-restore event fence.
     LoadResponse {
         request_id: String,
         result: Result<Value>,
@@ -154,6 +153,7 @@ const OVERSIZED_KNOWN_METHODS: &[&str] = &[
     "initialize",
     "session/new",
     "session/load",
+    "session/resume",
     "session/prompt",
     "session/update",
     "session/cancel",

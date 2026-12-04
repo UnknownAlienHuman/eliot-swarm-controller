@@ -958,6 +958,7 @@ fn native_args(skip_permissions: bool, hook_discovery_dir: &Path) -> Vec<OsStrin
     let mut args = [
         OsString::from("acp"),
         OsString::from("--stdio"),
+        OsString::from("--include-default-customizations=false"),
         format!("--dangerously-skip-permissions={skip_permissions}").into(),
     ]
     .to_vec();

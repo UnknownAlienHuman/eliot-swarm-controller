@@ -112,7 +112,7 @@ pub fn declaration() -> HarnessCapabilities {
             disabled_key: "disabled",
             http_keys: &["serverUrl", "url", "httpUrl"],
         }),
-        owner_rules_delivery: OwnerRulesDeliveryMethod::FirstInput,
+        owner_rules_delivery: OwnerRulesDeliveryMethod::AntigravitySystemPromptAppend,
         user_instruction_files: crate::instructions::USER_FILES,
         reader_executable_discovery: true,
         resume_config: true,

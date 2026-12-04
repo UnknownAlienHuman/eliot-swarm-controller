@@ -319,6 +319,7 @@ fn print_owner_rules_delivery(delivery: &eliot_core::api::OwnerRulesDeliveryView
     let method = match delivery.method {
         Method::DeveloperInstructions => "codex developer_instructions",
         Method::AppendSystemPromptFile => "claude append-system-prompt-file",
+        Method::AntigravitySystemPromptAppend => "Antigravity ACP systemPrompt.append",
         Method::SessionInstructionsFile => "OpenCode isolated AGENTS.md",
         Method::FirstInput => "first-input fallback",
     };
