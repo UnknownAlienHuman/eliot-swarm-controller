@@ -424,6 +424,12 @@ async fn run_plugin_command(command: PluginCommand, detached_runtime: bool) -> R
                 .map_err(|error| Failure::new(1, error.to_string()))?;
             Ok(0)
         }
+        PluginCommand::Copilot => {
+            eliot_plugin_copilot::run()
+                .await
+                .map_err(|error| Failure::new(1, error.to_string()))?;
+            Ok(0)
+        }
         PluginCommand::AntigravityHook => {
             eliot_plugin_antigravity::run_hook_helper()
                 .await

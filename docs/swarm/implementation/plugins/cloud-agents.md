@@ -6,7 +6,7 @@
 
 **Вход/выход.** Общие команды плагина — [README.md](README.md). start/send создают или обновляют удалённую сессию; status/poll читают её; cancel просит остановить её, но отмена не считается подтверждённой до терминального состояния. Результат — замороженный OID Candidate, а не заявление провайдера о готовности.
 
-**Статус проверки.** Провайдерские материалы сверялись 2026-12-01; cloud agent API end-to-end не запускались. Jules mapping остаётся предварительной до этапа 11.
+**Статус проверки.** Для первого среза этапа 11 выбран GitHub Copilot coding agent. Документация REST Agent Tasks `2026-03-10` повторно сверена 2026-12-04. Ни один облачный адаптер пока не прошёл приёмку на отдельном репозитории.
 
 ## Сущности и схема
 
@@ -48,10 +48,10 @@
 
 ## Провайдеры и проверенность
 
-| Провайдер | Задача/сообщение | Отмена и результат | Статус на 2026-12-01 |
+| Провайдер | Задача/сообщение | Отмена и результат | Статус |
 | --- | --- | --- | --- |
 | Jules | Jules API v1alpha: create session, sendMessage, approvePlan; state/output доступны через get/list | Документирован outputs.pullRequest; среди перечисленных методов нет cancel/stop | Alpha API; таблица ниже отражает текущие документированные enum values; live API не запускался |
-| GitHub Copilot coding agent | REST agent tasks public preview: start/list/get; отдельный task-message endpoint в перечисленном REST API не найден; follow-up через issue/PR comment требует отдельной квалификации | Статус cancelled есть, но отдельный cancel endpoint не подтверждён; task response включает artifacts/session data | Public preview; только user-to-server token, GitHub App installation token не поддерживается; auth и ruleset не квалифицированы |
+| GitHub Copilot coding agent | REST Agent Tasks `2026-03-10`, public preview: start/list/get; follow-up через issue/PR comment требует отдельной квалификации | Адаптер возвращает unsupported для cancel; terminal `cancelled` принимается по readback. Task и session содержат ссылки для дальнейшей проверки результата | Документация сверена 2026-12-04. Live create, marker readback, repository policy и OID ещё требуют приёмки |
 | Claude Code on the web | CLI запускает cloud session; follow-up через cloud session id | Отмена/terminal state и поиск по marker не подтверждены | Не входит в этап 11 acceptance |
 | OpenAI Codex cloud | Codex cloud CLI и OpenAI Agents API — разные интерфейсы. Agents API предоставляет managed Codex harness и sessions API | Agents API документирует input idempotency key, cancellation event, streaming events и immutable session artifacts; Git ref/PR Candidate handoff не квалифицирован | Отдельный потенциальный адаптер; не включать без OID import, auth, recovery и cancellation qualification |
 | Cursor / Cloud Agents API | Отдельный потенциальный адаптер; официальный прежний URL перенаправляет на новую документацию Cloud Agents | Версия API, auth, create/readback/cancel и выдача Git OID должны быть закреплены одним согласованным контрактом | Deferred: наличие названия в backlog не означает готовность; не prerequisite первого облачного среза |
@@ -75,7 +75,7 @@
 
 ### Предварительная таблица Copilot REST task API
 
-Это target mapping для задокументированных task state на 2026-12-01; endpoint/статусы — public preview и end-to-end не запускались. idle остаётся active до terminal evidence, поскольку одна эта метка не доказывает завершение результата.
+Это mapping для task state, задокументированных в public preview на 2026-12-04. `idle` остаётся active до terminal evidence.
 
 | Состояние API | Класс | Примечание |
 | --- | --- | --- |
@@ -83,14 +83,17 @@
 | waiting_for_user | waiting_input | Task held(blocked:owner) |
 | completed | terminal_ok | Импортировать artifact/PR, проверить и заморозить Candidate по OID |
 | failed, timed_out | terminal_fail | Candidate не принимается |
-| cancelled | terminal_cancel | Считать отмену подтверждённой только после чтения этого state; API stop endpoint отдельно не подтверждён |
+| cancelled | terminal_cancel | Считать отмену подтверждённой только после чтения этого state |
 
 API states queued, in_progress, completed, failed, idle, waiting_for_user, timed_out, cancelled перечислены в официальной документации, но условия перехода между ними не считаются контрактом Swarm. REST endpoints не задают отдельный Envelope.id для task follow-up; comment-based updates не считаются идемпотентными Swarm Delivery без своего receipt/readback.
+
+Start создаёт новую ветку от `main` и запрашивает PR. Первая строка prompt содержит полный LaunchMarker. List по репозиторию даёт task ID, а GET по этому ID возвращает `sessions[].prompt`. Readback ограничивает список страниц и число GET и проверяет первую строку исходного prompt целиком. Пропуск страницы или ответа, отсутствие совпадения или несколько совпадений оставляют эффект unknown. До запуска на стенде предстоит проверить, что GitHub возвращает исходный marker в `sessions[].prompt`.
 
 ## Внешние источники и неопределённость
 
 - Claude Code on the web CLI: https://code.claude.com/docs/en/claude-code-on-the-web; источник сверялся 2026-12-01. Маркеры, поиск сессии, terminal state и cancel operation не проверены.
-- GitHub Copilot cloud agent API: https://docs.github.com/en/copilot/how-tos/use-copilot-agents/cloud-agent/use-cloud-agent-via-the-api и https://docs.github.com/en/rest/agent-tasks/agent-tasks?apiVersion=2026-03-10; просмотрено 2026-12-01. REST task API — public preview; описаны start/list/get, user-to-server tokens (PAT, OAuth app, GitHub App user token) и состояния queued, in_progress, completed, failed, idle, waiting_for_user, timed_out, cancelled. GitHub App installation access tokens не поддерживаются. Максимум 59 минут документирован для GitHub Actions-based session; он не приписывается cloud sandbox. Request idempotency, cancellation endpoint и поиск по LaunchMarker не квалифицированы.
+- GitHub Copilot cloud agent API: https://docs.github.com/en/copilot/how-tos/use-copilot-agents/cloud-agent/use-cloud-agent-via-the-api и https://docs.github.com/en/rest/agent-tasks/agent-tasks?apiVersion=2026-03-10; сверено 2026-12-04. Поддерживаются user-to-server credentials (PAT, OAuth app, GitHub App user token). Для create REST reference указывает Copilot Business или Enterprise. Авторизацию на выбранном аккаунте нужно подтвердить вызовом. В установленном GitHub CLI `2.106.0` доступны `agent-task create/list/view`; CLI и публичный REST reference не перечисляют команду отмены. Адаптер использует native login `gh api` с явным заголовком версии `2026-03-10`.
+- В `gh 2.106.0` команда `agent-task create` использует Copilot API `/agents/swe/v1/jobs`, а `agent-task list` читает Copilot API `/agents/sessions`. Наблюдение в `agent-task list` подтверждает доступ к Copilot API. Доступ на запись в REST Agent Tasks проверяется отдельным запросом. [Исходник create](https://github.com/cli/cli/blob/v2.106.0/pkg/cmd/agent-task/capi/job.go), [исходник list](https://github.com/cli/cli/blob/v2.106.0/pkg/cmd/agent-task/capi/sessions.go).
 - Jules API v1alpha: https://developers.google.com/jules/api/reference/rest/v1alpha/sessions, https://developers.google.com/jules/api/reference/rest/v1alpha/sessions/list и https://developers.google.com/jules/api/reference/rest; сверено 2026-12-01. Текущие state enum, session fields, outputs and pagination описаны выше; live поведение, duplicate-create recovery и фактический PR OID не проверены.
 - Cursor: https://cursor.com/docs/cloud-agent/api/endpoints, открыт 2026-12-01; наблюдён redirect на https://docs.grok.com/build/agents-window/cloud-agent/api/endpoints с новым публичным beta v1 и отдельным legacy v0. Смешивать схемы запрещено; адаптер остаётся отложенным до выбора и квалификации одной версии.
 - OpenAI Agents API: https://developers.openai.com/api/docs/guides/agents-api/overview, https://developers.openai.com/api/docs/guides/agents-api/architecture, https://developers.openai.com/api/docs/guides/agents-api/sessions и https://developers.openai.com/api/reference/typescript/resources/beta/subresources/agents/subresources/sessions; сверено 2026-12-01. Документация описывает OpenAI-managed Codex harness, durable sessions, input idempotency key, cancellation event, streaming events and immutable session artifacts. Она не определяет для этого проекта Git ref, PR merge base или Candidate OID handoff; это остаётся адаптерным контрактом для квалификации.
@@ -98,7 +101,7 @@ API states queued, in_progress, completed, failed, idle, waiting_for_user, timed
 
 ## Приёмка
 
-- На настоящем Jules API потерянный ответ create восстанавливается без дубля только после испытания поиска по marker со всеми страницами, включая проверку гонки; если результат поиска неоднозначен, повторный create запрещён.
+- На выбранном API потерянный ответ create восстанавливается без дубля только после испытания точного поиска по marker с проверкой полноты; при неоднозначном результате повторный create запрещён.
 - Отображение состояний сверено с официальной текущей схемой; неизвестное состояние удерживает Candidate, а COMPLETED само по себе не принимается без импорта и OID snapshot результата.
 - Provider ветка получает secret scan до review и Candidate checks; Candidate фиксирует OID, а не mutable branch name.
 - При отмене без API stop внешняя сессия остаётся занятым orphan слотом до provider terminal confirmation; Task cancel при этом немедленно записана.
