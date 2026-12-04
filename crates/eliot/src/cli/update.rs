@@ -235,6 +235,9 @@ async fn run_update(
     require_lossless_restart_drain(&data_dir).await?;
     let running = running_binary(&old).map_err(Failure::for_read)?;
     let running_hash = binary_sha256(&running).map_err(Failure::for_read)?;
+    let previous_working_directory = running
+        .parent()
+        .ok_or_else(|| Failure::new(2, "invalid previous release working directory"))?;
     let binary = release_binary(&source)?;
     let working_directory = binary
         .parent()
@@ -345,6 +348,7 @@ async fn run_update(
     let supervised = false;
     let previous = PreviousRelease {
         binary: &previous_binary,
+        working_directory: previous_working_directory,
         sha256: &previous_hash,
         daemon: &old,
         store_schema: previous_schema,
@@ -699,6 +703,7 @@ async fn run_update(
 
 struct PreviousRelease<'a> {
     binary: &'a Path,
+    working_directory: &'a Path,
     sha256: &'a str,
     daemon: &'a DaemonInfo,
     store_schema: i64,
@@ -1699,7 +1704,7 @@ async fn rollback(
                 .await
                 .map(|info| info.pid);
         }
-        start_owned(path, previous.binary).await
+        start_owned(path, previous.binary, previous.working_directory).await
     }
     .await;
     let (candidate_state, candidate_admission) = match (published, &restored) {
