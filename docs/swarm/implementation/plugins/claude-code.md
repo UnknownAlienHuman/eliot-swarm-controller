@@ -12,6 +12,7 @@
 
 - describe объявляет resume, interrupt, hooks, current-turn context и secret_mask только при подтверждении на закреплённой версии ОС/харнесса.
 - start запускает локальную сессию и возвращает native session id. send передаёт Envelope через поддерживаемый API; accepted в Claude означает, что API принял ввод, а не что модель его выполнила.
+- Claude uses daemon-owned process custody pending detached Runtime qualification. A daemon restart can interrupt the active turn. Recovery can load the same retained native session in a new process after confirming exit and reconciling the source. [Runtime custody](../runtime.md)
 - Ordinary context callbacks claim a bounded reply against the exact native request, Agent generation and active turn. Timeout, stale binding or uncertain callback delivery takes the existing pass path. Task Stop and post-compaction Task context require separate Task Runtime qualification., [hooks.md](../hooks.md)
 - The current vendor docs describe PostToolBatch after a full tool batch and SessionStart with a compact source. These are vendor capabilities to qualify. Swarm's installed callback configuration uses its existing per-tool callbacks. [Vendor events](https://code.claude.com/docs/en/hooks#posttoolbatch)
 - Match a structured rate-limit refusal to the native session and turn before using the existing provider restriction path. Text supplies diagnostics. StopFailure's error category supplies evidence for qualification of a future adapter path., [StopFailure](https://code.claude.com/docs/en/hooks#stopfailure)
