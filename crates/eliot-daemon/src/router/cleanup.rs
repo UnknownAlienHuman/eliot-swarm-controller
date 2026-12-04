@@ -947,13 +947,34 @@ impl Router {
         // Branches outlive their worktree: re-resolve every retained tip
         // through its own binding so the ledger tracks the live branch even
         // after cleanup removed the checkout apply verifies against.
+        // Undecodable ledger rows come back fenced with a count instead of
+        // failing the listing; report the count and reconcile the rest.
         let retained = self
             .inner
             .store
             .lock()
             .await
             .registered_branches(&agent.id, agent.generation)?;
-        for row in retained {
+        if retained.unusable > 0 {
+            let error = Error::new(
+                ErrorCode::SourceIntegrity,
+                format!(
+                    "branch ledger has {} undecodable row{} for this generation",
+                    retained.unusable,
+                    if retained.unusable == 1 { "" } else { "s" },
+                ),
+            );
+            crate::logging::record(
+                &self.secret_policy_snapshot(),
+                "daemon.branch_ledger_unusable",
+                &[
+                    ("agent", agent.id.as_str()),
+                    ("generation", &agent.generation.to_string()),
+                ],
+                Some(&error),
+            );
+        }
+        for row in retained.rows {
             let Some(git) = row.git.clone() else { continue };
             if planning
                 && !self

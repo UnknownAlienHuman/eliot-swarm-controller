@@ -400,22 +400,29 @@ impl Router {
         let after: Option<(i64, String)> = self.inner.digest_poll_cursor.lock_recover().clone();
         // A new sweep snapshots its high-water together with its first page
         // in one Store transaction; continuation ticks keep the captured
-        // bound and read only the page.
-        let mut pending: Vec<DigestRow> = if after.is_none() {
+        // bound and read only the page. Fenced rows come back in `skipped`
+        // instead of failing the page; the cursor still advances past every
+        // examined row so they never trap later registrations.
+        let mut pending: Vec<DigestRow>;
+        let mut skipped;
+        if after.is_none() {
             let snapshot = {
                 let mut store = self.inner.store.lock().await;
                 store.pending_completion_digests_page(None, DIGEST_POLL_PAGE)?
             };
             *self.inner.digest_sweep_end.lock_recover() = snapshot.high_water;
-            snapshot.rows
+            pending = snapshot.rows;
+            skipped = snapshot.skipped;
         } else {
             let store = self.inner.store.lock().await;
             let after = after
                 .as_ref()
                 .map(|(created_at, id)| (*created_at, id.as_str()));
-            store.pending_completion_digests_after(after, DIGEST_POLL_PAGE)?
-        };
-        if pending.is_empty() && after.is_some() {
+            let page = store.pending_completion_digests_after(after, DIGEST_POLL_PAGE)?;
+            pending = page.rows;
+            skipped = page.skipped;
+        }
+        if pending.is_empty() && skipped.is_empty() && after.is_some() {
             // Swept past the newest row: wrap to the oldest so registrations
             // behind the old cursor are examined on this same tick, starting
             // a new sweep with a fresh high-water below.
@@ -425,11 +432,18 @@ impl Router {
             };
             *self.inner.digest_sweep_end.lock_recover() = snapshot.high_water;
             pending = snapshot.rows;
+            skipped = snapshot.skipped;
         }
+        self.note_quarantined_digests(&skipped);
         {
             let end = self.inner.digest_sweep_end.lock_recover().clone();
-            let last = pending.last().map(|row| (row.created_at, row.id.clone()));
-            let (cursor, sweep_end) = advance_digest_poll(last, pending.len(), end);
+            let last = pending
+                .last()
+                .map(|row| (row.created_at, row.id.clone()))
+                .into_iter()
+                .chain(skipped.last().map(|row| (row.created_at, row.id.clone())))
+                .max();
+            let (cursor, sweep_end) = advance_digest_poll(last, pending.len() + skipped.len(), end);
             *self.inner.digest_poll_cursor.lock_recover() = cursor;
             *self.inner.digest_sweep_end.lock_recover() = sweep_end;
         }
@@ -450,6 +464,33 @@ impl Router {
             }
         }
         Ok(delivered)
+    }
+
+    /// Quarantine fenced digest rows from delivery: report each once per
+    /// process with its per-row diagnostic. The rows stay pending (never
+    /// silently dropped) and are re-examined every sweep, so a permanent
+    /// corruption finding must not log on every 2s tick; a restart
+    /// re-reports whatever is still fenced.
+    fn note_quarantined_digests(&self, skipped: &[eliot_store::SkippedDigestRow]) {
+        if skipped.is_empty() {
+            return;
+        }
+        let mut noted = self.inner.digest_quarantine_noted.lock_recover();
+        for row in skipped {
+            if !noted.insert((row.created_at, row.id.clone())) {
+                continue;
+            }
+            let error = Error::new(
+                ErrorCode::SourceIntegrity,
+                format!("digest {} skipped: {}", row.id, row.reason),
+            );
+            crate::logging::record(
+                &self.secret_policy_snapshot(),
+                "daemon.digest_row_quarantined",
+                &[],
+                Some(&error),
+            );
+        }
     }
 }
 

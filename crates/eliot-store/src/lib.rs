@@ -68,7 +68,9 @@ use eliot_core::ErrorCode;
 pub use launch_queue::{LAUNCH_SOURCE_SNAPSHOT_ARG, PendingLaunch};
 pub use online_backup::{BackupBoundary, RuntimeSourceWatermark};
 mod cleanup;
-pub use cleanup::{CleanupInventoryPage, CleanupJobReceipt, cleanup_worktree_command_id};
+pub use cleanup::{
+    CleanupInventoryPage, CleanupJobReceipt, RegisteredBranches, cleanup_worktree_command_id,
+};
 mod git_integration_custody;
 mod projects;
 pub use git_integration_custody::IntegrationCustody;
@@ -91,7 +93,10 @@ pub use context::{
     ContextDispatch, SendInput, TurnInsertionEvidence, observe_context_digest_warnings,
 };
 pub use coordination::{MailSendOutcome, MailSendResult, NoticeClaim};
-pub use digests::{DigestRegisterOutcome, DigestRow, DigestTurn, child_run_digest_id};
+pub use digests::{
+    DigestRegisterOutcome, DigestRow, DigestTurn, PendingDigestRows, SkippedDigestRow,
+    child_run_digest_id,
+};
 pub use failed_custody::FailedGenerationExitSnapshot;
 pub use fleet::{AgentListFilter, AgentListPage};
 pub use git::CodeProgressState;
