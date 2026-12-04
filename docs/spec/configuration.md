@@ -1000,16 +1000,14 @@ heavy_wall_secs = 30
 heavy_cpu_secs = 60
 heavy_rss_bytes = 1073741824
 background_wake_max_wait_secs = 1800
-checkpoint_max_file_bytes = 16777216
-checkpoint_max_total_bytes = 67108864
 ```
 
 A child-process tree whose wall time, consumed CPU or peak RSS crosses any one
 heavy threshold closes as one `activity.heavy` event (defaults: 30 s wall, 60 s CPU,
 1 GiB RSS). `background_wake_max_wait_secs` (1 to 86,400) bounds an
 [automatic background-process wake](automation.md#automatic-background-process-wake).
-`checkpoint_max_file_bytes` and `checkpoint_max_total_bytes` (at most 1 GiB) bound
-[worktree checkpoints](monitoring.md#work-recorded-in-git) and apply to the next one.
+Existing `checkpoint_max_file_bytes` and `checkpoint_max_total_bytes` keys are
+accepted for compatibility with older configuration files.
 `swarm doctor` shows each installed harness version with its self-check record
 (installed version plus when that version last passed Swarm's own scenario,
 #932) without blocking launch; no version gate pins executable selection.

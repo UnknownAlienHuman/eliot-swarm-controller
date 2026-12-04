@@ -1517,8 +1517,7 @@ impl DesktopApp {
         // Work: the Git base and head, whether Swarm manages the worktree,
         // the commits ahead and the Git-aware work summary of this
         // generation (an open `no_code_progress` report in the attention
-        // tone), then the run's retained checkpoints and its claims
-        // (`checkpoint.list/get`, `claim.list`, read while the section is
+        // tone), then its claims (`claim.list`, read while the section is
         // open). Hidden when none of it applies.
         let row = data
             .row(&id)
@@ -1601,19 +1600,10 @@ impl DesktopApp {
         let record = run
             .as_ref()
             .and_then(|run| self.pane.work_record.shown(run));
-        if let Some(Ok(record)) = record
-            && let Some(Ok(newest)) = &record.newest
-        {
-            technical.push(format!(
-                "Checkpoint {} at {}",
-                newest.checkpoint_ref, newest.oid
-            ));
-        }
         let applies = !work_rows.is_empty() || workspace.is_some() || branch.is_some();
         if self.pane.section_open("work") {
             work_rows.extend(work_record_views(
                 record,
-                now,
                 &context.message(Message::Pane(super::pane_ui::PaneMsg::Refresh)),
             ));
         }
@@ -2190,13 +2180,9 @@ fn task_record_views(
     views
 }
 
-/// Details › Work's record views (§11.3): the run's newest retained
-/// checkpoint at its exact ref and object ID (when, its captured head and
-/// the files of its staged and worktree layers) and how many the run keeps,
-/// then its claims; or why they were not read. Restore is not offered here.
+/// Details › Work's active claims or why they were not read.
 fn work_record_views(
     record: Option<&Result<super::pane_ui::WorkRecord, String>>,
-    now: i64,
     retry: &Callback<()>,
 ) -> Vec<KeyedView> {
     let record = match record {
@@ -2210,7 +2196,7 @@ fn work_record_views(
             return vec![KeyedView::new(
                 "record-error",
                 page_ui::read_failed(
-                    format!("Checkpoints not read: {error}"),
+                    format!("Claims not read: {error}"),
                     "Retry",
                     true,
                     retry.clone(),
@@ -2221,61 +2207,6 @@ fn work_record_views(
     };
     let mut views: Vec<KeyedView> = Vec::new();
     let mut failed: Vec<String> = Vec::new();
-    match &record.checkpoints {
-        Err(error) => failed.push(format!("Checkpoints not read: {error}")),
-        Ok(list) if list.entries.is_empty() => views.push(KeyedView::new(
-            "checkpoints-none",
-            page_ui::kv_text("Checkpoint", "None retained for this run"),
-        )),
-        Ok(list) => {
-            let newest = &list.entries[0];
-            // The ref's last part starts with its capture time (ms).
-            let captured = newest
-                .checkpoint_ref
-                .rsplit('/')
-                .next()
-                .and_then(|leaf| leaf.split('-').next())
-                .and_then(|time| time.parse::<i64>().ok())
-                .map(|at| format!("{} ago · ", monitor::elapsed_label(now.saturating_sub(at))))
-                .unwrap_or_default();
-            let files = match &record.newest {
-                Some(Ok(got)) => format!(
-                    " · at head {} · {} staged, {} in the worktree{}",
-                    short_oid(&got.head),
-                    got.staged.len(),
-                    got.worktree.len(),
-                    if got.next.is_some() {
-                        " (first page)"
-                    } else {
-                        ""
-                    }
-                ),
-                Some(Err(error)) => {
-                    failed.push(format!("Checkpoint files not read: {error}"));
-                    String::new()
-                }
-                None => String::new(),
-            };
-            views.push(KeyedView::new(
-                "checkpoint",
-                page_ui::kv_text(
-                    "Last checkpoint",
-                    format!("{captured}{}{files}", short_oid(&newest.oid)),
-                ),
-            ));
-            views.push(KeyedView::new(
-                "checkpoints",
-                page_ui::kv_text(
-                    "Checkpoints",
-                    if list.next.is_some() {
-                        format!("{}+ retained for this run", list.entries.len())
-                    } else {
-                        format!("{} retained for this run", list.entries.len())
-                    },
-                ),
-            ));
-        }
-    }
     match &record.claims {
         Err(error) => failed.push(format!("Claims not read: {error}")),
         // No claims: nothing to show (§11.3 hides what does not apply).

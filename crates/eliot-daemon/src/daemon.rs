@@ -619,9 +619,8 @@ async fn initialize_runtime(
     }
     bus.publish(&recovered);
     router.note_events(&recovered);
-    router.recover_checkpoint_restores().await?;
+    router.settle_legacy_reset_fences().await?;
     router.reconcile_git_integrations(None).await?;
-    router.recover_git_checkpoints().await?;
     logging::record(&policy, "daemon.recovered", &[], None);
     let capacity = restart_capacity::Reconcile {
         store: Arc::clone(&store),

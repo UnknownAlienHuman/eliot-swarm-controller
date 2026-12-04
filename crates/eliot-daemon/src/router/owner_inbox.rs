@@ -97,22 +97,9 @@ impl Router {
         } else {
             None
         };
-        let mut visible = page;
         let waiting_over_24h = projection.waiting_over_24h;
-        let data_dir = eliot_core::display_path(&self.inner.data_root.to_string_lossy());
-        for item in &mut visible {
-            if let Some(instructions) = item.instructions.as_mut() {
-                *instructions = instructions.replace(
-                    "\nswarm checkpoint restore",
-                    &format!(
-                        "\nswarm --data-dir {} checkpoint restore",
-                        powershell_quote(&data_dir)
-                    ),
-                );
-            }
-        }
         RpcReply::encode(OwnerInboxResponse {
-            items: visible,
+            items: page,
             next,
             waiting_over_24h: Some(waiting_over_24h),
         })
@@ -226,15 +213,8 @@ impl Router {
                             .await
                             .map(RpcReply::into_value),
                         "checkpoint.restore.release" => {
-                            self.release_checkpoint_restore(&action.args, principal, false)
+                            self.release_legacy_reset_fence(&action.args, principal)
                                 .await
-                        }
-                        "checkpoint.restore.abandon" => {
-                            self.release_checkpoint_restore(&action.args, principal, true)
-                                .await
-                        }
-                        "checkpoint.restore.stop" => {
-                            self.stop_checkpoint_restore(&action.args, principal).await
                         }
                         "workspace.verify_work_commit" => {
                             let request = serde_json::from_value(action.args).map_err(|_| {
@@ -491,8 +471,4 @@ impl Router {
         self.mail_send_finish(&request, change).await?;
         Ok(())
     }
-}
-
-fn powershell_quote(value: &str) -> String {
-    format!("'{}'", value.replace('\'', "''"))
 }

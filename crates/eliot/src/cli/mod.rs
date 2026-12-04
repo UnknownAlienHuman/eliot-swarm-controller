@@ -9,7 +9,6 @@ mod auth;
 mod autonomy;
 mod autostart;
 mod binding;
-mod checkpoint;
 mod cleanup;
 mod coord;
 mod daemon;
@@ -268,7 +267,6 @@ pub(crate) fn dispatch(
         CliCommand::Git(args) => {
             Box::pin(async move { git::run(args.command, &data_dir, json_output, id).await })
         }
-        CliCommand::Checkpoint(args) => Box::pin(checkpoint::run(args, data_dir, json_output, id)),
         CliCommand::Binding(args) => Box::pin(binding::run(args, data_dir, json_output)),
         CliCommand::Task(args) => Box::pin(task::run(args, data_dir, json_output, id)),
         CliCommand::GitStatus(args) => Box::pin(reads::run_git_status(args, data_dir, json_output)),

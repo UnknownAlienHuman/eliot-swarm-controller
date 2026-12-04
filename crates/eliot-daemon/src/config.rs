@@ -1380,22 +1380,20 @@ pub(crate) struct DaemonConfig {
     /// background process to exit before delivering a still-running Swarm note.
     #[serde(default = "default_background_wake_max_wait_secs")]
     pub(crate) background_wake_max_wait_secs: i64,
-    /// A changed file above this size stays out of worktree checkpoints.
-    #[serde(default = "default_checkpoint_max_file_bytes")]
-    pub(crate) checkpoint_max_file_bytes: i64,
-    /// Most changed-file bytes one worktree checkpoint reads and stores.
-    #[serde(default = "default_checkpoint_max_total_bytes")]
-    pub(crate) checkpoint_max_total_bytes: i64,
-}
-
-/// Bounds of one worktree checkpoint.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct CheckpointLimits {
-    pub(crate) file_bytes: u64,
-    pub(crate) total_bytes: u64,
-    /// New object bytes one generation may add across all its checkpoints.
-    /// Retention deletes refs, and Git keeps their objects until it collects them.
-    pub(crate) generation_bytes: u64,
+    /// Accept the retired key so existing strict config files still load.
+    #[serde(
+        default,
+        rename = "checkpoint_max_file_bytes",
+        deserialize_with = "ignore_retired_setting"
+    )]
+    _legacy_checkpoint_max_file_bytes: bool,
+    /// Accept the retired key so existing strict config files still load.
+    #[serde(
+        default,
+        rename = "checkpoint_max_total_bytes",
+        deserialize_with = "ignore_retired_setting"
+    )]
+    _legacy_checkpoint_max_total_bytes: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
@@ -1428,23 +1426,11 @@ impl Default for DaemonConfig {
             legacy_growth_ratio: false,
             legacy_growth_file_size: false,
             background_wake_max_wait_secs: default_background_wake_max_wait_secs(),
-            checkpoint_max_file_bytes: default_checkpoint_max_file_bytes(),
-            checkpoint_max_total_bytes: default_checkpoint_max_total_bytes(),
+            _legacy_checkpoint_max_file_bytes: false,
+            _legacy_checkpoint_max_total_bytes: false,
         }
     }
 }
-
-fn default_checkpoint_max_file_bytes() -> i64 {
-    16 * 1024 * 1024
-}
-
-fn default_checkpoint_max_total_bytes() -> i64 {
-    64 * 1024 * 1024
-}
-
-/// Upper bound for one checkpoint, whose changed files are held in memory.
-const MAX_CHECKPOINT_TOTAL_BYTES: i64 = 1024 * 1024 * 1024;
-const CHECKPOINT_GENERATION_FACTOR: u64 = 8;
 
 fn default_heavy_wall_secs() -> i64 {
     core::DEFAULT_HEAVY_WALL_SECS as i64
@@ -1534,17 +1520,6 @@ impl DaemonConfig {
                 ),
             ));
         }
-        if self.checkpoint_max_file_bytes <= 0
-            || self.checkpoint_max_total_bytes < self.checkpoint_max_file_bytes
-            || self.checkpoint_max_total_bytes > MAX_CHECKPOINT_TOTAL_BYTES
-        {
-            return Err(core::Error::new(
-                ErrorCode::ProfileError,
-                format!(
-                    "config.toml: daemon.checkpoint_max_file_bytes must be positive and at most checkpoint_max_total_bytes, which must be at most {MAX_CHECKPOINT_TOTAL_BYTES}"
-                ),
-            ));
-        }
         Ok(Self {
             chats_root: self.chats_root,
             on_restart: self.on_restart,
@@ -1561,18 +1536,9 @@ impl DaemonConfig {
             legacy_growth_ratio: self.legacy_growth_ratio,
             legacy_growth_file_size: self.legacy_growth_file_size,
             background_wake_max_wait_secs: self.background_wake_max_wait_secs,
-            checkpoint_max_file_bytes: self.checkpoint_max_file_bytes,
-            checkpoint_max_total_bytes: self.checkpoint_max_total_bytes,
+            _legacy_checkpoint_max_file_bytes: self._legacy_checkpoint_max_file_bytes,
+            _legacy_checkpoint_max_total_bytes: self._legacy_checkpoint_max_total_bytes,
         })
-    }
-
-    pub(crate) fn checkpoint_limits(&self) -> CheckpointLimits {
-        let total_bytes = self.checkpoint_max_total_bytes.max(0) as u64;
-        CheckpointLimits {
-            file_bytes: self.checkpoint_max_file_bytes.max(0) as u64,
-            total_bytes,
-            generation_bytes: total_bytes.saturating_mul(CHECKPOINT_GENERATION_FACTOR),
-        }
     }
 
     pub(crate) fn heavy_thresholds(&self) -> core::Result<core::HeavyThresholds> {

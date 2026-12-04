@@ -612,7 +612,7 @@ fn usage_turn_line(turn: &UsageTurn) -> String {
     )
 }
 
-fn print_task_usage(task: &str, usage: &eliot_core::api::TaskUsageView) {
+pub(super) fn print_task_usage(task: &str, usage: &eliot_core::api::TaskUsageView) {
     outln!("usage task {task}");
     if usage.attempts.is_empty() {
         outln!("  No retained Attempt usage.");

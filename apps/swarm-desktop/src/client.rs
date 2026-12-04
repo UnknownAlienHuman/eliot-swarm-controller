@@ -1956,42 +1956,6 @@ pub async fn binding_get(
     call(data_dir, request).await
 }
 
-/// The newest retained checkpoints of one exact Agent run, newest first
-/// (`checkpoint.list`), for Details › Work.
-pub async fn checkpoint_list(
-    data_dir: &Path,
-    agent: &str,
-    generation: i64,
-    limit: usize,
-) -> Result<eliot_core::api::CheckpointListResponse> {
-    let request = eliot_core::api::CheckpointListRequest {
-        agent: agent.to_owned(),
-        generation,
-        limit,
-        cursor: None,
-    };
-    call(data_dir, &request).await
-}
-
-/// The first page of one checkpoint's staged and worktree manifest metadata
-/// at its exact ref and object ID (`checkpoint.get`); no file bodies.
-pub async fn checkpoint_get(
-    data_dir: &Path,
-    agent: &str,
-    generation: i64,
-    entry: &eliot_core::api::CheckpointListEntry,
-) -> Result<eliot_core::api::CheckpointGetResponse> {
-    let request = eliot_core::api::CheckpointGetRequest {
-        agent: agent.to_owned(),
-        generation,
-        checkpoint_ref: entry.checkpoint_ref.clone(),
-        oid: entry.oid.clone(),
-        limit: 100,
-        cursor: None,
-    };
-    call(data_dir, &request).await
-}
-
 /// An Agent's active advisory claims (`claim.list`), for Details › Work.
 pub async fn claim_list(
     data_dir: &Path,

@@ -492,6 +492,215 @@ impl Store {
             truncated: false,
         })
     }
+
+    /// Read retained turn provenance, the Attempt's registered native ref,
+    /// and every stop-time WIP receipt from committed Store records.
+    pub fn task_attempt_history(&self, task_id: &str) -> Result<core::api::TaskAttemptHistoryView> {
+        use eliot_core::api::{MAX_USAGE_ATTEMPTS, TaskAttemptHistory, TaskAttemptHistoryView};
+
+        self.ensure_committed_reads()?;
+        let conn = &self.connection;
+        let mut query = db!(conn.prepare_cached(
+            "SELECT a.attempt_id,a.gen,a.authorized_rev,a.role,a.status,c.native_scope,c.native_ref
+             FROM task_attempts a LEFT JOIN task_attempt_custody c ON c.attempt_id=a.attempt_id
+             WHERE a.task_id=?1
+             ORDER BY a.gen DESC,a.n DESC,a.created_at DESC,a.attempt_id DESC LIMIT ?2"
+        ));
+        let mut rows = db!(query.query(params![task_id, (MAX_USAGE_ATTEMPTS + 1) as i64]));
+        let mut attempts = Vec::new();
+        while let Some(row) = db!(rows.next()) {
+            if attempts.len() == MAX_USAGE_ATTEMPTS {
+                return Ok(TaskAttemptHistoryView {
+                    attempts,
+                    truncated: true,
+                });
+            }
+            let attempt_id: String = db!(row.get(0));
+            let generation: i64 = db!(row.get(1));
+            let (source_receipts, source_receipts_truncated) =
+                task_runtime_source_receipts(conn, task_id, generation, &attempt_id)?;
+            let (turns, turns_truncated) =
+                task_turn_receipts(conn, task_id, generation, &attempt_id)?;
+            let (stop_wips, stop_wips_truncated) =
+                task_stop_wip_receipts(conn, task_id, generation, &attempt_id)?;
+            attempts.push(TaskAttemptHistory {
+                attempt_id,
+                generation,
+                authorized_rev: db!(row.get(2)),
+                role: db!(read_task_enum(row, 3)),
+                status: db!(read_task_enum(row, 4)),
+                native_scope: db!(row.get(5)),
+                native_ref: db!(row.get(6)),
+                source_receipts,
+                source_receipts_truncated,
+                turns,
+                turns_truncated,
+                stop_wips,
+                stop_wips_truncated,
+            });
+        }
+        Ok(TaskAttemptHistoryView {
+            attempts,
+            truncated: false,
+        })
+    }
+}
+
+fn task_runtime_source_receipts(
+    conn: &Connection,
+    task: &str,
+    generation: i64,
+    attempt: &str,
+) -> Result<(Vec<core::api::TaskRuntimeSourceReceipt>, bool)> {
+    use eliot_core::api::{MAX_ATTEMPT_USAGE_TURNS, TaskRuntimeSourceReceipt};
+
+    let mut query = db!(conn.prepare_cached(
+        "SELECT scope_json,source_cursor,source_last_batch_id,source_last_batch_digest,
+                source_last_batch_first_seq,source_last_batch_last_seq
+         FROM task_runtime_intents
+         WHERE task_id=?1 AND gen=?2 AND attempt_id=?3 AND kind='start'
+           AND (source_cursor IS NOT NULL OR source_last_batch_id IS NOT NULL
+                OR source_last_batch_digest IS NOT NULL OR source_last_batch_first_seq IS NOT NULL
+                OR source_last_batch_last_seq IS NOT NULL)
+         ORDER BY created_at DESC,rev DESC,op_id DESC LIMIT ?4"
+    ));
+    let mut rows = db!(query.query(params![
+        task,
+        generation,
+        attempt,
+        (MAX_ATTEMPT_USAGE_TURNS + 1) as i64,
+    ]));
+    let mut receipts = Vec::new();
+    while let Some(row) = db!(rows.next()) {
+        if receipts.len() == MAX_ATTEMPT_USAGE_TURNS {
+            return Ok((receipts, true));
+        }
+        let scope: String = db!(row.get(0));
+        let scope = runtime::decode_runtime_json(&scope)?;
+        let cursor: Option<String> = db!(row.get(1));
+        let batch_id: Option<String> = db!(row.get(2));
+        let digest: Option<Vec<u8>> = db!(row.get(3));
+        receipts.push(TaskRuntimeSourceReceipt {
+            scope,
+            cursor,
+            batch_id,
+            digest_hex: digest.as_deref().map(hex_digest),
+            first_seq: db!(row.get(4)),
+            last_seq: db!(row.get(5)),
+        });
+    }
+    Ok((receipts, false))
+}
+
+fn task_turn_receipts(
+    conn: &Connection,
+    task: &str,
+    generation: i64,
+    attempt: &str,
+) -> Result<(Vec<core::api::TaskTurnReceipt>, bool)> {
+    use eliot_core::api::{MAX_ATTEMPT_USAGE_TURNS, TaskTurnReceipt};
+
+    let mut query = db!(conn.prepare_cached(
+        "WITH receipts AS (
+             SELECT seq,kind,source,runtime_id,task_rev,data,
+                    json_extract(data,'$.turn_id') AS turn_id,
+                    json_extract(data,'$.scope.op_id') AS op_id
+             FROM events
+             WHERE task_id=?1 AND task_gen=?2 AND attempt_id=?3 AND family='turn'
+               AND ((source='runtime' AND native_id IS NOT NULL)
+                    OR (source='native_readback' AND kind='turn.completed')
+                    OR (source='daemon' AND kind='turn.unknown'
+                        AND json_extract(data,'$.reason')=?5))
+               AND kind IN ('turn.started','turn.completed','turn.unknown')
+               AND json_type(data,'$.turn_id')='text' AND json_extract(data,'$.turn_id')<>''
+               AND json_type(data,'$.scope.op_id')='text' AND runtime_id IS NOT NULL AND task_rev IS NOT NULL
+               AND json_extract(data,'$.scope.task')=task_id
+               AND json_extract(data,'$.scope.rev')=task_rev
+               AND json_extract(data,'$.scope.gen')=task_gen
+               AND json_extract(data,'$.scope.attempt_id')=attempt_id
+         ), ranked AS (
+             SELECT *,ROW_NUMBER() OVER (PARTITION BY task_rev,runtime_id,op_id,turn_id
+                 ORDER BY CASE WHEN kind='turn.completed' AND source='runtime' THEN 0
+                               WHEN kind='turn.completed' THEN 1
+                               WHEN kind='turn.unknown' THEN 2 ELSE 3 END,seq) AS rank
+             FROM receipts
+         )
+         SELECT task_rev,runtime_id,op_id,turn_id,seq,source,kind FROM ranked
+         WHERE rank=1 ORDER BY seq DESC LIMIT ?4"
+    ));
+    let mut rows = db!(query.query(params![
+        task,
+        generation,
+        attempt,
+        (MAX_ATTEMPT_USAGE_TURNS + 1) as i64,
+        core::limits::NATIVE_PROGRESS_STALLED_REASON,
+    ]));
+    let mut turns = Vec::new();
+    while let Some(row) = db!(rows.next()) {
+        if turns.len() == MAX_ATTEMPT_USAGE_TURNS {
+            return Ok((turns, true));
+        }
+        turns.push(TaskTurnReceipt {
+            task_rev: db!(row.get(0)),
+            runtime_id: db!(row.get(1)),
+            op_id: db!(row.get(2)),
+            turn_id: db!(row.get(3)),
+            event_seq: db!(row.get(4)),
+            source: db!(row.get(5)),
+            kind: db!(row.get(6)),
+        });
+    }
+    Ok((turns, false))
+}
+
+fn task_stop_wip_receipts(
+    conn: &Connection,
+    task: &str,
+    generation: i64,
+    attempt: &str,
+) -> Result<(Vec<core::api::TaskStopWipReceipt>, bool)> {
+    use eliot_core::api::{
+        MAX_ATTEMPT_USAGE_TURNS, TaskStopProofKind, TaskStopStatus, TaskStopWipReceipt,
+    };
+
+    let mut query = db!(conn.prepare_cached(
+        "SELECT scope_json,state,updated_at,wip_json FROM task_runtime_intents
+         WHERE task_id=?1 AND gen=?2 AND attempt_id=?3 AND kind='stop' AND wip_json IS NOT NULL
+         ORDER BY updated_at DESC,op_id DESC LIMIT ?4"
+    ));
+    let mut rows = db!(query.query(params![
+        task,
+        generation,
+        attempt,
+        (MAX_ATTEMPT_USAGE_TURNS + 1) as i64,
+    ]));
+    let mut receipts = Vec::new();
+    while let Some(row) = db!(rows.next()) {
+        if receipts.len() == MAX_ATTEMPT_USAGE_TURNS {
+            return Ok((receipts, true));
+        }
+        let scope: String = db!(row.get(0));
+        let status: TaskStopStatus = db!(read_task_enum(row, 1));
+        let settled_at_ms: i64 = db!(row.get(2));
+        let wip_json: String = db!(row.get(3));
+        let scope: CommandScope = runtime::decode_runtime_json(&scope)?;
+        let wip = decode_wip(&wip_json)?;
+        receipts.push(TaskStopWipReceipt {
+            scope,
+            status,
+            proof_kind: TaskStopProofKind::ProcessExited,
+            settled_at_ms,
+            reference: wip.reference(),
+            parent_oid: wip.parent,
+            commit_oid: wip.commit,
+            scan: wip.scan,
+        });
+    }
+    Ok((receipts, false))
+}
+
+fn hex_digest(digest: &[u8]) -> String {
+    digest.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 fn task_attempt_usage_turns(
@@ -4660,6 +4869,12 @@ pub struct TaskWip {
     pub parent: String,
     pub commit: String,
     pub scan: core::api::SecretScanKey,
+}
+
+impl TaskWip {
+    pub fn reference(&self) -> String {
+        format!("refs/swarm/wip/{}", self.commit)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

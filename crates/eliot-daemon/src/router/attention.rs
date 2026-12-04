@@ -565,11 +565,11 @@ pub(crate) async fn run_attention(
                 &mut tasks,
             ),
             _ = liveness_ticks.tick(), if liveness_result.is_none() => {
-                match router.recheck_checkpoint_restore_writers(&restore_cursor).await {
+                match router.recheck_legacy_reset_custody(&restore_cursor).await {
                     Ok(cursor) => restore_cursor = cursor,
                     Err(error) => crate::logging::record(
                         &router.secret_policy_snapshot(),
-                        "checkpoint.restore.recheck_failed",
+                        "daemon.legacy_reset_custody_recheck_failed",
                         &[],
                         Some(&error),
                     ),

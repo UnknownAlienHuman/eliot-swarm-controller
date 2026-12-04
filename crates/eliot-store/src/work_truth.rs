@@ -10,131 +10,24 @@ pub enum HandoffTaskBinding {
     MissingOriginal,
 }
 use eliot_core::api::{
-    AgentHandoffView, AgentWorkTruthView, CheckpointRestoreRequest, CheckpointRestoreResponse,
-    GitCheckpointState, GitCheckpointView, GitCheckpointWithheld, HandoffReason, SendTransfer,
+    AgentHandoffView, AgentWorkTruthView, GitCheckpointState, GitCheckpointView, HandoffReason,
+    SendTransfer,
 };
-use serde::{Deserialize, Serialize};
 
 pub const GIT_CHECKPOINT: &str = "git.checkpoint";
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
-pub struct GitCheckpointInput {
-    pub state: GitCheckpointState,
-    pub trigger: String,
-    pub turn_id: Option<String>,
-    pub head: Option<String>,
-    pub checkpoint_ref: Option<String>,
-    pub oid: Option<String>,
-    /// Exact task selected when this capture was reserved.
-    #[serde(default)]
-    pub task_ref: Option<String>,
-    pub fingerprint: Option<String>,
-    pub paths: Vec<String>,
-    pub paths_truncated: bool,
-    pub withheld: Vec<GitCheckpointWithheld>,
-    pub withheld_truncated: bool,
-    /// Bytes this checkpoint newly wrote to the object store.
-    pub captured_bytes: u64,
-    pub error: Option<String>,
-    pub journaled_through: Option<i64>,
-}
-
-impl GitCheckpointInput {
-    pub fn failed(trigger: &str, turn_id: Option<String>, error: String) -> Self {
-        Self {
-            state: GitCheckpointState::Failed,
-            trigger: trigger.to_owned(),
-            turn_id,
-            head: None,
-            checkpoint_ref: None,
-            oid: None,
-            task_ref: None,
-            fingerprint: None,
-            paths: Vec::new(),
-            paths_truncated: false,
-            withheld: Vec::new(),
-            withheld_truncated: false,
-            captured_bytes: 0,
-            error: Some(error),
-            journaled_through: None,
-        }
-    }
-}
-
-#[derive(Debug)]
-pub struct GitCheckpointIntent {
-    pub common_dir: String,
-    pub agent: String,
-    pub generation: i64,
-    pub workspace: String,
-    /// Initially the conservative charge for an interrupted capture, then
-    /// the exact candidate that must be reconciled after ref publication.
-    pub input: GitCheckpointInput,
-}
-
-#[derive(Clone, Debug)]
-pub struct CheckpointRetentionGeneration {
-    pub agent_id: i64,
-    pub generation: i64,
-}
-
-pub enum GitCheckpointReservation {
-    Reserved,
-    Deferred,
-    Skipped,
-}
-
 const CHECKPOINT_RESTORE: &str = "checkpoint.restore";
-
-pub enum CheckpointRestoreAdmission {
-    Start { oid: String },
-    Replay(Result<CheckpointRestoreResponse>),
-}
 
 pub struct CheckpointRestoreIntent {
     pub id: String,
+    /// Canonical Workspace reserved by the original restore admission.
+    pub workspace: String,
+    /// Git common directory captured with that Workspace reservation.
+    pub common_dir: String,
     pub writer_key: String,
     pub writer_custody_bound: bool,
     pub writer_boot: Option<String>,
     pub writer_identity: Option<core::ProcessIdentity>,
-}
-
-#[derive(Deserialize, Serialize)]
-pub struct CheckpointRestoreWriterObservation {
-    pub state: core::ProcessState,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub identity: Option<core::ProcessIdentity>,
-}
-
-#[derive(Deserialize)]
-struct CheckpointRestoreFailure {
-    #[serde(flatten)]
-    error: Error,
-    #[serde(default)]
-    writer_at_abandonment: Option<CheckpointRestoreWriterObservation>,
-}
-
-impl CheckpointRestoreFailure {
-    fn into_error(mut self) -> Error {
-        if let Some(writer) = self.writer_at_abandonment {
-            let state = match writer.state {
-                core::ProcessState::Running => "running",
-                core::ProcessState::Exited => "exited",
-                core::ProcessState::Unknown => "unverified",
-            };
-            let mut message = format!("restore reservation abandoned with writer state {state}");
-            if let Some(identity) = writer.identity {
-                message.push_str(&format!(
-                    " (PID {}, start time {})",
-                    identity.pid, identity.start_time,
-                ));
-            }
-            message.push_str(". ");
-            message.push_str(&self.error.message);
-            self.error.message = Box::new(message);
-        }
-        self.error
-    }
 }
 
 pub(super) fn require_no_checkpoint_restore(conn: &Connection, workspace: &str) -> Result<()> {
@@ -162,7 +55,7 @@ pub(super) fn checkpoint_restore_overlaps(conn: &Connection, workspace: &str) ->
     Ok(false)
 }
 
-pub(super) fn require_restore_workspace_idle(tx: &Transaction<'_>, workspace: &str) -> Result<()> {
+pub(super) fn require_workspace_agents_idle(tx: &Transaction<'_>, workspace: &str) -> Result<()> {
     let mut statement = tx
         .prepare("SELECT id, workspace, state FROM agents WHERE workspace IS NOT NULL")
         .map_err(sql_error!())?;
@@ -183,90 +76,28 @@ pub(super) fn require_restore_workspace_idle(tx: &Transaction<'_>, workspace: &s
         if !matches!(state.as_str(), "stopped" | "failed" | "lost") {
             return Err(Error::new(
                 ErrorCode::Busy,
-                format!(
-                    "restore workspace overlaps active Agent {}",
-                    format_agent_id(id)
-                ),
+                format!("Workspace overlaps active Agent {}", format_agent_id(id)),
             ));
         }
-        let agent = load_agent_by_num(tx, id)?.ok_or_else(|| {
-            Error::new(
-                ErrorCode::SourceIntegrity,
-                "restore workspace Agent is missing",
-            )
-        })?;
+        let agent = load_agent_by_num(tx, id)?
+            .ok_or_else(|| Error::new(ErrorCode::SourceIntegrity, "Workspace Agent is missing"))?;
         if let Some(blocker) = handoff::session_exit_blocker(tx, &agent)? {
             return Err(Error::new(
                 ErrorCode::Busy,
-                format!(
-                    "restore workspace Agent {} has unproven exit: {blocker}",
-                    agent.id
-                ),
+                format!("Workspace Agent {} has unproven exit: {blocker}", agent.id),
             ));
         }
         if has_pending_resume_tx(tx, id, agent.generation, "")? {
             return Err(Error::new(
                 ErrorCode::Busy,
-                "restore workspace has a pending Agent Resume",
+                "Workspace has a pending Agent Resume",
             ));
         }
     }
     Ok(())
 }
 
-fn restore_digest(request: &CheckpointRestoreRequest) -> Result<Vec<u8>> {
-    let args = serde_json::to_value(request)
-        .map_err(|_| Error::new(ErrorCode::Internal, "cannot encode checkpoint restore"))?;
-    canonical::digest(&args)
-}
-
-fn checkpoint_restore_receipt(
-    conn: &Connection,
-    id: &str,
-    digest: &[u8],
-) -> Result<Option<Result<CheckpointRestoreResponse>>> {
-    let Some((principal, method, saved_digest, saved)) = write_binding(conn, id)? else {
-        return Ok(None);
-    };
-    if principal != "owner" || method != CHECKPOINT_RESTORE || saved_digest != digest {
-        return Err(Error::new(
-            ErrorCode::IdConflict,
-            "checkpoint restore id is already bound",
-        ));
-    }
-    let outcome: Option<std::result::Result<CheckpointRestoreResponse, CheckpointRestoreFailure>> =
-        serde_json::from_str(&saved).map_err(|_| {
-            Error::new(
-                ErrorCode::SourceIntegrity,
-                "checkpoint restore receipt is invalid",
-            )
-        })?;
-    Ok(Some(outcome.map_or_else(
-        || {
-            Err(Error::new(
-                ErrorCode::Unknown,
-                "checkpoint restore effect has no retained outcome",
-            ))
-        },
-        |outcome| outcome.map_err(CheckpointRestoreFailure::into_error),
-    )))
-}
-
-fn require_restore_intent_update(changed: rusqlite::Result<usize>) -> Result<()> {
-    if changed.map_err(sql_error!())? != 1 {
-        return Err(Error::new(
-            ErrorCode::SourceIntegrity,
-            "checkpoint restore intent changed",
-        ));
-    }
-    Ok(())
-}
-
-fn settle_restore_receipt(
-    conn: &Connection,
-    id: &str,
-    outcome: &Result<CheckpointRestoreResponse>,
-) -> Result<()> {
+fn settle_restore_receipt(conn: &Connection, id: &str, outcome: &Result<Value>) -> Result<()> {
     conn.execute(
         "UPDATE writes SET result = ?1
          WHERE id = ?2 AND method = ?3 AND principal = 'owner' AND result = 'null'",
@@ -283,59 +114,12 @@ fn interrupted_restore() -> Error {
     )
 }
 
-fn git_checkpoint_basis_on(
-    db: &Connection,
-    agent: i64,
-    generation: i64,
-) -> Result<GitCheckpointBasis> {
-    let basis = db
-        .query_row(
-            "SELECT CASE WHEN state IN ('snapshot','clean') THEN fingerprint END,
-                    oid, captured_bytes, CASE WHEN state <> 'none' THEN updated_at END
-             FROM git_checkpoints WHERE agent = ?1 AND generation = ?2",
-            params![agent, generation],
-            |row| {
-                Ok(GitCheckpointBasis {
-                    fingerprint: row.get(0)?,
-                    snapshot: row.get(1)?,
-                    captured_bytes: row.get::<_, i64>(2)?.max(0) as u64,
-                    updated_at: row.get(3)?,
-                })
-            },
-        )
-        .optional()
-        .map_err(sql_error!())?;
-    Ok(basis.unwrap_or_default())
-}
-
-/// What the next checkpoint of a generation starts from.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct GitCheckpointBasis {
-    /// Content identity of the last successful checkpoint.
-    pub fingerprint: Option<String>,
-    /// The last snapshot commit, whose blobs need no new storage.
-    pub snapshot: Option<String>,
-    /// New object bytes this generation has written so far.
-    pub captured_bytes: u64,
-    /// When the last checkpoint ran, if one has.
-    pub updated_at: Option<i64>,
-}
-
 #[derive(Clone, Debug)]
 pub struct JournalTurn {
     pub turn_id: String,
     pub outcome: String,
     pub completed_at: i64,
     pub final_text: Option<String>,
-}
-
-fn state_name(state: GitCheckpointState) -> &'static str {
-    match state {
-        GitCheckpointState::Snapshot => "snapshot",
-        GitCheckpointState::Clean => "clean",
-        GitCheckpointState::Unchanged => "unchanged",
-        GitCheckpointState::Failed => "failed",
-    }
 }
 
 /// Copy the already-bound Git task through a lifecycle change in the same
@@ -429,253 +213,7 @@ pub(super) fn inherit_work_task_generation_tx(
     Ok(())
 }
 
-pub(super) fn require_no_checkpoint_intent_tx(tx: &Transaction<'_>, source: &Agent) -> Result<()> {
-    let pending: bool = tx
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM git_checkpoint_intents
-             WHERE agent = ?1 AND generation = ?2)",
-            params![parse_agent_id(&source.id)?, source.generation],
-            |row| row.get(0),
-        )
-        .map_err(sql_error!())?;
-    if pending {
-        return Err(Error::new(
-            ErrorCode::Busy,
-            "source checkpoint has not finished",
-        ));
-    }
-    Ok(())
-}
-
-fn checkpoint_switch_gate(
-    tx: &Transaction<'_>,
-    intent: &GitCheckpointIntent,
-    agent: i64,
-    source: &Agent,
-) -> Result<Option<GitCheckpointReservation>> {
-    use GitCheckpointReservation::{Deferred, Skipped};
-    let retired: bool = tx
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM agent_successors WHERE agent = ?1)",
-            [agent],
-            |row| row.get(0),
-        )
-        .map_err(sql_error!())?;
-    if retired {
-        return Ok(Some(Skipped));
-    }
-    let switch: Option<(String, bool)> = tx
-        .query_row(
-            "SELECT p.state, EXISTS(SELECT 1 FROM commands c
-                 WHERE c.parent_command = p.id AND c.link_kind = 'switch' AND c.ordinal = 0)
-             FROM commands p INDEXED BY commands_unsettled_created
-             WHERE p.verb = 'switch' AND p.method = 'swarm.switch'
-               AND p.state IN ('accepted','queued','dispatched','unknown')
-               AND json_extract(p.args, '$.from') = ?1
-               AND json_extract(p.args, '$.from_generation') = ?2
-             LIMIT 1",
-            params![intent.agent, intent.generation],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .optional()
-        .map_err(sql_error!())?;
-    Ok(match switch {
-        Some((_, true)) => Some(Deferred),
-        Some((state, false))
-            if state == "dispatched"
-                && intent.input.trigger == "handoff"
-                && source.is_terminal()
-                && handoff::session_exit_blocker(tx, source)?.is_none() =>
-        {
-            None
-        }
-        Some(_) => Some(Deferred),
-        None => None,
-    })
-}
-
 impl Store {
-    pub fn retained_checkpoint_restore(
-        &self,
-        request: &CheckpointRestoreRequest,
-    ) -> Result<Option<Result<CheckpointRestoreResponse>>> {
-        self.ensure_committed_reads()?;
-        checkpoint_restore_receipt(&self.connection, &request.id, &restore_digest(request)?)
-    }
-
-    pub fn reserve_checkpoint_restore(
-        &mut self,
-        request: &CheckpointRestoreRequest,
-        workspace: &str,
-        common_dir: &str,
-        now: i64,
-    ) -> Result<CheckpointRestoreAdmission> {
-        self.ensure_writer_healthy()?;
-        let result = (|| {
-            let digest = restore_digest(request)?;
-            let tx = self
-                .connection
-                .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(sql_error!())?;
-            if let Some(outcome) = checkpoint_restore_receipt(&tx, &request.id, &digest)? {
-                return Ok(CheckpointRestoreAdmission::Replay(outcome));
-            }
-            if command_binding(&tx, &request.id)?.is_some() {
-                return Err(Error::new(
-                    ErrorCode::IdConflict,
-                    "restore id is already used by a command",
-                ));
-            }
-            validate_id_age(&request.id, now)?;
-            let oid: String = tx
-                .query_row(
-                    "SELECT oid FROM git_checkpoints
-                     WHERE agent = ?1 AND generation = ?2 AND checkpoint_ref = ?3
-                       AND oid IS NOT NULL
-                     UNION SELECT oid FROM git_checkpoint_restore_points
-                     WHERE agent = ?1 AND generation = ?2 AND checkpoint_ref = ?3",
-                    params![
-                        parse_agent_id(&request.agent)?,
-                        request.generation,
-                        request.checkpoint_ref
-                    ],
-                    |row| row.get(0),
-                )
-                .optional()
-                .map_err(sql_error!())?
-                .ok_or_else(|| {
-                    Error::new(
-                        ErrorCode::NotFound,
-                        "checkpoint reference is not retained for restore",
-                    )
-                })?;
-            require_no_checkpoint_restore(&tx, workspace)?;
-            workspace::require_managed_path_ready(&tx, workspace)?;
-            require_restore_workspace_idle(&tx, workspace)?;
-            if repo_git_write_conflicts_tx(&tx, "", common_dir)? {
-                return Err(Error::new(
-                    ErrorCode::Busy,
-                    "restore repository has a pending Git write",
-                ));
-            }
-            coordination::retain_write_tx(
-                &tx,
-                &request.id,
-                "owner",
-                CHECKPOINT_RESTORE,
-                &digest,
-                &Value::Null,
-                now,
-            )?;
-            tx.execute(
-                "INSERT INTO checkpoint_restore_intents(id, workspace, common_dir) VALUES (?1, ?2, ?3)",
-                params![request.id, workspace, common_dir],
-            )
-            .map_err(sql_error!())?;
-            commit_transaction(tx, &self.write_faulted)?;
-            Ok(CheckpointRestoreAdmission::Start { oid })
-        })();
-        self.fault_on_persistence_error(&result);
-        result
-    }
-
-    pub fn settle_checkpoint_restore(
-        &mut self,
-        id: &str,
-        outcome: Result<CheckpointRestoreResponse>,
-    ) -> Result<Result<CheckpointRestoreResponse>> {
-        self.ensure_writer_healthy()?;
-        let result = (|| {
-            let tx = self
-                .connection
-                .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(sql_error!())?;
-            let (armed, applying): (bool, bool) = tx
-                .query_row(
-                    "SELECT writer_boot IS NOT NULL, applying
-                     FROM checkpoint_restore_intents WHERE id = ?1",
-                    [id],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
-                )
-                .optional()
-                .map_err(sql_error!())?
-                .ok_or_else(|| {
-                    Error::new(
-                        ErrorCode::SourceIntegrity,
-                        "checkpoint restore intent is missing",
-                    )
-                })?;
-            let outcome = if armed || applying {
-                outcome.map_err(|error| {
-                    Error::new(
-                        ErrorCode::Unknown,
-                        format!(
-                            "checkpoint restore did not settle; inspect the worktree: {}",
-                            error.message
-                        ),
-                    )
-                })
-            } else {
-                outcome
-            };
-            if !armed && (!applying || outcome.is_ok()) {
-                require_restore_intent_update(
-                    tx.execute("DELETE FROM checkpoint_restore_intents WHERE id = ?1", [id]),
-                )?;
-            }
-            settle_restore_receipt(&tx, id, &outcome)?;
-            commit_transaction(tx, &self.write_faulted)?;
-            Ok(outcome)
-        })();
-        self.fault_on_persistence_error(&result);
-        result
-    }
-
-    pub fn mark_checkpoint_restore_applying(&mut self, id: &str) -> Result<()> {
-        self.update_restore_writer(
-            "UPDATE checkpoint_restore_intents SET applying = 1
-             WHERE id = ?1 AND applying = 0 AND writer_boot IS NULL",
-            [id],
-        )
-    }
-
-    pub fn arm_checkpoint_restore_writer(&mut self, id: &str, boot: &str) -> Result<()> {
-        self.update_restore_writer(
-            "UPDATE checkpoint_restore_intents SET writer_boot = ?2,
-               writer_namespace = (SELECT namespace FROM custody_binding WHERE singleton = 1)
-             WHERE id = ?1 AND writer_boot IS NULL",
-            params![id, boot],
-        )
-    }
-
-    pub fn record_checkpoint_restore_writer(
-        &mut self,
-        id: &str,
-        identity: &core::ProcessIdentity,
-    ) -> Result<()> {
-        self.update_restore_writer(
-            "UPDATE checkpoint_restore_intents SET writer_identity = ?2
-             WHERE id = ?1 AND writer_boot IS NOT NULL AND writer_identity IS NULL",
-            params![id, encode_json(identity)?],
-        )
-    }
-
-    pub fn close_checkpoint_restore_writer(&mut self, id: &str) -> Result<()> {
-        self.update_restore_writer(
-            "UPDATE checkpoint_restore_intents
-             SET writer_boot = NULL, writer_identity = NULL, writer_namespace = NULL, custody_error = NULL
-             WHERE id = ?1 AND writer_boot IS NOT NULL",
-            [id],
-        )
-    }
-
-    fn update_restore_writer(&mut self, sql: &str, params: impl rusqlite::Params) -> Result<()> {
-        self.ensure_writer_healthy()?;
-        let result = require_restore_intent_update(self.connection.execute(sql, params));
-        self.fault_on_persistence_error(&result);
-        result
-    }
-
     pub fn checkpoint_restore_intents(
         &self,
         settled_id: Option<&str>,
@@ -705,7 +243,8 @@ impl Store {
         let mut statement = self
             .connection
             .prepare_cached(&format!(
-                "SELECT r.id, r.writer_boot, r.writer_identity, r.writer_namespace,
+                "SELECT r.id, r.workspace, r.common_dir, r.writer_boot,
+                    r.writer_identity, r.writer_namespace,
                     (SELECT namespace FROM custody_binding WHERE singleton = 1)
              FROM checkpoint_restore_intents r JOIN writes w ON w.id = r.id {filter}"
             ))
@@ -714,19 +253,24 @@ impl Store {
             .query_map(bindings, |row| {
                 Ok((
                     row.get::<_, String>(0)?,
-                    row.get(1)?,
-                    row.get::<_, Option<String>>(2)?,
-                    row.get::<_, Option<String>>(3)?,
-                    row.get::<_, String>(4)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get(3)?,
+                    row.get::<_, Option<String>>(4)?,
+                    row.get::<_, Option<String>>(5)?,
+                    row.get::<_, String>(6)?,
                 ))
             })
             .map_err(sql_error!())?
             .map(|row| {
-                let (id, writer_boot, identity, captured, namespace) = row.map_err(sql_error!())?;
+                let (id, workspace, common_dir, writer_boot, identity, captured, namespace) =
+                    row.map_err(sql_error!())?;
                 Ok(CheckpointRestoreIntent {
                     writer_key: format!("{namespace}-{id}"),
                     writer_custody_bound: captured.as_deref() == Some(namespace.as_str()),
                     id,
+                    workspace,
+                    common_dir,
                     writer_boot,
                     writer_identity: identity
                         .as_deref()
@@ -743,8 +287,8 @@ impl Store {
             .collect()
     }
 
-    /// A stopped Git process proves custody closure. Only a restore that never
-    /// began applying worktree or index changes can release automatically.
+    /// Settle only the process custody fact. Applied restores keep their
+    /// original Workspace fence until an owner inspects and releases it.
     pub fn recover_checkpoint_restore(
         &mut self,
         id: &str,
@@ -789,27 +333,12 @@ impl Store {
         action_id: &str,
         restore_id: &str,
         writer_closed: bool,
-        abandon: Option<(&str, CheckpointRestoreWriterObservation)>,
         now: i64,
     ) -> Result<Value> {
-        let method = if abandon.is_some() {
-            "checkpoint.restore.abandon"
-        } else {
-            "checkpoint.restore.release"
-        };
+        let method = "checkpoint.restore.release";
         self.ensure_writer_healthy()?;
         let result = (|| {
-            let mut payload = json!({"restore_id": restore_id});
-            if let Some((reason, _)) = &abandon {
-                require_nonempty(reason, "restore abandonment reason")?;
-                if reason.len() > 1024 {
-                    return Err(Error::new(
-                        ErrorCode::Invalid,
-                        "restore abandonment reason exceeds 1024 bytes",
-                    ));
-                }
-                payload["reason"] = json!(reason);
-            }
+            let payload = json!({"restore_id": restore_id});
             let digest = canonical::digest(&payload)?;
             let tx = self
                 .connection
@@ -833,16 +362,11 @@ impl Store {
                     "restore release id is already bound",
                 ));
             }
-            if !writer_closed && abandon.is_none() {
+            if !writer_closed {
                 return Err(Error::new(
                     ErrorCode::Busy,
                     "checkpoint restore writer exit is unproven",
                 ));
-            }
-            // An already authorized abandonment can settle an interrupted
-            // restore whose original receipt has no outcome yet.
-            if abandon.is_some() {
-                settle_restore_receipt(&tx, restore_id, &Err(interrupted_restore()))?;
             }
             let released = tx
                 .execute(
@@ -860,51 +384,13 @@ impl Store {
                     "checkpoint restore no longer needs release",
                 ));
             }
-            let mut response = json!({"restore_id": restore_id, "released": true});
-            if let Some((reason, writer)) = abandon {
-                let writer = serde_json::to_value(writer).map_err(|_| {
-                    Error::new(
-                        ErrorCode::Internal,
-                        "cannot encode restore writer observation",
-                    )
-                })?;
-                let updated = tx.execute(
-                    "UPDATE writes SET result = json_set(result, '$.Err.writer_at_abandonment', json(?2))
-                     WHERE id = ?1 AND principal = 'owner' AND method = ?3
-                        AND json_type(result, '$.Err') = 'object'",
-                    params![restore_id, encode_json(&writer)?, CHECKPOINT_RESTORE],
-                ).map_err(sql_error!())?;
-                if updated != 1 {
-                    return Err(Error::new(
-                        ErrorCode::SourceIntegrity,
-                        "checkpoint restore has no retained failure",
-                    ));
-                }
-                response["abandoned"] = json!(true);
-                response["reason"] = json!(reason);
-                response["writer_at_abandonment"] = writer;
-            }
+            let response = json!({"restore_id": restore_id, "released": true});
             coordination::retain_write_tx(
                 &tx, action_id, "owner", method, &digest, &response, now,
             )?;
             commit_transaction(tx, &self.write_faulted)?;
             Ok(response)
         })();
-        self.fault_on_persistence_error(&result);
-        result
-    }
-
-    pub fn settle_checkpoint_restore_stop(
-        &mut self,
-        id: &str,
-        outcome: &Result<Value>,
-    ) -> Result<()> {
-        self.ensure_writer_healthy()?;
-        let result = require_restore_intent_update(self.connection.execute(
-            "UPDATE writes SET result = ?2
-             WHERE id = ?1 AND method = 'checkpoint.restore.stop' AND principal = 'owner' AND result = 'null'",
-            params![id, encode_json(outcome)?],
-        ));
         self.fault_on_persistence_error(&result);
         result
     }
@@ -927,392 +413,6 @@ impl Store {
             )
             .map(|_| ())
             .map_err(sql_error!());
-        self.fault_on_persistence_error(&result);
-        result
-    }
-
-    pub fn git_checkpoint_basis(&self, agent: &str, generation: i64) -> Result<GitCheckpointBasis> {
-        self.ensure_committed_reads()?;
-        git_checkpoint_basis_on(&self.connection, parse_agent_id(agent)?, generation)
-    }
-
-    /// Settle a turn-end attempt that never acquired a checkpoint intent.
-    /// Keep the event even when a later fact or a different attempt owns the
-    /// latest checkpoint projection. No capture bytes or refs were written.
-    pub fn record_unreserved_turn_checkpoint_failure(
-        &mut self,
-        completion: &Event,
-        workspace: &str,
-        basis: &GitCheckpointBasis,
-        failure: &Error,
-        now: i64,
-    ) -> Result<Vec<Event>> {
-        self.ensure_writer_healthy()?;
-        let result = (|| {
-            let (Some(agent), Some(generation), Some(turn)) = (
-                completion.agent.as_deref(),
-                completion.generation,
-                completion.data["turn_id"].as_str(),
-            ) else {
-                return Err(Error::new(
-                    ErrorCode::SourceIntegrity,
-                    "checkpoint completion is unbound",
-                ));
-            };
-            let num = parse_agent_id(agent)?;
-            let tx = self
-                .connection
-                .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(sql_error!())?;
-            let retained: bool = tx
-                .query_row(
-                    "SELECT EXISTS(SELECT 1 FROM events WHERE seq=?1 AND agent=?2
-                         AND generation=?3 AND kind='turn.completed' AND source='stream'
-                         AND json_extract(data,'$.turn_id')=?4)
-                       OR (?1 <= (SELECT pruned_through FROM rule_history_coverage WHERE singleton=1)
-                           AND EXISTS(SELECT 1 FROM turns WHERE agent=?2 AND generation=?3
-                              AND turn_id=?4 AND state='completed'))",
-                    params![completion.seq, num, generation, turn],
-                    |row| row.get(0),
-                )
-                .map_err(sql_error!())?;
-            let Some(current) = load_agent_by_num(&tx, num)? else {
-                return Ok(Vec::new());
-            };
-            if !retained {
-                return Err(Error::new(
-                    ErrorCode::SourceIntegrity,
-                    "checkpoint completion is no longer retained",
-                ));
-            }
-            let (already_recorded, superseded): (bool, bool) = tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM events WHERE agent=?1 AND generation=?2
-                         AND kind=?3 AND seq>?4 AND json_extract(data,'$.completion_seq')=?4),
-                        EXISTS(SELECT 1 FROM git_checkpoint_intents WHERE agent=?1 AND generation=?2)
-                        OR EXISTS(SELECT 1 FROM events WHERE agent=?1 AND generation=?2
-                           AND kind=?3 AND seq>?4
-                           AND (json_extract(data,'$.state') IN ('snapshot','clean','unchanged')
-                                OR json_extract(data,'$.completion_seq') > ?4))",
-                params![num, generation, GIT_CHECKPOINT, completion.seq],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            ).map_err(sql_error!())?;
-            if already_recorded {
-                return Ok(Vec::new());
-            }
-            let is_latest = current.generation == generation
-                && current.workspace.as_deref() == Some(workspace)
-                && !superseded
-                && git_checkpoint_basis_on(&tx, num, generation)? == *basis;
-            if is_latest {
-                tx.execute(
-                    "INSERT INTO git_checkpoints(agent,generation,state,trigger,turn_id,error,updated_at)
-                     VALUES (?1,?2,'failed','turn_end',?3,?4,?5)
-                     ON CONFLICT(agent,generation) DO UPDATE SET state='failed',
-                       trigger=excluded.trigger, turn_id=excluded.turn_id,
-                       error=excluded.error, updated_at=excluded.updated_at",
-                    params![num, generation, turn, failure.message.as_ref(), now],
-                ).map_err(sql_error!())?;
-            }
-            let event = insert_daemon_event(
-                &tx,
-                now,
-                GIT_CHECKPOINT,
-                "git_checkpoint",
-                Some(num),
-                Some(generation),
-                json!({
-                    "state": "failed", "trigger": "turn_end", "turn_id": turn,
-                    "completion_seq": completion.seq, "phase": "before_reservation",
-                    "captured_bytes": 0, "files": 0, "withheld": 0,
-                    "code": failure.code, "error": failure.message,
-                    "superseded": !is_latest,
-                }),
-            )?;
-            commit_transaction(tx, &self.write_faulted)?;
-            Ok(vec![event])
-        })();
-        self.fault_on_persistence_error(&result);
-        result
-    }
-
-    pub fn reserve_git_checkpoint(
-        &mut self,
-        intent: &GitCheckpointIntent,
-        removal_command: Option<&str>,
-    ) -> Result<GitCheckpointReservation> {
-        use GitCheckpointReservation::{Deferred, Reserved, Skipped};
-        self.ensure_writer_healthy()?;
-        let result = (|| {
-            let agent = parse_agent_id(&intent.agent)?;
-            let tx = self
-                .connection
-                .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(sql_error!())?;
-            let Some(row) = load_agent_by_num(&tx, agent)?.filter(|row| {
-                row.generation == intent.generation
-                    && row.workspace.as_deref() == Some(intent.workspace.as_str())
-            }) else {
-                return Ok(Skipped);
-            };
-            if let Some(outcome) = checkpoint_switch_gate(&tx, intent, agent, &row)? {
-                return Ok(outcome);
-            }
-            if repo_git_write_blocked_tx(
-                &tx,
-                removal_command.unwrap_or_default(),
-                &intent.common_dir,
-            )? {
-                return Ok(Deferred);
-            }
-            tx.execute(
-                "INSERT INTO git_checkpoint_intents(common_dir, agent, generation, workspace, input)
-                 VALUES(?1, ?2, ?3, ?4, ?5)",
-                params![
-                    intent.common_dir,
-                    agent,
-                    intent.generation,
-                    intent.workspace,
-                    encode_json(&intent.input)?,
-                ],
-            )
-            .map_err(sql_error!())?;
-            commit_transaction(tx, &self.write_faulted)?;
-            Ok(Reserved)
-        })();
-        self.fault_on_persistence_error(&result);
-        result
-    }
-
-    pub fn stage_git_checkpoint(
-        &mut self,
-        agent: &str,
-        generation: i64,
-        input: &GitCheckpointInput,
-    ) -> Result<()> {
-        self.ensure_writer_healthy()?;
-        let result = (|| {
-            let changed = self
-                .connection
-                .execute(
-                    "UPDATE git_checkpoint_intents SET input = ?1
-                 WHERE agent = ?2 AND generation = ?3",
-                    params![encode_json(input)?, parse_agent_id(agent)?, generation],
-                )
-                .map_err(sql_error!())?;
-            if changed != 1 {
-                return Err(Error::new(
-                    ErrorCode::SourceIntegrity,
-                    "checkpoint intent was lost",
-                ));
-            }
-            Ok(())
-        })();
-        self.fault_on_persistence_error(&result);
-        result
-    }
-
-    pub fn git_checkpoint_intents(&self) -> Result<Vec<GitCheckpointIntent>> {
-        self.ensure_committed_reads()?;
-        let mut statement = self
-            .connection
-            .prepare(
-                "SELECT common_dir, agent, generation, workspace, input
-             FROM git_checkpoint_intents ORDER BY common_dir",
-            )
-            .map_err(sql_error!())?;
-        let rows = statement
-            .query_map([], |row| {
-                Ok((
-                    row.get(0)?,
-                    row.get::<_, i64>(1)?,
-                    row.get(2)?,
-                    row.get(3)?,
-                    row.get::<_, String>(4)?,
-                ))
-            })
-            .map_err(sql_error!())?;
-        rows.map(|row| {
-            let (common_dir, agent, generation, workspace, input) = row.map_err(sql_error!())?;
-            Ok(GitCheckpointIntent {
-                common_dir,
-                agent: format_agent_id(agent),
-                generation,
-                workspace,
-                input: serde_json::from_str(&input).map_err(|_| {
-                    Error::new(
-                        ErrorCode::SourceIntegrity,
-                        "invalid stored checkpoint intent",
-                    )
-                })?,
-            })
-        })
-        .collect()
-    }
-
-    pub fn has_git_checkpoint_intents(&self) -> Result<bool> {
-        self.ensure_committed_reads()?;
-        self.connection
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM git_checkpoint_intents)",
-                [],
-                |row| row.get(0),
-            )
-            .map_err(sql_error!())
-    }
-
-    pub fn uncommitted_checkpoint_ref(
-        &self,
-        agent: &str,
-        generation: i64,
-    ) -> Result<Option<String>> {
-        self.ensure_committed_reads()?;
-        self.connection
-            .query_row(
-                "SELECT json_extract(input, '$.checkpoint_ref') FROM git_checkpoint_intents
-             WHERE agent=?1 AND generation=?2",
-                params![parse_agent_id(agent)?, generation],
-                |row| row.get(0),
-            )
-            .optional()
-            .map(Option::flatten)
-            .map_err(sql_error!())
-    }
-
-    /// Old or terminal generations eligible for bounded private-ref cleanup.
-    pub fn checkpoint_retention_generations(
-        &self,
-        after: Option<(i64, i64)>,
-        limit: usize,
-        terminal_cutoff: i64,
-    ) -> Result<Vec<CheckpointRetentionGeneration>> {
-        self.ensure_committed_reads()?;
-        let (after_agent, after_generation) = after.unwrap_or((0, 0));
-        let mut statement = self
-            .connection
-            .prepare(
-                "SELECT checkpoint.agent, checkpoint.generation
-                 FROM git_checkpoints checkpoint
-                 LEFT JOIN agents agent ON agent.id = checkpoint.agent
-                 WHERE checkpoint.session_end_pending = 0
-                   AND NOT EXISTS (
-                       SELECT 1 FROM git_checkpoint_intents intent
-                       WHERE intent.agent = checkpoint.agent
-                         AND intent.generation = checkpoint.generation
-                   )
-                   AND checkpoint.generation <= agent.generation
-                   AND agent.state IN ('stopped','failed','lost')
-                   AND agent.updated_at <= ?3
-                   AND (checkpoint.agent > ?1
-                        OR (checkpoint.agent = ?1 AND checkpoint.generation > ?2))
-                 ORDER BY checkpoint.agent, checkpoint.generation
-                 LIMIT ?4",
-            )
-            .map_err(sql_error!())?;
-        statement
-            .query_map(
-                params![
-                    after_agent,
-                    after_generation,
-                    terminal_cutoff,
-                    limit.clamp(1, 32) as i64
-                ],
-                |row| {
-                    Ok(CheckpointRetentionGeneration {
-                        agent_id: row.get(0)?,
-                        generation: row.get(1)?,
-                    })
-                },
-            )
-            .map_err(sql_error!())?
-            .collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(sql_error!())
-    }
-
-    /// The exact generation and per-task snapshots retention must keep.
-    pub fn checkpoint_restore_refs(&self, agent: i64, generation: i64) -> Result<HashSet<String>> {
-        self.ensure_committed_reads()?;
-        let mut statement = self
-            .connection
-            .prepare_cached(
-                "SELECT checkpoint_ref FROM git_checkpoints
-             WHERE agent = ?1 AND generation = ?2 AND checkpoint_ref IS NOT NULL
-             UNION SELECT checkpoint_ref FROM git_checkpoint_restore_points
-             WHERE agent = ?1 AND generation = ?2",
-            )
-            .map_err(sql_error!())?;
-        statement
-            .query_map(params![agent, generation], |row| row.get(0))
-            .map_err(sql_error!())?
-            .collect::<rusqlite::Result<_>>()
-            .map_err(sql_error!())
-    }
-
-    /// Whether this ended generation's whole process tree is proven gone.
-    pub fn session_exit_proven(&self, agent: &str, generation: i64) -> Result<bool> {
-        self.ensure_committed_reads()?;
-        let Some(row) = load_agent_by_num(&self.connection, parse_agent_id(agent)?)? else {
-            return Ok(false);
-        };
-        Ok(row.generation == generation
-            && row.is_terminal()
-            && handoff::session_exit_blocker(&self.connection, &row)?.is_none())
-    }
-
-    /// The final checkpoint runs once the process tree is proven gone.
-    pub fn defer_session_checkpoint(
-        &mut self,
-        agent: &str,
-        generation: i64,
-        now: i64,
-    ) -> Result<()> {
-        self.ensure_writer_healthy()?;
-        let result = (|| {
-            self.connection
-                .execute(
-                    "INSERT INTO git_checkpoints(agent, generation, state, session_end_pending,
-                         updated_at)
-                     VALUES (?1, ?2, 'none', 1, ?3)
-                     ON CONFLICT(agent, generation) DO UPDATE SET session_end_pending = 1",
-                    params![parse_agent_id(agent)?, generation, now],
-                )
-                .map_err(sql_error!())?;
-            Ok(())
-        })();
-        self.fault_on_persistence_error(&result);
-        result
-    }
-
-    pub fn deferred_session_checkpoints(&self, limit: usize) -> Result<Vec<(String, i64)>> {
-        self.ensure_committed_reads()?;
-        let mut statement = self
-            .connection
-            .prepare_cached(
-                "SELECT agent, generation FROM git_checkpoints
-                 INDEXED BY git_checkpoints_session_end
-                 WHERE session_end_pending = 1 ORDER BY agent, generation LIMIT ?1",
-            )
-            .map_err(sql_error!())?;
-        statement
-            .query_map([limit as i64], |row| {
-                Ok((format_agent_id(row.get::<_, i64>(0)?), row.get(1)?))
-            })
-            .map_err(sql_error!())?
-            .collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(sql_error!())
-    }
-
-    pub fn clear_session_checkpoint(&mut self, agent: &str, generation: i64) -> Result<()> {
-        self.ensure_writer_healthy()?;
-        let result = (|| {
-            self.connection
-                .execute(
-                    "UPDATE git_checkpoints SET session_end_pending = 0
-                     WHERE agent = ?1 AND generation = ?2",
-                    params![parse_agent_id(agent)?, generation],
-                )
-                .map_err(sql_error!())?;
-            Ok(())
-        })();
         self.fault_on_persistence_error(&result);
         result
     }
@@ -1714,142 +814,37 @@ impl Store {
             .map_err(sql_error!())
     }
 
-    /// Commit the latest checkpoint fact and its event. An unchanged worktree
-    /// keeps the previous reference and writes no Git object.
-    pub fn record_git_checkpoint(
+    /// Advance the ordinary Agent journal cursor only while its original
+    /// registered task ref remains current.
+    pub fn advance_journaled_through(
         &mut self,
         agent: &str,
         generation: i64,
-        input: &GitCheckpointInput,
-        now: i64,
-    ) -> Result<Vec<Event>> {
+        expected_task_ref: &str,
+        through: i64,
+    ) -> Result<bool> {
+        if expected_task_ref.is_empty() || through <= 0 {
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "journal cursor binding is invalid",
+            ));
+        }
         self.ensure_writer_healthy()?;
-        let result = (|| {
-            let num = parse_agent_id(agent)?;
-            let tx = self
-                .connection
-                .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(sql_error!())?;
-            let removed = tx
-                .execute(
-                    "DELETE FROM git_checkpoint_intents WHERE agent = ?1 AND generation = ?2",
-                    params![num, generation],
-                )
-                .map_err(sql_error!())?;
-            if removed != 1 {
-                return Err(Error::new(
-                    ErrorCode::SourceIntegrity,
-                    "checkpoint intent was lost",
-                ));
-            }
-            if load_agent_by_num(&tx, num)?.is_none() {
-                commit_transaction(tx, &self.write_faulted)?;
-                return Ok(Vec::new());
-            }
-            let journaled = input.journaled_through.unwrap_or(0);
-            if input.state == GitCheckpointState::Unchanged {
-                tx.execute(
-                    "UPDATE git_checkpoints SET trigger = ?1, turn_id = ?2,
-                         journaled_through = MAX(journaled_through, ?3), updated_at = ?4,
-                         session_end_pending = CASE ?1 WHEN 'session_end' THEN 0
-                             ELSE session_end_pending END
-                     WHERE agent = ?5 AND generation = ?6",
-                    params![
-                        input.trigger,
-                        input.turn_id,
-                        journaled,
-                        now,
-                        num,
-                        generation
-                    ],
-                )
-                .map_err(sql_error!())?;
-            } else {
-                tx.execute(
-                    "INSERT INTO git_checkpoints(agent, generation, state, trigger, turn_id, head,
-                         checkpoint_ref, oid, fingerprint, paths, paths_truncated, error,
-                         journaled_through, updated_at, withheld, withheld_truncated,
-                         captured_bytes)
-                     VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)
-                     ON CONFLICT(agent, generation) DO UPDATE SET state = excluded.state,
-                         trigger = excluded.trigger, turn_id = excluded.turn_id,
-                         head = CASE excluded.state WHEN 'failed' THEN head ELSE excluded.head END,
-                         checkpoint_ref = CASE excluded.state WHEN 'snapshot' THEN excluded.checkpoint_ref ELSE checkpoint_ref END,
-                         oid = CASE excluded.state WHEN 'snapshot' THEN excluded.oid ELSE oid END,
-                         fingerprint = excluded.fingerprint,
-                         paths = CASE excluded.state WHEN 'failed' THEN paths ELSE excluded.paths END, paths_truncated = CASE excluded.state WHEN 'failed' THEN paths_truncated ELSE excluded.paths_truncated END,
-                         withheld = CASE WHEN excluded.state = 'failed'
-                             AND excluded.withheld = '[]' THEN withheld ELSE excluded.withheld END,
-                         withheld_truncated = CASE WHEN excluded.state = 'failed'
-                             AND excluded.withheld = '[]' THEN withheld_truncated
-                             ELSE excluded.withheld_truncated END,
-                         captured_bytes = captured_bytes + excluded.captured_bytes,
-                         session_end_pending = CASE excluded.trigger WHEN 'session_end' THEN 0
-                             ELSE session_end_pending END,
-                         error = excluded.error,
-                         journaled_through = MAX(journaled_through, excluded.journaled_through),
-                         updated_at = excluded.updated_at",
-                    params![
-                        num,
-                        generation,
-                        state_name(input.state),
-                        input.trigger,
-                        input.turn_id,
-                        input.head,
-                        input.checkpoint_ref,
-                        input.oid,
-                        input.fingerprint,
-                        encode_json(&input.paths)?,
-                        input.paths_truncated,
-                        input.error,
-                        journaled,
-                        now,
-                        encode_json(&input.withheld)?,
-                        input.withheld_truncated,
-                        i64::try_from(input.captured_bytes).unwrap_or(i64::MAX),
-                    ],
-                )
-                .map_err(sql_error!())?;
-            }
-            if let (GitCheckpointState::Snapshot, Some(reference), Some(oid)) =
-                (input.state, &input.checkpoint_ref, &input.oid)
-            {
-                tx.execute(
-                    "INSERT INTO git_checkpoint_restore_points(agent, generation, task_ref, checkpoint_ref, oid)
-                     VALUES (?1, ?2, ?3, ?4, ?5)
-                     ON CONFLICT(agent, generation, task_ref) DO UPDATE SET
-                         checkpoint_ref = excluded.checkpoint_ref, oid = excluded.oid",
-                    params![num, generation, input.task_ref.as_deref().unwrap_or_default(), reference, oid],
-                ).map_err(sql_error!())?;
-            }
-            let (reference, oid): (Option<String>, Option<String>) = tx.query_row(
-                "SELECT checkpoint_ref, oid FROM git_checkpoints WHERE agent = ?1 AND generation = ?2",
-                params![num, generation], |row| Ok((row.get(0)?, row.get(1)?)),
-            ).optional().map_err(sql_error!())?.unwrap_or_default();
-            let event = insert_daemon_event(
-                &tx,
-                now,
-                GIT_CHECKPOINT,
-                "git_checkpoint",
-                Some(num),
-                Some(generation),
-                json!({
-                    "state": state_name(input.state),
-                    "trigger": input.trigger,
-                    "turn_id": input.turn_id,
-                    "head": input.head,
-                    "ref": reference,
-                    "oid": oid,
-                    "files": input.paths.len(),
-                    "paths_truncated": input.paths_truncated,
-                    "withheld": input.withheld.len(),
-                    "captured_bytes": input.captured_bytes,
-                    "error": input.error,
-                }),
-            )?;
-            commit_transaction(tx, &self.write_faulted)?;
-            Ok(vec![event])
-        })();
+        let result = self
+            .connection
+            .execute(
+                "UPDATE git_checkpoints
+                 SET journaled_through = MAX(journaled_through, ?1)
+                 WHERE agent = ?2 AND generation = ?3 AND task_ref = ?4",
+                params![
+                    through,
+                    parse_agent_id(agent)?,
+                    generation,
+                    expected_task_ref
+                ],
+            )
+            .map(|changed| changed == 1)
+            .map_err(sql_error!());
         self.fault_on_persistence_error(&result);
         result
     }

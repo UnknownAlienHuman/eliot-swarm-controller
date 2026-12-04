@@ -670,7 +670,7 @@ async fn retain_task_wip(preparation: &WorkspacePreparation, wip: &TaskWip) -> R
     if head != wip.parent {
         return Err(wip_identity_changed());
     }
-    let reference = format!("refs/swarm/wip/{}", wip.commit);
+    let reference = wip.reference();
     let absent = "0".repeat(wip.commit.len());
     // Write-once by exact OID. Even after a lost reply two senders cannot
     // replace the ref. The authoritative read below decides the outcome.
@@ -714,7 +714,7 @@ async fn require_task_wip(
 }
 
 async fn task_wip_ref_matches(preparation: &WorkspacePreparation, wip: &TaskWip) -> Result<bool> {
-    let reference = format!("refs/swarm/wip/{}", wip.commit);
+    let reference = wip.reference();
     let output = task_wip_git(
         preparation,
         &[

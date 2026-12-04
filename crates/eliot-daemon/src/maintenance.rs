@@ -242,9 +242,6 @@ async fn run_provider_maintenance(
     loop {
         tokio::select! {
             _ = handoff_ticker.tick() => {
-                if let Err(error) = router.finish_session_checkpoints().await {
-                    logging::record(&policy, "daemon.session_checkpoints_failed", &[], Some(&error));
-                }
                 if let Err(error) = router.run_automatic_handoffs().await {
                     logging::record(&policy, "daemon.automatic_handoffs_failed", &[], Some(&error));
                 }
@@ -338,7 +335,6 @@ async fn run_retention(
     mut shutdown: watch::Receiver<bool>,
 ) -> Result<()> {
     let mut config = initial;
-    let mut checkpoint_cursor = None;
     let mut interval_seconds = config.retention.maintenance_interval_seconds();
     let mut ticker = tokio::time::interval(Duration::from_secs(interval_seconds));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -392,20 +388,8 @@ async fn run_retention(
         )
         .await
         .ok();
-        if let Err(error) = crate::work_truth_repo::maintain(
-            &store,
-            &data_root,
-            checkpoint_cutoff(&config.retention, now_ms()),
-            &mut checkpoint_cursor,
-        )
-        .await
-        {
-            logging::record(
-                &policy,
-                "daemon.checkpoint_retention_failed",
-                &[],
-                Some(&error),
-            );
+        if let Err(error) = crate::work_truth_repo::collect_garbage(&data_root).await {
+            logging::record(&policy, "daemon.work_truth_gc_failed", &[], Some(&error));
         }
     }
 }
@@ -448,21 +432,8 @@ pub(crate) async fn run_now(
         },
     )
     .await?;
-    crate::work_truth_repo::maintain(
-        store,
-        data_root,
-        checkpoint_cutoff(&config.retention, now),
-        &mut None,
-    )
-    .await?;
+    crate::work_truth_repo::collect_garbage(data_root).await?;
     Ok(report)
-}
-
-fn checkpoint_cutoff(retention: &config::RetentionConfig, now: i64) -> Option<i64> {
-    // The remaining reset readers still use the legacy checkpoint policy.
-    retention
-        .configured_event_retention_seconds()
-        .map(|seconds| now.saturating_sub(seconds.saturating_mul(1_000)))
 }
 
 /// Run bounded retention epochs until an epoch drains or a budget runs out:

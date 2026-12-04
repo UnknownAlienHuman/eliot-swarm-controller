@@ -454,11 +454,7 @@ pub use task_integration::{
 };
 pub use tasks::{TaskAggregateReview, TaskExport, TaskExportNotice};
 mod work_truth;
-pub use work_truth::{
-    CheckpointRestoreAdmission, CheckpointRestoreIntent, CheckpointRestoreWriterObservation,
-    CheckpointRetentionGeneration, GIT_CHECKPOINT, GitCheckpointBasis, GitCheckpointInput,
-    GitCheckpointIntent, GitCheckpointReservation, HandoffTaskBinding, JournalTurn,
-};
+pub use work_truth::{CheckpointRestoreIntent, GIT_CHECKPOINT, HandoffTaskBinding, JournalTurn};
 mod turn_recovery;
 pub(crate) mod usage;
 mod wakes;
@@ -5810,8 +5806,6 @@ fn repo_git_write_conflicts_tx(
     let git_action_pending = tx
         .query_row(
             "SELECT EXISTS(
-                 SELECT 1 FROM git_checkpoint_intents WHERE common_dir = ?2
-             ) OR EXISTS(
                  SELECT 1 FROM git_integration_custody
                  WHERE common_dir = ?2 AND cleaned = 0 AND command_id <> ?1
              ) OR EXISTS(

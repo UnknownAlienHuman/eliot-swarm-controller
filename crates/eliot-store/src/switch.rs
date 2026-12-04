@@ -2099,7 +2099,6 @@ impl Store {
                     .expect("validated launch args")
                     .remove(core::api::SWITCH_BLANK_SCOPE_ARG);
             }
-            super::work_truth::require_no_checkpoint_intent_tx(&tx, &agent)?;
             // Roll back the launch, worktree reservation and capacity together
             // on any refusal before commit. Git creation follows admission.
             consume_switch_child_id(&tx, id, &request.id, "launch")?;

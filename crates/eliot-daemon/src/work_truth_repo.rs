@@ -1,4 +1,4 @@
-//! Private Git storage for daemon-owned work-truth snapshots and task records.
+//! Private Git storage for daemon-owned work-truth records.
 
 use crate::git_monitor::{GitProbe, canonical_root};
 use eliot_core::ErrorCode;
@@ -9,12 +9,21 @@ use std::{
 };
 use tokio::time::Instant;
 
-mod retention;
-pub(crate) use retention::maintain;
-
 const REPOSITORY_NAME: &str = "work-truth.git";
 static INITIALIZATION: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 static WRITE_LANE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+pub(crate) async fn collect_garbage(data_root: &Path) -> Result<()> {
+    let Ok(_lane) = WRITE_LANE.try_lock() else {
+        return Ok(());
+    };
+    if let Some(root) = find(data_root).await? {
+        GitProbe::new()?
+            .gc_private_repository(&root, Instant::now() + std::time::Duration::from_secs(15))
+            .await?;
+    }
+    Ok(())
+}
 
 /// Serialize every write to the daemon-owned bare repository, including GC.
 pub(crate) async fn write_lane() -> tokio::sync::MutexGuard<'static, ()> {
@@ -90,7 +99,7 @@ pub(crate) async fn find(data_root: &Path) -> Result<Option<PathBuf>> {
     if !is_bare(&GitProbe::new()?, &repository).await? {
         return Err(Error::new(
             ErrorCode::SourceIntegrity,
-            "private checkpoint repository is missing",
+            "private work-truth repository is not bare",
         ));
     }
     Ok(Some(repository))

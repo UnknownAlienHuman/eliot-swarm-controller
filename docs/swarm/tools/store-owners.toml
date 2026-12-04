@@ -221,7 +221,7 @@ callers = ["src/router.rs", "src/router/organization.rs"]
 name = "checkpoint_restore_intents"
 owner = "src/work_truth.rs"
 legacy_writers = []
-callers = ["src/router/checkpoint_restore.rs", "src/router/owner_inbox.rs", "src/work_truth/restore.rs"]
+callers = ["src/router/legacy_reset_settlement.rs", "src/router/owner_inbox.rs"]
 
 [[table]]
 name = "child_cleanup"
@@ -323,7 +323,7 @@ callers = ["src/router/context_notes.rs"]
 name = "custody_binding"
 owner = "src/capacity.rs"
 legacy_writers = []
-callers = ["src/plugin_host/host.rs", "src/router/cleanup/ownership.rs", "src/work_truth/restore.rs"]
+callers = ["src/plugin_host/host.rs", "src/router/cleanup/ownership.rs"]
 
 [[table]]
 name = "event_prune_coverage"
@@ -373,23 +373,15 @@ callers = ["src/plugin_host/host.rs", "src/router/command_verbs.rs", "src/router
 
 [[table]]
 name = "git_checkpoint_intents"
-owner = "src/work_truth.rs"
+owner = "src/schema.rs"
 legacy_writers = []
-callers = [
-    "src/router/checkpoint_reads.rs",
-    "src/router/work_truth.rs",
-    "src/work_truth_repo/retention.rs",
-]
+callers = []
 
 [[table]]
 name = "git_checkpoint_restore_points"
-owner = "src/work_truth.rs"
-legacy_writers = ["src/agent_lifecycle.rs"]
-callers = [
-    "src/router/checkpoint_restore.rs",
-    "src/router/work_truth.rs",
-    "src/work_truth_repo/retention.rs",
-]
+owner = "src/agent_lifecycle.rs"
+legacy_writers = []
+callers = []
 
 [[table]]
 name = "git_checkpoints"
@@ -397,11 +389,9 @@ owner = "src/work_truth.rs"
 legacy_writers = ["src/agent_lifecycle.rs"]
 callers = [
     "src/router.rs",
-    "src/router/checkpoint_restore.rs",
     "src/router/context_notes.rs",
     "src/router/task_card.rs",
     "src/router/work_truth.rs",
-    "src/work_truth_repo/retention.rs",
 ]
 
 [[table]]
@@ -1014,7 +1004,6 @@ callers = [
     "src/router/attention/steps.rs",
     "src/router/attribution.rs",
     "src/router/background_wake.rs",
-    "src/router/checkpoint_restore.rs",
     "src/router/cleanup.rs",
     "src/router/cleanup/jobs.rs",
     "src/router/command.rs",

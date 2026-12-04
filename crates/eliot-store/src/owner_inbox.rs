@@ -1304,7 +1304,8 @@ fn project_unknown_restores(
 ) -> eliot_core::Result<()> {
     let mut statement = projection_query(
         db,
-        "SELECT r.id,r.workspace,w.created_at,r.applying,r.writer_boot IS NOT NULL,r.custody_error
+        "SELECT r.id,r.workspace,r.common_dir,w.created_at,r.applying,
+                r.writer_boot IS NOT NULL,r.custody_error
          FROM checkpoint_restore_intents r JOIN writes w ON w.id = r.id
          WHERE w.result <> 'null'",
         "r.id = ?1",
@@ -1315,15 +1316,16 @@ fn project_unknown_restores(
             Ok((
                 row.get::<_, String>(0)?,
                 row.get::<_, String>(1)?,
-                row.get::<_, i64>(2)?,
-                row.get::<_, bool>(3)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, i64>(3)?,
                 row.get::<_, bool>(4)?,
-                row.get::<_, Option<String>>(5)?,
+                row.get::<_, bool>(5)?,
+                row.get::<_, Option<String>>(6)?,
             ))
         })
         .map_err(sql_error!())?;
     for row in rows {
-        let (id, workspace, created_at, applying, armed, custody_error) =
+        let (id, workspace, common_dir, created_at, applying, armed, custody_error) =
             row.map_err(sql_error!())?;
         let reason = if custody_error.is_some() {
             "checkpoint_restore_writer_custody_check_failed"
@@ -1332,24 +1334,11 @@ fn project_unknown_restores(
         } else {
             "checkpoint_restore_needs_owner_inspection"
         };
-        let mut choices = vec![action(
+        let choices = vec![action(
             "release_after_inspection",
             "checkpoint.restore.release",
             json!({"restore_id": id}),
         )];
-        if armed {
-            #[cfg(windows)]
-            choices.push(action(
-                "stop_writer",
-                "checkpoint.restore.stop",
-                json!({"restore_id": id}),
-            ));
-            choices.push(action(
-                "abandon_reservation",
-                "checkpoint.restore.abandon",
-                json!({"restore_id": id, "confirm": null, "reason": null}),
-            ));
-        }
         tally(stats, &Mover::Parked { reason });
         let mut restore = item(
             OwnerInboxKind::UnknownCommand,
@@ -1363,13 +1352,19 @@ fn project_unknown_restores(
         );
         let workspace = eliot_core::display_path(&workspace);
         restore.detail = Some(match custody_error {
-            Some(code) => format!("{workspace} ({code})"),
-            None => workspace,
+            Some(code) => format!(
+                "{workspace}; Git common directory {} ({code})",
+                eliot_core::display_path(&common_dir)
+            ),
+            None => format!(
+                "{workspace}; Git common directory {}",
+                eliot_core::display_path(&common_dir)
+            ),
         });
         restore.instructions = Some(if armed {
-            "Stop the writer if its custody is proven. Abandoning only releases the reservation and can allow overlapping work while the writer is alive."
+            "Inspect the original checkout and its Git common directory. Release the reservation only after the original restore writer is proven closed and the worktree and index have been inspected."
         } else {
-            "Inspect the worktree and index before releasing the restore reservation."
+            "Inspect the original checkout and its Git common directory, including the worktree and index, before releasing the restore reservation."
         }.to_owned());
         items.push(restore);
     }
@@ -1895,47 +1890,21 @@ fn project_work_not_in_git(
                 .join(", ")
         });
         missing.instructions = Some(if let Some(checkpoint) = checkpoint.as_deref() {
-            restore_commands(
-                &eliot_core::display_path(&repo),
-                &eliot_core::display_path(&worktree),
-                &branch,
-                &agent,
-                generation,
-                checkpoint,
+            format!(
+                "Inspect the original checkout for {branch} at {} and resolve its Git common directory. The registered checkpoint ref {checkpoint} remains available for readback. Recover the recorded paths manually from retained history or a worktree backup. Recorded paths are {}.",
+                eliot_core::display_path(&repo),
+                paths.as_deref().unwrap_or("unavailable")
             )
         } else {
             format!(
-                "Recover the listed paths for {branch} from a worktree backup. Recorded paths are {}.",
+                "Inspect the original checkout for {branch} at {} and resolve its Git common directory. Recover the listed paths from retained history or a worktree backup. Recorded paths are {}.",
+                eliot_core::display_path(&repo),
                 paths.as_deref().unwrap_or("unavailable")
             )
         });
         items.push(missing);
     }
     Ok(())
-}
-
-/// The commands that bring a missing worktree and its saved files back.
-fn restore_commands(
-    repo: &str,
-    worktree: &str,
-    branch: &str,
-    agent: &str,
-    generation: i64,
-    checkpoint: &str,
-) -> String {
-    format!(
-        "git -C {} worktree prune\ngit -C {} worktree add {} {}\nswarm checkpoint restore --agent {agent} --generation {generation} --checkpoint-ref {} --workspace {}",
-        powershell_quote(repo),
-        powershell_quote(repo),
-        powershell_quote(worktree),
-        powershell_quote(branch),
-        powershell_quote(checkpoint),
-        powershell_quote(worktree),
-    )
-}
-
-fn powershell_quote(value: &str) -> String {
-    format!("'{}'", value.replace('\'', "''"))
 }
 
 fn project_holds(
