@@ -1026,6 +1026,60 @@ pub(super) fn task_source_runtime_on(
         })
 }
 
+fn wip_start_on(
+    conn: &Connection,
+    scope: &CommandScope,
+) -> Result<(CommandScope, Option<TaskWip>)> {
+    let (start, wip): (String, Option<String>) = db!(conn.query_row(
+        "SELECT scope_json,wip_json FROM task_runtime_intents
+         WHERE task_id=?1 AND gen=?2 AND attempt_id=?3 AND kind='start'
+         ORDER BY created_at DESC,rev DESC,op_id DESC LIMIT 1",
+        params![scope.task, scope.r#gen, scope.attempt_id],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    ));
+    Ok((
+        runtime::decode_runtime_json(&start)?,
+        wip.as_deref().map(decode_wip).transpose()?,
+    ))
+}
+
+fn decode_wip(raw: &str) -> Result<TaskWip> {
+    let wip: TaskWip = runtime::decode_runtime_json(raw)?;
+    if wip.parent == wip.commit
+        || !core::api::is_git_oid(&wip.parent)
+        || !core::api::is_git_oid(&wip.commit)
+        || wip.scan.tip != wip.commit
+        || !core::api::is_git_oid(&wip.scan.base)
+        || !core::api::is_git_oid(&wip.scan.tree)
+    {
+        return Err(Error::new(
+            ErrorCode::SourceIntegrity,
+            "Invalid Task WIP commit binding",
+        ));
+    }
+    Ok(wip)
+}
+
+fn stop_wip_json(
+    tx: &Transaction<'_>,
+    scope: &CommandScope,
+    proof: &TaskStopProof,
+    wip: Option<&TaskWip>,
+) -> Result<Option<String>> {
+    let expected = if matches!(proof, TaskStopProof::ProcessExited { .. }) {
+        wip_start_on(tx, scope)?.1
+    } else {
+        None
+    };
+    if expected.as_ref() != wip {
+        return Err(Error::new(
+            ErrorCode::SourceIntegrity,
+            "Task WIP differs from its scanned plan",
+        ));
+    }
+    wip.map(encode_json).transpose()
+}
+
 pub(super) fn require_task_source_scope_on(
     conn: &Connection,
     runtime: &CommandScope,
@@ -1335,7 +1389,11 @@ mod runtime {
                        WHERE p.task_id=i.task_id AND p.gen=i.gen AND p.attempt_id=i.attempt_id
                          AND p.op_id<>i.op_id
                          AND p.kind IN ('start','stop','readback','revision_changed')
-                         AND (p.state IN ('sending','unknown') OR (p.kind='stop' AND p.state='planned'))))
+                         AND (p.state IN ('sending','unknown') OR (p.kind='stop' AND p.state='planned')))),
+                    (SELECT s.wip_json FROM task_runtime_intents s
+                      WHERE s.task_id=i.task_id AND s.gen=i.gen AND s.attempt_id=i.attempt_id
+                        AND s.kind='stop' AND s.state='confirmed_absent'
+                      ORDER BY s.created_at DESC,s.op_id DESC LIMIT 1)
              FROM task_runtime_intents i
              JOIN tasks t ON t.id=i.task_id
              JOIN task_attempts a ON a.task_id=i.task_id AND a.gen=i.gen AND a.attempt_id=i.attempt_id
@@ -1379,6 +1437,7 @@ mod runtime {
                     row.get::<_, Option<i64>>(31)?,
                     row.get::<_, Option<String>>(32)?,
                     row.get::<_, bool>(33)?,
+                    row.get::<_, Option<String>>(34)?,
                 ))
             },
         )
@@ -1419,6 +1478,7 @@ mod runtime {
             running_revision_created_at,
             independence,
             retained_resume,
+            wip_json,
         )) = row
         else {
             return Ok(None);
@@ -1479,6 +1539,7 @@ mod runtime {
                         .as_deref()
                         .map(decode_runtime_json)
                         .transpose()?,
+                    wip: wip_json.as_deref().map(decode_wip).transpose()?,
                 })
             })
             .transpose()?;
@@ -2738,6 +2799,7 @@ mod runtime {
             &mut self,
             scope: &CommandScope,
             proof: &TaskStopProof,
+            wip: Option<&TaskWip>,
             now: i64,
         ) -> Result<Change<bool>> {
             scope.validate()?;
@@ -2845,9 +2907,9 @@ mod runtime {
             }
             let mut events = persist_task_execution_transition_tx(tx, &transition, None, now)?;
             tx.execute(
-                "UPDATE task_runtime_intents SET state='confirmed_absent',updated_at=?2
+                "UPDATE task_runtime_intents SET state='confirmed_absent',updated_at=?2,wip_json=?3
                  WHERE op_id=?1 AND kind='stop' AND state='sending'",
-                params![scope.op_id, now],
+                params![scope.op_id, now, stop_wip_json(tx, scope, proof, wip)?],
             ).map_err(sql_error)?;
             retire_unknown_task_starts(tx, scope, now)?;
             events.extend(settle_parked_executor_budget_tx(tx, &scope.task, now)?);
@@ -2871,6 +2933,72 @@ mod runtime {
             }
             Ok(Change { value: true, events })
         })
+        }
+
+        /// Select the original writer start after terminal source proof. Both
+        /// normal stop and recovery therefore reconcile the same Git plan.
+        pub fn task_wip_source(
+            &self,
+            scope: &CommandScope,
+            identity: &ProcessIdentity,
+        ) -> Result<(CommandScope, Option<TaskWip>)> {
+            self.ensure_task_control_durable()?;
+            let (start, wip) = wip_start_on(&self.connection, scope)?;
+            let source = load_task_runtime_intent_on(&self.connection, &start)?;
+            let operation = load_task_runtime_intent_on(&self.connection, scope)?;
+            if source
+                .as_ref()
+                .and_then(|intent| intent.process_identity.as_ref())
+                != Some(identity)
+                || start.execution_scope() != scope.execution_scope()
+                || !operation.is_some_and(|intent| match intent.intent_kind {
+                    TaskIntentKind::Start => start == *scope,
+                    TaskIntentKind::Stop => intent.dispatch_state == TaskDispatchState::Sending,
+                    _ => false,
+                })
+            {
+                return Err(Error::new(
+                    ErrorCode::ProcessCustodyUnproven,
+                    "Task WIP writer does not match its retained start",
+                ));
+            }
+            require_task_terminal_turn(&self.connection, scope, None, [])?;
+            Ok((start, wip))
+        }
+
+        /// Freeze the exact scanner-approved commit before referencing it in
+        /// Git. A retry can only publish this same object.
+        pub fn plan_task_wip(
+            &mut self,
+            start: &CommandScope,
+            identity: &ProcessIdentity,
+            wip: &TaskWip,
+        ) -> Result<()> {
+            self.ensure_task_control_durable()?;
+            let encoded = encode_runtime_json(wip)?;
+            decode_wip(&encoded)?;
+            self.task_write(|tx| {
+                let (latest, retained) = wip_start_on(tx, start)?;
+                let source = load_task_runtime_intent_on(tx, start)?;
+                if latest != *start
+                    || !source.is_some_and(|intent| {
+                        intent.process_identity.as_ref() == Some(identity)
+                            && intent.attempt.role == AttemptRole::Executor
+                            && intent.workspace.as_ref().is_some_and(|workspace| {
+                                workspace.ready && workspace.state == "ready"
+                                    && workspace.comparison_base() == Some(wip.scan.base.as_str())
+                            })
+                    })
+                    || retained.as_ref().is_some_and(|value| value != wip)
+                {
+                    return Err(Error::new(ErrorCode::Conflict, "Task WIP plan no longer owns this writer"));
+                }
+                db!(tx.execute(
+                    "UPDATE task_runtime_intents SET wip_json=?2 WHERE op_id=?1 AND wip_json IS NULL",
+                    params![start.op_id, encoded],
+                ));
+                Ok(())
+            })
         }
 
         /// Commit the exact stop before touching custody. A repeated operation
@@ -3075,6 +3203,7 @@ mod runtime {
             &mut self,
             start: &CommandScope,
             proof: Option<TaskStopProof>,
+            wip: Option<&TaskWip>,
             resume_op_id: &str,
             stop_op_id: &str,
             now: i64,
@@ -3202,9 +3331,9 @@ mod runtime {
                 params![start.task, start.r#gen, start.attempt_id, encode_runtime_json(&proof)?, now, retry],
             ).map_err(sql_error)?;
             tx.execute(
-                "UPDATE task_runtime_intents SET state='confirmed_absent',updated_at=?2
+                "UPDATE task_runtime_intents SET state='confirmed_absent',updated_at=?2,wip_json=?3
                  WHERE op_id=?1 AND kind='stop' AND state IN ('planned','sending','unknown')",
-                params![stop_scope.op_id, now],
+                params![stop_scope.op_id, now, stop_wip_json(tx, &stop_scope, &proof, wip)?],
             ).map_err(sql_error)?;
             settle_task_readback_on(tx, start, now)?;
             retire_unknown_task_starts(tx, start, now)?;
@@ -4437,6 +4566,8 @@ pub struct TaskWorkspaceCustody {
     pub workspace_process: Option<ProcessIdentity>,
     pub task_definition: Option<TaskDefinition>,
     pub stop_proof: Option<TaskStopProof>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wip: Option<TaskWip>,
 }
 
 impl TaskWorkspaceCustody {
@@ -4450,6 +4581,16 @@ impl TaskWorkspaceCustody {
                     .map(|input| input.base_oid.as_str())
             })
     }
+}
+
+/// Exact Git snapshot of a stopped Task writer. The start intent retains
+/// the scanned plan and the settled stop copies it into its receipt.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TaskWip {
+    pub parent: String,
+    pub commit: String,
+    pub scan: core::api::SecretScanKey,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

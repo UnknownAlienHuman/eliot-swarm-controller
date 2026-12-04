@@ -37,6 +37,15 @@ src = "checked"
 edits = [{ stage = 7, what = "Run each destructive effect only after Gate admission and read back the original sender, checkout and refs.", refs = ["crates/eliot-daemon/src/workspaces/task/cleanup.rs:42", "crates/eliot-daemon/src/workspaces/task/cleanup.rs:428"] }]
 
 [[entry]]
+path = "crates/eliot-daemon/src/workspaces/task/wip.rs"
+fate = "keep"
+stage = 6
+target = "daemon.md"
+take = "Capture stopped Task Workspace changes through a private Git index, preserve exact Task and generation trailers, and scan the exact commit before attaching its OID to retained Workspace custody."
+why = "Task WIP capture belongs to the existing Workspace Git owner and uses its exact stop and Workspace identity."
+src = "checked"
+
+[[entry]]
 path = "crates/eliot-daemon/src/router/task_publication.rs"
 fate = "keep"
 stage = 4

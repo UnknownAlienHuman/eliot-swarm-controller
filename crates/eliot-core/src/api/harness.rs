@@ -896,6 +896,8 @@ pub struct HarnessUiCapabilities {
     pub catalogue_provider: CatalogueProvider<String>,
     pub native_login: bool,
     pub signed_in_probe: bool,
+    #[serde(default, skip_serializing_if = "crate::is_false")]
+    pub native_discovery: bool,
 }
 
 impl HarnessUiCapabilities {

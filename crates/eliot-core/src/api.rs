@@ -126,14 +126,15 @@ pub use coordination::{
     MAX_CLAIM_NOTE_BYTES, MAX_CLAIM_TTL_SECS, MAX_CLAIMS_PER_AGENT, MAX_MAIL_ACK_IDS,
     MAX_MAIL_INBOX_ROWS, MAX_MAIL_RECIPIENTS, MAX_MAIL_TEXT_BYTES, MAX_MAIL_THREAD_BYTES,
     MAX_VAR_KEY_BYTES, MAX_VAR_LIST_ROWS, MAX_VAR_NOTE_BYTES, MAX_VAR_SCOPE_BYTES,
-    MAX_VAR_VALUE_BYTES, MAX_WHO_PATHS, MAX_WHO_WORKERS, MailAckRequest, MailAckResponse,
-    MailDefinitionArgs, MailDeliveredEvent, MailDelivery, MailDeliverySummary, MailInboxRequest,
-    MailInboxResponse, MailLimits, MailMode, MailReadRequest, MailSendRequest, MailSendResponse,
-    SWARM_MAIL_SENDER, VarDefinitionArgs, VarGetRequest, VarGetResponse, VarListCursor,
-    VarListEntry, VarListRequest, VarListResponse, VarScope, VarSetRequest, VarSetResponse,
-    WhoRequest, WhoResponse, WhoSharedWorkspace, WhoWorker, advisory_claim_matches,
-    claim_glob_matches, claim_glob_matches_normalized, claim_globs_overlap,
-    claim_globs_overlap_normalized, normalize_claim_glob, parse_var_scope,
+    MAX_VAR_VALUE_BYTES, MAX_WHO_PATHS, MAX_WHO_TASKS, MAX_WHO_WORKERS, MailAckRequest,
+    MailAckResponse, MailDefinitionArgs, MailDeliveredEvent, MailDelivery, MailDeliverySummary,
+    MailInboxRequest, MailInboxResponse, MailLimits, MailMode, MailReadRequest, MailSendRequest,
+    MailSendResponse, SWARM_MAIL_SENDER, VarDefinitionArgs, VarGetRequest, VarGetResponse,
+    VarListCursor, VarListEntry, VarListRequest, VarListResponse, VarScope, VarSetRequest,
+    VarSetResponse, WhoRequest, WhoResponse, WhoSharedWorkspace, WhoTaskCommit,
+    WhoTaskCommitEvidence, WhoWorker, advisory_claim_matches, claim_glob_matches,
+    claim_glob_matches_normalized, claim_globs_overlap, claim_globs_overlap_normalized,
+    normalize_claim_glob, parse_var_scope,
 };
 pub use digests::{
     DIGEST_THREAD_PREFIX, SwarmDigestRequest, SwarmDigestResponse, digest_mode_completed,
@@ -217,7 +218,7 @@ pub use mutations::{
     MAX_UPDATE_DRAIN_SECS, ShutdownMode,
 };
 pub use native_pages::{
-    DiscoverCoverage, DiscoverPage, DiscoverSubject, MAX_DISCOVER_PAGE_BYTES,
+    DiscoverCoverage, DiscoverCustody, DiscoverPage, DiscoverSubject, MAX_DISCOVER_PAGE_BYTES,
     MAX_DISCOVER_PAGE_ENTRIES, MAX_OBSERVATION_CURSOR_BYTES, MAX_OBSERVATION_PAGE_BYTES,
     MAX_OBSERVATION_PAGE_ENTRIES, ObservationPage, ObservationQuery,
 };

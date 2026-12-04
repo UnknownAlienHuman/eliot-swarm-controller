@@ -571,14 +571,21 @@ impl JobMembership {
     }
 
     pub(crate) fn contains(&self, peer: &LocalPeer) -> Result<bool> {
+        let runtime = matches!(self.0, JobQuery::Runtime(_));
         self.0.query(|job| {
-            let job = job.ok_or_else(|| {
-                Error::new(
+            let Some(job) = job else {
+                // A Runtime's named kill-on-close Job that no longer exists has
+                // no members: the daemon never holds it open. A closed owned
+                // query handle stays unknown.
+                if runtime {
+                    return Ok(false);
+                }
+                return Err(Error::new(
                     ErrorCode::ProcessCustodyUnknown,
                     "owned Job query handle is closed",
                 )
-                .with_where("owner.peer.job_closed")
-            })?;
+                .with_where("owner.peer.job_closed"));
+            };
             let Some(process) = &peer.process else {
                 let (pids, complete) = job_members(job)?;
                 if pids.contains(&peer.pid) {

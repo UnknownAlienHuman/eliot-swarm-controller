@@ -52,7 +52,7 @@ mod settings;
 pub use settings::SettingsRouteUpdate;
 mod status_views;
 
-pub use attribution::WhoWorkerRow;
+pub use attribution::{WhoTaskAttributionRow, WhoTaskCommitCandidate, WhoWorkerRow};
 pub use capacity::{
     CapacityIdentity, OwnedExitProof, RecordedProcess, RestartResumeCandidate, RetainedGeneration,
 };
@@ -409,8 +409,8 @@ pub use task_attempts::{
     TaskAnalysisAdmission, TaskAnalysisRoute, TaskClaimBlockerTransition, TaskClaimCandidate,
     TaskClaimInput, TaskClaimOutcome, TaskCorrectionReadback, TaskDetectorSteer, TaskDispatchState,
     TaskInfraProbe, TaskIntegrationRework, TaskIntentKind, TaskIntentWork, TaskRuntimeIntent,
-    TaskStopProof, TaskTerminalReadback, TaskTurnAdmission, TaskTurnCapture, TaskWorkspaceCustody,
-    TaskWorkspaceCustodyRow, TaskWorkspaceHandoff,
+    TaskStopProof, TaskTerminalReadback, TaskTurnAdmission, TaskTurnCapture, TaskWip,
+    TaskWorkspaceCustody, TaskWorkspaceCustodyRow, TaskWorkspaceHandoff,
 };
 pub use task_integration::{
     IntegrationOutcome, IntegrationPhase, IntegrationRebuildInput, TaskCleanupEffect,
