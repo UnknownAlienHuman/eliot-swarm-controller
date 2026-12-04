@@ -15,8 +15,7 @@ use crate::{
             NativeClientCapabilities, NativeClientInfo, NativeInitializeParams,
             NativeItemCompletedNotification, NativeModelEffortVariants, NativeModelListParams,
             NativeModelListResult, NativeSession, NativeSessionCompactParams,
-            NativeSessionCompactResult, NativeSessionConfig, NativeSessionMcpStdioServer,
-            NativeSessionReadParams, NativeSessionReadResult,
+            NativeSessionCompactResult, NativeSessionReadParams, NativeSessionReadResult,
             NativeSessionReasoningEffortChangedNotification, NativeSessionResumeParams,
             NativeSessionResumeResult, NativeSessionSetModelParams, NativeSessionSetModelResult,
             NativeSessionStartParams, NativeSessionStartResult, NativeSettingsReadResult,
@@ -196,7 +195,6 @@ struct RuntimeSource {
 struct TaskStartup {
     params: TaskAttemptStartParams,
     source: RuntimeSource,
-    mcp: NativeSessionConfig,
 }
 
 /// One start already settled failed: the daemon retires this plugin
@@ -641,38 +639,6 @@ impl MusePlugin {
             ));
         }
         let task_scope = &params.scope;
-        let command = std::env::current_exe()
-            .map_err(|_| {
-                Error::new(
-                    ErrorCode::PlatformIo,
-                    "Muse Task could not locate the Swarm executable",
-                )
-            })?
-            .to_string_lossy()
-            .into_owned();
-        let mut args = eliot_plugin::native_cli::worker_swarm_mcp_args(&params.task_data_root);
-        args[3] = "--require-attempt".to_owned();
-        let env = [
-            ("ELIOT_TASK_CREDENTIAL", params.task_credential.as_str()),
-            ("ELIOT_TASK_DATA_SCOPE", params.task_data_scope.as_str()),
-            ("ELIOT_TASK_ID", task_scope.task.as_str()),
-            ("ELIOT_TASK_ATTEMPT_ID", task_scope.attempt_id.as_str()),
-            ("ELIOT_TASK_OP_ID", task_scope.op_id.as_str()),
-        ]
-        .map(|(key, value)| (key.to_owned(), value.to_owned()));
-        let mcp = NativeSessionConfig {
-            mcp_servers: Some(BTreeMap::from([(
-                "eliot-swarm".to_owned(),
-                NativeSessionMcpStdioServer {
-                    transport: "stdio".to_owned(),
-                    command,
-                    args: Some(Vec::from(args)),
-                    env: Some(BTreeMap::from(env)),
-                    framing: Some("lineDelimitedJson".to_owned()),
-                    mode: Some("required".to_owned()),
-                },
-            )])),
-        };
         let mut start =
             AgentStartParams::new(&task_scope.task, task_scope.r#gen, &task_scope.op_id);
         start.profile = Some(params.profile.clone());
@@ -686,16 +652,7 @@ impl MusePlugin {
         self.original_start = Some(digest);
         let peer = peer.clone().following(source.daemon.clone());
         let result = self
-            .start_session(
-                start,
-                &peer,
-                None,
-                Some(TaskStartup {
-                    params,
-                    source,
-                    mcp,
-                }),
-            )
+            .start_session(start, &peer, None, Some(TaskStartup { params, source }))
             .await?;
         if result["state"] != "ready" {
             let reason = result["reason"]
@@ -895,7 +852,7 @@ impl MusePlugin {
             requested_approval,
             requested_permissions,
             workspace,
-            launch,
+            mut launch,
             mut secrets,
             model_hold_settings_path,
         } = match start::prepare_profile(&params, initialized, task.is_some()) {
@@ -905,6 +862,23 @@ impl MusePlugin {
             }
         };
         let skill_pointer = if let Some(task) = &task {
+            // Inherit Muse's native MCP roster. The worker uses Swarm's CLI
+            // with its explicit Attempt identity and issuing data directory.
+            let attempt_environment = [
+                ("ELIOT_HOME", task.params.task_data_root.as_str()),
+                (
+                    "ELIOT_TASK_CREDENTIAL",
+                    task.params.task_credential.as_str(),
+                ),
+                (
+                    "ELIOT_TASK_DATA_SCOPE",
+                    task.params.task_data_scope.as_str(),
+                ),
+                ("ELIOT_SHELL_IDENTITY_DISABLED", "1"),
+            ];
+            launch
+                .environment
+                .extend(attempt_environment.map(|(key, value)| (key.into(), value.into())));
             secrets.push(task.params.task_credential.clone());
             resume_subject = task.params.native_session.as_ref().map(|session| {
                 eliot_plugin::session::ResumeSubject {
@@ -943,31 +917,12 @@ impl MusePlugin {
         {
             return self.fail_start_preparation(&params, "register", error, native_pid);
         }
-        let mut host =
-            match catalogue::CatalogueHost::from_started_native(native, true, task.is_some()).await
-            {
-                Ok(host) => host,
-                Err(error) => {
-                    return self.fail_start_preparation(&params, "catalogue", error, native_pid);
-                }
-            };
-        if task.is_some()
-            && !host
-                .identity
-                .granted_capabilities
-                .iter()
-                .any(|cap| cap == "sessionMcp")
-        {
-            return self.fail_start_preparation(
-                &params,
-                "catalogue",
-                Error::new(
-                    ErrorCode::Unsupported,
-                    "Muse Task requires per-session MSP MCP configuration",
-                ),
-                native_pid,
-            );
-        }
+        let mut host = match catalogue::CatalogueHost::from_started_native(native, true).await {
+            Ok(host) => host,
+            Err(error) => {
+                return self.fail_start_preparation(&params, "catalogue", error, native_pid);
+            }
+        };
         let mut refresh_pid = None;
         if task.is_none()
             && requested_model.is_none()
@@ -1104,7 +1059,6 @@ impl MusePlugin {
                 session_id: subject.native_ref.clone(),
                 model_id: requested_model.clone(),
                 exclude_items: Some(true),
-                config: task.as_ref().map(|task| task.mcp.clone()),
             };
             let encoded = serde_json::to_value(native_params).map_err(|_| {
                 Error::new(
@@ -1130,7 +1084,6 @@ impl MusePlugin {
                 session_id: fresh_native_ref.clone(),
                 workspace_root: Some(workspace.to_string_lossy().into_owned()),
                 approval_mode: requested_approval.clone(),
-                config: task.as_ref().map(|task| task.mcp.clone()),
             };
             let encoded = serde_json::to_value(native_params).map_err(|_| {
                 Error::new(
@@ -1176,15 +1129,7 @@ impl MusePlugin {
                 } else {
                     StartPoint::TransportLost
                 };
-                let message = if error.failure_where.as_deref()
-                    == Some("plugin.muse.native.response.session_mcp_base_unavailable")
-                {
-                    format!(
-                        "Muse {session_method}: session MCP base configuration is unavailable (-32603). Check the profile's native Muse MCP settings. The write outcome remains uncertain."
-                    )
-                } else {
-                    format!("Muse {session_method}: {}", error.message)
-                };
+                let message = format!("Muse {session_method}: {}", error.message);
                 return self.fail_session_start(
                     &params,
                     session,

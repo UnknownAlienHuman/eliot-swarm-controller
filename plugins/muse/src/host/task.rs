@@ -284,6 +284,17 @@ impl MusePlugin {
                 session.events.clone(),
             )
         };
+        let cli = std::env::current_exe().map_err(|_| {
+            Error::new(
+                ErrorCode::PlatformIo,
+                "Muse Task could not locate the scoped Swarm CLI",
+            )
+        })?;
+        let text = format!(
+            "{}\n\nUse the Attempt-scoped Swarm CLI at `{}` for Task operations such as `task done`, `task note`, and `task blocked`.",
+            request.text,
+            eliot_core::display_path(&cli.to_string_lossy())
+        );
         events.set_task_turn_budget(request.budget_ms)?;
         self.task.as_mut().expect("Task was checked").initial = Some(InitialTurn {
             operation_id: request.scope.op_id.clone(),
@@ -296,7 +307,7 @@ impl MusePlugin {
             command_id: request.scope.op_id.clone(),
             verb: AgentCommandVerb::Send,
             owner_control: false,
-            args: json!({"text": request.text}),
+            args: json!({"text": text}),
             turn_id: None,
             request_id: None,
             context: Vec::new(),
