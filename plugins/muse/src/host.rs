@@ -1176,7 +1176,15 @@ impl MusePlugin {
                 } else {
                     StartPoint::TransportLost
                 };
-                let message = format!("Muse {session_method}: {}", error.message);
+                let message = if error.failure_where.as_deref()
+                    == Some("plugin.muse.native.response.session_mcp_base_unavailable")
+                {
+                    format!(
+                        "Muse {session_method}: session MCP base configuration is unavailable (-32603). Check the profile's native Muse MCP settings. The write outcome remains uncertain."
+                    )
+                } else {
+                    format!("Muse {session_method}: {}", error.message)
+                };
                 return self.fail_session_start(
                     &params,
                     session,
@@ -3561,9 +3569,7 @@ async fn verify_task_resume_preflight(client: &NativeClient, session_id: &str) -
     if session.turn_count != Some(0) {
         let page = read_backward_page(client, session_id, None).await?;
         if !latest_native_turn_status_in_events(&page.events, session_id)?.is_some_and(
-            |(_, status)| {
-                matches!(status.as_str(), "completed" | "failed" | "cancelled")
-            },
+            |(_, status)| matches!(status.as_str(), "completed" | "failed" | "cancelled"),
         ) {
             return Err(Error::new(
                 ErrorCode::NativeReadback,
