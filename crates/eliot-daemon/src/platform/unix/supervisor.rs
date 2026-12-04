@@ -78,8 +78,14 @@ enum UpdateAction {
     Accept {
         attempt: String,
     },
+    VerifyRollback {
+        attempt: String,
+        previous_sha256: String,
+    },
     Rollback {
         attempt: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        previous_sha256: Option<String>,
     },
 }
 
@@ -319,10 +325,19 @@ pub async fn run(root: PathBuf, mcp_url: String) -> Result<()> {
                                 restart_budget = DaemonRestartBudget::default();
                                 Ok(daemon_pid)
                             }
-                            UpdateAction::Rollback { attempt } if daemon.is_none() && handoff.as_ref().is_some_and(|plan|
+                            UpdateAction::VerifyRollback { attempt, previous_sha256 }
+                                if daemon.is_none() && handoff.as_ref().is_some_and(|plan|
+                                    plan.update.attempt == attempt && plan.phase == UpdatePhase::Held) =>
+                            {
+                                verify_rollback_executable(&executable, &previous_sha256).map(|()| None)
+                            }
+                            UpdateAction::Rollback { attempt, previous_sha256 } if daemon.is_none() && handoff.as_ref().is_some_and(|plan|
                                 plan.update.attempt == attempt && plan.phase == UpdatePhase::Held) =>
                             {
-                                match spawn_daemon(&executable, &cwd, &root, &mcp_url, self_birth, None) {
+                                let verified = previous_sha256.as_deref().map_or(Ok(()), |hash| {
+                                    verify_rollback_executable(&executable, hash)
+                                });
+                                match verified.and_then(|()| spawn_daemon(&executable, &cwd, &root, &mcp_url, self_birth, None)) {
                                     Ok(child) => {
                                         let pid = child.id();
                                         daemon = Some(child);
@@ -524,16 +539,53 @@ pub async fn accept_container_update(root: &Path, attempt: &str) -> Result<()> {
     Ok(())
 }
 
+/// Attest the retained executable while the updater holds the offline Store lock.
+pub async fn verify_container_rollback_release(
+    root: &Path,
+    attempt: &str,
+    previous_sha256: &str,
+) -> Result<()> {
+    match send_owner_request(
+        root,
+        UpdateAction::VerifyRollback {
+            attempt: attempt.to_owned(),
+            previous_sha256: previous_sha256.to_owned(),
+        },
+    )
+    .await?
+    {
+        None => Ok(()),
+        Some(_) => Err(update_unconfirmed()),
+    }
+}
+
 /// Restart the previous executable after the updater releases the restored Store.
-pub async fn rollback_container_update(root: &Path, attempt: &str) -> Result<u32> {
+pub async fn rollback_container_update(
+    root: &Path,
+    attempt: &str,
+    previous_sha256: Option<&str>,
+) -> Result<u32> {
     send_owner_request(
         root,
         UpdateAction::Rollback {
             attempt: attempt.to_owned(),
+            previous_sha256: previous_sha256.map(str::to_owned),
         },
     )
     .await?
     .ok_or_else(update_unconfirmed)
+}
+
+fn verify_rollback_executable(executable: &Path, expected_sha256: &str) -> Result<()> {
+    if !eliot_core::is_lowercase_hex(expected_sha256, 64)
+        || crate::platform::binary_sha256(executable)? != expected_sha256
+    {
+        return Err(Error::new(
+            ErrorCode::Conflict,
+            "The retained container executable differs from the verified rollback release",
+        ));
+    }
+    Ok(())
 }
 
 async fn send_owner_request(root: &Path, action: UpdateAction) -> Result<Option<u32>> {

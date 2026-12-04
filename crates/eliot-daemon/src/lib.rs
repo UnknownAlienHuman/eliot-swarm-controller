@@ -57,6 +57,7 @@ pub use platform::unix::{
     supervisor::{
         ContainerUpdate, accept_container_update, rollback_container_update,
         run as run_container_supervisor, stage_container_update, supervised_update_pid,
+        verify_container_rollback_release,
     },
 };
 #[cfg(windows)]

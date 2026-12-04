@@ -23,6 +23,7 @@ pub(crate) use retention::sweep_runtime_retention;
 const CONTROL_LOG: &str = "control.log";
 const CONTROL_HEAD: &str = "control.head";
 const STORE_REPLACEMENT: &str = "store-replacement";
+pub const STORE_REPLACEMENT_PROTOCOL: u8 = 1;
 const RUNTIME_RESTORE: &str = "runtime-restore";
 const BACKUP_MANIFEST_VERSION: u8 = 2;
 const MAX_BACKUP_MANIFEST_BYTES: u64 = 64 * 1024 * 1024;
@@ -339,6 +340,17 @@ pub fn update_backup_path(root: &Path, id: &str) -> Result<PathBuf> {
 
 pub fn copy_store_for_update_check(root: &Path, id: &str) -> Result<PathBuf> {
     copy_store_to_private_root(root, root, id)
+}
+
+pub fn copy_rollback_store_for_update_check(
+    root: &Path,
+    backup_id: &str,
+    check_id: &str,
+) -> Result<PathBuf> {
+    let data = DataDir::open_existing(root)?;
+    let point = RuntimeRestorePoint::open(data.path(), backup_id.to_owned())?;
+    copy_database(data.path(), check_id, &point.store)?;
+    update_backup_path(data.path(), check_id)
 }
 
 pub(crate) fn copy_store_to_private_root(
@@ -1198,10 +1210,16 @@ pub fn restore_update_backup(
     id: &str,
     previous: &DaemonInfo,
     previous_release_sha256: &str,
+    previous_replacement_protocol: u8,
     lock: &DaemonLock,
 ) -> Result<()> {
     let data = DataDir::open_existing(root)?;
     data.check_lock(lock)?;
+    if previous_replacement_protocol != STORE_REPLACEMENT_PROTOCOL {
+        return Err(restore_gap(
+            "previous release has not confirmed it can resume this Store replacement",
+        ));
+    }
     require_unpublished_candidate(root, previous)?;
     if !eliot_core::is_lowercase_hex(previous_release_sha256, 64) {
         return Err(restore_gap("previous release identity cannot be verified"));
