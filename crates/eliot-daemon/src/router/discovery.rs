@@ -230,6 +230,7 @@ impl Router {
             "var.get" => &["swarm var get"],
             "var.list" => &["swarm var list"],
             "swarm.wait" => &["swarm wait"],
+            "agent.wake" => &["swarm wake"],
             "swarm.digest" => &["swarm digest"],
             "swarm.reparent" => &["swarm reparent"],
             "swarm.handoff" => &["swarm handoff"],
