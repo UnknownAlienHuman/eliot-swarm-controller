@@ -239,10 +239,11 @@ async fn run_provider_maintenance(
     let mut provider_probe_tasks = tokio::task::JoinSet::new();
     let mut handoff_ticker = tokio::time::interval(AUTOMATIC_HANDOFF_INTERVAL);
     handoff_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut lost_after_id = 0;
     loop {
         tokio::select! {
             _ = handoff_ticker.tick() => {
-                if let Err(error) = router.run_automatic_handoffs().await {
+                if let Err(error) = router.run_automatic_handoffs(&mut lost_after_id).await {
                     logging::record(&policy, "daemon.automatic_handoffs_failed", &[], Some(&error));
                 }
                 continue;

@@ -16,19 +16,28 @@ pub enum CapacityIdentity {
 const MIGRATION_BATCH_SIZE: i64 = 128;
 const RETAINED_PAGE_SIZE: i64 = 128;
 
+// Both startup Resume and handoff must see these retained process losses.
+macro_rules! restart_loss_reasons {
+    () => {
+        "'daemon_restart', 'root_exited', 'stream_eof_without_session_terminal',
+         'stream_task_failed', 'plugin_owner_closed_without_session_terminal',
+         'daemon_force_exit_without_session_terminal'"
+    };
+}
+pub(super) use restart_loss_reasons;
+
 // Bind eligibility and the continuation to the same loss or clean exit.
 // Recovery of a terminal source gap can clear active_turn before the loss is
 // recorded. In that case use the exact unknown turn bound to that gap.
-const RESTART_RESUME_EVENT: &str = r#"
+const RESTART_RESUME_EVENT: &str = concat!(
+    r#"
     JOIN events restart ON restart.seq = (
         SELECT e.seq FROM events e
         WHERE e.agent = a.id AND e.generation = a.generation
           AND ((e.kind = 'agent.lost'
-                AND json_extract(e.data, '$.reason') IN (
-                    'daemon_restart', 'root_exited', 'stream_eof_without_session_terminal',
-                    'stream_task_failed', 'plugin_owner_closed_without_session_terminal',
-                    'daemon_force_exit_without_session_terminal'
-                ))
+                AND json_extract(e.data, '$.reason') IN ("#,
+    restart_loss_reasons!(),
+    r#"))
             OR (e.kind = 'agent.stopped'
                 AND json_extract(e.data, '$.reason') = 'owned_exit_before_restart'))
         ORDER BY e.seq DESC LIMIT 1
@@ -54,7 +63,8 @@ const RESTART_RESUME_EVENT: &str = r#"
                                  WHERE latest.agent = a.id AND latest.generation = a.generation)
         ORDER BY unknown.seq DESC LIMIT 1
     )
-"#;
+"#
+);
 
 const RESTART_INTERRUPTED_WORK: &str = "restart.kind = 'agent.lost'
     AND (json_type(restart.data, '$.turn_id') IS 'text'

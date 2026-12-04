@@ -866,6 +866,7 @@ impl Store {
         now: i64,
         limit: usize,
         include_ordinary: bool,
+        lost_after_id: &mut i64,
     ) -> Result<Vec<AutomaticHandoff>> {
         self.ensure_committed_reads()?;
         let mut candidates = Vec::new();
@@ -1035,18 +1036,18 @@ impl Store {
             .map_err(sql_error!())?;
         let mut lost = self
             .connection
-            .prepare_cached(
+            .prepare_cached(concat!(
                 "SELECT id FROM agents
-                 WHERE state IN ('lost','failed') AND chat = 0 AND observe_only = 0
+                 WHERE id > ?5 AND state IN ('lost','failed') AND chat = 0 AND observe_only = 0
                    AND archived = 0 AND project <> '' AND (
                        updated_at BETWEEN ?1 AND ?2
                        OR EXISTS (
                            SELECT 1 FROM events loss INDEXED BY events_agent_lost
                            WHERE loss.agent = agents.id AND loss.generation = agents.generation
                              AND loss.kind = 'agent.lost' AND loss.seq <= ?4
-                             AND json_extract(loss.data, '$.reason') IN (
-                                 'daemon_restart', 'daemon_force_exit_without_session_terminal'
-                             )
+                             AND json_extract(loss.data, '$.reason') IN (",
+                capacity::restart_loss_reasons!(),
+                ")
                        )
                        OR EXISTS (
                            SELECT 1 FROM events blocked INDEXED BY events_diagnose_resume_blocked
@@ -1073,8 +1074,8 @@ impl Store {
                                    AND json_extract(e.data, '$.command_id') = c.id)
                        )
                    )
-                 ORDER BY updated_at DESC LIMIT ?3",
-            )
+                 ORDER BY id LIMIT ?3",
+            ))
             .map_err(sql_error!())?;
         let lost = lost
             .query_map(
@@ -1082,7 +1083,8 @@ impl Store {
                     losses_since,
                     now - LOSS_GRACE_MS,
                     LOST_SCAN_LIMIT,
-                    self.startup_recovery.map(|startup| startup.through)
+                    self.startup_recovery.map(|startup| startup.through),
+                    *lost_after_id,
                 ],
                 |row| {
                     Ok((
@@ -1096,9 +1098,15 @@ impl Store {
             .map_err(sql_error!())?
             .collect::<rusqlite::Result<Vec<_>>>()
             .map_err(sql_error!())?;
+        let last_lost_id = lost.last().map(|row| row.0);
+        let last_page = lost.len() < LOST_SCAN_LIMIT as usize;
+        let mut inspected_lost_id = None;
         for (id, kind, held_since, reason) in broken.into_iter().chain(held).chain(lost) {
             if candidates.len() == limit {
                 break;
+            }
+            if reason == HandoffReason::SessionLost {
+                inspected_lost_id = Some(id);
             }
             if withheld_agents.contains(&id) {
                 continue;
@@ -1164,6 +1172,13 @@ impl Store {
                     withheld_event_seq: None,
                 });
             }
+        }
+        // Advance past every inspected loss, even if it failed eligibility or
+        // retry checks. Keep the rest of a partially consumed page for next tick.
+        if last_page && inspected_lost_id == last_lost_id {
+            *lost_after_id = 0;
+        } else if let Some(id) = inspected_lost_id {
+            *lost_after_id = id;
         }
         Ok(candidates)
     }
