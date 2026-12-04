@@ -329,6 +329,8 @@ pub(crate) struct State {
     agent: String,
     generation: i64,
     policy: SecretPolicy,
+    runtime_quota: Option<crate::install::RuntimeQuotaReader>,
+    quota_model: Option<String>,
     pub conversation: String,
     workspace: String,
     pending: Option<Pending>,
@@ -409,6 +411,35 @@ pub(crate) struct State {
 }
 
 impl State {
+    pub fn bind_runtime_quota(&mut self, launch: &eliot_plugin::native_transport::NativeLaunch) {
+        self.runtime_quota = crate::install::RuntimeQuotaReader::for_launch(launch);
+    }
+
+    pub fn observe_quota_model(&mut self, model: &str) {
+        self.quota_model = (!model.is_empty()).then(|| model.to_owned());
+    }
+
+    async fn attach_quota_evidence(&self, data: &mut Value, hint: Value) {
+        data["provider_hint"] = hint;
+        // Prose identifies which failures to verify. Only a structured,
+        // exhausted window for this session's effective model creates a Hold.
+        if let Some(reader) = self.runtime_quota.as_ref()
+            && let Some(model) = self.quota_model.as_deref()
+            && !self.policy.contains_text(model)
+            && let Some(restriction) = reader.confirm_exhaustion(model).await
+            && eliot_plugin::session::attach_provider_restriction(data, restriction, &self.policy)
+        {
+            data["provider_quota_model"] = json!(model);
+            eliot_plugin::session::attach_failure_origin(
+                data,
+                "antigravity",
+                eliot_core::FailureOrigin::Provider,
+                "agy usage --json confirmed an exhausted quota window for the native model",
+                &self.policy,
+            );
+        }
+    }
+
     pub fn live_turn_for_command(&self, command_id: &str) -> Option<&str> {
         self.pending
             .as_ref()
@@ -450,6 +481,8 @@ impl State {
             agent,
             generation,
             policy,
+            runtime_quota: None,
+            quota_model: None,
             conversation,
             workspace,
             pending: None,
@@ -1078,7 +1111,7 @@ impl State {
             data["native_error"] = error;
         }
         if let Some(hint) = provider_hint {
-            data["provider_hint"] = hint;
+            self.attach_quota_evidence(&mut data, hint).await;
         } else if status == "failed" {
             eliot_plugin::session::attach_failure_origin(
                 &mut data,
@@ -2866,7 +2899,7 @@ impl State {
         }
         if let Some(hint) = provider_hint {
             data["native_error"] = quota_warning_error();
-            data["provider_hint"] = hint;
+            self.attach_quota_evidence(&mut data, hint).await;
         } else if failed {
             eliot_plugin::session::attach_failure_origin(
                 &mut data,

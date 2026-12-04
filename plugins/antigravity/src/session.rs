@@ -298,7 +298,7 @@ impl Session {
         let client = native.client();
         let frames = native.take_frames()?;
         let stream = native.stream_state();
-        let state = Arc::new(Mutex::new(events::State::new(
+        let mut state = events::State::new(
             peer.clone(),
             credential.into(),
             params.agent_id.clone(),
@@ -306,7 +306,9 @@ impl Session {
             plan.policy.clone(),
             String::new(),
             plan.launch.cwd.to_string_lossy().into_owned(),
-        )));
+        );
+        state.bind_runtime_quota(&plan.launch);
+        let state = Arc::new(Mutex::new(state));
         // Tracked selectors start at the effective start target (frozen
         // profile or inherited overlay); the advertised sets fill in once
         // the session opens and refresh on every resume.
@@ -674,6 +676,7 @@ impl Session {
         }
         {
             let mut state = self.state.lock().await;
+            state.observe_quota_model(&self.current_base);
             state.ready(&self.scope, effective.clone()).await?;
         }
         self.ready = true;
@@ -1121,6 +1124,10 @@ impl Session {
         } else {
             current_option_value(&model_options, "thought_level")
         };
+        self.state
+            .lock()
+            .await
+            .observe_quota_model(&self.current_base);
         let effective_model = if target.level.is_some() {
             target.effective_model
         } else {

@@ -11,15 +11,15 @@ use eliot_plugin::install::{
     InstallDiscovery, InstallIdentity, InstallStrategy, cli_identity_matches, find_on_path,
     is_script_wrapper, linux_file_revision, local_roots,
 };
-use eliot_plugin::quota;
+use eliot_plugin::{native_transport::NativeLaunch, quota};
 use serde_json::{Value, json};
 use std::{
-    ffi::OsStr,
+    ffi::{OsStr, OsString},
     future::Future,
     path::{Path, PathBuf},
     pin::Pin,
     process::Stdio,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -70,14 +70,110 @@ const ACP_PROBE_ENVIRONMENT: &[&str] = &[
 
 const QUOTA_OUTPUT_LIMIT: usize = 64 * 1024;
 const QUOTA_READ_TIMEOUT: Duration = Duration::from_secs(12);
-const QUOTA_GROUPS: &[(&str, &[&str])] = &[("gemini", &["gemini"]), ("claude", &["claude"])];
+const QUOTA_GROUPS: &[(&str, &[&str])] = &[("gemini", &["gemini"]), ("claude", &["claude", "gpt"])];
+const QUOTA_CONFIRMATION_CODE: &str = "agy_usage_quota_exhausted";
+
+/// The native executable and platform environment of the accepted Runtime.
+/// Callback credentials and arbitrary profile environment stay out of the
+/// account metadata process.
+pub(crate) struct RuntimeQuotaReader {
+    program: OsString,
+    environment: Vec<(OsString, OsString)>,
+}
+
+impl RuntimeQuotaReader {
+    pub(crate) fn for_launch(launch: &NativeLaunch) -> Option<Self> {
+        let entries = launch
+            .environment
+            .iter()
+            .filter_map(|(name, value)| Some((name.to_str()?, !value.is_empty())));
+        if has_external_route(entries) {
+            return None;
+        }
+        let environment = launch
+            .environment
+            .iter()
+            .filter(|(name, _)| {
+                let name = name.to_string_lossy();
+                ACP_PROBE_ENVIRONMENT
+                    .iter()
+                    .chain(&[
+                        "XDG_CONFIG_HOME",
+                        "XDG_DATA_HOME",
+                        "XDG_CACHE_HOME",
+                        "XDG_STATE_HOME",
+                    ])
+                    .any(|allowed| env_name_eq(&name, allowed))
+            })
+            .cloned()
+            .collect();
+        Some(Self {
+            program: launch.program.clone(),
+            environment,
+        })
+    }
+
+    pub(crate) async fn confirm_exhaustion(
+        &self,
+        model: &str,
+    ) -> Option<core::ProviderRestriction> {
+        let reading = read_quota(
+            &self.program,
+            self.environment
+                .iter()
+                .map(|(name, value)| (name.as_os_str(), value.as_os_str())),
+        )
+        .await
+        .ok()?;
+        let QuotaEvidence::Windows { applicable, .. } =
+            quota_evidence(&reading["details"], Some(model))?
+        else {
+            return None;
+        };
+        let now = i64::try_from(
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .ok()?
+                .as_millis(),
+        )
+        .ok()?;
+        let mut exhausted = applicable
+            .iter()
+            .map(|(window, _)| window)
+            .filter(|window| {
+                window.used_percent == Some(100.0)
+                    && window.reset_ms.is_none_or(|reset| reset > now)
+            })
+            .peekable();
+        exhausted.peek()?;
+        // All exhausted windows must reset before admitting more work.
+        let retry_after =
+            exhausted.try_fold(now, |latest, window| Some(latest.max(window.reset_ms?)));
+        Some(core::ProviderRestriction {
+            kind: core::ProviderRestrictionKind::Quota,
+            retry_after,
+            code: Some(QUOTA_CONFIRMATION_CODE.to_owned()),
+            http_status: None,
+        })
+    }
+}
 
 /// Read only the structured Gemini and Claude quota groups returned by the
 /// installed Antigravity CLI. The command's response text and invocation
 /// telemetry are intentionally ignored.
 pub async fn quota_read(raw: &Value) -> core::Result<Value> {
     let params = quota::decode(raw)?;
-    if has_external_route(&params.environment) {
+    let environment = params
+        .environment
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter_map(|(name, value)| value.as_str().map(|value| (name.as_str(), value)));
+    if has_external_route(
+        environment
+            .clone()
+            .map(|(name, value)| (name, !value.is_empty())),
+    ) {
         return Ok(json!({
             "status":"unsupported",
             "note":"Antigravity external credentials select a different quota route",
@@ -90,7 +186,17 @@ pub async fn quota_read(raw: &Value) -> core::Result<Value> {
         .and_then(Value::as_str)
         .filter(|cmd| matches_cli_name(cmd))
         .ok_or_else(|| quota::environment("Antigravity native executable is unavailable"))?;
+    read_quota(
+        OsStr::new(program),
+        environment.map(|(name, value)| (OsStr::new(name), OsStr::new(value))),
+    )
+    .await
+}
 
+async fn read_quota<'a>(
+    program: &OsStr,
+    environment: impl IntoIterator<Item = (&'a OsStr, &'a OsStr)>,
+) -> core::Result<Value> {
     #[expect(
         clippy::disallowed_methods,
         reason = "This statement constructs the bounded Antigravity quota reader."
@@ -99,19 +205,12 @@ pub async fn quota_read(raw: &Value) -> core::Result<Value> {
         clippy::disallowed_types,
         reason = "This owned metadata process reads Antigravity quota."
     )]
-    let mut command = tokio::process::Command::new(OsStr::new(program));
+    let mut command = tokio::process::Command::new(program);
     command
         .args(["usage", "--json"])
         .current_dir(std::env::temp_dir())
         .env_clear()
-        .envs(
-            params
-                .environment
-                .as_object()
-                .into_iter()
-                .flatten()
-                .filter_map(|(name, value)| value.as_str().map(|value| (name, value))),
-        )
+        .envs(environment)
         .stdin(Stdio::null())
         .kill_on_drop(true);
     #[cfg(windows)]
@@ -142,24 +241,27 @@ pub async fn quota_read(raw: &Value) -> core::Result<Value> {
     project_quota(&value)
 }
 
-fn has_external_route(environment: &Value) -> bool {
+fn has_external_route<'a>(environment: impl IntoIterator<Item = (&'a str, bool)>) -> bool {
     const MARKERS: &[&str] = &[
         "GEMINI_API_KEY",
         "GOOGLE_API_KEY",
         "GOOGLE_APPLICATION_CREDENTIALS",
     ];
-    environment.as_object().is_some_and(|environment| {
-        environment.iter().any(|(name, value)| {
-            value.as_str().is_some_and(|value| !value.is_empty())
-                && MARKERS.iter().any(|marker| {
-                    if cfg!(windows) {
-                        name.eq_ignore_ascii_case(marker)
-                    } else {
-                        name == marker
-                    }
-                })
-        })
+    environment.into_iter().any(|(name, nonempty)| {
+        nonempty
+            && (MARKERS.iter().any(|marker| env_name_eq(name, marker))
+                || name
+                    .get(.."AGY_LLM_GATEWAY_".len())
+                    .is_some_and(|prefix| env_name_eq(prefix, "AGY_LLM_GATEWAY_")))
     })
+}
+
+fn env_name_eq(left: &str, right: &str) -> bool {
+    if cfg!(windows) {
+        left.eq_ignore_ascii_case(right)
+    } else {
+        left == right
+    }
 }
 
 fn project_quota(value: &Value) -> core::Result<Value> {
