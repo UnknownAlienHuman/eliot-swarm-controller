@@ -2443,9 +2443,9 @@ fn task_owner_wait(reason: &str) -> eliot_core::api::OwnerWait {
         ),
         "integration_unexpected" => (
             "integration_unexpected",
-            "Publication preparation stopped.",
+            "Publication preparation could not verify the required evidence for the journaled step.",
             Some(
-                "Check the Task integration events and restore any missing admission or Git inputs.",
+                "Inspect the Task integration events and restore the recorded Git inputs or required CheckRun evidence before readmitting publication.",
             ),
         ),
         "integration_failed" => (
@@ -2800,6 +2800,14 @@ pub(super) fn task_owner_wait_on(
         "analysis" | "budget" => {
             task_result_wait_on(conn, task, "task.checks_red", "task.false_done")?
         }
+        "integration_unexpected" => db!(conn.query_row(
+            "SELECT t.rev,json_extract(e.data,'$.detail') FROM tasks t
+             JOIN integration_steps s ON s.task_id=t.id AND s.rev=t.rev AND s.gen=t.gen
+             JOIN events e ON e.kind='task.step_unexpected' AND json_extract(e.data,'$.step_id')=s.id
+             WHERE t.id=?1 AND s.state='failed' AND s.outcome='unexpected' AND s.updated_at=t.updated_at
+               AND json_type(e.data,'$.detail')='text' ORDER BY e.seq DESC LIMIT 1",
+            [task], |row| Ok((row.get(0)?,row.get(1)?)),
+        ).optional()),
         _ => None,
     };
     if let Some((rev, mut detail)) = result_evidence {

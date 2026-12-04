@@ -12,6 +12,7 @@ use super::check_runs::{
     TaskCheckReceipt, TaskCheckRun, TaskCheckStep, begin_frozen_check_tx, ci_stale,
     clean_secret_scan_receipt_on, enqueue_integration_checks, integration_check_work_on,
     passing_external_ci_on, prepare_external_ci_tx, publication_check_receipts_on,
+    restore_unsent_rebuild_checks_tx, retry_interrupted_integration_check_tx,
     settle_external_ci_tx, settle_integration_check_tx, supersede_integration_checks_tx,
 };
 use super::task_attempts::{accepted_code_review_on, load_task_execution_state_on};
@@ -554,11 +555,7 @@ impl Store {
             verify_admission(tx, &step.candidate, &step.transport)?;
             let scope = rebuild_scope(&step);
             let workflow_rev = step.candidate.workflow_rev;
-            let subject = json!({
-                "task":scope.task,"rev":scope.rev,"gen":scope.r#gen,"attempt_id":scope.attempt_id,
-                "kind":"change","base":rebuild.base,"tree":rebuild.tree,"commit":rebuild.commit,
-                "payload_digest":null,"workflow_rev":workflow_rev,
-            });
+            let subject = rebuild_check_subject(&scope, &rebuild, workflow_rev);
             let check_runs = enqueue_integration_checks(tx, &scope, &subject, workflow_rev)?;
             let admission = RebuildAdmission { rebuild, check_runs, carried_review: None };
             db!(tx.execute(
@@ -611,16 +608,92 @@ impl Store {
         run: &TaskCheckRun,
         outcome: TaskCheckOutcome,
         now: i64,
-    ) -> Result<bool> {
+    ) -> Result<Vec<Event>> {
         self.task_write(|tx| {
-            let step = read_step(tx, id)?;
+            let mut step = read_step(tx, id)?;
             require_rebuild(&step)?;
             let current = integration_check_work_on(tx, &rebuild_scope(&step), &step.rebuild_checks, step.candidate.workflow_rev)?;
-            if !matches!(current, TaskCheckStep::Run(current) if current.id == run.id && current.subject_key == run.subject_key && current.running) {
-                return Ok(false);
+            if !matches!(current, TaskCheckStep::Run(current) if current.id == run.id && current.subject_key == run.subject_key && current.running)
+                || !settle_integration_check_tx(tx, run, outcome, now)?
+            {
+                return Ok(Vec::new());
             }
-            settle_integration_check_tx(tx, run, outcome, now)
+            if let Some(events) = cancel_preparation_tx(tx, &step, now)? {
+                return Ok(events);
+            }
+            Ok(retry_rebuild_check(tx, &mut step, &run.id, now)?.into_iter().collect())
         })
+    }
+
+    /// Reopen a rebuild that an older release held after resolving the
+    /// interrupted local check. An edited, superseded or occupied subject stays held.
+    pub fn recover_held_rebuilds(&mut self, now: i64) -> Result<Vec<Event>> {
+        self.ensure_task_control_durable()?;
+        let candidates = {
+            let mut statement = db!(self.connection.prepare_cached(
+                "SELECT s.id,t.id,c.id FROM integration_steps s JOIN tasks t ON t.id=s.task_id
+                 JOIN json_each(s.admissions,'$.check_runs') r
+                 JOIN check_runs c ON c.id=r.value AND c.task_id=t.id AND c.rev=t.rev AND c.gen=t.gen
+                 WHERE s.kind='merge_test' AND s.state='failed' AND s.outcome='unexpected'
+                   AND t.status='held' AND t.held_reason='integration_unexpected'
+                   AND s.rev=t.rev AND s.gen=t.gen AND s.updated_at=t.updated_at
+                   AND c.detector_fingerprint='integration' AND c.status='error' AND c.reason=?1
+                   AND json_extract(c.local_receipt,'$.cleanup_pending')=0
+                   AND json_extract(c.local_receipt,'$.completed.Error')=?1
+                   AND NOT EXISTS (SELECT 1 FROM integration_steps newer
+                       WHERE newer.task_id=s.task_id AND newer.rev=s.rev AND newer.gen=s.gen AND newer.id>s.id)
+                   AND NOT EXISTS (SELECT 1 FROM integration_steps active WHERE active.common_dir=s.common_dir
+                       AND active.kind<>'cleanup' AND active.state IN ('planned','sending','unknown'))
+                 ORDER BY s.updated_at,s.id LIMIT 32",
+            ));
+            let rows = db!(
+                statement.query_map([super::check_runs::CHECK_INTERRUPTED], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                    ))
+                })
+            );
+            db!(rows.collect::<rusqlite::Result<Vec<_>>>())
+        };
+        let mut events = Vec::new();
+        for (id, task, interrupted) in candidates {
+            let recovered = self.task_write(|tx| {
+                let state = load_task_execution_state_on(tx, &task)?;
+                let active = db!(tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM integration_steps active, integration_steps original
+                     WHERE original.id=?1 AND active.common_dir=original.common_dir AND active.kind<>'cleanup'
+                       AND active.state IN ('planned','sending','unknown'))",
+                    [&id], |row| row.get::<_, bool>(0),
+                ));
+                if active || integration_control_pending(tx, &task)? {
+                    return Ok(None);
+                }
+                let transition = reduce_task_execution(&state, &TaskExecutionEvent::IntegrationChecksRecovered)?;
+                apply_task_execution_state_tx(tx, &transition.state, now)?;
+                db!(tx.execute("UPDATE integration_steps SET state='sending',outcome=NULL WHERE id=?1", [&id]));
+                let mut step = read_step(tx, &id)?;
+                verify_admission(tx, &step.candidate, &step.transport)?;
+                restore_unsent_rebuild_checks_tx(tx, &rebuild_scope(&step), &step.rebuild_checks, &interrupted)?;
+                retry_rebuild_check(tx, &mut step, &interrupted, now)?
+                    .map(Some).ok_or_else(|| stale("The interrupted rebuild check has no settled custody"))
+            });
+            match recovered {
+                Ok(Some(event)) => events.push(event),
+                Ok(None) => {}
+                Err(error)
+                    if matches!(
+                        error.code,
+                        ErrorCode::StaleSubject
+                            | ErrorCode::NotAllowed
+                            | ErrorCode::NotFound
+                            | ErrorCode::Unsupported
+                    ) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(events)
     }
 
     pub fn finish_integration_rebuild(
@@ -1068,6 +1141,7 @@ impl Store {
         id: &str,
         outcome: IntegrationOutcome,
         observed_oid: Option<&str>,
+        detail: Option<&str>,
         now: i64,
     ) -> Result<Vec<Event>> {
         self.ensure_task_control_durable()?;
@@ -1154,11 +1228,17 @@ impl Store {
                 return Ok(gate_events);
             }
             let transition = reduce_task_execution(&state, &TaskExecutionEvent::IntegrationSettled { outcome: result })?;
+            let event = if let Some(detail) = detail {
+                insert_daemon_event(tx, now, event_kind, "task", None, None,
+                    json!({"task_id":task,"step_id":id,"detail":detail}),
+                )?
+            } else {
+                integration_event(tx, task, id, event_kind, now)?
+            };
             apply_task_execution_state_tx(tx, &transition.state, now)?;
             if outcome == AccessUnknown {
                 sync_task_wait_tx(tx, task, Some("integration_sender_access"), now)?;
             }
-            let event = integration_event(tx, task, id, event_kind, now)?;
             supersede_integration_checks_tx(tx, &step.rebuild_checks, now)?;
             if result == IntegrationTaskOutcome::NotSent && transition.state.status == TaskStatus::Integrating {
                 insert_step(tx, &ulid::Ulid::generate().to_string(), "push_main", &step.candidate, &step.transport, step.new_oid.as_deref(), now)?;
@@ -1831,6 +1911,51 @@ fn rebuild_scope(step: &TaskIntegrationStep) -> CommandScope {
         op_id: step.id.clone(),
         ..step.candidate.author.clone()
     }
+}
+
+fn rebuild_check_subject(
+    scope: &CommandScope,
+    rebuild: &IntegrationRebuildInput,
+    workflow_rev: i64,
+) -> Value {
+    json!({
+        "task":scope.task,"rev":scope.rev,"gen":scope.r#gen,"attempt_id":scope.attempt_id,
+        "kind":"change","base":rebuild.base,"tree":rebuild.tree,"commit":rebuild.commit,
+        "payload_digest":null,"workflow_rev":workflow_rev,
+    })
+}
+
+fn retry_rebuild_check(
+    tx: &Transaction<'_>,
+    step: &mut TaskIntegrationStep,
+    id: &str,
+    now: i64,
+) -> Result<Option<Event>> {
+    let rebuild = require_rebuild(step)?;
+    let scope = rebuild_scope(step);
+    let subject = rebuild_check_subject(&scope, rebuild, step.candidate.workflow_rev);
+    let Some(index) = step.rebuild_checks.iter().position(|check| check == id) else {
+        return Ok(None);
+    };
+    let Some(retry) = retry_interrupted_integration_check_tx(tx, &scope, &subject, id)? else {
+        return Ok(None);
+    };
+    step.rebuild_checks[index] = retry.clone();
+    db!(tx.execute(
+        "UPDATE integration_steps SET admissions=json_set(admissions,'$.check_runs',json(?2)),updated_at=?3
+         WHERE id=?1 AND kind='merge_test' AND state='sending'",
+        params![step.id, encode_json(&step.rebuild_checks)?, now],
+    ));
+    insert_daemon_event(
+        tx,
+        now,
+        "task.rebuild_check_recovered",
+        "task",
+        None,
+        None,
+        json!({"task_id":scope.task,"step_id":step.id,"interrupted_check_id":id,"check_id":retry}),
+    )
+    .map(Some)
 }
 
 fn publication_queue_heads(

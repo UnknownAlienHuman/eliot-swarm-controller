@@ -152,6 +152,15 @@ pub enum TaskCheckOutcome {
     Error(String),
 }
 
+pub(super) const CHECK_INTERRUPTED: &str =
+    "The check process family stopped without a complete result receipt.";
+
+impl TaskCheckOutcome {
+    pub fn interrupted_without_receipt() -> Self {
+        Self::Error(CHECK_INTERRUPTED.to_owned())
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum SecretScanOutcome {
     Passed,
@@ -1378,6 +1387,7 @@ fn result_check_id_matches(id: &str, scope: &CommandScope, check: &str) -> bool 
     suffix == check
         || suffix
             .strip_prefix("infra-")
+            .or_else(|| suffix.strip_prefix("restart-"))
             .and_then(|rest| rest.split_once('-'))
             .is_some_and(|(operation, name)| name == check && validate_ulid(operation).is_ok())
 }
@@ -1498,6 +1508,94 @@ pub(super) fn enqueue_integration_checks(
             insert_check_run(tx, scope, subject, &check_id, &command, "integration")
         })
         .collect()
+}
+
+pub(super) fn retry_interrupted_integration_check_tx(
+    tx: &Transaction<'_>,
+    scope: &CommandScope,
+    subject: &Value,
+    id: &str,
+) -> Result<Option<String>> {
+    let original = db!(tx
+        .query_row(
+            "SELECT check_id,command,local_receipt FROM check_runs
+         WHERE id=?1 AND task_id=?2 AND rev=?3 AND gen=?4 AND attempt_id=?5
+           AND detector_fingerprint='integration' AND status='error' AND reason=?6",
+            params![
+                id,
+                scope.task,
+                scope.rev,
+                scope.r#gen,
+                scope.attempt_id,
+                CHECK_INTERRUPTED
+            ],
+            |row| Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, Option<String>>(2)?
+            )),
+        )
+        .optional());
+    let Some((check, command, Some(raw))) = original else {
+        return Ok(None);
+    };
+    let receipt: TaskCheckReceipt = decode(&raw)?;
+    if receipt.cleanup_pending
+        || !matches!(receipt.completed, Some(TaskCheckOutcome::Error(ref reason)) if reason == CHECK_INTERRUPTED)
+    {
+        return Ok(None);
+    }
+    validate_ulid(&receipt.job_id)?;
+    let retry = CommandScope {
+        op_id: format!("{}-restart-{}", scope.op_id, receipt.job_id),
+        ..scope.clone()
+    };
+    insert_check_run(
+        tx,
+        &retry,
+        subject,
+        &check,
+        &decode(&command)?,
+        "integration",
+    )
+    .map(Some)
+}
+
+pub(super) fn restore_unsent_rebuild_checks_tx(
+    tx: &Transaction<'_>,
+    scope: &CommandScope,
+    ids: &[String],
+    interrupted: &str,
+) -> Result<()> {
+    let keys = encode_json(&ids)?;
+    let pending = db!(tx.execute(
+        "UPDATE check_runs SET status='queued',finished_at=NULL
+         WHERE id IN (SELECT value FROM json_each(?1)) AND id<>?2
+           AND task_id=?3 AND rev=?4 AND gen=?5 AND attempt_id=?6
+           AND status='superseded' AND started_at IS NULL AND local_receipt IS NULL",
+        params![
+            keys,
+            interrupted,
+            scope.task,
+            scope.rev,
+            scope.r#gen,
+            scope.attempt_id
+        ],
+    ));
+    let passed = db!(tx.query_row(
+        "SELECT COUNT(*) FROM check_runs WHERE status='passed'
+           AND id IN (SELECT value FROM json_each(?1))
+           AND task_id=?2 AND rev=?3 AND gen=?4 AND attempt_id=?5",
+        params![keys, scope.task, scope.rev, scope.r#gen, scope.attempt_id],
+        |row| row.get::<_, i64>(0),
+    ));
+    if pending as i64 + passed + 1 != ids.len() as i64 {
+        return Err(Error::new(
+            ErrorCode::StaleSubject,
+            "Rebuild has other unsettled check runs",
+        ));
+    }
+    Ok(())
 }
 
 pub(super) fn integration_check_work_on(
@@ -1698,7 +1796,7 @@ fn read_required_run(
     integration: bool,
 ) -> Result<TaskCheckStep> {
     let mut statement = db!(conn.prepare_cached(
-        "SELECT check_id,subject_key,command,status,output_digest,local_receipt FROM check_runs
+        "SELECT check_id,subject_key,command,status,output_digest,local_receipt,reason FROM check_runs
          WHERE id=?1 AND task_id=?2 AND rev=?3 AND gen=?4 AND attempt_id=?5"
     ));
     let mut next = None;
@@ -1713,11 +1811,13 @@ fn read_required_run(
                     row.get::<_, String>(2)?,
                     row.get::<_, String>(3)?,
                     row.get::<_, Option<String>>(4)?,
-                    row.get::<_, Option<String>>(5)?
+                    row.get::<_, Option<String>>(5)?,
+                    row.get::<_, Option<String>>(6)?
                 )),
             )
             .optional());
-        let Some((check_id, subject_key, command, status, output_digest, local_receipt)) = row
+        let Some((check_id, subject_key, command, status, output_digest, local_receipt, reason)) =
+            row
         else {
             return Ok(TaskCheckStep::Missing(format!(
                 "Required CheckRun {id} is missing."
@@ -1754,6 +1854,14 @@ fn read_required_run(
                 return Ok(TaskCheckStep::Rejected(format!(
                     "Required CheckRun {id} failed."
                 )));
+            }
+            "error" if integration => {
+                return Ok(TaskCheckStep::Missing(match reason {
+                    Some(reason) if !reason.is_empty() => {
+                        format!("Required CheckRun {id} ended without passing evidence. {reason}")
+                    }
+                    _ => format!("Required CheckRun {id} ended without passing evidence."),
+                }));
             }
             _ => {
                 return Ok(TaskCheckStep::Missing(format!(

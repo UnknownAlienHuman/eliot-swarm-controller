@@ -184,7 +184,7 @@ impl Router {
                     run: Arc::new(run.clone()),
                 })),
             );
-            let monitor = self.watch_frozen_check(run, shutdown);
+            let monitor = self.watch_frozen_check(run, shutdown.clone());
             tokio::pin!(execution);
             let result = tokio::select! {
                 result = &mut execution => result,
@@ -206,6 +206,10 @@ impl Router {
                 ProcessOutcome::NotSpawned(error) | ProcessOutcome::ProgramUnrunnable(error) => {
                     return Err(error);
                 }
+                ProcessOutcome::Failed {
+                    reason: ProcessFailure::Cancelled,
+                    ..
+                } if *shutdown.borrow() => return Ok(None),
                 ProcessOutcome::Unknown { reason, .. } => {
                     return Ok(Some(TaskCheckOutcome::Error(format!(
                         "Check outcome unavailable: {}",
@@ -296,10 +300,7 @@ impl Router {
                     .await;
             }
             if matches!(check_writer_stopped(&receipt), Ok(true)) {
-                let outcome = TaskCheckOutcome::Error(
-                    "The check process family stopped without a complete result receipt."
-                        .to_owned(),
-                );
+                let outcome = TaskCheckOutcome::interrupted_without_receipt();
                 return self
                     .finish_frozen_check(run, &receipt, outcome, cargo)
                     .await;
