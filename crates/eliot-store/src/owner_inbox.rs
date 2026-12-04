@@ -479,8 +479,32 @@ fn project_task_controls(
     let args = json!({"task_id": task_id, "expected_rev": task.rev});
     let mut choices = Vec::new();
     let paused = task.held_reason.as_deref() == Some("blocked:owner_stop");
+    let auth_required = task.held_reason.as_deref() == Some("auth_required");
     let pause_pending = task_pending_kind_tx(db, task_id, "owner_stop")?;
-    if paused || pause_pending {
+    if auth_required {
+        let harness: Option<String> = db
+            .query_row(
+                "SELECT json_extract(a.route_binding_json,'$.harness')
+                 FROM tasks t JOIN task_attempts a
+                   ON a.task_id=t.id AND a.attempt_id=t.current_attempt_id
+                 WHERE t.id=?1",
+                [task_id],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .optional()
+            .map_err(sql_error)?
+            .flatten();
+        if let Some(harness) = harness {
+            choices.push(action(
+                "sign_in_provider",
+                "auth.login",
+                json!({"harness":harness,"revision":null}),
+            ));
+        }
+        if !super::tasks::task_infra_custody_open_on(db, task_id)? {
+            choices.push(action("resume_task", "task.resume", args.clone()));
+        }
+    } else if paused || pause_pending {
         if !paused || !super::tasks::task_infra_custody_open_on(db, task_id)? {
             choices.push(action("resume_task", "task.resume", args.clone()));
         }

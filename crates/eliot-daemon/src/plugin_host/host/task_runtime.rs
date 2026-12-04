@@ -61,6 +61,7 @@ pub(crate) enum TaskRuntimeState {
 pub(crate) struct TaskRuntimeReceipt {
     pub scope: CommandScope,
     pub process: Option<ProcessIdentity>,
+    pub pre_native_auth_exit: Option<(ProcessIdentity, i64, String)>,
     pub exit_code: Option<i32>,
     pub native_session: Option<TaskNativeSession>,
     pub first_turn_id: Option<String>,
@@ -657,6 +658,7 @@ impl PluginHost {
         let mut receipt = TaskRuntimeReceipt {
             scope: request.scope.clone(),
             process: None,
+            pre_native_auth_exit: None,
             exit_code: None,
             native_session: request.resume_session.clone(),
             first_turn_id: None,
@@ -712,6 +714,52 @@ impl PluginHost {
                 Ok(receipt)
             }
             Err(error) => {
+                if let Some(harness) = pre_native_auth_refusal(&error)
+                    .filter(|harness| *harness == request.qualification.target.harness)
+                    && let Some(identity) = receipt.process.clone()
+                {
+                    let auth_exit = async {
+                        let intent = {
+                            let store = self.state.store.lock().await;
+                            store.task_runtime_intent(&request.scope)?
+                        }
+                        .ok_or_else(|| {
+                            Error::new(ErrorCode::NotFound, "Task start intent was not found")
+                        })?;
+                        let exit_code = self
+                            .prove_task_plugin_exit(
+                                &request.scope,
+                                &intent.custody_namespace,
+                                &identity,
+                            )
+                            .await?;
+                        self.recover_task_pending_source(
+                            &request.scope,
+                            Some(&request.scope),
+                            &identity,
+                        )
+                        .await?;
+                        Ok::<_, Error>((exit_code, now_ms()))
+                    }
+                    .await;
+                    match auth_exit {
+                        Ok((exit_code, observed_at_ms)) => {
+                            self.retire_task_plugin(&request.scope, &identity);
+                            receipt.process = None;
+                            receipt.pre_native_auth_exit =
+                                Some((identity, observed_at_ms, harness.to_owned()));
+                            receipt.exit_code = exit_code;
+                        }
+                        Err(cleanup_error) => {
+                            crate::logging::record(
+                                &SecretPolicy::new(std::iter::once(&self.state.owner_token)),
+                                "task.auth_refusal_cleanup",
+                                &[("task_id", &request.scope.task)],
+                                Some(&cleanup_error),
+                            );
+                        }
+                    }
+                }
                 let custody_or_effect_uncertain = matches!(
                     error.code,
                     ErrorCode::Unknown
@@ -903,6 +951,7 @@ impl PluginHost {
             .await;
         let native = match native {
             Ok(native) => native,
+            Err(error) if pre_native_auth_refusal(&error).is_some() => return Err(error),
             Err(error) => {
                 return Err(error.with_code(ErrorCode::Unknown));
             }
@@ -1101,6 +1150,7 @@ impl PluginHost {
         let mut receipt = TaskRuntimeReceipt {
             scope: scope.clone(),
             process: None,
+            pre_native_auth_exit: None,
             exit_code: None,
             native_session: None,
             first_turn_id: None,
@@ -1452,6 +1502,7 @@ impl PluginHost {
         let mut receipt = TaskRuntimeReceipt {
             scope: intent.scope.clone(),
             process: intent.process_identity.clone(),
+            pre_native_auth_exit: None,
             exit_code: None,
             native_session: None,
             first_turn_id: intent.turn_id.clone(),
@@ -1746,6 +1797,17 @@ impl PluginHost {
             super::remove_empty_instance_dir(&entry.instance_dir);
         }
     }
+}
+
+fn pre_native_auth_refusal(error: &Error) -> Option<&str> {
+    if error.code != ErrorCode::AuthRequired {
+        return None;
+    }
+    error
+        .failure_where
+        .as_deref()?
+        .strip_prefix("plugin.")?
+        .strip_suffix(".start.auth_list")
 }
 
 /// Stable opaque key used only by local process containment and Job naming.

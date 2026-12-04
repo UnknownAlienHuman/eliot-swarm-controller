@@ -1090,6 +1090,7 @@ pub async fn auth_desktop_report(
 /// Exchange one request with the installed sibling in this desktop's environment.
 #[cfg(windows)]
 pub(crate) async fn native_auth_helper(
+    data_dir: &Path,
     harness: &str,
     operation: NativeAuthOperation,
 ) -> Result<NativeAuthHelperReply> {
@@ -1097,6 +1098,7 @@ pub(crate) async fn native_auth_helper(
         protocol_version: NATIVE_AUTH_HELPER_PROTOCOL_VERSION,
         harness: harness.to_owned(),
         operation,
+        data_dir: data_dir.to_owned(),
     };
     let timeout = match operation {
         NativeAuthOperation::ResolveLogin => Duration::from_secs(5),

@@ -2227,6 +2227,11 @@ fn task_owner_wait(reason: &str) -> eliot_core::api::OwnerWait {
             "Recheck this Task when its provider Hold is lifted.",
             None,
         ),
+        "auth_required" => (
+            "auth_required",
+            "The selected provider needs an Owner sign-in before this Task can launch. Resume the Task after sign-in completes.",
+            Some("Sign in to the selected provider, then resume this Task."),
+        ),
         "infra" => (
             "infra",
             "Swarm will keep the Task held until the recorded infrastructure failure is resolved.",
@@ -2495,6 +2500,16 @@ pub(super) fn task_owner_wait_on(
         }
     }
     let mut wait = task_owner_wait(reason);
+    if reason == "auth_required" {
+        let has_resume = db!(conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM tasks WHERE id=?1 AND status='held' AND held_reason='auth_required')",
+            [task],
+            |row| row.get::<_, bool>(0),
+        ));
+        if !has_resume {
+            wait.owner_action = None;
+        }
+    }
     if reason == "infra" {
         let rev = db!(
             conn.query_row("SELECT rev FROM tasks WHERE id=?1", [task], |row| row

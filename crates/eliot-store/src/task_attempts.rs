@@ -2290,6 +2290,7 @@ mod runtime {
             &mut self,
             scope: &CommandScope,
             route_failure: bool,
+            auth_process_exit: Option<(&ProcessIdentity, i64)>,
             native_work: NativeWorkEvidence,
             stop_op_id: &str,
             now: i64,
@@ -2297,6 +2298,7 @@ mod runtime {
             scope.validate()?;
             require_nonempty(stop_op_id, "Task stop operation ID")?;
             self.task_write(|tx| {
+            let auth_required = auth_process_exit.is_some();
             let allowed_states: &[&str] = if native_work == NativeWorkEvidence::ConfirmedAbsent {
                 &["planned", "sending", "superseded"]
             } else {
@@ -2309,6 +2311,56 @@ mod runtime {
             let current_start_absent = native_work == NativeWorkEvidence::ConfirmedAbsent;
             if intent.dispatch_state == TaskDispatchState::Superseded {
                 return Ok(Change { value: false, events: Vec::new() });
+            }
+            if auth_required {
+                let (identity, observed_at_ms) = auth_process_exit.ok_or_else(|| {
+                    Error::new(
+                        ErrorCode::ProcessCustodyUnproven,
+                        "Native authentication refusal has no proved Task plugin exit",
+                    )
+                })?;
+                validate_process_identity(identity)?;
+                if intent.process_identity.as_ref() != Some(identity)
+                    || intent.dispatch_state != TaskDispatchState::Sending
+                    || !current_start_absent
+                {
+                    return Err(Error::new(
+                        ErrorCode::ProcessCustodyUnproven,
+                        "Native authentication refusal does not match the active Task start",
+                    ));
+                }
+                let encoded_identity = encode_runtime_json(identity)?;
+                let absent_proof = encode_runtime_json(&TaskStopProof::ConfirmedAbsent {
+                    observed_at_ms,
+                })?;
+                let changed = tx.execute(
+                    "UPDATE task_attempt_custody
+                     SET process_identity_json=NULL,
+                         stop_proof_json=CASE
+                           WHEN native_scope IS NOT NULL AND native_ref IS NOT NULL
+                             AND stop_proof_json IS NOT NULL
+                           THEN stop_proof_json ELSE ?4 END,
+                         updated_at=?5
+                     WHERE task_id=?1 AND gen=?2 AND attempt_id=?3
+                       AND process_identity_json=?6
+                       AND workspace_state IN ('not_reserved','ready','removed')
+                       AND (workspace_process_json IS NULL
+                            OR workspace_state IN ('ready','removed'))",
+                    params![
+                        scope.task,
+                        scope.r#gen,
+                        scope.attempt_id,
+                        absent_proof,
+                        now,
+                        encoded_identity,
+                    ],
+                ).map_err(sql_error)?;
+                if changed != 1 {
+                    return Err(Error::new(
+                        ErrorCode::ProcessCustodyUnproven,
+                        "Task custody changed before native authentication refusal settled",
+                    ));
+                }
             }
             if current_start_absent
                 && intent.process_identity.is_none()
@@ -2337,30 +2389,34 @@ mod runtime {
                 }
             }
             let mut native_work = native_work;
+            if current_start_absent && intent.native_ref.is_some() {
+                native_work = match intent.attempt.native_work {
+                    NativeWorkEvidence::Observed => NativeWorkEvidence::Observed,
+                    _ => NativeWorkEvidence::Unknown,
+                };
+            }
             if current_start_absent {
                 let unresolved: bool = tx.query_row(
                     "SELECT c.process_identity_json IS NOT NULL
                        OR (c.workspace_process_json IS NOT NULL AND c.workspace_state NOT IN ('ready','removed'))
-                       OR ((c.native_scope IS NOT NULL OR c.native_ref IS NOT NULL OR c.turn_start_op_id IS NOT NULL)
+                       OR (
+                           (c.native_scope IS NOT NULL OR c.native_ref IS NOT NULL OR c.turn_start_op_id IS NOT NULL)
                            AND NOT (c.native_scope IS NOT NULL AND c.native_ref IS NOT NULL AND EXISTS (
                              SELECT 1 FROM task_runtime_intents r WHERE r.attempt_id=c.attempt_id
-                             AND r.kind='readback' AND r.state='confirmed_absent')))
+                             AND r.kind='readback' AND r.state='confirmed_absent'))
+                           AND NOT (?4=1 AND ?5=1 AND ?6 IS NOT NULL AND ?7 IS NOT NULL
+                             AND c.native_ref=?6 AND c.native_scope=?7)
+                       )
                      FROM task_attempt_custody c WHERE c.task_id=?1 AND c.gen=?2 AND c.attempt_id=?3",
-                    params![scope.task,scope.r#gen,scope.attempt_id],
+                    params![scope.task,scope.r#gen,scope.attempt_id,
+                        auth_required, intent.attempt.native_work == NativeWorkEvidence::Observed,
+                        intent.native_ref, intent.native_scope],
                     |row| row.get(0),
                 ).optional().map_err(sql_error)?.ok_or_else(|| Error::new(
                     ErrorCode::SourceIntegrity, "Task Attempt custody is missing"))?;
                 if unresolved {
                     return Err(Error::new(ErrorCode::ProcessCustodyUnproven,
                         "Task launch refusal cannot claim absence after custody was recorded"));
-                }
-                if intent.native_ref.is_some() {
-                    // A known refusal of a resume leaves the previous session's
-                    // work evidence intact after the old process was reaped.
-                    native_work = match intent.attempt.native_work {
-                        NativeWorkEvidence::Observed => NativeWorkEvidence::Observed,
-                        _ => NativeWorkEvidence::Unknown,
-                    };
                 }
             }
             let state = load_task_execution_state_on(tx, &scope.task)?;
@@ -2400,6 +2456,7 @@ mod runtime {
                     &TaskExecutionEvent::LaunchRefused {
                         scope: scope.clone(),
                         route_failure,
+                        auth_required,
                         native_work,
                         stop_op_id: stop_op_id.to_owned(),
                         auxiliary_exhausted,
@@ -2410,6 +2467,8 @@ mod runtime {
                 events.extend(gate_events);
                 let message = if gate_superseded.is_some() {
                     "The approved executor basis changed before launch. Swarm will recheck admission before trying another start."
+                } else if auth_required {
+                    "The selected native integration requires Owner sign-in. Sign in before resuming the Task."
                 } else if route_failure {
                     "The selected route refused launch. Review its qualification and availability."
                 } else if transition.state.status == TaskStatus::Held {
@@ -2842,6 +2901,7 @@ mod runtime {
                     // Keep the previous Attempt charge and use the bounded resume failure path.
                     TaskExecutionEvent::LaunchRefused {
                         scope: start.clone(), route_failure: false,
+                        auth_required: false,
                         native_work: intent.attempt.native_work, stop_op_id: stop_op_id.to_owned(),
                         auxiliary_exhausted: false,
                         gate_superseded:None,
