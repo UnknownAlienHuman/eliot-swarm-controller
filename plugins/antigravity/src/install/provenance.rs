@@ -38,9 +38,15 @@ pub(super) fn verify_latest_linux_cli(
     deadline: Instant,
 ) -> Pin<Box<dyn Future<Output = core::Result<()>> + Send>> {
     Box::pin(async move {
-        verify_latest_linux_cli_async(executable, deadline)
-            .await
-            .map_err(|_| core::Error::new(core::ErrorCode::Unsupported, IDENTITY_REFUSAL))
+        let verified = tokio::time::timeout_at(
+            tokio::time::Instant::from_std(deadline),
+            verify_latest_linux_cli_async(executable, deadline),
+        )
+        .await;
+        verified
+            .ok()
+            .and_then(Result::ok)
+            .ok_or_else(|| core::Error::new(core::ErrorCode::Unsupported, IDENTITY_REFUSAL))
     })
 }
 
