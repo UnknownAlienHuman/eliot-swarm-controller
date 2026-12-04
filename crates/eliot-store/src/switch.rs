@@ -969,42 +969,6 @@ fn continuation_directive(
     )
 }
 
-pub(super) fn reserve_rule_switch_tx(
-    tx: &Transaction<'_>,
-    principal: &str,
-    request: &SwitchRequest,
-    limits: core::api::HierarchyLimits,
-    policy: &core::SecretPolicy,
-    now: i64,
-) -> Result<Change<SwitchResponse>> {
-    owner(principal)?;
-    request.validate()?;
-    let mut args = serde_json::to_value(request)
-        .map_err(|_| Error::new(ErrorCode::Internal, "cannot encode rule switch"))?;
-    let digest = canonical::digest(&args)?;
-    args[OWNER_AUTOMATION] = json!(true);
-    if policy.contains_value(&args) {
-        return Err(Error::new(
-            ErrorCode::SecretInPayload,
-            "switch contains a known secret",
-        ));
-    }
-    if encode_json(&args)?.len() > MAX_EVENT_BYTES {
-        return Err(Error::new(
-            ErrorCode::FrameTooLarge,
-            "switch exceeds command budget",
-        ));
-    }
-    if let Err(error) = source_tx(tx, request, limits, policy, false) {
-        return if error.code == ErrorCode::Busy {
-            Err(Error::new(ErrorCode::BadState, *error.message))
-        } else {
-            Err(error)
-        };
-    }
-    reserve_switch_tx(tx, request, args, &digest, now, None, true)
-}
-
 fn reserve_switch_tx(
     tx: &Transaction<'_>,
     request: &SwitchRequest,
@@ -1601,16 +1565,6 @@ impl Store {
                 });
             }
             let mut events = Vec::new();
-            if !matches!(
-                rules::gate_rule_action_dispatch_tx(&tx, id, now, &mut events)?,
-                rules::RuleActionDispatchGate::Ready
-            ) {
-                commit_transaction(tx, &self.write_faulted)?;
-                return Ok(Change {
-                    value: None,
-                    events,
-                });
-            }
             let value = stored_result(&command.outcome)?;
             if !switch_child_id_reserved(&tx, &value.launch_command, "launch", id)?
                 || !switch_child_id_reserved(&tx, &value.handoff_command, "handoff", id)?
@@ -2874,17 +2828,6 @@ fn replay_on(
         ));
     }
     Ok(None)
-}
-
-fn owner(principal: &str) -> Result<()> {
-    if principal == "owner" {
-        Ok(())
-    } else {
-        Err(Error::new(
-            ErrorCode::NotAllowed,
-            "only Owner may switch Agents",
-        ))
-    }
 }
 
 fn switch_parent(connection: &Connection, id: &str) -> Result<Command> {

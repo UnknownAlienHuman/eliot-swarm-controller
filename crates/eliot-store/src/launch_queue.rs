@@ -1,12 +1,12 @@
-//! Durable interactive intent and the existing automation timer's wait readback.
+//! Durable interactive launch intent and wait readback.
 use super::*;
 use eliot_core::ErrorCode;
 
 pub const LAUNCH_SOURCE_SNAPSHOT_ARG: &str = "_queued_source_snapshot";
 use eliot_core::api::{
-    AssignmentWaitView, LaunchIntentState, LaunchIntentView, LaunchQueueListRequest,
-    LaunchQueueRequest, LaunchQueueView, LaunchWaitReason, ManagerBudgetRequest, ManagerBudgetView,
-    ProjectManagerIdentity, TimerStateView,
+    LaunchIntentState, LaunchIntentView, LaunchQueueListRequest, LaunchQueueRequest,
+    LaunchQueueView, LaunchWaitReason, ManagerBudgetRequest, ManagerBudgetView,
+    ProjectManagerIdentity,
 };
 
 use std::collections::HashMap;
@@ -15,13 +15,6 @@ const METHOD: &str = "launch.enqueue";
 const BUDGET_METHOD: &str = "project.budget.set";
 const MAX_INTERACTIVE_INTENTS: i64 = 1024;
 const MAX_AGENT_INTENTS: i64 = 32;
-const CURRENT_WAITS: &str = "assignment_waits w JOIN timers t
-    ON t.principal = 'owner' AND t.rule = w.timer AND t.schedule_revision = w.revision
-      AND t.next_due_at = w.due
-    JOIN rule_state r ON r.principal=t.principal AND r.rule=t.rule
-       AND r.enabled=1 AND r.paused_reason IS NULL
-    LEFT JOIN paused_assignment_timers paused ON paused.rule=t.rule";
-
 pub struct PendingLaunch {
     pub view: LaunchIntentView,
     pub principal: String,
@@ -33,67 +26,6 @@ pub struct PendingLaunch {
     assignment_epoch: Option<i64>,
     remote: Option<core::RemoteCallContext>,
     owner_process: Option<OwnerProcess>,
-}
-
-pub struct ArbitratedTimer {
-    pub project: String,
-    pub route: Option<String>,
-    pub owner_automation: bool,
-    pub wait: Option<LaunchWaitReason>,
-    pub blocked_scopes: std::collections::HashSet<String>,
-}
-
-#[derive(Clone)]
-pub struct TimerWait {
-    pub reason: LaunchWaitReason,
-    pub route: Option<String>,
-    pub owner_automation: bool,
-}
-
-impl TimerWait {
-    pub fn from_error(
-        error: &Error,
-        route: Option<String>,
-        owner_automation: bool,
-    ) -> Option<Self> {
-        let scope = match error.code.as_str() {
-            "capacity_unavailable" => error
-                .message
-                .strip_prefix("configured capacity bound ")
-                .and_then(|text| {
-                    text.rsplit_once(" max_live=")
-                        .or_else(|| text.rsplit_once(" max_busy="))
-                })
-                .map_or("reservation", |(scope, _)| scope),
-            "provider_held" => error
-                .message
-                .strip_prefix("provider scope ")
-                .and_then(|text| text.split_once(" is held"))
-                .map_or("profile", |(scope, _)| scope),
-            "quota_reserve" | "quota_unknown" => "profile",
-            "transfer_in_progress" => "transfer",
-            "workspace_unavailable" => "workspace",
-            _ => return None,
-        };
-        Some(Self {
-            reason: LaunchWaitReason {
-                code: error.code.as_str().to_owned(),
-                scope: scope.to_owned(),
-                changed_by: if scope.starts_with("manager_assignment:")
-                    && error
-                        .message
-                        .ends_with("; current manager can change the delegated limit")
-                {
-                    "owner_or_delegated_manager"
-                } else {
-                    "owner"
-                }
-                .to_owned(),
-            },
-            route,
-            owner_automation,
-        })
-    }
 }
 
 fn decode<T: serde::de::DeserializeOwned>(value: &str) -> Result<T> {
@@ -489,33 +421,6 @@ impl Store {
             .map_err(sql_error)
     }
 
-    pub fn timer_wait(&self, state: &TimerStateView) -> Result<Option<(String, TimerWait)>> {
-        self.ensure_committed_reads()?;
-        let row: Option<(String, String, Option<String>, bool)> = self
-            .connection
-            .query_row(
-                &format!(
-                    "SELECT w.project,w.reason,w.route,w.owner_automation FROM {CURRENT_WAITS}
-                      WHERE paused.rule IS NULL AND w.timer=?1 AND w.revision=?2 AND w.due=?3"
-                ),
-                params![state.id, state.schedule_revision, state.next_due_at],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-            )
-            .optional()
-            .map_err(sql_error)?;
-        row.map(|(project, reason, route, owner_automation)| {
-            Ok((
-                project,
-                TimerWait {
-                    reason: decode(&reason)?,
-                    route,
-                    owner_automation,
-                },
-            ))
-        })
-        .transpose()
-    }
-
     pub fn launch_queue(
         &self,
         principal: &str,
@@ -523,17 +428,17 @@ impl Store {
     ) -> Result<LaunchQueueView> {
         self.ensure_committed_reads()?;
         let access = crate::overview::queue_detail_access(&self.connection, principal)?;
-        let sql = format!(
-            "SELECT key, payload, project, due FROM (
-                SELECT 'i:' || q.id AS key,w.result AS payload,q.project,0 AS due
-                FROM launch_intents q JOIN writes w USING (id)
-                WHERE ?3 OR w.principal = ?4 OR q.project = ?5
-                UNION ALL SELECT 'a:' || w.timer,w.reason,w.project,w.due
-                FROM {CURRENT_WAITS} WHERE paused.rule IS NULL AND (?3 OR w.project = ?5)
-             ) WHERE (?1 IS NULL OR project=?1) AND (?2 IS NULL OR key > ?2)
-             ORDER BY key LIMIT 129"
-        );
-        let mut statement = self.connection.prepare(&sql).map_err(sql_error)?;
+        let mut statement = self
+            .connection
+            .prepare(
+                "SELECT 'i:' || q.id AS key,w.result
+             FROM launch_intents q JOIN writes w USING (id)
+             WHERE (?3 OR w.principal=?4 OR q.project=?5)
+               AND (?1 IS NULL OR q.project=?1)
+               AND (?2 IS NULL OR 'i:' || q.id > ?2)
+             ORDER BY key LIMIT 129",
+            )
+            .map_err(sql_error)?;
         let mut rows = statement
             .query(params![
                 request.project,
@@ -559,16 +464,7 @@ impl Store {
             }
             let key: String = row.get(0).map_err(sql_error)?;
             let payload: String = row.get(1).map_err(sql_error)?;
-            if let Some(rule) = key.strip_prefix("a:") {
-                output.assignments.push(AssignmentWaitView {
-                    rule: rule.to_owned(),
-                    project: row.get(2).map_err(sql_error)?,
-                    due_at: row.get(3).map_err(sql_error)?,
-                    reason: decode(&payload)?,
-                });
-            } else {
-                output.interactive.push(decode(&payload)?);
-            }
+            output.interactive.push(decode(&payload)?);
             last = Some(key);
         }
         Ok(output)
@@ -642,37 +538,14 @@ pub(super) fn advance_cursor(tx: &Transaction<'_>, project: &str) -> Result<()> 
     Ok(())
 }
 
-pub(super) fn write_timer_wait(
-    tx: &Transaction<'_>,
-    state: &TimerStateView,
-    project: &str,
-    wait: &TimerWait,
-) -> Result<()> {
-    tx.execute(
-        "INSERT INTO assignment_waits(timer,revision,due,project,reason,route,owner_automation)
-         VALUES (?1,?2,?3,?4,?5,?6,?7)
-         ON CONFLICT(timer) DO UPDATE SET revision=excluded.revision,due=excluded.due,
-             project=excluded.project,reason=excluded.reason,route=excluded.route,
-             owner_automation=excluded.owner_automation",
-        params![
-            state.id,
-            state.schedule_revision,
-            state.next_due_at,
-            project,
-            encode_json(&wait.reason)?,
-            wait.route,
-            wait.owner_automation
-        ],
-    )
-    .map_err(sql_error)?;
-    Ok(())
-}
-
 pub(super) fn queue_usage(conn: &Connection, project: Option<&str>) -> Result<usize> {
-    let total: i64 = conn.query_row(&format!(
-        "SELECT (SELECT COUNT(*) FROM launch_intents WHERE ?1 IS NULL OR project=?1)
-              + (SELECT COUNT(*) FROM {CURRENT_WAITS} WHERE paused.rule IS NULL AND (?1 IS NULL OR w.project=?1))"
-    ),[project],|r| r.get(0)).map_err(sql_error)?;
+    let total: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM launch_intents WHERE ?1 IS NULL OR project=?1",
+            [project],
+            |row| row.get(0),
+        )
+        .map_err(sql_error)?;
     Ok(total as usize)
 }
 

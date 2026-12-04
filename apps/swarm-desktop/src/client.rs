@@ -1157,16 +1157,6 @@ pub async fn wait_command(
     eliot_client::wait_command(data_dir, &CommandGetRequest::new(id), deadline).await
 }
 
-/// Server-side wait (`swarm.wait`) until every listed command is terminal;
-/// false when `deadline` passes first.
-pub async fn wait_commands(
-    data_dir: &Path,
-    ids: Vec<String>,
-    deadline: tokio::time::Instant,
-) -> Result<bool> {
-    eliot_client::wait_terminal(data_dir, ids, Vec::new(), deadline).await
-}
-
 /// What a launch freezes: a stored profile, or the Owner ad-hoc snapshot
 /// of one harness with optional model/effort (absent = native default) and
 /// access level (`ask`/`auto`/`full`; absent = the harness's safe defaults).

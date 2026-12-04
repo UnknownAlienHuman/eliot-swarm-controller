@@ -6,8 +6,7 @@
 //! preferences ([`crate::settings`]). The remaining calls are the runtime
 //! reads and file-owned APIs the settings document does not cover:
 //! `profile.list` (launchability), `project.list` (resolved registrations),
-//! `routing.preview`, `rule.list`, `script.list/read/save`, `timer.run`,
-//! `task.get` (folder timer readback), the rule worker's health (`daemon.status`),
+//! `routing.preview`, accepted trigger reads and edits, `task.get`,
 //! `workspace.list` (managed worktrees) and the fleet totals for Usage
 //! (`agent.list` counts and the `daemon.status` retention view).
 //! Each runs the same request/response validators the CLI runs.
@@ -36,14 +35,12 @@ use eliot_core::api::{
     AgentListRequest, ArchivedFilter, DaemonStatusRequest, DaemonStatusResponse,
     HarnessQuotaRequest, HarnessQuotaResponse, ManagedWorkspaceView, ModelsCatalogRequest,
     ModelsCatalogResponse, ProfileListRequest, ProfileListResponse, ProjectRegistrationView,
-    RetentionView, RoutingPreviewRequest, RoutingPreviewResponse, RuleListEntry, RuleListRequest,
-    RuleListResponse, ScriptListRequest, ScriptListResponse, ScriptReadRequest, ScriptReadResponse,
-    ScriptSaveRequest, ScriptSaveResponse, SettingsReadResponse, SettingsSaveRequest,
-    SettingsSaveResponse, TaskGetRequest, TaskGetResponse, TaskListRequest, TaskListResponse,
-    TimerRunRequest, WorkspaceListRequest, WorkspaceListResponse,
+    RetentionView, RoutingPreviewRequest, RoutingPreviewResponse, SettingsReadResponse,
+    SettingsSaveRequest, SettingsSaveResponse, TaskGetRequest, TaskGetResponse, TaskListRequest,
+    TaskListResponse, WorkspaceListRequest, WorkspaceListResponse,
     discovery::ProjectListViewRequest,
 };
-use eliot_core::{Command, Error, Result, RoutingDecision};
+use eliot_core::{Error, Result, RoutingDecision};
 use serde_json::Value;
 
 use crate::settings::{self, Preferences};
@@ -346,35 +343,6 @@ pub async fn fleet_totals(data_dir: &Path) -> Result<FleetTotals> {
     })
 }
 
-#[derive(Clone, Debug, Default)]
-pub enum RuleWorker {
-    #[default]
-    Unreadable,
-    Running,
-    Starting,
-    Down(String),
-}
-
-/// Rule worker health from the daemon's own task status.
-pub async fn rule_worker(data_dir: &Path) -> Result<RuleWorker> {
-    use eliot_core::api::WorkerTaskHealth;
-    let request = DaemonStatusRequest::default();
-    let status: DaemonStatusResponse = crate::client::call(data_dir, &request).await?;
-    Ok(status
-        .automation_tasks
-        .iter()
-        .find(|task| task.name == "rule_worker")
-        .map_or(RuleWorker::Unreadable, |task| match task.health {
-            WorkerTaskHealth::Running => RuleWorker::Running,
-            WorkerTaskHealth::Starting => RuleWorker::Starting,
-            WorkerTaskHealth::Stopped => RuleWorker::Down("stopped".to_owned()),
-            WorkerTaskHealth::Failed => RuleWorker::Down(task.failure_code.as_deref().map_or_else(
-                || "stopped after an error".to_owned(),
-                |code| format!("stopped after an error ({code})"),
-            )),
-        }))
-}
-
 /// The decision routing would record for the next launch of `role`
 /// (advisory: admission evaluates again).
 pub async fn routing_preview(data_dir: &Path, role: Option<String>) -> Result<RoutingDecision> {
@@ -502,118 +470,6 @@ pub async fn list_profiles(data_dir: &Path) -> Result<ProfileListResponse> {
     Ok(reply)
 }
 
-/// Rules of one namespace (global when `project` is absent), paging until
-/// an empty page, at most `RULE_PAGES` pages; `true` when more remain.
-pub async fn list_rules(
-    data_dir: &Path,
-    project: Option<String>,
-) -> Result<(Vec<RuleListEntry>, bool)> {
-    const RULE_PAGES: usize = 5;
-    let mut rules = Vec::new();
-    let mut after = None;
-    for _ in 0..RULE_PAGES {
-        let params = RuleListRequest {
-            project: project.clone(),
-            after: after.clone(),
-            limit: 200,
-        };
-        let reply: RuleListResponse = crate::client::call(data_dir, &params).await?;
-        if reply.rules.is_empty() {
-            return Ok((rules, false));
-        }
-        after = reply.next.clone();
-        rules.extend(reply.rules);
-        if after.is_none() {
-            return Ok((rules, false));
-        }
-    }
-    Ok((rules, true))
-}
-
-/// Existing script entries under the approved Run roots.
-pub async fn list_scripts(data_dir: &Path) -> Result<ScriptListResponse> {
-    let mut params = ScriptListRequest::default();
-    let mut roots: Vec<eliot_core::api::ScriptRootView> = Vec::new();
-    loop {
-        let reply: ScriptListResponse = crate::client::call(data_dir, &params).await?;
-        for root in reply.roots {
-            if let Some(existing) = roots.iter_mut().find(|r| r.project == root.project) {
-                existing.entries.extend(root.entries);
-                existing.truncated |= root.truncated;
-            } else {
-                roots.push(root);
-            }
-        }
-        match reply.next_cursor {
-            Some(next) => params.cursor = Some(next),
-            None => break,
-        }
-    }
-    Ok(ScriptListResponse {
-        roots,
-        next_cursor: None,
-    })
-}
-
-/// One script entry's text and revision.
-pub async fn read_script(
-    data_dir: &Path,
-    project: Option<String>,
-    path: String,
-) -> Result<ScriptReadResponse> {
-    let params = ScriptReadRequest { project, path };
-    let reply: ScriptReadResponse = crate::client::call(data_dir, &params).await?;
-    Ok(reply)
-}
-
-/// Validate (dry run) or save one script entry from `expected_revision`.
-pub async fn save_script(
-    data_dir: &Path,
-    project: Option<String>,
-    path: String,
-    expected_revision: String,
-    content: String,
-    dry_run: bool,
-) -> Result<ScriptSaveResponse> {
-    let params = ScriptSaveRequest {
-        project,
-        path,
-        expected_revision,
-        content,
-        dry_run,
-    };
-    let reply: ScriptSaveResponse = crate::client::call(data_dir, &params).await?;
-    Ok(reply)
-}
-
-/// Run one explicit occurrence of a timer (the existing Owner Run path).
-pub async fn run_timer(
-    data_dir: &Path,
-    mutation_id: String,
-    project: Option<String>,
-    rule: &str,
-) -> Result<Command> {
-    let request = TimerRunRequest::new(mutation_id, rule);
-    let request = match project {
-        Some(project) => request.in_project(project),
-        None => request,
-    };
-    let reply: Command = crate::client::call(data_dir, &request).await?;
-    Ok(reply)
-}
-
-/// Read the live Task projection for a folder timer receipt.
-pub async fn get_task(data_dir: &Path, task_id: &str) -> Result<TaskGetResponse> {
-    let request = TaskGetRequest {
-        task_id: task_id.to_owned(),
-        section: "task.md".to_owned(),
-        rev: None,
-        content_digest: None,
-        offset: None,
-    };
-    crate::client::call(data_dir, &request).await
-}
-
 pub async fn task_detail(data_dir: &Path, task_id: String) -> Result<TaskGetResponse> {
     crate::client::call(
         data_dir,
@@ -643,70 +499,6 @@ pub async fn project_tasks(
         },
     )
     .await
-}
-
-/// One approved rule source file and its byte revision (`rule.read`).
-pub async fn read_rule_file(
-    data_dir: &Path,
-    project: Option<String>,
-    path: String,
-) -> Result<eliot_core::api::RuleReadResponse> {
-    let params = eliot_core::api::RuleReadRequest { project, path };
-    let reply = crate::client::call(data_dir, &params).await?;
-    Ok(reply)
-}
-
-/// Replace a rule source file against the revision it was read at
-/// (`rule.save`); saving never runs anything.
-pub async fn save_rule_file(
-    data_dir: &Path,
-    project: Option<String>,
-    path: String,
-    expected_revision: Option<String>,
-    content: String,
-) -> Result<eliot_core::api::RuleSaveResponse> {
-    let params = eliot_core::api::RuleSaveRequest {
-        project,
-        path,
-        expected_revision,
-        content,
-    };
-    let reply = crate::client::call(data_dir, &params).await?;
-    Ok(reply)
-}
-
-/// Remove a rule source file against its revision (`rule.delete`).
-pub async fn delete_rule_file(
-    data_dir: &Path,
-    project: Option<String>,
-    path: String,
-    expected_revision: String,
-) -> Result<eliot_core::api::RuleDeleteResponse> {
-    let params = eliot_core::api::RuleDeleteRequest {
-        project,
-        path,
-        expected_revision,
-    };
-    let reply = crate::client::call(data_dir, &params).await?;
-    Ok(reply)
-}
-
-/// One rule's latest action outcome and latest refusal (`rule.get`).
-pub async fn rule_status(
-    data_dir: &Path,
-    project: Option<String>,
-    id: String,
-) -> Result<eliot_core::api::RuleShowView> {
-    let mut params = eliot_core::api::RuleGetRequest::new(id);
-    if let Some(project) = project {
-        params = params.in_project(project);
-    }
-    params.validate()?;
-    let reply = eliot_client::client_call_typed(data_dir, "rule.get", &params).await?;
-    params
-        .validate_show_response(&reply)
-        .map_err(|error| crate::client::invalid_reply("rule.get", &error.message))?;
-    Ok(reply)
 }
 
 /// Who works where in one project (`who`): each live Agent's files by

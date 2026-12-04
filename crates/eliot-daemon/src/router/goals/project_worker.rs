@@ -18,9 +18,8 @@ use crate::{
 use eliot_core::ErrorCode;
 use eliot_core::{
     Error, Event, Result, SecretPolicy,
-    api::{DEFAULT_GOAL_CHECK_TIMEOUT_MS, GoalDefinition, GoalStatus},
+    api::{DEFAULT_GOAL_CHECK_TIMEOUT_MS, GoalStatus},
 };
-use eliot_plugin::sync::LockExt;
 use serde_json::json;
 use std::{
     collections::{HashMap, HashSet},
@@ -114,7 +113,7 @@ pub(crate) async fn run_project_checks(
     mut shutdown: watch::Receiver<bool>,
 ) -> Result<()> {
     router.note_worker_task_running("project_checks");
-    let mut events = router.subscribe_rule_events();
+    let mut events = router.subscribe_events();
     let mut driver = CheckDriver {
         pending: HashMap::new(),
         in_flight: HashSet::new(),
@@ -328,41 +327,14 @@ async fn schedule_edit(router: &Router, event: Event, driver: &mut CheckDriver) 
         driver.review_event_count = driver.review_event_count.saturating_sub(removed);
         driver.pending.retain(|key, _| retained(key));
     }
-    let review = match wants_checked_review(router, &event).await {
-        Ok(review) => review,
-        Err(error) => {
-            log_error(
-                router,
-                "daemon.project_check_rule_read_failed",
-                &WorkKey {
-                    agent: event.agent.clone().unwrap_or_default(),
-                    generation: event.generation.unwrap_or_default(),
-                },
-                event.seq,
-                &error,
-            );
-            return;
-        }
-    };
-    if !review
-        && event.kind == "turn.completed"
-        && event.data["outcome"] == "success"
-        && event.data["project_check"] == "required"
-        && !router.rule_inventory_ready()
-    {
-        return;
-    }
-    if !review
-        && event.kind == "turn.completed"
+    if event.kind == "turn.completed"
         && event.data["outcome"] == "success"
         && event.data["project_check"] == "required"
         && event.data["worktree"]["fingerprint"].is_string()
     {
         settle_project_check_obligations(router, std::slice::from_ref(&event), "stale").await;
     }
-    if !review
-        && (event.source != "git" || !matches!(event.kind.as_str(), "file.changed" | "git.changed"))
-    {
+    if event.source != "git" || !matches!(event.kind.as_str(), "file.changed" | "git.changed") {
         return;
     }
     let git_only = event.kind == "git.changed";
@@ -380,14 +352,7 @@ async fn schedule_edit(router: &Router, event: Event, driver: &mut CheckDriver) 
     {
         return;
     }
-    let workspace = if review {
-        event
-            .subject
-            .as_ref()
-            .and_then(|subject| subject.workspace.as_deref())
-    } else {
-        event.data["workspace"].as_str()
-    };
+    let workspace = event.data["workspace"].as_str();
     let Some(workspace) = workspace.map(str::to_owned) else {
         return;
     };
@@ -446,21 +411,6 @@ async fn schedule_edit(router: &Router, event: Event, driver: &mut CheckDriver) 
         );
         return;
     }
-    let already_queued = driver.pending.get(&key).is_some_and(|pending| {
-        pending
-            .review
-            .iter()
-            .any(|existing| existing.seq == event.seq)
-    });
-    if review && !already_queued && driver.review_event_count >= MAX_PENDING_CHECKS {
-        log_worker(
-            router,
-            "daemon.project_check_queue_full",
-            Some(&key),
-            "pending completion obligation cap reached",
-        );
-        return;
-    }
     let deadline = Instant::now() + EDIT_DEBOUNCE;
     let pending = driver.pending.entry(key).or_insert_with(|| PendingEdit {
         seq: event.seq,
@@ -471,45 +421,6 @@ async fn schedule_edit(router: &Router, event: Event, driver: &mut CheckDriver) 
     pending.seq = pending.seq.max(event.seq);
     pending.deadline = deadline;
     pending.workspace = workspace;
-    if review
-        && !pending
-            .review
-            .iter()
-            .any(|existing| existing.seq == event.seq)
-    {
-        pending.review.push(event);
-        driver.review_event_count += 1;
-    }
-}
-
-async fn wants_checked_review(router: &Router, event: &Event) -> Result<bool> {
-    if event.kind != "turn.completed"
-        || event.data["outcome"] != "success"
-        || event.data["project_check"] != "required"
-        || !event.data["worktree"].is_object()
-    {
-        return Ok(false);
-    }
-    let Some(agent) = event.agent.as_deref() else {
-        return Ok(false);
-    };
-    let Some(agent) = router.inner.store.lock().await.get_agent(agent)? else {
-        return Ok(false);
-    };
-    if event.generation != Some(agent.generation) || agent.policy_opt_out_reason.is_some() {
-        return Ok(false);
-    }
-    let project_principal = crate::router::rule_principal(Some(&agent.project));
-    Ok(router.inner.rule_definitions.lock_recover().iter().any(
-        |((configured_principal, _), (_, rule))| {
-            let rule_principal = match configured_principal.as_str() {
-                "owner" => "owner",
-                scoped if scoped == project_principal => project_principal.as_str(),
-                _ => return false,
-            };
-            rule.matches_project_review(event, &agent.project, rule_principal)
-        },
-    ))
 }
 
 fn is_live_generation(store: &eliot_store::Store, key: &WorkKey) -> bool {
@@ -1153,73 +1064,6 @@ async fn settle_project_check_obligations(router: &Router, events: &[Event], out
                 &error,
             );
         }
-    }
-}
-
-pub(super) async fn publish_goal_worktree_pass(
-    router: &Router,
-    seq: i64,
-    fingerprint: &str,
-    definition: &GoalDefinition,
-) {
-    let Ok(events) = router.read_rule_events(seq.saturating_sub(1), seq, 1).await else {
-        return;
-    };
-    let Some(event) = events.first() else {
-        return;
-    };
-    if event.data["worktree"]["fingerprint"] != fingerprint
-        || !matches!(wants_checked_review(router, event).await, Ok(true))
-    {
-        return;
-    }
-    let (Some(agent), Some(generation), Some(workspace)) = (
-        event.agent.as_deref(),
-        event.generation,
-        event
-            .subject
-            .as_ref()
-            .and_then(|subject| subject.workspace.as_deref()),
-    ) else {
-        return;
-    };
-    let Ok(Some(agent)) = router.inner.store.lock().await.get_agent(agent) else {
-        return;
-    };
-    let Ok(projects) = crate::config::load_project_registration_config(&router.inner.data_root)
-    else {
-        return;
-    };
-    let matches_policy = projects.into_iter().any(|project| {
-        project.id == agent.project
-            && project
-                .policy
-                .and_then(|policy| policy.check)
-                .is_some_and(|check| {
-                    check.at_turn_end == Some(true)
-                        && check.argv == definition.check
-                        && definition
-                            .check_cwd
-                            .as_deref()
-                            .is_none_or(|cwd| cwd == workspace)
-                })
-    });
-    if matches_policy && let Ok(observed) = work_fingerprint(workspace).await {
-        let key = WorkKey {
-            agent: agent.id,
-            generation,
-        };
-        let changed = (observed != fingerprint).then_some(observed.as_str());
-        let claimed = router
-            .inner
-            .store
-            .lock()
-            .await
-            .claim_project_check_obligation(event);
-        if !matches!(claimed, Ok(true)) {
-            return;
-        }
-        record_worktree_check_outcome(router, &key, event, &agent.project, changed).await;
     }
 }
 

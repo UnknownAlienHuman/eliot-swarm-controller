@@ -12,14 +12,6 @@ fn dispatch_targetless_tx(
     events: &mut Vec<Event>,
     what: &str,
 ) -> Result<Option<Command>> {
-    match rules::gate_rule_action_dispatch_tx(tx, id, now, events)? {
-        rules::RuleActionDispatchGate::Ready => {}
-        rules::RuleActionDispatchGate::Held | rules::RuleActionDispatchGate::Cancelled => {
-            let command = load_command(tx, id)?
-                .ok_or_else(|| Error::new(ErrorCode::Internal, "gated command disappeared"))?;
-            return Ok(Some(command));
-        }
-    }
     update_command_state(tx, id, CommandState::Dispatched, None, None, now)?;
     events.push(insert_daemon_command_event(
         tx,
@@ -48,20 +40,10 @@ pub(super) fn dispatch_tx(
     events: &mut Vec<Event>,
 ) -> Result<Option<Command>> {
     if command.command.verb == "run" {
-        if command.target.is_some()
-            || command.command.generation.is_some()
-            || command.command.expected_generation.is_some()
-            || command.command.turn_id.is_some()
-            || command.command.request_id.is_some()
-        {
-            return Err(Error::new(
-                ErrorCode::SourceIntegrity,
-                "stored run command has an Agent binding",
-            ));
-        }
-        projects::validate_project_command_dispatch_tx(tx, command)?;
-        scripts::validate_run_dispatch_tx(tx, command)?;
-        return dispatch_targetless_tx(tx, id, command, now, events, "run command");
+        return Err(Error::new(
+            ErrorCode::NotAllowed,
+            "Run execution has been retired",
+        ));
     }
     if matches!(
         command.command.verb.as_str(),
@@ -119,14 +101,6 @@ pub(super) fn dispatch_tx(
             }
         };
         projects::validate_project_command_dispatch_tx(tx, command)?;
-        match rules::gate_rule_action_dispatch_tx(tx, id, now, events)? {
-            rules::RuleActionDispatchGate::Ready => {}
-            rules::RuleActionDispatchGate::Held | rules::RuleActionDispatchGate::Cancelled => {
-                let command = load_command(tx, id)?
-                    .ok_or_else(|| Error::new(ErrorCode::Internal, "gated command disappeared"))?;
-                return Ok(Some(command));
-            }
-        }
         if repo_git_write_blocked_tx(tx, id, &common_dir)? {
             super::queue_repository_write_tx(tx, command, now, events)?;
             let command = load_command(tx, id)?

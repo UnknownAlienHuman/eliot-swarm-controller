@@ -97,12 +97,5 @@ manager = ["codex-luna"]
 worker = ["codex-luna"]
 audit = ["codex-luna"]
 
-# Optional settings-managed backlog assignment. The key is the assignment id.
-# An empty .ready/<brief> file publishes a closed brief immediately.
-# Briefs without a marker become ready after their size and mtime stabilize.
-# [automation.assignments.review-queue]
-# folder = "C:/work/briefs"
-# workspace = "C:/work/eliot"
-# role = "worker"
-# max_busy = 2
-# interval = "30s"
+# Accept automation through the triggers API. See the trigger configuration
+# contract in docs/swarm/implementation/config.md for folder intake.

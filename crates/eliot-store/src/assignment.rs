@@ -251,7 +251,7 @@ fn require_slot(connection: &Connection, key: &str, max_busy: u64, now_ms: i64) 
     Ok(())
 }
 
-fn assignment_generation_drained(
+pub(super) fn assignment_generation_drained(
     connection: &Connection,
     agent: i64,
     generation: i64,

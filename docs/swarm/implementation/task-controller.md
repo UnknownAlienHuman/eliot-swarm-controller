@@ -44,20 +44,20 @@ Stage 8 callback and committed continuation evidence — [existing false-done co
 
 ### Folder intake
 
-A scheduled slot and a manual `timer.run` both admit a compatible folder brief
-through the same source identity. The first Task for an assignment commits its
-source binding and the cutover fence with its timer receipt. A scheduled
-admission commits the cursor in that transaction. Manual replay returns the
-original receipt and preserves the scheduled cursor. Legacy source records
-remain admitted, and explicit Owner inclusion can select an unadmitted brief
-below the legacy floor. New admissions wait for retained legacy timer outcomes.
+A cron firing and an owner `triggers.folder_intake` request both admit a folder
+brief by its original assignment key and filename. The Task admission and
+source binding commit with the cron cursor or the manual receipt in one Store
+transaction. Manual replay reads the original receipt before selecting a brief
+and preserves the scheduled cursor. Legacy source records remain admitted.
+Explicit owner inclusion can select an unadmitted brief below the legacy floor.
+Intake checks the existing stable-file or `.ready` evidence and limits active
+Tasks per assignment. Cutover waits for retained legacy timer outcomes.
 
-Compatibility maps the folder Goal check to an exact required workflow check.
-The Task result must still include that check with the original command and
-deadline. Terminal change evidence comes from publication readback. Workspace
-retirement uses verified Attempt exit. Legacy Agents drain through their existing
-completion rules and custody. A compatibility blocker is visible to the Owner.
-The durable fence prevents a switched folder from reverting to Agent intake.
+The accepted Task template names the required workflow checks. Preserve the
+previous check command and deadline when migrating a folder. Terminal change
+evidence comes from publication readback. Workspace retirement uses verified
+Attempt exit. Finish legacy Agent work with its existing completion and custody
+path before cutover. The durable folder fence preserves prior admissions.
 
 An Owner's direct CLI or Fluent launch with a managed Git Goal can admit a Task
 in its registered Project when the workflow preserves the Goal's constraints.

@@ -142,7 +142,6 @@ pub(crate) struct PatchRead {
     pub base: Option<String>,
     pub head: Option<String>,
     /// The worktree fingerprint from the same status/content snapshot, when requested.
-    pub fingerprint: Option<String>,
     pub diff: String,
     pub untracked: Vec<String>,
     /// False when the diff exceeded the read bound and was left out.
@@ -1185,15 +1184,6 @@ impl GitProbe {
         })
     }
 
-    /// The patch of a workspace against `base`, or against HEAD without one.
-    pub(crate) async fn patch_read(
-        &self,
-        workspace: &str,
-        base: Option<&str>,
-    ) -> Result<PatchRead> {
-        self.patch_read_inner(workspace, base, false).await
-    }
-
     pub(crate) async fn diff_output(
         &self,
         checkout: &crate::workspace_git::DiffCheckout,
@@ -1248,52 +1238,25 @@ impl GitProbe {
         Ok((bytes, truncated))
     }
 
-    /// The same bounded patch read, with its status snapshot bound to the
-    /// worktree fingerprint used by completion events.
-    pub(crate) async fn patch_read_with_fingerprint(
+    /// The patch of a workspace against the supplied base or HEAD.
+    pub(crate) async fn patch_read(
         &self,
         workspace: &str,
         base: Option<&str>,
-    ) -> Result<PatchRead> {
-        self.patch_read_inner(workspace, base, true).await
-    }
-
-    async fn patch_read_inner(
-        &self,
-        workspace: &str,
-        base: Option<&str>,
-        include_fingerprint: bool,
     ) -> Result<PatchRead> {
         let root = canonical_root(workspace)?;
         let deadline = Instant::now() + PROBE_TIME;
-        let overrides = if include_fingerprint {
-            let overrides = self.safe_overrides(&root, deadline).await?;
-            self.require_exact_root(&root, &overrides, deadline).await?;
-            overrides
-        } else {
-            // rev-parse uses no filters or aliases. Probe the root and read
-            // the overrides concurrently, then require both before diff/status.
-            let (overrides, exact_root) = tokio::join!(
-                self.safe_overrides(&root, deadline),
-                self.require_exact_root(&root, &[], deadline),
-            );
-            let overrides = overrides?;
-            exact_root?;
-            overrides
-        };
-        let fingerprint_status = status_args("--untracked-files=all");
-        let args = if include_fingerprint {
-            &fingerprint_status[..]
-        } else {
-            SCOPE_STATUS_ARGS
-        };
+        // rev-parse uses no filters or aliases. Resolve the root and the
+        // overrides concurrently before starting the status and diff reads.
+        let (overrides, exact_root) = tokio::join!(
+            self.safe_overrides(&root, deadline),
+            self.require_exact_root(&root, &[], deadline),
+        );
+        let overrides = overrides?;
+        exact_root?;
         let base = base.filter(|oid| is_git_oid(oid)).map(ToOwned::to_owned);
-        let status_read = self.checked(&root, args, &overrides, &[], deadline);
-        // With an explicit base, neither read needs the other's output.
-        // Fingerprints used for rule admission retain status-before-diff.
-        let (status_bytes, prefetched_patch) = if let Some(from) = base.as_deref()
-            && !include_fingerprint
-        {
+        let status_read = self.checked(&root, SCOPE_STATUS_ARGS, &overrides, &[], deadline);
+        let (status_bytes, prefetched_patch) = if let Some(from) = base.as_deref() {
             let (status, patch) = tokio::join!(
                 status_read,
                 self.read_tracked_patch(&root, from, &overrides, deadline),
@@ -1303,16 +1266,6 @@ impl GitProbe {
             (status_read.await?, None)
         };
         let status = parse_status(&status_bytes)?;
-        let fingerprint = if include_fingerprint {
-            let (dirty_digest, _) = dirty_worktree_digest(&root, &status.dirty)
-                .map_err(|reason| unavailable(&format!("workspace fingerprint: {reason}")))?;
-            Some(work_fingerprint_from_parts(
-                status.head.as_deref(),
-                &dirty_digest,
-            ))
-        } else {
-            None
-        };
         let untracked = status
             .dirty
             .iter()
@@ -1334,7 +1287,6 @@ impl GitProbe {
             root,
             base,
             head: status.head,
-            fingerprint,
             diff,
             untracked,
             complete,

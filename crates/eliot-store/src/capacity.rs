@@ -2,7 +2,7 @@
 use super::*;
 use eliot_core::ErrorCode;
 use eliot_core::api::{AccountDefinition, RoutesDefinition, ScopeLimits};
-use eliot_core::{AcceptedRouteBinding, CapacityScope, ScriptCustody};
+use eliot_core::{AcceptedRouteBinding, CapacityScope};
 
 pub(super) type PolicyLoader = dyn Fn() -> Result<ScopeLimits> + Send + Sync;
 
@@ -843,11 +843,7 @@ impl Store {
                     None,
                     now,
                 )?;
-                let custody = if orphan_possible {
-                    ScriptCustody::Degraded
-                } else {
-                    ScriptCustody::Exact
-                };
+                let custody = if orphan_possible { "degraded" } else { "exact" };
                 events.push(insert_daemon_event(
                     &tx,
                     now,
@@ -1555,9 +1551,9 @@ pub(super) fn release_owned_exit_event_tx(
         return Ok(None);
     }
     let (custody, orphan_possible) = if cfg!(windows) {
-        (ScriptCustody::Exact, false)
+        ("exact", false)
     } else {
-        (ScriptCustody::Degraded, true)
+        ("degraded", true)
     };
     insert_daemon_event(
         tx,

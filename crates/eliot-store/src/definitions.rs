@@ -6,7 +6,7 @@ use eliot_core::api::{
     BudgetDefinition, NATIVE_DEFAULT_ROUTE_MODEL, ReviewDefinition, RouteDefinition,
     RouteQualification, RouteQualificationBinding, RouteQualificationStatus,
     RouteQualificationTarget, RouteQualifyRequest, RoutesDefinition, RoutesEditRequest,
-    RoutesGetResponse, TriggerAction, TriggersDefinition, TriggersEditRequest,
+    RoutesGetResponse, TriggerDefinition, TriggersDefinition, TriggersEditRequest,
     TriggersEditResponse, TriggersGetResponse, WorkflowDefinition, WorkflowEditRequest,
     WorkflowGetResponse, default_legacy_account_id, default_legacy_profile_account_id,
 };
@@ -241,14 +241,13 @@ impl Store {
         })
     }
 
-    pub fn trigger_action_at(&self, trigger_id: &str, rev: i64) -> Result<TriggerAction> {
+    pub fn trigger_definition_at(&self, trigger_id: &str, rev: i64) -> Result<TriggerDefinition> {
         self.ensure_committed_reads()?;
         let definition: TriggersDefinition = at_revision(&self.connection, TRIGGERS, rev)?;
         definition
             .triggers
             .into_iter()
             .find(|trigger| trigger.id == trigger_id)
-            .map(|trigger| trigger.action)
             .ok_or_else(|| Error::new(ErrorCode::SourceIntegrity, "firing definition is missing"))
     }
 

@@ -5,23 +5,10 @@ use std::collections::HashSet;
 
 use super::{
     AgentResultRequest, AgentResultResponse, CommandChildrenRequest, CommandChildrenResponse,
-    CommandGetRequest, RuleGetRequest, RuleStateView, TurnGetRequest,
+    CommandGetRequest, TurnGetRequest,
 };
 use crate::ErrorCode;
 use crate::{Command, CommandState, Error, Result, Turn};
-
-impl RuleGetRequest {
-    pub fn validate_response(&self, response: &RuleStateView) -> Result<()> {
-        if self.validate().is_err()
-            || response.id != self.id
-            || response.project != self.project
-            || response.validate().is_err()
-        {
-            return Err(binding_mismatch());
-        }
-        Ok(())
-    }
-}
 
 impl CommandGetRequest {
     pub fn validate_response(&self, response: &Command) -> Result<()> {

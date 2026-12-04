@@ -137,24 +137,6 @@ fn dispatch_target_tx(tx: &Transaction<'_>, command: &CommandRecord) -> Result<(
     Ok((agent_num, agent, command_generation))
 }
 
-/// Rule-action hold gate: a held or cancelled command is reloaded and
-/// returned for the caller to commit; Ready continues dispatch.
-fn dispatch_rule_hold_tx(
-    tx: &Transaction<'_>,
-    id: &str,
-    now: i64,
-    events: &mut Vec<Event>,
-) -> Result<Option<Command>> {
-    match rules::gate_rule_action_dispatch_tx(tx, id, now, events)? {
-        rules::RuleActionDispatchGate::Ready => Ok(None),
-        rules::RuleActionDispatchGate::Held | rules::RuleActionDispatchGate::Cancelled => {
-            let command = load_command(tx, id)?
-                .ok_or_else(|| Error::new(ErrorCode::Internal, "gated command disappeared"))?;
-            Ok(Some(command))
-        }
-    }
-}
-
 /// Dispatch one `launch`: first generation, native snapshot, and starting
 /// state.
 #[allow(
@@ -1542,11 +1524,6 @@ impl Store {
             commit_transaction(tx, &self.write_faulted)?;
             return Ok(Change { value, events });
         }
-        if let Some(value) = dispatch_rule_hold_tx(&tx, id, now, &mut events)? {
-            commit_transaction(tx, &self.write_faulted)?;
-            return Ok(Change { value, events });
-        }
-
         let held: Option<Command> = match command.command.verb.as_str() {
             "attach" | "detach" => {
                 observer::dispatch(&tx, &command, &agent, now, &mut events)?;

@@ -6,7 +6,7 @@
 //! daemon (`agent.list` with `project`, paged, so a project is never
 //! limited to the sidebar's loaded rows) with queued launches, and the
 //! project check. Right: who works where (`who`, by Git) with Note to
-//! project agents, branches and worktrees and the project's automations.
+//! project agents, branches, worktrees and accepted triggers.
 //! A project's name opens it; Back returns.
 
 use super::assignment_ui::{self, AssignMsg};
@@ -244,9 +244,6 @@ impl DesktopApp {
         self.read_project(context);
         if !self.settings.loaded {
             self.load_settings(context);
-        }
-        if !self.automation.read() {
-            self.load_rules(context);
         }
         true
     }
@@ -548,22 +545,43 @@ impl DesktopApp {
             .flat_map(|group| group.rows.iter().map(|line| line.title.clone()))
             .collect();
         let manager = self.manager_view(live);
-        // This project's automations: its rules and the brief queues that
-        // start tasks in its checkout.
-        let key = nav::path_key(&state.checkout);
-        let cards: Vec<(String, crate::controls::StatusTone)> = self
-            .automation_cards()
-            .into_iter()
-            .filter(|card| {
-                card.rule
-                    .as_ref()
-                    .is_some_and(|rule| rule.key.0.as_deref() == Some(state.id.as_str()))
-                    || (card.assignment.is_some()
-                        && card.paths.iter().any(|(label, path)| {
-                            *label == "Works in" && nav::path_key(path) == key
-                        }))
+        let trigger_rows: Vec<(String, crate::controls::StatusTone)> = self
+            .triggers
+            .checkpoints
+            .iter()
+            .filter_map(|checkpoint| {
+                let trigger = self
+                    .triggers
+                    .definition
+                    .as_ref()?
+                    .triggers
+                    .iter()
+                    .find(|trigger| trigger.id == checkpoint.trigger_id)?;
+                let belongs = match &trigger.action {
+                    eliot_core::api::TriggerAction::Task { definition } => {
+                        definition.project_id == state.id
+                    }
+                    eliot_core::api::TriggerAction::Message { .. } => false,
+                };
+                belongs.then(|| {
+                    let (label, tone) = if let Some(reason) = &checkpoint.disabled_reason {
+                        (
+                            format!("Disabled: {reason}"),
+                            crate::controls::StatusTone::Failed,
+                        )
+                    } else if checkpoint.pending.is_some() {
+                        (
+                            "Pending firing".to_owned(),
+                            crate::controls::StatusTone::Pending,
+                        )
+                    } else if trigger.enabled {
+                        ("Enabled".to_owned(), crate::controls::StatusTone::Active)
+                    } else {
+                        ("Disabled".to_owned(), crate::controls::StatusTone::Neutral)
+                    };
+                    (label, tone)
+                })
             })
-            .map(|card| (card.state.label(), card.state.tone()))
             .collect();
         let who = state.who.clone().map(|read| {
             read.map(|reply| WhoView {
@@ -607,7 +625,7 @@ impl DesktopApp {
             worktrees,
             check,
             usage,
-            automations: cards,
+            triggers: trigger_rows,
             who,
             send: context.forward(),
         })
@@ -777,7 +795,7 @@ pub(super) struct ProjectInput {
     worktrees: Vec<WorktreeLine>,
     check: Option<CheckView>,
     usage: Option<String>,
-    automations: Vec<(String, crate::controls::StatusTone)>,
+    triggers: Vec<(String, crate::controls::StatusTone)>,
     who: Option<Fallible<WhoView>>,
     send: Callback<Message>,
 }
@@ -883,7 +901,7 @@ impl Component for ProjectView {
         let right = vec![
             KeyedView::new("who", who_panel(input, context)),
             KeyedView::new("worktrees", worktrees_panel(input, context)),
-            KeyedView::new("automations", automations_panel(input, context)),
+            KeyedView::new("triggers", triggers_panel(input, context)),
         ];
         items.push(KeyedView::new(
             "columns",
@@ -1294,21 +1312,21 @@ fn worktrees_panel(input: &ProjectInput, context: &mut ViewContext<ProjectView>)
     page_ui::panel(tokens::spacing::ROW_GAP, rows)
 }
 
-fn automations_panel(input: &ProjectInput, context: &mut ViewContext<ProjectView>) -> View {
+fn triggers_panel(input: &ProjectInput, context: &mut ViewContext<ProjectView>) -> View {
     let manage: View = controls::text_button()
-        .automation_name("Manage automations")
+        .automation_name("Manage triggers")
         .on_click(context.message(Message::Shell(ShellMsg::PlaceOpened(
             super::page_ui::Place::Automations,
         ))))
         .content(controls::label("Manage"))
         .into();
     let running = input
-        .automations
+        .triggers
         .iter()
         .filter(|(label, _)| label == "Running")
         .count();
     let attention = input
-        .automations
+        .triggers
         .iter()
         .filter(|(_, tone)| {
             matches!(
@@ -1317,16 +1335,16 @@ fn automations_panel(input: &ProjectInput, context: &mut ViewContext<ProjectView
             )
         })
         .count();
-    let summary = match input.automations.len() {
-        0 => "None for this project".to_owned(),
+    let summary = match input.triggers.len() {
+        0 => "No accepted Task triggers for this project".to_owned(),
         total => {
-            let mut parts = vec![format!("{running} running")];
+            let mut parts = vec![format!("{running} enabled")];
             if attention > 0 {
                 parts.push(format!("{attention} need attention"));
             }
             let rest = total - running - attention;
             if rest > 0 {
-                parts.push(format!("{rest} off or paused"));
+                parts.push(format!("{rest} disabled"));
             }
             parts.join(" · ")
         }
@@ -1334,7 +1352,7 @@ fn automations_panel(input: &ProjectInput, context: &mut ViewContext<ProjectView
     page_ui::panel(
         tokens::spacing::SM,
         vec![
-            KeyedView::new("head", page_ui::panel_head("Automations", Some(manage))),
+            KeyedView::new("head", page_ui::panel_head("Triggers", Some(manage))),
             KeyedView::new(format!("summary:{summary}"), controls::body(summary)),
         ],
     )
