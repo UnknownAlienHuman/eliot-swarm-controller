@@ -430,6 +430,16 @@ pub async fn with_runtime_spawner<T>(
     RUNTIME_SPAWNER.scope(spawner, run).await
 }
 
+/// Give a Windows console child an invisible console that its tools can inherit.
+#[cfg(windows)]
+#[expect(
+    clippy::disallowed_types,
+    reason = "This helper configures console creation for the caller's owned process."
+)]
+pub fn hide_console(command: &mut Command) {
+    command.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
+}
+
 /// Start a configured vendor process in the current Runtime's Job when attached.
 #[cfg(windows)]
 #[expect(
@@ -1034,7 +1044,7 @@ impl NativeChild {
             .kill_on_drop(true);
 
         #[cfg(windows)]
-        crate::native_cli::hide_console(&mut command);
+        hide_console(&mut command);
 
         #[expect(
             clippy::disallowed_types,

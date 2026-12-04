@@ -10,10 +10,12 @@ use eliot_core::{Error, Result};
 use tokio::{
     io::AsyncWriteExt,
     sync::watch,
-    time::{Instant, timeout, timeout_at},
+    time::{Instant, timeout_at},
 };
 
 use crate::{native_transport::NativeChild, session::EVENT_DEADLINE};
+
+pub use crate::native_cli::kill_and_reap;
 
 const PLUGIN_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(1);
 
@@ -98,66 +100,6 @@ pub async fn wait_for_native_tail<S>(
         }
     }
 }
-
-/// Grace for reaping a metadata reader child after the kill signal.
-const KILL_GRACE: Duration = Duration::from_secs(2);
-
-/// Best-effort kill plus bounded reap, reporting positive exit proof: true
-/// only when the child's exit was actually reaped. `kill_on_drop` remains
-/// the backstop if this future is itself cancelled.
-///
-/// Unix: the child must lead its own process group (one-shot spawns set
-/// `process_group(0)`), so the group signal addresses only this family. The
-/// group is signalled while the child is still unreaped, which anchors the
-/// numeric PGID against reuse. Windows families are contained by the
-/// caller's kill-on-close Job instead; this helper only signals the child.
-pub async fn kill_and_reap(child: &mut tokio::process::Child) -> bool {
-    // `start_kill` signals only; `kill` would already wait unboundedly for
-    // exit (tokio `Child::kill` awaits `wait`), so the single bounded wait
-    // below is the only blocking call in cleanup.
-    kill_child_group(child);
-    let _ = child.start_kill();
-    let reaped = timeout(KILL_GRACE, child.wait())
-        .await
-        .is_ok_and(|wait| wait.is_ok());
-    if !reaped {
-        // The pid is still ours (unreaped), so signalling the group again
-        // remains addressed at our family and catches grandchildren born
-        // after the first signal.
-        kill_child_group(child);
-    }
-    reaped
-}
-
-/// Signal the one-shot child's own process group. Best effort: an
-/// already-exited child reports ESRCH, which needs no handling.
-#[cfg(unix)]
-#[allow(
-    unsafe_code,
-    reason = "One-shot group kill: pre-exec group leadership plus an unreaped pid anchors the target group."
-)]
-fn kill_child_group(child: &tokio::process::Child) {
-    let Some(pid) = child.id() else {
-        return;
-    };
-    let Ok(pgid) = libc::pid_t::try_from(pid) else {
-        return;
-    };
-    if pgid <= 1 {
-        // Never broadcast: a group id of 0 or 1 is not our one-shot family.
-        return;
-    }
-    // SAFETY: kill takes no pointers; the pgid names our unreaped one-shot
-    // child, which leads its own group, so no other family is signalled.
-    unsafe {
-        libc::kill(-pgid, libc::SIGKILL);
-    }
-}
-
-/// Windows one-shot families die with the caller's kill-on-close Job; there
-/// is no group signal to send here.
-#[cfg(not(unix))]
-fn kill_child_group(_child: &tokio::process::Child) {}
 
 /// Called only after the same session's confirmed exit. Give the existing pump
 /// and event owner one bounded settlement window; never manufacture a terminal
