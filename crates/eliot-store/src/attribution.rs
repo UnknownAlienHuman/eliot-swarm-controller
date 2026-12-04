@@ -23,11 +23,12 @@ use eliot_core::{
     api::{
         ClaimConflict, ClaimListRequest, ClaimListResponse, ClaimReleaseRequest,
         ClaimReleaseResponse, ClaimSetRequest, ClaimSetResponse, ClaimView, MAX_CLAIMS_PER_AGENT,
-        MAX_WHO_WORKERS, claim_globs_overlap_normalized, normalize_claim_glob,
+        MAX_WHO_TASKS, MAX_WHO_WORKERS, WhoTaskCommit, claim_globs_overlap_normalized,
+        normalize_claim_glob,
     },
     parse_agent_id,
 };
-use rusqlite::{Transaction, TransactionBehavior, params};
+use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
 use serde_json::json;
 use std::collections::HashMap;
 
@@ -49,6 +50,21 @@ pub struct WhoWorkerRow {
     pub project: String,
     pub workspace: Option<String>,
     pub chat: bool,
+}
+
+/// Registered Git binding and retained Task scope for one bounded `who` row.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WhoTaskAttributionRow {
+    pub attribution: WhoTaskCommit,
+    pub checkout: String,
+    pub repo_common_dir: String,
+    pub candidates: Vec<WhoTaskCommitCandidate>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WhoTaskCommitCandidate {
+    pub generation: i64,
+    pub oid: String,
 }
 
 impl Store {
@@ -161,6 +177,103 @@ impl Store {
             });
         }
         Ok((workers, truncated))
+    }
+
+    /// Read bounded Task scopes and exact retained commit candidates for
+    /// attribution. Git trailers are verified by the Router against these
+    /// object IDs before they are returned to the caller.
+    pub fn who_task_attributions(
+        &self,
+        principal: &str,
+        project: Option<&str>,
+    ) -> Result<(Vec<WhoTaskAttributionRow>, bool)> {
+        let project = self.resolve_who_scope(principal, project)?;
+        let limit = i64::try_from(MAX_WHO_TASKS + 1).unwrap_or(i64::MAX);
+        let mut statement = self
+            .connection
+            .prepare(
+                "SELECT t.id,t.project_id,t.scope,r.checkout,r.repo_common_dir
+             FROM tasks t JOIN project_registrations r ON r.id=t.project_id
+             WHERE (?1 IS NULL OR t.project_id=?1)
+             ORDER BY t.updated_at DESC,t.id ASC LIMIT ?2",
+            )
+            .map_err(sql_error)?;
+        let tasks = statement
+            .query_map(params![project, limit], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                ))
+            })
+            .map_err(sql_error)?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(sql_error)?;
+        let truncated = tasks.len() > MAX_WHO_TASKS;
+        let mut rows = Vec::with_capacity(tasks.len().min(MAX_WHO_TASKS));
+        for (task, task_project, scope, checkout, repo_common_dir) in
+            tasks.into_iter().take(MAX_WHO_TASKS)
+        {
+            rows.push(WhoTaskAttributionRow {
+                attribution: WhoTaskCommit {
+                    task,
+                    project: task_project,
+                    scope: serde_json::from_value(decode_json(&scope)?).map_err(|_| {
+                        Error::new(ErrorCode::Internal, "invalid retained Task scope")
+                    })?,
+                    commits: Vec::new(),
+                },
+                checkout,
+                repo_common_dir,
+                candidates: Vec::new(),
+            });
+        }
+        let mut wip = self
+            .connection
+            .prepare_cached(
+                "SELECT i.gen,json_extract(i.wip_json,'$.commit'),
+                            json_extract(c.workspace_json,'$.repo_common_dir')
+                 FROM task_runtime_intents i
+                 JOIN task_attempt_custody c USING (task_id, gen, attempt_id)
+                 WHERE i.task_id=?1 AND i.kind='stop' AND i.state='confirmed_absent'
+                   AND i.wip_json IS NOT NULL AND c.workspace_json IS NOT NULL
+                 ORDER BY i.gen DESC,i.updated_at DESC,i.op_id DESC LIMIT 1",
+            )
+            .map_err(sql_error)?;
+        let mut merged = self
+            .connection
+            .prepare_cached(
+                "SELECT s.gen,t.merged_oid,s.common_dir FROM tasks t
+                 JOIN integration_steps s ON s.task_id=t.id AND s.new_oid=t.merged_oid
+                   AND s.kind='push_main' AND s.state='done' AND s.outcome='published'
+                 WHERE t.id=?1 AND t.merged_oid IS NOT NULL
+                 ORDER BY s.gen DESC,s.updated_at DESC,s.id DESC LIMIT 1",
+            )
+            .map_err(sql_error)?;
+        for row in &mut rows {
+            let registered = eliot_core::workspace_path_key(&row.repo_common_dir);
+            for query in [&mut wip, &mut merged] {
+                let candidate = query
+                    .query_row([&row.attribution.task], |result| {
+                        Ok((
+                            result.get::<_, i64>(0)?,
+                            result.get::<_, String>(1)?,
+                            result.get::<_, String>(2)?,
+                        ))
+                    })
+                    .optional()
+                    .map_err(sql_error)?;
+                if let Some((generation, oid, common_dir)) = candidate
+                    && eliot_core::workspace_path_key(&common_dir) == registered
+                {
+                    row.candidates
+                        .push(WhoTaskCommitCandidate { generation, oid });
+                }
+            }
+        }
+        Ok((rows, truncated))
     }
 
     /// Non-terminal Agent counts per admitted workspace, across all

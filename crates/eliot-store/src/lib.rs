@@ -52,7 +52,7 @@ mod settings;
 pub use settings::SettingsRouteUpdate;
 mod status_views;
 
-pub use attribution::WhoWorkerRow;
+pub use attribution::{WhoTaskAttributionRow, WhoTaskCommitCandidate, WhoWorkerRow};
 pub use capacity::{
     CapacityIdentity, OwnedExitProof, RecordedProcess, RestartResumeCandidate, RetainedGeneration,
 };
