@@ -1,7 +1,7 @@
 use super::*;
 use eliot_core::ErrorCode;
 
-pub(super) const CURRENT_SCHEMA_VERSION: i64 = EVENT_COMPACTION_COVERAGE_VERSION;
+pub(super) const CURRENT_SCHEMA_VERSION: i64 = EVENT_COMPACTION_KIND_VERSION;
 const HARNESS_CHECK_SCHEMA_VERSION: i64 = 112;
 const WORK_TRUTH_VERSION: i64 = 113;
 const WORK_TRUTH_INTENT_VERSION: i64 = 114;
@@ -92,6 +92,7 @@ const SUPERSEDED_READBACK_SETTLE_VERSION: i64 = 199;
 const TASK_PLAN_REPLAY_PROOF_VERSION: i64 = 200;
 const TASK_ADOPTION_PENDING_VERSION: i64 = 201;
 const EVENT_COMPACTION_COVERAGE_VERSION: i64 = 202;
+const EVENT_COMPACTION_KIND_VERSION: i64 = 203;
 
 pub(super) fn validate_read_only_schema(connection: &Connection) -> Result<()> {
     let has_versions: bool = connection
@@ -4270,6 +4271,18 @@ impl Store {
                      seq INTEGER PRIMARY KEY
                  );",
                 Some(EVENT_COMPACTION_COVERAGE_VERSION),
+            )?;
+        }
+        if current < EVENT_COMPACTION_KIND_VERSION {
+            // The trigger scan resolves a tombstoned hole against the
+            // subscriber's kind, so record each removed row's kind. Every
+            // tombstone ever written comes from the plan-replay compaction,
+            // which only removes task.plan_replayed rows.
+            self.migrate_sql(
+                "ALTER TABLE event_compaction_coverage ADD COLUMN kind TEXT;
+                 UPDATE event_compaction_coverage SET kind='task.plan_replayed'
+                 WHERE kind IS NULL;",
+                Some(EVENT_COMPACTION_KIND_VERSION),
             )?;
         }
         Ok(())

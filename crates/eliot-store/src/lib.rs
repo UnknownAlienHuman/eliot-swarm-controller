@@ -57,6 +57,7 @@ mod definitions;
 mod folder_intake;
 mod trigger_checkpoints;
 pub use definitions::{AcceptedWorkflowPolicy, is_definition_decode_failure};
+pub use event_coverage::CompactionGap;
 pub use folder_intake::FolderTaskInput;
 pub use trigger_checkpoints::{TriggerAdmission, TriggerSettlement};
 mod failed_custody;

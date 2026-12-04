@@ -258,9 +258,11 @@ The config revision guards replacement of the full definition. A trigger
 keeps its definition revision, cursor and pending ID when an edit leaves that
 trigger unchanged. Before preparing a pending action again, the scheduler
 reads the firing's ordinary admission receipt by ID. Sequences removed by a
-recorded non-destructive compaction are proven-removed history rather than a
-source gap: the scheduler skips them while scanning and holds the revision
-only on an unproven hole.
+recorded non-destructive compaction resolve per subscription while scanning:
+holes no tombstone can match pass silently, a kind-matching tombstone fires
+once when the filter needs no removed data, and anything else — an
+untombstoned sequence, an unrecorded kind, or a filter needing the removed
+data — holds the revision as a gap.
 
 Идентичность срабатывания — (trigger id, ревизия, плановое время UTC) для cron или (trigger id, ревизия, Event.seq) для события; из неё получается устойчивый admission id. Scheduler хранит в Store курсор и не больше одного pending firing на trigger id. Правка сохраняет прежний pending с исходной ревизией и источником. До отправки pending сохраняется. Обычный Task или Envelope, его admission receipt и продвижение курсора фиксируются одной транзакцией Store. Окончательный отказ продвигает курсор при закрытии pending. После принятия действие принадлежит обычной Task/Delivery. Её последующая предметная неудача не отключает trigger.
 
