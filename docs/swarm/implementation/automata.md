@@ -267,7 +267,7 @@ Task wall/USD budget and daemon-loss policy keep their own clock and accounting 
 | checking | `check_infra` | CheckRun.error_retries < 2 после этого | = | — | новый CheckRun; повтор на том же subject\_key для change или no\_change |
 | checking | `check_infra` | CheckRun.error_retries >= 2 после этого | held(infra) | — | Stop infra; владелец получает уведомление |
 | running | `result_unavailable` | The frozen result or its verification inputs cannot be captured or read <!-- reducer: unreadable_subject --> | held(infra) | — | Preserve the observation and request park. A captured scope violation settles through `checks_red` after park (see the result-settlement entry in the [code map](../code-map.toml)). |
-| running | `continue_false_done` | Park proved and a spent Attempt retains its native session <!-- reducer: resumable --> | = | — | Resume that Attempt with the missing diff finding. |
+| running | `continue_false_done` | Park proved and a spent Attempt retains its native session <!-- reducer: resumable --> | = | — | Resume that Attempt with the finding for the missing committed diff or report content. |
 | running | `continue_false_done` | No resumable session and attempts remain <!-- reducer: no_session --> | ready | — | Recheck admission for a fresh Attempt. |
 | running | `continue_false_done` | No resumable session and no attempts remain <!-- reducer: budget --> | held(budget) | — | Save the wait and its reason. |
 | checking | `check_outcome_unknown` | Execution cannot be proven, including loss of a running CheckRun at restart <!-- reducer: result_unknown --> | held(infra) | — | Settle the same CheckRun as error and notify the Owner. |

@@ -691,6 +691,7 @@ pub enum TaskResultTransition {
     Change,
     NoChange,
     MissingChange,
+    MissingReport,
     Report { review: bool },
     ReportOwnerGate,
     Unavailable,
@@ -1218,7 +1219,7 @@ pub fn reduce_task_execution(
                 TaskResultTransition::Report { review: false } => RESULT_REPORT_DONE,
                 TaskResultTransition::ReportOwnerGate => RESULT_REPORT_GATE,
                 TaskResultTransition::Unavailable => RESULT_UNAVAILABLE,
-                TaskResultTransition::MissingChange => {
+                TaskResultTransition::MissingChange | TaskResultTransition::MissingReport => {
                     state.false_done = state.false_done.saturating_add(1);
                     if state.false_done < 2 {
                         RESULT_MISSING
@@ -1230,8 +1231,16 @@ pub fn reduce_task_execution(
                 }
             };
             rule.apply_task(&mut state)?;
+            if matches!(
+                result,
+                TaskResultTransition::Report { .. } | TaskResultTransition::ReportOwnerGate
+            ) {
+                state.false_done = 0;
+            }
             let reason = match result {
-                TaskResultTransition::MissingChange => "false_done",
+                TaskResultTransition::MissingChange | TaskResultTransition::MissingReport => {
+                    "false_done"
+                }
                 TaskResultTransition::Report { review: false } => "report_accepted",
                 _ => "task_result",
             };

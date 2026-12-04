@@ -23,6 +23,7 @@ use eliot_core::{
 use std::num::NonZeroU64;
 
 const CURRENT_DONE: &str = "AND t.status='running' AND a.status='running'";
+pub(super) const MISSING_REPORT_DETAIL: &str = "Swarm found no report content in this submission. Submit the complete report that addresses the Task criteria in task.done text. Include the findings themselves so Swarm can retain them as the report artifact.";
 
 const READY_CHECK: &str = "
     FROM tasks t JOIN task_attempts a ON a.attempt_id=t.current_attempt_id
@@ -86,6 +87,7 @@ pub enum TaskDoneObservation {
         verification_rejection: Option<String>,
     },
     MissingChange(String),
+    MissingReport,
     Report,
     Unavailable(String),
 }
@@ -551,6 +553,9 @@ impl Store {
                 }
                 TaskDoneObservation::MissingChange(detail) if task.kind == TaskKind::Change => {
                     (TaskResultTransition::MissingChange, "task.false_done", Some(detail))
+                }
+                TaskDoneObservation::MissingReport if task.kind == TaskKind::Report => {
+                    (TaskResultTransition::MissingReport, "task.false_done", Some(MISSING_REPORT_DETAIL.to_owned()))
                 }
                 TaskDoneObservation::Report if task.kind == TaskKind::Report => {
                     let artifact = submission.request.text.as_ref().filter(|text| !text.trim().is_empty())
