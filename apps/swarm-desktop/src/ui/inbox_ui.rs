@@ -271,6 +271,7 @@ fn kind_title(kind: OwnerInboxKind) -> &'static str {
         OwnerInboxKind::CleanupWorktrees => "Worktrees awaiting a decision",
         OwnerInboxKind::ProjectCheck => "Project checks with unknown outcome",
         OwnerInboxKind::TaskWait => "Waiting Tasks",
+        OwnerInboxKind::TriggerWait => "Disabled triggers",
     }
 }
 
@@ -292,6 +293,7 @@ fn kind_word(kind: OwnerInboxKind) -> &'static str {
         OwnerInboxKind::CleanupWorktrees => "Worktree cleanup",
         OwnerInboxKind::ProjectCheck => "Check outcome unknown",
         OwnerInboxKind::TaskWait => "Task wait",
+        OwnerInboxKind::TriggerWait => "Disabled trigger",
     }
 }
 
@@ -310,6 +312,7 @@ fn kind_count(kind: OwnerInboxKind, count: usize) -> String {
         OwnerInboxKind::Handoff => ("handoff to check", "handoffs to check"),
         OwnerInboxKind::WorkNotInGit => ("item not in Git", "items not in Git"),
         OwnerInboxKind::TaskWait => ("waiting Task", "waiting Tasks"),
+        OwnerInboxKind::TriggerWait => ("disabled trigger", "disabled triggers"),
         OwnerInboxKind::HarnessAuth => ("sign-in", "sign-ins"),
         OwnerInboxKind::ArtifactCapacity => ("capacity warning", "capacity warnings"),
         OwnerInboxKind::CleanupWorktrees => ("cleanup sweep", "cleanup sweeps"),

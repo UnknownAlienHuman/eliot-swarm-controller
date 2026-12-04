@@ -186,6 +186,7 @@ pub(super) fn project_into(
     project_goals(connection, now, items, &mut liveness, &[])?;
     project_launch_intents(connection, now, items, &mut liveness, &[])?;
     project_task_owner_waits(connection, now, items, None)?;
+    project_trigger_waits(connection, now, items, &mut liveness, &[])?;
     project_task_scoped_waits(connection, now, items, None, None)?;
     project_supervisor_waits(connection, now, items, None)?;
     project_assignment_waits(connection, now, items, &mut liveness, &[])?;
@@ -261,6 +262,7 @@ pub(crate) fn project_item(
     ) -> eliot_core::Result<()>;
     let (projector, key): (Projector, &str) = match kind {
         OwnerInboxKind::TaskWait => return Ok(None),
+        OwnerInboxKind::TriggerWait => (project_trigger_waits, subject),
         OwnerInboxKind::ArtifactCapacity => {
             return if subject == ARTIFACT_LEDGER_SUBJECT {
                 artifact_capacity_item(db)
@@ -3346,6 +3348,44 @@ fn project_assignment_waits(
                 vec![inspect],
             ));
         }
+    }
+    Ok(())
+}
+
+fn project_trigger_waits(
+    db: &Connection,
+    now: i64,
+    items: &mut dyn OwnerInboxItemSink,
+    _stats: &mut SwarmLiveness,
+    bindings: &[&dyn ToSql],
+) -> eliot_core::Result<()> {
+    // Acknowledgement hides this notification. Accepting a new definition
+    // closes it in the same transaction that supersedes the held revision.
+    let mut statement = projection_query(
+        db,
+        "SELECT thread, delivery_id, admitted_at FROM messages
+         WHERE recipient=0 AND owner_wait_closed_at IS NULL
+           AND thread GLOB 'trigger:*' AND read_at IS NULL",
+        "thread=?1",
+        bindings,
+    )?;
+    let mut rows = statement.query(bindings).map_err(sql_error!())?;
+    while let Some(row) = rows.next().map_err(sql_error!())? {
+        let envelope =
+            super::coordination::owner_wait_envelope_on(db, row.get(1).map_err(sql_error!())?)?;
+        let mut entry = item(
+            OwnerInboxKind::TriggerWait,
+            row.get(0).map_err(sql_error!())?,
+            envelope.id.clone(),
+            now,
+            row.get(2).map_err(sql_error!())?,
+            &envelope.wait.reason,
+            None,
+            Vec::new(),
+        );
+        entry.envelope = Some(envelope);
+        entry.blocks_work = true;
+        items.push(entry);
     }
     Ok(())
 }
