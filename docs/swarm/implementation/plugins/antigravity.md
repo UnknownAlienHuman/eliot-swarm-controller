@@ -6,7 +6,9 @@
 
 **Вход/выход.** Общие команды [README.md](README.md); внешний профиль использует agy acp. Runtime kind = local.
 
-**Статус проверки.** Windows, 04.12.2026, Antigravity CLI `1.5.23`, `gemini-4-neon`, Swarm `6b93f916b`. На приватном стенде doctor подтвердил закреплённый исполняемый файл и ревизию профиля. AgentGeneration и TaskAttempt завершили нативный prompt, получили `cancelled` на точном прерывании и загрузили исходный ID сессии после остановки. Проверка в Linux-образе остаётся открытой.
+**Release and ACP evidence.** On 2026-12-04, the official Windows x64 and Linux x64 update manifests both advertised Antigravity CLI `1.5.24`. The installed CLI reported `1.5.23`. In an isolated Windows run, the downloaded `1.5.24` binary matched the published SHA-512 and had a valid Google LLC signature. Its reported binary and ACP agent versions were both `1.5.24`. A standalone `initialize` request using the route doctor's parameters negotiated ACP v1 and returned `loadSession: true`. [Windows manifest](https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/windows_amd64.json), [Linux manifest](https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/linux_amd64.json)
+
+**Runtime execution evidence.** Windows, 2026-12-04, Antigravity CLI `1.5.23`, `gemini-4-neon`, Swarm `6b93f916b`. On the private stand, doctor confirmed the pinned executable and profile revision. Both AgentGeneration and TaskAttempt completed a native prompt, observed `cancelled` for an exact-turn interrupt, and loaded the same native session ID after stop. End-to-end execution of `1.5.24`, recovery of a lost `session/prompt` reply, and Runtime qualification for the Linux image remain open.
 
 ## Контракт API
 
