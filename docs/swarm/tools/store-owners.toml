@@ -1007,9 +1007,9 @@ callers = [
 
 [[table]]
 name = "external_call_id_policy"
-owner = "src/retention.rs"
+owner = "src/lib.rs"
 legacy_writers = []
-callers = ["src/schema.rs", "src/lib.rs", "src/admission.rs"]
+callers = ["src/maintenance.rs", "src/router.rs", "src/router/config_ops.rs"]
 
 [[table]]
 name = "writes"
