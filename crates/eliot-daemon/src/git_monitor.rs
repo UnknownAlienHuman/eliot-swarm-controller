@@ -5,7 +5,7 @@
 
 use crate::platform::{OwnedChild, is_reparse_point};
 use eliot_core::ErrorCode;
-use eliot_core::api::is_git_oid;
+use eliot_core::api::{MAX_WHO_PATHS, is_git_oid};
 use eliot_core::{Error, GitBaseline, GitCommit, GitPathStatus, GitSnapshot, GitWorkProbe, Result};
 use sha2::{Digest, Sha256};
 use std::{
@@ -1449,6 +1449,125 @@ impl GitProbe {
         }
         let overrides = self.safe_overrides(root, deadline).await?;
         self.run(root, args, &overrides, &[], deadline).await
+    }
+
+    /// Return path evidence only when the exact retained object carries the
+    /// expected Task and generation trailers in the registered repository.
+    pub(crate) async fn task_commit_attribution(
+        &self,
+        root: &Path,
+        common_dir: &Path,
+        oid: &str,
+        task: &str,
+        generation: i64,
+        deadline: Instant,
+    ) -> Result<Option<(GitCommit, bool)>> {
+        if !is_git_oid(oid) || generation <= 0 || task.trim().is_empty() {
+            return Ok(None);
+        }
+        let common_dir_output = self
+            .workspace_command(root, &["rev-parse", "--git-common-dir"], deadline)
+            .await?;
+        if common_dir_output.code != 0 {
+            return Ok(None);
+        }
+        let reported = String::from_utf8(common_dir_output.stdout)
+            .map_err(|_| unavailable("Git common directory is not UTF-8"))?;
+        let reported = PathBuf::from(reported.trim());
+        let reported = if reported.is_absolute() {
+            reported
+        } else {
+            root.join(reported)
+        };
+        let (Ok(reported), Ok(expected)) =
+            (fs::canonicalize(reported), fs::canonicalize(common_dir))
+        else {
+            return Ok(None);
+        };
+        if reported != expected {
+            return Ok(None);
+        }
+        let binding = GitBinding {
+            git_dir: &expected,
+            common_dir: &expected,
+        };
+        let headers = self
+            .workspace_command_bound(
+                root,
+                &[
+                    "show",
+                    "-s",
+                    "--format=%H%x00%(trailers:only,unfold)",
+                    "--no-show-signature",
+                    oid,
+                    "--",
+                ],
+                binding,
+                deadline,
+            )
+            .await?;
+        if headers.code != 0 {
+            return Ok(None);
+        }
+        let headers = std::str::from_utf8(&headers.stdout)
+            .map_err(|_| unavailable("Git commit trailers are not UTF-8"))?;
+        let Some((actual_oid, trailers)) = headers.split_once('\0') else {
+            return Ok(None);
+        };
+        let expected_task = format!("Swarm-Task: {task}");
+        let expected_gen = format!("Swarm-Gen: {generation}");
+        let mut task_trailers = trailers
+            .lines()
+            .filter(|line| line.starts_with("Swarm-Task:"));
+        let mut gen_trailers = trailers
+            .lines()
+            .filter(|line| line.starts_with("Swarm-Gen:"));
+        if actual_oid != oid
+            || task_trailers.next() != Some(expected_task.as_str())
+            || task_trailers.next().is_some()
+            || gen_trailers.next() != Some(expected_gen.as_str())
+            || gen_trailers.next().is_some()
+        {
+            return Ok(None);
+        }
+        let paths = self
+            .workspace_command_bound(
+                root,
+                &[
+                    "diff-tree",
+                    "--no-ext-diff",
+                    "--no-textconv",
+                    "--no-commit-id",
+                    "--name-only",
+                    "-z",
+                    "-r",
+                    "-m",
+                    "--root",
+                    "--no-renames",
+                    oid,
+                    "--",
+                ],
+                binding,
+                deadline,
+            )
+            .await?;
+        if paths.code != 0 {
+            return Ok(None);
+        }
+        let mut paths = parse_paths(&paths.stdout)?
+            .into_iter()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect::<Vec<_>>();
+        let truncated = paths.len() > MAX_WHO_PATHS;
+        paths.truncate(MAX_WHO_PATHS);
+        Ok(Some((
+            GitCommit {
+                oid: oid.to_owned(),
+                paths,
+            },
+            truncated,
+        )))
     }
 
     /// Collect the daemon-owned bare repository under its exclusive write lane.

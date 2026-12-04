@@ -130,10 +130,14 @@ pub struct AdhocLaunchDefaults {
 }
 
 /// Bounded metadata-only native integration inventory.
+pub type NativeAuthEnvironment = Vec<(std::ffi::OsString, std::ffi::OsString)>;
+
 #[derive(Clone, Copy, Debug)]
 pub struct NativeAuthInventory {
     pub arguments: &'static [&'static str],
     pub decode_ids: fn(&[u8]) -> Option<Vec<String>>,
+    /// Optional environment roots for an Owner login store owned by the harness.
+    pub environment: Option<fn(&std::path::Path) -> NativeAuthEnvironment>,
 }
 
 /// Reasoning effort accepted by an ad-hoc launch.
@@ -526,6 +530,8 @@ pub struct HarnessCapabilities {
     pub native_route: NativeRoute,
     pub task_route_minimum: Option<[u64; 3]>,
     pub task_route_capabilities: &'static [super::TaskRouteCapability],
+    /// Recognize a stable vendor build suffix after the dash in a normalized version.
+    pub release_build_suffix: Option<fn(&str) -> bool>,
     pub launch_capabilities: Option<super::HarnessLaunchCapabilities>,
     /// Exact version and bounded OS prerequisite probe for shell credential denial.
     pub shell_credential_protection: Option<(&'static str, ShellCredentialProbe)>,
@@ -896,6 +902,8 @@ pub struct HarnessUiCapabilities {
     pub catalogue_provider: CatalogueProvider<String>,
     pub native_login: bool,
     pub signed_in_probe: bool,
+    #[serde(default, skip_serializing_if = "crate::is_false")]
+    pub native_discovery: bool,
 }
 
 impl HarnessUiCapabilities {

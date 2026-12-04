@@ -17,8 +17,7 @@ use super::{
     commit_transaction, decode_json, digest_id_bound, encode_json, enforce_page_bytes,
     has_pending_send_input, has_unknown_gate, history_expired, insert_daemon_event_for_command,
     insert_daemon_event_input, insert_write_tx, load_agent_by_num, load_command_record,
-    provider_holds, sql_error, validate_external_call_id, validate_limit, validate_ulid,
-    write_binding,
+    provider_holds, validate_external_call_id, validate_limit, validate_ulid, write_binding,
 };
 use crate::LEGACY_ATTENTION_ADVISORY_MAIL_PREDICATE;
 use eliot_core::ErrorCode;
@@ -59,7 +58,7 @@ pub(super) fn owner_wait_delivery_on(
             |row| row.get(0),
         )
         .optional()
-        .map_err(sql_error)
+        .map_err(sql_error!())
 }
 
 pub(super) fn owner_wait_envelope_on(
@@ -119,7 +118,7 @@ pub(super) fn sync_owner_wait_tx(
             |row| row.get(0),
         )
         .optional()
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     if current.as_deref() == wait.map(|wait| wait.reason.as_str()) {
         return Ok(());
     }
@@ -459,7 +458,7 @@ impl Store {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         if owner_wait_delivery_on(&tx, subject)?.is_none() {
             sync_owner_wait_tx(&tx, subject, Some(wait), occurred_at)?;
         }
@@ -485,7 +484,7 @@ impl Store {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         sync_owner_wait_tx(&tx, &subject, wait, now)?;
         commit_transaction(tx, &self.write_faulted)
     }
@@ -503,7 +502,7 @@ impl Store {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         sync_owner_wait_tx(&tx, &subject, wait, now)?;
         commit_transaction(tx, &self.write_faulted)
     }
@@ -531,7 +530,7 @@ impl Store {
             let tx = self
                 .connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             sync_owner_wait_tx(&tx, &subject, wait, now)?;
             commit_transaction(tx, &self.write_faulted)
         })();
@@ -574,7 +573,7 @@ impl Store {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         sync_owner_wait_tx(&tx, &subject, wait.as_ref(), now)?;
         commit_transaction(tx, &self.write_faulted)
     }
@@ -810,7 +809,7 @@ impl Store {
                     [],
                     |row| row.get::<_, i64>(0),
                 )
-                .map_err(sql_error)
+                .map_err(sql_error!())
         };
 
         let Some(expected) = expected_message_count else {
@@ -821,7 +820,7 @@ impl Store {
             let tx = self
                 .connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             let matching = count_matches(&tx)?;
             if matching != expected {
                 return Err(Error::new(
@@ -836,7 +835,7 @@ impl Store {
                     ),
                     [],
                 )
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             if i64::try_from(deleted).ok() != Some(matching) {
                 return Err(Error::new(
                     ErrorCode::SourceIntegrity,
@@ -862,7 +861,7 @@ impl Store {
                 params![mailbox],
                 |row| row.get(0),
             )
-            .map_err(sql_error)
+            .map_err(sql_error!())
     }
 
     /// Read one exact delivery. Read-only: nothing is marked. An absent
@@ -884,7 +883,7 @@ impl Store {
                 delivery_row,
             )
             .optional()
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let Some(delivery) = delivery else {
             return Err(absent_delivery_error(&request.delivery_id, mailbox, now));
         };
@@ -1014,24 +1013,24 @@ impl Store {
                 let tx = self
                     .connection
                     .transaction_with_behavior(TransactionBehavior::Immediate)
-                    .map_err(sql_error)?;
+                    .map_err(sql_error!())?;
                 let mut changes = Vec::with_capacity(pending.len());
                 for (index, prepared) in &pending {
                     let (principal, request) = &requests[*index];
                     // A rejected CAS/id binding affects only this caller. Any
                     // persistence failure instead aborts the entire group.
                     tx.execute_batch("SAVEPOINT variable_write")
-                        .map_err(sql_error)?;
+                        .map_err(sql_error!())?;
                     let change = Self::var_set_tx(&tx, principal, request, prepared, now);
                     if let Err(error) = &change {
                         if error.code == ErrorCode::Internal {
                             return Err(error.clone());
                         }
                         tx.execute_batch("ROLLBACK TO variable_write")
-                            .map_err(sql_error)?;
+                            .map_err(sql_error!())?;
                     }
                     tx.execute_batch("RELEASE variable_write")
-                        .map_err(sql_error)?;
+                        .map_err(sql_error!())?;
                     changes.push((*index, change));
                 }
                 commit_transaction(tx, &self.write_faulted)?;
@@ -1085,7 +1084,7 @@ impl Store {
                 },
             )
             .optional()
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let Some((value, version, set_by, note, set_at)) = row else {
             return Err(Error::new(ErrorCode::NotFound, "variable was not found"));
         };
@@ -1105,7 +1104,10 @@ impl Store {
     pub fn var_list(&self, principal: &str, request: &VarListRequest) -> Result<VarListResponse> {
         request.validate()?;
         self.ensure_committed_reads()?;
-        let tx = self.connection.unchecked_transaction().map_err(sql_error)?;
+        let tx = self
+            .connection
+            .unchecked_transaction()
+            .map_err(sql_error!())?;
         let scope = self
             .resolve_var_scope(principal, request.scope.as_deref(), false)?
             .encoded();
@@ -1115,7 +1117,7 @@ impl Store {
                 [&scope],
                 |row| row.get::<_, i64>(0),
             )
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let after = if let Some(cursor) = &request.cursor {
             if cursor.scope != scope {
                 return Err(Error::new(
@@ -1135,7 +1137,7 @@ impl Store {
                     params![scope, cursor.after],
                     |row| row.get::<_, bool>(0),
                 )
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             if !exists {
                 return Err(Error::new(
                     ErrorCode::InvalidCursor,
@@ -1153,7 +1155,7 @@ impl Store {
                     "SELECT key,version,set_by,set_at FROM vars
                  WHERE scope=?1 AND key>?2 ORDER BY key LIMIT ?3",
                 )
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             statement
                 .query_map(params![scope, after, (limit + 1) as i64], |r| {
                     Ok(VarListEntry {
@@ -1163,9 +1165,9 @@ impl Store {
                         set_at: r.get(3)?,
                     })
                 })
-                .map_err(sql_error)?
+                .map_err(sql_error!())?
                 .collect::<rusqlite::Result<Vec<_>>>()
-                .map_err(sql_error)?
+                .map_err(sql_error!())?
         };
         let next = if entries.len() > limit {
             entries.truncate(limit);
@@ -1177,7 +1179,7 @@ impl Store {
         } else {
             None
         };
-        tx.commit().map_err(sql_error)?;
+        tx.commit().map_err(sql_error!(@ "COMMIT"))?;
         Ok(VarListResponse {
             scope,
             revision,
@@ -1300,7 +1302,7 @@ impl Store {
                 params![id, recipient, generation],
                 |row| row.get(0),
             )
-            .map_err(sql_error)
+            .map_err(sql_error!())
     }
 
     /// Page recipients due a normal mail notice or a restart-closed parent
@@ -1348,16 +1350,16 @@ impl Store {
                        )) OR ({closed_completion}))
                  ) ORDER BY due.recipient LIMIT ?4",
             ))
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let rows = statement
             .query_map(
                 params![after_num, now, MAIL_NOTICE_COOLDOWN_MS, limit as i64],
                 |row| row.get::<_, i64>(0),
             )
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let mut recipients = Vec::new();
         for row in rows {
-            recipients.push(mailbox_name(row.map_err(sql_error)?));
+            recipients.push(mailbox_name(row.map_err(sql_error!())?));
         }
         Ok(recipients)
     }
@@ -1371,7 +1373,7 @@ impl Store {
                 [],
                 |row| row.get(0),
             )
-            .map_err(sql_error)
+            .map_err(sql_error!())
     }
 
     /// Earliest future cooldown boundary. This lets the worker sleep without
@@ -1395,7 +1397,7 @@ impl Store {
                 params![MAIL_NOTICE_COOLDOWN_MS, now],
                 |row| row.get(0),
             )
-            .map_err(sql_error)
+            .map_err(sql_error!())
     }
 
     fn resolve_mailbox(&self, principal: &str, agent: Option<&str>) -> Result<i64> {
@@ -1551,7 +1553,7 @@ impl Store {
                             |row| row.get(0),
                         )
                         .optional()
-                        .map_err(sql_error)?;
+                        .map_err(sql_error!())?;
                     Some(row.ok_or_else(|| {
                     if delivery_may_be_pruned(after, mailbox, now) {
                         Error::new(
@@ -1574,7 +1576,7 @@ impl Store {
                    AND (?5 IS NULL OR m.reply_to_delivery = ?5)
                  ORDER BY m.id ASC LIMIT ?3"
             ))
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let limit = i64::try_from(request.effective_limit()).unwrap_or(i64::MAX);
         let deliveries = statement
             .query_map(
@@ -1587,9 +1589,9 @@ impl Store {
                 ],
                 delivery_row,
             )
-            .map_err(sql_error)?
+            .map_err(sql_error!())?
             .collect::<rusqlite::Result<Vec<MailDelivery>>>()
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         for delivery in &deliveries {
             delivery.validate()?;
         }
@@ -1622,7 +1624,7 @@ impl Store {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         if command_binding(&tx, &request.id)?.is_some() {
             return Err(Error::new(
                 ErrorCode::IdConflict,
@@ -1671,7 +1673,7 @@ impl Store {
                                 |row| row.get(0),
                             )
                             .optional()
-                            .map_err(sql_error)?;
+                            .map_err(sql_error!())?;
                         if stored_thread.flatten().as_deref() != Some(expected_thread.as_str()) {
                             return Err(Error::new(
                                 ErrorCode::IdConflict,
@@ -1850,7 +1852,7 @@ impl Store {
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let Some((sender_name, recipient_num)) = row else {
             // A reply names exact history, but no single mailbox is
             // authorized here yet: only the write-id age classifies it, and
@@ -1902,7 +1904,7 @@ impl Store {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         if command_binding(&tx, &request.id)?.is_some() {
             return Err(Error::new(
                 ErrorCode::IdConflict,
@@ -1942,7 +1944,7 @@ impl Store {
                     params![delivery, mailbox],
                     |row| row.get(0),
                 )
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             // A gap-eligible absent id may have been acked and then pruned
             // (pruning deletes acknowledged rows only), or never issued;
             // either way succeeding changes nothing, while failing would
@@ -1992,7 +1994,7 @@ impl Store {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let change = Self::var_set_tx(&tx, principal, request, prepared, now)?;
         commit_transaction(tx, &self.write_faulted)?;
         Ok(change)
@@ -2092,7 +2094,7 @@ impl Store {
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let Some((text, thread)) = body else {
             return Ok(None);
         };
@@ -2191,7 +2193,7 @@ impl Store {
                     params![num],
                     |row| row.get(0),
                 )
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             if unread >= limits.max_unread_messages_per_agent {
                 return Err(Error::new(
                     ErrorCode::MailboxFull,
@@ -2205,7 +2207,7 @@ impl Store {
                     params![num],
                     |row| row.get(0),
                 )
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             if bytes.saturating_add(addition) > limits.max_unread_bytes_per_agent {
                 return Err(Error::new(
                     ErrorCode::MailboxFull,
@@ -2305,7 +2307,7 @@ impl Store {
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let (current_value, current) = match current {
             Some((value, version)) => (Some(value), version),
             None => (None, 0),
@@ -2497,7 +2499,7 @@ impl Store {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let agent = load_agent_by_num(&tx, num)?;
         let Some(agent) = agent else {
             commit_transaction(tx, &self.write_faulted)?;
@@ -2530,7 +2532,7 @@ impl Store {
                 params![num, agent.generation],
                 |row| row.get(0),
             )
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         db!(tx.execute(
             "INSERT INTO mail_notices(recipient, last_notice_at, open_notice_command)
              VALUES (?1, ?3, ?2)
@@ -2569,7 +2571,7 @@ impl Store {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let released = db!(tx.execute(
             "UPDATE mail_notices SET open_notice_command = NULL
              WHERE recipient = ?1 AND open_notice_command = ?2",
@@ -2612,7 +2614,7 @@ pub(super) fn settle_notice_terminal_tx(
          ) AND open_notice_command = ?2",
         params![now, command_id],
     )
-    .map_err(sql_error)?;
+    .map_err(sql_error!())?;
     Ok(())
 }
 
@@ -2715,7 +2717,7 @@ fn render_inline_mail_tx(
                     AND m.sender IN ('owner', 'swarm')))
              ORDER BY m.id ASC",
         ))
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     let rows = statement
         .query_map(
             params![num, agent.generation, expected_requester, wake],
@@ -2730,7 +2732,7 @@ fn render_inline_mail_tx(
                 ))
             },
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     let mut presentations = Vec::new();
     let mut body =
         "The mail below is complete. Swarm acknowledges these deliveries when this input starts the turn.\n\n"
@@ -2738,7 +2740,7 @@ fn render_inline_mail_tx(
     let mut overflow = false;
     for row in rows {
         let (delivery_id, sender, topic, text, previous_command, digest_id) =
-            row.map_err(sql_error)?;
+            row.map_err(sql_error!())?;
         if digest_id
             .as_deref()
             .is_some_and(|id| topic.as_deref() != Some(digest_thread(id).as_str()))
@@ -2823,7 +2825,7 @@ pub(super) fn notice_pending_count_tx(tx: &Transaction<'_>, num: i64) -> Result<
             params![num],
             |row| row.get(0),
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     Ok((unread != 0).then_some(unread))
 }
 
@@ -2843,7 +2845,7 @@ fn fresh_requested_wake_tx(tx: &Transaction<'_>, num: i64) -> Result<bool> {
         [num],
         |row| row.get(0),
     )
-    .map_err(sql_error)
+    .map_err(sql_error!())
 }
 
 /// Shared suppression gates: cooldown from actual presentation, open
@@ -2865,7 +2867,7 @@ fn notice_suppressed_tx(tx: &Transaction<'_>, num: i64, agent: &Agent, now: i64)
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     if let Some((last, _)) = notice.as_ref()
         && now.saturating_sub(*last) < MAIL_NOTICE_COOLDOWN_MS
         && !fresh_requested_wake_tx(tx, num)?
@@ -2900,7 +2902,7 @@ fn notice_suppressed_tx(tx: &Transaction<'_>, num: i64, agent: &Agent, now: i64)
             params![num, agent.generation],
             |row| row.get(0),
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     if pending_request {
         return Ok(true);
     }
@@ -2979,5 +2981,6 @@ pub(super) fn retain_write_tx_allow_digest(
             "coordination write result exceeds 64 KiB",
         ));
     }
-    insert_write_tx(tx, id, principal, method, payload_digest, &result_json, now).map_err(sql_error)
+    insert_write_tx(tx, id, principal, method, payload_digest, &result_json, now)
+        .map_err(sql_error!())
 }

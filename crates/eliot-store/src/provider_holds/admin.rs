@@ -1,4 +1,4 @@
-use super::super::{Error, Result, encode_json, sql_error};
+use super::super::{Error, Result, encode_json};
 use eliot_core::ErrorCode;
 use eliot_core::{
     ProviderHold, ProviderHoldState, ProviderRestrictionKind,
@@ -31,7 +31,7 @@ pub(super) fn get(connection: &Connection, scope: &str) -> Result<Option<Provide
             raw_hold_from_row,
         )
         .optional()
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     raw.map(hold_from_raw).transpose()
 }
 
@@ -68,15 +68,15 @@ fn query_scopes(
              WHERE h.scope = requested.value OR h.mapped_scope = requested.value
              ORDER BY h.updated_at DESC, h.scope",
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     let rows = statement
         .query_map(params![encoded], |row| {
             Ok((raw_hold_from_row(row)?, row.get::<_, String>(11)?))
         })
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     let mut holds = BTreeMap::new();
     for row in rows {
-        let (raw, requested) = row.map_err(sql_error)?;
+        let (raw, requested) = row.map_err(sql_error!())?;
         let hold = hold_from_raw(raw)?;
         let key = if project {
             requested
@@ -110,13 +110,13 @@ pub(super) fn list_page(
              ORDER BY scope
              LIMIT ?2",
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     let rows = statement
         .query_map(params![after, sql_limit], raw_hold_from_row)
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     let mut holds = Vec::new();
     for row in rows {
-        holds.push(hold_from_raw(row.map_err(sql_error)?)?);
+        holds.push(hold_from_raw(row.map_err(sql_error!())?)?);
     }
 
     let response = ProviderHoldsResponse {
@@ -137,14 +137,14 @@ pub(super) fn attention(connection: &Connection, limit: usize) -> Result<Vec<Pro
             OR (scope LIKE 'account:%' AND instr(substr(scope, 9), '.') = 0)
          ORDER BY scope LIMIT ?2",
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     let rows = statement
         .query_map(
             params![eliot_core::MAX_AUTOMATIC_PROVIDER_PROBES, limit as i64],
             raw_hold_from_row,
         )
-        .map_err(sql_error)?;
-    rows.map(|row| hold_from_raw(row.map_err(sql_error)?))
+        .map_err(sql_error!())?;
+    rows.map(|row| hold_from_raw(row.map_err(sql_error!())?))
         .collect()
 }
 
@@ -170,7 +170,7 @@ pub(super) fn clear_hold_tx(
             [scope],
             |row| row.get(0),
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     if task_probe || (hold.state == ProviderHoldState::Probing && hold.probe_command.is_some()) {
         return Err(Error::new(
             ErrorCode::BadState,
@@ -190,7 +190,7 @@ pub(super) fn clear_hold_tx(
              WHERE scope = ?1 AND state = 'held' AND probe_command IS NULL AND task_probe_op IS NULL",
             [scope],
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     Ok(changed == 1)
 }
 

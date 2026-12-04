@@ -10,7 +10,7 @@
 
 use super::{
     Event, Store, canonical, command_binding, commit_transaction, encode_json, load_agent_by_num,
-    sql_error, validate_id_age, write_binding,
+    validate_id_age, write_binding,
 };
 use eliot_core::ErrorCode;
 use eliot_core::{
@@ -165,7 +165,7 @@ fn pending_page_rows(
         sql.push_str(" ORDER BY created_at ASC, id ASC LIMIT ?1");
     }
     params.push(rusqlite::types::Value::from(limit));
-    let mut stmt = connection.prepare(&sql).map_err(sql_error)?;
+    let mut stmt = connection.prepare(&sql).map_err(sql_error!())?;
     let rows = stmt
         .query_map(rusqlite::params_from_iter(params.iter()), |row| {
             Ok(StoredDigestRow {
@@ -183,10 +183,10 @@ fn pending_page_rows(
                 requested_parent: row.get(11)?,
             })
         })
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     let mut out = Vec::new();
     for row in rows {
-        out.push(row.map_err(sql_error)?);
+        out.push(row.map_err(sql_error!())?);
     }
     Ok(out)
 }
@@ -265,7 +265,7 @@ pub(super) fn follow_project_transfer(
             AND input.verb='send' AND input.link_kind='send' AND input.ordinal=0
          WHERE l.principal GLOB 'agent:*'",
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     let rows = launches
         .query_map([encode_json(&direct)?], |row| {
             Ok((
@@ -274,13 +274,13 @@ pub(super) fn follow_project_transfer(
                 row.get::<_, i64>(2)?,
             ))
         })
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     let mut find = tx
         .prepare_cached(
             "SELECT COALESCE(transferred_mail_id, delivered_mail_id) FROM completion_digests
              WHERE id=?1 AND parent=?2 AND requester=?3 AND commands=?4 AND turns='[]' AND mode='all'",
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     let mut change = tx
         .prepare_cached(
             "UPDATE completion_digests
@@ -288,9 +288,9 @@ pub(super) fn follow_project_transfer(
                  transferred_child=?2, transferred_mail_id=?3
              WHERE id=?4",
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     for row in rows {
-        let (launch, principal, child) = row.map_err(sql_error)?;
+        let (launch, principal, child) = row.map_err(sql_error!())?;
         let Ok(digest) = child_run_digest_id(&launch) else {
             continue;
         };
@@ -300,7 +300,7 @@ pub(super) fn follow_project_transfer(
                 row.get::<_, Option<String>>(0)
             })
             .optional()
-            .map_err(sql_error)?
+            .map_err(sql_error!())?
         else {
             continue;
         };
@@ -316,7 +316,7 @@ pub(super) fn follow_project_transfer(
         };
         change
             .execute(params![destination, child, forwarded, digest])
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
     }
     Ok(())
 }
@@ -335,7 +335,7 @@ impl Store {
                 params![agent, generation],
                 |row| row.get(0),
             )
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         Ok(candidate
             && super::capacity::has_owned_exit_and_reader_drain_tx(
                 &self.connection,
@@ -375,7 +375,7 @@ impl Store {
                 |row| row.get(0),
             )
             .optional()
-            .map_err(sql_error)
+            .map_err(sql_error!())
     }
 
     /// Register a digest. Same id plus same payload replays the retained row;
@@ -449,7 +449,7 @@ impl Store {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         if command_binding(&tx, &request.id)?.is_some() {
             return Err(Error::new(
                 ErrorCode::IdConflict,
@@ -535,7 +535,7 @@ impl Store {
                 },
             )
             .optional()
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         row.map(parse_row).transpose()
     }
 
@@ -562,7 +562,7 @@ impl Store {
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         match row {
             Some((parent, None)) => Ok(Some(format!("a{parent}"))),
             _ => Ok(None),
@@ -600,7 +600,7 @@ impl Store {
         limit: usize,
     ) -> Result<PendingDigestPage> {
         self.ensure_committed_reads()?;
-        let tx = self.connection.transaction().map_err(sql_error)?;
+        let tx = self.connection.transaction().map_err(sql_error!())?;
         let high_water: Option<(i64, String)> = tx
             .query_row(
                 "SELECT created_at, id FROM completion_digests
@@ -610,7 +610,7 @@ impl Store {
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let mut rows = Vec::new();
         for stored in pending_page_rows(&tx, after, limit)? {
             rows.push(parse_row(stored)?);

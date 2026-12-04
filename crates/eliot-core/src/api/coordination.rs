@@ -1045,6 +1045,7 @@ pub const DEFAULT_CLAIM_TTL_SECS: u64 = 3_600;
 pub const MAX_CLAIM_TTL_SECS: u64 = 24 * 3_600;
 /// `who` returns at most this many current workers.
 pub const MAX_WHO_WORKERS: usize = 100;
+pub const MAX_WHO_TASKS: usize = 100;
 /// Each `who` path list is truncated to this many entries.
 pub const MAX_WHO_PATHS: usize = 100;
 
@@ -1557,7 +1558,10 @@ impl WhoRequest {
     }
 
     pub fn validate_response(&self, response: &WhoResponse) -> Result<()> {
-        if self.validate().is_err() || response.workers.len() > MAX_WHO_WORKERS {
+        if self.validate().is_err()
+            || response.workers.len() > MAX_WHO_WORKERS
+            || response.task_commits.len() > MAX_WHO_TASKS
+        {
             return Err(unproven());
         }
         for worker in &response.workers {
@@ -1575,6 +1579,16 @@ impl WhoRequest {
         }
         for shared in &response.shared {
             shared.validate().map_err(|_| unproven())?;
+        }
+        for attribution in &response.task_commits {
+            attribution.validate().map_err(|_| unproven())?;
+            if self
+                .project
+                .as_deref()
+                .is_some_and(|project| project != attribution.project)
+            {
+                return Err(unproven());
+            }
         }
         Ok(())
     }
@@ -1682,6 +1696,54 @@ pub struct WhoSharedWorkspace {
     pub dirty: Vec<String>,
 }
 
+/// A Task commit whose exact object was read back from Git and whose trailers
+/// match the retained Task and generation identity.
+#[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WhoTaskCommit {
+    pub task: String,
+    pub project: String,
+    /// Project-relative paths included in the Task's authorized write scope.
+    pub scope: Vec<String>,
+    pub commits: Vec<WhoTaskCommitEvidence>,
+}
+
+impl WhoTaskCommit {
+    pub fn validate(&self) -> Result<()> {
+        if self.task.trim().is_empty() || self.project.trim().is_empty() {
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "invalid who Task attribution",
+            ));
+        }
+        if self.scope.len() > MAX_WHO_PATHS || self.commits.len() > MAX_WHO_PATHS {
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "who Task attribution exceeds bounds",
+            ));
+        }
+        for evidence in &self.commits {
+            if evidence.generation <= 0
+                || !crate::api::is_git_oid(&evidence.commit.oid)
+                || evidence.commit.paths.len() > MAX_WHO_PATHS
+            {
+                return Err(Error::new(
+                    ErrorCode::Invalid,
+                    "invalid who Task commit evidence",
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WhoTaskCommitEvidence {
+    pub generation: i64,
+    pub commit: GitCommit,
+}
+
 impl WhoSharedWorkspace {
     pub fn validate(&self) -> Result<()> {
         if self.workspace.trim().is_empty() || self.agents.len() < 2 {
@@ -1708,5 +1770,7 @@ impl WhoSharedWorkspace {
 pub struct WhoResponse {
     pub workers: Vec<WhoWorker>,
     pub shared: Vec<WhoSharedWorkspace>,
+    #[serde(default)]
+    pub task_commits: Vec<WhoTaskCommit>,
     pub truncated: bool,
 }

@@ -6,7 +6,7 @@
 
 **Вход/выход.** Общий контракт [README.md](README.md): describe, start, send, cancel, status и events.put. MSP принимает JSON-RPC-команды; event stream сообщает terminal turn outcomes. Runtime kind = local.
 
-**Статус проверки.** Схемы Muse Code 1.4.0/1.4.20 сопоставлены; live stdio probe 1.4.20 отказал до session/start из-за пустого model catalog, успешный live запуск не подтверждён.
+**Статус проверки.** Windows, 03.12.2026, Muse Code `1.4.25-R9361.1`, селектор `muse-spark-1.3-contributor`. Проверены обычный чат через native login, принятие исходного Runtime после принудительной остановки демона, interrupt, stop и resume сохранённой сессии обычного чата. Потеря ответа `turn/start` проверялась отдельно на сборке `8ad250b96`. Stage 12 item 1 остаётся открыт. Запуск Task Attempt с native login блокирует конфигурация MCP.
 
 ## Схема и операции
 
@@ -34,7 +34,7 @@
 ## Пределы
 
 - MSP frame и общий plugin frame подчиняются пределам [README.md](README.md): максимум 8 МиБ от плагина, 1 МиБ от демона. Oversized output readback режется на страницы не более 6 МиБ.
-- Native commandId — UUIDv7 в формате хоста. Сроки RPC/хода и очередь сообщений наследуются от [runtime.md](../runtime.md), они не задаются отдельно Muse.
+- Native commandId — UUIDv7 в формате хоста. Пределы RPC и потери демона, очередь сообщений и наблюдение за прогрессом хода наследуются от [runtime.md](../runtime.md).
 - Незнакомые дополнительные поля schema могут игнорироваться только при additive-optional изменении. Неизвестная семантика обязательного поля, write operation или terminal status блокирует соответствующую capability.
 
 ## Внешние факты и текущая квалификация
@@ -42,6 +42,14 @@
 Проводные DTO построены по JSON schema, экспортированной командой muse schema generate-json-schema из Muse Code 1.4.0-R4161.1 (bundle fingerprint sha256:36466f63…0d3d7f). Read-only сравнение с экспортом 1.4.20-R8619.1 от 2026-11-14 показало, что смоделированные формы неизменны или имеют только новые optional поля; у экспорта 1.4.20 нет fingerprint field. Это проверка схемы, не live-совместимость.
 
 Live stdio probe на Muse Code 1.4.20-R8619.1 вернул пустой bundledCatalog; exact-model lookup отказал до session/start. Результат — безопасный отказ, но успешный live launch/resume/turn на этой версии не подтверждён. Пара @muse-code/sdk и версия Muse Code из прежней заметки не является целевой зависимостью: этот адаптер реализует MSP поверх JSON-RPC и не копирует SDK код.
+
+Task route doctor использует минимум `1.4.25` и связывает решение с выбранным исполняемым файлом и принятой ревизией `ProcessProfile`. Сравнение принимает суффикс выпуска Muse `-R<build>.<revision>` на пороге версии и сохраняет полный номер сборки при сверке.
+
+В приватном запуске `8ad250b96` doctor связал этот выпуск с путём `muse-bin-1.4.25-R9361.1.exe` и принятой ревизией профиля. Обычный чат завершил ход с настроенным селектором. Muse сообщил fingerprint `sha256:6bf518067b065a503ea7d4f081a44fc056b532cf4b362a1894024863b25fb2aa`. Провайдер не указал имя модели в ответе. В отдельном запуске диагностический посредник скрыл один успешный ответ настоящего Muse на `turn/start`. Один `view/page` подтвердил тот же session, command и turn ID. Swarm записал один завершённый ход в исходном AgentGeneration и не отправил второй `turn/start`. Остановка этого запуска подтвердила выход Runtime, Muse и наблюдаемых потомков.
+
+Подготовка Task Attempt использует его собственный источник событий. После исправления в `8ad250b96` Task дошёл до `session/start` с `config.mcpServers` для `swarm mcp --require-attempt`. Обычный чат опускает `config`. На `1.4.25-R9361.1` прямой MSP-запрос с тем же native login и без `config` открыл сессию. Добавление `config.mcpServers` с исходным или новым именем сервера вернуло `-32603` с `data.reason = session_mcp_base_unavailable`. Muse сообщил `settings_validation` и `startup_validation`. В изолированной конфигурации тот же бинарник принял добавление сервера. Вход и доступность MCP для модели в этой пробе остались непроверенными. После `105f9c853` doctor подтвердил тот же исполняемый файл и ревизию профиля в новом приватном прогоне. Task дошёл до `task.launch_unknown` без native session, и Swarm передал владельцу точную причину с сохранением неопределённости операции.
+
+Трасса LLDB на `bdcbd4f33` показала первое расхождение после принятия Runtime. При чтении нативного кадра Runtime попытался записать диагностическую строку в stderr, чей читатель завершился вместе с прежним демоном. Rust вызвал панику, повторная запись в panic hook вызвала вторую панику и Windows fail-fast `0xc0000409`, подтип 7. После `5aacdc6a2` обе диагностические записи допускают потерю канала. В приватном прогоне исходные Runtime и Muse сохранили PID и время создания, новый демон записал одно `agent.runtime_adopted` для первоначального AgentGeneration и операции запуска, а исходный native turn дал один `turn.completed`. Interrupt подтвердил native status `cancelled`, stop подтвердил выход обоих процессов, resume в поколении 2 продолжил ту же сохранённую native session. Task stop и Task retained resume остаются непроверенными.
 
 ## Приёмка
 
@@ -55,4 +63,4 @@ Live stdio probe на Muse Code 1.4.20-R8619.1 вернул пустой bundled
 
 **Этап.** [Этап 12: вторая волна и эксплуатация](../../backlog.md#этап-12-вторая-волна-и-эксплуатация).
 
-**Донор:** сверить существующий MSP host, native DTOs, session start/resume preflight, view event handling, provider error mapping и stored output readback: plugins/muse/src/{host.rs,native/types.rs,native/client.rs,native/requests.rs,events/}; целевой контракт закрепляет wire guarantees, но не эти текущие module names.
+**Донор:** сверить MSP host, native DTOs, session start/resume preflight, view event handling, provider error mapping и stored output readback в plugins/muse/src/{host.rs,native/types.rs,native/client.rs,native/requests.rs,events/}, порог Muse в plugins/muse/src/capabilities.rs, сравнение версий в crates/eliot-daemon/src/harness_capabilities.rs и решение doctor в crates/eliot-daemon/src/router/catalog.rs. Обработка отказа MCP в `plugins/muse/src/native/client.rs:91`. Записи stderr в `crates/eliot-plugin/src/debug.rs:107` и `crates/eliot-daemon/src/crash.rs:339`. [MSP session/start](https://meta-models.github.io/muse-code-sdk/1.4/generated/msp/methods/session-start/), [настройки MCP](https://meta-models.github.io/muse-code-sdk/1.4/guides/extend/mcp-servers/).

@@ -109,7 +109,7 @@ pub(super) fn require_automatic_removal_tx(
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         )
         .optional()
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     if job.is_none() && child.parent.is_none() {
         return Ok(());
     }
@@ -150,7 +150,7 @@ pub(super) fn require_automatic_removal_tx(
             ],
             |row| row.get(0),
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     if another_stopper {
         return Err(Error::new(
             ErrorCode::OwnerHold,
@@ -166,7 +166,7 @@ pub(super) fn require_automatic_removal_tx(
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .optional()
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     let Some((artifact_id, state, expires_at)) = artifact else {
         return Err(Error::new(
             ErrorCode::IdentityChanged,
@@ -253,7 +253,7 @@ pub(super) fn follow_project_transfer(
                 |row| Ok((cleanup_job_from_row(row)?, row.get(12)?)),
             )
             .optional()
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let Some((job, stop_id)) = binding else {
             continue;
         };
@@ -278,7 +278,7 @@ pub(super) fn follow_project_transfer(
                 params![stop_id, child, moved.generation],
                 |row| row.get(0),
             )
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         if !stop_is_original_applied_manager_stop {
             return Err(cleanup_transfer_blocked(
                 &job,
@@ -362,7 +362,7 @@ impl Store {
             "SELECT parent,parent_generation FROM child_cleanup WHERE child=?1 AND child_generation=?2",
             params![parse_agent_id(&expected.child)?, expected.child_generation],
             |row| Ok((row.get(0)?, row.get(1)?)),
-        ).map_err(sql_error)?;
+        ).map_err(sql_error!())?;
         if current
             != (
                 parse_agent_id(&expected.parent)?,
@@ -386,12 +386,12 @@ impl Store {
             AND (state = 'pending' OR (state = 'kept' AND notice_delivered = 0))
             ORDER BY not_before, child, child_generation LIMIT ?2"
         );
-        let mut statement = self.connection.prepare(&sql).map_err(sql_error)?;
+        let mut statement = self.connection.prepare(&sql).map_err(sql_error!())?;
         let rows = statement
             .query_map(params![now, limit], cleanup_job_from_row)
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         rows.collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(sql_error)
+            .map_err(sql_error!())
     }
 
     /// Lazily reserve the stable K69 plan, apply and notice IDs.
@@ -405,7 +405,7 @@ impl Store {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let existing: Option<ChildCleanupJob> = tx
             .query_row(
                 &format!("{CHILD_CLEANUP_SELECT} WHERE child = ?1 AND child_generation = ?2"),
@@ -413,7 +413,7 @@ impl Store {
                 cleanup_job_from_row,
             )
             .optional()
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let Some(existing) = existing else {
             return Err(Error::new(
                 ErrorCode::NotFound,
@@ -439,7 +439,7 @@ impl Store {
                 params![child_num, generation],
                 cleanup_job_from_row,
             )
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         commit_transaction(tx, &self.write_faulted)?;
         Ok(job)
     }
@@ -466,7 +466,7 @@ impl Store {
                     generation
                 ],
             )
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         if changed != 1 {
             return Err(Error::new(
                 ErrorCode::BadState,
@@ -498,7 +498,7 @@ impl Store {
                     generation
                 ],
             )
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         if changed != 1 {
             return Err(Error::new(
                 ErrorCode::BadState,
@@ -518,7 +518,7 @@ impl Store {
             "UPDATE child_cleanup SET notice_delivered = 1
              WHERE child = ?1 AND child_generation = ?2 AND state = 'kept' AND notice_id IS NOT NULL",
             params![parse_agent_id(child)?, generation],
-        ).map_err(sql_error)?;
+        ).map_err(sql_error!())?;
         if changed != 1 {
             return Err(Error::new(
                 ErrorCode::BadState,

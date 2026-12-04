@@ -21,7 +21,7 @@ impl Store {
                     })
                 },
             )
-            .map_err(sql_error)
+            .map_err(sql_error!())
     }
 
     pub(super) fn observe_processes_inner(
@@ -38,7 +38,7 @@ impl Store {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let current = load_agent_by_num(&tx, agent_num)?.ok_or_else(|| {
             Error::new(
                 ErrorCode::NotFound,
@@ -59,7 +59,7 @@ impl Store {
                     process_record_from_row,
                 )
                 .optional()
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             let mut next = record.clone();
             next.updated_at = now;
             merge_process_record(old.as_ref(), &mut next, scope, &expected_owner)?;

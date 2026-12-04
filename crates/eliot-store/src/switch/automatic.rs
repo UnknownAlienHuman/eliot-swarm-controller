@@ -46,7 +46,7 @@ fn lineage_for(
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()
-        .map_err(sql_error)
+        .map_err(sql_error!())
 }
 
 fn withheld_fresh_session_available(
@@ -61,7 +61,7 @@ fn withheld_fresh_session_available(
         "SELECT withheld_fresh_session_at FROM automatic_handoff_budgets WHERE lineage_agent = ?1",
         [lineage],
         |row| row.get(0),
-    ).optional().map_err(sql_error)?;
+    ).optional().map_err(sql_error!())?;
     Ok(last
         .flatten()
         .is_none_or(|last| now.saturating_sub(last) >= WITHHELD_FRESH_SESSION_WINDOW_MS))
@@ -116,7 +116,7 @@ pub(super) fn withheld_provider_evidence(
                )
              ORDER BY e.seq DESC LIMIT ?6",
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     let rows = statement
         .query_map(
             params![
@@ -137,10 +137,10 @@ pub(super) fn withheld_provider_evidence(
                 ))
             },
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     let mut evidence = Vec::new();
     for row in rows {
-        let (key, legacy_snapshot, profile, event_seq, expires_at) = row.map_err(sql_error)?;
+        let (key, legacy_snapshot, profile, event_seq, expires_at) = row.map_err(sql_error!())?;
         let key = key.or_else(|| {
             let snapshot = serde_json::from_str(&legacy_snapshot?).ok()?;
             core::provider_response_route_key(&snapshot)
@@ -213,7 +213,7 @@ pub(crate) fn provider_response_restored_event_tx(
             params![agent_num, agent.generation, turn_id, terminal_seq],
             |row| row.get(0),
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     if !committed_success {
         return Ok(None);
     }
@@ -255,7 +255,7 @@ pub(crate) fn provider_response_restored_event_tx(
             ],
             |row| row.get(0),
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     let Some(evidence_seq) = evidence_seq else {
         return Ok(None);
     };
@@ -292,7 +292,7 @@ fn switch_budget_available(connection: &Connection, agent: &Agent, now: i64) -> 
             params![agent_num, agent.generation],
             |row| row.get(0),
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     if already_succeeded {
         return Ok(false);
     }
@@ -314,7 +314,7 @@ fn switch_budget_available(connection: &Connection, agent: &Agent, now: i64) -> 
             },
         )
         .optional()
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     let Some((charged_switches, last_agent, last_generation, state, updated_at)) = budget else {
         return Ok(true);
     };
@@ -339,7 +339,7 @@ fn ensure_lineage_tx(tx: &Transaction<'_>, agent: i64, generation: i64) -> Resul
              VALUES (?1)",
             [lineage_agent],
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
         return Ok(lineage_agent);
     }
     tx.execute(
@@ -347,12 +347,12 @@ fn ensure_lineage_tx(tx: &Transaction<'_>, agent: i64, generation: i64) -> Resul
          VALUES (?1, ?2, ?1)",
         params![agent, generation],
     )
-    .map_err(sql_error)?;
+    .map_err(sql_error!())?;
     tx.execute(
         "INSERT OR IGNORE INTO automatic_handoff_budgets(lineage_agent) VALUES (?1)",
         [agent],
     )
-    .map_err(sql_error)?;
+    .map_err(sql_error!())?;
     Ok(agent)
 }
 
@@ -369,7 +369,7 @@ fn insert_lineage_generation_tx(
              ON CONFLICT(agent, generation) DO NOTHING",
             params![agent, generation, lineage_agent],
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     if inserted == 0
         && lineage_for(tx, agent, generation)?.map(|(current, _)| current) != Some(lineage_agent)
     {
@@ -382,7 +382,7 @@ fn insert_lineage_generation_tx(
         "INSERT OR IGNORE INTO automatic_handoff_budgets(lineage_agent) VALUES (?1)",
         [lineage_agent],
     )
-    .map_err(sql_error)?;
+    .map_err(sql_error!())?;
     Ok(())
 }
 
@@ -421,7 +421,7 @@ impl Store {
                      WHERE agent = ?2 AND generation = ?3 AND successor_agent IS NULL",
                     params![successor_num, source_num, source.generation],
                 )
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             if changed != 1 {
                 return Err(Error::new(
                     ErrorCode::StaleGeneration,
@@ -479,7 +479,7 @@ impl Store {
                     MAX_SWITCHES_PER_TASK
                 ],
             )
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         Ok(changed == 1)
     }
 
@@ -502,7 +502,7 @@ impl Store {
              WHERE last_switch_command = ?3 AND last_state = 'reserved'",
             params![state, now, switch_command],
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
         Ok(())
     }
 
@@ -520,7 +520,7 @@ impl Store {
              WHERE lineage_agent = ?4",
             params![agent_num, agent.generation, now, lineage_agent],
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
         Ok(())
     }
 }
@@ -573,7 +573,7 @@ fn current_withheld_turn(
             |row| row.get(0),
         )
         .optional()
-        .map_err(sql_error)
+        .map_err(sql_error!())
 }
 
 fn withheld_marker_exists_for_turn(
@@ -589,7 +589,7 @@ fn withheld_marker_exists_for_turn(
             params![parse_agent_id(&agent.id)?, agent.generation, turn_id],
             |row| row.get(0),
         )
-        .map_err(sql_error)
+        .map_err(sql_error!())
 }
 
 fn latest_turn_has_withheld_marker(connection: &Connection, agent: &Agent) -> Result<bool> {
@@ -601,7 +601,7 @@ fn latest_turn_has_withheld_marker(connection: &Connection, agent: &Agent) -> Re
             |row| row.get(0),
         )
         .optional()
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     match turn_id {
         Some(turn_id) => withheld_marker_exists_for_turn(connection, agent, &turn_id),
         None => Ok(false),
@@ -648,7 +648,7 @@ fn safe_failed_resume_predecessor(connection: &Connection, agent: &Agent) -> Res
             params![num, agent.generation],
             |row| row.get(0),
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     if !failed_resume {
         return Ok(None);
     }
@@ -684,7 +684,7 @@ fn owed_work(
                 params![num, agent.generation],
                 |row| row.get(0),
             )
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         if resume_fenced {
             return Ok(None);
         }
@@ -696,14 +696,14 @@ fn owed_work(
                AND state IN ('accepted','queued','cancelled','rejected')
              ORDER BY created_at, rowid LIMIT 256",
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     let ids = statement
         .query_map(params![num, agent.generation], |row| {
             row.get::<_, String>(0)
         })
-        .map_err(sql_error)?
+        .map_err(sql_error!())?
         .collect::<rusqlite::Result<Vec<_>>>()
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     let bound = usize::try_from(limits.max_selector_targets)
         .unwrap_or(0)
         .min(core::api::MAX_HANDOFF_SENDS);
@@ -730,7 +730,7 @@ fn owed_work(
             params![num, agent.generation],
             |row| row.get(0),
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     let unfinished = handoff::last_unfinished_turn(connection, num, agent.generation)?;
     let safe_resume_predecessor = if reason == HandoffReason::SessionLost {
         safe_failed_resume_predecessor(connection, agent)?
@@ -753,7 +753,7 @@ fn owed_work(
                 params![num, agent.generation, turn],
                 |row| row.get::<_, bool>(0),
             )
-            .map_err(sql_error)?,
+            .map_err(sql_error!())?,
         (HandoffReason::SessionLost, Some(_)) => true,
         (HandoffReason::SessionLost, None) => safe_resume_predecessor.is_some(),
         (HandoffReason::SessionBroken, _) => true,
@@ -775,7 +775,7 @@ fn owed_work(
                     |row| row.get::<_, String>(0),
                 )
                 .optional()
-                .map_err(sql_error)
+                .map_err(sql_error!())
         })
         .transpose()?
         .flatten();
@@ -814,7 +814,7 @@ fn owed_work(
                 |row| row.get(0),
             )
             .optional()
-            .map_err(sql_error)?,
+            .map_err(sql_error!())?,
     };
     Ok(Some(OwedWork {
         task: task.unwrap_or_default(),
@@ -875,15 +875,15 @@ impl Store {
                    )
                  ORDER BY e.seq DESC LIMIT ?1",
             )
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let withheld = withheld
             .query_map(
                 params![WITHHELD_SCAN_LIMIT, WITHHELD_ROUTE_TTL_MS, now],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
-            .map_err(sql_error)?
+            .map_err(sql_error!())?
             .collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         for (id, event_seq) in withheld {
             if !withheld_agents.contains(&id) {
                 withheld_agents.push(id);
@@ -923,7 +923,7 @@ impl Store {
                     ],
                     |row| row.get(0),
                 )
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             if waited.is_some_and(|ts| ts + WAITING_RETRY_MS > now) {
                 continue;
             }
@@ -959,7 +959,7 @@ impl Store {
                    WHERE s.agent=b.agent AND s.generation=b.generation)
              ORDER BY b.recorded_at DESC LIMIT ?1",
             )
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let broken = broken
             .query_map([LOST_SCAN_LIMIT], |row| {
                 Ok((
@@ -969,9 +969,9 @@ impl Store {
                     HandoffReason::SessionBroken,
                 ))
             })
-            .map_err(sql_error)?
+            .map_err(sql_error!())?
             .collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let mut held = self
             .connection
             .prepare_cached(
@@ -985,7 +985,7 @@ impl Store {
                        ELSE 'profile:' || a.profile END
                  ORDER BY a.id LIMIT ?1",
             )
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let held = held
             .query_map([HELD_SCAN_LIMIT], |row| {
                 Ok((
@@ -995,9 +995,9 @@ impl Store {
                     HandoffReason::ProviderHold,
                 ))
             })
-            .map_err(sql_error)?
+            .map_err(sql_error!())?
             .collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let mut lost = self
             .connection
             .prepare_cached(
@@ -1027,7 +1027,7 @@ impl Store {
                    )
                  ORDER BY updated_at DESC LIMIT ?3",
             )
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let lost = lost
             .query_map(
                 params![losses_since, now - LOSS_GRACE_MS, LOST_SCAN_LIMIT],
@@ -1040,9 +1040,9 @@ impl Store {
                     ))
                 },
             )
-            .map_err(sql_error)?
+            .map_err(sql_error!())?
             .collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         for (id, kind, held_since, reason) in broken.into_iter().chain(held).chain(lost) {
             if candidates.len() == limit {
                 break;
@@ -1088,7 +1088,7 @@ impl Store {
                     params![HANDOFF_WAITING, id, agent.generation, reason.as_str()],
                     |row| row.get(0),
                 )
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             if waited.is_some_and(|ts| ts + WAITING_RETRY_MS > now) {
                 continue;
             }
@@ -1132,7 +1132,7 @@ impl Store {
             let tx = self
                 .connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             let num = parse_agent_id(&candidate.agent.id)?;
             let Some(agent) = load_agent_by_num(&tx, num)?
                 .filter(|agent| agent.generation == candidate.agent.generation)
@@ -1196,7 +1196,7 @@ impl Store {
                      WHERE agent = ?2 AND state = 'running' AND holder <> ?3",
                     params![now, num, self.goal_holder],
                 )
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             }
             let request = SwitchRequest {
                 id: Ulid::generate().to_string(),
@@ -1279,7 +1279,7 @@ impl Store {
                      WHERE lineage_agent = ?2 AND last_switch_command = ?3",
                         params![now, lineage, request.id],
                     )
-                    .map_err(sql_error)?;
+                    .map_err(sql_error!())?;
                 if changed != 1 {
                     return Err(Error::new(
                         ErrorCode::SourceIntegrity,
@@ -1324,7 +1324,7 @@ impl Store {
             let tx = self
                 .connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             let source = parse_agent_id(&candidate.agent.id)?;
             let waiting_turn = if candidate.reason == HandoffReason::SessionLost {
                 handoff::last_unfinished_turn(&tx, source, candidate.agent.generation)?
@@ -1369,7 +1369,7 @@ impl Store {
                 event_record_from_row,
             )
             .optional()
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         row.map(event_from_record).transpose()
     }
 }

@@ -2531,6 +2531,11 @@ pub struct Error {
     #[serde(skip)]
     #[schemars(skip)]
     rpc_error_code: Option<Box<RpcErrorCode>>,
+    /// In-process evidence from a storage driver. A retained or remote error
+    /// with the same code and location cannot fault a live writer.
+    #[serde(skip)]
+    #[schemars(skip)]
+    persistence_failure: bool,
 }
 
 /// Parameter diagnostics contain schema-owned names/expectations, never values.
@@ -2628,7 +2633,17 @@ impl Error {
             origin_evidence: None,
             admission: None,
             rpc_error_code: None,
+            persistence_failure: false,
         }
+    }
+
+    pub fn with_persistence_failure(mut self) -> Self {
+        self.persistence_failure = true;
+        self
+    }
+
+    pub fn is_persistence_failure(&self) -> bool {
+        self.persistence_failure
     }
 
     /// Retain the numeric JSON-RPC error alongside the received semantic code.
@@ -3239,7 +3254,13 @@ pub fn apply(agent: &Agent, event: &NativeEvent, now: i64) -> Result<(Agent, Vec
             // An inactivity verdict says nothing about native termination.
             // Preserve the live binding and its pending requests so exact
             // later facts can still be committed.
-            if event.data["reason"].as_str() != Some(limits::NATIVE_TERMINAL_DEADLINE_REASON) {
+            if !matches!(
+                event.data["reason"].as_str(),
+                Some(
+                    limits::NATIVE_PROGRESS_STALLED_REASON
+                        | limits::LEGACY_NATIVE_TERMINAL_DEADLINE_REASON
+                )
+            ) {
                 next.state = AgentState::Idle;
                 next.active_turn = None;
                 next.pending.clear();

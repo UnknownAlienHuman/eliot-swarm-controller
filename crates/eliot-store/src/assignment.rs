@@ -27,7 +27,7 @@ fn assignment_legacy_floor(connection: &Connection, key: &str) -> Result<Option<
             |row| row.get(0),
         )
         .optional()
-        .map_err(sql_error)
+        .map_err(sql_error!())
 }
 
 pub(super) fn assignment_task_cutover_on(connection: &Connection, key: &str) -> Result<bool> {
@@ -40,7 +40,7 @@ pub(super) fn assignment_task_cutover_on(connection: &Connection, key: &str) -> 
             [key],
             |row| row.get(0),
         )
-        .map_err(sql_error)
+        .map_err(sql_error!())
 }
 
 fn validate_brief(brief: &str) -> Result<()> {
@@ -70,7 +70,7 @@ pub(super) fn folder_admission_on(
             |row| row.get(0),
         )
         .optional()
-        .map_err(sql_error)
+        .map_err(sql_error!())
 }
 
 pub(super) fn validate_folder_source_on(
@@ -123,18 +123,18 @@ pub(super) fn folder_task_blockers_on(
              WHERE a.assignment_key=?1 AND t.status NOT IN ('done','cancelled')
              ORDER BY t.id LIMIT 30",
         )
-        .map_err(sql_error)?;
-    let mut rows = statement.query([key]).map_err(sql_error)?;
-    let Some(first) = rows.next().map_err(sql_error)? else {
+        .map_err(sql_error!())?;
+    let mut rows = statement.query([key]).map_err(sql_error!())?;
+    let Some(first) = rows.next().map_err(sql_error!())? else {
         return Ok(None);
     };
-    let count = first.get::<_, i64>(1).map_err(sql_error)? as u64;
+    let count = first.get::<_, i64>(1).map_err(sql_error!())? as u64;
     if count < max_busy {
         return Ok(None);
     }
-    let mut task_ids = vec![first.get(0).map_err(sql_error)?];
-    while let Some(row) = rows.next().map_err(sql_error)? {
-        task_ids.push(row.get(0).map_err(sql_error)?);
+    let mut task_ids = vec![first.get(0).map_err(sql_error!())?];
+    while let Some(row) = rows.next().map_err(sql_error!())? {
+        task_ids.push(row.get(0).map_err(sql_error!())?);
     }
     Ok(Some((task_ids, count)))
 }
@@ -153,7 +153,7 @@ pub(super) fn record_folder_source_tx(
         "INSERT INTO assignment_admissions(assignment_key,brief,task_id) VALUES (?1,?2,?3)",
         params![key, brief, task_id],
     )
-    .map_err(sql_error)?;
+    .map_err(sql_error!())?;
     tx.execute(
         "INSERT INTO assignment_legacy_floors(assignment_key,cursor,task_cutover_at)
          VALUES (?1,'',?2)
@@ -162,7 +162,7 @@ pub(super) fn record_folder_source_tx(
                                     excluded.task_cutover_at)",
         params![key, now],
     )
-    .map_err(sql_error)?;
+    .map_err(sql_error!())?;
     Ok(())
 }
 
@@ -220,7 +220,7 @@ fn require_slot(connection: &Connection, key: &str, max_busy: u64, now_ms: i64) 
              WHERE l.verb='launch' AND l.assignment_busy=1
                AND json_extract(l.args,'$.assignment.key')=?1",
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     let cutoff = now_ms.saturating_sub(UNKNOWN_ASSIGNMENT_HOLD_MS);
     let candidates = slots
         .query_map(params![key, cutoff], |row| {
@@ -230,10 +230,10 @@ fn require_slot(connection: &Connection, key: &str, max_busy: u64, now_ms: i64) 
                 row.get::<_, bool>(2)?,
             ))
         })
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     let mut busy = 0;
     for candidate in candidates {
-        let (agent, generation, still_reserved) = candidate.map_err(sql_error)?;
+        let (agent, generation, still_reserved) = candidate.map_err(sql_error!())?;
         if !still_reserved
             && let (Some(agent), Some(generation)) = (agent, generation)
             && assignment_generation_drained(connection, agent, generation)?
@@ -275,7 +275,7 @@ fn assignment_generation_drained(
             params![agent, generation, owner],
             |row| row.get(0),
         )
-        .map_err(sql_error)
+        .map_err(sql_error!())
 }
 
 impl Store {
@@ -306,17 +306,17 @@ impl Store {
                  WHERE verb='launch' AND principal='owner' AND target=?1 AND generation=?2
                    AND json_extract(args,'$.assignment.key') IS NOT NULL LIMIT 2",
             )
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let rows = statement
             .query_map(params![agent_num, generation], |row| {
                 row.get::<_, String>(0)
             })
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let mut found: Option<String> = None;
         let mut count = 0;
         for key in rows {
             count += 1;
-            found = Some(key.map_err(sql_error)?);
+            found = Some(key.map_err(sql_error!())?);
         }
         if count != 1 {
             return Ok(None);
@@ -346,11 +346,11 @@ impl Store {
             .prepare_cached(
                 "SELECT 1 FROM assignment_admissions WHERE assignment_key=?1 AND brief=?2",
             )
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let mut unadmitted = Vec::new();
         let mut floor_blocked = false;
         for name in briefs {
-            if present.exists(params![key, name]).map_err(sql_error)? {
+            if present.exists(params![key, name]).map_err(sql_error!())? {
                 continue;
             }
             if legacy_floor
@@ -395,7 +395,7 @@ impl Store {
                 },
             )
             .optional()
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let Some((kind, Some(event_agent), Some(event_generation), Some(cause))) = event else {
             return Ok(false);
         };
@@ -444,7 +444,7 @@ impl Store {
                     },
                 )
                 .optional()
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             let Some((principal, verb, args, target, command_generation, parent)) = command else {
                 break;
             };
@@ -478,7 +478,7 @@ impl Store {
                         },
                     )
                     .optional()
-                    .map_err(sql_error)?;
+                    .map_err(sql_error!())?;
                 let Some((parent_principal, parent_verb, parent_args)) = parent_command else {
                     return Ok(false);
                 };
@@ -568,7 +568,7 @@ pub(super) fn record_admission_tx(
              ON CONFLICT (assignment_key, brief) DO NOTHING",
             params![launch.key, launch.brief],
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     if inserted == 0 {
         return Err(Error::new(
             ErrorCode::Conflict,

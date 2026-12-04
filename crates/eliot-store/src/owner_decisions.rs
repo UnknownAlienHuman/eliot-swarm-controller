@@ -1,8 +1,7 @@
 use super::owner_inbox::OwnerInboxItemSink;
 use super::{
     Error, Result, Store, TransactionBehavior, canonical, command_binding, commit_transaction,
-    decode_json, digest_id_bound, encode_json, insert_write_tx, sql_error, validate_id_age,
-    write_binding,
+    decode_json, digest_id_bound, encode_json, insert_write_tx, validate_id_age, write_binding,
 };
 use eliot_core::ErrorCode;
 use eliot_core::api::{
@@ -239,7 +238,7 @@ pub(crate) fn is_reportable(item: &OwnerInboxItem, now: i64, confirmed: &StuckSt
 fn inbox_snoozes(connection: &Connection) -> Result<Vec<OwnerInboxItemRef>> {
     let mut statement = connection
         .prepare_cached("SELECT kind, subject, revision FROM owner_inbox_snoozes")
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     let rows = statement
         .query_map([], |row| {
             Ok((
@@ -248,9 +247,9 @@ fn inbox_snoozes(connection: &Connection) -> Result<Vec<OwnerInboxItemRef>> {
                 row.get::<_, String>(2)?,
             ))
         })
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     rows.map(|row| {
-        let (kind, subject, revision) = row.map_err(sql_error)?;
+        let (kind, subject, revision) = row.map_err(sql_error!())?;
         let kind = OwnerInboxKind::ALL
             .into_iter()
             .find(|value| value.as_str() == kind)
@@ -276,7 +275,7 @@ fn repeat_occurrence_retained(connection: &Connection, row: &OwnerInboxItemRef) 
                 [cause],
                 |row| row.get(0),
             )
-            .map_err(sql_error);
+            .map_err(sql_error!());
     }
     Ok(false)
 }
@@ -284,12 +283,12 @@ fn repeat_occurrence_retained(connection: &Connection, row: &OwnerInboxItemRef) 
 fn read_inbox_snapshot<T>(path: &Path, read: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
     #[cfg(windows)]
     let path = &eliot_core::verbatim_path(path);
-    let connection =
-        Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(sql_error)?;
+    let connection = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .map_err(sql_error!())?;
     connection
         .busy_timeout(Duration::from_secs(1))
-        .map_err(sql_error)?;
-    let tx = connection.unchecked_transaction().map_err(sql_error)?;
+        .map_err(sql_error!())?;
+    let tx = connection.unchecked_transaction().map_err(sql_error!())?;
     read(&tx)
 }
 
@@ -500,7 +499,7 @@ impl Store {
             let tx = self
                 .connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             for row in rows {
                 if !repeat_occurrence_retained(&tx, row)?
                     && super::owner_inbox::project_item(&tx, row.kind, &row.subject, now)?.is_none()
@@ -508,7 +507,7 @@ impl Store {
                     tx.execute(
                         "DELETE FROM owner_inbox_snoozes WHERE kind=?1 AND subject=?2 AND revision=?3",
                         params![row.kind.as_str(), row.subject, row.revision],
-                    ).map_err(sql_error)?;
+                    ).map_err(sql_error!())?;
                 }
             }
             commit_transaction(tx, &self.write_faulted)
@@ -540,7 +539,7 @@ impl Store {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let digest = canonical::digest_serializable(request)?;
         if let Some(admission) = retained_decision(&tx, request, &digest)? {
             return Ok(admission);
@@ -585,7 +584,7 @@ impl Store {
                  ON CONFLICT(kind, subject) DO UPDATE SET revision = excluded.revision",
                 params![item.kind.as_str(), item.subject, item.revision],
             )
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
             OwnerDecisionAdmission::Snoozed
         } else {
             let mut action = if request.choice == "recommended" {
@@ -613,7 +612,7 @@ impl Store {
             ));
         }
         insert_write_tx(&tx, &request.id, "owner", METHOD, &digest, &result, now)
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         commit_transaction(tx, &self.write_faulted)?;
         Ok(admission)
     }
@@ -631,7 +630,7 @@ impl Store {
             || self.connection.query_row(
                 "SELECT EXISTS(SELECT 1 FROM task_admissions WHERE id=?1 AND principal='owner')",
                 [action_id], |row| row.get(0),
-            ).map_err(sql_error)?
+            ).map_err(sql_error!())?
         {
             // The original mutation validates the retained ID's method and
             // payload before replaying the result.
@@ -729,7 +728,7 @@ fn current_item(
             |row| row.get(0),
         )
         .optional()
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     if snooze.as_ref() != Some(&item.revision)
         && let Some(current) =
             super::owner_inbox::project_item(connection, item.kind, &item.subject, now)?

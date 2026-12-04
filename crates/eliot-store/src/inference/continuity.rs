@@ -34,7 +34,7 @@ impl Store {
                 },
             )
             .optional()
-            .map_err(sql_error)?
+            .map_err(sql_error!())?
             .ok_or_else(|| Error::new(ErrorCode::NotAllowed, "inference client is absent"))
     }
 
@@ -55,7 +55,7 @@ impl Store {
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
             )
             .optional()
-            .map_err(sql_error)?
+            .map_err(sql_error!())?
             .ok_or_else(|| Error::new(ErrorCode::NotAllowed, "inference client is absent"))?;
         if request.call_through_seq > call_hi || request.write_through_seq > write_hi {
             return Err(Error::new(
@@ -94,7 +94,7 @@ impl Store {
                      WHERE client_id=?1 AND admission_seq>?2 AND admission_seq<=?3
                      ORDER BY admission_seq LIMIT ?4",
                 )
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             let rows = statement
                 .query_map(
                     params![
@@ -105,9 +105,9 @@ impl Store {
                     ],
                     |row| row.get::<_, String>(0),
                 )
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             rows.collect::<std::result::Result<Vec<_>, _>>()
-                .map_err(sql_error)?
+                .map_err(sql_error!())?
         };
         let more_calls = call_ids.len() > request.limit;
         for id in call_ids.into_iter().take(request.limit) {
@@ -122,7 +122,7 @@ impl Store {
                  WHERE principal=?1 AND inference_seq>?2 AND inference_seq<=?3
                  ORDER BY inference_seq LIMIT ?4",
             )
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let rows = statement
             .query_map(
                 params![
@@ -142,9 +142,9 @@ impl Store {
                     })
                 },
             )
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         for row in rows.take(request.limit + 1) {
-            writes.push(row.map_err(sql_error)?);
+            writes.push(row.map_err(sql_error!())?);
         }
         let more_writes = writes.len() > request.limit;
         writes.truncate(request.limit);
@@ -198,7 +198,7 @@ impl Store {
                     [client],
                     |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
                 )
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             // Expiry is inclusive at millisecond precision, while admission
             // permits IDs exactly 24 hours old. Commit this nondecreasing
             // boundary with pruning so clock rollback cannot revive an ID.
@@ -229,7 +229,7 @@ impl Store {
                     params![client, call_floor, request.retain_after_seq],
                     |row| row.get(0),
                 )
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             let new_call_floor = blocking_call
                 .map_or(request.retain_after_seq, |seq| seq.saturating_sub(1));
 
@@ -245,15 +245,15 @@ impl Store {
                                AND inference_calls.admission_seq<=c.rotation_seq)
                          ORDER BY admission_seq LIMIT ?3",
                     )
-                    .map_err(sql_error)?;
+                    .map_err(sql_error!())?;
                 let rows = statement
                     .query_map(
                         params![client, new_call_floor, request.limit as i64],
                         |row| row.get::<_, String>(0),
                     )
-                    .map_err(sql_error)?;
+                    .map_err(sql_error!())?;
                 rows.collect::<std::result::Result<Vec<_>, _>>()
-                    .map_err(sql_error)?
+                    .map_err(sql_error!())?
             };
             let mut pruned_calls = 0usize;
             for id in call_ids {
@@ -263,7 +263,7 @@ impl Store {
                          AND state='released' AND cleanup_complete=1",
                         params![id, client],
                     )
-                    .map_err(sql_error)?;
+                    .map_err(sql_error!())?;
             }
 
             // Preserve every write still inside the live mutation-ID window,
@@ -280,7 +280,7 @@ impl Store {
                          WHERE w.principal=?1 AND w.inference_seq>?2 AND w.inference_seq<=?3
                          ORDER BY w.inference_seq LIMIT ?4",
                     )
-                    .map_err(sql_error)?;
+                    .map_err(sql_error!())?;
                 let rows = statement
                     .query_map(
                         params![
@@ -297,9 +297,9 @@ impl Store {
                             ))
                         },
                     )
-                    .map_err(sql_error)?;
+                    .map_err(sql_error!())?;
                 rows.collect::<std::result::Result<Vec<_>, _>>()
-                    .map_err(sql_error)?
+                    .map_err(sql_error!())?
             };
             let mut new_write_floor = request.write_retain_after_seq;
             for (index, (seq, id, referenced)) in scanned_writes.iter().enumerate() {
@@ -329,15 +329,15 @@ impl Store {
                              WHERE c.id=w.id OR c.cancel_id=w.id OR c.release_id=w.id)
                          ORDER BY w.inference_seq LIMIT ?3",
                     )
-                    .map_err(sql_error)?;
+                    .map_err(sql_error!())?;
                 let rows = statement
                     .query_map(
                         params![owner(client), new_write_floor, request.limit as i64],
                         |row| row.get::<_, String>(0),
                     )
-                    .map_err(sql_error)?;
+                    .map_err(sql_error!())?;
                 rows.collect::<std::result::Result<Vec<_>, _>>()
-                    .map_err(sql_error)?
+                    .map_err(sql_error!())?
             };
             let mut pruned_writes = 0usize;
             for id in write_ids
@@ -349,14 +349,14 @@ impl Store {
                         "DELETE FROM writes WHERE id=?1 AND principal=?2 AND inference_seq<=?3",
                         params![id, owner(client), new_write_floor],
                     )
-                    .map_err(sql_error)?;
+                    .map_err(sql_error!())?;
             }
 
             let retention_receipts: i64 = tx.query_row(
                 "SELECT COUNT(*) FROM writes WHERE principal=?1 AND method=?2",
                 params![owner(client), RETENTION_METHOD],
                 |row| row.get(0),
-            ).map_err(sql_error)?;
+            ).map_err(sql_error!())?;
             if retention_receipts >= MAX_INFERENCE_RETENTION_RECEIPTS {
                 return Err(Error::new(ErrorCode::Capacity, "inference retention receipt capacity reached; reconcile release and retention"));
             }

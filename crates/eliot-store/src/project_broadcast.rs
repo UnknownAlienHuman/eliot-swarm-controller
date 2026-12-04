@@ -38,7 +38,7 @@ impl Store {
             let tx = self
                 .connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(super::sql_error)?;
+                .map_err(sql_error!())?;
             authorize_project_broadcast(&tx, principal, &request.project)?;
             if let Some((old_principal, old_method, old_digest, old_result)) =
                 write_binding(&tx, &request.id)?
@@ -215,15 +215,15 @@ fn project_broadcast_agents(
                    AND id IS NOT ?3
                  ORDER BY id LIMIT ?2",
             )
-            .map_err(super::sql_error)?;
+            .map_err(sql_error!())?;
         let rows = statement
             .query_map(
                 params![project, max_agents.saturating_add(1), sender],
                 |row| row.get::<_, i64>(0),
             )
-            .map_err(super::sql_error)?;
+            .map_err(sql_error!())?;
         rows.collect::<std::result::Result<Vec<_>, _>>()
-            .map_err(super::sql_error)?
+            .map_err(sql_error!())?
     };
     if ids.len() as i64 > max_agents {
         return Err(Error::new(

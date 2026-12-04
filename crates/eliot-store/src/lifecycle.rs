@@ -78,7 +78,7 @@ impl Store {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let change = Self::settle_command_tx(&tx, id, state, outcome, now, start_not_spawned)?;
         commit_transaction(tx, &self.write_faulted)?;
         Ok(change)
@@ -165,7 +165,7 @@ impl Store {
                     [format!("agent:{}#{generation}", agent.id)],
                     |row| row.get(0),
                 )
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             if state != CommandState::Failed
                 || record.state != CommandState::Dispatched
                 || !is_start_verb(record.command.verb.as_str())
@@ -183,14 +183,14 @@ impl Store {
                 WHERE agent=?2 AND generation=?3 AND source NOT IN ('git','workspace_process')",
                 params![now, agent_num, generation],
             )
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
             // This generation never owned a Job. In particular a conflicting
             // existing name must not authorize a later force-stop of its owner.
             tx.execute(
                 "UPDATE agents SET custody_namespace=NULL WHERE id=?1 AND generation=?2",
                 params![agent_num, generation],
             )
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
             capacity::release_unstarted_tx(tx, agent_num, generation, id)?;
         }
         if state == CommandState::Applied
@@ -360,7 +360,7 @@ impl Store {
             let tx = self
                 .connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             let event = insert_daemon_event(
                 &tx,
                 now,
@@ -403,7 +403,7 @@ impl Store {
             let tx = self
                 .connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             let (agent_num, generation) = match (agent, generation) {
                 (Some(id), Some(bound)) => {
                     let num = core::parse_agent_id(id)?;
@@ -449,7 +449,7 @@ impl Store {
             let tx = self
                 .connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             let record = load_command_record(&tx, command_id)?.ok_or_else(|| {
                 Error::new(ErrorCode::NotFound, "user-event command was not found")
             })?;
@@ -543,7 +543,7 @@ impl Store {
             let tx = self
                 .connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             let record = load_command_record(&tx, command_id)?.ok_or_else(|| {
                 Error::new(
                     ErrorCode::NotFound,
@@ -691,7 +691,7 @@ impl Store {
             let tx = self
                 .connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             let record = load_command_record(&tx, id)?
                 .ok_or_else(|| Error::new(ErrorCode::NotFound, "stop command was not found"))?;
             if record.command.verb != "stop" {
@@ -763,7 +763,7 @@ impl Store {
                     params![agent_num, generation],
                     |row| row.get(0),
                 )
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             let fields = outcome.as_object_mut().ok_or_else(|| {
                 Error::new(
                     ErrorCode::SourceIntegrity,
@@ -1593,7 +1593,7 @@ pub(super) fn stop_fallback_interrupt_on(
         |row| row.get(0),
     )
     .optional()
-    .map_err(sql_error)
+    .map_err(sql_error!())
 }
 
 pub(super) fn settle_interrupt_after_fallback_tx(
@@ -1734,7 +1734,7 @@ fn undelivered_launch_send_id_tx(
         |row| row.get(0),
     )
     .optional()
-    .map_err(sql_error)
+    .map_err(sql_error!())
 }
 
 pub(super) fn transition_lost_tx(
@@ -1777,7 +1777,7 @@ pub(super) fn transition_lost_tx(
                     params![agent_num, generation],
                     |row| row.get(0),
                 )
-                .map_err(sql_error)?);
+                .map_err(sql_error!())?);
 
     let dispatched = command_ids_in_state(tx, agent_num, generation, "dispatched")?;
     for command_id in dispatched {
@@ -1927,6 +1927,12 @@ fn mark_lost_turn_unknown_tx(
     events: &mut Vec<Event>,
 ) -> Result<()> {
     if let Some(turn_id) = agent.active_turn.as_deref() {
+        coordination::sync_owner_wait_tx(
+            tx,
+            &turn_recovery::agent_stall_subject(agent_num, generation, turn_id),
+            None,
+            now,
+        )?;
         let exists = load_turn(tx, agent_num, generation, turn_id)?.is_some();
         if exists {
             db!(tx.execute(
@@ -2286,7 +2292,7 @@ fn settle_owner_interrupted_turn_tx(
                     params![agent_num, generation, command_id],
                     |row| row.get::<_, bool>(0),
                 )
-                .map_err(sql_error)?
+                .map_err(sql_error!())?
         {
             return Ok(());
         }
@@ -2445,6 +2451,12 @@ fn mark_stop_turn_unknown_tx(
     now: i64,
     events: &mut Vec<Event>,
 ) -> Result<()> {
+    coordination::sync_owner_wait_tx(
+        tx,
+        &turn_recovery::agent_stall_subject(agent_num, generation, turn_id),
+        None,
+        now,
+    )?;
     let changed = db!(tx.execute(
         "UPDATE turns SET state = 'unknown', completed_at = COALESCE(completed_at, ?1)
          WHERE agent = ?2 AND generation = ?3 AND turn_id = ?4 AND state <> 'unknown'",

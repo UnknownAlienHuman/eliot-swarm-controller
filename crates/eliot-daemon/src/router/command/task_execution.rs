@@ -742,6 +742,15 @@ impl Router {
         } else {
             None
         };
+        let wip = match &proof {
+            Some(proof) => {
+                self.inner
+                    .workspaces
+                    .capture_stopped_task(intent, proof, self.run_cancellation_receiver())
+                    .await?
+            }
+            None => None,
+        };
         let proven = proof.is_some();
         let unproven = !proven && readback_scope.is_some();
         let mut store = self.inner.store.lock().await;
@@ -755,6 +764,7 @@ impl Router {
         let change = store.settle_task_start_recovery(
             &intent.scope,
             proof,
+            wip.as_ref(),
             &operation_id(),
             &operation_id(),
             now_ms(),
@@ -893,11 +903,38 @@ impl Router {
                         Some(&error),
                     );
                 }
-                let scope = intent.scope;
+                let scope = &intent.scope;
                 match self.inner.plugin_host.stop_task(scope.clone()).await {
-                    Ok(receipt)
-                        if receipt.scope == scope && receipt.state == TaskRuntimeState::Stopped =>
+                    Ok((receipt, proof))
+                        if receipt.scope == *scope
+                            && receipt.state == TaskRuntimeState::Stopped =>
                     {
+                        let wip = match self
+                            .inner
+                            .workspaces
+                            .capture_stopped_task(&intent, &proof, shutdown)
+                            .await
+                        {
+                            Ok(wip) => wip,
+                            Err(error) => {
+                                return self
+                                    .defer_task_intent(
+                                        scope,
+                                        TaskIntentWork::Readback,
+                                        "task.stop_wip_unconfirmed",
+                                        &error,
+                                    )
+                                    .await;
+                            }
+                        };
+                        let mut store = self.inner.store.lock().await;
+                        let change =
+                            store.record_task_stop_proof(scope, &proof, wip.as_ref(), now_ms())?;
+                        self.publish_locked(&change.events);
+                        drop(store);
+                        if let TaskStopProof::ProcessExited { identity, .. } = &proof {
+                            self.inner.plugin_host.retire_task_plugin(scope, identity);
+                        }
                         Ok(())
                     }
                     Ok(_) => Err(Error::new(
@@ -905,7 +942,7 @@ impl Router {
                         "Task stop receipt did not match its scope",
                     )),
                     Err(failure) => {
-                        if failure.receipt.scope != scope {
+                        if failure.receipt.scope != *scope {
                             return Err(Error::new(
                                 ErrorCode::SourceIntegrity,
                                 "Task stop failure did not match its scope",
@@ -914,14 +951,14 @@ impl Router {
                         if failure.receipt.state == TaskRuntimeState::CustodyRetained {
                             let mut store = self.inner.store.lock().await;
                             let events = store.mark_task_custody_unknown(
-                                &scope,
+                                scope,
                                 TaskIntentKind::Stop,
                                 now_ms(),
                             )?;
                             self.publish_locked(&events);
                         }
                         self.defer_task_intent(
-                            &scope,
+                            scope,
                             TaskIntentWork::Readback,
                             "task.stop_unconfirmed",
                             &failure.error,
@@ -984,14 +1021,14 @@ impl Router {
                     ErrorCode::ProfileError,
                     "Executor Gate basis changed before start",
                 );
-                return self.refuse_task_start(&scope, true, &error).await;
+                return self.refuse_task_start(&scope, true, None, &error).await;
             }
         }
         let (qualification, project, task_md, resume_session) =
             match self.task_start_inputs(&intent).await {
                 Ok(inputs) => inputs,
                 Err(error) if transient_admission_change(&error) => return Ok(()),
-                Err(error) => return self.refuse_task_start(&scope, true, &error).await,
+                Err(error) => return self.refuse_task_start(&scope, true, None, &error).await,
             };
         let planned = intent.dispatch_state == TaskDispatchState::Planned;
         if planned
@@ -1029,14 +1066,14 @@ impl Router {
                     )
                     .await;
             }
-            Err(error) => return self.refuse_task_start(&scope, false, &error).await,
+            Err(error) => return self.refuse_task_start(&scope, false, None, &error).await,
         };
         let Some(executable) = qualification.target.executable.clone() else {
             let error = Error::new(
                 ErrorCode::ProfileError,
                 "Qualified executable evidence is missing",
             );
-            return self.refuse_task_start(&scope, true, &error).await;
+            return self.refuse_task_start(&scope, true, None, &error).await;
         };
         let card_digest = eliot_core::task_revision_digest(task_md.as_bytes());
         let request = match self
@@ -1051,7 +1088,7 @@ impl Router {
             .await
         {
             Ok(request) => request,
-            Err(error) => return self.refuse_task_start(&scope, true, &error).await,
+            Err(error) => return self.refuse_task_start(&scope, true, None, &error).await,
         };
         if planned && let Some(detail) = self.disk_reserve_blocker(Some(&request.workspace)).await?
         {
@@ -1071,10 +1108,10 @@ impl Router {
             Ok(true) => {}
             Ok(false) => return Ok(()),
             Err(error) if is_task_route_failure(&error) => {
-                return self.refuse_task_start(&scope, true, &error).await;
+                return self.refuse_task_start(&scope, true, None, &error).await;
             }
             Err(error) if error.code == ErrorCode::NotAllowed => {
-                return self.refuse_task_start(&scope, false, &error).await;
+                return self.refuse_task_start(&scope, false, None, &error).await;
             }
             Err(error) => return Err(error),
         }
@@ -1088,8 +1125,13 @@ impl Router {
             )),
             Err(failure) if failure.receipt.state == TaskRuntimeState::Refused => {
                 let route_failure = is_task_route_failure(&failure.error);
-                self.refuse_task_start(&scope, route_failure, &failure.error)
-                    .await
+                self.refuse_task_start(
+                    &scope,
+                    route_failure,
+                    failure.receipt.pre_native_auth_exit,
+                    &failure.error,
+                )
+                .await
             }
             Err(failure) => {
                 let work = {
@@ -1555,6 +1597,7 @@ impl Router {
         let mut profile =
             if binding.process_profile_id == crate::adhoc::adhoc_profile_name(&binding.harness) {
                 crate::adhoc::adhoc_snapshot(
+                    &self.inner.data_root,
                     &binding.harness,
                     None,
                     None,
@@ -1748,20 +1791,34 @@ impl Router {
         &self,
         scope: &CommandScope,
         route_failure: bool,
+        auth_exit: Option<(eliot_core::ProcessIdentity, i64, String)>,
         error: &Error,
     ) -> Result<()> {
+        let auth_process_exit = auth_exit
+            .as_ref()
+            .map(|(identity, observed_at_ms, _)| (identity, *observed_at_ms));
         let mut store = self.inner.store.lock().await;
         let change = store.settle_task_launch_refused(
             scope,
             route_failure,
+            auth_process_exit,
             NativeWorkEvidence::ConfirmedAbsent,
             &operation_id(),
             now_ms(),
         );
-        match change {
-            Ok(change) => self.publish_locked(&change.events),
+        let refused = match change {
+            Ok(change) => {
+                let refused = change.value;
+                self.publish_locked(&change.events);
+                refused
+            }
             Err(error) if transient_admission_change(&error) => return Ok(()),
             Err(error) => return Err(error),
+        };
+        drop(store);
+        if refused && let Some((_, _, harness)) = auth_exit {
+            self.note_harness_auth_required(&harness, Some("auth_required"))
+                .await;
         }
         crate::logging::record(
             &self.secret_policy_snapshot(),
@@ -1912,7 +1969,15 @@ impl Router {
                 reason: ClaimBlockerReason::Definition,
                 blocking_ids: vec![task.project_id.clone()],
                 retry_at_ms: None,
-                detail: Some("The Project needs one highest-priority local Task route".into()),
+                detail: Some(
+                    "Save `swarm routes get` output to a TOML file. Set the route `id` to a \
+                     Task-capable local profile allowed by the Project, use its `harness`, set an \
+                     explicit `model` and an existing `account`, and omit `legacy_profile`. Give \
+                     it the unique highest `priority`, or add it to the previous route's `fallback` \
+                     for a provider replacement. Apply with `swarm routes edit <file> --expected-rev \
+                     <rev>` and run `swarm routes qualify <id>`."
+                        .into(),
+                ),
             }),
             Err(error) => input
                 .external_blockers

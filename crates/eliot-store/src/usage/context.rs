@@ -1,5 +1,5 @@
 //! Compact, retention-coupled facts for the context portion of usage summaries.
-use crate::{Result, encode_json, sql_error};
+use crate::{Result, encode_json};
 use eliot_core::ErrorCode;
 use eliot_core::{Error, SessionUsage};
 use rusqlite::{Transaction, params};
@@ -25,7 +25,7 @@ pub(crate) fn backfill(tx: &Transaction<'_>) -> Result<()> {
          CREATE INDEX usage_context_observation_pairs
            ON usage_context_observations(agent, generation);",
     )
-    .map_err(sql_error)?;
+    .map_err(sql_error!())?;
     let mut read = tx
         .prepare(
             "SELECT seq, agent, generation, ts, json_type(data, '$.usage'),
@@ -33,15 +33,15 @@ pub(crate) fn backfill(tx: &Transaction<'_>) -> Result<()> {
              FROM events INDEXED BY events_kind
              WHERE kind='session.usage' AND agent IS NOT NULL AND generation IS NOT NULL",
         )
-        .map_err(sql_error)?;
-    let mut rows = read.query([]).map_err(sql_error)?;
-    while let Some(row) = rows.next().map_err(sql_error)? {
-        let kind: Option<String> = row.get(4).map_err(sql_error)?;
+        .map_err(sql_error!())?;
+    let mut rows = read.query([]).map_err(sql_error!())?;
+    while let Some(row) = rows.next().map_err(sql_error!())? {
+        let kind: Option<String> = row.get(4).map_err(sql_error!())?;
         let usage = match kind.as_deref() {
             None => Err(Error::new(ErrorCode::Internal, MISSING)),
             Some("object" | "array") => serde_json::from_str::<SessionUsage>(
                 row.get_ref(5)
-                    .map_err(sql_error)?
+                    .map_err(sql_error!())?
                     .as_str()
                     .map_err(|_| Error::new(ErrorCode::Internal, MALFORMED))?,
             )
@@ -50,10 +50,10 @@ pub(crate) fn backfill(tx: &Transaction<'_>) -> Result<()> {
         };
         insert(
             tx,
-            row.get(0).map_err(sql_error)?,
-            row.get(1).map_err(sql_error)?,
-            row.get(2).map_err(sql_error)?,
-            row.get(3).map_err(sql_error)?,
+            row.get(0).map_err(sql_error!())?,
+            row.get(1).map_err(sql_error!())?,
+            row.get(2).map_err(sql_error!())?,
+            row.get(3).map_err(sql_error!())?,
             usage,
         )?;
     }
@@ -97,8 +97,8 @@ fn insert(
         "INSERT INTO usage_context_observations(seq, agent, generation, ts, tokens, error)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
     )
-    .map_err(sql_error)?
+    .map_err(sql_error!())?
     .execute(params![seq, agent, generation, ts, tokens, error])
-    .map_err(sql_error)?;
+    .map_err(sql_error!())?;
     Ok(())
 }

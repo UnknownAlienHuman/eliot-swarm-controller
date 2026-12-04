@@ -90,6 +90,7 @@ pub(super) fn native_branch_checkout<'a>(
     if terminal["item_id"].as_str() != Some(item)
         || terminal["turn_id"].as_str() != Some(turn)
         || terminal["tool"].as_str() != Some(tool)
+        || terminal["command_id"] != start["command_id"]
         || terminal["status"].as_str() != Some("completed")
         || start["native_background"].as_bool() == Some(true)
     {
@@ -112,6 +113,24 @@ pub(super) fn native_branch_checkout<'a>(
             cwd.into(),
             start["native_at_ms"].as_i64().unwrap_or(start_ts),
             fact["native_at_ms"].as_i64()?,
+        )
+    } else if tool == "commandExecution" {
+        // Codex retained the original shell text, cwd and exit code even when
+        // its narrow structured switch mapper could not recognize the command.
+        let command = start["command"].as_str()?;
+        // Older receipts lack a truncation bit. The UTF-8 cap can round down
+        // by up to three bytes when it cuts through a character.
+        if terminal["exit_code"].as_i64() != Some(0)
+            || command.len() >= core::limits::MAX_TOOL_COMMAND_BYTES - 3
+        {
+            return None;
+        }
+        let (branch, cwd) = codex_git_checkout(command, start["cwd"].as_str()?)?;
+        (
+            branch,
+            cwd,
+            start["native_at_ms"].as_i64().unwrap_or(start_ts),
+            terminal["native_at_ms"].as_i64()?,
         )
     } else {
         // The adapter attaches shell_execution_cwd to a successful shell
@@ -142,6 +161,34 @@ pub(super) fn native_branch_checkout<'a>(
             started_at_ms,
             completed_at_ms,
         })
+}
+
+fn codex_git_checkout<'a>(
+    command: &'a str,
+    native_cwd: &'a str,
+) -> Option<(&'a str, std::borrow::Cow<'a, str>)> {
+    if !cfg!(windows) {
+        return direct_git_checkout(command, native_cwd);
+    }
+
+    // A PowerShell tool can fetch before switching and inspect the result
+    // afterward. Recognize a literal top-level command only, with a prefix
+    // that cannot change its cwd. Stop at any unrecognized statement instead
+    // of searching arbitrary shell text for a Git-looking substring.
+    for statement in command.split(';').map(str::trim) {
+        if let Some(checkout) = direct_git_checkout(statement, native_cwd) {
+            return Some(checkout);
+        }
+        if statement != "if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }"
+            && !literal_checkout_words(statement).is_some_and(|words| {
+                matches!(words.as_slice(), ["git" | "git.exe", "fetch", remote, reference]
+                    if !remote.starts_with('-') && !reference.starts_with('-'))
+            })
+        {
+            return None;
+        }
+    }
+    None
 }
 
 /// Read only a direct Git invocation, with an optional literal directory
@@ -176,7 +223,19 @@ fn direct_git_checkout<'a>(
             "-c" | "-C" | "--create" | "--force-create" | "--",
             branch,
         ]
-        | ["checkout", "-b" | "-B", branch] => *branch,
+        | ["checkout", "-b" | "-B", branch]
+        | ["branch", "-m" | "-M" | "--move" | "--force-move", branch] => *branch,
+        [
+            "switch",
+            "-c" | "-C" | "--create" | "--force-create",
+            branch,
+            start_point,
+        ]
+        | ["checkout", "-b" | "-B", branch, start_point]
+            if !start_point.starts_with('-') =>
+        {
+            *branch
+        }
         _ => return None,
     };
     if branch
@@ -296,7 +355,7 @@ fn valid_native_branch_switch_evidence(
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .optional()
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     let Some((start, start_ts, terminal)) = pair else {
         return Ok(false);
     };
@@ -330,10 +389,10 @@ pub(super) fn load_workspace(
         .prepare_cached(&format!(
             "SELECT {WORKSPACE_COLUMNS} FROM workspaces WHERE agent = ?1"
         ))
-        .map_err(sql_error)?
+        .map_err(sql_error!())?
         .query_row([agent], workspace_from_row)
         .optional()
-        .map_err(sql_error)
+        .map_err(sql_error!())
 }
 
 pub(super) fn load_workspace_by_path(
@@ -344,10 +403,10 @@ pub(super) fn load_workspace_by_path(
         .prepare_cached(&format!(
             "SELECT {WORKSPACE_COLUMNS} FROM workspaces WHERE worktree_path = ?1"
         ))
-        .map_err(sql_error)?
+        .map_err(sql_error!())?
         .query_row([path], workspace_from_row)
         .optional()
-        .map_err(sql_error)
+        .map_err(sql_error!())
 }
 
 /// Resolve a durable, workspace-scoped worktree removal fence. The retained
@@ -453,7 +512,7 @@ pub(super) fn workspace_removal_fence_tx(
                AND state IN ('accepted', 'queued', 'dispatched', 'unknown', 'failed')
              ORDER BY created_at, id",
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     let rows = statement
         .query_map([agent_num], |row| {
             Ok((
@@ -464,9 +523,9 @@ pub(super) fn workspace_removal_fence_tx(
                 row.get::<_, Option<String>>(4)?,
             ))
         })
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     for retained in rows {
-        let (command_id, generation, args, state, outcome) = retained.map_err(sql_error)?;
+        let (command_id, generation, args, state, outcome) = retained.map_err(sql_error!())?;
         if state == "failed" {
             let outcome = outcome.as_deref().map(decode_json).transpose()?;
             if !outcome
@@ -557,7 +616,7 @@ pub(super) fn transfer_workspace_custody(
             |row| row.get(0),
         )
         .optional()
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     let Some(start) = start else {
         // A long-lived idle destination can outlast command retention. Its
         // assignment may still transfer, but it has no start receipt to bind.
@@ -771,11 +830,11 @@ fn require_branch_namespace_free(
 ) -> Result<()> {
     let mut statement = connection
         .prepare("SELECT requested_branch FROM workspaces WHERE repo_common_dir = ?1 AND phase <> 'removed'")
-        .map_err(sql_error)?;
-    let mut rows = statement.query([repo_common_dir]).map_err(sql_error)?;
+        .map_err(sql_error!())?;
+    let mut rows = statement.query([repo_common_dir]).map_err(sql_error!())?;
     let mut existing: Vec<String> = Vec::new();
-    while let Some(row) = rows.next().map_err(sql_error)? {
-        existing.push(row.get(0).map_err(sql_error)?);
+    while let Some(row) = rows.next().map_err(sql_error!())? {
+        existing.push(row.get(0).map_err(sql_error!())?);
     }
     if let Some(namespace) = agent_ref_namespace(branch)
         && existing.iter().any(|other| {
@@ -922,12 +981,12 @@ pub(super) fn require_managed_path_ready(connection: &Connection, path: &str) ->
             "SELECT worktree_path FROM workspaces
          WHERE phase <> 'ready' OR json_extract(outcome, '$.cancel_requested') = 1",
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     let roots = statement
         .query_map([], |row| row.get::<_, String>(0))
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     for root in roots {
-        if managed_path_contains(&root.map_err(sql_error)?, path) {
+        if managed_path_contains(&root.map_err(sql_error!())?, path) {
             return Err(Error::new(
                 ErrorCode::BadState,
                 "containing managed workspace is not ready or was removed",
@@ -1043,12 +1102,12 @@ pub(super) fn workspace_has_borrowers(
             "SELECT workspace FROM agents WHERE id <> ?1 AND workspace IS NOT NULL
              AND state IN ('created','starting','idle','busy','waiting','unknown')",
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     let borrowers = statement
         .query_map([parse_agent_id(owner)?], |row| row.get::<_, String>(0))
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     for borrower in borrowers {
-        if managed_path_contains(path, &borrower.map_err(sql_error)?) {
+        if managed_path_contains(path, &borrower.map_err(sql_error!())?) {
             return Ok(true);
         }
     }
@@ -1109,14 +1168,14 @@ pub(super) fn require_workspace_removable(
     }
     let mut sources = connection
         .prepare("SELECT agent,repo_path FROM workspaces WHERE agent <> ?1 AND phase <> 'removed' ORDER BY agent")
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     let sources = sources
         .query_map([parse_agent_id(&agent.id)?], |row| {
             Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
         })
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     for source in sources {
-        let (dependent, source) = source.map_err(sql_error)?;
+        let (dependent, source) = source.map_err(sql_error!())?;
         if managed_path_contains(&workspace.worktree_path, &source) {
             return Err(Error::new(
                 ErrorCode::Busy,
@@ -1133,14 +1192,14 @@ pub(super) fn require_workspace_removable(
          WHERE w.phase <> 'removed' AND w.setup_index < json_array_length(w.frozen_setup)
            AND c.state IN ('accepted','queued','dispatched','unknown')",
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     let inputs = inputs
         .query_map([], |row| {
             Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
         })
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     for input in inputs {
-        let (setup, index) = input.map_err(sql_error)?;
+        let (setup, index) = input.map_err(sql_error!())?;
         let setup: Vec<core::WorkspaceSetup> = serde_json::from_str(&setup).map_err(|error| {
             Error::new(
                 ErrorCode::Internal,
@@ -1180,12 +1239,12 @@ pub(super) const WORKSPACE_REMOVAL_QUIET_MS: i64 = 60_000;
 fn assignment_overlaps_workspace(connection: &Connection, path: &str) -> Result<bool> {
     let mut statement = connection
         .prepare("SELECT workspace_path FROM project_assignments WHERE workspace_path IS NOT NULL")
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     let paths = statement
         .query_map([], |row| row.get::<_, String>(0))
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     for assignment_path in paths {
-        let assignment_path = assignment_path.map_err(sql_error)?;
+        let assignment_path = assignment_path.map_err(sql_error!())?;
         if managed_path_contains(path, &assignment_path)
             || managed_path_contains(&assignment_path, path)
         {
@@ -1208,7 +1267,7 @@ fn workspace_quiet_until(
     )?;
     let mut statement = connection
         .prepare("SELECT id, workspace, state, generation, updated_at FROM agents WHERE id <> ?1 AND workspace IS NOT NULL")
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     let rows = statement
         .query_map([parse_agent_id(&owner.id)?], |row| {
             Ok((
@@ -1219,9 +1278,9 @@ fn workspace_quiet_until(
                 row.get::<_, i64>(4)?,
             ))
         })
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     for row in rows {
-        let (agent, path, state, generation, updated_at) = row.map_err(sql_error)?;
+        let (agent, path, state, generation, updated_at) = row.map_err(sql_error!())?;
         if managed_path_contains(&workspace.worktree_path, &path)
             || managed_path_contains(&path, &workspace.worktree_path)
         {
@@ -1261,7 +1320,7 @@ fn terminal_agent_ended_at(
             params![agent, generation, updated_at],
             |row| row.get(0),
         )
-        .map_err(sql_error)
+        .map_err(sql_error!())
 }
 
 pub(super) fn require_workspace_sources_ready(
@@ -1300,7 +1359,7 @@ pub(super) fn persist_workspace(
             next.outcome.as_ref().map(encode_json).transpose()?, next.updated_at, parse_agent_id(&old.agent)?,
             old.start_command_id, old.target_generation, workspace_phase_name(old.phase), old.setup_index as i64,
             old.outcome.as_ref().map(encode_json).transpose()?],
-    ).map_err(sql_error)?;
+    ).map_err(sql_error!())?;
     if changed != 1 {
         return Err(Error::new(
             ErrorCode::StaleGeneration,
@@ -1347,7 +1406,7 @@ fn last_available_git_observation(
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     let Some((observed_at, data)) = observation else {
         return Ok(Value::Null);
     };
@@ -1626,7 +1685,7 @@ pub(super) fn admit_workspace_preparation(
                 params![input.repo_common_dir, requested_branch],
                 |row| row.get::<_, bool>(0),
             )
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         if branch_reserved {
             return Err(Error::new(
                 ErrorCode::AlreadyExists,
@@ -2141,7 +2200,7 @@ impl Store {
                 |row| row.get(0),
             )
             .optional()
-            .map_err(sql_error)
+            .map_err(sql_error!())
     }
 
     pub fn get_workspace_by_path(&self, path: &str) -> Result<Option<WorkspacePreparation>> {
@@ -2169,13 +2228,13 @@ impl Store {
              FROM source_state s LEFT JOIN agents a ON a.id = s.agent
              WHERE s.source = 'git' AND s.state = 'open'",
             )
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let paths = statement
             .query_map([], |row| row.get::<_, Option<String>>(0))
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         for path in paths {
             let path = path
-                .map_err(sql_error)?
+                .map_err(sql_error!())?
                 .filter(|path| !path.trim().is_empty())
                 .ok_or_else(|| {
                     Error::new(
@@ -2207,20 +2266,20 @@ impl Store {
                 [],
                 |row| row.get(0),
             )
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let mut statement = self
             .connection
             .prepare(&format!(
                 "SELECT {WORKSPACE_COLUMNS} FROM workspaces
                  WHERE agent > ?1 AND phase <> 'removed' ORDER BY agent LIMIT ?2"
             ))
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let rows = statement
             .query_map(params![after, limit as i64 + 1], workspace_from_row)
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let mut workspaces = rows
             .collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let mut more = workspaces.len() > limit;
         workspaces.truncate(limit);
         let fetched = workspaces.len();
@@ -2251,13 +2310,13 @@ impl Store {
                  )
              ) ORDER BY agent LIMIT ?2"
             ))
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let rows = statement
             .query_map(params![after, limit as i64], workspace_from_row)
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let mut workspaces = rows
             .collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         enforce_page_bytes(&mut workspaces)?;
         Ok(workspaces)
     }
@@ -2299,17 +2358,17 @@ impl Store {
             db_path,
             rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
         connection
             .busy_timeout(std::time::Duration::from_secs(5))
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let table_exists: bool = connection
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='workspaces')",
                 [],
                 |row| row.get(0),
             )
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let mut records = Vec::new();
         let mut skipped = 0;
         if table_exists {
@@ -2319,18 +2378,18 @@ impl Store {
                         (SELECT a.profile_snapshot FROM agents a WHERE a.id = workspaces.agent)
                  AS profile_snapshot FROM workspaces ORDER BY agent"
                 ))
-                .map_err(sql_error)?;
-            let mut rows = statement.query([]).map_err(sql_error)?;
-            while let Some(row) = rows.next().map_err(sql_error)? {
-                let worktree_path: String = row.get("worktree_path").map_err(sql_error)?;
+                .map_err(sql_error!())?;
+            let mut rows = statement.query([]).map_err(sql_error!())?;
+            while let Some(row) = rows.next().map_err(sql_error!())? {
+                let worktree_path: String = row.get("worktree_path").map_err(sql_error!())?;
                 if !owns_worktree(&worktree_path) {
                     skipped += 1;
                     continue;
                 }
                 ensure_stand_workspace_capacity(records.len())?;
-                let preparation = workspace_from_row(row).map_err(sql_error)?;
+                let preparation = workspace_from_row(row).map_err(sql_error!())?;
                 let snapshot_text: Option<String> =
-                    row.get("profile_snapshot").map_err(sql_error)?;
+                    row.get("profile_snapshot").map_err(sql_error!())?;
                 let scratch = snapshot_text
                     .and_then(|text| serde_json::from_str::<Value>(&text).ok())
                     .and_then(|value| value.get("scratch").cloned())
@@ -2359,7 +2418,7 @@ impl Store {
                         [table],
                         |row| row.get::<_, bool>(0),
                     )
-                    .map_err(sql_error)
+                    .map_err(sql_error!())
             })
             .collect::<Result<Vec<_>>>()?;
         if task_tables_exist[0] != task_tables_exist[1] {
@@ -2379,7 +2438,7 @@ impl Store {
                     [],
                     |row| row.get(0),
                 )
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             if !export_pending_exists {
                 return Err(Error::new(
                     ErrorCode::SourceIntegrity,
@@ -2507,7 +2566,7 @@ impl Store {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let agent = parse_agent_id(&expected.agent)?;
         let old = load_workspace(&tx, agent)?
             .ok_or_else(|| Error::new(ErrorCode::NotFound, "workspace preparation disappeared"))?;
@@ -2577,7 +2636,7 @@ impl Store {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let agent_num = parse_agent_id(&expected.agent)?;
         let workspace = load_workspace(&tx, agent_num)?.ok_or_else(|| {
             Error::new(ErrorCode::NotFound, "workspace preparation was not found")
@@ -2788,7 +2847,7 @@ impl Store {
             let tx = self
                 .connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             let record = load_command_record(&tx, command_id)?
                 .ok_or_else(|| Error::new(ErrorCode::NotFound, "workspace resume was not found"))?;
             if record.command.verb != "resume"
@@ -3025,7 +3084,7 @@ impl Store {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let command = load_command_record(&tx, command_id)?
             .ok_or_else(|| Error::new(ErrorCode::NotFound, "workspace command was not found"))?;
         let agent_num = command
@@ -3649,13 +3708,13 @@ pub(super) fn recover_workspaces(
         "SELECT {WORKSPACE_COLUMNS} FROM workspaces WHERE phase IN ('creating','setup_running','removing')
          OR (phase IN ('setup_ready','ready') AND
              CASE WHEN json_valid(outcome) THEN json_extract(outcome, '$.cancel_requested') = 1 END)"
-    )).map_err(sql_error)?;
+    )).map_err(sql_error!())?;
     let rows = statement
         .query_map([], workspace_from_row)
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     let workspaces = rows
         .collect::<rusqlite::Result<Vec<_>>>()
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     drop(statement);
     for mut workspace in workspaces {
         let old = workspace.clone();
@@ -3687,35 +3746,35 @@ pub(super) fn recover_workspace_cancellations(
                  AND json_extract(outcome, '$.native_git_write_dispatched') = 0
              END"
         ))
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     let rows = statement
         .query_map([], |row| {
             Ok((row.get::<_, i64>(0)?, workspace_from_row(row)))
         })
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     let workspaces = rows
         .collect::<rusqlite::Result<Vec<_>>>()
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     drop(statement);
 
     for (agent, workspace) in workspaces {
         // The shared settlement can write before discovering a bad retained
         // binding. Keep that row's writes and unpublished events together.
         tx.execute_batch("SAVEPOINT recover_workspace_cancel")
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let event_count = events.len();
         let result = workspace
-            .map_err(sql_error)
+            .map_err(sql_error!())
             .and_then(|workspace| recover_workspace_cancellation(tx, &workspace, now, events));
         match result {
             Ok(()) => tx
                 .execute_batch("RELEASE recover_workspace_cancel")
-                .map_err(sql_error)?,
+                .map_err(sql_error!())?,
             Err(error) => {
                 tx.execute_batch(
                     "ROLLBACK TO recover_workspace_cancel; RELEASE recover_workspace_cancel",
                 )
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
                 events.truncate(event_count);
                 events.push(insert_daemon_event(
                     tx,

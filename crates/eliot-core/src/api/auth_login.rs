@@ -6,7 +6,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::{ffi::OsString, path::PathBuf};
 
-pub const NATIVE_AUTH_HELPER_PROTOCOL_VERSION: u32 = 1;
+pub const NATIVE_AUTH_HELPER_PROTOCOL_VERSION: u32 = 2;
 pub const MAX_NATIVE_AUTH_HELPER_FRAME_BYTES: usize = 256 * 1024;
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -15,6 +15,7 @@ pub struct NativeAuthHelperRequest {
     pub protocol_version: u32,
     pub harness: String,
     pub operation: NativeAuthOperation,
+    pub data_dir: PathBuf,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
@@ -46,6 +47,7 @@ pub struct NativeAuthInvocationData {
     #[serde(with = "native_executable")]
     pub executable: PathBuf,
     pub args: Vec<OsString>,
+    pub environment: Vec<(OsString, OsString)>,
 }
 
 mod native_executable {

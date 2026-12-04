@@ -185,7 +185,7 @@
 ### A. Автоматы (automata.md)
 
 - **A1. Счётчики без сброса и равенство в условии.**
-  - Где: automata.md:160–161, 165–166. Так же устроены review_rejects, cant, restarts_10min, turn_deadlines, tool_deadlines, no_progress, no_progress_turns, error_retries.
+  - Где: automata.md:160–161, 165–166. Так же устроены review_rejects, cant, restarts_10min, no_progress, no_progress_turns, error_retries.
   - Проблема: условия написаны как «= N после этого», а вердикты continue/edit/mark_hard и infra_fixed счётчики не сбрасывают. После первой эскалации следующее нарушение не подходит ни под одну строку, и задача больше не эскалирует.
   - Исправление: для каждого счётчика либо условие «≥ N после этого», либо явный сброс в строке вердикта. check.py проверяет, что числовые условия на счётчик покрывают все значения.
 - **A2. Нет проверки kind в результатах.**

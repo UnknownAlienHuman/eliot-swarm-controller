@@ -1,5 +1,6 @@
 mod catalogue;
 mod start;
+mod task;
 
 use crate::{
     events::{
@@ -14,7 +15,8 @@ use crate::{
             NativeClientCapabilities, NativeClientInfo, NativeInitializeParams,
             NativeItemCompletedNotification, NativeModelEffortVariants, NativeModelListParams,
             NativeModelListResult, NativeSession, NativeSessionCompactParams,
-            NativeSessionCompactResult, NativeSessionReadParams, NativeSessionReadResult,
+            NativeSessionCompactResult, NativeSessionConfig, NativeSessionMcpStdioServer,
+            NativeSessionReadParams, NativeSessionReadResult,
             NativeSessionReasoningEffortChangedNotification, NativeSessionResumeParams,
             NativeSessionResumeResult, NativeSessionSetModelParams, NativeSessionSetModelResult,
             NativeSessionStartParams, NativeSessionStartResult, NativeSettingsReadResult,
@@ -28,12 +30,13 @@ use crate::{
 };
 use eliot_core::ErrorCode;
 use eliot_core::{
-    ContextOutcome, Error, FailureOrigin, InjectArgs, InjectPoint, Result, SecretPolicy,
-    StderrSnapshot,
+    ContextOutcome, Error, ExecutionScope, FailureOrigin, InjectArgs, InjectPoint, Result,
+    SecretPolicy, StderrSnapshot, TaskAttemptStartParams,
 };
 use eliot_plugin::{
     AgentCommandParams, AgentCommandVerb, AgentSnapshotParams, AgentStartParams, AgentStopParams,
     InitializeParams, MAX_TEXT_BYTES, Peer, PeerClient, PluginManifest, RpcRequest,
+    peer::journal::{self, Binding, Journal},
     protocol::stream_sources,
     resume::ResumePreflight,
     session::{
@@ -52,7 +55,10 @@ use std::{
     ffi::OsString,
     path::Path,
 };
-use tokio::{sync::mpsc, time::Instant};
+use tokio::{
+    sync::{mpsc, watch},
+    time::Instant,
+};
 
 const RPC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 // Leave time to return the terminal result within the daemon's 180 s compact RPC.
@@ -161,17 +167,35 @@ struct MusePlugin {
     initialized: Option<Initialized>,
     session: Option<AgentSession>,
     failed_start: Option<FailedStart>,
+    binding: Option<Binding>,
+    daemon: Option<watch::Receiver<Option<PeerClient>>>,
+    original_start: Option<[u8; 32]>,
+    start_response: Option<Value>,
+    task: Option<task::TaskSession>,
 }
 
 enum HostLoopEvent {
-    Request(Option<RpcRequest>),
+    Request(Option<(RpcRequest, PeerClient)>),
     NativeExit,
     ForceModelStop,
+    DaemonLost(Result<()>),
 }
 
 struct Initialized {
     credential: String,
     instance_dir: String,
+    store_root: Option<String>,
+}
+
+struct RuntimeSource {
+    journal: Journal,
+    daemon: watch::Receiver<Option<PeerClient>>,
+}
+
+struct TaskStartup {
+    params: TaskAttemptStartParams,
+    source: RuntimeSource,
+    mcp: NativeSessionConfig,
 }
 
 /// One start already settled failed: the daemon retires this plugin
@@ -219,22 +243,31 @@ struct InitializedNative {
 }
 
 pub(crate) async fn run() -> Result<()> {
-    let mut peer = Peer::stdio();
-    let client = peer.client();
-    let (request_tx, mut requests) = mpsc::channel(16);
-    let reader = tokio::spawn(async move {
-        while let Some(request) = peer.next_request().await {
-            if request_tx.send(request).await.is_err() {
-                break;
-            }
-        }
-    });
+    let (request_tx, requests) = mpsc::channel(16);
+    let reader = tokio::spawn(Peer::stdio().forward_requests(request_tx));
+    let result = run_attached(None, requests, None).await;
+    reader.abort();
+    let _ = reader.await;
+    result
+}
 
-    let mut plugin = MusePlugin::default();
+pub(crate) async fn run_attached(
+    binding: Option<Binding>,
+    mut requests: mpsc::Receiver<(RpcRequest, PeerClient)>,
+    daemon: Option<watch::Receiver<Option<PeerClient>>>,
+) -> Result<()> {
+    let detached = binding.is_some();
+    let outage = watch_muse_attachment(daemon.clone());
+    tokio::pin!(outage);
+    let mut plugin = MusePlugin {
+        binding,
+        daemon,
+        ..MusePlugin::default()
+    };
     let mut completed_shutdown = false;
     let mut native_endpoint_retired = false;
     let mut native_retirement = Ok(());
-    let mut pending_request: Option<(RpcRequest, Option<Instant>)> = None;
+    let mut pending_request = None;
     loop {
         let mut carried_stop_deadline = None;
         let event = if let Some((request, stop_deadline)) = pending_request.take() {
@@ -247,6 +280,7 @@ pub(crate) async fn run() -> Result<()> {
                 .map(|session| session.events.clone());
             tokio::select! {
                 biased;
+                result = &mut outage => HostLoopEvent::DaemonLost(result),
                 () = eliot_plugin::native_lifecycle::wait_for_native_exit(
                     plugin.session.as_mut().map(|session| &mut session.native.transport)
                 ) => HostLoopEvent::NativeExit,
@@ -261,6 +295,17 @@ pub(crate) async fn run() -> Result<()> {
             }
         };
         match event {
+            HostLoopEvent::DaemonLost(result) => {
+                if let Some(task) = &plugin.task {
+                    let scope = task.scope.clone();
+                    native_retirement = plugin.stop_task_session(&scope).await.map(|_| ());
+                } else {
+                    native_retirement = plugin.shutdown_paths(false).await.map(|_| ());
+                }
+                native_retirement = result.and(native_retirement);
+                native_endpoint_retired = true;
+                break;
+            }
             HostLoopEvent::ForceModelStop => {
                 if let Some(session) = plugin.session.as_mut() {
                     native_retirement =
@@ -297,7 +342,7 @@ pub(crate) async fn run() -> Result<()> {
                 break;
             }
             HostLoopEvent::Request(None) => break,
-            HostLoopEvent::Request(Some(request)) => {
+            HostLoopEvent::Request(Some((request, client))) => {
                 let is_shutdown = request.method == "shutdown";
                 let is_stop = request.method == "agent.stop";
                 let deadline =
@@ -305,7 +350,7 @@ pub(crate) async fn run() -> Result<()> {
                 let result = if request.method == "agent.snapshot" {
                     match eliot_plugin::preemptible_snapshot(
                         &mut requests,
-                        plugin.dispatch(&request, &client, deadline),
+                        Box::pin(plugin.dispatch(&request, &client, deadline)),
                     )
                     .await
                     {
@@ -313,7 +358,7 @@ pub(crate) async fn run() -> Result<()> {
                         eliot_plugin::SnapshotDispatch::Preempted(next) => {
                             let stop_deadline = next
                                 .as_ref()
-                                .filter(|next| next.method == "agent.stop")
+                                .filter(|(next, _)| next.method == "agent.stop")
                                 .map(|_| request_deadline(Instant::now()));
                             let preempted = client
                                 .respond(
@@ -325,7 +370,7 @@ pub(crate) async fn run() -> Result<()> {
                                     stop_deadline.unwrap_or_else(|| Instant::now() + RPC_TIMEOUT),
                                 )
                                 .await;
-                            if preempted.is_err() {
+                            if preempted.is_err() && !detached {
                                 break;
                             }
                             let Some(next) = next else { break };
@@ -334,19 +379,20 @@ pub(crate) async fn run() -> Result<()> {
                         }
                     }
                 } else {
-                    plugin.dispatch(&request, &client, deadline).await
+                    Box::pin(plugin.dispatch(&request, &client, deadline)).await
                 };
                 let response_deadline = if is_stop {
                     deadline
                 } else {
                     Instant::now() + RPC_TIMEOUT
                 };
+                let retired = is_shutdown && (result.is_ok() || !detached);
                 let response = client.respond(request.id, result, response_deadline).await;
-                if is_shutdown {
+                if retired {
                     completed_shutdown = response.is_ok();
                     break;
                 }
-                if response.is_err() {
+                if response.is_err() && !detached {
                     break;
                 }
             }
@@ -356,8 +402,6 @@ pub(crate) async fn run() -> Result<()> {
     if !completed_shutdown && !native_endpoint_retired {
         plugin.shutdown_owned().await;
     }
-    reader.abort();
-    let _ = reader.await;
     if native_endpoint_retired {
         native_retirement
     } else if completed_shutdown {
@@ -370,6 +414,51 @@ pub(crate) async fn run() -> Result<()> {
     }
 }
 
+async fn watch_muse_attachment(
+    attachment: Option<watch::Receiver<Option<PeerClient>>>,
+) -> Result<()> {
+    let Some(mut attachment) = attachment else {
+        return std::future::pending().await;
+    };
+    let limit = eliot_core::api::LimitsDefinition::default()
+        .daemon_lost_min
+        .saturating_mul(60_000);
+    loop {
+        let online = attachment
+            .borrow_and_update()
+            .as_ref()
+            .is_some_and(|peer| !peer.is_retired());
+        if online {
+            attachment.changed().await.map_err(|_| {
+                Error::new(
+                    ErrorCode::TransportClosed,
+                    "Muse Runtime attachment monitor closed",
+                )
+            })?;
+            continue;
+        }
+        let lost = crate::events::task::ActiveInstant::now()?;
+        loop {
+            let left = limit.saturating_sub(lost.elapsed_ms()?);
+            if left == 0 {
+                return Err(Error::new(
+                    ErrorCode::TransportClosed,
+                    "Muse Runtime daemon-loss deadline elapsed",
+                ));
+            }
+            tokio::select! {
+                changed = attachment.changed() => {
+                    changed.map_err(|_| Error::new(ErrorCode::TransportClosed, "Muse Runtime attachment monitor closed"))?;
+                    if attachment.borrow_and_update().as_ref().is_some_and(|peer| !peer.is_retired()) {
+                        break;
+                    }
+                }
+                () = eliot_plugin::retry::wait_until(Some(Instant::now() + std::time::Duration::from_millis(left))) => {}
+            }
+        }
+    }
+}
+
 impl MusePlugin {
     async fn dispatch(
         &mut self,
@@ -377,16 +466,39 @@ impl MusePlugin {
         client: &PeerClient,
         deadline: Instant,
     ) -> Result<Value> {
+        if self
+            .binding
+            .as_ref()
+            .is_some_and(|binding| matches!(binding.scope, ExecutionScope::TaskAttempt { .. }))
+            && request.method.starts_with("agent.")
+        {
+            return Err(Error::new(
+                ErrorCode::ScopeMismatch,
+                "Agent RPC cannot address a Muse Task Attempt",
+            ));
+        }
         let result = match request.method.as_str() {
             "initialize" => self.initialize(&request.params),
             "model.list" => self.model_list(&request.params).await,
             "quota.read" => self.quota_read(&request.params).await,
             "agent.validate_start" => self.validate_start(&request.params),
-            "agent.start" => self.start(&request.params, client).await,
+            "agent.start" => Box::pin(self.start(&request.params, client)).await,
+            "runtime.start_readback" => self.runtime_start_readback(&request.params),
             "agent.command" => self.command(&request.params, deadline).await,
-            "agent.snapshot" => self.snapshot(&request.params).await,
+            "agent.snapshot" => Box::pin(self.snapshot(&request.params)).await,
             "agent.stop" => self.stop(&request.params, deadline).await,
-            "shutdown" => self.shutdown().await,
+            "task.start" => Box::pin(self.task_start(&request.params, client)).await,
+            "task.start_readback"
+            | "task.initial_send"
+            | "task.initial_readback"
+            | "task.revision_ready"
+            | "task.revision_changed"
+            | "task.revision_readback"
+            | "task.turn_control" => {
+                self.task_dispatch(&request.method, &request.params, deadline)
+                    .await
+            }
+            "shutdown" => self.shutdown(&request.params).await,
             _ => Err(Error::new(
                 ErrorCode::Unsupported,
                 "Muse plugin method is not implemented",
@@ -404,6 +516,179 @@ impl MusePlugin {
         )
     }
 
+    fn runtime_start_readback(&self, raw: &Value) -> Result<Value> {
+        let binding: Binding = decode(raw, "Muse Runtime readback binding is invalid")?;
+        if self.binding.as_ref() != Some(&binding) {
+            return Err(Error::new(
+                ErrorCode::ScopeMismatch,
+                "Muse Runtime readback differs from its original start binding",
+            ));
+        }
+        let (Some(session), Some(initialized), Some(start)) =
+            (&self.session, &self.initialized, &self.start_response)
+        else {
+            return Ok(Value::Null);
+        };
+        if session.phase == SessionPhase::Stopped {
+            return Ok(Value::Null);
+        }
+        Ok(json!({
+            "native_scope": start["native_scope"],
+            "native_ref": start["native_ref"],
+            "instance_dir": initialized.instance_dir,
+            "manifest": muse_manifest(),
+        }))
+    }
+
+    async fn runtime_source(&self) -> Result<Option<RuntimeSource>> {
+        let Some(binding) = &self.binding else {
+            return Ok(None);
+        };
+        let Some((root, daemon)) = self
+            .initialized
+            .as_ref()
+            .and_then(|initialized| initialized.store_root.as_deref())
+            .zip(self.daemon.clone())
+        else {
+            return Err(Error::new(
+                ErrorCode::SourceIntegrity,
+                "Muse Runtime source binding is incomplete",
+            ));
+        };
+        let journal = Journal::open(binding.path(Path::new(root))?, binding.clone(), false)
+            .await?
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorCode::SourceIntegrity,
+                    "Muse Runtime source journal is missing",
+                )
+            })?;
+        Ok(Some(RuntimeSource { journal, daemon }))
+    }
+
+    async fn task_start(&mut self, raw: &Value, peer: &PeerClient) -> Result<Value> {
+        let params: TaskAttemptStartParams = decode(raw, "Muse Task start params are invalid")?;
+        params.validate()?;
+        if self.binding.as_ref() != Some(&Binding::from(&params.scope)) {
+            return Err(Error::new(
+                ErrorCode::ScopeMismatch,
+                "Muse Task start differs from its Runtime binding",
+            ));
+        }
+        let digest = journal::digest(raw)?;
+        if let Some(original) = self.original_start {
+            if digest != original {
+                return Err(Error::new(
+                    ErrorCode::IdConflict,
+                    "Muse Task start ID was reused with different input",
+                ));
+            }
+            return self.start_response.clone().ok_or_else(|| {
+                Error::new(
+                    ErrorCode::Unknown,
+                    "Original Muse Task start outcome is unresolved",
+                )
+            });
+        }
+        let source = self.runtime_source().await?.ok_or_else(|| {
+            Error::new(
+                ErrorCode::SourceIntegrity,
+                "Muse Task Runtime journal is missing",
+            )
+        })?;
+        let root = Path::new(&params.task_data_root);
+        let workspace = Path::new(&params.workspace);
+        if !workspace.is_absolute()
+            || !root.is_absolute()
+            || self
+                .initialized
+                .as_ref()
+                .and_then(|value| value.store_root.as_deref())
+                .is_none_or(|value| !paths_equal(Path::new(value), &root.join("plugins")))
+        {
+            return Err(Error::new(
+                ErrorCode::ScopeMismatch,
+                "Muse Task workspace or data root differs from its Runtime",
+            ));
+        }
+        let task_scope = &params.scope;
+        let command = std::env::current_exe()
+            .map_err(|_| {
+                Error::new(
+                    ErrorCode::PlatformIo,
+                    "Muse Task could not locate the Swarm executable",
+                )
+            })?
+            .to_string_lossy()
+            .into_owned();
+        let mut args = eliot_plugin::native_cli::worker_swarm_mcp_args(&params.task_data_root);
+        args[3] = "--require-attempt".to_owned();
+        let env = [
+            ("ELIOT_TASK_CREDENTIAL", params.task_credential.as_str()),
+            ("ELIOT_TASK_DATA_SCOPE", params.task_data_scope.as_str()),
+            ("ELIOT_TASK_ID", task_scope.task.as_str()),
+            ("ELIOT_TASK_ATTEMPT_ID", task_scope.attempt_id.as_str()),
+            ("ELIOT_TASK_OP_ID", task_scope.op_id.as_str()),
+        ]
+        .map(|(key, value)| (key.to_owned(), value.to_owned()));
+        let mcp = NativeSessionConfig {
+            mcp_servers: Some(BTreeMap::from([(
+                "eliot-swarm".to_owned(),
+                NativeSessionMcpStdioServer {
+                    transport: "stdio".to_owned(),
+                    command,
+                    args: Some(Vec::from(args)),
+                    env: Some(BTreeMap::from(env)),
+                    framing: Some("lineDelimitedJson".to_owned()),
+                    mode: Some("required".to_owned()),
+                },
+            )])),
+        };
+        let mut start =
+            AgentStartParams::new(&task_scope.task, task_scope.r#gen, &task_scope.op_id);
+        start.profile = Some(params.profile.clone());
+        start.workspace = Some(params.workspace.clone());
+        start.target_environment = Some(params.target_environment.clone());
+        self.task = Some(task::TaskSession::new(
+            task_scope.clone(),
+            workspace.to_owned(),
+        ));
+        self.original_start = Some(digest);
+        let peer = peer.clone().following(source.daemon.clone());
+        let result = self
+            .start_session(
+                start,
+                &peer,
+                None,
+                Some(TaskStartup {
+                    params,
+                    source,
+                    mcp,
+                }),
+            )
+            .await?;
+        if result["state"] != "ready" {
+            let reason = result["reason"]
+                .as_str()
+                .unwrap_or("Muse Task start did not prove a ready native session");
+            return Err(Error::new(ErrorCode::NativeReadback, reason));
+        }
+        let native =
+            json!({"native_scope": result["native_scope"], "native_ref": result["native_ref"]});
+        self.task
+            .as_mut()
+            .expect("Task scope was reserved before native start")
+            .bind_native_session(
+                native["native_scope"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned(),
+                native["native_ref"].as_str().unwrap_or_default().to_owned(),
+            );
+        self.start_response = Some(native.clone());
+        Ok(native)
+    }
+
     fn initialize(&mut self, raw: &Value) -> Result<Value> {
         let params: InitializeParams = decode(raw, "Muse plugin initialize params are invalid")?;
         if !initialize_fields_valid(&params) {
@@ -415,6 +700,7 @@ impl MusePlugin {
         if let Some(existing) = &self.initialized {
             if existing.credential != params.credential
                 || existing.instance_dir != params.instance_dir
+                || existing.store_root != params.store_root
             {
                 return Err(Error::new(
                     ErrorCode::BadState,
@@ -425,6 +711,7 @@ impl MusePlugin {
             self.initialized = Some(Initialized {
                 credential: params.credential,
                 instance_dir: params.instance_dir,
+                store_root: params.store_root,
             });
         }
         serde_json::to_value(muse_manifest()).map_err(|_| {
@@ -447,7 +734,7 @@ impl MusePlugin {
             .initialized
             .as_ref()
             .ok_or_else(|| not_initialized("Muse"))?;
-        start::prepare_profile(&params, initialized)?;
+        start::prepare_profile(&params, initialized, false)?;
         Ok(serde_json::json!({"validated": true}))
     }
 
@@ -499,6 +786,58 @@ impl MusePlugin {
     }
 
     async fn start(&mut self, raw: &Value, peer: &PeerClient) -> Result<Value> {
+        let params: AgentStartParams = decode(raw, "Muse agent.start params are invalid")?;
+        if let Some(binding) = &self.binding {
+            let offered = Binding {
+                scope: ExecutionScope::AgentGeneration {
+                    agent_id: params.agent_id.clone(),
+                    generation: params.generation,
+                },
+                start_op_id: params.command_id.clone(),
+                start_rev: None,
+            };
+            if binding != &offered {
+                return Err(Error::new(
+                    ErrorCode::ScopeMismatch,
+                    "Muse start differs from its Runtime binding",
+                ));
+            }
+            let digest = journal::digest(raw)?;
+            if let Some(original) = self.original_start {
+                if original != digest {
+                    return Err(Error::new(
+                        ErrorCode::IdConflict,
+                        "Muse Runtime start ID was reused with different input",
+                    ));
+                }
+                return self.start_response.clone().ok_or_else(|| {
+                    Error::new(
+                        ErrorCode::Unknown,
+                        "Original Muse Runtime start outcome is unresolved",
+                    )
+                });
+            }
+            self.original_start = Some(digest);
+        }
+        let source = self.runtime_source().await?;
+        let peer = self.daemon.as_ref().map_or_else(
+            || peer.clone(),
+            |daemon| peer.clone().following(daemon.clone()),
+        );
+        let result = self.start_session(params, &peer, source, None).await?;
+        if result["state"] == "ready" {
+            self.start_response = Some(result.clone());
+        }
+        Ok(result)
+    }
+
+    async fn start_session(
+        &mut self,
+        params: AgentStartParams,
+        peer: &PeerClient,
+        source: Option<RuntimeSource>,
+        task: Option<TaskStartup>,
+    ) -> Result<Value> {
         // The daemon sends agent.start exactly once per freshly spawned
         // plugin process: a bound or settled plugin never starts again.
         if self.session.is_some() || self.failed_start.is_some() {
@@ -507,7 +846,6 @@ impl MusePlugin {
                 "Muse plugin already received agent.start",
             ));
         }
-        let params: AgentStartParams = decode(raw, "Muse agent.start params are invalid")?;
         validate_identity(
             &params.agent_id,
             params.generation,
@@ -521,24 +859,37 @@ impl MusePlugin {
         // Profile validation runs before any spawn: zero native I/O exists,
         // so a refusal here is proven-no-effect (failed, never unknown).
         let start::PreparedStart {
-            resume_subject,
+            mut resume_subject,
             requested_model,
             requested_effort,
             requested_approval,
             requested_permissions,
             workspace,
             launch,
-            secrets,
+            mut secrets,
             model_hold_settings_path,
-        } = match start::prepare_profile(&params, initialized) {
+        } = match start::prepare_profile(&params, initialized, task.is_some()) {
             Ok(prepared) => prepared,
             Err(error) => {
                 return self.fail_start_preparation(&params, "prepare", error, None);
             }
         };
-        let skill_pointer = match start::skill_pointer(&params) {
-            Ok(pointer) => pointer,
-            Err(error) => return self.fail_start_preparation(&params, "prepare", error, None),
+        let skill_pointer = if let Some(task) = &task {
+            secrets.push(task.params.task_credential.clone());
+            resume_subject = task.params.native_session.as_ref().map(|session| {
+                eliot_plugin::session::ResumeSubject {
+                    native_scope: session.native_scope.clone(),
+                    native_ref: session.native_ref.clone(),
+                    retained_turn: None,
+                    retained_turn_unknown: false,
+                }
+            });
+            None
+        } else {
+            match start::skill_pointer(&params) {
+                Ok(pointer) => Some(pointer),
+                Err(error) => return self.fail_start_preparation(&params, "prepare", error, None),
+            }
         };
         let policy = SecretPolicy::new(secrets.iter());
         let native = match NativeProcess::spawn(launch.clone(), policy.clone()).await {
@@ -546,29 +897,50 @@ impl MusePlugin {
             Err(error) => return self.fail_start_preparation(&params, "spawn", error, None),
         };
         let native_pid = native.pid();
-        if let Err(error) = register_native_process(
-            peer,
-            &initialized.credential,
-            &params.agent_id,
-            params.generation,
-            native_pid,
-            "Muse",
-            "session host",
-            "session",
-            RPC_TIMEOUT,
-        )
-        .await
+        if task.is_none()
+            && let Err(error) = register_native_process(
+                peer,
+                &initialized.credential,
+                &params.agent_id,
+                params.generation,
+                native_pid,
+                "Muse",
+                "session host",
+                "session",
+                RPC_TIMEOUT,
+            )
+            .await
         {
             return self.fail_start_preparation(&params, "register", error, native_pid);
         }
-        let mut host = match catalogue::CatalogueHost::from_started_native(native, true).await {
-            Ok(host) => host,
-            Err(error) => {
-                return self.fail_start_preparation(&params, "catalogue", error, native_pid);
-            }
-        };
+        let mut host =
+            match catalogue::CatalogueHost::from_started_native(native, true, task.is_some()).await
+            {
+                Ok(host) => host,
+                Err(error) => {
+                    return self.fail_start_preparation(&params, "catalogue", error, native_pid);
+                }
+            };
+        if task.is_some()
+            && !host
+                .identity
+                .granted_capabilities
+                .iter()
+                .any(|cap| cap == "sessionMcp")
+        {
+            return self.fail_start_preparation(
+                &params,
+                "catalogue",
+                Error::new(
+                    ErrorCode::Unsupported,
+                    "Muse Task requires per-session MSP MCP configuration",
+                ),
+                native_pid,
+            );
+        }
         let mut refresh_pid = None;
-        if requested_model.is_none()
+        if task.is_none()
+            && requested_model.is_none()
             && host.catalogue.models.is_empty()
             && let Err(error) = host
                 .refresh_start_default(&launch, initialized, &params, peer, &mut refresh_pid)
@@ -595,14 +967,30 @@ impl MusePlugin {
             .as_deref()
             .filter(|model| resume_subject.is_some() && is_contributor_model(model))
             .map(|model| host.catalogue.selection(model));
+        let task_source = task.as_ref().map(|task| {
+            crate::events::task::TaskSource::new(
+                task.params.scope.clone(),
+                task.source.journal.clone(),
+                task.source.daemon.clone(),
+                peer.clone(),
+                initialized.credential.clone(),
+                policy.clone(),
+            )
+        });
         let mut session = match start::bind_owned_session(
             &params,
-            initialized,
             host.native,
-            secrets,
-            model_hold_settings_path,
+            crate::events::EventConfig {
+                credential: initialized.credential.clone(),
+                agent_id: params.agent_id.clone(),
+                generation: params.generation,
+                secrets,
+                model_hold_settings_path,
+                task: task_source,
+            },
             skill_pointer,
             peer,
+            source,
         ) {
             Ok(session) => session,
             Err(error) => return self.fail_start_preparation(&params, "bind", error, native_pid),
@@ -640,14 +1028,18 @@ impl MusePlugin {
                 );
             }
             session.session_id = Some(subject.native_ref.clone());
-            if let Err(error) = verify_resume_preflight(
-                &session.native_client,
-                &subject.native_ref,
-                subject.retained_turn.as_deref(),
-                subject.retained_turn_unknown,
-            )
-            .await
-            {
+            let preflight = if task.is_some() {
+                verify_task_resume_preflight(&session.native_client, &subject.native_ref).await
+            } else {
+                verify_resume_preflight(
+                    &session.native_client,
+                    &subject.native_ref,
+                    subject.retained_turn.as_deref(),
+                    subject.retained_turn_unknown,
+                )
+                .await
+            };
+            if let Err(error) = preflight {
                 let message = format!(
                     "Muse resume preflight failed before session/resume dispatch: {}",
                     error.message
@@ -671,12 +1063,18 @@ impl MusePlugin {
 
         // Params encoding runs before any dispatch: an (unreachable in
         // practice) encoding failure is still proven-no-effect.
+        let native_operation = new_command_id();
+        let fresh_native_ref = task
+            .as_ref()
+            .filter(|_| resume_subject.is_none())
+            .map(|_| new_command_id());
         let (session_method, params_value) = if let Some(subject) = &resume_subject {
             let native_params = NativeSessionResumeParams {
-                command_id: new_command_id(),
+                command_id: native_operation,
                 session_id: subject.native_ref.clone(),
                 model_id: requested_model.clone(),
                 exclude_items: Some(true),
+                config: task.as_ref().map(|task| task.mcp.clone()),
             };
             let encoded = serde_json::to_value(native_params).map_err(|_| {
                 Error::new(
@@ -698,9 +1096,11 @@ impl MusePlugin {
             }
         } else {
             let native_params = NativeSessionStartParams {
-                command_id: new_command_id(),
+                command_id: native_operation,
+                session_id: fresh_native_ref.clone(),
                 workspace_root: Some(workspace.to_string_lossy().into_owned()),
                 approval_mode: requested_approval.clone(),
+                config: task.as_ref().map(|task| task.mcp.clone()),
             };
             let encoded = serde_json::to_value(native_params).map_err(|_| {
                 Error::new(
@@ -721,6 +1121,17 @@ impl MusePlugin {
                 }
             }
         };
+        if let Some(task) = &task {
+            task.source
+                .journal
+                .begin(
+                    task.params.scope.op_id.clone(),
+                    Some(task.params.scope.rev),
+                    session_method,
+                    &params_value,
+                )
+                .await?;
+        }
         let response_value = match session
             .native_client
             .call(session_method, params_value, Instant::now() + RPC_TIMEOUT)
@@ -735,7 +1146,15 @@ impl MusePlugin {
                 } else {
                     StartPoint::TransportLost
                 };
-                let message = format!("Muse {session_method}: {}", error.message);
+                let message = if error.failure_where.as_deref()
+                    == Some("plugin.muse.native.response.session_mcp_base_unavailable")
+                {
+                    format!(
+                        "Muse {session_method}: session MCP base configuration is unavailable (-32603). Check the profile's native Muse MCP settings. The write outcome remains uncertain."
+                    )
+                } else {
+                    format!("Muse {session_method}: {}", error.message)
+                };
                 return self.fail_session_start(
                     &params,
                     session,
@@ -991,6 +1410,21 @@ impl MusePlugin {
                 );
             }
         };
+        if fresh_native_ref
+            .as_ref()
+            .is_some_and(|expected| expected != &native_session.session_id)
+        {
+            return self.fail_session_start(
+                &params,
+                session,
+                StartPoint::AfterDispatch,
+                "session",
+                Error::new(
+                    ErrorCode::ScopeMismatch,
+                    "Muse Task session did not echo its requested identity",
+                ),
+            );
+        }
         if let Err(error) =
             Self::publish_start_ready(&mut session, &native_session, &effective).await
         {
@@ -1693,11 +2127,15 @@ impl MusePlugin {
                 "Muse turn/start was not dispatched because its exact event binding could not be fenced",
             ));
         }
-        // One request budget (k167b): the native write shares the dispatch
-        // deadline instead of minting a fresh timeout past it.
+        // Keep a small part of the original budget for exact readback if the
+        // native acknowledgement is lost.
         let response = session
             .native_client
-            .call("turn/start", encoded, deadline)
+            .call(
+                "turn/start",
+                encoded,
+                deadline - std::time::Duration::from_secs(3),
+            )
             .await;
         let response = match response {
             Ok(value) => value,
@@ -1725,6 +2163,31 @@ impl MusePlugin {
                 ));
             }
             Err(error) => {
+                let observed = match session.session_id.as_deref() {
+                    Some(session_id) => {
+                        read_start_by_command(
+                            &session.native_client,
+                            session_id,
+                            &native_command_id,
+                            deadline,
+                        )
+                        .await
+                    }
+                    None => None,
+                };
+                if let Some(turn) = observed {
+                    return Self::associate_sent_turn(
+                        session,
+                        params,
+                        command_id,
+                        native_command_id,
+                        turn,
+                        false,
+                        effort,
+                        sent_effort,
+                    )
+                    .await;
+                }
                 let _ = session
                     .events
                     .unknown_turn_start(native_command_id.clone())
@@ -1733,7 +2196,7 @@ impl MusePlugin {
                 return Err(contextual_error(
                     error,
                     ErrorCode::Unknown,
-                    "Muse turn/start may have applied; the input will not be repeated",
+                    "Muse turn/start may have applied; exact readback could not prove it and the input will not be repeated",
                 ));
             }
         };
@@ -1780,8 +2243,33 @@ impl MusePlugin {
                     ));
                 }
             };
-        let native_queued = started.disposition == "queued";
-        let turn_id = started.turn_id;
+        Self::associate_sent_turn(
+            session,
+            params,
+            command_id,
+            native_command_id,
+            started.turn_id,
+            started.disposition == "queued",
+            effort,
+            sent_effort,
+        )
+        .await
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Association retains both command identities and exact effort and queue evidence."
+    )]
+    async fn associate_sent_turn(
+        session: &mut AgentSession,
+        params: AgentCommandParams,
+        command_id: String,
+        native_command_id: String,
+        turn_id: String,
+        native_queued: bool,
+        effort: Option<String>,
+        sent_effort: Option<String>,
+    ) -> Result<Value> {
         session.current_turn = Some((command_id.clone(), turn_id.clone()));
         let associated = match session
             .events
@@ -2358,7 +2846,82 @@ impl MusePlugin {
         .await
     }
 
-    async fn shutdown(&mut self) -> Result<Value> {
+    async fn shutdown(&mut self, raw: &Value) -> Result<Value> {
+        if self
+            .binding
+            .as_ref()
+            .is_some_and(|binding| matches!(binding.scope, ExecutionScope::TaskAttempt { .. }))
+        {
+            let scope: eliot_core::CommandScope = decode(raw, "Muse Task Stop scope is invalid")?;
+            let binding = self
+                .binding
+                .as_ref()
+                .expect("Task Runtime has an authenticated binding");
+            scope.validate()?;
+            if scope.execution_scope() != binding.scope || Some(scope.rev) != binding.start_rev {
+                return Err(Error::new(
+                    ErrorCode::ScopeMismatch,
+                    "Muse Task Stop names a different Attempt revision",
+                ));
+            }
+            return self.stop_task_session(&scope).await;
+        }
+        self.shutdown_paths(false).await
+    }
+
+    async fn stop_task_session(&mut self, scope: &eliot_core::CommandScope) -> Result<Value> {
+        if let Some(session) = self.session.as_ref()
+            && let Some(turn) = session.events.status().active_turn_id
+        {
+            let source = self.runtime_source().await?.ok_or_else(|| {
+                Error::new(
+                    ErrorCode::SourceIntegrity,
+                    "Muse Task Stop journal is missing",
+                )
+            })?;
+            let session_id = session.session_id.as_deref().ok_or_else(|| {
+                Error::new(
+                    ErrorCode::NativeReadback,
+                    "Muse Task Stop has no exact native session",
+                )
+            })?;
+            let offered = json!({"native_ref": session_id, "turn_id": turn});
+            let events = session.events.clone();
+            if source
+                .journal
+                .begin_task_interrupt(scope.op_id.clone(), scope.rev, &offered)
+                .await?
+            {
+                let _ = self
+                    .interrupt_command(AgentCommandParams {
+                        agent_id: scope.task.clone(),
+                        generation: scope.r#gen,
+                        command_id: scope.op_id.clone(),
+                        verb: AgentCommandVerb::Interrupt,
+                        owner_control: true,
+                        args: json!({}),
+                        turn_id: Some(turn.clone()),
+                        request_id: None,
+                        context: Vec::new(),
+                        model_override: None,
+                        effort_override: None,
+                        config_revision: None,
+                    })
+                    .await?;
+            }
+            if !events
+                .wait_for_terminal(&turn, Instant::now() + std::time::Duration::from_secs(10))
+                .await
+            {
+                // Shared custody closes the family, but lack of a terminal
+                // fact cannot be reported as an interruption acknowledgement.
+                self.shutdown_paths(false).await?;
+                return Err(Error::new(
+                    ErrorCode::NativeReadback,
+                    "Muse Task Stop could not prove the captured turn terminal",
+                ));
+            }
+        }
         self.shutdown_paths(false).await
     }
 
@@ -2787,6 +3350,30 @@ async fn read_backward_page(
     read_view_page(client, session_id, "backward", cursor).await
 }
 
+async fn read_start_by_command(
+    client: &NativeClient,
+    session_id: &str,
+    command_id: &str,
+    deadline: Instant,
+) -> Option<String> {
+    let page = tokio::time::timeout_at(deadline, read_backward_page(client, session_id, None))
+        .await
+        .ok()?
+        .ok()?;
+    page.events
+        .into_iter()
+        .filter(|event| event.method == "turn/started")
+        .filter_map(|event| {
+            serde_json::from_value::<NativeTurnStartedNotification>(event.params).ok()
+        })
+        .find(|event| {
+            event.session_id == session_id
+                && event.command_id == command_id
+                && !event.turn_id.trim().is_empty()
+        })
+        .map(|event| event.turn_id)
+}
+
 async fn read_view_page(
     client: &NativeClient,
     session_id: &str,
@@ -2935,6 +3522,32 @@ async fn read_resume_turn_status(
         return Ok(Some((retained_turn.to_owned(), retained_status.to_owned())));
     }
     Ok(newest)
+}
+
+async fn verify_task_resume_preflight(client: &NativeClient, session_id: &str) -> Result<()> {
+    let retained = read_owned_session(client, session_id).await?;
+    let session = retained.session;
+    if retained.history.unavailable_reason().is_some()
+        || !matches!(session.status.as_str(), "idle" | "notLoaded")
+        || session.active_turn_id.is_some()
+    {
+        return Err(Error::new(
+            ErrorCode::NativeReadback,
+            "Muse Task retained session is not proven idle with readable history",
+        ));
+    }
+    if session.turn_count != Some(0) {
+        let page = read_backward_page(client, session_id, None).await?;
+        if !latest_native_turn_status_in_events(&page.events, session_id)?.is_some_and(
+            |(_, status)| matches!(status.as_str(), "completed" | "failed" | "cancelled"),
+        ) {
+            return Err(Error::new(
+                ErrorCode::NativeReadback,
+                "Muse Task retained session has no proven terminal turn",
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Newest native turn as `(turn_id, terminal status)` from one backward

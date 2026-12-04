@@ -60,7 +60,7 @@ fn write(
                 [client],
                 |r| r.get(0),
             )
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let next = last
             .checked_add(1)
             .ok_or_else(|| Error::new(ErrorCode::Capacity, "inference write sequence exhausted"))?;
@@ -83,7 +83,9 @@ fn auxiliary_unbound(tx: &Connection, call: &str, cancel: bool) -> Result<()> {
     } else {
         "SELECT release_id FROM inference_calls WHERE id=?1"
     };
-    let bound: Option<String> = tx.query_row(sql, [call], |r| r.get(0)).map_err(sql_error)?;
+    let bound: Option<String> = tx
+        .query_row(sql, [call], |r| r.get(0))
+        .map_err(sql_error!())?;
     if bound.is_some() {
         return Err(Error::new(
             ErrorCode::AlreadyBound,
@@ -94,7 +96,7 @@ fn auxiliary_unbound(tx: &Connection, call: &str, cancel: bool) -> Result<()> {
 }
 
 fn current(tx: &Connection, client: &str, version: i64) -> Result<()> {
-    let ok: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM inference_clients WHERE client_id=?1 AND current_version=?2)", params![client,version], |r| r.get(0)).map_err(sql_error)?;
+    let ok: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM inference_clients WHERE client_id=?1 AND current_version=?2)", params![client,version], |r| r.get(0)).map_err(sql_error!())?;
     if !ok {
         return Err(Error::new(
             ErrorCode::NotAllowed,
@@ -112,7 +114,7 @@ fn validate_inference_id_age(tx: &Connection, client: &str, id: &str, now: i64) 
             [client],
             |row| row.get(0),
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     if ulid_timestamp_ms(id).is_some_and(|timestamp| timestamp <= expired_through) {
         return Err(Error::new(
             ErrorCode::IdExpired,
@@ -130,15 +132,15 @@ impl Store {
                 [],
                 |row| row.get(0),
             )
-            .map_err(sql_error)
+            .map_err(sql_error!())
     }
 
     pub fn inference_token_hash(&self, client: &str, version: i64) -> Result<Option<String>> {
-        self.connection.query_row("SELECT CASE WHEN current_version=?2 THEN current_hash WHEN pending_version=?2 THEN pending_hash WHEN previous_version=?2 THEN previous_hash END FROM inference_clients WHERE client_id=?1", params![client,version], |r| r.get(0)).optional().map_err(sql_error).map(Option::flatten)
+        self.connection.query_row("SELECT CASE WHEN current_version=?2 THEN current_hash WHEN pending_version=?2 THEN pending_hash WHEN previous_version=?2 THEN previous_hash END FROM inference_clients WHERE client_id=?1", params![client,version], |r| r.get(0)).optional().map_err(sql_error!()).map(Option::flatten)
     }
 
     pub fn inference_pending_file(&self, client: &str) -> Result<String> {
-        self.connection.query_row("SELECT pending_file FROM inference_clients WHERE client_id=?1 AND pending_version IS NOT NULL",[client],|r|r.get(0)).map_err(sql_error)
+        self.connection.query_row("SELECT pending_file FROM inference_clients WHERE client_id=?1 AND pending_version IS NOT NULL",[client],|r|r.get(0)).map_err(sql_error!())
     }
 
     pub fn inference_credential_preflight(
@@ -157,7 +159,7 @@ impl Store {
             let count: i64 = self
                 .connection
                 .query_row("SELECT COUNT(*) FROM inference_clients", [], |r| r.get(0))
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             let exists: bool = self
                 .connection
                 .query_row(
@@ -165,7 +167,7 @@ impl Store {
                     [&request.client_id],
                     |r| r.get(0),
                 )
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             if exists {
                 return Err(Error::new(
                     ErrorCode::VersionConflict,
@@ -179,7 +181,7 @@ impl Store {
                 ));
             }
         } else if method == "inference.client.rotate" {
-            let allowed:bool=self.connection.query_row("SELECT EXISTS(SELECT 1 FROM inference_clients c WHERE c.client_id=?1 AND c.current_version=?2 AND c.pending_version IS NULL AND c.previous_version IS NULL AND c.last_admission_seq>0 AND EXISTS(SELECT 1 FROM inference_calls i WHERE i.client_id=c.client_id))",params![request.client_id,request.expected_version],|r|r.get(0)).map_err(sql_error)?;
+            let allowed:bool=self.connection.query_row("SELECT EXISTS(SELECT 1 FROM inference_clients c WHERE c.client_id=?1 AND c.current_version=?2 AND c.pending_version IS NULL AND c.previous_version IS NULL AND c.last_admission_seq>0 AND EXISTS(SELECT 1 FROM inference_calls i WHERE i.client_id=c.client_id))",params![request.client_id,request.expected_version],|r|r.get(0)).map_err(sql_error!())?;
             if !allowed {
                 return Err(Error::new(
                     ErrorCode::VersionConflict,
@@ -191,7 +193,7 @@ impl Store {
                 "SELECT EXISTS(SELECT 1 FROM inference_clients c JOIN inference_calls i ON i.id=c.previous_read_call_id AND i.client_id=c.client_id WHERE c.client_id=?1 AND c.current_version=?2 AND c.previous_version IS NOT NULL AND c.previous_hash IS NOT NULL AND c.previous_file IS NOT NULL AND c.previous_retirement_id IS NULL AND c.previous_restarted=1 AND c.previous_read_call_id IS NOT NULL AND c.previous_release_proven=1 AND i.state='released' AND i.cleanup_complete=1)",
                 params![request.client_id, request.expected_version],
                 |r| r.get(0),
-            ).map_err(sql_error)?;
+            ).map_err(sql_error!())?;
             if !allowed {
                 return Err(Error::new(
                     ErrorCode::NotAllowed,
@@ -255,7 +257,7 @@ impl Store {
             let tx = self
                 .connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             let result = f(&tx)?;
             commit_transaction(tx, &self.write_faulted)?;
             Ok(result)
@@ -280,9 +282,9 @@ impl Store {
             validate_id_age(&request.id,now)?;
             if method == "inference.client.install" {
                 if request.expected_version != 0 { return Err(Error::new(ErrorCode::Invalid, "install starts at version zero")); }
-                let count:i64=tx.query_row("SELECT COUNT(*) FROM inference_clients",[],|r|r.get(0)).map_err(sql_error)?;
+                let count:i64=tx.query_row("SELECT COUNT(*) FROM inference_clients",[],|r|r.get(0)).map_err(sql_error!())?;
                 if count >= MAX_INFERENCE_CLIENTS {return Err(Error::new(ErrorCode::Capacity, "inference client capacity reached"));}
-                let exists:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM inference_clients WHERE client_id=?1)",[&request.client_id],|r|r.get(0)).map_err(sql_error)?;
+                let exists:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM inference_clients WHERE client_id=?1)",[&request.client_id],|r|r.get(0)).map_err(sql_error!())?;
                 if exists {return Err(Error::new(ErrorCode::VersionConflict, "client is already installed"));}
                 db!(tx.execute("INSERT INTO inference_clients(client_id,current_version,current_hash,current_file) VALUES (?1,1,?2,?3)",params![request.client_id,hash,result["credential_file"].as_str()]));
             } else if method == "inference.client.rotate" {
@@ -327,7 +329,7 @@ impl Store {
             "SELECT previous_version,previous_file FROM inference_clients WHERE client_id=?1 AND current_version=?2 AND previous_version IS NOT NULL AND previous_hash IS NOT NULL AND previous_file IS NOT NULL",
             params![client, current_version],
             |r| Ok((r.get(0)?, r.get(1)?)),
-        ).map_err(sql_error)
+        ).map_err(sql_error!())
     }
 
     /// Durable retirement intent remains queryable until file deletion is read back.
@@ -337,7 +339,7 @@ impl Store {
             "SELECT previous_file FROM inference_clients WHERE client_id=?1 AND previous_retirement_id=?2 AND previous_retirement_complete=0",
             params![client, id],
             |r| r.get(0),
-        ).optional().map_err(sql_error)
+        ).optional().map_err(sql_error!())
     }
 
     /// Complete local retirement only after the Router verified the file is absent.
@@ -363,9 +365,9 @@ impl Store {
             if let Some(value)=replay(tx,&request.id,&owner(client),"inference.text",&metadata)? {return Ok((serde_json::from_value(value).map_err(json_error)?,false));}
             current(tx,client,version)?;
             validate_inference_id_age(tx,client,&request.id,now)?;
-            let count:i64=tx.query_row("SELECT COUNT(*) FROM inference_calls",[],|r|r.get(0)).map_err(sql_error)?;
+            let count:i64=tx.query_row("SELECT COUNT(*) FROM inference_calls",[],|r|r.get(0)).map_err(sql_error!())?;
             if count>=MAX_INFERENCE_CALLS {return Err(Error::new(ErrorCode::Capacity, "inference call capacity reached; reconcile release and retention"));}
-            let seq:i64=tx.query_row("SELECT last_admission_seq FROM inference_clients WHERE client_id=?1",[client],|r|r.get(0)).map_err(sql_error)?;
+            let seq:i64=tx.query_row("SELECT last_admission_seq FROM inference_clients WHERE client_id=?1",[client],|r|r.get(0)).map_err(sql_error!())?;
             let seq=seq.checked_add(1).ok_or_else(||Error::new(ErrorCode::Capacity,"inference sequence exhausted"))?;
             let receipt=InferenceReceipt{call_id:request.id.clone(),admission_seq:seq};
             write(tx,&request.id,&owner(client),"inference.text",&metadata,&serde_json::to_value(&receipt).map_err(json_error)?,now)?;
@@ -547,7 +549,7 @@ type CallRow = (
 );
 fn call(connection: &Connection, client: &str, id: &str) -> Result<InferenceCall> {
     inference_id(id)?;
-    let row:Option<CallRow>=connection.query_row("SELECT client_id,admission_seq,state,attempts,result_sha256,result_bytes,cleanup_complete,native_session_id,native_turns FROM inference_calls WHERE id=?1",[id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?,r.get(7)?,r.get(8)?))).optional().map_err(sql_error)?;
+    let row:Option<CallRow>=connection.query_row("SELECT client_id,admission_seq,state,attempts,result_sha256,result_bytes,cleanup_complete,native_session_id,native_turns FROM inference_calls WHERE id=?1",[id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?,r.get(7)?,r.get(8)?))).optional().map_err(sql_error!())?;
     let Some((actual, seq, state, attempts, digest, bytes, cleanup, session, turns)) = row else {
         return Err(Error::new(ErrorCode::NotFound, "inference call is absent"));
     };

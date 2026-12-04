@@ -246,15 +246,15 @@ impl Store {
             auto_vacuum_mode: self
                 .connection
                 .query_row("PRAGMA auto_vacuum", [], |row| row.get(0))
-                .map_err(sql_error)?,
+                .map_err(sql_error!())?,
             page_count: self
                 .connection
                 .query_row("PRAGMA page_count", [], |row| row.get(0))
-                .map_err(sql_error)?,
+                .map_err(sql_error!())?,
             freelist_pages: self
                 .connection
                 .query_row("PRAGMA freelist_count", [], |row| row.get(0))
-                .map_err(sql_error)?,
+                .map_err(sql_error!())?,
         })
     }
 
@@ -268,7 +268,7 @@ impl Store {
         if converted {
             self.connection
                 .execute_batch("PRAGMA auto_vacuum=INCREMENTAL; VACUUM;")
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
         }
         read_passive_checkpoint(&self.connection)?;
         let space = self.retention_space_status()?;
@@ -383,9 +383,9 @@ impl Store {
                 .prepare(&format!(
                     "PRAGMA incremental_vacuum({INCREMENTAL_VACUUM_PAGES})"
                 ))
-                .map_err(sql_error)?;
-            let mut rows = statement.query([]).map_err(sql_error)?;
-            while rows.next().map_err(sql_error)?.is_some() {}
+                .map_err(sql_error!())?;
+            let mut rows = statement.query([]).map_err(sql_error!())?;
+            while rows.next().map_err(sql_error!())?.is_some() {}
         }
         let after = self.retention_space_status()?;
         Ok((before.page_count.saturating_sub(after.page_count), after))
@@ -401,15 +401,17 @@ impl Store {
         let path = &core::verbatim_path(path);
         let connection =
             Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)
-                .map_err(sql_error)?;
-        connection.busy_timeout(Duration::ZERO).map_err(sql_error)?;
+                .map_err(sql_error!())?;
+        connection
+            .busy_timeout(Duration::ZERO)
+            .map_err(sql_error!())?;
         let (frames, checkpointed, mut busy) = read_passive_checkpoint(&connection)?;
         if !busy && wal_bytes > WAL_TRUNCATE_THRESHOLD_BYTES {
             // Transactions may start between checkpoints. With a zero busy timeout
             // SQLite can defer the truncation to the next maintenance pass.
             let truncate_busy: i64 = connection
                 .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0))
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             busy = truncate_busy != 0;
         }
         Ok((frames, checkpointed, busy))
@@ -419,7 +421,7 @@ impl Store {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let pruned_through: i64 = tx
             .query_row(
                 "SELECT pruned_through FROM rule_history_coverage WHERE singleton = 1",
@@ -427,7 +429,7 @@ impl Store {
                 |row| row.get(0),
             )
             .optional()
-            .map_err(sql_error)?
+            .map_err(sql_error!())?
             .ok_or_else(|| {
                 Error::new(
                     ErrorCode::SourceIntegrity,
@@ -447,7 +449,7 @@ impl Store {
                 params![pruned_through, RETENTION_EVENT_BATCH_ENTRIES],
                 |row| row.get(0),
             )
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let Some(batch_end) = batch_end else {
             commit_transaction(tx, &self.write_faulted)?;
             return Ok((0, pruned_through));
@@ -464,7 +466,7 @@ impl Store {
                 params![pruned_through, end],
                 |row| row.get(0),
             )
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let Some(last_deleted) = last_deleted else {
             commit_transaction(tx, &self.write_faulted)?;
             return Ok((0, pruned_through));
@@ -529,14 +531,14 @@ impl Store {
                 ),
             };
             candidate_params.push(rusqlite::types::Value::from(CANDIDATE_BATCH));
-            let mut statement = self.connection.prepare(sql).map_err(sql_error)?;
+            let mut statement = self.connection.prepare(sql).map_err(sql_error!())?;
             let batch: Vec<(String, i64)> = statement
                 .query_map(rusqlite::params_from_iter(candidate_params.iter()), |row| {
                     Ok((row.get(0)?, row.get(1)?))
                 })
-                .map_err(sql_error)?
+                .map_err(sql_error!())?
                 .collect::<rusqlite::Result<_>>()
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             if batch.is_empty() {
                 exhausted = true;
                 cursor = None;
@@ -587,8 +589,8 @@ impl Store {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql_error)?;
-        detach_first_messages_tx(&tx, &doomed).map_err(sql_error)?;
+            .map_err(sql_error!())?;
+        detach_first_messages_tx(&tx, &doomed).map_err(sql_error!())?;
         let deleted = delete_commands_tx(
             &tx,
             doomed
@@ -596,9 +598,9 @@ impl Store {
                 .filter(|member| !member.first_owner_message_ref)
                 .map(|member| member.id.as_str()),
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
         if deleted > 0 {
-            advance_external_call_id_fence_tx(&tx, cutoff).map_err(sql_error)?;
+            advance_external_call_id_fence_tx(&tx, cutoff).map_err(sql_error!())?;
         }
         commit_transaction(tx, &self.write_faulted)?;
         Ok(deleted)
@@ -608,7 +610,7 @@ impl Store {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let deleted = prune_writes_tx(&tx, cutoff)?;
         commit_transaction(tx, &self.write_faulted)?;
         Ok(deleted)
@@ -625,7 +627,7 @@ impl Store {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let deleted = db!(tx.execute(
             &format!(
                 "DELETE FROM completion_digests WHERE id IN ({})",
@@ -649,13 +651,13 @@ impl Store {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         // Apply the limit before custody filtering so a retained reservation
         // cannot make this pass scan an arbitrarily long prefix.
         let candidates = {
             let mut statement = tx
                 .prepare(&process_retention_candidates(true))
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             statement
                 .query_map(
                     params![cutoff, after_time, after_row, RETENTION_BATCH_ENTRIES],
@@ -667,9 +669,9 @@ impl Store {
                         ))
                     },
                 )
-                .map_err(sql_error)?
+                .map_err(sql_error!())?
                 .collect::<rusqlite::Result<Vec<_>>>()
-                .map_err(sql_error)?
+                .map_err(sql_error!())?
         };
         let examined = candidates.len() as i64;
         let rowids: Vec<i64> = candidates
@@ -700,7 +702,7 @@ impl Store {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let deleted = db!(tx.execute(
             &format!(
                 "DELETE FROM messages WHERE delivery_id IN ({})",
@@ -716,15 +718,15 @@ impl Store {
             let candidates: Vec<(i64, i64, bool)> = {
                 let mut statement = tx
                     .prepare(&legacy_advisory_retention_candidates(true))
-                    .map_err(sql_error)?;
+                    .map_err(sql_error!())?;
                 statement
                     .query_map(
                         params![cutoff, after_time, after_id, advisory_limit as i64],
                         |row| Ok((row.get(1)?, row.get(0)?, row.get(2)?)),
                     )
-                    .map_err(sql_error)?
+                    .map_err(sql_error!())?
                     .collect::<rusqlite::Result<Vec<_>>>()
-                    .map_err(sql_error)?
+                    .map_err(sql_error!())?
             };
             let candidate_ids: Vec<i64> = candidates
                 .iter()
@@ -764,7 +766,7 @@ fn read_passive_checkpoint(connection: &Connection) -> Result<(i64, i64, bool)> 
         .query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |row| {
             Ok((row.get(0)?, row.get(1)?, row.get(2)?))
         })
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     Ok((
         frames.max(0),
         checkpointed.max(0),
@@ -928,7 +930,7 @@ fn event_prune_end(
             params![pruned_through, batch_end],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     let mut end = batch_end;
     let mut blocker = None;
     for (pin, reason) in [(rule, "rule"), (git, "source")] {
@@ -962,7 +964,7 @@ fn event_prune_end(
             params![pruned_through, ceiling, cutoff],
             |row| row.get(0),
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     if let Some(fresh) = first_fresh {
         end = fresh - 1;
         blocker = Some("contiguous_prefix");
@@ -989,7 +991,7 @@ fn event_prune_end(
             params![pruned_through, ceiling],
             |row| row.get(0),
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     if let Some(pinned) = first_pinned.filter(|pinned| *pinned - 1 < end) {
         end = pinned - 1;
         blocker = Some("source");
@@ -1000,7 +1002,7 @@ fn event_prune_end(
             [],
             |row| row.get(0),
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     if let Some(pinned) = first_project_check.filter(|pinned| *pinned - 1 < end) {
         end = pinned - 1;
         blocker = Some("project_check_obligation");
@@ -1047,7 +1049,7 @@ fn event_prune_end(
             params![pruned_through, ceiling],
             |row| row.get(0),
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     if let Some(gap) = first_gap.filter(|gap| *gap - 1 < end) {
         end = gap - 1;
         blocker = Some("source");
@@ -1068,7 +1070,7 @@ pub(crate) fn coverage_pruned_through(connection: &Connection) -> Result<i64> {
             |row| row.get(0),
         )
         .optional()
-        .map_err(sql_error)?
+        .map_err(sql_error!())?
         .ok_or_else(|| {
             Error::new(
                 ErrorCode::SourceIntegrity,
@@ -1116,15 +1118,15 @@ fn subtree_members_tx(
         // truncation without fetching the whole child list.
         let mut statement = connection
             .prepare("SELECT id FROM commands WHERE parent_command = ?1 LIMIT ?2")
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let rows = statement
             .query_map(params![parent, (remaining as i64) + 1], |row| {
                 row.get::<_, String>(0)
             })
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let mut children = Vec::new();
         for row in rows {
-            children.push(row.map_err(sql_error)?);
+            children.push(row.map_err(sql_error!())?);
         }
         if children.len() > remaining {
             truncated = true;
@@ -1186,7 +1188,7 @@ fn subtree_members_tx(
                 {first_message}
          FROM commands c WHERE c.id IN ({placeholders})"
     );
-    let mut statement = connection.prepare(&sql).map_err(sql_error)?;
+    let mut statement = connection.prepare(&sql).map_err(sql_error!())?;
     let rows = statement
         .query_map(rusqlite::params_from_iter(ids.iter()), |row| {
             Ok(SubtreeMember {
@@ -1202,10 +1204,10 @@ fn subtree_members_tx(
                 first_owner_message_ref: row.get(9)?,
             })
         })
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     let mut members = Vec::new();
     for row in rows {
-        members.push(row.map_err(sql_error)?);
+        members.push(row.map_err(sql_error!())?);
     }
     // BFS depths are exact for a parent-linked tree; reuse them for the
     // leaf-first delete ordering below.
@@ -1293,7 +1295,7 @@ fn prune_writes_tx(tx: &Transaction<'_>, cutoff: i64) -> Result<i64> {
         },
     )) as i64;
     if deleted > 0 {
-        advance_external_call_id_fence_tx(tx, cutoff).map_err(sql_error)?;
+        advance_external_call_id_fence_tx(tx, cutoff).map_err(sql_error!())?;
     }
     Ok(deleted)
 }
@@ -1308,7 +1310,7 @@ fn has_trigger_checkpoints(connection: &Connection) -> Result<bool> {
             [],
             |row| row.get(0),
         )
-        .map_err(sql_error)
+        .map_err(sql_error!())
 }
 
 fn prune_write_select(plans: &str, has_triggers: bool) -> String {

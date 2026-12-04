@@ -3,7 +3,10 @@ use crate::{
     events::{self, EventConfig, EventHandle, EventStatus, InboxRecord, SteerVerdict, TurnFacts},
     native::{
         HttpOutcome, OpenCodeHttp, OwnedServer, SWARM_MCP_SERVER_NAME, ServerLaunch,
-        login::{IntegrationSelector, require_selected_login},
+        login::{
+            IntegrationSelector, database_for_store_root, has_environment_references,
+            prepare_login_database, select_store,
+        },
         models::{
             MAX_MODEL_ID_BYTES, ReaderContext, run_canonical_models, run_model_metadata, run_models,
         },
@@ -829,6 +832,7 @@ impl OpenCodePlugin {
                 instance_dir: PathBuf::from(&initialized.instance_dir),
                 store_root: PathBuf::from(&initialized.store_root),
                 agent_id: agent_id.to_owned(),
+                native_scope: native_scope.to_owned(),
                 environment,
             },
             &secrets,
@@ -871,7 +875,7 @@ impl OpenCodePlugin {
         native_ref: &str,
         envelope: Instant,
     ) -> Result<Value> {
-        if opencode_scope(server.data_dir()) != native_scope {
+        if server.native_scope() != native_scope {
             return Err(Error::new(
                 ErrorCode::SourceIntegrity,
                 "OpenCode archive reader store differs from the retained native scope",
@@ -1046,14 +1050,29 @@ impl OpenCodePlugin {
         } else {
             None
         };
-        let context = ReaderContext {
+        let login_database = database_for_store_root(Path::new(&initialized.store_root))?;
+        let mut context = ReaderContext {
             workspace,
             environment: &environment,
             xdg,
+            database: None,
             local_provider: fragment.is_some(),
         };
         if let Some(selector) = auth.as_ref() {
-            require_selected_login(program, selector, &context, until).await?;
+            let store = select_store(
+                program,
+                selector,
+                context,
+                &login_database,
+                None,
+                has_environment_references(profile.get("pass_env")),
+                until,
+            )
+            .await?;
+            context.database = store.database(&login_database);
+        } else if fragment.is_none() {
+            prepare_login_database(&login_database)?;
+            context.database = Some(&login_database);
         }
         let models: Vec<Value> = match params.part {
             ModelListPart::Models => {
@@ -1416,6 +1435,10 @@ impl OpenCodePlugin {
                 instance_dir: PathBuf::from(&parsed.instance_dir),
                 store_root: PathBuf::from(&parsed.store_root),
                 agent_id: parsed.params.agent_id.clone(),
+                retained_scope: parsed
+                    .resume
+                    .as_ref()
+                    .map(|resume| resume.native_scope.clone()),
                 environment: parsed.environment.clone(),
                 model: parsed.requested_model.clone(),
                 auth: parsed.auth_selector.clone(),
@@ -1447,7 +1470,6 @@ impl OpenCodePlugin {
         {
             Ok(server) => server,
             Err(error) => {
-                // Only spawn can have an uncertain credential import.
                 let point = StartPoint::SpawnRefused.with_transport(&error);
                 return Err(PhaseFailure {
                     phase: StartPhase::Spawn,
@@ -1568,7 +1590,7 @@ impl OpenCodePlugin {
         envelope: Instant,
     ) -> Result<CreateOutcome> {
         let _timing = crate::native::startup::Step::new("session_create_verify");
-        session.native_scope = opencode_scope(session.server.data_dir());
+        session.native_scope = session.server.native_scope().to_owned();
         let mut model_catalogue = ModelCatalogueReadback::default();
         if let Some(requested) = parsed.requested_model.as_deref() {
             let requested_variant = parsed
@@ -1962,7 +1984,7 @@ impl OpenCodePlugin {
         envelope: Instant,
     ) -> Result<Value> {
         let resume = parsed.resume.as_ref().expect("resume subject admitted");
-        session.native_scope = opencode_scope(session.server.data_dir());
+        session.native_scope = session.server.native_scope().to_owned();
         if session.native_scope != resume.native_scope {
             return self.fail_unstarted(
                 &parsed.params,
@@ -5037,21 +5059,6 @@ fn split_model(model: &str) -> Option<ModelRef> {
         provider_id: provider_id.to_owned(),
         variant: None,
     })
-}
-
-pub(crate) fn opencode_scope(data_dir: &Path) -> String {
-    let mut hash = 0xcbf29ce484222325u64;
-    let path = data_dir.to_string_lossy();
-    let canonical = if cfg!(windows) {
-        path.to_lowercase()
-    } else {
-        path.into_owned()
-    };
-    for byte in canonical.bytes() {
-        hash ^= u64::from(byte);
-        hash = hash.wrapping_mul(0x100000001b3);
-    }
-    format!("opencode-store:{hash:016x}")
 }
 
 fn opencode_manifest() -> PluginManifest {

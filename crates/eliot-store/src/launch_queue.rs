@@ -141,7 +141,7 @@ fn insert_receipt(
 ) -> Result<()> {
     validate_id_age(id, now)?;
     let result_json = encode_json(result)?;
-    insert_write_tx(tx, id, principal, method, digest, &result_json, now).map_err(sql_error)
+    insert_write_tx(tx, id, principal, method, digest, &result_json, now).map_err(sql_error!())
 }
 
 impl Store {
@@ -158,7 +158,7 @@ impl Store {
             let tx = self
                 .connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             let stored: Option<String> = tx
                 .query_row(
                     "SELECT request FROM launch_intents WHERE id=?1",
@@ -166,7 +166,7 @@ impl Store {
                     |row| row.get(0),
                 )
                 .optional()
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             let Some(stored) = stored else {
                 return Err(Error::new(
                     ErrorCode::BadState,
@@ -184,7 +184,7 @@ impl Store {
                 "UPDATE launch_intents SET request=?1 WHERE id=?2",
                 params![encode_json(&request)?, id],
             )
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
             commit_transaction(tx, &self.write_faulted)?;
             Ok(candidate.clone())
         })();
@@ -218,7 +218,7 @@ impl Store {
             let tx = self
                 .connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             if let Some(view) = retained(&tx, &original.id, principal, METHOD, &digest)? {
                 return Ok(view);
             }
@@ -238,7 +238,7 @@ impl Store {
             };
             let count: i64 = tx
                 .query_row("SELECT COUNT(*) FROM launch_intents", [], |r| r.get(0))
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             if count >= MAX_INTERACTIVE_INTENTS {
                 return Err(Error::new(
                     ErrorCode::CapacityUnavailable,
@@ -249,7 +249,7 @@ impl Store {
                 let owned: i64 = tx.query_row(
                     "SELECT COUNT(*) FROM writes w JOIN launch_intents q ON q.id=w.id WHERE w.principal=?1",
                     [principal], |row| row.get(0),
-                ).map_err(sql_error)?;
+                ).map_err(sql_error!())?;
                 if owned >= MAX_AGENT_INTENTS {
                     return Err(Error::new(
                         ErrorCode::CapacityUnavailable,
@@ -279,7 +279,7 @@ impl Store {
                     context.owner_automation,
                 ],
             )
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
             commit_transaction(tx, &self.write_faulted)?;
             Ok(view)
         })();
@@ -321,7 +321,7 @@ impl Store {
             "SELECT w.result,w.principal,q.request,w.created_at,q.route,q.parent_generation,q.assignment_epoch,q.remote_context,q.owner_process,q.owner_automation
              FROM launch_intents q JOIN writes w USING (id)
              ORDER BY w.created_at,q.rowid",
-        ).map_err(sql_error)?;
+        ).map_err(sql_error!())?;
         let rows = statement
             .query_map([], |r| {
                 Ok((
@@ -337,7 +337,7 @@ impl Store {
                     r.get(9)?,
                 ))
             })
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         rows.map(|row| {
             let (
                 view,
@@ -350,7 +350,7 @@ impl Store {
                 remote,
                 owner_process,
                 owner_automation,
-            ) = row.map_err(sql_error)?;
+            ) = row.map_err(sql_error!())?;
             Ok(PendingLaunch {
                 view: decode(&view)?,
                 principal,
@@ -380,7 +380,7 @@ impl Store {
             let tx = self
                 .connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             if parent_generation(&tx, &request)? != intent.parent_generation {
                 return Err(Error::new(
                     ErrorCode::StaleGeneration,
@@ -464,7 +464,7 @@ impl Store {
             let tx = self
                 .connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             let mut view = intent.view.clone();
             if rejected {
                 view.state = LaunchIntentState::Rejected;
@@ -486,7 +486,7 @@ impl Store {
                 |r| r.get(0),
             )
             .optional()
-            .map_err(sql_error)
+            .map_err(sql_error!())
     }
 
     pub fn timer_wait(&self, state: &TimerStateView) -> Result<Option<(String, TimerWait)>> {
@@ -502,7 +502,7 @@ impl Store {
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )
             .optional()
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         row.map(|(project, reason, route, owner_automation)| {
             Ok((
                 project,
@@ -533,7 +533,7 @@ impl Store {
              ) WHERE (?1 IS NULL OR project=?1) AND (?2 IS NULL OR key > ?2)
              ORDER BY key LIMIT 129"
         );
-        let mut statement = self.connection.prepare(&sql).map_err(sql_error)?;
+        let mut statement = self.connection.prepare(&sql).map_err(sql_error!())?;
         let mut rows = statement
             .query(params![
                 request.project,
@@ -542,7 +542,7 @@ impl Store {
                 principal,
                 access
             ])
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let mut output = LaunchQueueView {
             interactive: Vec::new(),
             assignments: Vec::new(),
@@ -550,20 +550,20 @@ impl Store {
         };
         let mut last = None;
         for count in 0..=128 {
-            let Some(row) = rows.next().map_err(sql_error)? else {
+            let Some(row) = rows.next().map_err(sql_error!())? else {
                 break;
             };
             if count == 128 {
                 output.next_after = last;
                 break;
             }
-            let key: String = row.get(0).map_err(sql_error)?;
-            let payload: String = row.get(1).map_err(sql_error)?;
+            let key: String = row.get(0).map_err(sql_error!())?;
+            let payload: String = row.get(1).map_err(sql_error!())?;
             if let Some(rule) = key.strip_prefix("a:") {
                 output.assignments.push(AssignmentWaitView {
                     rule: rule.to_owned(),
-                    project: row.get(2).map_err(sql_error)?,
-                    due_at: row.get(3).map_err(sql_error)?,
+                    project: row.get(2).map_err(sql_error!())?,
+                    due_at: row.get(3).map_err(sql_error!())?,
                     reason: decode(&payload)?,
                 });
             } else {
@@ -600,7 +600,7 @@ fn write_intent_state(
         ),
         _ => tx.execute("DELETE FROM launch_intents WHERE id=?1", [&view.id]),
     }
-    .map_err(sql_error)?;
+    .map_err(sql_error!())?;
     if changed != 1 {
         return Err(Error::new(
             ErrorCode::BadState,
@@ -611,7 +611,7 @@ fn write_intent_state(
         "UPDATE writes SET result=?2 WHERE id=?1",
         params![view.id, encode_json(view)?],
     )
-    .map_err(sql_error)?;
+    .map_err(sql_error!())?;
     Ok(())
 }
 
@@ -622,7 +622,7 @@ pub(super) fn check_arbitrated_project(conn: &Connection, project: &str) -> Resu
             [project],
             |r| r.get(0),
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     if transferring {
         return Err(Error::new(
             ErrorCode::TransferInProgress,
@@ -638,7 +638,7 @@ pub(super) fn advance_cursor(tx: &Transaction<'_>, project: &str) -> Result<()> 
         ON CONFLICT(singleton) DO UPDATE SET project=excluded.project",
         [project],
     )
-    .map_err(sql_error)?;
+    .map_err(sql_error!())?;
     Ok(())
 }
 
@@ -664,7 +664,7 @@ pub(super) fn write_timer_wait(
             wait.owner_automation
         ],
     )
-    .map_err(sql_error)?;
+    .map_err(sql_error!())?;
     Ok(())
 }
 
@@ -672,7 +672,7 @@ pub(super) fn queue_usage(conn: &Connection, project: Option<&str>) -> Result<us
     let total: i64 = conn.query_row(&format!(
         "SELECT (SELECT COUNT(*) FROM launch_intents WHERE ?1 IS NULL OR project=?1)
               + (SELECT COUNT(*) FROM {CURRENT_WAITS} WHERE paused.rule IS NULL AND (?1 IS NULL OR w.project=?1))"
-    ),[project],|r| r.get(0)).map_err(sql_error)?;
+    ),[project],|r| r.get(0)).map_err(sql_error!())?;
     Ok(total as usize)
 }
 
@@ -693,7 +693,7 @@ fn budget_override(conn: &Connection, project: &str) -> Result<Option<(Option<u6
         },
     )
     .optional()
-    .map_err(sql_error)
+    .map_err(sql_error!())
 }
 
 /// Whether the current manager epoch has paused new admissions.
@@ -761,7 +761,7 @@ impl Store {
             let tx = self
                 .connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             if let Some(view) = retained(&tx, &request.id, principal, BUDGET_METHOD, &digest)? {
                 return Ok(view);
             }
@@ -858,7 +858,7 @@ impl Store {
                 VALUES (?1,?2,?3,?4,?5,?6,?7) ON CONFLICT(project) DO UPDATE SET manager=excluded.manager,
                 generation=excluded.generation,epoch=excluded.epoch,max_live=excluded.max_live,priority=excluded.priority,
                 paused=excluded.paused",
-                params![request.project,num,agent.generation,assignment.epoch,max_live.map(|value| value as i64),priority,paused]).map_err(sql_error)?;
+                params![request.project,num,agent.generation,assignment.epoch,max_live.map(|value| value as i64),priority,paused]).map_err(sql_error!())?;
             let view = ManagerBudgetView {
                 project: request.project.clone(),
                 max_live: effective_manager_limit(&tx, &request.project, policy)?,

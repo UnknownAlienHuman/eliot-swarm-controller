@@ -3058,6 +3058,9 @@ limited to 16 KiB and rejects control characters. Pass that opaque cursor unchan
 is bound to the selected profile, target environment, verified native store, scope,
 method, fixed native-list filters (including `archived`), ordering and page size. Changed store selection
 rejects before listing subjects. Unverified selection is an explicit error.
+Codex also checks the state index and its journal metadata before and after the
+native list. A changed revision returns `cursor_mismatch`. Refresh from the first
+page, including after upgrading from an older cursor format.
 `coverage.complete` means this paged enumeration
 has reached its native end, not that it is a consistent snapshot or a live subscription.
 For Codex it covers only the subjects the SDK query returns — for archived selection,
@@ -3068,9 +3071,11 @@ and nonarchived threads by default, and fixes the page size in its cursor bindin
 a cursor from one selection never continues the other. Archived discovery returns
 the same bounded metadata only and performs no unarchive, resume or control operation. Subject timestamps are milliseconds since the Unix epoch; native
 seconds are converted before projection. Session previews, prompts and transcripts are
-excluded. Native `notLoaded` is reported as unknown: a separate reader cannot prove
-another process's session stopped.
-Discovery installs no Agent identity and invokes no native start/resume/input operation.
+excluded. Inventory also omits native workspace paths. `observed_at` is the page
+sample time in Unix milliseconds. Codex reports `custody: "unknown"` because the
+listing cannot establish whether another process can still write a session.
+Discovery installs no Agent identity or credential and invokes no native start,
+resume or input operation.
 Owned readers finish cleanup after a client disconnect; drain waits for them and force
 cancels their own custody. New discovery rejects during shutdown.
 
