@@ -41,6 +41,13 @@ pub(super) enum ObserverAction {
 /// dispatch.
 const LOAD_COMMAND_READ_ATTEMPTS: usize = 3;
 
+fn disk_reserve_gated(command: &Command) -> bool {
+    matches!(
+        command.verb.as_str(),
+        "launch" | "resume" | "send" | "inject" | "run" | "git.integrate" | "switch"
+    )
+}
+
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ObserverCommandResult {
@@ -132,16 +139,20 @@ impl Router {
     }
 
     pub(super) async fn process_command_inner(self, id: String, linked_id: Option<String>) {
-        if self
+        let command = self
             .inner
             .store
             .lock()
             .await
             .get_command(&id)
             .ok()
-            .flatten()
-            .is_some_and(|command| command.verb == "switch")
+            .flatten();
+        if let Some(command) = command.as_ref()
+            && command.verb == "switch"
         {
+            if !self.wait_for_disk_reserve(&id, command).await {
+                return;
+            }
             self.process_switch(&id).await;
             return;
         }
@@ -234,6 +245,9 @@ impl Router {
             return None;
         }
         if command.verb == "send" && !self.capture_send_owner_rules_delivery(id, &command).await {
+            return None;
+        }
+        if !self.wait_for_disk_reserve(id, &command).await {
             return None;
         }
         if !self.prepare_start_workspace(id, &command).await {
@@ -1236,7 +1250,26 @@ impl Router {
         start_binding: &Option<StartBinding>,
     ) -> Option<DispatchedCommand> {
         loop {
+            // Pressure may keep this worker waiting after an owner Stop or
+            // cancellation. Re-read the durable command state before each
+            // retry so terminal intent releases the waiter without dispatch.
+            let current = self.inner.store.lock().await.get_command(id);
+            match current {
+                Ok(Some(command))
+                    if matches!(command.state, CommandState::Accepted | CommandState::Queued) =>
+                {
+                    // Still eligible for first dispatch.
+                }
+                Ok(_) => return None,
+                Err(_) => {
+                    tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                    continue;
+                }
+            }
             self.refresh_model_hold_for_dispatch(command).await;
+            if !self.wait_for_disk_reserve(id, command).await {
+                return None;
+            }
             let change = {
                 let mut store = self.inner.store.lock().await;
                 if command.verb == "send" && self.lossless_quiescing() {
@@ -1375,6 +1408,122 @@ impl Router {
                 }
             }
         }
+    }
+
+    /// Keep first dispatch behind the configured disk reserve. The check is
+    /// repeated at each call site because workspace preparation can itself
+    /// consume disk between preflight and the durable dispatch boundary.
+    async fn wait_for_disk_reserve(&self, id: &str, command: &Command) -> bool {
+        if !disk_reserve_gated(command) {
+            return true;
+        }
+        loop {
+            let current = self.inner.store.lock().await.get_command(id);
+            match current {
+                Ok(Some(command))
+                    if matches!(command.state, CommandState::Accepted | CommandState::Queued) =>
+                {
+                    // Still eligible for first dispatch.
+                }
+                Ok(_) => return false,
+                Err(_) => {
+                    tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                    continue;
+                }
+            }
+            let workspace = self.command_disk_workspace(command).await;
+            match self.disk_reserve_blocker(workspace.as_deref()).await {
+                Ok(Some(_reason)) => {}
+                Ok(None) => return true,
+                Err(error) => {
+                    crate::logging::record(
+                        &SecretPolicy::new(self.daemon_secrets()),
+                        error.code.as_str(),
+                        &[("command", id)],
+                        Some(&error),
+                    );
+                }
+            }
+            // Disk space may be freed without a Store event. Bounded polling
+            // keeps this retryable while the command-state read above lets a
+            // durable stop or cancellation release the waiter promptly.
+            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+        }
+    }
+
+    /// Resolve the volume relevant to this effect without holding the Store
+    /// lock across disk inspection. Agent work runs on its workspace volume;
+    /// project and script operations can provide their workspace directly.
+    async fn command_disk_workspace(&self, command: &Command) -> Option<std::path::PathBuf> {
+        if command.verb == "switch" {
+            let launch = command.args.get("launch");
+            if let Some(project) = launch
+                .and_then(|launch| launch.get("project"))
+                .and_then(Value::as_str)
+            {
+                let checkout = self
+                    .inner
+                    .store
+                    .lock()
+                    .await
+                    .get_project_registration("owner", project)
+                    .ok()
+                    .flatten()
+                    .map(|registration| registration.checkout);
+                if checkout.is_some() {
+                    return checkout.map(std::path::PathBuf::from);
+                }
+            }
+            if let Some(workspace) = launch
+                .and_then(|launch| launch.get("workspace"))
+                .and_then(Value::as_str)
+            {
+                return Some(std::path::PathBuf::from(workspace));
+            }
+        }
+        let target = command
+            .target
+            .as_deref()
+            .or_else(|| command.args.get("from").and_then(Value::as_str));
+        if let Some(target) = target {
+            let workspace = self
+                .inner
+                .store
+                .lock()
+                .await
+                .get_agent(target)
+                .ok()
+                .flatten()
+                .and_then(|agent| agent.workspace);
+            if workspace.is_some() {
+                return workspace.map(std::path::PathBuf::from);
+            }
+        }
+        command
+            .args
+            .get("workspace")
+            .and_then(Value::as_str)
+            .or_else(|| {
+                command
+                    .args
+                    .get("canonical_checkout")
+                    .and_then(Value::as_str)
+            })
+            .or_else(|| {
+                command
+                    .args
+                    .get("definition")
+                    .and_then(|definition| definition.get("cwd"))
+                    .and_then(Value::as_str)
+            })
+            .or_else(|| {
+                command
+                    .args
+                    .get("launch")
+                    .and_then(|launch| launch.get("workspace"))
+                    .and_then(Value::as_str)
+            })
+            .map(std::path::PathBuf::from)
     }
 
     fn enqueue_plugin_command(

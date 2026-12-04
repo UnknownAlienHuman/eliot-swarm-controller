@@ -508,6 +508,37 @@ impl Store {
         commit_transaction(tx, &self.write_faulted)
     }
 
+    pub fn sync_disk_reserve_wait(
+        &mut self,
+        volume: u64,
+        wait: Option<&eliot_core::api::OwnerWait>,
+        now: i64,
+    ) -> Result<()> {
+        let subject = format!("disk-reserve:{volume}");
+        let current = owner_wait_delivery_on(&self.connection, &subject)?;
+        let unchanged = match (current, wait) {
+            (None, None) => true,
+            (Some(id), Some(wait)) => {
+                owner_wait_envelope_on(&self.connection, id)?.wait.reason == wait.reason
+            }
+            _ => false,
+        };
+        if unchanged {
+            return Ok(());
+        }
+        self.ensure_writer_healthy()?;
+        let result = (|| {
+            let tx = self
+                .connection
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(sql_error)?;
+            sync_owner_wait_tx(&tx, &subject, wait, now)?;
+            commit_transaction(tx, &self.write_faulted)
+        })();
+        self.fault_on_persistence_error(&result);
+        result
+    }
+
     pub fn sync_runtime_journal_wait(
         &mut self,
         scope: &eliot_core::ExecutionScope,

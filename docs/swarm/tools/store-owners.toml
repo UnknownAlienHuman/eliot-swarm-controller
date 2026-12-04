@@ -586,7 +586,7 @@ legacy_writers = [
     "src/native_events.rs",
     "src/retention.rs",
 ]
-callers = ["src/router.rs", "src/router/coordination.rs"]
+callers = ["src/router.rs", "src/router/coordination.rs", "src/router/disk_usage.rs"]
 
 [[table]]
 name = "native_child_registrations"
