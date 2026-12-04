@@ -1,6 +1,7 @@
 //! CLI access to the accepted routing and workflow definitions.
 use std::{fs::File, io::Read, path::Path};
 
+use eliot_core::api::{ConfigEditRequest, ConfigGetRequest, ConfigGetResponse, ExtensionConfig};
 use eliot_core::api::{
     RouteQualification, RouteQualifyRequest, RoutesDefinition, RoutesEditRequest, RoutesGetRequest,
     RoutesGetResponse, RoutesQualificationRequest, RoutesQualificationResponse,
@@ -19,6 +20,59 @@ use super::{
 };
 
 const MAX_DEFINITION_BYTES: usize = 128 * 1024;
+
+pub(crate) async fn run_config(
+    args: DefinitionsArgs,
+    data_dir: impl AsRef<Path>,
+    json_output: bool,
+    id: Option<String>,
+) -> Result<u8, Failure> {
+    let response: ConfigGetResponse = match args.command {
+        DefinitionsCommand::Get => {
+            crate::cli::support::call_typed(data_dir.as_ref(), "config.get", &ConfigGetRequest {})
+                .await
+                .map_err(Failure::for_read)?
+        }
+        DefinitionsCommand::Edit { file, expected_rev } => {
+            let request = ConfigEditRequest {
+                definition: ExtensionConfig::from_toml(&read_toml(&file)?)
+                    .map_err(Failure::for_mutation)?,
+                id: mutation_id(id)?,
+                expected_rev,
+            };
+            let response: ConfigGetResponse =
+                crate::cli::support::call_typed(data_dir.as_ref(), "config.edit", &request)
+                    .await
+                    .map_err(Failure::for_mutation)?;
+            if request.expected_rev.checked_add(1) != Some(response.config_rev)
+                || request.definition != response.definition
+            {
+                return Err(Failure::new(
+                    4,
+                    "config edit response does not match its request",
+                ));
+            }
+            response
+        }
+    };
+    if json_output {
+        print_value(
+            &serde_json::to_value(response)
+                .map_err(|_| Failure::new(4, "invalid config response"))?,
+            true,
+        );
+    } else {
+        let source = response
+            .definition
+            .to_toml()
+            .map_err(Failure::invalid_response)?;
+        super::render::multiline(
+            &format!("# --expected-rev {}\n{source}", response.config_rev),
+            false,
+        );
+    }
+    Ok(0)
+}
 
 pub(crate) async fn run_routes(
     args: RoutesArgs,

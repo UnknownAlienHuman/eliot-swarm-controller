@@ -877,6 +877,15 @@ macro_rules! swarm_methods {
             ClaimRelease: "claim.release", $crate::api::ClaimReleaseRequest => $crate::api::ClaimReleaseResponse,
                 true, [Owner, Agent], false, 30, direct claim_release(request, principal),
                 "Release one advisory work claim.", {"id":$crate::api::discovery::EXAMPLE_ID,"glob":"src/**"};
+            ConfigGet: "config.get", $crate::api::ConfigGetRequest => $crate::api::ConfigGetResponse,
+                false, [Owner], false, 30, direct config_get(request, principal),
+                "Read the accepted extension configuration and revision.", {};
+            ConfigEdit: "config.edit", $crate::api::ConfigEditRequest => $crate::api::ConfigGetResponse,
+                true, [Owner], false, 30, direct config_edit(request, principal),
+                "Accept extension and process profile settings at the expected revision.", {"id":$crate::api::discovery::EXAMPLE_ID,"expected_rev":0,"definition":{}};
+            ConfigExtension: "config.extension", $crate::api::ConfigExtensionRequest => $crate::api::ConfigExtensionResponse,
+                false, [Owner], false, 30, direct config_extension(request, principal),
+                "Resolve one foreground extension at the expected accepted revision.", {"name":"example","expected_rev":1};
         }
     };
 }

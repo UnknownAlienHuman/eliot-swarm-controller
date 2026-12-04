@@ -6765,3 +6765,21 @@ target = "runtime.md"
 take = "Bind Task Attempt receipts to the original Runtime journal and publish them over the current authenticated attachment."
 why = "Bind Task Attempt receipts to the original Runtime journal and publish them over the current authenticated attachment."
 src = "checked"
+
+[[entry]]
+path = "crates/eliot-core/src/api/extension.rs"
+fate = "keep"
+stage = 12
+target = "config.md"
+take = "Validate the accepted extension settings and define the revision-bound launch projection."
+why = "The owner config API and local client use the same typed settings and launch fields."
+src = "checked"
+
+[[entry]]
+path = "crates/eliot/src/cli/extension.rs"
+fate = "keep"
+stage = 12
+target = "cli-mcp.md"
+take = "Execute the authorized foreground profile with native arguments, inherited stdio and the platform exit status."
+why = "The explicit shell command owns the foreground process after the client exchange closes."
+src = "checked"

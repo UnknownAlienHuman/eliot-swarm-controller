@@ -1,7 +1,7 @@
 //! Clap argument definitions for the `swarm` CLI, kept apart from dispatch.
 use super::support::{DEFAULT_WAIT_SECONDS, PAGE_SIZE};
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use std::path::PathBuf;
+use std::{ffi::OsString, path::PathBuf};
 
 #[derive(Args)]
 pub(crate) struct GenerationArgs {
@@ -83,6 +83,10 @@ pub(crate) enum CliCommand {
     Artifact(ArtifactArgs),
     /// Read or save unified daemon settings with revision checking.
     Settings(SettingsArgs),
+    /// Read or edit the accepted extension configuration.
+    Config(DefinitionsArgs),
+    /// Run an explicitly configured owner extension in the foreground.
+    Extension(ExtensionArgs),
     /// Read, edit or qualify an accepted route.
     Routes(RoutesArgs),
     /// Read or edit the accepted workflow definition.
@@ -380,6 +384,23 @@ pub(crate) struct SettingsArgs {
 pub(crate) struct DefinitionsArgs {
     #[command(subcommand)]
     pub(crate) command: DefinitionsCommand,
+}
+
+#[derive(Args)]
+pub(crate) struct ExtensionArgs {
+    #[command(subcommand)]
+    pub(crate) command: ExtensionCommand,
+}
+
+#[derive(Subcommand)]
+pub(crate) enum ExtensionCommand {
+    /// Start NAME and pass any arguments after -- to it.
+    Run {
+        #[arg(value_name = "NAME")]
+        name: String,
+        #[arg(last = true, value_name = "ARGS")]
+        args: Vec<OsString>,
+    },
 }
 
 #[derive(Args)]
