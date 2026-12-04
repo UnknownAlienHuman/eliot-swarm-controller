@@ -13,9 +13,15 @@ use eliot_core::api::{
 };
 use eliot_store::{
     SecretScanOutcome, SecretScanWork, Store, TaskCheckStep, TaskCheckWork, TaskDoneObservation,
-    TaskDoneSubmission, TaskTurnAdmission,
+    TaskDoneSubmission, TaskRemoteImportBinding, TaskTurnAdmission,
 };
 use pulldown_cmark::{Event, Parser, Tag, TagEnd};
+
+enum TaskSecretScan {
+    Passed(SecretScanKey),
+    Unavailable,
+    Finding,
+}
 
 impl Router {
     pub(super) async fn task_gate_get(
@@ -838,14 +844,23 @@ impl Router {
             store.ensure_task_control_durable()?;
             store.supersede_stale_task_checks(task_id, now_ms())?;
             (
-                store.pending_remote_task_import(task_id)?,
+                store.pending_remote_task_import(task_id, now_ms())?,
                 store.superseded_check_writer(task_id)?,
                 store.next_task_done_submission(task_id)?,
                 store.task_check_work(task_id)?,
             )
         };
-        if remote.is_some() {
-            self.drive_remote_task_result(task_id, shutdown).await?;
+        if let Some(binding) = remote {
+            let outcome = self.import_remote_task_result(&binding, shutdown).await;
+            let error = match outcome {
+                Ok(Some(SecretScanOutcome::Finding)) => None,
+                Ok(Some(SecretScanOutcome::Unavailable)) => Some(ErrorCode::Unavailable),
+                Err(error) => Some(error.code),
+                Ok(_) => return Ok(()),
+            };
+            let mut store = self.inner.store.lock().await;
+            let events = store.defer_remote_task_import(&binding, error, now_ms())?;
+            self.publish_locked(&events);
         } else if let Some(run) = superseded {
             if self.recover_frozen_check(&run).await?.is_none() {
                 return Err(Error::new(
@@ -867,31 +882,13 @@ impl Router {
         Ok(())
     }
 
-    pub(super) async fn drive_remote_task_result(
+    async fn import_remote_task_result(
         &self,
-        task_id: &str,
+        binding: &TaskRemoteImportBinding,
         shutdown: tokio::sync::watch::Receiver<bool>,
-    ) -> Result<()> {
-        let binding = self
-            .inner
-            .store
-            .lock()
-            .await
-            .pending_remote_task_import(task_id)?
-            .ok_or_else(|| {
-                Error::new(
-                    ErrorCode::ScopeMismatch,
-                    "Pending Remote result disappeared",
-                )
-            })?;
+    ) -> Result<Option<SecretScanOutcome>> {
         let runtime = &binding.runtime;
         let scope = &runtime.scope;
-        if scope.task != task_id {
-            return Err(Error::new(
-                ErrorCode::ScopeMismatch,
-                "Remote result was scheduled for another Task",
-            ));
-        }
         let (intent, definition, input, registration) = {
             let store = self.inner.store.lock().await;
             let intent = store.task_runtime_intent(scope)?.ok_or_else(|| {
@@ -900,7 +897,7 @@ impl Router {
                     "Remote result Attempt intent is unavailable",
                 )
             })?;
-            let (_, definition) = store.task_definition(task_id)?;
+            let (_, definition) = store.task_definition(&scope.task)?;
             if definition.kind != TaskKind::Change {
                 return Err(Error::new(
                     ErrorCode::SourceIntegrity,
@@ -955,39 +952,20 @@ impl Router {
         }
         crate::automation::verify_project_registration(&self.inner.data_root, &registration)
             .await?;
-        let (terminal_id, task_ref, session_ref) = (
-            runtime.terminal_id.as_deref().ok_or_else(|| {
-                Error::new(
-                    ErrorCode::SourceIntegrity,
-                    "Remote terminal receipt is missing",
-                )
-            })?,
-            runtime.task_id.as_deref().ok_or_else(|| {
-                Error::new(
-                    ErrorCode::SourceIntegrity,
-                    "Remote task identity is missing",
-                )
-            })?,
-            runtime.session_id.as_deref().ok_or_else(|| {
-                Error::new(
-                    ErrorCode::SourceIntegrity,
-                    "Remote session identity is missing",
-                )
-            })?,
-        );
-        let fetched = crate::git_actions::task_publication::fetch_cloud_result_branch(
-            &self.inner.data_root,
-            &registration,
-            &binding.branch,
-            &binding.oid,
-            shutdown.clone(),
-        )
-        .await?;
-        if fetched != binding.oid {
-            return Err(Error::new(
-                ErrorCode::SourceIntegrity,
-                "Fetched provider result does not match its pinned OID",
-            ));
+        if !self
+            .inner
+            .workspaces
+            .cloud_task_result_is_pinned(scope, &input, &binding.oid)
+            .await?
+        {
+            crate::git_actions::task_publication::fetch_cloud_result_branch(
+                &self.inner.data_root,
+                &registration,
+                &binding.branch,
+                &binding.oid,
+                shutdown.clone(),
+            )
+            .await?;
         }
         let pinned = self
             .inner
@@ -1018,8 +996,8 @@ impl Router {
             )
             .map(|finding| self.secret_policy_snapshot().redact_text(&finding));
         }
-        let Some(scan_key) = self
-            .ensure_task_secret_scan(
+        let scan_key = match self
+            .read_task_secret_scan(
                 scope,
                 &input,
                 &pinned.tree,
@@ -1027,18 +1005,14 @@ impl Router {
                 shutdown.clone(),
             )
             .await?
-        else {
-            return Ok(());
+        {
+            Some(TaskSecretScan::Passed(key)) => key,
+            Some(TaskSecretScan::Finding) => return Ok(Some(SecretScanOutcome::Finding)),
+            Some(TaskSecretScan::Unavailable) => return Ok(Some(SecretScanOutcome::Unavailable)),
+            None => return Ok(None),
         };
         let change = self.inner.store.lock().await.record_remote_task_result(
-            scope,
-            &runtime.vendor,
-            runtime.repository_id,
-            task_ref,
-            session_ref,
-            terminal_id,
-            &binding.branch,
-            &binding.oid,
+            binding,
             &input.base_oid,
             &pinned.tree,
             &pinned.commit,
@@ -1048,7 +1022,7 @@ impl Router {
             now_ms(),
         )?;
         self.publish_locked(&change.events);
-        Ok(())
+        Ok(None)
     }
 
     async fn observe_task_done(
@@ -1247,6 +1221,29 @@ impl Router {
         tip: &str,
         shutdown: tokio::sync::watch::Receiver<bool>,
     ) -> Result<Option<SecretScanKey>> {
+        let outcome = match self
+            .read_task_secret_scan(scope, input, tree, tip, shutdown)
+            .await?
+        {
+            Some(TaskSecretScan::Passed(key)) => return Ok(Some(key)),
+            Some(TaskSecretScan::Unavailable) => SecretScanOutcome::Unavailable,
+            Some(TaskSecretScan::Finding) => SecretScanOutcome::Finding,
+            None => return Ok(None),
+        };
+        let mut store = self.inner.store.lock().await;
+        let events = store.hold_task_secret_scan(scope, outcome, now_ms())?;
+        self.publish_locked(&events);
+        Ok(None)
+    }
+
+    async fn read_task_secret_scan(
+        &self,
+        scope: &eliot_core::CommandScope,
+        input: &eliot_core::WorkspacePreparationInput,
+        tree: &str,
+        tip: &str,
+        shutdown: tokio::sync::watch::Receiver<bool>,
+    ) -> Result<Option<TaskSecretScan>> {
         // Serialize receipt lookup and scanner execution in the repository's
         // existing check lane so simultaneous Tasks can reuse the receipt.
         let scan_lock = self.workspace_check_lock(&input.repo_common_dir);
@@ -1260,13 +1257,7 @@ impl Router {
         .await
         {
             Ok(prepared) => prepared,
-            Err(_) => {
-                let mut store = self.inner.store.lock().await;
-                let events =
-                    store.hold_task_secret_scan(scope, SecretScanOutcome::Unavailable, now_ms())?;
-                self.publish_locked(&events);
-                return Ok(None);
-            }
+            Err(_) => return Ok(Some(TaskSecretScan::Unavailable)),
         };
         let work = self.inner.store.lock().await.begin_secret_scan(
             scope,
@@ -1289,12 +1280,11 @@ impl Router {
         {
             return Ok(None);
         }
-        if outcome == SecretScanOutcome::Passed {
-            return Ok(Some(prepared.key));
-        }
-        let events = store.hold_task_secret_scan(scope, outcome, now_ms())?;
-        self.publish_locked(&events);
-        Ok(None)
+        Ok(Some(match outcome {
+            SecretScanOutcome::Passed => TaskSecretScan::Passed(prepared.key),
+            SecretScanOutcome::Finding => TaskSecretScan::Finding,
+            SecretScanOutcome::Unavailable => TaskSecretScan::Unavailable,
+        }))
     }
 
     fn safe_task_check_error(&self, error: &Error) -> String {

@@ -2555,6 +2555,11 @@ fn task_owner_wait(reason: &str) -> eliot_core::api::OwnerWait {
                 "Install Betterleaks v2 on the daemon's PATH if missing, or repair the installation and frozen base configuration.",
             ),
         ),
+        "infra:cloud_import" => (
+            reason,
+            "Swarm will retry the same terminal result before admitting a Candidate.",
+            None,
+        ),
         "blocked:secret_scan" => (
             "blocked:secret_scan",
             "The affected range is held before review, analysis, or publication.",
@@ -2877,7 +2882,19 @@ pub(super) fn task_owner_wait_on(
             wait.owner_action = None;
         }
     }
-    if reason == "infra" {
+    if reason == "infra:cloud_import" {
+        wait.next_at_ms = db!(conn
+            .query_row(
+                "SELECT rr.next_poll_at_ms FROM tasks t JOIN task_remote_runtimes rr
+             ON rr.swarm_task_id=t.id AND rr.rev=t.rev AND rr.gen=t.gen
+             AND rr.attempt_id=t.current_attempt_id
+             WHERE t.id=?1 AND rr.state_class='terminal_ok' AND rr.terminal_id IS NOT NULL
+               AND rr.result_oid IS NOT NULL AND rr.orphan=0",
+                [task],
+                |row| row.get(0),
+            )
+            .optional());
+    } else if reason == "infra" {
         let rev = db!(
             conn.query_row("SELECT rev FROM tasks WHERE id=?1", [task], |row| row
                 .get::<_, i64>(0))
