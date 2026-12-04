@@ -955,6 +955,11 @@ async fn spawn_workers(
             .router
             .recover_restart_agents(capacity.on_restart)
             .await;
+        capacity
+            .store
+            .lock()
+            .await
+            .set_startup_resume_selecting(false);
         capacity.router.finish_update_boot(boot.is_ok());
         if let Err(error) = boot {
             logging::record(

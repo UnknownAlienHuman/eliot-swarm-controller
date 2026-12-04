@@ -194,6 +194,7 @@ fn restart_resume_eligibility() -> String {
 pub(super) struct StartupRecovery {
     pub through: i64,
     resume: bool,
+    selecting: bool,
 }
 
 /// The startup pass gets first choice only for an exact retained generation
@@ -208,6 +209,9 @@ pub(super) fn startup_resume_pending(
     let Some(startup) = startup else {
         return Ok(false);
     };
+    if startup.resume && !startup.selecting {
+        return Ok(false);
+    }
     let eligibility = restart_resume_eligibility();
     let query = format!(
         "SELECT EXISTS(SELECT 1 FROM agents a {RESTART_RESUME_EVENT}
@@ -442,8 +446,15 @@ impl Store {
         self.startup_recovery = Some(StartupRecovery {
             through: self.high_water()?,
             resume,
+            selecting: resume,
         });
         Ok(())
+    }
+
+    pub fn set_startup_resume_selecting(&mut self, selecting: bool) {
+        if let Some(startup) = &mut self.startup_recovery {
+            startup.selecting = selecting;
+        }
     }
 
     /// Reopen only a fully drained, previously idle native session. This

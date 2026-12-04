@@ -139,21 +139,35 @@ pub(crate) async fn recheck(context: Reconcile) {
             reason = "This bounded wait is owned by the surrounding operation."
         )]
         tokio::time::sleep(RECHECK).await;
-        match reconcile_pass(&context, false).await {
+        // Own startup Resume selection before publishing a delayed custody
+        // release. Between passes, the exact admitted commands carry the fence.
+        context
+            .store
+            .lock()
+            .await
+            .set_startup_resume_selecting(true);
+        let reconciled = reconcile_pass(&context, false).await;
+        if let Ok(report) = &reconciled
+            && report.processed > report.retained
+            && let Err(error) = context
+                .router
+                .recover_restart_agents(context.on_restart)
+                .await
+        {
+            logging::record(
+                &context.policy,
+                "daemon.restart_agent_recovery_failed",
+                &[],
+                Some(&error),
+            );
+        }
+        context
+            .store
+            .lock()
+            .await
+            .set_startup_resume_selecting(false);
+        match reconciled {
             Ok(report) => {
-                if report.processed > report.retained
-                    && let Err(error) = context
-                        .router
-                        .recover_restart_agents(context.on_restart)
-                        .await
-                {
-                    logging::record(
-                        &context.policy,
-                        "daemon.restart_agent_recovery_failed",
-                        &[],
-                        Some(&error),
-                    );
-                }
                 if report.retained == 0 {
                     break;
                 }
