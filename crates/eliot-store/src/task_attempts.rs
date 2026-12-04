@@ -5473,6 +5473,22 @@ pub(crate) fn load_task_execution_state_on(
     })
 }
 
+// Cancellation revokes sends that have not started, including on replay of a
+// stored child plan. Stop and readback still own custody.
+fn supersede_cancelled_task_dispatches_tx(
+    tx: &Transaction<'_>,
+    task: &str,
+    now: i64,
+) -> Result<()> {
+    db!(tx.execute(
+        "UPDATE task_runtime_intents SET state='superseded',updated_at=?2
+         WHERE task_id=?1 AND state='planned' AND kind IN ('start','revision_changed')
+           AND EXISTS (SELECT 1 FROM tasks WHERE id=?1 AND status='cancelled')",
+        params![task, now],
+    ));
+    Ok(())
+}
+
 pub(crate) fn persist_task_execution_transition_tx(
     tx: &Transaction<'_>,
     transition: &eliot_core::TaskExecutionTransition,
@@ -5482,6 +5498,9 @@ pub(crate) fn persist_task_execution_transition_tx(
     infra::observe_local_transition_tx(tx, transition, now)?;
     let manager_failed = record_manager_exit_tx(tx, transition, now)?;
     super::tasks::apply_task_execution_state_tx(tx, &transition.state, now)?;
+    if transition.state.status == TaskStatus::Cancelled {
+        supersede_cancelled_task_dispatches_tx(tx, &transition.state.task_id, now)?;
+    }
     corrections::supersede_revoked_corrections_tx(tx, &transition.state.task_id)?;
     if transition
         .state
@@ -9981,7 +10000,11 @@ fn cancel_quiescent_plan_child_tx(
     now: i64,
 ) -> Result<Vec<Event>> {
     let state = load_task_execution_state_on(tx, child)?;
-    if matches!(state.status, TaskStatus::Done | TaskStatus::Cancelled) {
+    if state.status == TaskStatus::Cancelled {
+        supersede_cancelled_task_dispatches_tx(tx, child, now)?;
+        return Ok(Vec::new());
+    }
+    if state.status == TaskStatus::Done {
         return Ok(Vec::new());
     }
     let transition = reduce_task_execution(
