@@ -5,8 +5,7 @@ use super::{
 };
 use eliot_core::api::discovery::Checked;
 use eliot_core::api::{
-    TaskBudgetApproveRequest, TaskBudgetGetRequest, TaskBudgetView, TaskCancelRequest,
-    TaskControlResponse, TaskCreateRequest, TaskDefinition, TaskEditRequest,
+    TaskCancelRequest, TaskControlResponse, TaskCreateRequest, TaskDefinition, TaskEditRequest,
     TaskGateDecisionRequest, TaskGateGetRequest, TaskGateGetResponse, TaskGetRequest,
     TaskGetResponse, TaskInfraFixedRequest, TaskInterruptRequest, TaskListRequest,
     TaskListResponse, TaskMutationResponse, TaskResumeRequest, TaskSteerRequest, TaskStopRequest,
@@ -358,35 +357,6 @@ async fn run_command(
                 &data_dir,
                 json_output,
                 "task.infra_fixed",
-                request,
-                TaskMutationResponse
-            )
-        }
-        TaskCommand::Budget { task_id } => {
-            let request = TaskBudgetGetRequest { task_id };
-            read_and_print!(
-                &data_dir,
-                json_output,
-                "task.budget.get",
-                request,
-                TaskBudgetView
-            )
-        }
-        TaskCommand::BudgetApprove {
-            task_id,
-            expected_rev,
-            gate_id,
-        } => {
-            let request = TaskBudgetApproveRequest {
-                id: mutation_id(supplied_id)?,
-                task_id,
-                expected_rev,
-                gate_id,
-            };
-            mutate_and_print!(
-                &data_dir,
-                json_output,
-                "task.budget.approve",
                 request,
                 TaskMutationResponse
             )

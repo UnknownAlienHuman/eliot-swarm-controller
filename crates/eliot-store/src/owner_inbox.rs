@@ -29,6 +29,9 @@ pub(crate) const PROBE_RECOVERY_NEEDS_OWNER: &str = "provider_probe_artifact_unk
 pub(crate) const RESTART_CAPACITY_NEEDS_OWNER: &str = "restart_capacity_custody_unproven";
 const ARTIFACT_LEDGER_SUBJECT: &str = "artifact-ledger";
 const CLEANUP_WORKTREES_SUBJECT: &str = "automatic-sweep";
+const ARCHIVED_UNKNOWN_COMMANDS_SUBJECT: &str = "archived-unknown-commands";
+const ARCHIVED_UNKNOWN_TURNS_SUBJECT: &str = "archived-unknown-turns";
+const ARCHIVED_UNKNOWN_LISTED: usize = 8;
 const TASK_OWNER_WAIT_PAGE_SIZE: usize = 100;
 
 fn queued_sends_blocked_by(
@@ -243,6 +246,18 @@ pub(crate) fn project_item(
         let mut items = Vec::new();
         project_folder_timer_waits(db, now, &mut items, Some(rule))?;
         return Ok(items.pop());
+    }
+    if kind == OwnerInboxKind::UnknownCommand && subject == ARCHIVED_UNKNOWN_COMMANDS_SUBJECT {
+        let mut items = Vec::new();
+        let mut stats = SwarmLiveness::default();
+        project_unknown_commands(db, now, &mut items, &mut stats, &[])?;
+        return Ok(items.into_iter().find(|item| item.subject == subject));
+    }
+    if kind == OwnerInboxKind::UnknownTurn && subject == ARCHIVED_UNKNOWN_TURNS_SUBJECT {
+        let mut items = Vec::new();
+        let mut stats = SwarmLiveness::default();
+        project_unknown_turns(db, now, &mut items, &mut stats, &[])?;
+        return Ok(items.into_iter().find(|item| item.subject == subject));
     }
     if kind == OwnerInboxKind::TaskWait {
         if let Some(task) = subject.strip_prefix("task-control:") {
@@ -1057,6 +1072,7 @@ fn project_unknown_commands(
             ))
         })
         .map_err(sql_error!())?;
+    let mut skipped: Vec<(String, i64)> = Vec::new();
     for row in rows {
         let (
             id,
@@ -1104,7 +1120,11 @@ fn project_unknown_commands(
             && stop_turn.is_none()
             && let (Some(agent), Some(generation)) = (target, generation)
             && crate::capacity::has_owned_exit_and_reader_drain_tx(db, agent, generation)?
+            && queued_sends_blocked_by(db, agent, generation, &id)?.is_empty()
         {
+            if bindings.is_empty() {
+                skipped.push((id, since));
+            }
             continue;
         }
         let result = liveness::mover(
@@ -1338,6 +1358,16 @@ fn project_unknown_commands(
         }
         items.push(projected);
     }
+    if !skipped.is_empty() {
+        items.push(archived_unknown_item(
+            OwnerInboxKind::UnknownCommand,
+            ARCHIVED_UNKNOWN_COMMANDS_SUBJECT,
+            "archived_unknown_commands_retained",
+            &skipped,
+            now,
+            "No action is required: these commands stay unknown because their generations ended and were archived with proven owned exit and drained readers. If you can verify an exact outcome from retained history, resolve the individual receipt.",
+        ));
+    }
     Ok(())
 }
 
@@ -1451,11 +1481,16 @@ fn project_unknown_turns(
             ))
         })
         .map_err(sql_error!())?;
+    let mut skipped: Vec<(String, i64)> = Vec::new();
     for row in rows {
         let (agent, generation, turn, since, seq, archived_ended) = row.map_err(sql_error!())?;
         if archived_ended
             && crate::capacity::has_owned_exit_and_reader_drain_tx(db, agent, generation)?
+            && queued_sends_blocked_by(db, agent, generation, &turn)?.is_empty()
         {
+            if bindings.is_empty() {
+                skipped.push((format!("a{agent}:g{generation}:{turn}"), since));
+            }
             continue;
         }
         let result = liveness::mover(
@@ -1497,6 +1532,16 @@ fn project_unknown_turns(
             ));
         }
         items.push(projected);
+    }
+    if !skipped.is_empty() {
+        items.push(archived_unknown_item(
+            OwnerInboxKind::UnknownTurn,
+            ARCHIVED_UNKNOWN_TURNS_SUBJECT,
+            "archived_unknown_turns_retained",
+            &skipped,
+            now,
+            "No action is required: these turns stay unknown because their generations ended and were archived with proven owned exit and drained readers. If you can verify an exact terminal outcome from the retained native session and history, resolve the individual turn.",
+        ));
     }
     Ok(())
 }
@@ -2019,11 +2064,11 @@ fn project_holds(
                     'provider.hold_probe_outcome_unknown','provider.hold_cleared','provider.hold_probe_deferred')),0),
                 EXISTS(SELECT 1 FROM commands c WHERE c.id=h.probe_command AND c.state IN ('accepted','queued','dispatched')),
                 h.source, m.delivery_id, h.task_probe_op IS NOT NULL,
-                CASE WHEN h.task_only=1 AND h.kind='model_removed' THEN m.text END
+                CASE WHEN h.task_only=1 THEN m.text END
          FROM provider_holds h
          LEFT JOIN messages m ON m.thread='hold:' || h.scope
             AND m.recipient=0 AND m.owner_wait_closed_at IS NULL
-         WHERE h.state IN ('held','probing')", "h.scope=?1", bindings)?;
+         WHERE h.state IN ('held','probing') AND (h.task_only=0 OR m.delivery_id IS NOT NULL)", "h.scope=?1", bindings)?;
     let rows = stmt
         .query_map(bindings, |r| {
             Ok((
@@ -2063,7 +2108,7 @@ fn project_holds(
             source,
             delivery,
             task_probe,
-            model_removed_wait,
+            task_hold_wait,
         ) = row.map_err(sql_error!())?;
         let state = match raw_state.as_str() {
             "held" => eliot_core::ProviderHoldState::Held,
@@ -2082,6 +2127,7 @@ fn project_holds(
             "model_removed" => eliot_core::ProviderRestrictionKind::ModelRemoved,
             "model_mismatch" => eliot_core::ProviderRestrictionKind::ModelMismatch,
             "breaker" => eliot_core::ProviderRestrictionKind::Breaker,
+            "outage" => eliot_core::ProviderRestrictionKind::Outage,
             _ => {
                 return Err(crate::Error::new(
                     ErrorCode::Corrupt,
@@ -2129,10 +2175,12 @@ fn project_holds(
                 automatic_probes: u32::try_from(attempts).unwrap_or_default(),
                 probe_outcome_unknown: unknown,
             });
-            if let Some(model_removed_wait) = model_removed_wait {
-                wait = serde_json::from_str(&model_removed_wait).map_err(|_| {
-                    crate::Error::new(ErrorCode::Corrupt, "invalid model removal Hold Envelope")
-                })?;
+            if let Some(task_hold_wait) = task_hold_wait {
+                let retained: eliot_core::api::OwnerWait = serde_json::from_str(&task_hold_wait)
+                    .map_err(|_| {
+                        crate::Error::new(ErrorCode::Corrupt, "invalid Task provider Hold Envelope")
+                    })?;
+                wait.owner_action = retained.owner_action;
             }
             if task_probe && !unknown {
                 wait.next_step = "Read the result of the in-flight Task probe.".to_owned();
@@ -3165,9 +3213,6 @@ fn project_task_owner_wait(
     };
 
     let mut choices = Vec::new();
-    if row.status == TaskStatus::Held && wait.reason == "budget" {
-        project_budget_gate(db, &row.task_id, &mut wait, &mut choices)?;
-    }
     let mut inspect_args = json!({"task_id": row.task_id});
     if matches!(
         wait.reason.as_str(),
@@ -3314,44 +3359,6 @@ fn approve_task_gate(gate: &eliot_core::api::TaskGateView) -> OwnerAction {
         "task.gate.decide",
         json!({"task_id":gate.task_id,"expected_rev":gate.rev,"gate_id":gate.id}),
     )
-}
-
-fn project_budget_gate(
-    db: &Connection,
-    task: &str,
-    wait: &mut OwnerWait,
-    choices: &mut Vec<OwnerAction>,
-) -> eliot_core::Result<()> {
-    let budget = super::tasks::read_task_budget(db, task)?;
-    let Some(gate) = budget.gate_id else {
-        return Ok(());
-    };
-    wait.reason = "task_gate_budget_extend".to_owned();
-    if !super::task_attempts::budget_stop_settled(db, task)? {
-        wait.next_step = format!(
-            "Swarm will recheck budget Gate {gate} after the previous Task Runtime drains."
-        );
-        wait.owner_action = None;
-        return Ok(());
-    }
-    if budget.usd_left.is_some_and(|remaining| remaining <= 0.0) {
-        wait.owner_action = Some(format!(
-            "The finite USD limit is exhausted. Budget Gate {gate} only extends attempts and wall time."
-        ));
-        return Ok(());
-    }
-    choices.push(action(
-        "approve_budget",
-        "task.budget.approve",
-        json!({
-            "task_id": task, "expected_rev": budget.rev, "gate_id": gate
-        }),
-    ));
-    wait.owner_action = Some(format!(
-        "Approve budget Gate {gate} to add {} attempts and {} hours.",
-        budget.extend_attempts, budget.extend_wall_hours
-    ));
-    Ok(())
 }
 
 fn project_assignment_waits(
@@ -3643,6 +3650,51 @@ fn action(choice: &str, method: &str, args: Value) -> OwnerAction {
         },
     }
 }
+/// One low-priority item for unknown receipts skipped on archived generations
+/// with proven exit: the rows linger without an outcome, so they stay visible
+/// instead of silent. Deliberately choiceless and untallied.
+fn archived_unknown_item(
+    kind: OwnerInboxKind,
+    subject: &str,
+    reason: &str,
+    skipped: &[(String, i64)],
+    now: i64,
+    instructions: &str,
+) -> OwnerInboxItem {
+    let mut ids: Vec<&str> = skipped.iter().map(|(id, _)| id.as_str()).collect();
+    ids.sort_unstable();
+    let since = skipped.iter().map(|(_, since)| *since).min().unwrap_or(now);
+    let listed = ids
+        .iter()
+        .take(ARCHIVED_UNKNOWN_LISTED)
+        .copied()
+        .collect::<Vec<_>>()
+        .join(", ");
+    let mut detail = format!(
+        "{} retained unknown receipts on archived generations with proven exit: {listed}",
+        ids.len()
+    );
+    if ids.len() > ARCHIVED_UNKNOWN_LISTED {
+        detail.push_str(&format!(
+            " and {} more",
+            ids.len() - ARCHIVED_UNKNOWN_LISTED
+        ));
+    }
+    let mut projected = item(
+        kind,
+        subject.to_owned(),
+        eliot_core::api::inference::sha256_hex(ids.join(",").as_bytes()),
+        now,
+        since,
+        reason,
+        None,
+        Vec::new(),
+    );
+    projected.detail = Some(detail);
+    projected.instructions = Some(instructions.to_owned());
+    projected
+}
+
 #[allow(
     clippy::too_many_arguments,
     reason = "The decision item's identity, timestamps, and actions are explicit at each call site"

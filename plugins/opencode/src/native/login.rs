@@ -42,6 +42,7 @@ pub(crate) fn prepare_login_database(login_database: &Path) -> Result<()> {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SessionStore {
     Isolated,
+    Environment,
     Login,
 }
 
@@ -64,12 +65,13 @@ impl SessionStore {
         }
         match self {
             Self::Isolated => format!("opencode-store:{hash:016x}"),
+            Self::Environment => format!("opencode-env-store:{hash:016x}"),
             Self::Login => format!("opencode-login-store:{hash:016x}"),
         }
     }
 
     pub(crate) fn retained(scope: &str, data_dir: &Path) -> Result<Self> {
-        [Self::Isolated, Self::Login]
+        [Self::Isolated, Self::Environment, Self::Login]
             .into_iter()
             .find(|store| store.scope(data_dir) == scope && data_dir.is_dir())
             .ok_or_else(|| {
@@ -117,7 +119,7 @@ struct Connection {
 
 /// Select the database before checking credentials. A fresh profile with
 /// approved environment references must prove its connection in isolation.
-/// Retained sessions stay bound to their original database.
+/// The native scope binds that choice for retained readback and resume.
 pub(crate) async fn select_store<'a>(
     program: &OsStr,
     selector: &IntegrationSelector,
@@ -127,34 +129,38 @@ pub(crate) async fn select_store<'a>(
     pass_env: Option<&Value>,
     deadline: Instant,
 ) -> Result<SessionStore> {
-    let fresh_environment = retained.is_none()
-        && pass_env
+    let store = retained.unwrap_or(
+        if pass_env
             .and_then(Value::as_array)
-            .is_some_and(|names| !names.is_empty());
-    let store = retained.unwrap_or(if fresh_environment {
-        SessionStore::Isolated
-    } else {
-        SessionStore::Login
-    });
+            .is_some_and(|names| !names.is_empty())
+        {
+            SessionStore::Environment
+        } else {
+            SessionStore::Login
+        },
+    );
     context.database = store.database(login_database);
     if context.database.is_some() {
         prepare_login_database(login_database)?;
     }
     let output = read_auth_list(program, &context, deadline).await?;
     let entries: Vec<ListEntry> = serde_json::from_slice(&output).map_err(|_| unreadable())?;
-    match selected_integration(&entries, selector)?.map(|entry| entry.connections.as_slice()) {
-        Some([connection]) if fresh_environment => match connection.name.as_deref() {
-            Some(name) if connection.kind == "env" && is_passed_env(name, pass_env) => Ok(store),
-            _ => Err(environment_required()),
-        },
-        Some([connection])
-            if store == SessionStore::Isolated || connection.kind == "credential" =>
+    let connections =
+        selected_integration(&entries, selector)?.map(|entry| entry.connections.as_slice());
+    match (store, connections) {
+        (SessionStore::Environment, Some([connection]))
+            if connection.kind == "env"
+                && connection
+                    .name
+                    .as_deref()
+                    .is_some_and(|name| is_passed_env(name, pass_env)) =>
         {
             Ok(store)
         }
-        None | Some([] | [_]) if fresh_environment => Err(environment_required()),
-        None | Some([] | [_]) => Err(login_required(store)),
-        _ => Err(ambiguous()),
+        (SessionStore::Login, Some([connection])) if connection.kind == "credential" => Ok(store),
+        (SessionStore::Isolated, Some([_])) => Ok(store),
+        (_, None | Some([] | [_])) => Err(credential_required(store)),
+        (_, Some(_)) => Err(ambiguous()),
     }
 }
 
@@ -217,17 +223,13 @@ fn ambiguous() -> Error {
     )
 }
 
-fn environment_required() -> Error {
-    Error::new(
-        ErrorCode::AuthRequired,
-        "OpenCode selected integration requires its approved provider environment credential. Set the configured variable in the daemon environment and retry",
-    )
-}
-
-fn login_required(store: SessionStore) -> Error {
+fn credential_required(store: SessionStore) -> Error {
     Error::new(
         ErrorCode::AuthRequired,
         match store {
+            SessionStore::Environment => {
+                "OpenCode selected integration requires its approved provider environment credential. Set the configured variable in the daemon environment and retry"
+            }
             SessionStore::Login => {
                 "OpenCode selected integration has no saved connection. Sign in with `swarm auth login opencode` for this daemon and retry"
             }

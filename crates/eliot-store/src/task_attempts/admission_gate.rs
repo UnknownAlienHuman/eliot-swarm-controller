@@ -120,7 +120,6 @@ fn gate_decision_response(
         task_id: request.task_id.clone(),
         rev: summary.rev,
         status: summary.status,
-        budget_root_id: summary.budget_root_id,
         held_reason: summary.held_reason,
         plan_ready: summary.plan_ready,
         edit_disposition: None,
@@ -141,6 +140,8 @@ pub(super) struct ExecutorGate {
     replacement: Option<ReplacementAuthority>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     replacement_gate_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) retained_start_scope: Option<CommandScope>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -239,7 +240,16 @@ pub(super) fn claim_authority_on(
         )
         .optional())
     .flatten();
-    raw.as_deref().map(decode_runtime_json).transpose()
+    let mut authority: Option<ClaimAuthority> =
+        raw.as_deref().map(decode_runtime_json).transpose()?;
+    if let (Some(authority), Some(gate)) =
+        (&mut authority, read_executor_gate_on(conn, &scope.task)?)
+        && gate.retained_start_scope.as_ref() == Some(scope)
+    {
+        authority.gate = Some(gate.view.clone());
+        authority.decision_id = gate.decision_id;
+    }
+    Ok(authority)
 }
 
 pub(super) fn claim_sender_admitted_on(
@@ -254,7 +264,9 @@ pub(super) fn claim_sender_admitted_on(
     if task.rev != scope.rev {
         return Ok(false);
     }
-    let (workflow_rev, workflow) = super::super::tasks::budget_workflow(conn)?;
+    let (workflow_rev, workflow) = super::super::tasks::accepted_task_workflow(conn)?;
+    let retained = read_executor_gate_on(conn, &scope.task)?
+        .is_some_and(|stored| stored.retained_start_scope.as_ref() == Some(scope));
     let Some(authority) = claim_authority_on(conn, scope)? else {
         return Ok(workflow.gate.claim == "auto");
     };
@@ -287,8 +299,13 @@ pub(super) fn claim_sender_admitted_on(
     };
     Ok(gate.state == TaskGateState::Approved
         && authority.decision_id.is_some()
-        && gate.rev <= scope.rev
-        && gate.r#gen == task.r#gen
+        && gate.rev == scope.rev
+        && gate.r#gen
+            == if retained {
+                scope.r#gen
+            } else {
+                scope.r#gen - 1
+            }
         && gate.workflow_rev == workflow_rev
         && workflow.gate.claim == "owner"
         && authority.policy_rev == gate.policy_rev)
@@ -343,6 +360,42 @@ impl Store {
         selected_for_task_on(&self.connection, task, project)
     }
 
+    pub fn select_task_executor_routes(
+        &self,
+        task: &str,
+        project: &str,
+    ) -> Result<Vec<(i64, RouteDefinition)>> {
+        self.ensure_committed_reads()?;
+        selected_routes_for_task_on(&self.connection, task, project)
+    }
+
+    /// Select manager fallback routes after a provider Hold on the current manager route.
+    pub fn select_task_manager_routes(
+        &self,
+        task: &str,
+        project: &str,
+    ) -> Result<Vec<(i64, RouteDefinition)>> {
+        self.ensure_committed_reads()?;
+        let prior: Option<(String, String)> = self
+            .connection
+            .query_row(
+                "SELECT a.attempt_id,a.route_binding_json FROM tasks t JOIN task_attempts a
+               ON a.task_id=t.id AND a.gen=t.gen AND a.attempt_id=t.current_attempt_id
+             WHERE t.id=?1 AND a.role='manager'",
+                [task],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(sql_error!())?;
+        if let Some((attempt, raw)) = prior {
+            let binding = decode_runtime_json(&raw)?;
+            if provider_holds::task_route_hold_on(&self.connection, &binding, None)?.is_some() {
+                return provider_fallback_routes_on(&self.connection, project, &attempt, "manager");
+            }
+        }
+        selected_routes_for_task_on(&self.connection, task, project)
+    }
+
     pub(crate) fn claim_task_gate_on(
         conn: &Connection,
         task: &str,
@@ -350,7 +403,7 @@ impl Store {
         let Some(gate) = read_executor_gate_on(conn, task)? else {
             return Ok(None);
         };
-        let (rev, workflow) = super::super::tasks::budget_workflow(conn)?;
+        let (rev, workflow) = super::super::tasks::accepted_task_workflow(conn)?;
         let summary = super::super::tasks::task_summary(conn, task)?;
         let current = match &gate.view.subject {
             TaskGateSubject::Claim { .. } => {
@@ -381,7 +434,7 @@ impl Store {
             return Ok(false);
         };
         require_open_task_gate(request, &gate.view)?;
-        let (rev, workflow) = super::super::tasks::budget_workflow(tx)?;
+        let (rev, workflow) = super::super::tasks::accepted_task_workflow(tx)?;
         let summary = super::super::tasks::task_summary(tx, &request.task_id)?;
         if matches!(gate.view.subject, TaskGateSubject::ReplaceExecutor { .. }) {
             events.extend(decide_replacement_gate_tx(
@@ -407,7 +460,13 @@ impl Store {
         };
         gate.decision_id = Some(request.id.clone());
         write_claim_gate_tx(tx, &request.task_id, Some(&gate))?;
-        let wait = if request.reject.is_some() {
+        let wait = if gate.retained_start_scope.is_some() {
+            if request.reject.is_some() {
+                "retained_claim_gate_rejected"
+            } else {
+                "retained_claim_gate_approved"
+            }
+        } else if request.reject.is_some() {
             "claim_gate_rejected"
         } else {
             "claim_gate_approved"
@@ -422,10 +481,85 @@ pub(super) fn selected_for_task_on(
     task: &str,
     project: &str,
 ) -> Result<Option<(i64, RouteDefinition)>> {
-    match replacement_context_on(conn, task)? {
-        Some(proposal) => replacement_route_on(conn, project, &proposal),
-        None => selected_executor_route_on(conn, project),
+    Ok(selected_routes_for_task_on(conn, task, project)?
+        .into_iter()
+        .next())
+}
+
+fn selected_routes_for_task_on(
+    conn: &Connection,
+    task: &str,
+    project: &str,
+) -> Result<Vec<(i64, RouteDefinition)>> {
+    let Some(proposal) = replacement_context_on(conn, task)? else {
+        return Ok(selected_executor_route_on(conn, project)?
+            .into_iter()
+            .collect());
+    };
+    let ReplacementReason::Provider { .. } = &proposal.reason else {
+        return Ok(selected_executor_route_on(conn, project)?
+            .into_iter()
+            .collect());
+    };
+    let retained = match read_executor_gate_on(conn, task)?.and_then(|gate| gate.replacement) {
+        Some(gate) => Some(gate),
+        None => pending_replacement_on(conn, task)?,
+    };
+    if let Some(replacement) = retained
+        && matches!(
+            replacement.view.state,
+            TaskGateState::Open | TaskGateState::Approved
+        )
+        && replacement.proposal == proposal
+        && let TaskGateSubject::ReplaceExecutor { route_binding, .. } = replacement.view.subject
+    {
+        let accepted = definitions::routes(conn)?;
+        let Some(route) = accepted.definition.and_then(|routes| {
+            routes
+                .route
+                .into_iter()
+                .find(|route| route.id == route_binding.route_id)
+        }) else {
+            return Ok(Vec::new());
+        };
+        if task_route_on_hold(conn, &route)? {
+            return Ok(Vec::new());
+        }
+        return Ok(vec![(route_binding.routes_rev, route)]);
     }
+    replacement_routes_for_proposal_on(conn, project, &proposal)
+}
+
+fn task_route_on_hold(conn: &Connection, route: &RouteDefinition) -> Result<bool> {
+    let qualification = definitions::latest_qualification(conn, &route.id)?;
+    let Some(qualification) = qualification.filter(|qualification| {
+        qualification.refusal.is_none()
+            && qualification.binding.version.is_some()
+            && qualification.binding.target.process_profile_rev.is_some()
+            && qualification.binding.target.harness == route.harness
+            && qualification.binding.target.model == route.model
+            && qualification.binding.target.account_id == route.account
+    }) else {
+        return conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM provider_holds WHERE scope=?1 OR mapped_scope=?1)",
+                [core::AcceptedRouteBinding::account_scope(&route.account)],
+                |row| row.get(0),
+            )
+            .map_err(sql_error!());
+    };
+    let target = qualification.binding.target;
+    let binding = core::AcceptedRouteBinding {
+        route_id: target.route_id,
+        routes_rev: 0,
+        harness: target.harness,
+        verified_version: qualification.binding.version.unwrap_or_default(),
+        model: target.model,
+        account_id: target.account_id,
+        process_profile_id: target.process_profile_id,
+        process_profile_rev: target.process_profile_rev.unwrap_or_default(),
+    };
+    Ok(provider_holds::task_route_hold_on(conn, &binding, None)?.is_some())
 }
 
 fn replacement_context_on(conn: &Connection, task: &str) -> Result<Option<ReplacementProposal>> {
@@ -546,31 +680,80 @@ fn replacement_route_on(
     let ReplacementReason::Provider { .. } = &proposal.reason else {
         return selected_executor_route_on(conn, project);
     };
+    Ok(replacement_routes_for_proposal_on(conn, project, proposal)?
+        .into_iter()
+        .next())
+}
+
+fn replacement_routes_for_proposal_on(
+    conn: &Connection,
+    project: &str,
+    proposal: &ReplacementProposal,
+) -> Result<Vec<(i64, RouteDefinition)>> {
+    provider_fallback_routes_on(conn, project, &proposal.prior_attempt_id, "executor")
+}
+
+fn provider_fallback_routes_on(
+    conn: &Connection,
+    project: &str,
+    prior_attempt: &str,
+    role: &str,
+) -> Result<Vec<(i64, RouteDefinition)>> {
     let accepted = definitions::routes(conn)?;
-    let Some(prior) = accepted.definition else {
-        return Ok(None);
-    };
-    let old: Option<String> = db!(conn.query_row(
-        "SELECT json_extract(route_binding_json,'$.route_id') FROM task_attempts WHERE attempt_id=?1 AND role='executor'",
-        [&proposal.prior_attempt_id], |row| row.get(0),
-    ).optional());
-    let Some(source) = prior
-        .route
-        .iter()
-        .find(|route| Some(&route.id) == old.as_ref())
-    else {
-        return Ok(None);
+    let Some(routes) = accepted.definition else {
+        return Ok(Vec::new());
     };
     let Some(project) = super::super::projects::project_registration_tx(conn, project)? else {
-        return Ok(None);
+        return Ok(Vec::new());
     };
-    let fallback = source.fallback.iter().find_map(|id| {
-        prior
-            .route
-            .iter()
-            .find(|route| &route.id == id && eligible_executor_route(route, &project.profiles))
-    });
-    Ok(fallback.cloned().map(|route| (accepted.routes_rev, route)))
+    let mut source_ids = Vec::new();
+    let prior_attempts: Vec<(String, String)> = {
+        let mut statement = conn
+            .prepare(
+                "SELECT attempt_id,route_binding_json FROM task_attempts
+             WHERE task_id=(SELECT task_id FROM task_attempts WHERE attempt_id=?1)
+               AND authorized_rev=(SELECT authorized_rev FROM task_attempts WHERE attempt_id=?1)
+               AND role=?2
+             ORDER BY n DESC",
+            )
+            .map_err(sql_error!())?;
+        statement
+            .query_map(params![prior_attempt, role], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
+            .map_err(sql_error!())?
+            .collect::<std::result::Result<_, _>>()
+            .map_err(sql_error!())?
+    };
+    for (attempt_id, raw) in prior_attempts {
+        let route: AcceptedRouteBinding = decode_runtime_json(&raw)?;
+        if attempt_id == prior_attempt
+            || provider_holds::task_route_hold_on(conn, &route, None)?.is_some()
+        {
+            source_ids.push(route.route_id);
+        }
+    }
+    let mut candidates = Vec::new();
+    for source_id in source_ids {
+        let Some(source) = routes.route.iter().find(|route| route.id == source_id) else {
+            continue;
+        };
+        for id in &source.fallback {
+            let Some(route) = routes.route.iter().find(|route| &route.id == id) else {
+                continue;
+            };
+            if !eligible_executor_route(route, &project.profiles)
+                || task_route_on_hold(conn, route)?
+                || candidates
+                    .iter()
+                    .any(|(_, current): &(i64, RouteDefinition)| current.id == route.id)
+            {
+                continue;
+            }
+            candidates.push((accepted.routes_rev, route.clone()));
+        }
+    }
+    Ok(candidates)
 }
 
 fn eligible_executor_route(route: &RouteDefinition, profiles: &[String]) -> bool {
@@ -713,7 +896,7 @@ pub(super) fn refresh_replacement_for_claim_tx(
         )?);
         return Ok(None);
     }
-    let (revision, workflow) = super::super::tasks::budget_workflow(tx)?;
+    let (revision, workflow) = super::super::tasks::accepted_task_workflow(tx)?;
     let TaskGateSubject::ReplaceExecutor { route_binding, .. } = &replacement.view.subject else {
         return Err(missing_route());
     };
@@ -917,8 +1100,10 @@ impl Store {
             return Ok(None);
         };
         if read_executor_gate_on(&self.connection, task)?.is_none()
-            && (replacement_route_on(&self.connection, &summary.project_id, &proposal)?.is_none()
-                || prior_executor_on(&self.connection, task, &proposal.prior_attempt_id)?.is_none())
+            && (prior_executor_on(&self.connection, task, &proposal.prior_attempt_id)?.is_none()
+                || (!matches!(proposal.reason, ReplacementReason::Provider { .. })
+                    && replacement_route_on(&self.connection, &summary.project_id, &proposal)?
+                        .is_none()))
         {
             return Ok(None);
         }
@@ -949,7 +1134,7 @@ impl Store {
             let Some(proposal) = replacement_context_on(tx, &task.task_id)? else {
                 return Ok(Vec::new());
             };
-            let (workflow_rev, workflow) = super::super::tasks::budget_workflow(tx)?;
+            let (workflow_rev, workflow) = super::super::tasks::accepted_task_workflow(tx)?;
             let prior = read_executor_gate_on(tx, &task.task_id)?;
             if let Some(gate) = &prior
                 && gate
@@ -986,33 +1171,39 @@ impl Store {
             let (Some(route), Some(qualification)) =
                 (&input.route_binding, &input.qualification_binding)
             else {
-                super::super::tasks::sync_task_wait_tx(
-                    tx,
-                    &task.task_id,
-                    Some("replacement_route"),
-                    now,
-                )?;
+                if !matches!(proposal.reason, ReplacementReason::Provider { .. }) {
+                    super::super::tasks::sync_task_wait_tx(
+                        tx,
+                        &task.task_id,
+                        Some("replacement_route"),
+                        now,
+                    )?;
+                }
                 return Ok(events);
             };
             let Some((basis, quarantined)) = replacement_basis_on(tx, &task, &proposal, route)?
             else {
-                super::super::tasks::sync_task_wait_tx(
-                    tx,
-                    &task.task_id,
-                    Some("replacement_route"),
-                    now,
-                )?;
+                if !matches!(proposal.reason, ReplacementReason::Provider { .. }) {
+                    super::super::tasks::sync_task_wait_tx(
+                        tx,
+                        &task.task_id,
+                        Some("replacement_route"),
+                        now,
+                    )?;
+                }
                 return Ok(events);
             };
             if !qualified_binding_matches(tx, route, qualification)?
                 || provider_holds::task_route_hold_on(tx, route, None)?.is_some()
             {
-                super::super::tasks::sync_task_wait_tx(
-                    tx,
-                    &task.task_id,
-                    Some("replacement_route"),
-                    now,
-                )?;
+                if !matches!(proposal.reason, ReplacementReason::Provider { .. }) {
+                    super::super::tasks::sync_task_wait_tx(
+                        tx,
+                        &task.task_id,
+                        Some("replacement_route"),
+                        now,
+                    )?;
+                }
                 return Ok(events);
             }
             let reason = match &proposal.reason {
@@ -1058,6 +1249,7 @@ impl Store {
                         decision_id: None,
                         replacement: Some(replacement),
                         replacement_gate_id: None,
+                        retained_start_scope: None,
                     },
                 )?;
             } else {
@@ -1132,7 +1324,16 @@ fn route_basis_on(
     proposal: Option<&ReplacementProposal>,
 ) -> Result<Option<String>> {
     let selected = match proposal {
-        Some(proposal) => replacement_route_on(conn, project, proposal)?,
+        Some(proposal) => {
+            let candidates = replacement_routes_for_proposal_on(conn, project, proposal)?;
+            let Some(route) = candidates
+                .into_iter()
+                .find(|(_, route)| route.id == binding.route_id)
+            else {
+                return Ok(None);
+            };
+            Some(route)
+        }
         None => selected_executor_route_on(conn, project)?,
     };
     let Some((_, route)) = selected else {
@@ -1171,33 +1372,79 @@ fn gate_current_on(
     let TaskGateSubject::Claim { route_binding } = &gate.view.subject else {
         return Ok(false);
     };
-    let replacement = approved_replacement_on(conn, &task.task_id)?;
-    Ok(task.status == TaskStatus::Held
-        && task.held_reason.as_deref() == Some(CLAIM_WAIT)
-        && task.rev == gate.view.rev
-        && task.r#gen == gate.view.r#gen
-        && workflow_rev == gate.view.workflow_rev
-        && task_gate_policy_revision(conn, &task.task_id)? == gate.view.policy_rev
-        && replacement.as_ref().map(|replacement| &replacement.view.id)
-            == gate.replacement_gate_id.as_ref()
-        && route_basis_on(
+    if task.rev != gate.view.rev
+        || task.r#gen != gate.view.r#gen
+        || workflow_rev != gate.view.workflow_rev
+        || task_gate_policy_revision(conn, &task.task_id)? != gate.view.policy_rev
+    {
+        return Ok(false);
+    }
+    if let Some(scope) = gate.retained_start_scope.as_ref() {
+        let execution = load_task_execution_state_on(conn, &task.task_id)?;
+        if task.status != TaskStatus::Claimed
+            || execution.current_attempt.as_ref().is_none_or(|attempt| {
+                attempt.role != AttemptRole::Executor
+                    || attempt.status != AttemptStatus::Starting
+                    || &attempt.route_binding != route_binding
+                    || scope.validate_for(attempt).is_err()
+            })
+        {
+            return Ok(false);
+        }
+        let Some(authority) = claim_authority_on(conn, scope)? else {
+            return Ok(false);
+        };
+        if authority.workflow_rev != workflow_rev
+            || authority.policy_rev != gate.view.policy_rev
+            || authority.route_basis != gate.basis
+        {
+            return Ok(false);
+        }
+        let mut prior = task.clone();
+        if let Some(replacement) = authority.replacement.as_ref() {
+            prior.r#gen = scope.r#gen - 1;
+            prior.rev = replacement.view.rev;
+        }
+        return claim_gate_route_current_on(
             conn,
-            &task.project_id,
+            &prior,
             route_binding,
-            replacement
-                .as_ref()
-                .map(|replacement| &replacement.proposal),
-        )?
-        .as_ref()
-            == Some(&gate.basis)
-        && replacement
-            .as_ref()
-            .map(|replacement| replacement_current_on(conn, task, workflow_rev, replacement))
-            .transpose()?
-            .unwrap_or(true))
+            gate,
+            authority.replacement.as_ref(),
+        );
+    }
+    if task.status != TaskStatus::Held || task.held_reason.as_deref() != Some(CLAIM_WAIT) {
+        return Ok(false);
+    }
+    let replacement = approved_replacement_on(conn, &task.task_id)?;
+    claim_gate_route_current_on(conn, task, route_binding, gate, replacement.as_ref())
 }
 
-fn read_executor_gate_on(conn: &Connection, task: &str) -> Result<Option<ExecutorGate>> {
+fn claim_gate_route_current_on(
+    conn: &Connection,
+    task: &core::api::TaskSummary,
+    route: &AcceptedRouteBinding,
+    gate: &ExecutorGate,
+    replacement: Option<&ReplacementAuthority>,
+) -> Result<bool> {
+    Ok(
+        replacement.map(|proof| &proof.view.id) == gate.replacement_gate_id.as_ref()
+            && route_basis_on(
+                conn,
+                &task.project_id,
+                route,
+                replacement.map(|proof| &proof.proposal),
+            )?
+            .as_ref()
+                == Some(&gate.basis)
+            && replacement
+                .map(|proof| replacement_current_on(conn, task, gate.view.workflow_rev, proof))
+                .transpose()?
+                .unwrap_or(true),
+    )
+}
+
+pub(super) fn read_executor_gate_on(conn: &Connection, task: &str) -> Result<Option<ExecutorGate>> {
     let raw: Option<String> = db!(conn.query_row(
         "SELECT gate_wait FROM tasks WHERE id=?1 AND json_extract(gate_wait,'$.subject.kind') IN ('claim','replace_executor')",
         [task], |row| row.get(0),
@@ -1285,6 +1532,7 @@ pub(super) fn open_claim_gate_tx(
         decision_id: None,
         replacement: None,
         replacement_gate_id: replacement.map(|replacement| replacement.view.id),
+        retained_start_scope: None,
     };
     let mut state = load_task_execution_state_on(tx, &task.task_id)?;
     state.status = TaskStatus::Held;
@@ -1299,6 +1547,74 @@ pub(super) fn open_claim_gate_tx(
         now,
     )?;
     task_gate_event(tx, &gate.view, "task.gate_opened", now)
+}
+
+pub(super) fn open_retained_claim_gate_tx(
+    tx: &Transaction<'_>,
+    task: &core::api::TaskSummary,
+    scope: CommandScope,
+    qualification: RouteQualificationBinding,
+    superseded_gate: Option<TaskGateView>,
+    workflow_rev: i64,
+    now: i64,
+) -> Result<Vec<Event>> {
+    let execution = super::load_task_execution_state_on(tx, &task.task_id)?;
+    let attempt = execution
+        .current_attempt
+        .as_ref()
+        .ok_or_else(missing_route)?;
+    if attempt.status != AttemptStatus::Starting
+        || attempt.r#gen != scope.r#gen
+        || attempt.id != scope.attempt_id
+        || scope.task != task.task_id
+        || scope.rev != task.rev
+    {
+        return Err(Error::new(
+            ErrorCode::StaleSubject,
+            "Retained claim Attempt changed",
+        ));
+    }
+    let route = attempt.route_binding.clone();
+    let prior_authority = claim_authority_on(tx, &scope)?;
+    let replacement = prior_authority
+        .as_ref()
+        .and_then(|authority| authority.replacement.clone());
+    let basis = route_basis_on(
+        tx,
+        &task.project_id,
+        &route,
+        replacement
+            .as_ref()
+            .map(|replacement| &replacement.proposal),
+    )?
+    .ok_or_else(missing_route)?;
+    let gate = ExecutorGate {
+        view: open_task_gate_on(
+            tx,
+            task,
+            workflow_rev,
+            TaskGateSubject::Claim {
+                route_binding: route,
+            },
+        )?,
+        basis,
+        qualification,
+        decision_id: None,
+        replacement_gate_id: replacement
+            .as_ref()
+            .map(|replacement| replacement.view.id.clone()),
+        replacement,
+        retained_start_scope: Some(scope),
+    };
+    let mut events = Vec::new();
+    if let Some(previous) = superseded_gate {
+        events.push(task_gate_event(tx, &previous, "task.gate_superseded", now)?);
+    }
+    let encoded = encode_json(&gate)?;
+    super::super::tasks::set_task_gate_wait_tx(tx, &task.task_id, "claim", Some(&encoded), None)?;
+    super::super::tasks::sync_task_wait_tx(tx, &task.task_id, Some("claim_gate_approval"), now)?;
+    events.push(task_gate_event(tx, &gate.view, "task.gate_opened", now)?);
+    Ok(events)
 }
 
 fn missing_route() -> Error {

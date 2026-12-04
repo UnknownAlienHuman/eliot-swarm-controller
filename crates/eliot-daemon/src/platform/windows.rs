@@ -821,9 +821,17 @@ impl Job {
         // SAFETY: both handles are live and owned by this launch operation.
         if unsafe { AssignProcessToJobObject(self.handle, process) } == 0 {
             let error = std::io::Error::last_os_error();
+            let mut in_job = 0;
+            // SAFETY: process is still suspended and the output flag is writable.
+            let nested = error.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32)
+                && unsafe { IsProcessInJob(process, null_mut(), &mut in_job) } != 0
+                && in_job != 0;
             // The suspended process is not in our Job if assignment failed.
             // SAFETY: process is the live handle returned by Tokio's spawn.
             unsafe { TerminateProcess(process, 1) };
+            if nested {
+                return Err(Error::windows_nested_job());
+            }
             return Err(io_error("assign suspended process to Job Object", error));
         }
 

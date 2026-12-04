@@ -85,7 +85,7 @@ impl Store {
         };
         let step = read_step(tx, step_id)?;
         if step.phase != IntegrationPhase::PushPlanned
-            || budget_workflow(tx)?.1.gate.merge != "owner"
+            || accepted_task_workflow(tx)?.1.gate.merge != "owner"
         {
             return Err(stale("Merge Gate no longer authorizes this Step"));
         }
@@ -142,7 +142,7 @@ impl Store {
 }
 
 pub(in crate::task_integration) fn workflow_asks_owner(conn: &Connection) -> Result<(i64, bool)> {
-    let (revision, workflow) = budget_workflow(conn)?;
+    let (revision, workflow) = accepted_task_workflow(conn)?;
     match workflow.gate.merge.as_str() {
         "owner" => Ok((revision, true)),
         "auto" => Ok((revision, false)),

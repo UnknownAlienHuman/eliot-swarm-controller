@@ -304,22 +304,19 @@ impl Store {
             ));
         }
         let mut lookups = Vec::with_capacity(records.len());
-        let mut provider_scopes: HashMap<_, (Vec<String>, String)> = HashMap::new();
+        let mut provider_scopes: HashMap<_, Vec<String>> = HashMap::new();
         for (record, &last_progress_at) in records.iter().zip(&progress) {
             let key = (
                 record.profile.as_str(),
                 record.harness.as_str(),
                 record.profile_snapshot.as_str(),
             );
-            let (scopes, model_scope) = match provider_scopes.entry(key) {
+            let scopes = match provider_scopes.entry(key) {
                 std::collections::hash_map::Entry::Occupied(entry) => entry.get().clone(),
                 std::collections::hash_map::Entry::Vacant(entry) => {
                     let mut agent = Agent::new("a1", "", key.1, key.0, 0);
                     agent.profile_snapshot = decode_json(key.2)?;
-                    let scopes = (
-                        provider_holds::applicable_scopes(&self.connection, &agent)?,
-                        provider_holds::model_scope(&self.connection, &agent)?,
-                    );
+                    let scopes = provider_holds::applicable_scopes(&self.connection, &agent)?;
                     entry.insert(scopes.clone());
                     scopes
                 }
@@ -329,7 +326,7 @@ impl Store {
                 generation: record.generation,
                 active_turn: record.active_turn.clone(),
                 last_progress_at,
-                model_hold_scope: model_scope,
+                model_hold_scopes: provider_holds::model_hold_scopes(&scopes, &record.profile),
                 provider_scopes: scopes,
             });
         }

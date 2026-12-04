@@ -1762,6 +1762,20 @@ impl PluginHost {
             &agent,
             &agent_token,
         )?;
+        if self
+            .state
+            .store
+            .lock()
+            .await
+            .get_workspace(&agent.id)?
+            .is_some_and(|workspace| {
+                workspace.start_command_id == command.id
+                    && workspace.target_generation == agent.generation
+            })
+            && let Some(environment) = target_environment.as_object_mut()
+        {
+            add_checkout_evidence_environment(environment, workspace, &command.id);
+        }
         // A harness self-check Agent runs real tool turns, so unlike a
         // provider probe it keeps the ordinary MCP identity environment.
         let mcp_environment = if agent.is_automatic_provider_probe()
@@ -5256,6 +5270,72 @@ fn validate_managed_start_profile(agent: &Agent) -> Result<Map<String, Value>> {
             error
         }
     })
+}
+
+fn add_checkout_evidence_environment(
+    environment: &mut Map<String, Value>,
+    workspace: &str,
+    start: &str,
+) {
+    // Named hooks extend Git's existing hooks. Git invokes this callback only
+    // inside the harness process tree and supplies the exact committed new ref.
+    const HOOK: &str = r#"sh -c '
+[ "$1" = committed ] || exit 0
+while read -r old new ref; do
+    [ "$ref" = HEAD ] || continue
+    case "$new" in ref:refs/heads/*) ;; *) continue ;; esac
+    dir=$(git rev-parse --absolute-git-dir 2>/dev/null) || exit 0
+    expected=$(unset $(git rev-parse --local-env-vars); git -C "$ELIOT_CHECKOUT_WORKTREE" rev-parse --absolute-git-dir 2>/dev/null) || exit 0
+    [ "$dir" = "$expected" ] || exit 0
+    row=$(git reflog show -1 --date=unix --format="%gs%x09%gD%x09%H" HEAD 2>/dev/null) || exit 0
+    [ -n "$row" ] || exit 0
+    path="$dir/swarm-checkouts-$ELIOT_CHECKOUT_START"
+    [ ! -L "$path" ] || exit 0
+    if [ -f "$path" ] && [ "$(wc -c < "$path")" -ge 65536 ]; then exit 0; fi
+    printf "%s\t%s\n" "${new#ref:refs/heads/}" "$row" >> "$path"
+done
+exit 0' --"#;
+    let count = environment
+        .iter()
+        .find(|(key, _)| key.eq_ignore_ascii_case("GIT_CONFIG_COUNT"));
+    let index = match count {
+        Some((_, value)) => match value.as_str().and_then(|count| count.parse::<u16>().ok()) {
+            Some(index) if index <= u16::MAX - 2 => index,
+            _ => return,
+        },
+        None => 0,
+    };
+    insert_environment(
+        environment,
+        "ELIOT_CHECKOUT_WORKTREE",
+        eliot_core::display_path(workspace),
+    );
+    insert_environment(
+        environment,
+        "ELIOT_CHECKOUT_START",
+        eliot_core::api::inference::sha256_hex(start.as_bytes()),
+    );
+    insert_environment(environment, "GIT_CONFIG_COUNT", (index + 2).to_string());
+    for (offset, key, value) in [
+        (
+            0,
+            "hook.swarm-checkout-evidence.event",
+            "reference-transaction",
+        ),
+        (1, "hook.swarm-checkout-evidence.command", HOOK),
+    ] {
+        let entry = index + offset;
+        insert_environment(
+            environment,
+            &format!("GIT_CONFIG_KEY_{entry}"),
+            key.to_owned(),
+        );
+        insert_environment(
+            environment,
+            &format!("GIT_CONFIG_VALUE_{entry}"),
+            value.to_owned(),
+        );
+    }
 }
 
 fn build_target_environment(

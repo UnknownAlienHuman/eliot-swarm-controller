@@ -503,12 +503,16 @@ pub fn list_stand_registrations(registry: &Path) -> Result<StandRegistryScan> {
             format!("list stand registry: {error}"),
         )
     })? {
-        let item = item.map_err(|error| {
-            Error::new(
-                ErrorCode::PlatformIo,
-                format!("read stand registry entry: {error}"),
-            )
-        })?;
+        let item = match item {
+            Ok(item) => item,
+            Err(error) => {
+                scan.unusable.push(UnusableStandRegistration {
+                    registry_path: registry.display().to_string(),
+                    detail: format!("stand registry entry cannot be read: {error}"),
+                });
+                continue;
+            }
+        };
         let file_name = item.file_name();
         let Some(name) = file_name.to_str() else {
             scan.unusable.push(UnusableStandRegistration {
@@ -1139,6 +1143,10 @@ fn pinned_stand_root(root: &Path, registration: &StandRegistration) -> Result<Pi
         ..pinned
     };
     Ok(pinned)
+}
+
+pub(crate) fn verify_registered_stand(root: &Path, registration: &StandRegistration) -> Result<()> {
+    pinned_stand_root(root, registration).map(drop)
 }
 
 /// Finish the last disposition of an interrupted removal. The caller holds

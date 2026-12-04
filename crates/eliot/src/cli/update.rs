@@ -578,8 +578,8 @@ async fn run_update(
             .await
             .map_err(Failure::for_read)?;
     }
-    // Deadline Stops are explicit Owner commands and are excluded from boot
-    // recovery. Continue only the exact Stops from this update.
+    // Read back the exact update Resume IDs. The replacement can already have
+    // admitted them at boot, while older daemons still depend on the CLI.
     let (interruptions, resume_failed) = Box::pin(resume_interrupted(
         &data_dir,
         &stopped,

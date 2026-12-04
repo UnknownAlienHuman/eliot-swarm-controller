@@ -2967,15 +2967,26 @@ pub(crate) fn task_native_fact(
             if notification.turn.status == NativeTurnStatus::Failed
                 && let Some(error) = notification.turn.error.as_ref()
             {
-                // `failure_origin` only reports provider when Codex supplied
-                // a recognized structured error taxonomy.  In particular, a
-                // free-form message alone remains harness evidence.
-                if error.failure_origin() == eliot_core::FailureOrigin::Provider {
+                let withheld = error.response_withheld_fact();
+                if let Some(fact) = &withheld {
+                    crate::native::types::attach_response_withheld_fact(&mut data, fact);
+                    data["origin"] = json!("provider");
+                    data["origin_evidence"] =
+                        json!("Codex confirmed a response withheld for provider authentication");
+                } else if error.failure_origin() == eliot_core::FailureOrigin::Provider {
                     data["origin"] = json!("provider");
                     data["origin_evidence"] =
                         json!("CodexErrorInfo reports a structured upstream failure");
                 }
-                if let Some(restriction) = error.task_provider_restriction() {
+                let restriction = withheld
+                    .map(|_| eliot_core::ProviderRestriction {
+                        kind: eliot_core::ProviderRestrictionKind::Auth,
+                        retry_after: None,
+                        code: Some("provider_response_withheld".to_owned()),
+                        http_status: None,
+                    })
+                    .or_else(|| error.task_provider_restriction());
+                if let Some(restriction) = restriction {
                     let value = serde_json::to_value(restriction).map_err(|_| {
                         Error::new(
                             ErrorCode::Internal,
