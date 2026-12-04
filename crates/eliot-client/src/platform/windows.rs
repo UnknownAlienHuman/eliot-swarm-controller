@@ -19,8 +19,8 @@ pub use data_acl::{
 };
 
 use super::data_owner;
-use crate::data_dir::{DATA_DIR_ACL_UNREPAIRABLE_LOCATION, DATA_DIR_OWNER_LOCATION};
 use crate::io_error;
+use crate::platform::{DATA_DIR_ACL_UNREPAIRABLE_LOCATION, DATA_DIR_OWNER_LOCATION};
 use eliot_core::{Error, ProcessState, Result, verbatim_path};
 use std::ffi::{OsStr, OsString, c_void};
 use std::fs;

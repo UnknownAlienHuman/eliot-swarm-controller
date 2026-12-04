@@ -68,6 +68,76 @@ struct MetadataRead<T> {
 }
 
 impl PluginHost {
+    pub(crate) async fn probe_external_task_session(
+        &self,
+        profile: Value,
+        workspace: &str,
+        native: &eliot_core::TaskNativeSession,
+        model: &str,
+    ) -> Result<()> {
+        let environment = Value::Object(build_process_environment(&profile)?);
+        let payload = json!({
+            "profile": profile,
+            "target_environment": environment,
+            "workspace": workspace,
+            "native": native,
+            "model": model,
+        });
+        let (id, mut stop, done) = self.register_metadata_reader()?;
+        let host = self.clone();
+        let (reply, response) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            const METHOD: &str = "task.external_probe";
+            let harness = profile["harness"].as_str().unwrap_or_default();
+            let opened = host
+                .open_discovery_reader(
+                    &AgentKey {
+                        id: "task-external-probe".to_owned(),
+                        generation: 0,
+                    },
+                    harness,
+                    &profile,
+                    &environment,
+                )
+                .await;
+            let completion = match opened.result {
+                Ok(mut reader) => {
+                    let until = Instant::now() + READER_DEADLINE;
+                    let read = async {
+                        let manifest = reader.initialize(harness, until).await?;
+                        require_proxy_capability(&profile, &manifest)?;
+                        let expected = json!({"released": true, "native": payload["native"]});
+                        let value = reader.client.call(METHOD, payload, until).await?;
+                        if value != expected {
+                            return Err(Error::new(
+                                ErrorCode::SourceIntegrity,
+                                "Muse returned an invalid custody response",
+                            ));
+                        }
+                        Ok(())
+                    };
+                    let result = tokio::select! {
+                        result = tokio::time::timeout_at(until, read) => result.unwrap_or_else(|_| Err(Error::new(ErrorCode::Unavailable, "Muse custody probe exceeded its deadline"))),
+                        _ = stop.changed() => Err(Error::new(ErrorCode::Cancelled, "Muse custody probe was cancelled")),
+                    };
+                    let closure = reader
+                        .close_until(&host, None, metadata_reader_close_deadline(&stop))
+                        .await;
+                    MetadataRead {
+                        result: require_reader_cleanup(result, closure.closed, METHOD),
+                        cleanup: cleanup_state(closure.closed),
+                    }
+                }
+                Err(error) => failed_metadata_open(error, opened.cleanup_confirmed, METHOD),
+            };
+            host.finish_metadata_reader(&id, done, completion.cleanup);
+            let _ = reply.send(completion.result);
+        });
+        response
+            .await
+            .map_err(|_| Error::new(ErrorCode::Unavailable, "Muse custody probe stopped"))?
+    }
+
     pub(crate) async fn historical_turn_evidence(
         &self,
         turn: &eliot_store::HistoricalTurn,

@@ -43,8 +43,16 @@ pub(super) fn accept_revision_tx(
 ) -> Result<()> {
     let event_boundary = event_high_water(tx)?;
     // The revision this edit supersedes; absent on first accept, in which
-    // case every trigger below is new.
-    let prior = super::definitions::triggers_at_revision(tx, rev.saturating_sub(1))?;
+    // case every trigger below is new. When the superseded revision itself
+    // cannot decode, the Owner's expected-revision replacement must still
+    // land (the decode error recommends exactly this repair): no ambiguous
+    // old trigger counts as unchanged, so every trigger below takes the
+    // new/changed path. Real store failures still propagate.
+    let prior = match super::definitions::triggers_at_revision(tx, rev.saturating_sub(1)) {
+        Ok(prior) => prior,
+        Err(error) if super::definitions::is_definition_decode_failure(&error) => None,
+        Err(error) => return Err(error),
+    };
     let previous: std::collections::HashMap<&str, &TriggerDefinition> = prior
         .as_ref()
         .map(|accepted| {

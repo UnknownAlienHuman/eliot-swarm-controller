@@ -156,6 +156,8 @@ The Store freezes the aggregate report with reviewer admission. The admission ev
 
 При подтверждённом отказе провайдера controller сверяет неизвестный исход по исходному op_id и подтверждает custody прежнего Attempt. Затем он выбирает следующий квалифицированный маршрут по [routing.md](routing.md). При отсутствии доступного маршрута Task ждёт в held(provider) со своей причиной, следующим шагом и одним Owner Envelope. Неизменные F/K и повторное ложное «готово» остаются входами детектора и разбора.
 
+A local refusal before sending a retained executor Start parks its existing session. The Task waits in `held(blocked:route_missing)` when the frozen route is absent, or `held(blocked:route_qualification)` when the route needs a current qualification. Task detail names the route and the Owner action. Accepted route edits and qualification receipts wake the controller. Once the same route is compatible and qualified, the controller rechecks admission and journals a fresh Start on the same Attempt. A provider Hold already applicable to that route takes effect through its own recovery path.
+
 ### Изменения общих правил
 
 Задача может предложить патч к инструкциям, skill или маршрутизации, когда найден конкретный повторяемый отказ. Такой патч — обычная задача со своим ревью; действующий исполнитель не меняет собственные полномочия, критерии и проверки, чтобы получить done. Постоянного агента, который переписывает общий harness после каждого отказа, нет.

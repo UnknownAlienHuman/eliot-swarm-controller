@@ -177,6 +177,9 @@ Stall detection uses native-event and verified process-family CPU/IO progress un
 | `blocked` | агент: swarm blocked \<тип> | running |
 | `dep_cancelled` | task controller: зависимость cancelled | ready, held |
 | `provider_hold` | supervisor: подтверждён применимый Hold route/Account | claimed, running |
+| `route_wait` | task controller: local refusal of an unsent retained Start | running |
+| `route_qualified` | task controller: the retained route is current and admission permits Start | held |
+| `route_provider_wait` | task controller: an existing provider Hold applies after the route becomes current | held |
 | `runtime_died` | supervisor: runtime текущего executor Attempt умер, процессы вышли | claimed, running, checking |
 | `resume_failed` | supervisor: Runtime того же executor Attempt не смог возобновиться | running |
 | `aux_died` | supervisor: старт или Runtime текущего reviewer/analyst/manager завершился ошибкой; также reviewer не ответил к review_ttl, manager не дал допустимого плана до deadline | review, held |
@@ -331,6 +334,7 @@ Stall detection uses native-event and verified process-family CPU/IO progress un
 | held | `dep_cancelled` | — | = | — | записать изменившийся dependency fact; сохранить нынешний hold/prev; после его снятия общий допуск снова проверит depends; owner stop/provider не затираются |
 | claimed | `provider_hold` | действующий Hold текущего route/Account: структурный сигнал либо предохранитель маршрута | held(provider) | — | prev = ready; Attempt → stopping; n использован; launch\_failures не растёт; controller проверяет разрешённые fallback после settlement custody |
 | running | `provider_hold` | The current route has an active Hold <!-- reducer: active_route_hold --> | held(provider) | — | Persist the scoped stop before dispatch. Park the same Attempt when custody is confirmed and evaluate allowed fallback. Open the provider wait Envelope when no eligible route remains. |
+| running | `route_wait` | Retained start refused locally before dispatch <!-- reducer: retained_start_refused_before_dispatch --> | held | — | Keep the parked session. Name the missing route or stale qualification and its Owner action. |
 | claimed | `runtime_died` | launch\_failures < 3 после этого | ready | — | launch\_failures += 1; Attempt → lost; n использован |
 | claimed | `runtime_died` | launch\_failures >= 3 после этого | held(infra) | — | launch\_failures += 1; prev = ready; Attempt → lost; Stop launch\_failed; уведомить владельца |
 | running | `runtime_died` | restarts\_10min < 3 после этого | = | — | Stop harness\_died с кодом выхода; resume той же сессии тем же Attempt (lost → starting → running), новый Runtime |
@@ -371,6 +375,8 @@ Stall detection uses native-event and verified process-family CPU/IO progress un
 | held | `unblocked` | held\_reason = blocked:\<тип>; тип != owner\_stop и secret\_scan | prev | — | ответ владельца доставляется агенту; до resume проверяет применимые Holds |
 | held | `dep_resolved` | held\_reason = dependency | ready | — | depends исправлены; если была правка — rev+1 |
 | held | `hold_lifted` | Provider wait with a resumable, spent Attempt <!-- reducer: provider_parked_attempt --> | running | — | Recheck all applicable Holds and resume the same Attempt on the frozen route. |
+| held | `route_qualified` | The frozen route has a current qualification <!-- reducer: retained_route_current --> | running | — | Recheck admission and resume the same parked Attempt. |
+| held | `route_provider_wait` | The route is qualified and an existing provider Hold applies <!-- reducer: retained_route_current_and_provider_held --> | held(provider) | — | Attach its recorded provider Hold to the Task. |
 | held | `infra_fixed` | Infrastructure hold; fresh claim is required <!-- reducer: infra_ready --> | ready | — | Reset launch and auxiliary failures. Admit a fresh claim after custody settles and all current admission checks pass. |
 | held | `infra_fixed` | Infrastructure hold on a current check subject <!-- reducer: infra_checking --> | checking | — | Reset launch and auxiliary failures. Retain exact passing receipts and create fresh CheckRuns for the remaining checks on the same frozen result. |
 | held | `infra_fixed` | Infrastructure hold on review <!-- reducer: infra_review --> | review | — | Reset launch and auxiliary failures. Admit a new reviewer for the retained ReviewSubject. |
@@ -524,6 +530,8 @@ Attempt создаётся в состоянии starting; единственн�
 | stopping, lost | `park_confirmed` | Scoped custody has closed for the paused spent executor <!-- reducer: owner_pause_and_spent --> | parked | — | Retain the session for an eligible continuation at the current revision. |
 | parked | `provider_continue` | The same spent Attempt is authorized to continue <!-- reducer: same_spent_attempt --> | starting | — | Write the scoped start before dispatch. A trial also reserves its specific Hold before dispatch. |
 | starting | `provider_probe_refused` | The original probe is proven never dispatched <!-- reducer: probe_effect_absent --> | parked | — | Keep the session and schedule the next trial with backoff. |
+| starting | `route_wait` | Retained start refused locally before dispatch <!-- reducer: retained_start_refused_before_dispatch --> | parked | — | Preserve the native session and record absence of the refused launch. |
+| parked | `route_qualified` | The frozen route has a current qualification <!-- reducer: retained_route_current --> | starting | — | Journal a fresh Start on the same Attempt. |
 | parked | `cancel` | The parked Attempt has closed local custody <!-- reducer: parked_custody_is_closed --> | stopped | — | Archive after the committed cancellation using the retained stop proof. |
 | parked | `infra_fixed` | Infrastructure recovery needs a fresh claim after proven park <!-- reducer: parked_fresh_claim --> | stopped | — | Keep the closed Attempt and its Workspace evidence for handoff. |
 | parked | `owner_resume` | Resume needs a fresh claim after proven park <!-- reducer: parked_fresh_claim --> | stopped | — | Keep the closed Attempt and its Workspace evidence for handoff. |

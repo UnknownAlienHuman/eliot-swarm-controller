@@ -491,6 +491,22 @@ fn settle_task_provider_probe_tx(
     })
 }
 
+pub(super) fn release_unsent_task_probe_tx(
+    tx: &Transaction<'_>,
+    hold: &str,
+    scope: &core::CommandScope,
+    now: i64,
+) -> Result<()> {
+    tx.execute(
+        "UPDATE provider_holds SET task_probe_op=NULL,probe_outcome_unknown=0,
+                next_probe_at=CASE WHEN retry_after IS NULL THEN ?3 END,updated_at=?3
+         WHERE scope=?1 AND task_probe_op=?2",
+        params![hold, scope.op_id, now],
+    )
+    .map_err(sql_error!())?;
+    Ok(())
+}
+
 pub(super) fn settle_absent_task_probe_tx(
     tx: &Transaction<'_>,
     hold: &str,
