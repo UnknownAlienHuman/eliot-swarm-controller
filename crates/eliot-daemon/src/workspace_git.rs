@@ -153,6 +153,13 @@ struct Subject {
     head: String,
 }
 
+#[cfg(windows)]
+pub(crate) struct ScratchReclaimScan {
+    subject: Subject,
+    index: BTreeSet<String>,
+    pub(crate) directories: Vec<PathBuf>,
+}
+
 impl WorkspaceGit {
     pub(crate) fn new() -> Result<Self> {
         Ok(Self {
@@ -1224,6 +1231,113 @@ impl WorkspaceGit {
         self.confirm_subject(preparation, &subject, deadline)
             .await?;
         Ok((subject.head, candidates.into_iter().collect()))
+    }
+
+    /// Admit only frozen scratch directories outside the tracked Git paths.
+    #[cfg(windows)]
+    pub(crate) async fn scratch_reclaim_scan(
+        &self,
+        preparation: &WorkspacePreparation,
+        scratch: &[String],
+        deadline: Instant,
+    ) -> Result<ScratchReclaimScan> {
+        let subject = self.subject(preparation, deadline).await?;
+        let root = &subject.target.root;
+        let mut directories = BTreeSet::new();
+        for name in scratch {
+            let path = root.join(scratch_relative(name)?);
+            match fs::symlink_metadata(&path) {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(_) => {
+                    return Err(problem(
+                        ErrorCode::Unavailable,
+                        "scratch directory cannot be inspected",
+                    ));
+                }
+                Ok(_) => {}
+            }
+            let path = canonical_root(&path_text(&path)?)?;
+            let relative = path.strip_prefix(root).map_err(|_| {
+                problem(
+                    ErrorCode::NotAllowed,
+                    "scratch directory escapes the managed worktree",
+                )
+            })?;
+            if relative.as_os_str().is_empty()
+                || relative.components().any(|part| {
+                    crate::platform::script_file::protected_cleanup_name(
+                        &part.as_os_str().to_string_lossy(),
+                    )
+                })
+            {
+                return Err(problem(
+                    ErrorCode::NotAllowed,
+                    "scratch directory overlaps a protected path",
+                ));
+            }
+            directories.insert(path);
+        }
+        let index = self.git.cached_index_paths(root, deadline).await?;
+        let head = self.git.head_tree_paths(root, deadline).await?;
+        for tracked in index.union(&head) {
+            if Instant::now() >= deadline {
+                return Err(problem(
+                    ErrorCode::Unavailable,
+                    "scratch preflight deadline elapsed",
+                ));
+            }
+            let path = root.join(scratch_relative(tracked)?);
+            let key = workspace_path_key(&path_text(&path)?).into_owned();
+            // Resolve Windows aliases when the tracked path exists.
+            let resolved = fs::canonicalize(&path)
+                .ok()
+                .and_then(|path| path_text(&path).ok())
+                .map(|path| workspace_path_key(&path).into_owned());
+            directories.retain(|directory| {
+                let directory = directory.to_string_lossy();
+                let directory = workspace_path_key(&directory);
+                let directory = Path::new(directory.as_ref());
+                [Some(key.as_str()), resolved.as_deref()]
+                    .into_iter()
+                    .flatten()
+                    .all(|tracked| {
+                        let tracked = Path::new(tracked);
+                        !tracked.starts_with(directory) && !directory.starts_with(tracked)
+                    })
+            });
+        }
+        let mut selected: Vec<PathBuf> = Vec::new();
+        for directory in directories {
+            if !selected
+                .iter()
+                .any(|ancestor| directory.starts_with(ancestor))
+            {
+                selected.push(directory);
+            }
+        }
+        Ok(ScratchReclaimScan {
+            subject,
+            index,
+            directories: selected,
+        })
+    }
+
+    #[cfg(windows)]
+    pub(crate) async fn confirm_scratch_reclaim(
+        &self,
+        preparation: &WorkspacePreparation,
+        scan: &ScratchReclaimScan,
+        deadline: Instant,
+    ) -> Result<()> {
+        let root = &scan.subject.target.root;
+        if self.git.cached_index_paths(root, deadline).await? != scan.index {
+            return Err(problem(
+                ErrorCode::IdentityChanged,
+                "Git index changed before scratch reclaim",
+            ));
+        }
+        self.confirm_subject(preparation, &scan.subject, deadline)
+            .await
     }
 
     async fn scratch_listing(

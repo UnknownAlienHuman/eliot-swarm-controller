@@ -1,4 +1,3 @@
-mod agent_retirement;
 mod attention;
 mod attribution;
 mod auth;
@@ -5780,12 +5779,6 @@ impl Router {
         request
             .validate_response(&response)
             .map_err(|_| Error::new(ErrorCode::Internal, "agent.result response is invalid"))?;
-        if let Some(turn) = response.turns.first()
-            && turn.state == eliot_core::TurnState::Completed
-        {
-            self.note_child_result_read(principal, id, turn.generation, &turn.turn_id)
-                .await;
-        }
         RpcReply::encode(response).map_err(|_| {
             Error::new(
                 ErrorCode::Internal,

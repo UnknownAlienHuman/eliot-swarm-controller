@@ -19,6 +19,7 @@
 | Project, ProjectPolicy, ProcessProfile, SecretRef | владелец через config API; Store хранит принятую ревизию, секрет хранится отдельно | [config](implementation/config.md), [security](implementation/security.md) |
 | Account и Route | владелец через routes API; supervisor пишет только Hold, claim читает ёмкость | [routing](implementation/routing.md), [config](implementation/config.md) |
 | Trigger definition / checkpoint | config API принимает определение; scheduler пишет только cursor/pending/disabled через свой Store API | [config](implementation/config.md), [operations](implementation/operations.md) |
+| External mutation receipt age fence | Store retention advances the expiry horizon with receipt deletion. Admission checks it for missing IDs and reads back retained bindings by their original identity. | [store](implementation/store.md), [operations](implementation/operations.md) |
 | Занятость Account / очередь Project | проекции TaskAttempt/Runtime и Task/IntegrationStep; обычный чат учитывается по Agent key; отдельного изменяемого счётчика нет | [core](implementation/core.md), [routing](implementation/routing.md) |
 | Уведомление owner / срабатывание Trigger | обычные Envelope/Delivery и admission receipt; новых Notice/TriggerRun нет | [notify](implementation/plugins/notify.md), [config](implementation/config.md) |
 | Определение Task/workflow/routes/triggers и его ревизия | API → Store; Git-экспортёр после COMMIT из export_pending | [store](implementation/store.md), [config](implementation/config.md) |

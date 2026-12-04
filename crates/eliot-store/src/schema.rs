@@ -1,7 +1,7 @@
 use super::*;
 use eliot_core::ErrorCode;
 
-pub(super) const CURRENT_SCHEMA_VERSION: i64 = EXTENSION_CONFIG_VERSION;
+pub(super) const CURRENT_SCHEMA_VERSION: i64 = EXTERNAL_CALL_ID_RETENTION_VERSION;
 const HARNESS_CHECK_SCHEMA_VERSION: i64 = 112;
 const WORK_TRUTH_VERSION: i64 = 113;
 const WORK_TRUTH_INTENT_VERSION: i64 = 114;
@@ -76,6 +76,7 @@ const TRIGGERS_VERSION: i64 = 183;
 const TASK_STOP_WIP_VERSION: i64 = 184;
 const REMOVE_RUNTIME_TIMERS_VERSION: i64 = 185;
 const EXTENSION_CONFIG_VERSION: i64 = 186;
+const EXTERNAL_CALL_ID_RETENTION_VERSION: i64 = 187;
 
 fn has_restart_continuation_brief_column(connection: &Connection) -> Result<bool> {
     connection
@@ -3757,7 +3758,16 @@ impl Store {
                 Some(REMOVE_RUNTIME_TIMERS_VERSION),
             )?;
         }
-        if current < EXTENSION_CONFIG_VERSION {
+        // The retention branch recorded 187 before it included extension config.
+        let has_extension_config: bool = self
+            .connection
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE version = ?1)",
+                [EXTENSION_CONFIG_VERSION],
+                |row| row.get(0),
+            )
+            .map_err(sql_error!())?;
+        if !has_extension_config {
             self.migrate_sql(
                 "CREATE TABLE accepted_definitions_v186 (
                      kind TEXT NOT NULL CHECK (kind IN ('routes', 'workflow', 'triggers', 'config')),
@@ -3769,6 +3779,22 @@ impl Store {
                  DROP TABLE accepted_definitions;
                  ALTER TABLE accepted_definitions_v186 RENAME TO accepted_definitions;",
                 Some(EXTENSION_CONFIG_VERSION),
+            )?;
+        }
+        if current < EXTERNAL_CALL_ID_RETENTION_VERSION {
+            let has_legacy_history = i64::from(current > 0);
+            self.migrate_sql(
+                &format!(
+                    "CREATE TABLE external_call_id_policy (
+                     singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+                     expired_through_ms INTEGER NOT NULL
+                 );
+                 INSERT INTO external_call_id_policy(singleton, expired_through_ms)
+                 VALUES (1, CASE WHEN {has_legacy_history} = 1
+                            THEN CAST(unixepoch('subsec') * 1000 AS INTEGER) - {RETRY_WINDOW_MS}
+                            ELSE 0 END);"
+                ),
+                Some(EXTERNAL_CALL_ID_RETENTION_VERSION),
             )?;
         }
         Ok(())

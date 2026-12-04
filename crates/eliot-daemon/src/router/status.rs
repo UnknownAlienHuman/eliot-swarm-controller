@@ -637,21 +637,16 @@ fn retention_view_of(
         }
     };
     let known = config_error.is_none();
-    let events_seconds = retention.events_retention_seconds();
+    let events_seconds = known.then(|| retention.events_retention_seconds());
+    let events_days = retention.events_days.or_else(|| {
+        (known && retention.events_seconds.is_none())
+            .then_some(crate::config::DEFAULT_EVENT_RETENTION_DAYS)
+    });
     let maintenance_interval_seconds =
         known.then(|| retention.maintenance_interval_seconds() as i64);
     let compact_on_start = known.then_some(retention.compact_on_start);
-    let unbounded = known && retention.is_unbounded();
-    let size_advisory = if unbounded
-        && db_bytes.saturating_add(wal_bytes)
-            > crate::config::RETENTION_UNBOUNDED_SIZE_ADVISORY_BYTES
-    {
-        Some("retention is unbounded and the store exceeds 100 MiB; set daemon.retention windows (see configuration.md)".to_owned())
-    } else {
-        None
-    };
     RetentionView {
-        events_days: retention.events_days,
+        events_days,
         commands_days: retention.commands_days,
         mail_days: retention.mail_days,
         events_seconds,
@@ -664,8 +659,8 @@ fn retention_view_of(
         pruned_through,
         db_bytes,
         wal_bytes,
-        unbounded,
-        size_advisory,
+        unbounded: false,
+        size_advisory: None,
         config_error,
     }
 }

@@ -1,8 +1,10 @@
 //! Logical disk usage measured in resumable, paced filesystem walks.
 
 use super::Router;
+use crate::common::now_ms;
 use crate::platform::{is_reparse_point, script_file::Directory};
-use eliot_core::api::{AutomaticCleanupView, DiskUsageDirectory, DiskUsageView};
+use eliot_core::api::{AutomaticCleanupView, DiskUsageDirectory, DiskUsageView, OwnerWait};
+use eliot_core::{Error, ErrorCode, Result as EliotResult, SecretPolicy};
 use eliot_plugin::{FileIdentity, sync::LockExt};
 use futures_util::FutureExt;
 use std::{
@@ -11,7 +13,10 @@ use std::{
     io::ErrorKind,
     panic::AssertUnwindSafe,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, OnceLock},
+    sync::{
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicI64, Ordering},
+    },
     time::{Duration, Instant},
 };
 use tokio::sync::watch;
@@ -27,6 +32,81 @@ const MAX_SCAN_DEPTH: usize = 128;
 const CLEANUP_PREVIEW_ENTRIES: usize = 500_000;
 
 static CACHE: OnceLock<Mutex<HashMap<PathBuf, Arc<CacheEntry>>>> = OnceLock::new();
+static LAST_DISK_WARNING_MS: AtomicI64 = AtomicI64::new(0);
+const DISK_WARNING_INTERVAL_MS: i64 = 60 * 60 * 1_000;
+
+struct ReserveSample {
+    volume: u64,
+    available: u64,
+    total: u64,
+    location: &'static str,
+}
+
+fn sample_reserve(location: &'static str, path: &Path) -> EliotResult<ReserveSample> {
+    // A managed worktree may be planned before its leaf exists. Check the
+    // filesystem that will receive it using its closest existing directory.
+    for directory in path.ancestors() {
+        let metadata = match fs::metadata(directory) {
+            Ok(metadata) if metadata.is_dir() => metadata,
+            Ok(_) => break,
+            Err(error) if error.kind() == ErrorKind::NotFound => continue,
+            Err(error) => {
+                return Err(Error::new(
+                    ErrorCode::PlatformIo,
+                    format!("Inspect the {location} volume for disk reserve: {error}"),
+                ));
+            }
+        };
+        #[cfg(unix)]
+        let volume = std::os::unix::fs::MetadataExt::dev(&metadata);
+        #[cfg(windows)]
+        let volume = crate::platform::windows::disk_volume_serial(directory).map_err(|error| {
+            Error::new(
+                ErrorCode::PlatformIo,
+                format!("Inspect the {location} volume identity for disk reserve: {error}"),
+            )
+        })?;
+        #[cfg(not(any(unix, windows)))]
+        let volume = 0;
+        let _ = metadata;
+        let (available, total) = crate::platform::disk_space(directory)?;
+        return Ok(ReserveSample {
+            volume,
+            available,
+            total,
+            location,
+        });
+    }
+    Err(Error::new(
+        ErrorCode::PlatformIo,
+        format!("The {location} volume has no accessible directory"),
+    ))
+}
+
+fn warn_low_disk_space(policy: &SecretPolicy, sample: &ReserveSample) {
+    if sample.total == 0 || u128::from(sample.available) * 100 >= u128::from(sample.total) * 5 {
+        return;
+    }
+    let now = now_ms();
+    let previous = LAST_DISK_WARNING_MS.load(Ordering::Relaxed);
+    if now.saturating_sub(previous) < DISK_WARNING_INTERVAL_MS
+        || LAST_DISK_WARNING_MS
+            .compare_exchange(previous, now, Ordering::Relaxed, Ordering::Relaxed)
+            .is_err()
+    {
+        return;
+    }
+    crate::logging::record(
+        policy,
+        "daemon.disk_space_below_five_percent",
+        &[
+            ("location", sample.location),
+            ("available_bytes", &sample.available.to_string()),
+            ("total_bytes", &sample.total.to_string()),
+        ],
+        None,
+    );
+}
 
 struct CacheEntry {
     state: Mutex<CacheState>,
@@ -80,6 +160,73 @@ impl Snapshot {
 }
 
 impl Router {
+    /// Gate a new effect before it can spend workspace or Store capacity.
+    pub(super) async fn disk_reserve_blocker(
+        &self,
+        workspace: Option<&Path>,
+    ) -> EliotResult<Option<String>> {
+        let data_root = self.inner.data_root.clone();
+        let workspace = workspace.map(Path::to_path_buf);
+        let samples = tokio::task::spawn_blocking(move || {
+            let store = sample_reserve("Store", &data_root)?;
+            let workspace = workspace
+                .as_deref()
+                .map(|path| sample_reserve("workspace", path))
+                .transpose()?;
+            Ok::<_, Error>((store, workspace))
+        })
+        .await
+        .map_err(|_| Error::new(ErrorCode::Unavailable, "Disk reserve probe did not finish"))??;
+
+        let mut store = self.inner.store.lock().await;
+        let reserve = store
+            .workflow_definition()?
+            .definition
+            .map(|workflow| workflow.limits)
+            .unwrap_or_default()
+            .disk_reserve_mb
+            .saturating_mul(1024 * 1024);
+        let policy = self.secret_policy_snapshot();
+        let (mut store_sample, mut workspace_sample) = samples;
+        if let Some(sample) = &workspace_sample
+            && sample.volume == store_sample.volume
+        {
+            store_sample.available = store_sample.available.min(sample.available);
+            workspace_sample = None;
+        }
+        let mut blocker = None;
+        for sample in std::iter::once(store_sample).chain(workspace_sample) {
+            warn_low_disk_space(&policy, &sample);
+            let wait = (sample.available < reserve).then(|| OwnerWait {
+                reason: format!(
+                    "The configured disk reserve requires {reserve} free bytes on volume {:x}",
+                    sample.volume
+                ),
+                next_step: "Swarm will recheck disk space before starting queued work.".into(),
+                next_at_ms: None,
+                owner_action: Some(format!(
+                    "Free space on the {} volume or revise the accepted workflow disk reserve.",
+                    sample.location
+                )),
+            });
+            if let Some(wait) = &wait {
+                blocker.get_or_insert_with(|| {
+                    format!("{} used by the {}.", wait.reason, sample.location)
+                });
+            }
+            if let Err(error) = store.sync_disk_reserve_wait(sample.volume, wait.as_ref(), now_ms())
+            {
+                crate::logging::record(
+                    &policy,
+                    "daemon.disk_reserve_wait_failed",
+                    &[],
+                    Some(&error),
+                );
+            }
+        }
+        Ok(blocker)
+    }
+
     pub(super) async fn disk_usage_view(
         &self,
         cleanup: &AutomaticCleanupView,

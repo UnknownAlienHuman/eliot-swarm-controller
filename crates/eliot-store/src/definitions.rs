@@ -83,7 +83,7 @@ impl Store {
             }
             return Ok(None);
         }
-        validate_id_age(&request.id, now)?;
+        validate_external_call_id(&tx, &request.id, now)?;
         let digest = qualification_request_digest(request, task_id)?;
         insert_write_tx(
             &tx,
@@ -384,7 +384,7 @@ impl Store {
             }
             return parse_definition(&revision);
         }
-        validate_id_age(id, now)?;
+        validate_external_call_id(&tx, id, now)?;
         let current = revision(&tx, kind)?;
         if expected_rev != current {
             return Err(Error::new(

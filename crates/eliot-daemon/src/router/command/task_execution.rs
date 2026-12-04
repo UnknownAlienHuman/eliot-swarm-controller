@@ -18,7 +18,7 @@ use eliot_store::{
 };
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::time::Duration;
+use std::{path::Path, time::Duration};
 use tokio::sync::{broadcast, watch};
 use tokio::task::JoinSet;
 use tokio::time::{Instant, sleep_until};
@@ -361,6 +361,8 @@ impl Router {
         let Some(candidate) = candidate else {
             return Ok(());
         };
+        self.ensure_disk_reserve_for_new_claim(&candidate.project_id)
+            .await?;
         let choices = self
             .qualified_independent_task_routes(
                 &candidate.project_id,
@@ -401,6 +403,8 @@ impl Router {
         let Some(admission) = admission else {
             return Ok(());
         };
+        self.ensure_disk_reserve_for_new_claim(&admission.route.project_id)
+            .await?;
         let scope = CommandScope {
             op_id: operation_id(),
             ..admission.scan_scope
@@ -458,6 +462,8 @@ impl Router {
         let Some(admission) = admission else {
             return Ok(());
         };
+        self.ensure_disk_reserve_for_new_claim(&admission.project_id)
+            .await?;
         let choices = self
             .task_independent_route_choices(
                 &admission.project_id,
@@ -502,6 +508,14 @@ impl Router {
 
     async fn dispatch_task_detector_steer(&self, steer: &TaskDetectorSteer) -> Result<()> {
         let (outcome, turn_id) = if steer.state == TaskDispatchState::Planned {
+            let (_, definition) = self
+                .inner
+                .store
+                .lock()
+                .await
+                .task_definition(&steer.scope.task)?;
+            self.ensure_disk_reserve_for_new_claim(&definition.project_id)
+                .await?;
             let input = {
                 let mut store = self.inner.store.lock().await;
                 let text = self.inner.plugin_host.prepare_task_input_context(
@@ -1016,6 +1030,14 @@ impl Router {
                 Err(error) if transient_admission_change(&error) => return Ok(()),
                 Err(error) => return self.refuse_task_start(&scope, true, None, &error).await,
             };
+        let planned = intent.dispatch_state == TaskDispatchState::Planned;
+        if planned
+            && let Some(detail) = self
+                .disk_reserve_blocker(Some(Path::new(&project.checkout)))
+                .await?
+        {
+            return self.defer_task_disk_reserve(&scope, detail).await;
+        }
         let workspace = match self
             .inner
             .workspaces
@@ -1068,6 +1090,10 @@ impl Router {
             Ok(request) => request,
             Err(error) => return self.refuse_task_start(&scope, true, None, &error).await,
         };
+        if planned && let Some(detail) = self.disk_reserve_blocker(Some(&request.workspace)).await?
+        {
+            return self.defer_task_disk_reserve(&scope, detail).await;
+        }
         let sending = {
             let mut store = self.inner.store.lock().await;
             store.ensure_task_control_durable()?;
@@ -1441,6 +1467,20 @@ impl Router {
     }
 
     async fn send_task_revision_initial_turn(&self, scope: &CommandScope) -> Result<()> {
+        let workspace = {
+            let store = self.inner.store.lock().await;
+            store
+                .task_runtime_intent(scope)?
+                .and_then(|intent| intent.workspace)
+                .and_then(|workspace| workspace.preparation)
+                .map(|input| input.worktree_path)
+        };
+        if let Some(detail) = self
+            .disk_reserve_blocker(workspace.as_deref().map(Path::new))
+            .await?
+        {
+            return self.defer_task_disk_reserve(scope, detail).await;
+        }
         let turn_op_id = format!("task-turn-{}", scope.op_id);
         let input = {
             let mut store = self.inner.store.lock().await;
@@ -1486,6 +1526,16 @@ impl Router {
         )?;
         self.publish_locked(&change.events);
         Ok(())
+    }
+
+    async fn defer_task_disk_reserve(&self, scope: &CommandScope, detail: String) -> Result<()> {
+        self.defer_task_intent(
+            scope,
+            TaskIntentWork::Dispatch,
+            "task.dispatch_disk_reserve",
+            &Error::new(ErrorCode::InsufficientDiskSpace, detail),
+        )
+        .await
     }
 
     async fn defer_task_intent(
@@ -1783,7 +1833,7 @@ impl Router {
         let Some(task) = self.inner.store.lock().await.ready_direct_task(task_id)? else {
             return Ok(());
         };
-        let input = self.task_claim_input(&task).await;
+        let input = self.task_claim_input(&task).await?;
         let mut store = self.inner.store.lock().await;
         store.ensure_task_control_durable()?;
         match store.claim_task(&input, now_ms()) {
@@ -1804,7 +1854,7 @@ impl Router {
         else {
             return Ok(());
         };
-        let input = self.task_claim_input(&task).await;
+        let input = self.task_claim_input(&task).await?;
         let events = self
             .inner
             .store
@@ -1873,7 +1923,7 @@ impl Router {
         request: &TaskManagerStartRequest,
         task: &TaskClaimCandidate,
     ) -> Result<TaskManagerStartResponse> {
-        let input = self.task_claim_input(task).await;
+        let input = self.task_claim_input(task).await?;
         let mut store = self.inner.store.lock().await;
         store.ensure_task_control_durable()?;
         let change = store.admit_task_manager(principal, request, &input, now_ms())?;
@@ -1881,7 +1931,7 @@ impl Router {
         Ok(change.value)
     }
 
-    async fn task_claim_input(&self, task: &TaskClaimCandidate) -> TaskClaimInput {
+    async fn task_claim_input(&self, task: &TaskClaimCandidate) -> Result<TaskClaimInput> {
         let mut input = TaskClaimInput {
             task_id: task.task_id.clone(),
             expected_rev: task.rev,
@@ -1891,6 +1941,15 @@ impl Router {
             qualification_binding: None,
             external_blockers: Vec::new(),
         };
+        if let Some(detail) = self.project_disk_reserve_blocker(&task.project_id).await? {
+            input.external_blockers.push(ClaimBlocker {
+                reason: ClaimBlockerReason::QueuePressure,
+                blocking_ids: Vec::new(),
+                retry_at_ms: Some(now_ms().saturating_add(30_000)),
+                detail: Some(detail),
+            });
+            return Ok(input);
+        }
         match self
             .select_task_route(&task.task_id, &task.project_id)
             .await
@@ -1924,7 +1983,22 @@ impl Router {
                 .external_blockers
                 .push(self.task_claim_route_error(task.project_id.clone(), &error)),
         }
-        input
+        Ok(input)
+    }
+
+    async fn ensure_disk_reserve_for_new_claim(&self, project_id: &str) -> Result<()> {
+        match self.project_disk_reserve_blocker(project_id).await? {
+            Some(detail) => Err(Error::new(ErrorCode::InsufficientDiskSpace, detail)),
+            None => Ok(()),
+        }
+    }
+
+    async fn project_disk_reserve_blocker(&self, project_id: &str) -> Result<Option<String>> {
+        let project = crate::config::load_project_registration_config(&self.inner.data_root)?
+            .into_iter()
+            .find(|project| project.id == project_id);
+        self.disk_reserve_blocker(project.as_ref().map(|project| Path::new(&project.path)))
+            .await
     }
 
     fn task_claim_route_error(&self, id: String, error: &Error) -> ClaimBlocker {

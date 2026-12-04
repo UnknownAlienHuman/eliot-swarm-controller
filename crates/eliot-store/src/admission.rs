@@ -609,7 +609,7 @@ fn submit_head_tx(
     // the evidence's age, not a replay signal. Retained bindings still replay
     // before this check; see `commit_attention_event_applied`.
     if !derived_rule && request.verb != "attention.emit" {
-        validate_id_age(&request.id, now)?;
+        validate_external_call_id(tx, &request.id, now)?;
     }
     Ok((payload_digest, None))
 }
