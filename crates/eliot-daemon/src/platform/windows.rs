@@ -24,10 +24,12 @@ use eliot_core::ErrorCode;
 use eliot_core::{
     Error, ProcessIdentity, ProcessRecord, ProcessSample, ProcessSnapshot, ProcessState, Result,
 };
+use eliot_plugin::process_activity::{ProcessActivitySnapshot, ProcessFamilyState};
 use eliot_plugin::sync::LockExt;
 use std::ffi::{OsStr, c_void};
 use std::fs;
 use std::os::windows::ffi::OsStrExt;
+use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::{Component, Path, PathBuf};
 use std::ptr::{null, null_mut};
@@ -51,7 +53,7 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_BACKUP_SEMANTICS,
     FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, FILE_SHARE_DELETE, FILE_SHARE_READ,
     FILE_SHARE_WRITE, GetDiskFreeSpaceExW, GetFileInformationByHandle, MOVEFILE_REPLACE_EXISTING,
-    MOVEFILE_WRITE_THROUGH, MoveFileExW, OPEN_EXISTING, READ_CONTROL, WRITE_DAC,
+    MOVEFILE_WRITE_THROUGH, MoveFileExW, READ_CONTROL, WRITE_DAC,
 };
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
@@ -59,8 +61,9 @@ use windows_sys::Win32::System::Diagnostics::ToolHelp::{
 use windows_sys::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, IsProcessInJob, JOB_OBJECT_LIMIT_ACTIVE_PROCESS,
     JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
-    JOBOBJECT_BASIC_PROCESS_ID_LIST, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-    JobObjectBasicAccountingInformation, JobObjectBasicProcessIdList,
+    JOBOBJECT_BASIC_AND_IO_ACCOUNTING_INFORMATION, JOBOBJECT_BASIC_PROCESS_ID_LIST,
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectBasicAccountingInformation,
+    JobObjectBasicAndIoAccountingInformation, JobObjectBasicProcessIdList,
     JobObjectExtendedLimitInformation, OpenJobObjectW, QueryInformationJobObject,
     SetInformationJobObject, TerminateJobObject,
 };
@@ -676,6 +679,7 @@ impl Job {
             family_empty_confirmed: Arc::clone(&self.family_empty_confirmed),
             root: sample.record.identity,
             root_exit: None,
+            activity: ProcessActivitySnapshot::UNKNOWN,
         })
     }
 
@@ -701,10 +705,6 @@ impl Job {
 
     pub(crate) fn new_leaf() -> Result<Self> {
         Self::new_with_leaf_limit(true, None)
-    }
-
-    pub(crate) fn new_named_leaf(name: &str) -> Result<Self> {
-        Self::new_with_leaf_limit(true, Some(name))
     }
 
     fn new_with_leaf_limit(leaf: bool, name: Option<&str>) -> Result<Self> {
@@ -834,7 +834,7 @@ impl Drop for Job {
 /// nothing to terminate. Returns false only when the name is absent; a live
 /// Job must be observed empty within the bounded wait or the outcome is unknown.
 pub(crate) fn terminate_named_generation_job(name: &str) -> Result<bool> {
-    terminate_named_job(name, None)
+    terminate_named_job(name)
 }
 
 /// Terminate one recorded TaskAttempt Job only when its exact plugin root is
@@ -937,14 +937,7 @@ pub(crate) fn terminate_named_task_job(
     Ok(true)
 }
 
-pub(crate) fn terminate_named_restore_job(
-    name: &str,
-    expected: &eliot_core::ProcessIdentity,
-) -> Result<bool> {
-    terminate_named_job(name, Some(expected))
-}
-
-fn terminate_named_job(name: &str, expected: Option<&eliot_core::ProcessIdentity>) -> Result<bool> {
+fn terminate_named_job(name: &str) -> Result<bool> {
     let wide: Vec<u16> = OsStr::new(name).encode_wide().chain(Some(0)).collect();
     // JOB_OBJECT_TERMINATE (0x0008) plus the query-only rights from
     // Job::observer; neither is exported by windows-sys 0.61.2.
@@ -958,28 +951,6 @@ fn terminate_named_job(name: &str, expected: Option<&eliot_core::ProcessIdentity
         } else {
             Err(io_error("open recorded custody Job Object", error))
         };
-    }
-    if let Some(expected) = expected {
-        let verified = job_members(handle).and_then(|(members, complete)| {
-            if complete && members.is_empty() {
-                return Ok(false);
-            }
-            if complete
-                && members.as_slice() == [expected.pid]
-                && recorded_process_alive(expected.pid, expected.start_time)?
-            {
-                return Ok(true);
-            }
-            Err(Error::new(
-                ErrorCode::CustodyUnproven,
-                "restore Job does not contain the exact recorded Git writer",
-            ))
-        });
-        if !matches!(verified, Ok(true)) {
-            // SAFETY: this function owns the handle and has not dispatched termination.
-            unsafe { CloseHandle(handle) };
-            return verified;
-        }
     }
     // SAFETY: handle was opened above and is not shared.
     let terminated = unsafe { TerminateJobObject(handle, 1) } != 0;
@@ -1465,15 +1436,19 @@ pub(crate) struct ProcessObserver {
     family_empty_confirmed: Arc<AtomicBool>,
     root: ProcessIdentity,
     root_exit: Option<Option<i32>>,
+    activity: ProcessActivitySnapshot,
 }
 
 impl ProcessObserver {
     pub(crate) fn runtime(root: ProcessIdentity, name: String) -> Self {
+        // The detached Runtime runs outside its named Job. The Job accounts
+        // for active and exited native processes without the Runtime's own I/O.
         Self {
             query: JobQuery::Runtime(name),
             family_empty_confirmed: Arc::new(AtomicBool::new(false)),
             root,
             root_exit: None,
+            activity: ProcessActivitySnapshot::UNKNOWN,
         }
     }
 
@@ -1481,8 +1456,8 @@ impl ProcessObserver {
         self.root_exit = Some(code);
     }
 
-    pub(crate) fn snapshot(&self, owner: &str, now: i64) -> Result<ProcessSnapshot> {
-        self.query.query(|job| {
+    pub(crate) fn snapshot(&mut self, owner: &str, now: i64) -> Result<ProcessSnapshot> {
+        let (snapshot, activity) = self.query.query(|job| {
             let root = ProcessSample {
                 record: ProcessRecord {
                     identity: self.root.clone(),
@@ -1509,6 +1484,7 @@ impl ProcessObserver {
                     },
                 ),
             };
+            let family_has_members = !pids.is_empty();
             let mut samples = vec![root];
             for pid in pids {
                 if pid == self.root.pid {
@@ -1523,8 +1499,37 @@ impl ProcessObserver {
                     _ => complete = false,
                 }
             }
-            Ok(ProcessSnapshot { samples, complete })
-        })
+            let activity = match job {
+                Some(job) => query_job_activity(job).unwrap_or(ProcessActivitySnapshot {
+                    family: if complete {
+                        if family_has_members {
+                            ProcessFamilyState::Live
+                        } else {
+                            ProcessFamilyState::Exited
+                        }
+                    } else {
+                        ProcessFamilyState::Unknown
+                    },
+                    ..ProcessActivitySnapshot::UNKNOWN
+                }),
+                None if matches!(self.query, JobQuery::Runtime(_))
+                    || self.family_empty_confirmed.load(Ordering::Acquire) =>
+                {
+                    ProcessActivitySnapshot {
+                        family: ProcessFamilyState::Exited,
+                        ..ProcessActivitySnapshot::UNKNOWN
+                    }
+                }
+                None => ProcessActivitySnapshot::UNKNOWN,
+            };
+            Ok((ProcessSnapshot { samples, complete }, activity))
+        })?;
+        self.activity = activity;
+        Ok(snapshot)
+    }
+
+    pub(crate) fn activity_snapshot(&self) -> ProcessActivitySnapshot {
+        self.activity
     }
 
     pub(crate) fn register_pid(
@@ -1599,6 +1604,50 @@ impl ProcessObserver {
             _ => unknown_sample(old, now),
         }
     }
+}
+
+fn query_job_activity(job: HANDLE) -> Result<ProcessActivitySnapshot> {
+    let mut accounting = JOBOBJECT_BASIC_AND_IO_ACCOUNTING_INFORMATION::default();
+    // SAFETY: `job` is an owned query handle and accounting matches the API class.
+    let result = unsafe {
+        QueryInformationJobObject(
+            job,
+            JobObjectBasicAndIoAccountingInformation,
+            (&mut accounting as *mut JOBOBJECT_BASIC_AND_IO_ACCOUNTING_INFORMATION).cast(),
+            size_of::<JOBOBJECT_BASIC_AND_IO_ACCOUNTING_INFORMATION>() as u32,
+            null_mut(),
+        )
+    };
+    if result == 0 {
+        return Err(io_error(
+            "query process-family activity",
+            std::io::Error::last_os_error(),
+        ));
+    }
+    let cpu_100ns = accounting
+        .BasicInfo
+        .TotalUserTime
+        .checked_add(accounting.BasicInfo.TotalKernelTime)
+        .and_then(|time| u64::try_from(time).ok());
+    let cpu_time_ns = cpu_100ns.and_then(|time| time.checked_mul(100));
+    let family = if accounting.BasicInfo.ActiveProcesses == 0 {
+        ProcessFamilyState::Exited
+    } else {
+        ProcessFamilyState::Live
+    };
+    let Some(cpu_time_ns) = cpu_time_ns else {
+        return Ok(ProcessActivitySnapshot {
+            family,
+            ..ProcessActivitySnapshot::UNKNOWN
+        });
+    };
+    Ok(ProcessActivitySnapshot {
+        family,
+        complete: true,
+        cpu_time_ns: Some(cpu_time_ns),
+        read_bytes: Some(accounting.IoInfo.ReadTransferCount),
+        written_bytes: Some(accounting.IoInfo.WriteTransferCount),
+    })
 }
 
 fn job_members(job: HANDLE) -> Result<(Vec<u32>, bool)> {
@@ -1833,60 +1882,34 @@ fn current_user_pipe_descriptor() -> Result<*mut c_void> {
     }
 }
 
-pub(crate) fn available_disk_space(path: &Path) -> Result<u64> {
+pub(crate) fn disk_volume_serial(path: &Path) -> std::io::Result<u64> {
+    let directory = fs::OpenOptions::new()
+        .access_mode(0)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)?;
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: the File owns a live handle and info is writable for the call.
+    if unsafe { GetFileInformationByHandle(directory.as_raw_handle(), &mut info) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    if info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY == 0 {
+        return Err(std::io::ErrorKind::NotADirectory.into());
+    }
+    Ok(u64::from(info.dwVolumeSerialNumber))
+}
+
+pub(crate) fn disk_space(path: &Path) -> Result<(u64, u64)> {
     let path = wide_path(path);
     let mut available = 0;
-    // SAFETY: the path is NUL-terminated and the one requested output is writable.
-    if unsafe { GetDiskFreeSpaceExW(path.as_ptr(), &mut available, null_mut(), null_mut()) } == 0 {
+    let mut total = 0;
+    // SAFETY: the path is NUL-terminated and both requested outputs are writable.
+    if unsafe { GetDiskFreeSpaceExW(path.as_ptr(), &mut available, &mut total, null_mut()) } == 0 {
         return Err(io_error(
             "query available disk space",
             std::io::Error::last_os_error(),
         ));
     }
-    Ok(available)
-}
-
-/// The current account's Local AppData folder from the Known Folder API.
-/// The process environment cannot redirect it.
-/// Stable identity for a watched directory: the volume serial plus file
-/// index of the open handle, so a rename-away plus fresh-directory
-/// replacement is detectable even though the path never goes absent. `None`
-/// when the path cannot be opened (it raced a removal) or is not a
-/// directory.
-pub(crate) fn directory_identity(path: &Path) -> Option<(u64, u64)> {
-    let verbatim = verbatim_file_path(path);
-    // SAFETY: verbatim is NUL-terminated and lives through the call; zero
-    // access only queries metadata, backup semantics allow opening
-    // directories, and the handle is uniquely owned when valid.
-    let handle = unsafe {
-        CreateFileW(
-            verbatim.as_ptr(),
-            0,
-            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-            null(),
-            OPEN_EXISTING,
-            FILE_FLAG_BACKUP_SEMANTICS,
-            null_mut(),
-        )
-    };
-    if handle == INVALID_HANDLE_VALUE {
-        return None;
-    }
-    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
-    // SAFETY: the handle is valid and info is writable storage for the call.
-    let identity = if unsafe { GetFileInformationByHandle(handle, &mut info) } == 0
-        || info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY == 0
-    {
-        None
-    } else {
-        Some((
-            u64::from(info.dwVolumeSerialNumber),
-            (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
-        ))
-    };
-    // SAFETY: the handle came from CreateFileW and closes exactly once here.
-    unsafe { CloseHandle(handle) };
-    identity
+    Ok((available, total))
 }
 
 #[link(name = "ntdll")]

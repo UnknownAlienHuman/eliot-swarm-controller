@@ -8,7 +8,8 @@ use eliot_core::{Error, ErrorCode, Result};
 use eliot_store::{
     IntegrationOutcome, IntegrationPhase, IntegrationRebuildInput, SecretScanOutcome,
     SecretScanWork, TaskCheckStep, TaskExternalCiWork, TaskForgeIntent, TaskForgeOutcome,
-    TaskIntegrationStep, TaskPublicationCandidate, TaskPushAdmission, TaskPushTarget,
+    TaskIntegrationStep, TaskPublicationCandidate, TaskPublicationText, TaskPushAdmission,
+    TaskPushTarget,
 };
 use std::{
     collections::{BTreeMap, HashMap},
@@ -255,10 +256,17 @@ impl Router {
                     return self.defer_unsent_publication(&step, error, &shutdown).await;
                 }
                 let result = async {
+                    let (goal, checks) = self
+                        .inner
+                        .store
+                        .lock()
+                        .await
+                        .integration_squash_text_inputs(&step.id)?;
                     let mut git =
                         PublicationGit::open(&self.inner.data_root, &step, shutdown.clone())
                             .await?;
-                    git.squash(&step).await
+                    git.squash(&step, &goal, &checks, &self.secret_policy_snapshot())
+                        .await
                 }
                 .await;
                 match result {
@@ -308,6 +316,14 @@ impl Router {
     ) -> Result<()> {
         if let Some(rebuild) = &step.rebuild {
             return self.drive_rebuild_checks(step, rebuild, shutdown).await;
+        }
+        if let Some(detail) = self
+            .disk_reserve_blocker(Some(std::path::Path::new(
+                &step.transport.canonical_checkout,
+            )))
+            .await?
+        {
+            return Err(Error::new(ErrorCode::InsufficientDiskSpace, detail));
         }
         self.inner
             .store
@@ -412,6 +428,7 @@ impl Router {
                 &rebuild.base,
                 &rebuild.tree,
                 &rebuild.commit,
+                None,
                 shutdown.clone(),
             )
             .await?
@@ -503,12 +520,24 @@ impl Router {
             Err(error) => return self.defer_unsent_publication(step, error, &shutdown).await,
         };
         let old_oid = &step.candidate.base;
+        let (mut git, before) = match self
+            .qualify_publication_send(step, new_oid, &shutdown)
+            .await
+        {
+            Ok(qualified) => qualified,
+            Err(error) => return self.defer_unsent_publication(step, error, &shutdown).await,
+        };
+        let text = match git.frozen_publication_text(step).await {
+            Ok(text) => text,
+            Err(error) => return self.defer_unsent_publication(step, error, &shutdown).await,
+        };
         let scan = self
             .scan_integration_range(
                 step,
                 old_oid,
                 &step.candidate.tree,
                 new_oid,
+                Some(&text),
                 shutdown.clone(),
             )
             .await?;
@@ -519,13 +548,6 @@ impl Router {
                 self.finish_publication(step, IntegrationOutcome::Unexpected, None, true)
                     .await
             };
-        };
-        let admission = self
-            .qualify_publication_send(step, new_oid, &shutdown)
-            .await;
-        let (mut git, before) = match admission {
-            Ok(qualified) => qualified,
-            Err(error) => return self.defer_unsent_publication(step, error, &shutdown).await,
         };
         match git.ancestor(old_oid, new_oid).await {
             Ok(true) => {}
@@ -721,12 +743,17 @@ impl Router {
         if observed_main != step.candidate.base {
             return self.requalify_moved_publication(step).await;
         }
+        let text = match git.frozen_publication_text(step).await {
+            Ok(text) => text,
+            Err(error) => return self.defer_unsent_publication(step, error, &shutdown).await,
+        };
         let scan = match self
             .scan_integration_range(
                 step,
                 &step.candidate.base,
                 &step.candidate.tree,
                 &new_oid,
+                Some(&text),
                 shutdown.clone(),
             )
             .await
@@ -895,12 +922,17 @@ impl Router {
         if observed_main != step.candidate.base {
             return self.requalify_moved_publication(step).await;
         }
+        let text = match git.frozen_publication_text(step).await {
+            Ok(text) => text,
+            Err(error) => return self.defer_unsent_publication(step, error, &shutdown).await,
+        };
         let scan = match self
             .scan_integration_range(
                 step,
                 &step.candidate.base,
                 &step.candidate.tree,
                 &new_oid,
+                Some(&text),
                 shutdown.clone(),
             )
             .await
@@ -947,7 +979,7 @@ impl Router {
             .store
             .lock()
             .await
-            .integration_pr_plan(&step.id, repository_id);
+            .integration_pr_plan(&step.id, repository_id, text);
         let intent = match plan {
             Ok(plan) => plan,
             Err(error) => return self.defer_unsent_publication(step, error, &shutdown).await,
@@ -1157,6 +1189,7 @@ impl Router {
         base: &str,
         tree: &str,
         oid: &str,
+        publication_text: Option<&TaskPublicationText>,
         shutdown: watch::Receiver<bool>,
     ) -> Result<Option<eliot_core::api::SecretScanKey>> {
         let lock = self.workspace_check_lock(&step.transport.common_dir);
@@ -1165,6 +1198,16 @@ impl Router {
             prepare_secret_scan(&step.transport.canonical_checkout, base, tree, oid).await
         else {
             return Ok(None);
+        };
+        let policy = self.secret_policy_snapshot();
+        let scan = if let Some(text) = publication_text {
+            let rendered = format!("{}\n\n{}", text.title, text.description);
+            if policy.contains_native_secret(&rendered) {
+                return Ok(None);
+            }
+            scan.with_publication_text(rendered.into_bytes())
+        } else {
+            scan
         };
         let scope = self
             .inner
@@ -1182,7 +1225,7 @@ impl Router {
         let passed = match work {
             Some(SecretScanWork::Settled(outcome)) => outcome == SecretScanOutcome::Passed,
             Some(SecretScanWork::Run(id)) => {
-                let outcome = scan.run(self.secret_policy_snapshot(), shutdown).await;
+                let outcome = scan.run(policy, shutdown).await;
                 let saved = self.inner.store.lock().await.settle_secret_scan(
                     &scope,
                     &scan.key,

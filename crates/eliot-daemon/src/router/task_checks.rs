@@ -61,6 +61,14 @@ impl Router {
         if run.running {
             return self.recover_frozen_check(run).await;
         }
+        // Defer through the caller's retry path before arming the CheckRun.
+        // An empty successful result would immediately requeue Task work.
+        if let Some(detail) = self
+            .disk_reserve_blocker(Some(std::path::Path::new(input.checkout)))
+            .await?
+        {
+            return Err(Error::new(ErrorCode::InsufficientDiskSpace, detail));
+        }
         let root = &self.inner.data_root;
         let cargo = if run.shared_cargo {
             let key = eliot_core::api::inference::sha256_hex(
@@ -240,7 +248,7 @@ impl Router {
     }
 
     async fn watch_frozen_check(&self, run: &TaskCheckRun, mut shutdown: watch::Receiver<bool>) {
-        let mut events = self.subscribe_rule_events();
+        let mut events = self.subscribe_events();
         let mut probes = tokio::time::interval(Duration::from_secs(1));
         probes.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {

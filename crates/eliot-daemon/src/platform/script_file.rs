@@ -13,7 +13,7 @@ use std::io::{Read, Seek, Write};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 
-use eliot_core::{Error, Result, api::MAX_SCRIPT_EDIT_BYTES};
+use eliot_core::{Error, Result};
 
 #[cfg(windows)]
 mod hard_links;
@@ -1235,21 +1235,23 @@ fn require_single_cleanup_link(file: &File) -> Result<()> {
     Ok(())
 }
 
-/// At most the editor limit plus one byte, always from the verified handle.
+const MAX_VERIFIED_FILE_BYTES: usize = 256 * 1024;
+
+/// Bound the read to the verified file handle.
 pub(crate) fn read(file: &mut File) -> Result<Vec<u8>> {
     check(file, false)?;
     let before = file.metadata().map_err(io)?;
     file.rewind().map_err(io)?;
     let mut bytes = Vec::new();
-    file.take((MAX_SCRIPT_EDIT_BYTES + 1) as u64)
+    file.take((MAX_VERIFIED_FILE_BYTES + 1) as u64)
         .read_to_end(&mut bytes)
         .map_err(io)?;
     let after = file.metadata().map_err(io)?;
     check(file, false)?;
-    if bytes.len() > MAX_SCRIPT_EDIT_BYTES {
+    if bytes.len() > MAX_VERIFIED_FILE_BYTES {
         return Err(Error::new(
             ErrorCode::NotAllowed,
-            "script exceeds 256 KiB editor bound",
+            "verified file exceeds 256 KiB read limit",
         ));
     }
     if before.len() != bytes.len() as u64

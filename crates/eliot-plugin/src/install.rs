@@ -183,10 +183,18 @@ pub enum InstallStrategy {
     NewestVerified,
 }
 
+pub type OwnerExecutableQualification =
+    fn(
+        core::api::RouteExecutableIdentity,
+        std::time::Instant,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = core::Result<()>> + Send>>;
+
 /// Adapter-owned file identity required before reading CLI version metadata.
 #[derive(Clone, Copy)]
 pub struct InstallIdentity {
-    pub matches_file: fn(&Path, std::time::Instant) -> bool,
+    pub matches_file: Option<fn(&Path, std::time::Instant) -> bool>,
+    /// Owner-authorized provenance check for a file without a local publisher proof.
+    pub qualify_file: Option<OwnerExecutableQualification>,
     pub refusal: &'static str,
 }
 
@@ -203,9 +211,9 @@ pub struct InstallDiscovery {
     /// Executable stems to look for (without extension or directory).
     pub exe_stems: &'static [&'static str],
     pub strategy: InstallStrategy,
-    /// Required CLI file stem (without extension): a cmd naming any other
-    /// executable is refused before any probe. `None` disables the gate.
-    pub cli_identity: Option<&'static str>,
+    /// Cheap name gate for both the requested command and its canonical target.
+    /// The file proof, when required, belongs to `version_identity`.
+    pub cli_identity: Option<fn(&str) -> bool>,
     /// When present, require both a file identity and a parseable CLI version.
     pub version_identity: Option<InstallIdentity>,
     /// Whether an explicit executable pin may name a script wrapper. Only
@@ -336,6 +344,26 @@ pub fn is_native_executable(path: &std::path::Path) -> bool {
         return false;
     }
     has_native_executable_magic(path)
+}
+
+pub fn linux_file_revision(metadata: &std::fs::Metadata) -> Option<(u64, u64, i64, i64)> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::MetadataExt;
+
+        // A replacement can preserve size and mtime without preserving this revision.
+        Some((
+            metadata.dev(),
+            metadata.ino(),
+            metadata.ctime(),
+            metadata.ctime_nsec(),
+        ))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = metadata;
+        None
+    }
 }
 
 fn has_native_executable_magic(path: &std::path::Path) -> bool {

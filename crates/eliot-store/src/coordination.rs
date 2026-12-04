@@ -17,7 +17,7 @@ use super::{
     commit_transaction, decode_json, digest_id_bound, encode_json, enforce_page_bytes,
     has_pending_send_input, has_unknown_gate, history_expired, insert_daemon_event_for_command,
     insert_daemon_event_input, insert_write_tx, load_agent_by_num, load_command_record,
-    provider_holds, validate_id_age, validate_limit, validate_ulid, write_binding,
+    provider_holds, validate_external_call_id, validate_limit, validate_ulid, write_binding,
 };
 use crate::LEGACY_ATTENTION_ADVISORY_MAIL_PREDICATE;
 use eliot_core::ErrorCode;
@@ -505,6 +505,37 @@ impl Store {
             .map_err(sql_error!())?;
         sync_owner_wait_tx(&tx, &subject, wait, now)?;
         commit_transaction(tx, &self.write_faulted)
+    }
+
+    pub fn sync_disk_reserve_wait(
+        &mut self,
+        volume: u64,
+        wait: Option<&eliot_core::api::OwnerWait>,
+        now: i64,
+    ) -> Result<()> {
+        let subject = format!("disk-reserve:{volume}");
+        let current = owner_wait_delivery_on(&self.connection, &subject)?;
+        let unchanged = match (current, wait) {
+            (None, None) => true,
+            (Some(id), Some(wait)) => {
+                owner_wait_envelope_on(&self.connection, id)?.wait.reason == wait.reason
+            }
+            _ => false,
+        };
+        if unchanged {
+            return Ok(());
+        }
+        self.ensure_writer_healthy()?;
+        let result = (|| {
+            let tx = self
+                .connection
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(sql_error!())?;
+            sync_owner_wait_tx(&tx, &subject, wait, now)?;
+            commit_transaction(tx, &self.write_faulted)
+        })();
+        self.fault_on_persistence_error(&result);
+        result
     }
 
     pub fn sync_runtime_journal_wait(
@@ -1748,7 +1779,7 @@ impl Store {
             // atomically below so a restart never recomputes a changed body.
             validate_ulid(&request.id)?;
         } else {
-            validate_id_age(&request.id, now)?;
+            validate_external_call_id(&tx, &request.id, now)?;
         }
 
         let definition = MailDefinitionArgs {
@@ -1902,7 +1933,7 @@ impl Store {
                 events: Vec::new(),
             });
         }
-        validate_id_age(&request.id, now)?;
+        validate_external_call_id(&tx, &request.id, now)?;
 
         for delivery in &request.deliveries {
             let found: bool = tx
@@ -2006,7 +2037,7 @@ impl Store {
                 events: Vec::new(),
             });
         }
-        validate_id_age(&request.id, now)?;
+        validate_external_call_id(tx, &request.id, now)?;
 
         super::project_assignment::authorize_coordination(tx, principal, None)?;
         let definition = VarDefinitionArgs {

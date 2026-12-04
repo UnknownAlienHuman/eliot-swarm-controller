@@ -33,15 +33,13 @@ use eliot_core::Command;
 use eliot_core::ErrorCode;
 use eliot_core::api::{
     AgentGetResponse, AgentListOrder, AgentListRequest, CommandSubmitResponse, ProfileListResponse,
-    ProfileSummary, ReparentResponse, RuleListEntry, ScriptListResponse, ScriptReadResponse,
-    ScriptSaveResponse,
+    ProfileSummary, ReparentResponse,
 };
 use windows_reactor::*;
 
 use crate::views::{Column, MaybeContent};
 
 mod assignment_ui;
-mod automation_ui;
 mod bulk_ui;
 mod chat_ui;
 mod configure_ui;
@@ -61,16 +59,15 @@ mod picker_ui;
 mod profiles_ui;
 mod project_ui;
 mod reveal;
-mod scripts_ui;
 mod settings_ui;
 mod shell_ui;
 mod sidebar_ui;
 mod split_ui;
 mod task_ui;
+mod triggers_ui;
 mod usage_ui;
 pub(crate) use crate::tokens;
 
-use automation_ui::AutomationMsg;
 use bulk_ui::BulkMsg;
 use chat_ui::ChatMsg;
 use configure_ui::ConfigureMsg;
@@ -80,14 +77,14 @@ use monitor_ui::MonitorMsg;
 use move_ui::MoveMsg;
 use profiles_ui::ProfilesMsg;
 use project_ui::ProjectMsg;
-use scripts_ui::ScriptsMsg;
 use settings_ui::{Page, SettingsMsg};
 use shell_ui::{Main, Panel, ShellMsg};
+use triggers_ui::TriggersMsg;
 
 use crate::chat::{Conversation, Invalidation};
 use crate::client::{self, LaunchTarget};
 use crate::config_client;
-use crate::config_view::{self, ProfilesActions, ProfilesData, RuleNamespace};
+use crate::config_view::{self, ProfilesActions, ProfilesData};
 use crate::configure;
 use crate::controls;
 use crate::feed::{self, Delivery, Depth, Reread, Snapshot};
@@ -258,9 +255,6 @@ struct Submitted {
 
 type Fallible<T> = Result<T, String>;
 type MutationResult<T> = Result<T, eliot_core::Error>;
-/// One rule namespace read: its rules and whether more remain.
-type RulePage = (Vec<RuleListEntry>, bool);
-
 /// A control the desktop moves keyboard focus to on its own.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum FocusTarget {
@@ -282,8 +276,7 @@ enum Message {
     Inbox(inbox_ui::InboxMsg),
     Profiles(ProfilesMsg),
     Project(ProjectMsg),
-    Automation(AutomationMsg),
-    Scripts(ScriptsMsg),
+    Triggers(TriggersMsg),
     Handoff(handoff_ui::HandoffMsg),
     Settings(SettingsMsg),
     Menu(MenuMsg),
@@ -411,7 +404,6 @@ struct DesktopApp {
     /// The daemon link after the first connection: a probe, or a restart
     /// of a daemon that stopped answering.
     link: link_ui::LinkState,
-    scripts: scripts_ui::ScriptsEditor,
     handoff: handoff_ui::DialogState,
     nav: shell_ui::ShellState,
     launch: launch_ui::LaunchState,
@@ -421,7 +413,7 @@ struct DesktopApp {
     inbox: inbox_ui::InboxState,
     /// The Usage popover's holds and when the limits were read.
     usage: usage_ui::UsageState,
-    automation: automation_ui::AutomationState,
+    triggers: triggers_ui::TriggersState,
     /// The open project page and its reads.
     project: project_ui::ProjectState,
     task: task_ui::TaskState,
@@ -882,45 +874,6 @@ fn wait_slice(
 /// Bounds how long a closed window waits before the loop sees cancellation.
 const SETTLE_SLICE: std::time::Duration = std::time::Duration::from_secs(1);
 
-/// Follow a `timer.run` command to its Run child and wait (bounded,
-/// cancellable) until that command is terminal. The timeout, custody and
-/// unknown outcome are the daemon's; this only reads them.
-fn settle_run(data_dir: &Path, parent: Command, cancelled: &dyn Fn() -> bool) -> Fallible<Command> {
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(15 * 60);
-    let mut watched = parent;
-    loop {
-        if cancelled() {
-            return Err(
-                "stopped waiting (window closed or cancelled); the Run continues in the daemon"
-                    .to_owned(),
-            );
-        }
-        // The parent-to-Run hop is a readback of its children, not a wait.
-        if watched.verb != "run" {
-            let children = client::block_on(client::command_children(data_dir, &watched.id))
-                .map_err(|error| error.to_string())?;
-            if let Some(run) = children.into_iter().find(|child| child.verb == "run") {
-                watched = run;
-                continue;
-            }
-        }
-        // A refused or settled timer occurrence without a Run child ends here too.
-        if scripts::is_terminal(watched.state) {
-            return Ok(watched);
-        }
-        if tokio::time::Instant::now() >= deadline {
-            return Err(format!(
-                "still {} after 15 minutes; the outcome stays with the daemon (command {})",
-                format!("{:?}", watched.state).to_lowercase(),
-                watched.id
-            ));
-        }
-        if let Some(settled) = wait_slice(data_dir, &watched.id, deadline)? {
-            watched = settled;
-        }
-    }
-}
-
 impl DesktopApp {
     /// Programmatic keyboard focus (a no-op while the control is unbound).
     /// Focusing a control activates a window that is not active, so a
@@ -1006,7 +959,6 @@ impl Component for DesktopApp {
             settings: settings_ui::SettingsState::default(),
             startup_error: None,
             link: link_ui::LinkState::default(),
-            scripts: scripts_ui::ScriptsEditor::default(),
             handoff: handoff_ui::DialogState::default(),
             nav: shell_ui::ShellState {
                 selection: Selection::default(),
@@ -1103,7 +1055,7 @@ impl Component for DesktopApp {
             monitor: monitor_ui::MonitorState::default(),
             inbox: inbox_ui::InboxState::default(),
             usage: usage_ui::UsageState::default(),
-            automation: automation_ui::AutomationState::default(),
+            triggers: triggers_ui::TriggersState::default(),
             project: project_ui::ProjectState::default(),
             task: task_ui::TaskState::default(),
             assignment: assignment_ui::AssignState::default(),
@@ -1154,8 +1106,7 @@ impl Component for DesktopApp {
             Message::Profiles(msg) => self.profiles_update(msg, context),
             Message::Project(msg) => self.project_update(msg, context),
             Message::Settings(msg) => self.settings_update(msg, context),
-            Message::Automation(msg) => self.automation_update(msg, context),
-            Message::Scripts(msg) => self.scripts_update(msg, context),
+            Message::Triggers(msg) => self.triggers_update(msg, context),
             Message::Handoff(msg) => self.handoff_update(msg, context),
             Message::Menu(msg) => self.menu_update(msg, context),
             Message::Move(msg) => self.move_update(msg, context),

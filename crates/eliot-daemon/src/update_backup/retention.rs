@@ -184,10 +184,6 @@ fn retire_chain(
         }
         return finish_retirement(plugins, name, last_part, &marker, &receipt, &mut budget);
     }
-    // Rollover must have produced at least one numbered segment.
-    if last_part == 0 {
-        return Ok(());
-    }
     let part_hashes: Vec<_> = (0..=last_part)
         .map(|part| hash_part(&part_path(plugins, name, part), &mut budget))
         .collect::<Result<_>>()?;
@@ -396,7 +392,7 @@ fn read_receipt(plugins: &Path, name: &str) -> Result<Option<RetirementReceipt>>
         .map_err(|_| restore_gap("Runtime retirement receipt is corrupt"))?;
     if receipt.version != 1
         || receipt.binding.path(plugins)? != plugins.join(name)
-        || !(2..=MAX_PARTS as usize).contains(&receipt.part_hashes.len())
+        || !(1..=MAX_PARTS as usize).contains(&receipt.part_hashes.len())
         || receipt.covered_backups.is_empty()
     {
         return Err(restore_gap(

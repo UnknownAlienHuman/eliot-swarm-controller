@@ -1,14 +1,7 @@
 //! Caller authentication and command authority.
 //!
-//! `authenticate` decodes the daemon credential envelope into a Principal,
-//! `authorize_rpc_method` gates Run credentials to `command.get`, and the
-//! `authorize_*` helpers scope command submit and read paths to the caller.
-//! Rule-action shape validation stays with submission preparation in the
-//! parent module; Agent submit policy stays in `hierarchy`.
-use super::{
-    Principal, Router, hierarchy::bind_agent_submit, validate_rule_launch_action,
-    validate_rule_resume_action,
-};
+//! Authentication binds a credential to its principal before RPC and command authorization.
+use super::{Principal, Router, hierarchy::bind_agent_submit};
 use crate::common::secure_eq;
 use crate::platform::custody::LocalPeer;
 use eliot_core::ErrorCode;
@@ -17,7 +10,6 @@ use eliot_core::api::{
     discovery::{Method, MethodHandler, MethodPrincipal},
 };
 use eliot_core::{Command, Error, Result, SubmitCommand};
-use eliot_core::{is_coordination_verb, is_request_reply_verb, is_user_event_verb};
 use eliot_plugin::sync::LockExt;
 use serde_json::Value;
 
@@ -286,31 +278,6 @@ impl Router {
                     payload,
                 ))
             }
-            "run" => {
-                let run_command_id = auth
-                    .get("run_command_id")
-                    .and_then(Value::as_str)
-                    .filter(|id| !id.trim().is_empty() && !id.contains('\0'))
-                    .ok_or_else(|| {
-                        Error::new(ErrorCode::NotAllowed, "Run command id is invalid")
-                    })?;
-                let _saved_principal = self
-                    .inner
-                    .run_credentials
-                    .authenticate(run_command_id, credential)
-                    .ok_or_else(|| {
-                        Error::new(
-                            ErrorCode::NotAllowed,
-                            "Run credential is invalid or revoked",
-                        )
-                    })?;
-                Ok((
-                    Principal::Run {
-                        run_command_id: run_command_id.to_owned(),
-                    },
-                    payload,
-                ))
-            }
             _ => Err(Error::new(
                 ErrorCode::NotAllowed,
                 "daemon principal is unsupported",
@@ -334,8 +301,6 @@ pub(super) fn authorize_rpc_method(
         Principal::MemoryInference { .. } => Role::MemoryInference,
         Principal::Agent { .. } => Role::Agent,
         Principal::Attempt(..) => Role::Attempt,
-        Principal::ProjectRule { .. } => Role::ProjectRule,
-        Principal::Run { .. } => Role::Run,
     };
     if operation.is_some_and(|op| {
         op.principals.contains(&role) && (role != Role::RemoteManager || op.remote)
@@ -360,7 +325,6 @@ pub(super) fn authorize_rpc_method(
         {
             "Owner-only read. For Agent-scoped information, use api.identity, who, or agent.get on yourself."
         }
-        Role::Run => "Run credentials may call only command.get",
         Role::Attempt => "method is outside the Task Attempt grant",
         Role::RemoteManager => "method is outside the remote manager grant",
         _ if operation.is_none() => return Ok(()),
@@ -384,7 +348,6 @@ fn auth_fields_are_exact(auth: &serde_json::Map<String, Value>, kind: &str) -> b
         "memory_inference" => &["kind", "client_id", "token_version", "credential"],
         "agent" => &["kind", "agent_id", "generation", "credential"],
         "attempt" => &["kind", "credential"],
-        "run" => &["kind", "run_command_id", "credential"],
         _ => return false,
     };
     auth.len() == fields.len() && fields.iter().all(|field| auth.contains_key(*field))
@@ -397,124 +360,10 @@ pub(super) fn authorize_command(principal: &Principal, request: &mut SubmitComma
             "git.publish has retired. Publish the checked Task Candidate through its workflow merge Gate.",
         ));
     }
-    if let Principal::ProjectRule { registration } = principal {
-        if matches!(request.verb.as_str(), "git.fetch" | "git.integrate") {
-            if !registration
-                .actions
-                .iter()
-                .any(|action| action == &request.verb)
-            {
-                return Err(Error::new(
-                    ErrorCode::NotAllowed,
-                    format!("project rule is not approved for {}", request.verb),
-                ));
-            }
-            if request.has_agent_bindings() {
-                return Err(Error::new(
-                    ErrorCode::Invalid,
-                    format!("{} command must be targetless and unbound", request.verb),
-                ));
-            }
-            return Ok(());
-        }
-        if request.verb == "run" {
-            if !registration.actions.iter().any(|action| action == "run") {
-                return Err(Error::new(
-                    ErrorCode::NotAllowed,
-                    "project rule is not approved for run",
-                ));
-            }
-            if request.has_agent_bindings() {
-                return Err(Error::new(
-                    ErrorCode::Invalid,
-                    "Run command must be targetless and unbound",
-                ));
-            }
-            return Ok(());
-        }
-        if is_user_event_verb(request.verb.as_str()) {
-            if !registration
-                .actions
-                .iter()
-                .any(|action| action == &request.verb)
-            {
-                return Err(Error::new(
-                    ErrorCode::NotAllowed,
-                    "project rule is not approved for this action",
-                ));
-            }
-            if request.has_agent_bindings() {
-                return Err(Error::new(
-                    ErrorCode::Invalid,
-                    "notify/emit command must be targetless and unbound",
-                ));
-            }
-            return Ok(());
-        }
-        if is_coordination_verb(request.verb.as_str()) {
-            if !registration.actions.iter().any(|action| {
-                action == &request.verb || (request.verb == "mail.send" && action == "msg.send")
-            }) {
-                return Err(Error::new(
-                    ErrorCode::NotAllowed,
-                    "project rule is not approved for this action",
-                ));
-            }
-            if request.has_agent_bindings() {
-                return Err(Error::new(
-                    ErrorCode::Invalid,
-                    "mail.send/var.set command must be targetless and unbound",
-                ));
-            }
-            return Ok(());
-        }
-        if request.verb == "launch" {
-            return validate_rule_launch_action(request, Some(registration));
-        }
-        if request.verb == "resume" {
-            return validate_rule_resume_action(request, Some(registration));
-        }
-        if !super::project_rule_action_binds_agent_target(request.verb.as_str())
-            || !registration
-                .actions
-                .iter()
-                .any(|action| action == &request.verb)
-        {
-            return Err(Error::new(
-                ErrorCode::NotAllowed,
-                "project rule is not approved for this action",
-            ));
-        }
-        if request.target.is_none() || request.expected_generation.is_none() {
-            return Err(Error::new(
-                ErrorCode::Invalid,
-                "project action requires its frozen Agent and generation",
-            ));
-        }
-        if is_request_reply_verb(request.verb.as_str())
-            && (request
-                .expected_turn_id
-                .as_deref()
-                .is_none_or(str::is_empty)
-                || request.request_id.as_deref().is_none_or(str::is_empty))
-        {
-            return Err(Error::new(
-                ErrorCode::Invalid,
-                "project request reply requires its captured turn and request",
-            ));
-        }
-        return Ok(());
-    }
-    if matches!(principal, Principal::Owner) && request.verb == "run" {
+    if request.verb == "run" {
         return Err(Error::new(
             ErrorCode::Unsupported,
-            "standalone Owner Run submission is unsupported",
-        ));
-    }
-    if matches!(principal, Principal::Run { .. }) {
-        return Err(Error::new(
-            ErrorCode::NotAllowed,
-            "Run credentials cannot submit commands",
+            "Run commands have retired. Use accepted Task or message triggers.",
         ));
     }
     if matches!(principal, Principal::Swarm(_)) {
@@ -534,8 +383,7 @@ pub(super) fn authorize_command(principal: &Principal, request: &mut SubmitComma
         return Ok(());
     }
     // Model and effort authority never delegates: only the Owner may
-    // reconfigure a retained Agent. Project rules already fall out above;
-    // this also fences every Agent principal before scoped submit rules.
+    // reconfigure a retained Agent.
     if matches!(request.verb.as_str(), "configure" | "compact")
         && !matches!(principal, Principal::Owner)
     {
@@ -559,24 +407,10 @@ pub(super) fn authorize_command_read_self(principal: &Principal, command: &Comma
             "command is outside the remote manager grant",
         ));
     }
-    if matches!(principal, Principal::ProjectRule { .. }) {
-        return Err(Error::new(
-            ErrorCode::NotAllowed,
-            "project rule authority cannot read commands",
-        ));
-    }
     if matches!(principal, Principal::Swarm(_)) {
         return Err(Error::new(
             ErrorCode::NotAllowed,
             "Swarm service principal cannot read commands",
-        ));
-    }
-    if let Principal::Run { run_command_id, .. } = principal
-        && command.id.as_str() != run_command_id.as_str()
-    {
-        return Err(Error::new(
-            ErrorCode::NotAllowed,
-            "Run credentials are scoped to their own command",
         ));
     }
     if let Principal::Agent { id, generation } = principal
@@ -598,18 +432,6 @@ pub(super) fn authorize_agent_read_self(
     id: &str,
     generation: Option<i64>,
 ) -> Result<()> {
-    if matches!(principal, Principal::Run { .. }) {
-        return Err(Error::new(
-            ErrorCode::NotAllowed,
-            "Run credentials cannot read Agents",
-        ));
-    }
-    if matches!(principal, Principal::ProjectRule { .. }) {
-        return Err(Error::new(
-            ErrorCode::NotAllowed,
-            "project rule authority cannot read Agents",
-        ));
-    }
     if matches!(principal, Principal::Swarm(_)) {
         return Err(Error::new(
             ErrorCode::NotAllowed,

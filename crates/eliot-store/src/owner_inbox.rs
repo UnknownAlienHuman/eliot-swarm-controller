@@ -186,6 +186,7 @@ pub(super) fn project_into(
     project_goals(connection, now, items, &mut liveness, &[])?;
     project_launch_intents(connection, now, items, &mut liveness, &[])?;
     project_task_owner_waits(connection, now, items, None)?;
+    project_trigger_waits(connection, now, items, &mut liveness, &[])?;
     project_task_scoped_waits(connection, now, items, None, None)?;
     project_supervisor_waits(connection, now, items, None)?;
     project_assignment_waits(connection, now, items, &mut liveness, &[])?;
@@ -225,6 +226,7 @@ pub(crate) fn project_item(
     if kind == OwnerInboxKind::Stuck
         && (subject.starts_with("runtime-journal:")
             || subject.starts_with("runtime-adoption:")
+            || subject.starts_with("disk-reserve:")
             || super::coordination::is_daemon_incident_subject(subject)
             || subject.starts_with("update-stop:"))
     {
@@ -260,6 +262,7 @@ pub(crate) fn project_item(
     ) -> eliot_core::Result<()>;
     let (projector, key): (Projector, &str) = match kind {
         OwnerInboxKind::TaskWait => return Ok(None),
+        OwnerInboxKind::TriggerWait => (project_trigger_waits, subject),
         OwnerInboxKind::ArtifactCapacity => {
             return if subject == ARTIFACT_LEDGER_SUBJECT {
                 artifact_capacity_item(db)
@@ -658,7 +661,7 @@ fn project_supervisor_waits(
          WHERE recipient=0 AND owner_wait_closed_at IS NULL
            AND (thread GLOB 'runtime-journal:*' OR thread GLOB 'runtime-adoption:*'
                 OR thread GLOB 'update-stop:*' OR thread GLOB 'daemon-restart:*'
-                OR thread GLOB 'daemon-panic:*')
+                OR thread GLOB 'daemon-panic:*' OR thread GLOB 'disk-reserve:*')
            AND (?1 IS NULL OR thread=?1)",
         )
         .map_err(sql_error!())?;
@@ -684,6 +687,7 @@ fn project_supervisor_waits(
             ["daemon-restart" | "daemon-panic", id] if ulid::Ulid::from_string(id).is_ok() => {
                 (true, Vec::new())
             }
+            ["disk-reserve", volume] if volume.parse::<u64>().is_ok() => (false, Vec::new()),
             ["update-stop", id] if !id.is_empty() => (
                 false,
                 vec![action("inspect", "command.get", json!({"id": id}))],
@@ -1302,7 +1306,8 @@ fn project_unknown_restores(
 ) -> eliot_core::Result<()> {
     let mut statement = projection_query(
         db,
-        "SELECT r.id,r.workspace,w.created_at,r.applying,r.writer_boot IS NOT NULL,r.custody_error
+        "SELECT r.id,r.workspace,r.common_dir,w.created_at,r.applying,
+                r.writer_boot IS NOT NULL,r.custody_error
          FROM checkpoint_restore_intents r JOIN writes w ON w.id = r.id
          WHERE w.result <> 'null'",
         "r.id = ?1",
@@ -1313,15 +1318,16 @@ fn project_unknown_restores(
             Ok((
                 row.get::<_, String>(0)?,
                 row.get::<_, String>(1)?,
-                row.get::<_, i64>(2)?,
-                row.get::<_, bool>(3)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, i64>(3)?,
                 row.get::<_, bool>(4)?,
-                row.get::<_, Option<String>>(5)?,
+                row.get::<_, bool>(5)?,
+                row.get::<_, Option<String>>(6)?,
             ))
         })
         .map_err(sql_error!())?;
     for row in rows {
-        let (id, workspace, created_at, applying, armed, custody_error) =
+        let (id, workspace, common_dir, created_at, applying, armed, custody_error) =
             row.map_err(sql_error!())?;
         let reason = if custody_error.is_some() {
             "checkpoint_restore_writer_custody_check_failed"
@@ -1330,24 +1336,11 @@ fn project_unknown_restores(
         } else {
             "checkpoint_restore_needs_owner_inspection"
         };
-        let mut choices = vec![action(
+        let choices = vec![action(
             "release_after_inspection",
             "checkpoint.restore.release",
             json!({"restore_id": id}),
         )];
-        if armed {
-            #[cfg(windows)]
-            choices.push(action(
-                "stop_writer",
-                "checkpoint.restore.stop",
-                json!({"restore_id": id}),
-            ));
-            choices.push(action(
-                "abandon_reservation",
-                "checkpoint.restore.abandon",
-                json!({"restore_id": id, "confirm": null, "reason": null}),
-            ));
-        }
         tally(stats, &Mover::Parked { reason });
         let mut restore = item(
             OwnerInboxKind::UnknownCommand,
@@ -1361,13 +1354,19 @@ fn project_unknown_restores(
         );
         let workspace = eliot_core::display_path(&workspace);
         restore.detail = Some(match custody_error {
-            Some(code) => format!("{workspace} ({code})"),
-            None => workspace,
+            Some(code) => format!(
+                "{workspace}; Git common directory {} ({code})",
+                eliot_core::display_path(&common_dir)
+            ),
+            None => format!(
+                "{workspace}; Git common directory {}",
+                eliot_core::display_path(&common_dir)
+            ),
         });
         restore.instructions = Some(if armed {
-            "Stop the writer if its custody is proven. Abandoning only releases the reservation and can allow overlapping work while the writer is alive."
+            "Inspect the original checkout and its Git common directory. Release the reservation only after the original restore writer is proven closed and the worktree and index have been inspected."
         } else {
-            "Inspect the worktree and index before releasing the restore reservation."
+            "Inspect the original checkout and its Git common directory, including the worktree and index, before releasing the restore reservation."
         }.to_owned());
         items.push(restore);
     }
@@ -1893,47 +1892,21 @@ fn project_work_not_in_git(
                 .join(", ")
         });
         missing.instructions = Some(if let Some(checkpoint) = checkpoint.as_deref() {
-            restore_commands(
-                &eliot_core::display_path(&repo),
-                &eliot_core::display_path(&worktree),
-                &branch,
-                &agent,
-                generation,
-                checkpoint,
+            format!(
+                "Inspect the original checkout for {branch} at {} and resolve its Git common directory. The registered checkpoint ref {checkpoint} remains available for readback. Recover the recorded paths manually from retained history or a worktree backup. Recorded paths are {}.",
+                eliot_core::display_path(&repo),
+                paths.as_deref().unwrap_or("unavailable")
             )
         } else {
             format!(
-                "Recover the listed paths for {branch} from a worktree backup. Recorded paths are {}.",
+                "Inspect the original checkout for {branch} at {} and resolve its Git common directory. Recover the listed paths from retained history or a worktree backup. Recorded paths are {}.",
+                eliot_core::display_path(&repo),
                 paths.as_deref().unwrap_or("unavailable")
             )
         });
         items.push(missing);
     }
     Ok(())
-}
-
-/// The commands that bring a missing worktree and its saved files back.
-fn restore_commands(
-    repo: &str,
-    worktree: &str,
-    branch: &str,
-    agent: &str,
-    generation: i64,
-    checkpoint: &str,
-) -> String {
-    format!(
-        "git -C {} worktree prune\ngit -C {} worktree add {} {}\nswarm checkpoint restore --agent {agent} --generation {generation} --checkpoint-ref {} --workspace {}",
-        powershell_quote(repo),
-        powershell_quote(repo),
-        powershell_quote(worktree),
-        powershell_quote(branch),
-        powershell_quote(checkpoint),
-        powershell_quote(worktree),
-    )
-}
-
-fn powershell_quote(value: &str) -> String {
-    format!("'{}'", value.replace('\'', "''"))
 }
 
 fn project_holds(
@@ -3375,6 +3348,44 @@ fn project_assignment_waits(
                 vec![inspect],
             ));
         }
+    }
+    Ok(())
+}
+
+fn project_trigger_waits(
+    db: &Connection,
+    now: i64,
+    items: &mut dyn OwnerInboxItemSink,
+    _stats: &mut SwarmLiveness,
+    bindings: &[&dyn ToSql],
+) -> eliot_core::Result<()> {
+    // Acknowledgement hides this notification. Accepting a new definition
+    // closes it in the same transaction that supersedes the held revision.
+    let mut statement = projection_query(
+        db,
+        "SELECT thread, delivery_id, admitted_at FROM messages
+         WHERE recipient=0 AND owner_wait_closed_at IS NULL
+           AND thread GLOB 'trigger:*' AND read_at IS NULL",
+        "thread=?1",
+        bindings,
+    )?;
+    let mut rows = statement.query(bindings).map_err(sql_error!())?;
+    while let Some(row) = rows.next().map_err(sql_error!())? {
+        let envelope =
+            super::coordination::owner_wait_envelope_on(db, row.get(1).map_err(sql_error!())?)?;
+        let mut entry = item(
+            OwnerInboxKind::TriggerWait,
+            row.get(0).map_err(sql_error!())?,
+            envelope.id.clone(),
+            now,
+            row.get(2).map_err(sql_error!())?,
+            &envelope.wait.reason,
+            None,
+            Vec::new(),
+        );
+        entry.envelope = Some(envelope);
+        entry.blocks_work = true;
+        items.push(entry);
     }
     Ok(())
 }

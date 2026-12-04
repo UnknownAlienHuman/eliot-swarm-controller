@@ -54,8 +54,10 @@ mod canonical;
 mod capacity;
 mod control_failures;
 mod definitions;
+mod folder_intake;
 mod trigger_checkpoints;
 pub use definitions::AcceptedWorkflowPolicy;
+pub use folder_intake::FolderTaskInput;
 pub use trigger_checkpoints::{TriggerAdmission, TriggerSettlement};
 mod failed_custody;
 mod launch_queue;
@@ -63,7 +65,7 @@ mod launch_refusal;
 mod launch_result;
 mod online_backup;
 use eliot_core::ErrorCode;
-pub use launch_queue::{ArbitratedTimer, LAUNCH_SOURCE_SNAPSHOT_ARG, PendingLaunch, TimerWait};
+pub use launch_queue::{LAUNCH_SOURCE_SNAPSHOT_ARG, PendingLaunch};
 pub use online_backup::{BackupBoundary, RuntimeSourceWatermark};
 mod cleanup;
 pub use cleanup::{CleanupInventoryPage, CleanupJobReceipt, cleanup_worktree_command_id};
@@ -75,8 +77,6 @@ mod provider_holds;
 pub use projection_readers::ProjectionReaders;
 mod restart_queue;
 mod result_page;
-mod rules;
-mod scripts;
 mod settings;
 pub use settings::SettingsRouteUpdate;
 mod status_views;
@@ -110,15 +110,22 @@ pub use resolution::{
     ConfigureReadback, RemovalEvidence, TurnInactiveProof, WorkspaceLaunchCleanup,
 };
 pub use retention::{RetentionReport, RetentionSpaceStatus, StoreCompactionReport};
-pub use rules::{
-    FolderTaskInput, RuleCatchUpAction, RuleCatchUpActionOutcome, RuleCatchUpAdmission,
-    RuleCursorOutcome, RuleDefinitionInput, RuleEventAdmission, RuleEventInput,
-    RuleProcessingState, TimerDefinitionInput, TimerSlotAdmission, TimerSlotCommit,
+pub use turn_recovery::{
+    ActiveTurnRecovery, HistoricalTurn, HistoricalTurnCursor, NativeTurnProgress, RecoveredTurn,
+    TurnStallEvidence,
 };
-pub use scripts::ScriptRunAdmission;
-pub use turn_recovery::{ActiveTurnRecovery, HistoricalTurn, HistoricalTurnCursor, RecoveredTurn};
 pub use usage::ResolvedUsageScope;
 pub use workspace::StandWorkspaceRecord;
+
+/// A retained command whose legacy automation effect still needs reconciliation.
+/// The command ID is the original admission ID used for readback and settlement.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LegacyAutomationBlocker {
+    pub command_id: String,
+    pub verb: String,
+    pub state: CommandState,
+    pub subject_state: Option<String>,
+}
 
 /// Server-derived immutable input metadata carried by a prepared launch or send.
 pub const LAUNCH_SOURCE_RULES_ARG: &str = "_launch_source_owner_rules";
@@ -172,6 +179,7 @@ const LEGACY_ATTENTION_ADVISORY_MAIL_PREDICATE: &str =
 const MAX_PAGE_BYTES: usize = 900 * 1024;
 const MAX_NATIVE_FAMILIES: i64 = 9;
 const RETRY_WINDOW_MS: i64 = 24 * 60 * 60 * 1_000;
+const EXTERNAL_CALL_RETRY_WINDOW_MS: i64 = 7 * 24 * 60 * 60 * 1_000;
 /// Allowed generator-clock skew for ULID age checks. A mutation id timestamp
 /// may run ahead of the Store commit clock by up to this margin; admission
 /// refuses anything further ahead, and retention keeps rows long enough that
@@ -392,8 +400,6 @@ pub use native_children::{
 };
 mod agent_lifecycle;
 pub use agent_lifecycle::AGENT_DELETE_RULE_CURSOR;
-mod agent_retirement;
-pub use agent_retirement::AgentRetirementPolicy;
 mod auth_login;
 mod native_events;
 mod native_session_failure;
@@ -444,16 +450,12 @@ pub use task_attempts::{
 pub use task_integration::{
     IntegrationOutcome, IntegrationPhase, IntegrationRebuildInput, TaskCleanupEffect,
     TaskCleanupStep, TaskExternalCiProbe, TaskExternalCiWork, TaskForgeIntent, TaskForgeOutcome,
-    TaskIntegrationStep, TaskPrIntent, TaskPrReceipt, TaskPublicationCandidate, TaskPushAdmission,
-    TaskPushTarget,
+    TaskIntegrationStep, TaskPrIntent, TaskPrReceipt, TaskPublicationCandidate,
+    TaskPublicationText, TaskPushAdmission, TaskPushTarget,
 };
 pub use tasks::{TaskAggregateReview, TaskExport, TaskExportNotice};
 mod work_truth;
-pub use work_truth::{
-    CheckpointRestoreAdmission, CheckpointRestoreIntent, CheckpointRestoreWriterObservation,
-    CheckpointRetentionGeneration, GIT_CHECKPOINT, GitCheckpointBasis, GitCheckpointInput,
-    GitCheckpointIntent, GitCheckpointReservation, HandoffTaskBinding, JournalTurn,
-};
+pub use work_truth::{CheckpointRestoreIntent, GIT_CHECKPOINT, HandoffTaskBinding, JournalTurn};
 mod turn_recovery;
 pub(crate) mod usage;
 mod wakes;
@@ -783,6 +785,86 @@ pub enum StoreOpenPhase {
 enum ReceiptWrite<'a> {
     Ordinary(&'a str),
     SealedRestart(&'a [(String, i64)]),
+}
+
+impl Store {
+    /// Return legacy Rule, timer, and Run commands whose effects are still
+    /// unresolved. Callers must reconcile each result by `command_id` before
+    /// removing the legacy admission authority.
+    pub fn pending_legacy_automation(&self) -> Result<Vec<LegacyAutomationBlocker>> {
+        self.ensure_committed_reads()?;
+        let mut statement = self
+            .connection
+            .prepare(
+                "SELECT id, verb, state FROM commands
+                 WHERE state IN ('accepted','queued','dispatched','unknown')
+                   AND (verb IN ('rule','rule.catch_up','timer.run','run')
+                        OR link_kind IN ('rule_action','run_output')
+                        OR (verb='launch' AND json_extract(args,'$.assignment.key') IS NOT NULL))
+                 ORDER BY created_at, id",
+            )
+            .map_err(sql_error!())?;
+        let rows = statement
+            .query_map([], |row| {
+                let state: String = row.get(2)?;
+                Ok(LegacyAutomationBlocker {
+                    command_id: row.get(0)?,
+                    verb: row.get(1)?,
+                    state: parse_command_state(&state),
+                    subject_state: None,
+                })
+            })
+            .map_err(sql_error!())?;
+        let mut blockers = rows
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(sql_error!())?;
+        drop(statement);
+
+        let mut statement = self
+            .connection
+            .prepare(
+                "SELECT l.id, l.target, l.generation, a.state FROM commands l
+             JOIN agents a ON a.id=l.target
+             WHERE l.verb='launch' AND l.state='applied'
+               AND json_extract(l.args,'$.assignment.key') IS NOT NULL
+               AND l.target IS NOT NULL AND l.generation IS NOT NULL
+             ORDER BY l.created_at, l.id",
+            )
+            .map_err(sql_error!())?;
+        let launches = statement
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, String>(3)?,
+                ))
+            })
+            .map_err(sql_error!())?;
+        for launch in launches {
+            let (command_id, agent, generation, subject_state) = launch.map_err(sql_error!())?;
+            if !assignment::assignment_generation_drained(&self.connection, agent, generation)? {
+                blockers.push(LegacyAutomationBlocker {
+                    command_id,
+                    verb: "launch".to_owned(),
+                    state: CommandState::Applied,
+                    subject_state: Some(subject_state),
+                });
+            }
+        }
+        blockers.sort_by(|left, right| left.command_id.cmp(&right.command_id));
+        Ok(blockers)
+    }
+}
+
+fn parse_command_state(state: &str) -> CommandState {
+    match state {
+        "accepted" => CommandState::Accepted,
+        "queued" => CommandState::Queued,
+        "dispatched" => CommandState::Dispatched,
+        "unknown" => CommandState::Unknown,
+        _ => unreachable!("legacy automation query filters unresolved states"),
+    }
 }
 
 impl Store {
@@ -1702,7 +1784,7 @@ impl Store {
                 _ => {}
             }
         }
-        validate_id_age(id, now)?;
+        validate_external_call_id(&tx, id, now)?;
         insert_write_tx(&tx, id, principal, method, &digest, &result_json, now)
             .map_err(sql_error!())?;
         let committed = if seal {
@@ -3497,6 +3579,9 @@ impl Store {
                    AND json_extract(c.data, '$.status') = 'completed'
                    AND (({legacy_workspace_filter}
                          AND json_extract(c.data, '$.git_branch_switch.branch') IS NOT NULL)
+                        OR (json_extract(s.data, '$.tool') = 'commandExecution'
+                            AND json_extract(c.data, '$.exit_code') = 0
+                            AND json_type(s.data, '$.cwd') = 'text')
                         OR (json_extract(c.data, '$.tool_kind') = 'shell'
                             AND json_extract(s.data, '$.tool_kind') = 'shell'
                             AND json_type(c.data, '$.shell_execution_cwd') = 'text'))
@@ -5773,8 +5858,6 @@ fn repo_git_write_conflicts_tx(
     let git_action_pending = tx
         .query_row(
             "SELECT EXISTS(
-                 SELECT 1 FROM git_checkpoint_intents WHERE common_dir = ?2
-             ) OR EXISTS(
                  SELECT 1 FROM git_integration_custody
                  WHERE common_dir = ?2 AND cleaned = 0 AND command_id <> ?1
              ) OR EXISTS(
@@ -6032,53 +6115,6 @@ fn ordinary_command_cause(command_id: &str) -> core::EventCause {
     }
 }
 
-fn annotate_new_command_cause_tx(
-    tx: &Transaction<'_>,
-    command_id: &str,
-    command_event: &mut Event,
-    cause: core::EventCause,
-) -> Result<()> {
-    validate_event_cause_shape(&cause, Some(command_id))?;
-    if cause.depth > 5 {
-        return Err(Error::new(
-            ErrorCode::BadState,
-            "rule cause depth exceeds the firing limit",
-        ));
-    }
-    if command_event.source != "daemon"
-        || !command_event.kind.starts_with("command.")
-        || command_event.data.get("command_id").and_then(Value::as_str) != Some(command_id)
-    {
-        return Err(Error::new(
-            ErrorCode::SourceIntegrity,
-            "command cause annotation does not match its new command event",
-        ));
-    }
-
-    let default_cause = core::EventCause {
-        command_id: command_id.to_owned(),
-        rule: None,
-        remote_call: None,
-        depth: 0,
-    };
-    let default_json = encode_json(&default_cause)?;
-    let cause_json = encode_json(&cause)?;
-    let changed = tx
-        .execute(
-            "UPDATE commands SET cause = ?1 WHERE id = ?2 AND cause = ?3",
-            params![cause_json, command_id, default_json],
-        )
-        .map_err(sql_error!())?;
-    if changed != 1 && command_cause_tx(tx, command_id)?.as_ref() != Some(&cause) {
-        return Err(Error::new(
-            ErrorCode::SourceIntegrity,
-            "new command cause could not be bound to its exact command",
-        ));
-    }
-
-    annotate_admission_event_cause_tx(tx, command_event, &cause)
-}
-
 /// Common direct/rule/script admission event boundary. The caller first binds
 /// the new command row; every returned event associated with that command uses
 /// this same compare-and-swap, including events without data.command_id.
@@ -6125,39 +6161,6 @@ fn annotate_admission_event_cause_tx(
         }
     }
     event.cause = Some(cause.clone());
-    Ok(())
-}
-
-fn annotate_admission_command_cause_tx(
-    tx: &Transaction<'_>,
-    command_id: &str,
-    events: &mut [Event],
-    cause: core::EventCause,
-) -> Result<()> {
-    let index = events
-        .iter()
-        .position(|event| {
-            event.kind.starts_with("command.")
-                && event.data.get("command_id").and_then(Value::as_str) == Some(command_id)
-        })
-        .ok_or_else(|| {
-            Error::new(
-                ErrorCode::SourceIntegrity,
-                "new admission has no matching command event",
-            )
-        })?;
-    annotate_new_command_cause_tx(tx, command_id, &mut events[index], cause.clone())?;
-    for (i, event) in events.iter_mut().enumerate() {
-        if i != index
-            && (event
-                .cause
-                .as_ref()
-                .is_some_and(|old| old.command_id == command_id)
-                || event.data.get("command_id").and_then(Value::as_str) == Some(command_id))
-        {
-            annotate_admission_event_cause_tx(tx, event, &cause)?;
-        }
-    }
     Ok(())
 }
 
@@ -6781,40 +6784,11 @@ fn insert_daemon_event_for_command(
             .generation
             .is_some_and(|generation| command.command.generation != Some(generation));
     event.cause = if bound {
-        if command.command.verb == "run"
-            && let Some(state @ ("applied" | "failed" | "unknown")) =
-                event.kind.strip_prefix("command.")
-        {
-            bind_run_settlement(&mut event.data, state, &command.command.principal)?;
-        }
         command_cause_tx(tx, command_id)?
     } else {
         None
     };
     insert_daemon_event_input(tx, event)
-}
-
-fn bind_run_settlement(data: &mut Value, state: &str, principal: &str) -> Result<()> {
-    let fields = data.as_object_mut().ok_or_else(|| {
-        Error::new(
-            ErrorCode::SourceIntegrity,
-            "Run settlement event must be an object",
-        )
-    })?;
-    fields.insert("verb".to_owned(), json!("run"));
-    fields.insert("state".to_owned(), json!(state));
-    if let Some(project) = principal.strip_prefix("project:") {
-        fields.insert("rule_project".to_owned(), json!(project));
-    }
-    // Reserve room for the event fields while keeping the exact process exit.
-    if encode_json(data)?.len() > MAX_EVENT_BYTES
-        && let Some(mut outcome) = data.get_mut("outcome").map(std::mem::take)
-    {
-        let overhead = encode_json(data)?.len().saturating_sub(4); // null
-        core::bound_script_outcome_stderr(&mut outcome, MAX_EVENT_BYTES.saturating_sub(overhead));
-        data["outcome"] = outcome;
-    }
-    Ok(())
 }
 
 fn event_subject_for_generation(
@@ -8759,6 +8733,54 @@ fn validate_id_age(id: &str, now: i64) -> Result<()> {
             "ULID with a timestamp within 5 minutes of the daemon clock; check the caller clock and mint a fresh ULID",
         ));
     }
+    Ok(())
+}
+
+/// Validate a caller-supplied external call ID that has no retained receipt.
+/// The retention migration fences pre-upgrade IDs whose receipts may have been
+/// pruned under the former 24-hour policy. Exact retained bindings are read
+/// back before this check so an existing operation can still be settled.
+pub(crate) fn validate_external_call_id(connection: &Connection, id: &str, now: i64) -> Result<()> {
+    validate_ulid(id)?;
+    let created_at = ulid_timestamp_ms(id).unwrap_or(i64::MAX);
+    let expired_through: i64 = connection
+        .query_row(
+            "SELECT expired_through_ms FROM external_call_id_policy WHERE singleton=1",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(sql_error!())?;
+    if created_at <= expired_through
+        || now.saturating_sub(created_at) > EXTERNAL_CALL_RETRY_WINDOW_MS
+    {
+        return Err(Error::new(
+            ErrorCode::IdExpired,
+            "external call id is outside the retry window or below the retained expiry fence",
+        )
+        .with_field(
+            "params.id",
+            "reuse the original id only while its receipt is retained; otherwise resolve the outcome before starting new work",
+        ));
+    }
+    if created_at.saturating_sub(now) > RETRY_CLOCK_SKEW_MS {
+        return Err(Error::new(
+            ErrorCode::Invalid,
+            "external call id is more than the allowed clock skew in the future",
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn advance_external_call_id_fence_tx(
+    tx: &Transaction<'_>,
+    cutoff: i64,
+) -> rusqlite::Result<()> {
+    tx.execute(
+        "UPDATE external_call_id_policy
+         SET expired_through_ms = ?1
+         WHERE singleton=1 AND expired_through_ms < ?1",
+        [cutoff.saturating_add(RETRY_CLOCK_SKEW_MS)],
+    )?;
     Ok(())
 }
 

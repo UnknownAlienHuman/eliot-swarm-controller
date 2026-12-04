@@ -568,6 +568,7 @@ pub(crate) struct SendAssociation {
 struct EventProcessor {
     native: NativeClient,
     host: PeerClient,
+    progress: eliot_plugin::runtime_progress::RuntimeProgressPulse,
     sink: CommitSink,
     task: Option<task::TaskSource>,
     credential: String,
@@ -677,7 +678,7 @@ pub(crate) fn spawn(
 }
 
 impl EventHandle {
-    pub(crate) fn set_task_turn_budget(&self, budget: u64) -> Result<()> {
+    pub(crate) fn start_task_turn_clock(&self) -> Result<()> {
         self.task
             .as_ref()
             .ok_or_else(|| {
@@ -686,13 +687,7 @@ impl EventHandle {
                     "Muse events do not belong to a Task Attempt",
                 )
             })?
-            .bind_turn_budget(budget)
-    }
-
-    pub(crate) fn task_time_left(&self, tool_limit: u64) -> Result<Option<u64>> {
-        self.task
-            .as_ref()
-            .map_or(Ok(None), |source| source.work_time_left(tool_limit))
+            .start_turn_clock()
     }
 
     pub(crate) async fn wait_for_terminal(&self, turn: &str, deadline: Instant) -> bool {
@@ -984,6 +979,7 @@ impl EventProcessor {
         Self {
             native,
             host,
+            progress: eliot_plugin::runtime_progress::RuntimeProgressPulse::default(),
             sink,
             task: config.task,
             credential: config.credential,
@@ -2854,6 +2850,18 @@ impl EventProcessor {
             // second time. The first application did the exact
             // session/turn binding and conflict checks.
             return Ok(());
+        }
+        if method != "turn/completed"
+            && let (Some(session_id), Some(turn_id)) = (
+                self.status.session_id.as_deref(),
+                self.status.active_turn_id.as_deref(),
+            )
+            && params.get("sessionId").and_then(Value::as_str) == Some(session_id)
+            && native_notification_turn_id(&params) == Some(turn_id)
+        {
+            let scope = self.task.as_ref().map(|source| json!(source.scope()));
+            self.progress
+                .pulse(Some(self.host.clone()), turn_id, &self.credential, scope);
         }
         self.apply_notification(method, params).await?;
         if let Some(key) = applied_key {

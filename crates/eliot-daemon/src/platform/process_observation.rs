@@ -2,6 +2,7 @@
 use eliot_client::platform::linux_process::LinuxProcessStat;
 use eliot_core::ErrorCode;
 use eliot_core::{Error, ProcessIdentity, ProcessSample, ProcessSnapshot, ProcessState, Result};
+use eliot_plugin::process_activity::ProcessActivitySnapshot;
 #[cfg(any(unix, windows))]
 use eliot_plugin::sync::LockExt;
 use std::sync::{Arc, Mutex};
@@ -79,6 +80,7 @@ struct ObservationState {
     platform: PlatformObserver,
     owner: Option<String>,
     known: Vec<ProcessSample>,
+    activity: ProcessActivitySnapshot,
 }
 
 impl CustodyObserver {
@@ -112,6 +114,7 @@ impl CustodyObserver {
                 platform,
                 owner: None,
                 known: Vec::new(),
+                activity: ProcessActivitySnapshot::UNKNOWN,
             })),
         }
     }
@@ -145,6 +148,7 @@ impl CustodyObserver {
         let snapshot = state
             .platform
             .snapshot_from_sweep(owner, now, sweep, leader_before);
+        state.activity = state.platform.activity_snapshot();
         Ok(state.finish_snapshot(snapshot, now))
     }
 
@@ -159,6 +163,7 @@ impl CustodyObserver {
             })?;
             state.bind_owner(owner)?;
             let snapshot = state.platform.snapshot(owner, now)?;
+            state.activity = state.platform.activity_snapshot();
             Ok(state.finish_snapshot(snapshot, now))
         }
         #[cfg(not(any(unix, windows)))]
@@ -168,6 +173,19 @@ impl CustodyObserver {
                 ErrorCode::Unsupported,
                 "process observation is unsupported",
             ))
+        }
+    }
+
+    /// Most recent ephemeral process-family counters from the same bounded
+    /// custody sweep used for process-state observation.
+    pub fn activity_snapshot(&self) -> ProcessActivitySnapshot {
+        #[cfg(any(unix, windows))]
+        {
+            self.inner.lock_recover().activity
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            ProcessActivitySnapshot::UNKNOWN
         }
     }
 

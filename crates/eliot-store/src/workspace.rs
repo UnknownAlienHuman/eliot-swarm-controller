@@ -90,6 +90,7 @@ pub(super) fn native_branch_checkout<'a>(
     if terminal["item_id"].as_str() != Some(item)
         || terminal["turn_id"].as_str() != Some(turn)
         || terminal["tool"].as_str() != Some(tool)
+        || terminal["command_id"] != start["command_id"]
         || terminal["status"].as_str() != Some("completed")
         || start["native_background"].as_bool() == Some(true)
     {
@@ -112,6 +113,24 @@ pub(super) fn native_branch_checkout<'a>(
             cwd.into(),
             start["native_at_ms"].as_i64().unwrap_or(start_ts),
             fact["native_at_ms"].as_i64()?,
+        )
+    } else if tool == "commandExecution" {
+        // Codex retained the original shell text, cwd and exit code even when
+        // its narrow structured switch mapper could not recognize the command.
+        let command = start["command"].as_str()?;
+        // Older receipts lack a truncation bit. The UTF-8 cap can round down
+        // by up to three bytes when it cuts through a character.
+        if terminal["exit_code"].as_i64() != Some(0)
+            || command.len() >= core::limits::MAX_TOOL_COMMAND_BYTES - 3
+        {
+            return None;
+        }
+        let (branch, cwd) = codex_git_checkout(command, start["cwd"].as_str()?)?;
+        (
+            branch,
+            cwd,
+            start["native_at_ms"].as_i64().unwrap_or(start_ts),
+            terminal["native_at_ms"].as_i64()?,
         )
     } else {
         // The adapter attaches shell_execution_cwd to a successful shell
@@ -142,6 +161,34 @@ pub(super) fn native_branch_checkout<'a>(
             started_at_ms,
             completed_at_ms,
         })
+}
+
+fn codex_git_checkout<'a>(
+    command: &'a str,
+    native_cwd: &'a str,
+) -> Option<(&'a str, std::borrow::Cow<'a, str>)> {
+    if !cfg!(windows) {
+        return direct_git_checkout(command, native_cwd);
+    }
+
+    // A PowerShell tool can fetch before switching and inspect the result
+    // afterward. Recognize a literal top-level command only, with a prefix
+    // that cannot change its cwd. Stop at any unrecognized statement instead
+    // of searching arbitrary shell text for a Git-looking substring.
+    for statement in command.split(';').map(str::trim) {
+        if let Some(checkout) = direct_git_checkout(statement, native_cwd) {
+            return Some(checkout);
+        }
+        if statement != "if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }"
+            && !literal_checkout_words(statement).is_some_and(|words| {
+                matches!(words.as_slice(), ["git" | "git.exe", "fetch", remote, reference]
+                    if !remote.starts_with('-') && !reference.starts_with('-'))
+            })
+        {
+            return None;
+        }
+    }
+    None
 }
 
 /// Read only a direct Git invocation, with an optional literal directory
@@ -176,7 +223,19 @@ fn direct_git_checkout<'a>(
             "-c" | "-C" | "--create" | "--force-create" | "--",
             branch,
         ]
-        | ["checkout", "-b" | "-B", branch] => *branch,
+        | ["checkout", "-b" | "-B", branch]
+        | ["branch", "-m" | "-M" | "--move" | "--force-move", branch] => *branch,
+        [
+            "switch",
+            "-c" | "-C" | "--create" | "--force-create",
+            branch,
+            start_point,
+        ]
+        | ["checkout", "-b" | "-B", branch, start_point]
+            if !start_point.starts_with('-') =>
+        {
+            *branch
+        }
         _ => return None,
     };
     if branch
@@ -3606,11 +3665,6 @@ pub(super) fn request_workspace_cancel_tx(
                 core::FailureOrigin::Swarm,
                 "workspace cancellation was already committed",
             ));
-    }
-    if rules::gate_rule_action_dispatch_tx(tx, stop_id, now, events)?
-        != rules::RuleActionDispatchGate::Ready
-    {
-        return Ok(());
     }
     let old = workspace.clone();
     let outcome = workspace.outcome.get_or_insert_with(|| json!({}));

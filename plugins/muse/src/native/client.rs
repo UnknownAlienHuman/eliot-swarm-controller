@@ -89,18 +89,6 @@ impl NativeStdioConfig for MuseStdioConfig {
                     "MSP pre-admission refusal",
                 ))
         } else {
-            let location = if error.code == -32603
-                && error
-                    .data
-                    .as_ref()
-                    .and_then(|data| data.get("reason"))
-                    .and_then(Value::as_str)
-                    == Some("session_mcp_base_unavailable")
-            {
-                "plugin.muse.native.response.session_mcp_base_unavailable"
-            } else {
-                "plugin.muse.native.response"
-            };
             Err(Error::new(
                 ErrorCode::Unknown,
                 format!(
@@ -110,7 +98,7 @@ impl NativeStdioConfig for MuseStdioConfig {
                     MuseStdioConfig::NATIVE_ERROR_SUFFIX,
                 ),
             )
-            .with_where(location)
+            .with_where("plugin.muse.native.response")
             .with_origin(
                 eliot_core::FailureOrigin::Harness,
                 "MSP native error; upstream error class absent",

@@ -42,6 +42,7 @@ use crate::{
         default_permission_option, parse_permission_request, permission_option_grants,
         prompt_turn_usage, session_usage_from_update,
     },
+    task::TaskSource,
 };
 
 mod checkpoints;
@@ -311,7 +312,10 @@ struct AcceptedHook {
 
 pub(crate) struct State {
     host: PeerClient,
+    progress: eliot_plugin::runtime_progress::RuntimeProgressPulse,
     sink: CommitSink,
+    task_source: Option<TaskSource>,
+    task_association: Option<(String, String)>,
     credential: String,
     agent: String,
     generation: i64,
@@ -322,7 +326,6 @@ pub(crate) struct State {
     native_stop: OrderedStop<NativeStop>,
     stop_barrier_guard: Option<FencedGuard>,
     unknown_native_turn: Option<UnknownNativeTurn>,
-    native_terminal_deadline: Option<Instant>,
     session_ready: bool,
     pending_steer: Option<PendingSteer>,
     /// Lifecycle transitions already emitted per tool call, keyed
@@ -430,7 +433,10 @@ impl State {
         let (settlement, _) = watch::channel(None);
         Self {
             sink: CommitSink::new(host.clone(), credential.clone()),
+            task_source: None,
+            task_association: None,
             host,
+            progress: eliot_plugin::runtime_progress::RuntimeProgressPulse::default(),
             credential,
             agent,
             generation,
@@ -441,7 +447,6 @@ impl State {
             native_stop: OrderedStop::default(),
             stop_barrier_guard: None,
             unknown_native_turn: None,
-            native_terminal_deadline: None,
             session_ready: false,
             pending_steer: None,
             tool_emitted: HashSet::new(),
@@ -482,6 +487,31 @@ impl State {
             checkpoint_root: None,
             checkpoint_resume: false,
         }
+    }
+
+    pub(crate) fn bind_task_source(&mut self, source: TaskSource) {
+        self.task_source = Some(source);
+    }
+
+    pub(crate) fn bind_agent_journal(
+        &mut self,
+        journal: eliot_plugin::peer::journal::Journal,
+        daemon: watch::Receiver<Option<PeerClient>>,
+    ) {
+        self.host = self.host.clone().following(daemon.clone());
+        self.sink
+            .bind_agent_journal(journal, daemon, self.policy.clone());
+    }
+
+    pub(crate) fn is_task(&self) -> bool {
+        self.task_source.is_some()
+    }
+
+    pub(crate) fn task_turn_for_command(&self, op_id: &str) -> Option<&str> {
+        self.task_association
+            .as_ref()
+            .filter(|(command, _)| command == op_id)
+            .map(|(_, turn)| turn.as_str())
     }
 
     pub fn subscribe_settlement(&self) -> watch::Receiver<Option<(String, bool)>> {
@@ -662,36 +692,11 @@ impl State {
         )
         .await?;
         self.reject_pending_steer("Antigravity native turn has no terminal");
-        self.native_terminal_deadline = None;
         self.unknown_native_turn = Some(UnknownNativeTurn {
             turn_id: turn_id.to_owned(),
             opened_at,
         });
         self.pending = None;
-        Ok(())
-    }
-
-    fn refresh_native_terminal_deadline(&mut self) {
-        if self
-            .pending
-            .as_ref()
-            .is_some_and(|pending| pending.command.is_none())
-            && !self.native_stop.is_observed()
-        {
-            self.native_terminal_deadline =
-                Some(Instant::now() + eliot_plugin::session::native_terminal_inactivity());
-        }
-    }
-
-    async fn expire_native_terminal_deadline(&mut self) -> Result<()> {
-        self.native_terminal_deadline = None;
-        if let Some(turn_id) = self.active_turn().map(str::to_owned) {
-            self.settle_unconfirmed_native_turn(
-                &turn_id,
-                "Antigravity did not deliver an ordered terminal before the inactivity deadline",
-            )
-            .await?;
-        }
         Ok(())
     }
 
@@ -855,10 +860,8 @@ impl State {
                 return Err(error);
             }
             self.latch_cancellation(&turn, Some(&turn));
-            self.native_terminal_deadline = Some(Instant::now() + EVENT_DEADLINE);
             return Ok(None);
         }
-        self.refresh_native_terminal_deadline();
         Ok(Some(HookTurnBinding {
             conversation: self.conversation.clone(),
             turn,
@@ -933,9 +936,6 @@ impl State {
         )?;
         let request_id = prepared.request_id().to_owned();
         let (write, guard) = prepared.split();
-        if target.provenance == StopProvenance::Active {
-            self.native_terminal_deadline = Some(Instant::now() + EVENT_DEADLINE);
-        }
         self.native_stop.observe(
             request_id,
             target,
@@ -1095,7 +1095,6 @@ impl State {
         self.record_settlement(turn_id, false);
         self.pending = None;
         self.unknown_native_turn = None;
-        self.native_terminal_deadline = None;
         session_usage
     }
 
@@ -1326,6 +1325,13 @@ impl State {
             data["context_outcomes"] = json!(next_input_outcomes(&pending.context, command));
         }
         let result = self.commit("turn.started", &turn, "started", data).await;
+        if result.is_ok() && self.is_task() {
+            self.task_association = self
+                .pending
+                .as_ref()
+                .and_then(|pending| pending.command.clone())
+                .map(|command| (command, turn));
+        }
         if let Some(pending) = self.pending.as_mut() {
             pending.associated = result.is_ok();
             if let Some(reply) = pending.reply.take() {
@@ -1389,6 +1395,24 @@ impl State {
                     native_id,
                     Some(&ask),
                     "Antigravity permission tool correlation is invalid",
+                )
+                .await;
+        }
+        if self.is_task() {
+            // ACP permission prompts have no Task-scoped approval response path.
+            // A refusal settles the native ask without granting tool access.
+            self.associate().await?;
+            self.commit(
+                "turn.notice",
+                &turn_id,
+                &format!("permission-{}", ask.tool_call_id),
+                json!({"turn_id": turn_id, "code": "permission_unavailable", "message": "Antigravity Task could not request interactive approval"}),
+            ).await?;
+            return client
+                .respond_permission(
+                    native_id,
+                    fallback_permission_outcome(&ask),
+                    Instant::now() + EVENT_DEADLINE,
                 )
                 .await;
         }
@@ -1628,10 +1652,7 @@ impl State {
         ask: Option<&PermissionAsk>,
         reason: &str,
     ) -> Result<()> {
-        let mut source = self.source();
-        let _ = source
-            .record_gap_until(reason, Instant::now() + EVENT_DEADLINE)
-            .await;
+        let _ = self.record_coverage_gap(reason, FAMILIES).await;
         let outcome = ask.map(fallback_permission_outcome);
         client
             .respond_permission(
@@ -1650,10 +1671,7 @@ impl State {
         native_id: Value,
         reason: &str,
     ) -> Result<()> {
-        let mut source = self.source();
-        let _ = source
-            .record_gap_until(reason, Instant::now() + EVENT_DEADLINE)
-            .await;
+        let _ = self.record_coverage_gap(reason, FAMILIES).await;
         client
             .respond_permission(
                 native_id,
@@ -2100,15 +2118,21 @@ impl State {
         if self.load_request_id.is_some() {
             return Ok(());
         }
-        if matches!(
-            &update,
-            AcpUpdate::MessageChunk { .. }
-                | AcpUpdate::ThoughtChunk
-                | AcpUpdate::ToolCall { .. }
-                | AcpUpdate::CompactionSummaryChunk
-        ) || matches!(&update, AcpUpdate::ToolCallUpdate { tool_call_id, .. } if self.tools.contains_key(tool_call_id))
+        if let Some(pending) = self.pending.as_ref()
+            && matches!(
+                &update,
+                AcpUpdate::MessageChunk { .. }
+                    | AcpUpdate::ThoughtChunk
+                    | AcpUpdate::ToolCall { .. }
+                    | AcpUpdate::ToolCallUpdate { .. }
+            )
         {
-            self.refresh_native_terminal_deadline();
+            self.progress.pulse(
+                Some(self.host.clone()),
+                &pending.turn,
+                &self.credential,
+                None,
+            );
         }
         let unknown_tool_status = match &update {
             AcpUpdate::ToolCall { status, .. } => Some(status.as_deref().unwrap_or("missing")),
@@ -2357,6 +2381,9 @@ impl State {
         }
         self.session_usage = Some(usage.clone());
         self.session_usage_turn = turn.clone();
+        if self.is_task() {
+            return;
+        }
         if self
             .pending
             .as_ref()
@@ -2432,7 +2459,11 @@ impl State {
             data["command_id"] = json!(command);
         }
         self.policy.redact_values(&mut data);
-        self.source().commit_message(native_id, data).await?;
+        if let Some(source) = &self.task_source {
+            source.retain("message.completed", native_id, data).await?;
+        } else {
+            self.source().commit_message(native_id, data).await?;
+        }
         Ok(())
     }
 
@@ -2921,6 +2952,9 @@ impl State {
             ));
         }
         let id = event_id(&self.conversation, turn, item, kind, "agy", "Antigravity")?;
+        if let Some(source) = &self.task_source {
+            return source.retain(kind, id, data).await;
+        }
         self.source().commit_event(kind, id, data).await
     }
 
@@ -2992,10 +3026,14 @@ impl State {
             self.record_settlement(turn, false);
         }
         if report_gap && !self.gap_reported && !self.writes_blocked {
-            let mut source = self.source();
-            let _ = source.record_gap(reason).await;
+            if self.is_task() {
+                let _ = self.record_coverage_gap(reason, FAMILIES).await;
+            } else {
+                let _ = self.source().record_gap(reason).await;
+            }
         }
-        if report_gap && !std::mem::replace(&mut self.stream_loss_reported, true) {
+        if report_gap && !self.is_task() && !std::mem::replace(&mut self.stream_loss_reported, true)
+        {
             let update = SourceHealthUpdate::new(&self.agent, self.generation, "stream", "stale");
             if let Ok(mut request) = serde_json::to_value(update) {
                 request["credential"] = json!(self.credential);
@@ -3015,6 +3053,15 @@ impl State {
     }
 
     async fn record_coverage_gap(&mut self, reason: &str, families: &[&str]) -> Result<()> {
+        if self.is_task() {
+            self.gap_reported = true;
+            let item = format!("gap-{}", Ulid::generate());
+            let turn = self.active_turn().map(str::to_owned);
+            return self.commit(
+                "turn.notice", turn.as_deref().unwrap_or("session"), &item,
+                json!({"code": "native_source_gap", "turn_id": turn, "reason": reason, "families": families}),
+            ).await;
+        }
         self.source().record_coverage_gap(reason, families).await
     }
 
@@ -3085,9 +3132,7 @@ pub(crate) fn spawn(
                 Frame(Option<AgyFrame>),
                 StreamClosed(bool),
                 Hook(Option<AcceptedHook>),
-                NativeDeadline,
             }
-            let native_terminal_deadline = state.lock().await.native_terminal_deadline;
             let next = tokio::select! {
                 biased;
                 frame = frames.recv() => Next::Frame(frame),
@@ -3095,17 +3140,8 @@ pub(crate) fn spawn(
                     Next::StreamClosed(changed.is_err())
                 }
                 callback = hook_rx.recv(), if hooks_open => Next::Hook(callback),
-                _ = eliot_plugin::retry::wait_until(native_terminal_deadline) => {
-                    Next::NativeDeadline
-                }
             };
             match next {
-                Next::NativeDeadline => {
-                    let mut state = state.lock().await;
-                    if let Err(error) = state.expire_native_terminal_deadline().await {
-                        state.lose_observation(&error).await;
-                    }
-                }
                 Next::StreamClosed(closed) => {
                     if closed {
                         stream_open = false;
@@ -3249,6 +3285,10 @@ async fn handle_hook_callback(
         }
         return Ok(());
     }
+    if state.lock().await.is_task() {
+        let _ = callback.respond(HookOutput::empty()).await;
+        return Ok(());
+    }
     let opened = if origin_is_live && input.starts_execution() {
         state
             .lock()
@@ -3266,7 +3306,6 @@ async fn handle_hook_callback(
     let live_binding = {
         let mut state = state.lock().await;
         if origin_is_live && state.hook_binding_is_live(&binding) {
-            state.refresh_native_terminal_deadline();
             if state.checkpoints.is_none()
                 && let Some(path) = callback.input().transcript_path.as_deref()
                 && let Some(root) = state.checkpoint_root.as_deref()

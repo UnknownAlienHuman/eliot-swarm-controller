@@ -13,16 +13,16 @@ use super::{Principal, Router, hierarchy, principal_name};
 use super::{RpcParams, RpcReply};
 use crate::git_monitor::{GitProbe, PatchRead};
 use eliot_core::{
-    Error, Event, Result, SubmitCommand,
+    Error, Result,
     api::{
         AgentPatchDigestRequest, AgentPatchDigestResponse, ClaimListRequest, ClaimView,
-        MAX_PATCH_DIGEST_OUTSIDE_CLAIMS, PatchDigestFile, ProjectRegistrationView,
-        TaskVerdictSubject, advisory_claim_matches, is_git_oid,
+        MAX_PATCH_DIGEST_OUTSIDE_CLAIMS, PatchDigestFile, TaskVerdictSubject,
+        advisory_claim_matches, is_git_oid,
     },
     limits::MAX_EVENT_BYTES,
 };
 use serde_json::Value;
-use std::{collections::BTreeSet, path::Path, sync::Arc};
+use std::{collections::BTreeSet, path::Path};
 
 /// Most entries one digest list carries; `truncated` says when one was cut.
 const MAX_ENTRIES: usize = 100;
@@ -158,15 +158,8 @@ impl Router {
     ) -> Result<RpcReply<eliot_core::api::AgentPatchDigestResponse>> {
         let request: AgentPatchDigestRequest = params.decode()?;
         request.validate()?;
-        let (digest, _) = self
-            .build_agent_patch_digest(
-                &request.id,
-                request.generation,
-                None,
-                None,
-                false,
-                principal,
-            )
+        let digest = self
+            .build_agent_patch_digest(&request.id, request.generation, principal)
             .await?;
         let mut digest = RpcReply::encode(digest)
             .map_err(|_| Error::new(ErrorCode::Internal, "patch digest could not be encoded"))?;
@@ -175,121 +168,15 @@ impl Router {
         Ok(digest)
     }
 
-    /// Attach the existing patch digest to one rule launch, after binding it
-    /// to the event's exact Agent generation, workspace, base and fingerprint.
-    /// The content is placed only in the review command text, never in the event.
-    pub(crate) async fn attach_rule_patch_digest(
-        &self,
-        rule_principal: &str,
-        project: Option<&ProjectRegistrationView>,
-        event: &Event,
-        request: &mut SubmitCommand,
-    ) -> Result<bool> {
-        if request.verb != "launch" {
-            return Err(Error::new(
-                ErrorCode::Invalid,
-                "patch digest attachment requires a launch action",
-            ));
-        }
-        let principal = match project {
-            None if rule_principal == "owner" => Principal::Owner,
-            Some(project) if rule_principal == format!("project:{}", project.id) => {
-                Principal::ProjectRule {
-                    registration: Box::new(project.clone()),
-                }
-            }
-            _ => {
-                return Err(Error::new(
-                    ErrorCode::NotAllowed,
-                    "patch digest attachment does not match the rule authority",
-                ));
-            }
-        };
-        if let Some(project) = project {
-            self.verify_project_rule_submission_authority(std::slice::from_ref(request), project)
-                .await?;
-        }
-        if !matches!(
-            event.kind.as_str(),
-            "turn.completed" | "project.worktree.check.passed"
-        ) || (event.kind == "turn.completed" && event.data["project_check"] != "off")
-        {
-            return Ok(false);
-        }
-        let (Some(agent), Some(generation), Some(workspace), Some(base), Some(fingerprint)) = (
-            event.agent.as_deref(),
-            event.generation,
-            event
-                .subject
-                .as_ref()
-                .and_then(|subject| subject.workspace.as_deref()),
-            event.data.pointer("/worktree/base").and_then(Value::as_str),
-            event
-                .data
-                .pointer("/worktree/fingerprint")
-                .and_then(Value::as_str),
-        ) else {
-            return Ok(false);
-        };
-        if !is_git_oid(base) {
-            return Ok(false);
-        }
-        let (digest, observed_fingerprint) = match self
-            .build_agent_patch_digest(
-                agent,
-                Some(generation),
-                Some(workspace),
-                Some(base),
-                true,
-                &principal,
-            )
-            .await
-        {
-            Ok(snapshot) => snapshot,
-            Err(error) if matches!(error.code.as_str(), "stale_generation" | "stale_workspace") => {
-                return Ok(false);
-            }
-            Err(error) => return Err(error),
-        };
-        if observed_fingerprint.as_deref() != Some(fingerprint)
-            || digest.base.as_deref() != Some(base)
-        {
-            return Ok(false);
-        }
-        let text = request
-            .args
-            .get("text")
-            .and_then(Value::as_str)
-            .ok_or_else(|| {
-                Error::new(
-                    ErrorCode::Invalid,
-                    "patch digest attachment requires launch text",
-                )
-            })?;
-        let mut digest = serde_json::to_value(digest).map_err(|_| {
-            Error::new(
-                ErrorCode::Internal,
-                "patch digest prompt could not be encoded",
-            )
-        })?;
-        self.secret_policy_snapshot().redact_values(&mut digest);
-        request.args["text"] =
-            Value::String(append_patch_digest_prompt(text, digest, fingerprint)?);
-        Ok(true)
-    }
-
     async fn build_agent_patch_digest(
         &self,
         id: &str,
         generation: Option<i64>,
-        expected_workspace: Option<&str>,
-        expected_base: Option<&str>,
-        include_fingerprint: bool,
         principal: &Principal,
-    ) -> Result<(AgentPatchDigestResponse, Option<String>)> {
+    ) -> Result<AgentPatchDigestResponse> {
         let (agent, workspace, base, common) = {
             let store = self.inner.store.lock().await;
-            let agent = load_patch_agent(&store, principal, id, generation, include_fingerprint)?;
+            let agent = load_patch_agent(&store, principal, id, generation)?;
             if generation.is_some_and(|generation| generation != agent.generation) {
                 return Err(Error::new(
                     ErrorCode::StaleGeneration,
@@ -306,68 +193,30 @@ impl Router {
                     )
                 })?
                 .to_owned();
-            if expected_workspace.is_some_and(|expected| expected != workspace)
-                || expected_base.is_some_and(|expected| agent.base_oid.as_deref() != Some(expected))
-            {
-                return Err(Error::new(
-                    ErrorCode::StaleWorkspace,
-                    "the patch digest Agent workspace or base differs from the event snapshot",
-                ));
-            }
-            let binding = if expected_base.is_none() {
-                store.get_workspace_by_path(&workspace)?
-            } else {
-                None
-            };
+            let binding = store.get_workspace_by_path(&workspace)?;
             let common = binding
                 .as_ref()
                 .map(|binding| binding.repo_common_dir.clone());
-            let base = expected_base
-                .map(str::to_owned)
-                .or_else(|| binding.map(|binding| binding.base_oid));
+            let base = binding.map(|binding| binding.base_oid);
             (agent, workspace, base, common)
         };
-        let read = if include_fingerprint {
-            Arc::new(
-                GitProbe::new()?
-                    .patch_read_with_fingerprint(&workspace, base.as_deref())
-                    .await?,
+        let read = self
+            .inner
+            .recent_patch_reads
+            .read(
+                &self.inner.monitoring,
+                &workspace,
+                common.as_deref(),
+                base.as_deref(),
             )
-        } else {
-            self.inner
-                .recent_patch_reads
-                .read(
-                    &self.inner.monitoring,
-                    &workspace,
-                    common.as_deref(),
-                    base.as_deref(),
-                )
-                .await?
-        };
-        let fingerprint = read.fingerprint.clone();
+            .await?;
         let (claims, attributed_paths, attributed_truncated, exclusively_bound) = {
             let store = self.inner.store.lock().await;
-            let current = load_patch_agent(
-                &store,
-                principal,
-                &agent.id,
-                Some(agent.generation),
-                include_fingerprint,
-            )?;
+            let current = load_patch_agent(&store, principal, &agent.id, Some(agent.generation))?;
             if current.generation != agent.generation {
                 return Err(Error::new(
                     ErrorCode::StaleGeneration,
                     "the patch digest requires the current Agent generation",
-                ));
-            }
-            if expected_workspace
-                .is_some_and(|expected| current.workspace.as_deref() != Some(expected))
-                || expected_base
-                    .is_some_and(|expected| current.base_oid.as_deref() != Some(expected))
-            {
-                return Err(Error::new(
-                    ErrorCode::StaleWorkspace,
-                    "the patch digest Agent workspace or base changed during the snapshot",
                 ));
             }
             let claims = store
@@ -435,15 +284,12 @@ impl Router {
         })
         .await
         .map_err(|_| Error::new(ErrorCode::Internal, "patch digest task failed"))?;
-        Ok((
-            AgentPatchDigestResponse {
-                agent: agent.id,
-                generation: agent.generation,
-                outside_claims_declared,
-                ..digest
-            },
-            fingerprint,
-        ))
+        Ok(AgentPatchDigestResponse {
+            agent: agent.id,
+            generation: agent.generation,
+            outside_claims_declared,
+            ..digest
+        })
     }
 }
 
@@ -452,19 +298,7 @@ fn load_patch_agent(
     principal: &Principal,
     id: &str,
     generation: Option<i64>,
-    guarded_review: bool,
 ) -> Result<eliot_core::Agent> {
-    if guarded_review && let Principal::ProjectRule { registration } = principal {
-        return store
-            .get_agent(id)?
-            .filter(|agent| agent.project == registration.id)
-            .ok_or_else(|| {
-                Error::new(
-                    ErrorCode::NotAllowed,
-                    "review author is outside the registered project",
-                )
-            });
-    }
     hierarchy::authorize_agent_read(store, principal, id, generation)?;
     store
         .get_agent(id)?

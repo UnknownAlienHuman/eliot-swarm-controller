@@ -727,23 +727,6 @@ pub fn segmented(segments: Vec<KeyedView>) -> View {
         .into()
 }
 
-/// A pane tab (Monitor, Details): a subtle button; the selected tab is a
-/// default button (`.content(pane_tab_label(..))` last).
-pub fn pane_tab(selected: bool) -> Button {
-    if selected {
-        Button::new()
-    } else {
-        Button::new().style(ButtonStyle::Subtle)
-    }
-}
-
-/// A pane tab's label.
-pub fn pane_tab_label(label: &str) -> View {
-    text(label.to_owned(), style::CHIP)
-        .vertical_alignment(VerticalAlignment::Center)
-        .into()
-}
-
 /// The search field of a pane or page: the native text box (its
 /// placeholder names what it searches).
 pub fn search_field(field: TextBox) -> View {
@@ -863,34 +846,6 @@ pub fn composer_card(place: Grid, content: impl Into<View>) -> View {
                 spacing::ROW,
             ))
             .content(content),))
-        .into()
-}
-
-/// The header's status pill: the tone's mark and a caption of at most
-/// `label_width` that also trims to the room the pill is given (a grid, as
-/// a horizontal stack never trims).
-pub fn status_pill(tone: StatusTone, label: &str) -> View {
-    Border::new()
-        .min_height(height::BADGE)
-        .corner_radius(radius::CONTROL)
-        .border_brush(ThemeBrush::CardStroke)
-        .border_thickness(Thickness::uniform(layout::HAIRLINE))
-        .padding(Thickness::xy(spacing::SM, 0.0))
-        .horizontal_alignment(HorizontalAlignment::Left)
-        .vertical_alignment(VerticalAlignment::Center)
-        .automation_name(label)
-        .content(row_grid(
-            // A pill is its own block: work starting there shows the
-            // native progress indicator beside its words (§4.2); rows keep
-            // the static marks, with no ring.
-            match tone {
-                StatusTone::Pending => Some(spinner()),
-                _ => status_mark(tone, layout::BADGE_DOT),
-            },
-            trimmed(label, style::CAPTION).into(),
-            None,
-            spacing::CHIP_GAP,
-        ))
         .into()
 }
 

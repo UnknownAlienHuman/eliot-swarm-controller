@@ -64,7 +64,7 @@ Use the optional `profiles.<id>.process_requirements` table to require OS isolat
 For an explicit Claude shell environment requirement, set `require_shell_credential_protection = true` in the same table. See the [Claude Code adapter](plugins/claude-code.md#инварианты-безопасности) for the qualified version, OS and scope.
 
 **Донор:** Stage 6 qualification and launch sources are `crates/eliot-daemon/src/router/catalog.rs:143`, `crates/eliot-daemon/src/config.rs:1833` and `crates/eliot-daemon/src/plugin_host/host.rs:3932`.
-Stage 12 trigger format and acceptance are in `crates/eliot-core/src/api/definitions.rs:1426` and `crates/eliot-store/src/definitions.rs:302`. Admission and checkpoint settlement use `crates/eliot-store/src/trigger_checkpoints.rs:95`.
+Stage 12 trigger format and acceptance are in `crates/eliot-core/src/api/definitions.rs:1426` and `crates/eliot-store/src/definitions.rs:302`. Admission and checkpoint settlement use `crates/eliot-store/src/trigger_checkpoints.rs:95`. Extension configuration uses `crates/eliot-store/src/definitions.rs` and `crates/eliot-daemon/src/config/settings.rs`.
 | Grant | rev, principal=(iss, sub), projects, methods, expires_utc. Только owner изменяет; default deny для remote, local owner не требует Grant |
 
 Конкретная регистрация локального Project не требует App, ruleset, отдельного пользователя ОС, JWKS или сетевого фильтра. Doctor сообщает состояние каждой выбранной возможности; необязательная возможность со статусом unsupported не блокирует работу остальных. Hardened выбирается явно, с проверенной реализацией его ограничений на данной ОС ([security.md](security.md)).
@@ -78,6 +78,21 @@ An accepted workflow can require external CI only for named projects. Under `[ex
 Config API сохраняет целую проверенную ревизию в Store до применения/экспорта; прямое редактирование экспортного файла не меняет работающий демон. Bootstrap нового data-dir может импортировать первоначальный config.toml один раз. Дальше `config edit` изменяет регистрацию/локальную политику, `routes edit` — accounts/routes, `workflow edit` — конвейер; все используют тот же admission, expected_rev и id. Каждая принятая правка routes.toml получает `routes_rev`. Перед новым запуском, resume и применением Gate вида claim/replace_executor демон сверяет закреплённые `route_binding` с текущими определением выбранного Route, effective ProcessProfile и явным fallback. Binding остаётся действительным после несвязанной правки; смена или удаление выбранного Route, изменение его harness/verified_version/model/account/ProcessProfile либо отзыв fallback требует пересчёта до эффекта. Идентификатор Route сам по себе не даёт права незаметно привязаться к новой конфигурации. Эти проверки используют актуальные применимые Hold, account capacity и reserve с учётом уже принятого резерва по [routing.md](routing.md). Изменение routes.toml не создаёт новый owner prompt, если выбранная привязка и явное разрешение fallback остаются действительными; оно не инвалидирует Gate для artifact/review/merge. Правка Project, Grant или SecretRef не становится доступной через агентский principal. Локальный файл/ACL одного пользователя не защищает от вредоносного процесса того же владельца.
 
 На этапе 12 имена внешних CLI-подкоманд в config.toml ссылаются на ProcessProfile по [cli-mcp.md](cli-mcp.md#расширения-cli). Это часть той же принятой конфигурации: owner edit с id/expected_rev, Store COMMIT и экспорт; отдельного реестра или writer у CLI нет. В первом срезе запуск доступен только локальному owner после проверки исходной identity. Read-only проекция содержит разрешённые вызывающему поля запуска без значений SecretRef и без Attempt credentials; использование профиля этой командой не создаёт Task/Attempt или route_binding. Неподдержанные требования профиля не ослабляются молча.
+
+`swarm config get` показывает принятую ревизию и два управляемых раздела. `swarm --id ID config edit FILE --expected-rev REV` заменяет их целиком. Остальные параметры config.toml обслуживает существующий settings API. Для удаления всех расширений передайте пустой TOML. На Windows используйте абсолютные пути Windows, на Linux — абсолютные пути Linux.
+
+```toml
+[extensions]
+example = "example-process"
+
+[process_profiles.example-process]
+executable = "/opt/tools/example"
+args = ["--mode", "local"]
+cwd = "/work/project"         # необязательно, иначе cwd вызывающего CLI
+pass_env = ["LANG"]            # необязательно, только имена переменных
+```
+
+`config.edit` сохраняет снимок и квитанцию в Store. После COMMIT демон обновляет эти разделы config.toml. При неопределённом исходе экспорта повтор с тем же id возвращает исходную принятую ревизию и экспортирует текущую. После рестарта демон также экспортирует текущую ревизию. Прямые изменения экспортированных разделов не меняют авторизацию запуска.
 
 ```toml
 [project.eliot]
@@ -147,8 +162,6 @@ child_attempts = 4             # детская порция корню за к�
 child_wall_hours = 2
 
 [limits]
-turn_max_min = 60
-tool_max_min = 20
 daemon_lost_min = 10      # runtime останавливает харнесс, если демон недоступен дольше (в протоколе — секунды)
 claim_ttl_min = 10
 check_ttl_min = 30
@@ -163,7 +176,7 @@ disk_reserve_mb = 256     # минимальный резерв тома; 5% —
 
 Task definition имеет `mode = "direct"` по умолчанию или `mode = "aggregate"`. Aggregate root — `kind = "report"`, начинается в `held(children)` с `plan_ready = false`; bounded manager Attempt планирует на том же goal budget, без отдельного analyst split. Принятый полный child plan применяется атомарно только после остановки и drain менеджера; retained child ids/revisions, новые определения, budget allocations и criteria mapping проходят валидацию вместе. Детали переходов и полей — [automata.md](automata.md) и [task-controller.md](task-controller.md).
 
-Пороги детектора (тишина, нет прогресса, отказы ревью, дедлайны ходов, false_done) в этот файл не входят: их место — [task-controller.md](task-controller.md), до замера они стартовые (гипотеза).
+Пороги качества завершённых ходов и отказы ревью в этот файл не входят: их место — [task-controller.md](task-controller.md). Единое внутреннее 30-минутное окно застоя открытого хода определено в [runtime.md](runtime.md), а не настраивается в workflow.
 
 [checks.*]: обязательная проверка без gate или artifact — ошибка схемы. Поддержанный artifact — `subject.commit`: неизменный commit проверяемого дерева; для no_change это база, без фиктивного Candidate. Команда задаётся полностью; неописанные подстановки вроде `{crate}` отклоняются до запуска. Набор проверок выбирается для задачи и закрепляется в ревизии workflow; пример не требует запускать весь workspace. exclusive — имя ресурса, который проверка занимает одна.
 
@@ -187,7 +200,6 @@ account = "acct-1"
 priority = 1
 fallback = []                  # только явно разрешённые владельцем route id, без циклов
 price = "unknown"              # "unknown" или [вход, выход] в USD за 1M токенов
-turn_max_min = 55              # необязательно; не выше общего и нативного предела
 verified_version = "<проверенная версия>" # заменяется фактической версией после квалификации; обновление харнесса переквалифицируется само (hooks.md)
 
 [probe]
@@ -213,6 +225,32 @@ unreachable_polls = 3          # N неудачных опросов подря�
 Принятая ревизия `triggers.toml` хранится в Store. Cron создаёт Task из шаблона по расписанию. On_event по Event заданного вида и фильтру создаёт Task или отправляет сообщение. Оба действия проходят обычный admission и конвейер.
 
 Формат записи включает `[[trigger]]`, уникальный `id`, `enabled` (по умолчанию true), `workflow` (`default`), ровно одно из `cron` или `on_event` и `action`. Cron задаёт пятичастное `expression` и обязательную IANA `timezone`. On_event задаёт `kind` и фильтр равенств разрешённых полей. Для `action.kind = "task"` CLI принимает `template` с путём к JSON-определению Task относительно файла триггеров либо встроенное `definition`. `triggers.edit` получает готовое определение Task и фиксирует его в принятой ревизии. Действие `message` принимает `to` с каноническим ID агента и `text`. `triggers.get` возвращает принятые определения и checkpoint.
+
+A cron trigger that creates a direct change Task can select a folder brief.
+Set `trigger.folder.key` to the original assignment key, `trigger.folder.path`
+to the absolute brief directory and `trigger.folder.max_busy` to its active
+Task limit. The accepted Task template supplies the registered Project, scope,
+goal and required workflow checks. Intake binds the brief text to
+`source_request`. Use
+`swarm triggers folder-intake ID --expected-rev REV [--include BRIEF]`
+for an explicit admission and retain the printed mutation ID for receipt replay.
+[Folder intake and deduplication](task-controller.md#folder-intake)
+
+Before upgrading a Store that uses legacy automation, pause its owner and project
+Rules and folder assignments with the previous release. Reconcile outstanding
+Rule, timer and Run effects by their original command IDs on that release. The
+new daemon refuses cutover while it finds unresolved effects or active legacy
+automation configuration. Keep the legacy data and the previous executable
+available until the new configuration is accepted.
+
+Express scheduled Task creation as cron. Express event-driven Task creation and
+delivery to a fixed Agent as `on_event`, using supported equality filters.
+Move required check and review behavior to the accepted workflow and Project
+policy. Enter a folder's new cron schedule explicitly and keep its assignment
+key and required checks. Interval or one-shot timers, dynamic Rule actions
+and arbitrary executable actions require an explicit replacement or retirement
+decision before switching. The trigger API accepts complete definitions with
+an expected revision and a mutation ID.
 
 Идентичность срабатывания — (trigger id, ревизия, плановое время UTC) для cron или (trigger id, ревизия, Event.seq) для события; из неё получается устойчивый admission id. Scheduler хранит в Store курсор и не больше одного pending firing на trigger id. Правка сохраняет прежний pending с исходной ревизией и источником. До отправки pending сохраняется. Обычный Task или Envelope, его admission receipt и продвижение курсора фиксируются одной транзакцией Store. Окончательный отказ продвигает курсор при закрытии pending. После принятия действие принадлежит обычной Task/Delivery. Её последующая предметная неудача не отключает trigger.
 

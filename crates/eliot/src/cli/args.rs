@@ -1,7 +1,7 @@
 //! Clap argument definitions for the `swarm` CLI, kept apart from dispatch.
 use super::support::{DEFAULT_WAIT_SECONDS, PAGE_SIZE};
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use std::path::PathBuf;
+use std::{ffi::OsString, path::PathBuf};
 
 #[derive(Args)]
 pub(crate) struct GenerationArgs {
@@ -64,7 +64,7 @@ pub(crate) struct Cli {
     pub(crate) _no_input: bool,
 
     /// External ULID for a durable mutation. Eliot prints generated IDs before sending.
-    #[arg(long, global = true, value_name = "ULID")]
+    #[arg(long, alias = "mutation-id", global = true, value_name = "ULID")]
     pub(crate) id: Option<String>,
 
     #[command(subcommand)]
@@ -83,6 +83,10 @@ pub(crate) enum CliCommand {
     Artifact(ArtifactArgs),
     /// Read or save unified daemon settings with revision checking.
     Settings(SettingsArgs),
+    /// Read or edit the accepted extension configuration.
+    Config(DefinitionsArgs),
+    /// Run an explicitly configured owner extension in the foreground.
+    Extension(ExtensionArgs),
     /// Read, edit or qualify an accepted route.
     Routes(RoutesArgs),
     /// Read or edit the accepted workflow definition.
@@ -120,10 +124,6 @@ pub(crate) enum CliCommand {
     Provider(ProviderArgs),
     /// Read owner-registered project authority.
     Project(ProjectArgs),
-    /// Read or edit automation rules, or catch up one loaded rule.
-    Rule(RuleArgs),
-    /// List, show or manually run a startup-loaded timer.
-    Timer(TimerArgs),
     /// Set, read or drive one Agent's Eliot-mode Goal.
     Goal(GoalArgs),
     /// Discover one page of native sessions through an explicit profile.
@@ -182,8 +182,6 @@ pub(crate) enum CliCommand {
     Usage(UsageArgs),
     /// Run local Git operations through the daemon.
     Git(GitArgs),
-    /// Restore a retained private work-truth checkpoint.
-    Checkpoint(CheckpointArgs),
     /// Read Git task records bound to an Agent generation.
     Binding(BindingArgs),
     /// Create, edit or read durable Task definitions.
@@ -387,6 +385,23 @@ pub(crate) struct DefinitionsArgs {
 }
 
 #[derive(Args)]
+pub(crate) struct ExtensionArgs {
+    #[command(subcommand)]
+    pub(crate) command: ExtensionCommand,
+}
+
+#[derive(Subcommand)]
+pub(crate) enum ExtensionCommand {
+    /// Start NAME and pass any arguments after -- to it.
+    Run {
+        #[arg(value_name = "NAME")]
+        name: String,
+        #[arg(last = true, value_name = "ARGS")]
+        args: Vec<OsString>,
+    },
+}
+
+#[derive(Args)]
 pub(crate) struct TriggersArgs {
     #[command(subcommand)]
     pub(crate) command: TriggersCommand,
@@ -413,6 +428,15 @@ pub(crate) enum TriggersCommand {
         inline: Option<String>,
         #[arg(long, value_name = "REVISION", required = true)]
         expected_rev: i64,
+    },
+    /// Manually admit the newest supported folder brief for a folder trigger.
+    FolderIntake {
+        #[arg(value_name = "TRIGGER")]
+        trigger: String,
+        #[arg(long, value_name = "REVISION", required = true)]
+        expected_rev: i64,
+        #[arg(long, value_name = "BRIEF")]
+        include: Option<String>,
     },
 }
 
@@ -493,18 +517,6 @@ pub(crate) struct ProviderArgs {
 pub(crate) struct ProjectArgs {
     #[command(subcommand)]
     pub(crate) command: ProjectCommand,
-}
-
-#[derive(Args)]
-pub(crate) struct RuleArgs {
-    #[command(subcommand)]
-    pub(crate) command: RuleCommand,
-}
-
-#[derive(Args)]
-pub(crate) struct TimerArgs {
-    #[command(subcommand)]
-    pub(crate) command: TimerCommand,
 }
 
 #[derive(Args)]
@@ -959,12 +971,6 @@ pub(crate) struct GitArgs {
 }
 
 #[derive(Args)]
-pub(crate) struct CheckpointArgs {
-    #[command(subcommand)]
-    pub(crate) command: CheckpointCommand,
-}
-
-#[derive(Args)]
 pub(crate) struct BindingArgs {
     #[command(subcommand)]
     pub(crate) command: BindingCommand,
@@ -1016,7 +1022,7 @@ pub(crate) enum TaskCommand {
     Note(TaskFactArgs),
     /// Record a blocking reason for the authenticated Task Attempt.
     Blocked(TaskFactArgs),
-    /// Create a Task under a registered Project from a complete JSON definition. Requires --project and --id.
+    /// Create a Task under a registered Project from a complete JSON definition.
     Create {
         /// Registered Project ID that owns the Task.
         #[arg(long)]
@@ -1037,7 +1043,7 @@ pub(crate) enum TaskCommand {
         )]
         definition_json: Option<String>,
     },
-    /// Edit a ready, claimed, running, or held Task. Requires --id and a complete JSON definition.
+    /// Edit a ready, claimed, running, or held Task with a complete JSON definition.
     Edit {
         #[arg(long)]
         task_id: String,
@@ -1059,7 +1065,7 @@ pub(crate) enum TaskCommand {
         )]
         definition_json: Option<String>,
     },
-    /// Cancel a Task at the expected revision. Requires --id.
+    /// Cancel a Task at the expected revision.
     Cancel {
         #[arg(long)]
         task_id: String,
@@ -1068,7 +1074,7 @@ pub(crate) enum TaskCommand {
         #[arg(long)]
         reason: String,
     },
-    /// Pause a Task at the expected revision. Requires --id.
+    /// Pause a Task at the expected revision.
     Stop {
         #[arg(long)]
         task_id: String,
@@ -1077,14 +1083,14 @@ pub(crate) enum TaskCommand {
         #[arg(long)]
         reason: String,
     },
-    /// Remove the owner pause from a Task at the expected revision. Requires --id.
+    /// Remove the owner pause from a Task at the expected revision.
     Resume {
         #[arg(long)]
         task_id: String,
         #[arg(long, value_parser = clap::value_parser!(i64).range(1..))]
         expected_rev: i64,
     },
-    /// Deliver text to the current Task Attempt turn. Requires --id.
+    /// Deliver text to the current Task Attempt turn.
     Steer {
         #[arg(value_name = "TASK_ID")]
         task_id: String,
@@ -1097,7 +1103,7 @@ pub(crate) enum TaskCommand {
         #[arg(long)]
         attempt_id: String,
     },
-    /// Interrupt the current Task Attempt turn. Requires --id.
+    /// Interrupt the current Task Attempt turn.
     Interrupt {
         #[arg(value_name = "TASK_ID")]
         task_id: String,
@@ -1115,7 +1121,7 @@ pub(crate) enum TaskCommand {
         #[arg(value_name = "OP_ID")]
         op_id: String,
     },
-    /// Retry an infrastructure-held Task after repairing the cause. Requires --id.
+    /// Retry an infrastructure-held Task after repairing the cause.
     InfraFixed {
         #[arg(long)]
         task_id: String,
@@ -1163,7 +1169,7 @@ pub(crate) enum TaskCommand {
         #[arg(long)]
         after: Option<String>,
     },
-    /// Read one Task section at an optional revision and byte offset.
+    /// Read one Task section, or `detail` for retained Attempt, turn and Stop WIP receipts.
     Get {
         #[arg(long)]
         task_id: String,
@@ -1207,49 +1213,6 @@ pub(crate) enum BindingCommand {
         content_digest: Option<String>,
         #[arg(long)]
         offset: Option<usize>,
-    },
-}
-
-#[derive(Subcommand)]
-pub(crate) enum CheckpointCommand {
-    /// Page the retained Git checkpoints for an Agent generation.
-    List {
-        #[arg(long)]
-        agent: String,
-        #[arg(long)]
-        generation: i64,
-        #[arg(long, default_value_t = 50)]
-        limit: usize,
-        /// JSON cursor returned as next by the preceding page.
-        #[arg(long)]
-        cursor: Option<String>,
-    },
-    /// Read metadata for one retained checkpoint at its exact Git object ID.
-    Get {
-        #[arg(long)]
-        agent: String,
-        #[arg(long)]
-        generation: i64,
-        #[arg(long)]
-        checkpoint_ref: String,
-        #[arg(long)]
-        oid: String,
-        #[arg(long, default_value_t = 50)]
-        limit: usize,
-        /// JSON cursor returned as next by the preceding page.
-        #[arg(long)]
-        cursor: Option<String>,
-    },
-    /// Restore staged and unstaged layers into a clean worktree at the captured HEAD.
-    Restore {
-        #[arg(long, value_name = "AGENT")]
-        agent: String,
-        #[arg(long, value_name = "GENERATION", value_parser = clap::value_parser!(i64).range(0..))]
-        generation: i64,
-        #[arg(long = "checkpoint-ref", value_name = "REF")]
-        checkpoint_ref: String,
-        #[arg(long, value_name = "PATH")]
-        workspace: String,
     },
 }
 
@@ -2201,124 +2164,6 @@ pub(crate) struct ProviderClearHoldArgs {
     pub(crate) corrective_evidence: String,
     #[arg(long, value_name = "ID")]
     pub(crate) expected_probe_command: Option<String>,
-}
-
-#[derive(Subcommand)]
-pub(crate) enum RuleCommand {
-    /// List loaded rules in the selected namespace.
-    List {
-        #[arg(long, value_name = "PROJECT")]
-        project: Option<String>,
-        #[arg(long, value_name = "RULE")]
-        after: Option<String>,
-        #[arg(long, default_value_t = eliot_core::api::RuleListRequest::default().limit)]
-        limit: usize,
-    },
-    /// Show the loaded rule state and current/retiring cursor progress.
-    Show(RuleShowArgs),
-    /// Read the source TOML and revision of a rule file.
-    Read(RuleFileArgs),
-    /// Create a rule file, or replace it when its revision still matches.
-    Save {
-        #[command(flatten)]
-        entry: RuleFileArgs,
-        /// Local UTF-8 TOML file to send to the daemon.
-        #[arg(long, value_name = "FILE")]
-        file: PathBuf,
-        /// Required when replacing an existing rule file.
-        #[arg(long, value_name = "SHA256")]
-        expected_revision: Option<String>,
-    },
-    /// Install the checked-worktree review recipe in a registered project.
-    InstallReview {
-        #[arg(long, value_name = "PROJECT")]
-        project: String,
-        #[arg(long, value_name = "PROFILE")]
-        author: String,
-        /// Pin an eligible reviewer instead of choosing an approved profile automatically.
-        #[arg(long, value_name = "PROFILE")]
-        reviewer: Option<String>,
-        #[arg(long, value_name = "PATH")]
-        workspace: String,
-        #[arg(long, value_name = "SHA256")]
-        expected_revision: Option<String>,
-    },
-    /// Delete a rule file when its revision still matches.
-    Delete {
-        #[command(flatten)]
-        entry: RuleFileArgs,
-        #[arg(long, value_name = "SHA256")]
-        expected_revision: String,
-    },
-    /// Process one finite committed-event range through the ordinary rule path.
-    CatchUp(RuleCatchUpArgs),
-}
-
-#[derive(Args)]
-pub(crate) struct RuleFileArgs {
-    #[arg(value_name = "NAME.toml")]
-    pub(crate) path: String,
-    #[arg(long, value_name = "PROJECT")]
-    pub(crate) project: Option<String>,
-}
-
-#[derive(Args)]
-pub(crate) struct RuleShowArgs {
-    pub(crate) id: String,
-    #[arg(long, value_name = "PROJECT")]
-    pub(crate) project: Option<String>,
-}
-
-#[derive(Args)]
-pub(crate) struct RuleCatchUpArgs {
-    #[arg(value_name = "ID")]
-    pub(crate) rule: String,
-    #[arg(long, value_name = "SEQ", value_parser = clap::value_parser!(i64).range(0..))]
-    pub(crate) after: i64,
-    #[arg(long, value_name = "SEQ", value_parser = clap::value_parser!(i64).range(0..))]
-    pub(crate) through: Option<i64>,
-    #[arg(long, value_name = "PROJECT")]
-    pub(crate) project: Option<String>,
-}
-
-#[derive(Subcommand)]
-pub(crate) enum TimerCommand {
-    /// List loaded timers in the selected namespace.
-    List(TimerListArgs),
-    /// Show the current timer schedule and durable UTC slot state.
-    Show(TimerShowArgs),
-    /// Show which configured folders can switch to Task evidence.
-    ValidateFolders,
-    /// Run one timer action using a durable mutation ID.
-    Run(TimerRunArgs),
-}
-
-#[derive(Args)]
-pub(crate) struct TimerListArgs {
-    #[arg(long, value_name = "PROJECT")]
-    pub(crate) project: Option<String>,
-    /// Last rule id from the previous timer page.
-    #[arg(long, value_name = "RULE")]
-    pub(crate) after: Option<String>,
-    #[arg(long, default_value_t = eliot_core::api::RuleListRequest::default().limit)]
-    pub(crate) limit: usize,
-}
-
-#[derive(Args)]
-pub(crate) struct TimerShowArgs {
-    pub(crate) id: String,
-    #[arg(long, value_name = "PROJECT")]
-    pub(crate) project: Option<String>,
-}
-
-#[derive(Args)]
-pub(crate) struct TimerRunArgs {
-    #[arg(value_name = "ID")]
-    pub(crate) rule: String,
-    #[arg(long, value_name = "PROJECT")]
-    pub(crate) project: Option<String>,
-    #[arg(long, value_name = "NAME")]
-    pub(crate) include: Option<String>,
 }
 
 #[derive(Subcommand)]

@@ -292,6 +292,9 @@ where
         }
     }
     if let IntakeSource::Task(source) = &source {
+        if let Some(state) = source.state.upgrade() {
+            state.monitoring.detach_task_progress(&source.runtime);
+        }
         source
             .drained
             .send_replace(!unsettled_source && client.reader_drained());
@@ -348,6 +351,7 @@ async fn dispatch_agent_request(
         "events.put"
             | "usage.sample"
             | PUT_PREVIEW
+            | "runtime.progress"
             | "source.gap"
             | "source.handoff"
             | "source.health"
@@ -383,6 +387,12 @@ async fn dispatch_agent_request(
             Err(error)
         } else {
             match method.as_str() {
+                "runtime.progress" if observation.is_none() => {
+                    runtime_progress_turn(&params).map(|turn| {
+                        monitoring.note_agent_turn_progress(agent_id, generation, turn);
+                        Value::Bool(true)
+                    })
+                }
                 PUT_PREVIEW => {
                     let current = state
                         .upgrade()
@@ -395,6 +405,11 @@ async fn dispatch_agent_request(
                                 && chunk.generation == generation
                                 && chunk.valid() =>
                         {
+                            monitoring.note_agent_turn_progress(
+                                agent_id,
+                                generation,
+                                &chunk.turn_id,
+                            );
                             bus.previews.put(chunk, Arc::clone(source_credentials));
                             Ok(Value::Bool(true))
                         }
@@ -749,6 +764,7 @@ async fn dispatch_task_request(
         Ok(_) if method == journal::CAPACITY_REPORT => {
             report_task_journal_full(source, request_deadline).await
         }
+        Ok(params) if method == "runtime.progress" => note_task_runtime_progress(source, &params),
         Ok(_) if method != "events.put" => Err(Error::new(
             ErrorCode::Unsupported,
             "Task plugin host callback is unsupported",
@@ -765,6 +781,37 @@ async fn dispatch_task_request(
         .as_ref()
         .is_err_and(|error| error.code == ErrorCode::Unknown);
     (result, unsettled)
+}
+
+fn runtime_progress_turn(params: &Value) -> Result<&str> {
+    params["turn_id"]
+        .as_str()
+        .filter(|turn| eliot_core::api::valid_preview_id(turn))
+        .ok_or_else(|| {
+            Error::new(
+                ErrorCode::Invalid,
+                "Runtime progress requires an exact native turn",
+            )
+        })
+}
+
+fn note_task_runtime_progress(source: &TaskEventSource, params: &Value) -> Result<Value> {
+    let turn = runtime_progress_turn(params)?;
+    let scope: CommandScope = serde_json::from_value(params["scope"].clone())
+        .map_err(|_| Error::new(ErrorCode::Invalid, "Task progress has no command scope"))?;
+    scope.validate()?;
+    if scope.execution_scope() != source.runtime.execution_scope() {
+        return Err(Error::new(
+            ErrorCode::ScopeMismatch,
+            "Task progress is outside the Runtime execution scope",
+        ));
+    }
+    if let Some(state) = source.state.upgrade() {
+        state
+            .monitoring
+            .note_task_turn_progress(&source.runtime, scope, turn);
+    }
+    Ok(Value::Bool(true))
 }
 
 async fn report_task_journal_full(source: &TaskEventSource, until: Instant) -> Result<Value> {
@@ -930,12 +977,9 @@ async fn completion_capture(
     let Some(host) = state.upgrade() else {
         return (None, None);
     };
-    if host.completion_interests.lock_recover().is_empty() {
-        return (None, None);
-    }
     // Both lookups and Git capture leave the native lifecycle commit its own budget.
     let capture_until = until - RPC_GRACE;
-    let (agent, registered, fields) = {
+    let (agent, registered) = {
         let Ok(store) = timeout_at(capture_until, store.lock()).await else {
             return (None, None);
         };
@@ -947,10 +991,6 @@ async fn completion_capture(
         else {
             return (None, None);
         };
-        let fields = completion_fields_for(&host, &agent);
-        if !fields.needed() {
-            return (None, None);
-        }
         let registered = if agent.project.is_empty() {
             Some(false)
         } else {
@@ -959,7 +999,7 @@ async fn completion_capture(
                 .ok()
                 .map(|registration| registration.is_some())
         };
-        (agent, registered, fields)
+        (agent, registered)
     };
     let Some(turn_id) = agent.active_turn.as_deref() else {
         return (None, None);
@@ -993,8 +1033,8 @@ async fn completion_capture(
             None => None,
         }
     };
-    let capture = match (fields.worktree, project_check) {
-        (true, Some(true)) => match (
+    let capture = match project_check {
+        Some(true) => match (
             GitProbe::new(),
             agent.workspace.as_deref(),
             agent.base_oid.as_deref(),
@@ -1020,8 +1060,7 @@ async fn completion_capture(
             }
             _ => None,
         },
-        (true, Some(false)) => host.monitoring.completion_worktree_capture(&agent),
-        _ => None,
+        Some(false) | None => None,
     };
     let capture = capture.map(|capture| eliot_store::CompletionWorktreeCapture {
         base: capture.base,
@@ -1032,26 +1071,6 @@ async fn completion_capture(
     (capture, project_check)
 }
 
-fn completion_fields_for(
-    host: &HostState,
-    agent: &eliot_core::Agent,
-) -> crate::automation::CompletionFields {
-    let interests = host.completion_interests.lock_recover();
-    let project = format!("project:{}", agent.project);
-    let mut fields = crate::automation::CompletionFields::default();
-    let Some(subject) = serde_json::to_value(eliot_core::EventSubject::from(agent)).ok() else {
-        return fields;
-    };
-    for principal in ["owner", project.as_str()] {
-        if let Some(rules) = interests.get(principal) {
-            for rule in rules.iter().filter(|rule| rule.matches_agent(&subject)) {
-                fields.worktree |= rule.fields.worktree;
-                fields.project_check |= rule.fields.project_check;
-            }
-        }
-    }
-    fields
-}
 async fn put_usage_sample(
     store: &StoreHandle,
     monitoring: &Monitoring,

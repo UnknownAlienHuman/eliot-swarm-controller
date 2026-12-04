@@ -126,6 +126,21 @@ pub struct RouteExecutableIdentity {
     pub path: String,
     pub size: u64,
     pub modified: (u64, u32),
+    /// Linux device, inode and status-change time (seconds, nanoseconds).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub linux_file_revision: Option<(u64, u64, i64, i64)>,
+    /// SHA-256 of the executable accepted by an Owner qualification.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+}
+
+impl RouteExecutableIdentity {
+    pub fn file_revision_matches(&self, current: &Self) -> bool {
+        self.path == current.path
+            && self.size == current.size
+            && self.modified == current.modified
+            && self.linux_file_revision == current.linux_file_revision
+    }
 }
 
 /// Platform capabilities explicitly required by the Owner's launch profile.
@@ -233,8 +248,10 @@ pub enum RouteQualificationRefusal {
     ProcessProfileUnavailable,
     ExecutableMissing,
     VersionUnavailable,
+    ExecutableIdentityUnverified,
     VersionBelowMinimum { minimum: String },
     CapabilityMissing { capability: TaskRouteCapability },
+    TaskRouteProbeUnverified,
     OsIsolationUnverified,
     NetworkIsolationUnverified,
     DetachedCustodyUnverified,
@@ -252,11 +269,17 @@ impl RouteQualificationRefusal {
             Self::ProcessProfileUnavailable => "the selected process profile is unavailable".into(),
             Self::ExecutableMissing => "the selected executable is missing or unusable".into(),
             Self::VersionUnavailable => "the executable version could not be verified".into(),
+            Self::ExecutableIdentityUnverified => {
+                "the executable could not be verified against the current vendor release".into()
+            }
             Self::VersionBelowMinimum { minimum } => {
                 format!("the executable requires version {minimum} or later")
             }
             Self::CapabilityMissing { capability } => {
                 format!("the adapter lacks {}", capability.description())
+            }
+            Self::TaskRouteProbeUnverified => {
+                "the selected harness task capabilities could not be verified".into()
             }
             Self::OsIsolationUnverified => "the requested OS isolation is unverified".into(),
             Self::NetworkIsolationUnverified => {
@@ -355,7 +378,17 @@ pub struct TriggerDefinition {
     pub cron: Option<TriggerCron>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub on_event: Option<TriggerOnEvent>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder: Option<TriggerFolderSource>,
     pub action: TriggerAction,
+}
+
+#[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TriggerFolderSource {
+    pub key: String,
+    pub path: String,
+    pub max_busy: u64,
 }
 
 fn trigger_enabled() -> bool {
@@ -436,6 +469,16 @@ pub struct TriggersEditRequest {
 pub struct TriggersEditResponse {
     pub triggers_rev: i64,
     pub definition: TriggersDefinition,
+}
+
+#[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TriggerFolderIntakeRequest {
+    pub id: String,
+    pub trigger_id: String,
+    pub expected_rev: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub include: Option<String>,
 }
 
 #[derive(schemars::JsonSchema, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -645,8 +688,6 @@ pub struct RouteDefinition {
     /// Retained Agent route metadata. Task qualification reads the measured
     /// version from the Store qualification binding.
     pub verified_version: String,
-    #[serde(default)]
-    pub turn_max_min: Option<u64>,
     /// A migrated profile retains its native model selection until the Owner
     /// replaces this route with a concrete definition.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -707,12 +748,6 @@ impl RouteDefinition {
                     "a legacy profile route cannot declare a verified version",
                 ));
             }
-        }
-        if self.turn_max_min == Some(0) {
-            return Err(Error::new(
-                ErrorCode::Invalid,
-                "turn_max_min must be positive",
-            ));
         }
         validate_price(&self.price)
     }
@@ -792,7 +827,6 @@ impl RoutesDefinition {
             fallback: Vec::new(),
             price: serde_json::Value::String("unknown".into()),
             verified_version: UNVERIFIED_ROUTE_VERSION.into(),
-            turn_max_min: None,
             legacy_profile: Some(profile.to_owned()),
         });
         &mut self.route[index]
@@ -1256,8 +1290,6 @@ impl BudgetDefinition {
 #[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LimitsDefinition {
-    pub turn_max_min: u64,
-    pub tool_max_min: u64,
     #[serde(default = "default_daemon_lost")]
     pub daemon_lost_min: u64,
     pub claim_ttl_min: u64,
@@ -1298,8 +1330,6 @@ fn default_disk_reserve() -> u64 {
 impl Default for LimitsDefinition {
     fn default() -> Self {
         Self {
-            turn_max_min: 60,
-            tool_max_min: 20,
             daemon_lost_min: default_daemon_lost(),
             claim_ttl_min: 10,
             check_ttl_min: default_check_ttl(),
@@ -1314,8 +1344,6 @@ impl Default for LimitsDefinition {
 impl LimitsDefinition {
     fn validate(&self) -> Result<()> {
         let minutes = [
-            self.turn_max_min,
-            self.tool_max_min,
             self.daemon_lost_min,
             self.claim_ttl_min,
             self.check_ttl_min,
@@ -1489,6 +1517,7 @@ impl TriggersDefinition {
             return Err(Error::new(ErrorCode::Invalid, "too many triggers"));
         }
         let mut ids = BTreeSet::new();
+        let mut folder_keys = BTreeSet::new();
         for trigger in &self.triggers {
             require_id(&trigger.id, "trigger id")?;
             if !ids.insert(&trigger.id) {
@@ -1505,6 +1534,36 @@ impl TriggersDefinition {
                     ErrorCode::Invalid,
                     "trigger requires exactly one of cron or on_event",
                 ));
+            }
+            if let Some(folder) = &trigger.folder {
+                if !folder_keys.insert(&folder.key)
+                    || folder.key.is_empty()
+                    || folder.key.len() > 128
+                    || !folder
+                        .key
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+                    || !(1..=1_000).contains(&folder.max_busy)
+                    || folder.path.len() > 4096
+                    || folder.path.chars().any(char::is_control)
+                    || !std::path::Path::new(&folder.path).is_absolute()
+                {
+                    return Err(Error::new(
+                        ErrorCode::Invalid,
+                        "invalid folder trigger source",
+                    ));
+                }
+                if trigger.cron.is_none()
+                    || !matches!(&trigger.action, TriggerAction::Task { definition }
+                        if definition.kind == super::TaskKind::Change
+                            && definition.mode == super::TaskMode::Direct
+                            && !definition.checks.is_empty())
+                {
+                    return Err(Error::new(
+                        ErrorCode::Invalid,
+                        "folder source requires a cron trigger with a direct change Task and checks",
+                    ));
+                }
             }
             if let Some(cron) = &trigger.cron
                 && (cron.expression.trim().is_empty()
@@ -1764,6 +1823,59 @@ impl super::discovery::Checked for TriggersEditRequest {
     type Reply = TriggersEditResponse;
     const METHOD: &'static str =
         super::discovery::METHODS[super::discovery::MethodHandler::TriggersEdit as usize].name;
+    fn check(&self) -> Result<()> {
+        self.validate()
+    }
+    fn check_reply(&self, reply: &Self::Reply) -> Result<()> {
+        self.validate_response(reply)
+    }
+}
+
+impl TriggerFolderIntakeRequest {
+    pub fn validate(&self) -> Result<()> {
+        super::agent_lifecycle::validate_ulid(&self.id)?;
+        require_id(&self.trigger_id, "trigger id")?;
+        if self.expected_rev < 1 {
+            return Err(Error::invalid_field(
+                "expected_rev",
+                "positive trigger revision",
+            ));
+        }
+        if self.include.as_ref().is_some_and(|brief| {
+            brief.is_empty()
+                || brief.len() > 255
+                || brief.contains(['/', '\\'])
+                || brief.chars().any(char::is_control)
+        }) {
+            return Err(Error::invalid_field("include", "a single brief filename"));
+        }
+        Ok(())
+    }
+
+    pub fn validate_response(&self, reply: &super::TaskMutationResponse) -> Result<()> {
+        super::agent_lifecycle::validate_ulid(&reply.task_id)?;
+        if reply.id != reply.task_id
+            || reply.budget_root_id != reply.task_id
+            || reply.rev != 1
+            || reply.status != super::TaskStatus::Ready
+            || reply.held_reason.is_some()
+            || reply.plan_ready
+            || reply.edit_disposition.is_some()
+        {
+            return Err(Error::new(
+                ErrorCode::SourceIntegrity,
+                "invalid folder Task receipt",
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl super::discovery::Checked for TriggerFolderIntakeRequest {
+    type Reply = super::TaskMutationResponse;
+    const METHOD: &'static str = super::discovery::METHODS
+        [super::discovery::MethodHandler::TriggerFolderIntake as usize]
+        .name;
     fn check(&self) -> Result<()> {
         self.validate()
     }

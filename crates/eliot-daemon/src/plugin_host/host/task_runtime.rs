@@ -3,8 +3,8 @@
 
 use super::{
     PluginEndpoint, PluginHost, RunningPlugin, TaskPluginEntry, TaskPluginProcess,
-    build_process_environment, diagnose_error, open_runtime_journal, prepend_controller_path,
-    source_secret_snapshot,
+    build_process_environment, diagnose_error, mcp_sources, open_runtime_journal,
+    prepend_controller_path, source_secret_snapshot,
 };
 use crate::common::now_ms;
 use crate::platform;
@@ -689,6 +689,13 @@ impl PluginHost {
                     "Task start was superseded or its route qualification changed before spawn",
                 ));
             }
+            if crate::adhoc::uses_qualified_executable(harness) {
+                crate::adhoc::verify_qualified_executable(
+                    &request.executable,
+                    std::time::Instant::now() + crate::adhoc::DISCOVERY_BUDGET,
+                )
+                .await?;
+            }
             let built = build_process_environment(&request.profile)?;
             let mut supplied: Map<String, Value> = request
                 .target_environment
@@ -827,6 +834,32 @@ impl PluginHost {
                 "Task start was superseded before plugin spawn",
             ));
         }
+        if crate::adhoc::uses_qualified_executable(harness) {
+            crate::adhoc::verify_qualified_executable(
+                &request.executable,
+                std::time::Instant::now() + crate::adhoc::DISCOVERY_BUDGET,
+            )
+            .await?;
+        }
+        let _prepared_mcp = if let Some(layout) =
+            eliot_core::api::HarnessCapabilities::of(harness).prepared_mcp_config
+        {
+            match mcp_sources::prepare(
+                layout,
+                &request.profile,
+                Some(&request.workspace),
+                &request.target_environment,
+                &instance_dir,
+            ) {
+                Ok(config) => config,
+                Err(error) => {
+                    super::remove_empty_instance_dir(&instance_dir);
+                    return Err(error.with_code(ErrorCode::NativeNotDispatched));
+                }
+            }
+        } else {
+            None
+        };
         let attempt_credential = self.issue_task_credential(&request.scope).await?;
         let startup = self.state.startup_gate.lock().await;
         if self
@@ -1298,6 +1331,7 @@ impl PluginHost {
             credential,
         } = attachment;
         let client = connection.client();
+        let progress_observer = command.observer();
         let endpoint = PluginEndpoint {
             client: client.clone(),
             journal,
@@ -1332,6 +1366,15 @@ impl PluginHost {
                     ));
                 }
             }
+        }
+        match progress_observer {
+            Ok(observer) => self.state.monitoring.attach_task_progress(scope, observer),
+            Err(error) => crate::logging::record(
+                &eliot_core::SecretPolicy::new(source_credentials.iter()),
+                "task.progress_observation_unavailable",
+                &[("context_id", &scope.task)],
+                Some(&error),
+            ),
         }
         let process = Arc::downgrade(&process);
         tokio::spawn(super::source_intake::serve_plugin_requests(
@@ -1782,6 +1825,7 @@ impl PluginHost {
             running.0.remove(&owner)
         };
         if let Some(RunningPlugin::Task(entry)) = retired {
+            self.state.monitoring.detach_task_progress(scope);
             super::remove_empty_instance_dir(&entry.instance_dir);
         }
     }

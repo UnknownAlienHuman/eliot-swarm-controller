@@ -93,6 +93,21 @@ fn main() -> ExitCode {
                     Err(error) => report_failure(Failure::new(1, error.to_string())),
                 };
             }
+            Some(CliCommand::Extension(_)) => {
+                if cli.json || cli.id.is_some() {
+                    return report_failure(Failure::new(
+                        2,
+                        "extension run does not support --json or --id",
+                    ));
+                }
+                let Some(CliCommand::Extension(args)) = cli.command.take() else {
+                    unreachable!("extension command was matched");
+                };
+                return match cli::extension::run(args.command, cli.data_dir.as_deref()) {
+                    Ok(code) => std::process::exit(code),
+                    Err(error) => report_failure(error),
+                };
+            }
             Some(CliCommand::NativeAuthHelper { stdio }) => {
                 if !*stdio {
                     return report_failure(Failure::new(2, "native-auth-helper requires --stdio"));
@@ -356,6 +371,12 @@ async fn run_plugin_command(command: PluginCommand, detached_runtime: bool) -> R
                 PluginCommand::Opencode => {
                     eliot_daemon::run_detached_runtime(eliot_plugin_opencode::run_attached_opencode)
                         .await
+                }
+                PluginCommand::Antigravity => {
+                    eliot_daemon::run_detached_runtime(
+                        eliot_plugin_antigravity::run_attached_antigravity,
+                    )
+                    .await
                 }
                 PluginCommand::Muse => {
                     eliot_daemon::run_detached_runtime(eliot_plugin_muse::run_attached_muse).await

@@ -1,30 +1,23 @@
-//! Automation bounds, assignments and shared project/global Run grants.
+//! Retained operational settings and legacy automation migration markers.
 
-use super::{
-    MAX_PASS_ENV_ENTRIES, MAX_PROFILE_NAME_LEN, config_error_at,
-    configured_route_credential_env_names, native_store_selector, read_config,
-    valid_environment_name, validate_profile_name, validate_routing_role,
-};
+use super::{MAX_PROFILE_NAME_LEN, read_config, validate_routing_role};
 use eliot_core as core;
 use eliot_core::ErrorCode;
 use serde::Deserialize;
-use std::{
-    collections::{BTreeMap, HashSet},
-    path::Path,
-};
+use std::{collections::BTreeMap, path::Path};
 
-/// Owner-approved interpreter and action-environment grant shared by project
-/// registrations and owner-global automation Run.
-#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
+/// Legacy Run grants are parsed only so startup can report an explicit
+/// migration blocker before dispatch starts.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct RunGrantConfig {
     #[serde(default)]
-    pub(crate) interpreters: BTreeMap<String, core::api::ScriptInterpreter>,
+    pub(crate) interpreters: BTreeMap<String, toml::Value>,
     #[serde(default)]
     pub(crate) run_env: Vec<String>,
 }
 
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct AutomationConfig {
     #[serde(default = "default_max_event_backlog")]
@@ -101,11 +94,7 @@ impl Default for AutomationConfig {
 }
 
 impl AutomationConfig {
-    pub(super) fn validate(
-        mut self,
-        source: &str,
-        route_credential_env_names: &[String],
-    ) -> core::Result<Self> {
+    pub(super) fn validate(self, _source: &str) -> core::Result<Self> {
         if self.max_event_backlog <= 0 {
             return Err(core::Error::new(
                 ErrorCode::ProfileError,
@@ -122,7 +111,21 @@ impl AutomationConfig {
                 "config.toml: automation.auto_cleanup_after must be a positive duration",
             ));
         }
+        if !self.run.interpreters.is_empty() || !self.run.run_env.is_empty() {
+            return Err(core::Error::new(
+                ErrorCode::Unsupported,
+                "legacy automation Run grants are no longer supported; move the action to an accepted Task or message trigger",
+            ));
+        }
         for (key, assignment) in &self.assignments {
+            if assignment.enabled {
+                return Err(core::Error::new(
+                    ErrorCode::Unsupported,
+                    format!(
+                        "legacy folder assignment `{key}` is enabled; migrate it to an accepted cron folder trigger before restarting"
+                    ),
+                ));
+            }
             if key.is_empty()
                 || key.len() > MAX_PROFILE_NAME_LEN
                 || !key.chars().all(|character| {
@@ -155,14 +158,6 @@ impl AutomationConfig {
                 })?;
             }
         }
-        self.run = normalize_run_grant(
-            &self.run.interpreters,
-            &self.run.run_env,
-            route_credential_env_names,
-            source,
-            0,
-            "automation.run",
-        )?;
         Ok(self)
     }
 }
@@ -187,18 +182,6 @@ pub(crate) fn load_automation_config(data_root: &Path) -> core::Result<Automatio
     read_automation_config(data_root).map(|(config, _)| config)
 }
 
-pub(crate) fn load_folder_compatibility_config(
-    data_root: &Path,
-) -> core::Result<(AutomationConfig, Vec<super::ProjectRegistrationConfig>)> {
-    let Some((config, source)) = read_config(data_root)? else {
-        return Ok((AutomationConfig::default(), Vec::new()));
-    };
-    let projects = super::project_registrations_in(&config, &source)?;
-    let credentials = configured_route_credential_env_names(&config.proxies);
-    let automation = config.automation.validate(&source, &credentials)?;
-    Ok((automation, projects))
-}
-
 pub(crate) fn load_automation_config_snapshot(
     data_root: &Path,
 ) -> core::Result<(Option<String>, AutomationConfig)> {
@@ -211,148 +194,6 @@ fn read_automation_config(data_root: &Path) -> core::Result<(AutomationConfig, O
     let Some((config, source)) = read_config(data_root)? else {
         return Ok((AutomationConfig::default(), None));
     };
-    let route_credential_env_names = configured_route_credential_env_names(&config.proxies);
-    let config = config
-        .automation
-        .validate(&source, &route_credential_env_names)?;
+    let config = config.automation.validate(&source)?;
     Ok((config, Some(source)))
-}
-
-pub(super) fn normalize_run_grant(
-    interpreters: &BTreeMap<String, core::api::ScriptInterpreter>,
-    run_env: &[String],
-    route_credential_env_names: &[String],
-    source: &str,
-    offset: usize,
-    grant_path: &str,
-) -> core::Result<RunGrantConfig> {
-    let mut normalized = BTreeMap::new();
-    for (reference, interpreter) in interpreters {
-        let field = format!("{grant_path}.interpreters.{reference}");
-        if validate_profile_name(reference).is_err() {
-            return Err(config_error_at(
-                source,
-                offset,
-                &field,
-                "interpreter reference must use letters, digits, hyphen and underscore",
-                ErrorCode::ProfileError,
-            ));
-        }
-        interpreter.validate().map_err(|_| {
-            config_error_at(
-                source,
-                offset,
-                &field,
-                "must specify an absolute program path and a NUL-free argv_prefix",
-                ErrorCode::ProfileError,
-            )
-        })?;
-        normalized.insert(reference.clone(), interpreter.clone());
-    }
-    let run_env = normalize_run_env(
-        run_env,
-        route_credential_env_names,
-        source,
-        offset,
-        &format!("{grant_path}.run_env"),
-    )?;
-    Ok(RunGrantConfig {
-        interpreters: normalized,
-        run_env,
-    })
-}
-
-fn normalize_run_env(
-    names: &[String],
-    route_credential_env_names: &[String],
-    source: &str,
-    offset: usize,
-    field: &str,
-) -> core::Result<Vec<String>> {
-    if names.len() > MAX_PASS_ENV_ENTRIES {
-        return Err(config_error_at(
-            source,
-            offset,
-            field,
-            "exceeds 64 entries",
-            ErrorCode::ProfileError,
-        ));
-    }
-
-    let mut normalized = Vec::with_capacity(names.len());
-    let mut seen = HashSet::with_capacity(names.len());
-    for raw in names {
-        let name = raw.trim();
-        if !valid_environment_name(name) {
-            return Err(config_error_at(
-                source,
-                offset,
-                field,
-                "names must use 1-256 letters, digits and underscores, starting with a letter or underscore",
-                ErrorCode::ProfileError,
-            ));
-        }
-        if forbidden_run_env_name(name, route_credential_env_names) {
-            return Err(config_error_at(
-                source,
-                offset,
-                field,
-                "cannot include identity, credential, route, native-store, Git or reserved environment names",
-                ErrorCode::ProfileError,
-            ));
-        }
-        let key = if cfg!(windows) {
-            name.to_ascii_uppercase()
-        } else {
-            name.to_owned()
-        };
-        if !seen.insert(key) {
-            return Err(config_error_at(
-                source,
-                offset,
-                field,
-                "contains a duplicate environment name",
-                ErrorCode::ProfileError,
-            ));
-        }
-        normalized.push(name.to_owned());
-    }
-    normalized.sort();
-    Ok(normalized)
-}
-
-pub(super) fn forbidden_run_env_name(name: &str, route_credential_env_names: &[String]) -> bool {
-    let uppercase = name.to_ascii_uppercase();
-    uppercase.starts_with("ELIOT_")
-        || uppercase.starts_with("GIT_")
-        || env_names_equal(name, "PATH")
-        || native_store_selector(name).is_some()
-        || route_credential_env_names
-            .iter()
-            .any(|credential| env_names_equal(name, credential))
-        || uppercase.split('_').any(|part| {
-            matches!(
-                part,
-                "ROLE" | "TOKEN" | "CREDENTIAL" | "CREDENTIALS" | "PASSWORD" | "SECRET" | "AUTH"
-            )
-        })
-        || [
-            "_API_KEY",
-            "_ACCESS_KEY",
-            "_PRIVATE_KEY",
-            "_BASE_URL",
-            "_ENDPOINT",
-            "_ROUTE",
-            "_ACCOUNT",
-        ]
-        .iter()
-        .any(|suffix| uppercase.ends_with(suffix))
-}
-
-fn env_names_equal(left: &str, right: &str) -> bool {
-    if cfg!(windows) {
-        left.eq_ignore_ascii_case(right)
-    } else {
-        left == right
-    }
 }

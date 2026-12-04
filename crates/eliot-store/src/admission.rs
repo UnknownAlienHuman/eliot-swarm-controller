@@ -609,7 +609,7 @@ fn submit_head_tx(
     // the evidence's age, not a replay signal. Retained bindings still replay
     // before this check; see `commit_attention_event_applied`.
     if !derived_rule && request.verb != "attention.emit" {
-        validate_id_age(&request.id, now)?;
+        validate_external_call_id(tx, &request.id, now)?;
     }
     Ok((payload_digest, None))
 }
@@ -676,25 +676,6 @@ fn admit_targetless_tx(
         json!({"command_id": request.id, "verb": request.verb}),
     )?);
     Ok(None)
-}
-
-/// Admit one targetless `run`: no Agent bindings, frozen run intent only.
-fn admit_run_tx(
-    tx: &Transaction<'_>,
-    principal: &str,
-    request: &SubmitCommand,
-    payload_digest: &[u8],
-    preparation: &Option<WorkspacePreparationInput>,
-    now: i64,
-    events: &mut Vec<Event>,
-) -> Result<Option<String>> {
-    require_no_agent_bindings(
-        request,
-        preparation,
-        "run is a targetless command without Agent bindings",
-    )?;
-    scripts::decode_frozen_run(&request.args)?;
-    admit_targetless_tx(tx, principal, request, payload_digest, now, events)
 }
 
 /// Admit one targetless `git.fetch`: no Agent bindings, frozen intent only.
@@ -2480,15 +2461,12 @@ fn submit_tx_mode(
             observer::admit(tx, principal, &request, &payload_digest, now, &mut events)?;
             None
         }
-        Run => admit_run_tx(
-            tx,
-            principal,
-            &request,
-            &payload_digest,
-            &preparation,
-            now,
-            &mut events,
-        )?,
+        Run => {
+            return Err(Error::new(
+                ErrorCode::NotAllowed,
+                "Run execution has been retired",
+            ));
+        }
         GitFetch => admit_git_fetch_tx(
             tx,
             principal,

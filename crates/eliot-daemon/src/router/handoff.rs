@@ -37,7 +37,6 @@ impl Router {
                     "handoff source generation moved",
                 )
             })?;
-        self.checkpoint_handoff_source(&source).await;
         let git = self
             .prepare_handoff_facts(&source, Some(&request.task_command))
             .await?;

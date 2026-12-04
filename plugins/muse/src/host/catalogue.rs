@@ -247,13 +247,11 @@ impl CatalogueHost {
     pub(super) async fn from_started_native(
         native: NativeProcess,
         observe_models: bool,
-        task_mcp: bool,
     ) -> Result<Self> {
         let (identity, catalogue) = read_snapshot(
             &native.client(),
             Instant::now() + QUERY_BUDGET,
             observe_models,
-            task_mcp,
         )
         .await?;
         Ok(Self {
@@ -277,7 +275,7 @@ impl CatalogueHost {
                 let message = format!("Muse session host could not be spawned ({})", error.code);
                 error.with_message(message)
             })?;
-        match read_snapshot(&native.client(), deadline, observe_models, false).await {
+        match read_snapshot(&native.client(), deadline, observe_models).await {
             Ok((identity, catalogue)) => Ok(Self {
                 native,
                 identity,
@@ -316,15 +314,8 @@ async fn read_snapshot(
     client: &NativeClient,
     deadline: Instant,
     observe_models: bool,
-    task_mcp: bool,
 ) -> Result<(NativeInitializeResult, NativeModelListResult)> {
-    let mut initialize = native_initialize_params(observe_models);
-    if task_mcp && let Some(capabilities) = &mut initialize.capabilities {
-        capabilities
-            .requested_capabilities
-            .get_or_insert_default()
-            .push("sessionMcp".to_owned());
-    }
+    let initialize = native_initialize_params(observe_models);
     let init = serde_json::to_value(initialize).map_err(|_| {
         Error::new(
             ErrorCode::Internal,

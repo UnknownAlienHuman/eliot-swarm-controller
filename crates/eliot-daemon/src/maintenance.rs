@@ -50,7 +50,6 @@ pub(crate) async fn run(
             data_root,
             Arc::clone(&policy),
             initial,
-            router.clone(),
             shutdown.clone()
         ),
         run_provider_maintenance(
@@ -243,9 +242,6 @@ async fn run_provider_maintenance(
     loop {
         tokio::select! {
             _ = handoff_ticker.tick() => {
-                if let Err(error) = router.finish_session_checkpoints().await {
-                    logging::record(&policy, "daemon.session_checkpoints_failed", &[], Some(&error));
-                }
                 if let Err(error) = router.run_automatic_handoffs().await {
                     logging::record(&policy, "daemon.automatic_handoffs_failed", &[], Some(&error));
                 }
@@ -336,12 +332,9 @@ async fn run_retention(
     data_root: PathBuf,
     policy: Arc<SecretPolicy>,
     initial: config::DaemonConfig,
-    router: crate::router::Router,
     mut shutdown: watch::Receiver<bool>,
 ) -> Result<()> {
     let mut config = initial;
-    let mut checkpoint_cursor = None;
-    let mut retirement_cursor = None;
     let mut interval_seconds = config.retention.maintenance_interval_seconds();
     let mut ticker = tokio::time::interval(Duration::from_secs(interval_seconds));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -382,24 +375,6 @@ async fn run_retention(
                 );
             }
         }
-        let retirement_deadline = std::time::Instant::now() + RETENTION_TICK_TIME_BUDGET;
-        while !*shutdown.borrow() && std::time::Instant::now() < retirement_deadline {
-            match router
-                .retire_agent_page(&config.agent_retirement, retirement_cursor)
-                .await
-            {
-                Ok(next) if next == retirement_cursor => break,
-                Ok(next) => retirement_cursor = next,
-                Err(error) => {
-                    logging::record(&policy, "daemon.agent_retirement_failed", &[], Some(&error));
-                    break;
-                }
-            }
-            if retirement_cursor.is_none() {
-                break;
-            }
-            tokio::task::yield_now().await;
-        }
         // Retention catch-up: while an epoch spends a budget, run another
         // instead of leaving eligible backlog until the next configured wake.
         // Epoch failures are already logged inside; the next wake retries.
@@ -413,45 +388,10 @@ async fn run_retention(
         )
         .await
         .ok();
-        if let Err(error) = crate::work_truth_repo::maintain(
-            &store,
-            &data_root,
-            checkpoint_cutoff(&config.retention, now_ms()),
-            &mut checkpoint_cursor,
-        )
-        .await
-        {
-            logging::record(
-                &policy,
-                "daemon.checkpoint_retention_failed",
-                &[],
-                Some(&error),
-            );
-        }
-        if unbounded_store_over_threshold(
-            &config.retention,
-            &data_root,
-            config::RETENTION_UNBOUNDED_SIZE_ADVISORY_BYTES,
-        ) {
-            logging::record(&policy, "daemon.retention_unbounded_store_large", &[], None);
+        if let Err(error) = crate::work_truth_repo::collect_garbage(&data_root).await {
+            logging::record(&policy, "daemon.work_truth_gc_failed", &[], Some(&error));
         }
     }
-}
-
-/// True when no retention window is active and the main+WAL store files
-/// pass `threshold_bytes`. Missing files read as zero bytes. Retention
-/// semantics never change here: this only decides whether the unbounded
-/// advisory is due.
-pub(crate) fn unbounded_store_over_threshold(
-    retention: &config::RetentionConfig,
-    data_root: &Path,
-    threshold_bytes: u64,
-) -> bool {
-    if !retention.is_unbounded() {
-        return false;
-    }
-    let (db_bytes, wal_bytes) = store_file_sizes(data_root);
-    db_bytes.saturating_add(wal_bytes) > threshold_bytes
 }
 
 /// Main+WAL store file sizes for status and retention visibility. Missing
@@ -492,20 +432,8 @@ pub(crate) async fn run_now(
         },
     )
     .await?;
-    crate::work_truth_repo::maintain(
-        store,
-        data_root,
-        checkpoint_cutoff(&config.retention, now),
-        &mut None,
-    )
-    .await?;
+    crate::work_truth_repo::collect_garbage(data_root).await?;
     Ok(report)
-}
-
-fn checkpoint_cutoff(retention: &config::RetentionConfig, now: i64) -> Option<i64> {
-    retention
-        .events_retention_seconds()
-        .map(|seconds| now.saturating_sub(seconds.saturating_mul(1_000)))
 }
 
 /// Run bounded retention epochs until an epoch drains or a budget runs out:
@@ -645,7 +573,7 @@ pub(crate) async fn run_once(
         let mut guard = store.lock().await;
         let acquired = Instant::now();
         let pass = guard.prune_retention(
-            retention.events_retention_seconds(),
+            Some(retention.events_retention_seconds()),
             retention.processes_seconds,
             retention.commands_days,
             retention.mail_days,

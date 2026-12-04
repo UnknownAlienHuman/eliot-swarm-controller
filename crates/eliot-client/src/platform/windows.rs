@@ -18,10 +18,10 @@ use super::data_owner;
 use crate::data_dir::{DATA_DIR_ACL_UNREPAIRABLE_LOCATION, DATA_DIR_OWNER_LOCATION};
 use crate::io_error;
 use eliot_core::{Error, ProcessState, Result, verbatim_path};
-use std::ffi::{OsStr, c_void};
+use std::ffi::{OsStr, OsString, c_void};
 use std::fs;
 use std::os::windows::ffi::OsStrExt;
-use std::os::windows::io::{FromRawHandle, OwnedHandle};
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
 use std::slice;
@@ -44,6 +44,9 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
     FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TYPE_DISK,
     GetFileInformationByHandle, GetFileType, OPEN_EXISTING, READ_CONTROL, WRITE_DAC,
+};
+use windows_sys::Win32::System::Console::{
+    GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
 };
 use windows_sys::Win32::System::JobObjects::IsProcessInJob;
 use windows_sys::Win32::System::Pipes::WaitNamedPipeW;
@@ -215,6 +218,126 @@ pub fn start_background_daemon_executable(executable: &Path, data_dir: &Path) ->
         CloseHandle(process.hProcess);
     }
     Ok(())
+}
+
+/// Start the exact image in the current console and wait for its native status.
+pub fn run_foreground_executable(
+    executable: &Path,
+    arguments: &[OsString],
+    cwd: Option<&Path>,
+    mut environment: Vec<(String, OsString)>,
+) -> Result<i32> {
+    use windows_sys::Win32::System::Threading::{
+        CREATE_UNICODE_ENVIRONMENT, GetExitCodeProcess, INFINITE, STARTF_USESTDHANDLES,
+    };
+
+    let argv: Vec<_> = std::iter::once(executable.as_os_str())
+        .chain(arguments.iter().map(OsString::as_os_str))
+        .collect();
+    let mut command_line = windows_command_line(&argv)?;
+    let application = verbatim_file_path(executable);
+    let directory = cwd.map(verbatim_file_path);
+    environment.sort_by_key(|(name, _)| name.to_ascii_uppercase());
+    let mut env_block = Vec::new();
+    for (name, value) in environment {
+        env_block.extend(
+            name.encode_utf16()
+                .chain([u16::from(b'=')])
+                .chain(value.encode_wide())
+                .chain([0]),
+        );
+    }
+    if env_block.is_empty() {
+        env_block.push(0);
+    }
+    env_block.push(0);
+
+    let stdin = duplicate_standard_handle(STD_INPUT_HANDLE)?;
+    let stdout = duplicate_standard_handle(STD_OUTPUT_HANDLE)?;
+    let stderr = duplicate_standard_handle(STD_ERROR_HANDLE)?;
+    let handle = |stdio: &Option<OwnedHandle>| {
+        stdio
+            .as_ref()
+            .map_or(null_mut(), AsRawHandle::as_raw_handle)
+    };
+    let startup = STARTUPINFOW {
+        cb: size_of::<STARTUPINFOW>() as u32,
+        dwFlags: STARTF_USESTDHANDLES,
+        hStdInput: handle(&stdin),
+        hStdOutput: handle(&stdout),
+        hStdError: handle(&stderr),
+        ..STARTUPINFOW::default()
+    };
+    let mut process = PROCESS_INFORMATION::default();
+    // SAFETY: application, argv, directory and the double-NUL environment are
+    // live UTF-16 buffers. The stdio duplicates allow inheritance by the child.
+    let created = unsafe {
+        CreateProcessW(
+            application.as_ptr(),
+            command_line.as_mut_ptr(),
+            null(),
+            null(),
+            1,
+            CREATE_UNICODE_ENVIRONMENT,
+            env_block.as_ptr().cast(),
+            directory.as_ref().map_or(null(), |path| path.as_ptr()),
+            &startup,
+            &mut process,
+        )
+    };
+    if created == 0 {
+        return Err(io_error(
+            "start foreground extension",
+            std::io::Error::last_os_error(),
+        ));
+    }
+    // SAFETY: CreateProcessW returned uniquely owned handles on success.
+    let child = unsafe { OwnedHandle::from_raw_handle(process.hProcess) };
+    drop(unsafe { OwnedHandle::from_raw_handle(process.hThread) });
+    drop((stdin, stdout, stderr));
+    let mut status = 0;
+    // SAFETY: child remains open with wait and query access; status is writable.
+    if unsafe { WaitForSingleObject(child.as_raw_handle(), INFINITE) } != WAIT_OBJECT_0
+        || unsafe { GetExitCodeProcess(child.as_raw_handle(), &mut status) } == 0
+    {
+        return Err(io_error(
+            "wait for foreground extension",
+            std::io::Error::last_os_error(),
+        ));
+    }
+    Ok(status as i32)
+}
+
+fn duplicate_standard_handle(which: u32) -> Result<Option<OwnedHandle>> {
+    use windows_sys::Win32::Foundation::{DUPLICATE_SAME_ACCESS, DuplicateHandle};
+
+    // SAFETY: the API lends the borrowed process standard handle.
+    let handle = unsafe { GetStdHandle(which) };
+    if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+        return Ok(None);
+    }
+    let mut duplicate = null_mut();
+    // SAFETY: this duplicates a live standard handle within the current process.
+    let ok = unsafe {
+        let current = GetCurrentProcess();
+        DuplicateHandle(
+            current,
+            handle,
+            current,
+            &mut duplicate,
+            0,
+            1,
+            DUPLICATE_SAME_ACCESS,
+        )
+    };
+    if ok == 0 {
+        return Err(io_error(
+            "inherit extension stdio",
+            std::io::Error::last_os_error(),
+        ));
+    }
+    // SAFETY: DuplicateHandle returned a uniquely owned handle on success.
+    Ok(Some(unsafe { OwnedHandle::from_raw_handle(duplicate) }))
 }
 
 pub fn with_job_breakaway<T>(

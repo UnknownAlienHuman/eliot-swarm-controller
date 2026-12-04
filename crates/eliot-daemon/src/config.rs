@@ -27,8 +27,7 @@ pub(crate) mod recovery;
 pub(crate) mod settings;
 
 pub(crate) use automation::{
-    AutomationConfig, GitBaseNoticeConfig, RunGrantConfig, load_automation_config,
-    load_automation_config_snapshot, load_folder_compatibility_config,
+    AutomationConfig, GitBaseNoticeConfig, load_automation_config, load_automation_config_snapshot,
 };
 use projects::{ProjectEntry, project_registrations_in};
 pub(crate) use projects::{
@@ -623,6 +622,11 @@ pub(crate) fn capture_build_inputs(
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct FileConfig {
+    // The accepted definitions Store owns these sections after bootstrap.
+    #[serde(default, rename = "extensions")]
+    _extensions: Option<serde::de::IgnoredAny>,
+    #[serde(default, rename = "process_profiles")]
+    _process_profiles: Option<serde::de::IgnoredAny>,
     #[serde(default)]
     profiles: HashMap<String, toml::Spanned<ProfileEntry>>,
     #[serde(default)]
@@ -1029,10 +1033,6 @@ struct RemoteManagerGrantSettings {
     revision: i64,
 }
 
-/// Store-size threshold for the unbounded-retention advisory: `daemon.status`
-/// reports `size_advisory` and maintenance logs a line while all retention
-/// windows are unset. Documented in docs/spec/configuration.md (daemon retention).
-pub(crate) const RETENTION_UNBOUNDED_SIZE_ADVISORY_BYTES: u64 = 100 * 1024 * 1024;
 pub(crate) const NEW_STORE_RETENTION_CONFIG: &str = "
 [daemon.retention]
 events_days = 30
@@ -1043,11 +1043,12 @@ mail_days = 90
 [automation]
 auto_cleanup = true
 ";
+pub(crate) const DEFAULT_EVENT_RETENTION_DAYS: i64 = 30;
+const SECONDS_PER_DAY: i64 = 24 * 60 * 60;
 const DEFAULT_RETENTION_INTERVAL_SECONDS: i64 = 5 * 60;
 const MAX_RETENTION_INTERVAL_SECONDS: i64 = 24 * 60 * 60;
 
-/// Physical retention policy and SQLite space maintenance. Only explicitly
-/// configured windows delete history.
+/// Physical retention policy and SQLite space maintenance.
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct RetentionConfig {
@@ -1068,18 +1069,16 @@ pub(crate) struct RetentionConfig {
 }
 
 impl RetentionConfig {
-    pub(crate) fn events_retention_seconds(&self) -> Option<i64> {
+    pub(crate) fn configured_event_retention_seconds(&self) -> Option<i64> {
         self.events_seconds.or_else(|| {
             self.events_days
-                .map(|days| days.saturating_mul(24 * 60 * 60))
+                .map(|days| days.saturating_mul(SECONDS_PER_DAY))
         })
     }
 
-    pub(crate) fn is_unbounded(&self) -> bool {
-        self.events_retention_seconds().is_none()
-            && self.processes_seconds.is_none()
-            && self.commands_days.is_none()
-            && self.mail_days.is_none()
+    pub(crate) fn events_retention_seconds(&self) -> i64 {
+        self.configured_event_retention_seconds()
+            .unwrap_or(DEFAULT_EVENT_RETENTION_DAYS * SECONDS_PER_DAY)
     }
 
     pub(crate) fn maintenance_interval_seconds(&self) -> u64 {
@@ -1256,7 +1255,7 @@ where
     serde::de::IgnoredAny::deserialize(deserializer).map(|_| true)
 }
 
-fn ignore_legacy_repeated_command_failure<'de, D>(deserializer: D) -> Result<bool, D::Error>
+fn ignore_retired_setting<'de, D>(deserializer: D) -> Result<bool, D::Error>
 where
     D: Deserializer<'de>,
 {
@@ -1288,7 +1287,7 @@ pub(crate) struct AttentionConfig {
     #[serde(
         rename = "repeated_command_failure",
         default,
-        deserialize_with = "ignore_legacy_repeated_command_failure"
+        deserialize_with = "ignore_retired_setting"
     )]
     pub(crate) _legacy_repeated_command_failure: bool,
 }
@@ -1331,8 +1330,12 @@ pub(crate) struct DaemonConfig {
     pub(crate) artifact_roots: Vec<String>,
     #[serde(default)]
     pub(crate) retention: RetentionConfig,
-    #[serde(default)]
-    pub(crate) agent_retirement: eliot_store::AgentRetirementPolicy,
+    #[serde(
+        default,
+        rename = "agent_retirement",
+        deserialize_with = "ignore_retired_setting"
+    )]
+    _legacy_agent_retirement: bool,
     /// Daemon log verbosity: `standard` (working mode) or `debug`
     /// (everything mode). Hot-reloadable through `settings.save`; changing
     /// only this key never requires a restart. See
@@ -1377,22 +1380,20 @@ pub(crate) struct DaemonConfig {
     /// background process to exit before delivering a still-running Swarm note.
     #[serde(default = "default_background_wake_max_wait_secs")]
     pub(crate) background_wake_max_wait_secs: i64,
-    /// A changed file above this size stays out of worktree checkpoints.
-    #[serde(default = "default_checkpoint_max_file_bytes")]
-    pub(crate) checkpoint_max_file_bytes: i64,
-    /// Most changed-file bytes one worktree checkpoint reads and stores.
-    #[serde(default = "default_checkpoint_max_total_bytes")]
-    pub(crate) checkpoint_max_total_bytes: i64,
-}
-
-/// Bounds of one worktree checkpoint.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct CheckpointLimits {
-    pub(crate) file_bytes: u64,
-    pub(crate) total_bytes: u64,
-    /// New object bytes one generation may add across all its checkpoints.
-    /// Retention deletes refs, and Git keeps their objects until it collects them.
-    pub(crate) generation_bytes: u64,
+    /// Accept the retired key so existing strict config files still load.
+    #[serde(
+        default,
+        rename = "checkpoint_max_file_bytes",
+        deserialize_with = "ignore_retired_setting"
+    )]
+    _legacy_checkpoint_max_file_bytes: bool,
+    /// Accept the retired key so existing strict config files still load.
+    #[serde(
+        default,
+        rename = "checkpoint_max_total_bytes",
+        deserialize_with = "ignore_retired_setting"
+    )]
+    _legacy_checkpoint_max_total_bytes: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
@@ -1414,7 +1415,7 @@ impl Default for DaemonConfig {
             chats_root: None,
             artifact_roots: Vec::new(),
             retention: RetentionConfig::default(),
-            agent_retirement: eliot_store::AgentRetirementPolicy::default(),
+            _legacy_agent_retirement: false,
             log_level: default_log_level(),
             limits: core::api::HierarchyLimits::default(),
             attention_suspicion_secs: default_attention_suspicion_secs(),
@@ -1425,23 +1426,11 @@ impl Default for DaemonConfig {
             legacy_growth_ratio: false,
             legacy_growth_file_size: false,
             background_wake_max_wait_secs: default_background_wake_max_wait_secs(),
-            checkpoint_max_file_bytes: default_checkpoint_max_file_bytes(),
-            checkpoint_max_total_bytes: default_checkpoint_max_total_bytes(),
+            _legacy_checkpoint_max_file_bytes: false,
+            _legacy_checkpoint_max_total_bytes: false,
         }
     }
 }
-
-fn default_checkpoint_max_file_bytes() -> i64 {
-    16 * 1024 * 1024
-}
-
-fn default_checkpoint_max_total_bytes() -> i64 {
-    64 * 1024 * 1024
-}
-
-/// Upper bound for one checkpoint, whose changed files are held in memory.
-const MAX_CHECKPOINT_TOTAL_BYTES: i64 = 1024 * 1024 * 1024;
-const CHECKPOINT_GENERATION_FACTOR: u64 = 8;
 
 fn default_heavy_wall_secs() -> i64 {
     core::DEFAULT_HEAVY_WALL_SECS as i64
@@ -1461,12 +1450,6 @@ fn default_background_wake_max_wait_secs() -> i64 {
 
 impl DaemonConfig {
     fn validate(self) -> core::Result<Self> {
-        self.agent_retirement.validate().map_err(|error| {
-            core::Error::new(
-                ErrorCode::ProfileError,
-                format!("config.toml: daemon.agent_retirement: {}", error.message),
-            )
-        })?;
         if let Some(path) = &self.chats_root {
             validate_absolute_setting_path(path).map_err(|reason| {
                 core::Error::new(
@@ -1537,23 +1520,12 @@ impl DaemonConfig {
                 ),
             ));
         }
-        if self.checkpoint_max_file_bytes <= 0
-            || self.checkpoint_max_total_bytes < self.checkpoint_max_file_bytes
-            || self.checkpoint_max_total_bytes > MAX_CHECKPOINT_TOTAL_BYTES
-        {
-            return Err(core::Error::new(
-                ErrorCode::ProfileError,
-                format!(
-                    "config.toml: daemon.checkpoint_max_file_bytes must be positive and at most checkpoint_max_total_bytes, which must be at most {MAX_CHECKPOINT_TOTAL_BYTES}"
-                ),
-            ));
-        }
         Ok(Self {
             chats_root: self.chats_root,
             on_restart: self.on_restart,
             artifact_roots: self.artifact_roots,
             retention: self.retention.validate()?,
-            agent_retirement: self.agent_retirement,
+            _legacy_agent_retirement: self._legacy_agent_retirement,
             limits: self.limits,
             attention_suspicion_secs: self.attention_suspicion_secs,
             attention,
@@ -1564,18 +1536,9 @@ impl DaemonConfig {
             legacy_growth_ratio: self.legacy_growth_ratio,
             legacy_growth_file_size: self.legacy_growth_file_size,
             background_wake_max_wait_secs: self.background_wake_max_wait_secs,
-            checkpoint_max_file_bytes: self.checkpoint_max_file_bytes,
-            checkpoint_max_total_bytes: self.checkpoint_max_total_bytes,
+            _legacy_checkpoint_max_file_bytes: self._legacy_checkpoint_max_file_bytes,
+            _legacy_checkpoint_max_total_bytes: self._legacy_checkpoint_max_total_bytes,
         })
-    }
-
-    pub(crate) fn checkpoint_limits(&self) -> CheckpointLimits {
-        let total_bytes = self.checkpoint_max_total_bytes.max(0) as u64;
-        CheckpointLimits {
-            file_bytes: self.checkpoint_max_file_bytes.max(0) as u64,
-            total_bytes,
-            generation_bytes: total_bytes.saturating_mul(CHECKPOINT_GENERATION_FACTOR),
-        }
     }
 
     pub(crate) fn heavy_thresholds(&self) -> core::Result<core::HeavyThresholds> {
@@ -2368,7 +2331,18 @@ pub(crate) fn bootstrap_definitions(
     store: &mut eliot_store::Store,
     policy: &core::SecretPolicy,
 ) -> core::Result<()> {
-    use core::api::WorkflowDefinition;
+    use core::api::{ExtensionConfig, WorkflowDefinition};
+    let extension_config = if store.extension_config()?.config_rev == 0 {
+        let source = read_config_source(data_root)?.unwrap_or_default();
+        let source =
+            settings::project_source_sections(&source, core::api::EXTENSION_CONFIG_SECTIONS);
+        let definition = ExtensionConfig::from_toml(&source)?;
+        require_definition_safe(&definition, policy)?;
+        validate_extension_environment(data_root, definition.process_profiles.values())?;
+        Some(definition)
+    } else {
+        None
+    };
     let workflow = if store.workflow_definition()?.workflow_rev == 0 {
         Some(
             read_definition_source(data_root, "workflow.toml")?
@@ -2406,7 +2380,74 @@ pub(crate) fn bootstrap_definitions(
     if let Some(routes) = &routes {
         require_definition_safe(&routes.definition, policy)?;
     }
-    store.bootstrap_definitions(workflow.as_ref(), routes, seed_retained_routes)
+    store.bootstrap_definitions(
+        workflow.as_ref(),
+        routes,
+        seed_retained_routes,
+        extension_config.as_ref(),
+    )?;
+    let accepted = store.extension_config()?;
+    if let Err(error) = settings::export_extension_config(data_root, &accepted.definition) {
+        crate::logging::record(policy, "config.extension_export_failed", &[], Some(&error));
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_extension_environment<'a>(
+    data_root: &Path,
+    profiles: impl IntoIterator<Item = &'a core::api::ProcessProfile>,
+) -> core::Result<()> {
+    let mut names = profiles
+        .into_iter()
+        .flat_map(|profile| &profile.pass_env)
+        .peekable();
+    if names.peek().is_none() {
+        return Ok(());
+    }
+    let mut credential_names = Vec::new();
+    if let Some((config, _)) = read_config(data_root)? {
+        credential_names = configured_route_credential_env_names(&config.proxies);
+        credential_names.extend(config.profiles.values().filter_map(|entry| {
+            entry.get_ref().local_provider.as_ref()?["api_key_env"]
+                .as_str()
+                .map(str::trim)
+                .map(str::to_owned)
+        }));
+    }
+    if names.any(|name| protected_extension_env_name(name, &credential_names)) {
+        return Err(core::Error::new(
+            ErrorCode::NotAllowed,
+            "extension environment includes a protected name",
+        ));
+    }
+    Ok(())
+}
+
+fn protected_extension_env_name(name: &str, credential_names: &[String]) -> bool {
+    let uppercase = name.to_ascii_uppercase();
+    uppercase.starts_with("ELIOT_")
+        || uppercase.starts_with("GIT_")
+        || native_store_selector(name).is_some()
+        || credential_names
+            .iter()
+            .any(|credential| env_name_matches(name, credential))
+        || uppercase.split('_').any(|part| {
+            matches!(
+                part,
+                "ROLE" | "TOKEN" | "CREDENTIAL" | "CREDENTIALS" | "PASSWORD" | "SECRET" | "AUTH"
+            )
+        })
+        || [
+            "_API_KEY",
+            "_ACCESS_KEY",
+            "_PRIVATE_KEY",
+            "_BASE_URL",
+            "_ENDPOINT",
+            "_ROUTE",
+            "_ACCOUNT",
+        ]
+        .iter()
+        .any(|suffix| uppercase.ends_with(suffix))
 }
 
 fn plan_loaded_profile_routes(
@@ -3082,42 +3123,6 @@ pub fn review_pin_refusal(data_root: &Path, author: &str, reviewer: &str) -> Opt
         ));
     }
     None
-}
-
-/// Find a named review profile in one configuration revision. An explicit
-/// profile is a pin. A role preserves its configured candidate order.
-pub(crate) fn select_review_profile(
-    data_root: &Path,
-    pinned: Option<&str>,
-    role: Option<&str>,
-    approved: Option<&[String]>,
-    eligible: impl Fn(&str, &Value) -> bool,
-) -> core::Result<Option<String>> {
-    let Some((config, source)) = read_config(data_root)? else {
-        return Ok(None);
-    };
-    let candidates: Vec<&str> = if let Some(name) = pinned {
-        vec![name]
-    } else if let Some(role) = role {
-        config
-            .routing
-            .candidates(role)
-            .unwrap_or_default()
-            .iter()
-            .map(String::as_str)
-            .collect()
-    } else {
-        let mut names: Vec<_> = config.profiles.keys().map(String::as_str).collect();
-        names.sort_unstable();
-        names
-    };
-    Ok(candidates.into_iter().find_map(|name| {
-        if approved.is_some_and(|profiles| !profiles.iter().any(|approved| approved == name)) {
-            return None;
-        }
-        let snapshot = resolve_profile_in(&config, &source, name).ok()?;
-        eligible(name, &snapshot).then(|| name.to_owned())
-    }))
 }
 
 fn bind_route_and_capacity(

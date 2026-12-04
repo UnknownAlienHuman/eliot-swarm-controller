@@ -376,23 +376,16 @@ async fn run_owned(
     shutdown_supervision(supervision, outcome).await
 }
 
-/// Validated startup state handed from initialization to the spawn phase: the
-/// recovered store, configured router and policy, loaded configs, resolved
-/// rule seeds, and the attention suspicion window. Nothing here is a live
-/// worker or channel.
+/// Validated startup state handed from initialization to the spawn phase.
 struct DaemonRuntime {
     store: crate::rpc_latency::StoreHandle,
     router: Router,
     policy: Arc<SecretPolicy>,
     daemon_config: crate::config::DaemonConfig,
-    automation_config: crate::config::AutomationConfig,
     cloud_mcp_config: Option<crate::cloud_mcp::CloudMcpConfig>,
     attention_config: crate::config::AttentionConfig,
     capacity: restart_capacity::Reconcile,
     capacity_retained: usize,
-    global_rules: Vec<automation::ActiveRule>,
-    initial_deferred_notice: automation::ReloadNoticeContext,
-    project_rule_namespaces: Vec<automation::ProjectRuleNamespace>,
 }
 
 /// Live workers and channels owned by the supervision loop and released by the
@@ -485,7 +478,7 @@ async fn initialize_runtime(
         return Err(Error::new(error.code, message));
     }
     store.require_legacy_publication_drained()?;
-    crate::automation::check_legacy_publication_rules(data_dir.path()).await?;
+    crate::automation::check_legacy_automation_cutover(data_dir.path(), &store).await?;
     store.interrupt_bulk_cleanup_jobs(now_ms())?;
     crate::config::bootstrap_definitions(data_dir.path(), &mut store, &policy)
         .map_err(startup_config_failure)?;
@@ -626,9 +619,8 @@ async fn initialize_runtime(
     }
     bus.publish(&recovered);
     router.note_events(&recovered);
-    router.recover_checkpoint_restores().await?;
+    router.settle_legacy_reset_fences().await?;
     router.reconcile_git_integrations(None).await?;
-    router.recover_git_checkpoints().await?;
     logging::record(&policy, "daemon.recovered", &[], None);
     let capacity = restart_capacity::Reconcile {
         store: Arc::clone(&store),
@@ -671,35 +663,6 @@ async fn initialize_runtime(
         let mut store = store.lock().await;
         store.set_hierarchy_limits(daemon_config.limits)?;
     }
-    // Rule initialization carries nested reconciliation state. Keep it off the
-    // startup stack, which also has to deserialize populated project config.
-    let (global_rules, initial_deferred_notice) = Box::pin(automation::initialize_global_rules(
-        &router,
-        data_dir.path(),
-        &policy,
-    ))
-    .await?;
-    // A configured namespace adds nested Git and Store futures during
-    // restart. Construct them on a runtime worker's stack.
-    let project_router = router.clone();
-    let project_root = data_dir.path().to_owned();
-    let project_policy = Arc::clone(&policy);
-    let project_rule_namespaces = tokio::spawn(async move {
-        Box::pin(automation::initialize_project_rules(
-            &project_router,
-            &project_root,
-            &project_policy,
-        ))
-        .await
-    })
-    .await
-    .map_err(|_| {
-        Error::new(
-            ErrorCode::Internal,
-            "project rule startup task did not finish",
-        )
-    })??;
-    logging::record(&policy, "daemon.rules_loaded", &[], None);
     Ok(DaemonRuntime {
         store,
         router,
@@ -707,12 +670,8 @@ async fn initialize_runtime(
         capacity,
         capacity_retained: report.retained,
         daemon_config,
-        automation_config,
         cloud_mcp_config,
         attention_config,
-        global_rules,
-        initial_deferred_notice,
-        project_rule_namespaces,
     })
 }
 
@@ -731,12 +690,8 @@ async fn spawn_workers(
         capacity,
         capacity_retained,
         daemon_config,
-        automation_config,
         cloud_mcp_config,
         attention_config,
-        global_rules,
-        initial_deferred_notice,
-        project_rule_namespaces,
     } = runtime;
     let listener = IpcListener::bind(data_dir, daemon_lock).await?;
     logging::record(&policy, "daemon.ipc_bound", &[], None);
@@ -816,6 +771,19 @@ async fn spawn_workers(
             let router = catalog_router.clone();
             async move {
                 let result = router.run_catalog_refresh(shutdown.clone()).await;
+                crate::daemon::workers::from_result(result, &shutdown)
+            }
+        },
+    ));
+    let trigger_router = router.clone();
+    workers.spawn(crate::daemon::workers::supervise(
+        "trigger_scheduler",
+        worker_reporter.clone(),
+        worker_stop.subscribe(),
+        move |shutdown: watch::Receiver<bool>| {
+            let router = trigger_router.clone();
+            async move {
+                let result = crate::router::run_trigger_scheduler(router, shutdown.clone()).await;
                 crate::daemon::workers::from_result(result, &shutdown)
             }
         },
@@ -1000,82 +968,21 @@ async fn spawn_workers(
             restart_capacity::recheck(capacity).await;
         }
     });
-    let initial_rule_start = Arc::new(Mutex::new(Some(automation::RuleWorkerStart {
-        global_rules,
-        project_rules: project_rule_namespaces,
-        max_event_backlog: automation_config.max_event_backlog,
-        data_root: data_dir.path().to_path_buf(),
-        policy: Arc::clone(&policy),
-        initial_notices: initial_deferred_notice,
-    })));
-    let rule_router = router.clone();
-    let rule_data_root = data_dir.path().to_path_buf();
-    let rule_policy = Arc::clone(&policy);
-    let rule_start = Arc::clone(&initial_rule_start);
-    let rule_factory = move |shutdown: watch::Receiver<bool>| {
-        let router = rule_router.clone();
-        let data_root = rule_data_root.clone();
-        let policy = Arc::clone(&rule_policy);
-        let first_start = Arc::clone(&rule_start);
-        async move {
-            let initial = first_start.lock().await.take();
-            let start = match initial {
-                Some(start) => start,
-                None => {
-                    let (global_rules, initial_notices) =
-                        match automation::initialize_global_rules(&router, &data_root, &policy)
-                            .await
-                        {
-                            Ok(initialized) => initialized,
-                            Err(error) => {
-                                return crate::daemon::workers::WorkerOutcome::Failed(error);
-                            }
-                        };
-                    let project_rules =
-                        match automation::initialize_project_rules(&router, &data_root, &policy)
-                            .await
-                        {
-                            Ok(rules) => rules,
-                            Err(error) => {
-                                return crate::daemon::workers::WorkerOutcome::Failed(error);
-                            }
-                        };
-                    let automation_config = match crate::config::load_automation_config(&data_root)
-                    {
-                        Ok(config) => config,
-                        Err(error) => {
-                            return crate::daemon::workers::WorkerOutcome::Failed(error);
-                        }
-                    };
-                    automation::RuleWorkerStart {
-                        global_rules,
-                        project_rules,
-                        max_event_backlog: automation_config.max_event_backlog,
-                        data_root: data_root.clone(),
-                        policy: Arc::clone(&policy),
-                        initial_notices,
-                    }
-                }
-            };
-            match automation::run_global_rules(router, start, shutdown).await {
-                Ok(automation::RuleWorkerExit::Shutdown) => {
-                    crate::daemon::workers::WorkerOutcome::Stopped
-                }
-                Ok(automation::RuleWorkerExit::Exited) => {
-                    crate::daemon::workers::WorkerOutcome::Failed(Error::new(
-                        ErrorCode::WorkerExited,
-                        "rule worker exited unexpectedly",
-                    ))
-                }
-                Err(error) => crate::daemon::workers::WorkerOutcome::Failed(error),
-            }
-        }
-    };
+    let operations_router = router.clone();
+    let operations_root = data_dir.path().to_path_buf();
     workers.spawn(crate::daemon::workers::supervise(
-        "rule_worker",
+        "project_operations",
         worker_reporter.clone(),
         worker_stop.subscribe(),
-        rule_factory,
+        move |shutdown: watch::Receiver<bool>| {
+            let router = operations_router.clone();
+            let data_root = operations_root.clone();
+            async move {
+                let result =
+                    automation::run_project_operations(router, data_root, shutdown.clone()).await;
+                crate::daemon::workers::from_result(result, &shutdown)
+            }
+        },
     ));
 
     let goal_router = router.clone();
@@ -1121,7 +1028,7 @@ async fn spawn_workers(
         worker_stop.subscribe(),
         move |shutdown| {
             let router = switch_router.clone();
-            let events = router.subscribe_rule_events();
+            let events = router.subscribe_events();
             let reporter = switch_reporter.clone();
             async move {
                 reporter.running("provider_switch");

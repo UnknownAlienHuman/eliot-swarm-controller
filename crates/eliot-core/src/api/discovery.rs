@@ -356,8 +356,6 @@ pub enum MethodPrincipal {
     MemoryInference,
     Agent,
     Attempt,
-    ProjectRule,
-    Run,
 }
 
 pub struct Method {
@@ -404,12 +402,6 @@ macro_rules! swarm_methods {
             OwnerInboxAged: "owner.inbox.aged", $crate::api::OwnerInboxRequest => $crate::api::OwnerInboxResponse,
                 false, [Owner], false, 30, direct owner_inbox(request, principal, aged),
                 "Page Owner decisions waiting more than 24 hours.", {"limit":20};
-            CheckpointList: "checkpoint.list", $crate::api::CheckpointListRequest => $crate::api::CheckpointListResponse,
-                false, [Owner, Agent], false, 30, direct checkpoint_list(request, principal),
-                "Page retained Git checkpoints for one Agent generation.", {"agent":"a1","generation":1,"limit":10};
-            CheckpointGet: "checkpoint.get", $crate::api::CheckpointGetRequest => $crate::api::CheckpointGetResponse,
-                false, [Owner, Agent], false, 30, direct checkpoint_get(request, principal),
-                "Read bounded metadata for one retained checkpoint at its exact Git object ID.", {"agent":"a1","generation":1,"checkpoint_ref":"refs/eliot/checkpoints/a1/g1/0000000000000001-01ARZ3NDEKTSV4RRFFQ69G5FAV","oid":"0000000000000000000000000000000000000001"};
             BindingList: "binding.list", $crate::api::BindingListRequest => $crate::api::BindingListResponse,
                 false, [Owner, Agent], false, 30, direct binding_list(request, principal),
                 "Page retained Store task bindings for one Agent generation.", {"agent":"a1","generation":1,"limit":10};
@@ -482,9 +474,6 @@ macro_rules! swarm_methods {
             OwnerInbox: "owner.inbox", $crate::api::OwnerInboxRequest => $crate::api::OwnerInboxResponse,
                 false, [Owner], false, 30, direct owner_inbox(request, principal, current),
                 "Read the Owner decision queue and offered actions.", {};
-            CheckpointRestore: "checkpoint.restore", $crate::api::CheckpointRestoreRequest => $crate::api::CheckpointRestoreResponse,
-                true, [Owner], false, 30, direct checkpoint_restore(request, principal),
-                "Restore both staged and worktree checkpoint layers into a clean worktree at the captured HEAD.", {"id":$crate::api::discovery::EXAMPLE_ID,"agent":"a1","generation":1,"checkpoint_ref":"refs/eliot/checkpoints/a1/g1/0000000000000001-01ARZ3NDEKTSV4RRFFQ69G5FAV","workspace":"C:/work"};
             OwnerDecide: "owner.decide", $crate::api::OwnerDecideRequest => $crate::api::OwnerDecideResponse,
                 true, [Owner], false, 30, direct owner_decide(request, principal, context),
                 "Execute a revision-bound choice or snooze the item until its subject changes.", {"id":$crate::api::discovery::EXAMPLE_ID,"item":{"kind":"agent","subject":"a1","revision":"example"},"choice":"snooze"};
@@ -625,7 +614,7 @@ macro_rules! swarm_methods {
                 true, [Owner, Agent, RemoteManager], true, 30, direct rpc_command_submit(request, principal, context),
                 "Submit a command with launch/send/wait child verbs.", {"id":$crate::api::discovery::EXAMPLE_ID,"verb":"send","target":"a1","args":{"text":"Report current progress."}};
             CommandGet: "command.get", $crate::api::CommandGetRequest => $crate::Command,
-                false, [Owner, Agent, RemoteManager, Run], true, 30, direct command_get(request, principal),
+                false, [Owner, Agent, RemoteManager], true, 30, direct command_get(request, principal),
                 "Read a retained command in your authorized scope.", {"id":$crate::api::discovery::EXAMPLE_ID};
             InjectWait: "inject.wait", $crate::ContextWaitRequest => $crate::Command,
                 false, [Owner, Agent], false, 30, direct inject_wait(request, principal),
@@ -813,42 +802,12 @@ macro_rules! swarm_methods {
             TriggersEdit: "triggers.edit", $crate::api::TriggersEditRequest => $crate::api::TriggersEditResponse,
                 true, [Owner], false, 30, direct triggers_edit(request, principal),
                 "Validate and accept complete trigger definitions guarded by revision.", {"id":$crate::api::discovery::EXAMPLE_ID,"expected_rev":0,"definition":{"trigger":[]}};
+            TriggerFolderIntake: "triggers.folder_intake", $crate::api::TriggerFolderIntakeRequest => $crate::api::TaskMutationResponse,
+                true, [Owner], false, 30, direct triggers_folder_intake(request, principal),
+                "Admit one folder brief from the selected accepted cron trigger.", {"id":$crate::api::discovery::EXAMPLE_ID,"trigger_id":"briefs","expected_rev":1};
             RoutingPreview: "routing.preview", $crate::api::RoutingPreviewRequest => $crate::api::RoutingPreviewResponse,
                 false, [Owner], false, 30, direct routing_preview(request, principal),
                 "Preview the routing decision for a role; advisory only.", {"role":"worker"};
-            ScriptList: "script.list", $crate::api::ScriptListRequest => $crate::api::ScriptListResponse,
-                false, [Owner], false, 30, direct script_list(request, principal),
-                "Page existing script entries under approved Run roots.", {};
-            ScriptRead: "script.read", $crate::api::ScriptReadRequest => $crate::api::ScriptReadResponse,
-                false, [Owner], false, 30, direct script_read(request, principal),
-                "Read one existing script entry through a verified handle.", {"project":null,"path":"check.ps1"};
-            ScriptSave: "script.save", $crate::api::ScriptSaveRequest => $crate::api::ScriptSaveResponse,
-                true, [Owner], false, 30, direct script_save(request, principal),
-                "Validate (dry_run) or replace one existing script entry guarded by its revision; never executes.", {"project":null,"path":"check.ps1","expected_revision":"0000000000000000000000000000000000000000000000000000000000000000","content":"Write-Output ok\n","dry_run":true};
-            RuleList: "rule.list", $crate::api::RuleListRequest => $crate::api::RuleListResponse,
-                false, [Owner], false, 30, direct rule_list(request, principal),
-                "Page one rule namespace's stored states and timer states.", {"limit":20};
-            RuleGet: "rule.get", $crate::api::RuleGetRequest => $crate::api::RuleShowView,
-                false, [Owner], false, 30, direct rule_get(request, principal),
-                "Read one rule's cursors, latest action outcome and latest refusal.", {"id":"rule-1"};
-            RuleRead: "rule.read", $crate::api::RuleReadRequest => $crate::api::RuleReadResponse,
-                false, [Owner], false, 30, direct rule_read(request, principal),
-                "Read one approved rule source file and its byte revision.", {"path":"notify.toml"};
-            RuleSave: "rule.save", $crate::api::RuleSaveRequest => $crate::api::RuleSaveResponse,
-                true, [Owner], false, 30, direct rule_save(request, principal),
-                "Create or replace a rule source file against its expected revision.", {"path":"notify.toml","expected_revision":null,"content":"[[rule]]\nid = 'notify-finished'\non = { event = 'turn.completed' }\ndo = [{ action = 'notify', message = 'Task done' }]\n"};
-            RuleDelete: "rule.delete", $crate::api::RuleDeleteRequest => $crate::api::RuleDeleteResponse,
-                true, [Owner], false, 30, direct rule_delete(request, principal),
-                "Remove one rule source file against its expected revision.", {"path":"notify.toml","expected_revision":"0000000000000000000000000000000000000000000000000000000000000000"};
-            RuleCatchUp: "rule.catch_up", $crate::api::RuleCatchUpRequest => $crate::Command,
-                true, [Owner], false, 30, direct rule_catch_up(request, principal),
-                "Catch up a rule through a finite retained event interval.", {"id":$crate::api::discovery::EXAMPLE_ID,"rule":"rule-1","after_seq":0,"through_seq":10};
-            TimerGet: "timer.get", $crate::api::TimerGetRequest => $crate::api::TimerStateView,
-                false, [Owner], false, 30, direct timer_get(request, principal),
-                "Read one timer's state and next occurrence.", {"id":"timer-1"};
-            TimerRun: "timer.run", $crate::api::TimerRunRequest => $crate::Command,
-                true, [Owner], false, 30, direct timer_run(request, principal),
-                "Run one explicit retained timer occurrence.", {"id":$crate::api::discovery::EXAMPLE_ID,"rule":"timer-1"};
             ProviderHolds: "provider.holds", $crate::api::ProviderHoldsRequest => $crate::api::ProviderHoldsResponse,
                 false, [Owner], false, 30, direct provider_holds(request, principal),
                 "Page provider holds without credential values.", {"limit":20};
@@ -909,6 +868,15 @@ macro_rules! swarm_methods {
             ClaimRelease: "claim.release", $crate::api::ClaimReleaseRequest => $crate::api::ClaimReleaseResponse,
                 true, [Owner, Agent], false, 30, direct claim_release(request, principal),
                 "Release one advisory work claim.", {"id":$crate::api::discovery::EXAMPLE_ID,"glob":"src/**"};
+            ConfigGet: "config.get", $crate::api::ConfigGetRequest => $crate::api::ConfigGetResponse,
+                false, [Owner], false, 30, direct config_get(request, principal),
+                "Read the accepted extension configuration and revision.", {};
+            ConfigEdit: "config.edit", $crate::api::ConfigEditRequest => $crate::api::ConfigGetResponse,
+                true, [Owner], false, 30, direct config_edit(request, principal),
+                "Accept extension and process profile settings at the expected revision.", {"id":$crate::api::discovery::EXAMPLE_ID,"expected_rev":0,"definition":{}};
+            ConfigExtension: "config.extension", $crate::api::ConfigExtensionRequest => $crate::api::ConfigExtensionResponse,
+                false, [Owner], false, 30, direct config_extension(request, principal),
+                "Resolve one foreground extension at the expected accepted revision.", {"name":"example","expected_rev":1};
         }
     };
 }
@@ -1016,14 +984,6 @@ checked_requests! {
     super::ProviderHoldsRequest => super::ProviderHoldsResponse, ProviderHolds;
     super::ProviderClearHoldRequest => super::ProviderClearHoldResponse, ProviderClearHold;
     super::ProfileListRequest => super::ProfileListResponse, ProfileList;
-    super::RuleListRequest => super::RuleListResponse, RuleList;
-    super::RuleReadRequest => super::RuleReadResponse, RuleRead;
-    super::RuleSaveRequest => super::RuleSaveResponse, RuleSave;
-    super::RuleDeleteRequest => super::RuleDeleteResponse, RuleDelete;
-    super::ScriptListRequest => super::ScriptListResponse, ScriptList;
-    super::ScriptReadRequest => super::ScriptReadResponse, ScriptRead;
-    super::ScriptSaveRequest => super::ScriptSaveResponse, ScriptSave;
-    super::TimerRunRequest => crate::Command, TimerRun;
     super::WhoRequest => super::WhoResponse, Who;
     super::SettingsReadRequest => super::SettingsReadResponse, SettingsRead;
     super::SettingsSaveRequest => super::SettingsSaveResponse, SettingsSave;
@@ -1051,8 +1011,6 @@ checked_requests! {
     super::TaskManagerStartRequest => super::TaskManagerStartResponse, TaskManagerStart;
     super::TaskPlanRequest => super::TaskPlanResponse, TaskPlan;
     super::TaskBudgetGetRequest => super::TaskBudgetView, TaskBudgetGet;
-    super::CheckpointListRequest => super::CheckpointListResponse, CheckpointList;
-    super::CheckpointGetRequest => super::CheckpointGetResponse, CheckpointGet;
     super::ClaimListRequest => super::ClaimListResponse, ClaimList;
     super::MailInboxRequest => super::MailInboxResponse, MailInbox;
     super::GoalSetRequest => super::GoalView, GoalSet;

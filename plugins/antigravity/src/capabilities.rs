@@ -5,7 +5,9 @@ use eliot_core::api::harness::{
     NativeRoute, ProfileCapabilities, ProfileFieldDeclaration,
 };
 use eliot_core::api::native_profile::NativeSubagentsPolicy;
-use eliot_core::api::{ConfigureSessionMode, HarnessCapabilities, OwnerRulesDeliveryMethod};
+use eliot_core::api::{
+    ConfigureSessionMode, HarnessCapabilities, OwnerRulesDeliveryMethod, TaskRouteCapability,
+};
 use eliot_core::{CommandVerb, InjectPoint, McpPolicy};
 use eliot_plugin::capabilities::adhoc_launch;
 use serde_json::Value;
@@ -16,6 +18,10 @@ pub(crate) const STEER_TURN_REFUSAL: &str =
 
 pub fn declaration() -> HarnessCapabilities {
     HarnessCapabilities {
+        task_route_minimum: Some([1, 5, 23]),
+        task_route_capabilities: &TaskRouteCapability::REQUIRED,
+        task_route_capability_probe: Some(crate::install::task_route_capability_probe),
+        detached_runtime: true,
         legacy_pre_write_refusals: &[
             LegacyPreWriteRefusal::StaleTurn(CommandVerb::Interrupt, CANCEL_TURN_REFUSAL),
             LegacyPreWriteRefusal::StaleTurn(CommandVerb::Steer, STEER_TURN_REFUSAL),
@@ -49,7 +55,7 @@ pub fn declaration() -> HarnessCapabilities {
                 ..Default::default()
             },
             command_refusal: Some(|cmd| {
-                (!eliot_plugin::install::cli_identity_matches(cmd, crate::install::CLI_STEM)).then_some(
+                (!crate::install::matches_cli_name(cmd)).then_some(
                 "must name the native `agy` CLI, not the Antigravity IDE executable (which does not implement the ACP/model CLI and is never launched); install the `agy` CLI and put it on PATH",
             )
             }),

@@ -8,11 +8,8 @@ pub mod rpc;
 
 pub use api::{
     DEFAULT_GIT_FETCH_TIMEOUT_MS, DEFAULT_GIT_INTEGRATE_TIMEOUT_MS, FrozenGitFetch,
-    FrozenGitIntegrate, FrozenScriptContext, FrozenScriptInterpreter, FrozenScriptRun,
-    GitFetchDefinitionArgs, GitFetchOutcome, GitIntegrateDefinitionArgs, GitIntegrateOutcome,
-    RunDefinitionArgs, ScriptActionRecord, ScriptCommandContext, ScriptCustody, ScriptDirectExit,
-    ScriptInputContext, ScriptInterpreter, ScriptProcessResult, ScriptRuleContext,
-    ScriptRunApplied, ScriptTimerContext, ScriptTimerInvocation, bound_script_outcome_stderr,
+    FrozenGitIntegrate, GitFetchDefinitionArgs, GitFetchOutcome, GitIntegrateDefinitionArgs,
+    GitIntegrateOutcome, ScriptCustody, ScriptDirectExit, ScriptProcessResult, ScriptRunApplied,
 };
 
 mod agent_start;
@@ -3254,7 +3251,13 @@ pub fn apply(agent: &Agent, event: &NativeEvent, now: i64) -> Result<(Agent, Vec
             // An inactivity verdict says nothing about native termination.
             // Preserve the live binding and its pending requests so exact
             // later facts can still be committed.
-            if event.data["reason"].as_str() != Some(limits::NATIVE_TERMINAL_DEADLINE_REASON) {
+            if !matches!(
+                event.data["reason"].as_str(),
+                Some(
+                    limits::NATIVE_PROGRESS_STALLED_REASON
+                        | limits::LEGACY_NATIVE_TERMINAL_DEADLINE_REASON
+                )
+            ) {
                 next.state = AgentState::Idle;
                 next.active_turn = None;
                 next.pending.clear();

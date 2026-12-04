@@ -153,6 +153,13 @@ struct Subject {
     head: String,
 }
 
+#[cfg(windows)]
+pub(crate) struct ScratchReclaimScan {
+    subject: Subject,
+    index: BTreeSet<String>,
+    pub(crate) directories: Vec<PathBuf>,
+}
+
 impl WorkspaceGit {
     pub(crate) fn new() -> Result<Self> {
         Ok(Self {
@@ -758,14 +765,14 @@ impl WorkspaceGit {
         readback.unwrap_or_else(unknown_workspace_readback)
     }
 
-    /// Resume-only readback. Branch drift is accepted only when the Git
-    /// registration and symbolic HEAD agree and the changed checkout is clean.
+    /// Resume-only readback. A clean changed checkout must agree with its Git
+    /// registration and have native evidence for each switch from the prior branch.
     /// The frozen branch remains the cleanup identity.
     pub(crate) async fn inspect_resume_retained<F>(
         &self,
         preparation: &WorkspacePreparation,
         prior_drift: Option<&eliot_core::WorkspaceBranchDrift>,
-        lookup: impl FnOnce(String, i64) -> F,
+        lookup: impl Fn(String, i64) -> F,
     ) -> WorkspaceCreationOutcome
     where
         F: std::future::Future<Output = Result<Vec<eliot_store::NativeBranchSwitchCandidate>>>,
@@ -827,61 +834,68 @@ impl WorkspaceGit {
                         ),
                     )
                 };
-                let checkout = self
-                    .latest_checkout_reflog(&subject.target.root, deadline)
-                    .await?
-                    .filter(|entry| entry.to == observed)
-                    .ok_or_else(unattributed)?;
-                let candidates = lookup(observed.clone(), checkout.at_ms)
-                    .await
-                    .map_err(|mut error| {
-                        error.message = Box::new(format!(
-                            "{}; original '{}' and observed '{}'",
-                            error.message, prior_branch, observed
-                        ));
-                        error
-                    })?;
-                let mut matched = candidates.iter().filter(|candidate| {
-                    checkout.matches_time(candidate.started_at_ms, candidate.completed_at_ms)
-                });
-                let mut others = matched
-                    .clone()
-                    .filter(|candidate| candidate.agent != preparation.agent);
-                if let Some(other) = others.next() {
-                    if others.next().is_some() {
-                        return Err(problem(ErrorCode::WorkspaceBranchUnattributed,
+                let checkouts = self.checkout_reflog(&subject.target.root, deadline).await?;
+                let prior_generation = preparation.target_generation.saturating_sub(1);
+                let mut expected_to = observed.as_str();
+                let mut before_seq = i64::MAX;
+                let mut drift = None;
+                for checkout in &checkouts {
+                    if checkout.to != expected_to {
+                        return Err(unattributed());
+                    }
+                    let candidates = lookup(checkout.to.clone(), checkout.at_ms)
+                        .await
+                        .map_err(|mut error| {
+                            error.message = Box::new(format!(
+                                "{}; original '{}' and observed '{}'",
+                                error.message, prior_branch, observed
+                            ));
+                            error
+                        })?;
+                    let mut matched = candidates.iter().filter(|candidate| {
+                        checkout.matches_time(candidate.started_at_ms, candidate.completed_at_ms)
+                    });
+                    let mut others = matched
+                        .clone()
+                        .filter(|candidate| candidate.agent != preparation.agent);
+                    if let Some(other) = others.next() {
+                        if others.next().is_some() {
+                            return Err(unattributed());
+                        }
+                        return Err(problem(ErrorCode::WorkspaceBranchOtherAgent,
                             &format!(
-                                "multiple native principals match the checkout change; original '{}' and observed '{}'",
-                                prior_branch, observed
+                                "branch change is attributed to Agent {} generation {}; original '{}' and observed '{}'",
+                                other.agent, other.generation, prior_branch, observed
                             ),
                         ));
                     }
-                    return Err(problem(ErrorCode::WorkspaceBranchOtherAgent,
-                        &format!(
-                            "branch change is attributed to Agent {} generation {}; original '{}' and observed '{}'",
-                            other.agent, other.generation, checkout.from, observed
-                        ),
-                    ));
+                    let evidence = matched
+                        .find(|candidate| {
+                            candidate.generation == prior_generation
+                                && candidate.terminal_seq < before_seq
+                        })
+                        .ok_or_else(unattributed)?;
+                    before_seq = evidence.start_seq;
+                    drift.get_or_insert_with(|| eliot_core::WorkspaceBranchDrift {
+                        original_branch: preparation.requested_branch.clone(),
+                        observed_branch: observed.clone(),
+                        prior_generation_branch: Some(prior_branch.clone()),
+                        native_from_branch: Some(checkout.from.clone()),
+                        native_event_seq: Some(evidence.terminal_seq),
+                        native_start_seq: Some(evidence.start_seq),
+                        native_generation: Some(evidence.generation),
+                        native_at_ms: Some(evidence.completed_at_ms),
+                        native_started_at_ms: Some(evidence.started_at_ms),
+                    });
+                    expected_to = &checkout.from;
+                    if expected_to == prior_branch {
+                        break;
+                    }
                 }
-                let prior_generation = preparation.target_generation.saturating_sub(1);
-                let evidence = matched
-                    .find(|candidate| {
-                        candidate.agent == preparation.agent
-                            && candidate.generation == prior_generation
-                            && checkout.from == prior_branch
-                    })
-                    .ok_or_else(unattributed)?;
-                Some(eliot_core::WorkspaceBranchDrift {
-                    original_branch: preparation.requested_branch.clone(),
-                    observed_branch: observed.clone(),
-                    prior_generation_branch: Some(prior_branch.clone()),
-                    native_from_branch: Some(prior_branch.clone()),
-                    native_event_seq: Some(evidence.terminal_seq),
-                    native_start_seq: Some(evidence.start_seq),
-                    native_generation: Some(evidence.generation),
-                    native_at_ms: Some(evidence.completed_at_ms),
-                    native_started_at_ms: Some(evidence.started_at_ms),
-                })
+                if expected_to != prior_branch {
+                    return Err(unattributed());
+                }
+                drift
             };
             if branch_drift.is_some() {
                 self.require_clean(&subject, deadline)
@@ -920,8 +934,9 @@ impl WorkspaceGit {
         deadline: Instant,
     ) -> Result<()> {
         let valid = self
-            .latest_checkout_reflog(worktree, deadline)
+            .checkout_reflog(worktree, deadline)
             .await?
+            .first()
             .is_some_and(|entry| {
                 entry.from == prior_branch
                     && entry.to == observed_branch
@@ -939,11 +954,11 @@ impl WorkspaceGit {
         Ok(())
     }
 
-    async fn latest_checkout_reflog(
+    async fn checkout_reflog(
         &self,
         worktree: &Path,
         deadline: Instant,
-    ) -> Result<Option<CheckoutReflogEntry>> {
+    ) -> Result<Vec<CheckoutReflogEntry>> {
         let output = self
             .read(
                 worktree,
@@ -965,34 +980,44 @@ impl WorkspaceGit {
                 "HEAD checkout reflog is not UTF-8",
             )
         })?;
-        // HEAD reflog is newest first. A newer checkout supersedes any earlier
-        // matching operation, even when the older entry has a native event.
-        let latest_checkout = text.lines().find_map(|line| {
+        // Git returns newest first. A current-branch rename also changes HEAD.
+        let checkouts = text.lines().filter_map(|line| {
             let (subject, selector) = line.split_once('\t')?;
             let epoch = selector.strip_prefix("HEAD@{")?.strip_suffix('}')?;
-            subject
-                .strip_prefix("checkout: moving from ")?
-                .split_once(" to ")
-                .map(|(from, to)| (from, to, epoch))
-        });
-        let Some((from, to, epoch)) = latest_checkout else {
-            return Ok(None);
-        };
-        let epoch_ms = epoch
-            .parse::<i64>()
-            .ok()
-            .and_then(|seconds| seconds.checked_mul(1000))
-            .ok_or_else(|| {
-                problem(
-                    ErrorCode::SourceIntegrity,
-                    "checkout reflog time is invalid",
+            let (from, to) = if let Some(checkout) = subject.strip_prefix("checkout: moving from ")
+            {
+                checkout.split_once(" to ")?
+            } else {
+                let (from, to) = subject
+                    .strip_prefix("Branch: renamed ")?
+                    .split_once(" to ")?;
+                (
+                    from.strip_prefix("refs/heads/")?,
+                    to.strip_prefix("refs/heads/")?,
                 )
-            })?;
-        Ok(Some(CheckoutReflogEntry {
-            from: from.to_owned(),
-            to: to.to_owned(),
-            at_ms: epoch_ms,
-        }))
+            };
+            Some((from, to, epoch))
+        });
+        checkouts
+            .filter(|(from, to, _)| from != to)
+            .map(|(from, to, epoch)| {
+                let at_ms = epoch
+                    .parse::<i64>()
+                    .ok()
+                    .and_then(|seconds| seconds.checked_mul(1000))
+                    .ok_or_else(|| {
+                        problem(
+                            ErrorCode::SourceIntegrity,
+                            "checkout reflog time is invalid",
+                        )
+                    })?;
+                Ok(CheckoutReflogEntry {
+                    from: from.to_owned(),
+                    to: to.to_owned(),
+                    at_ms,
+                })
+            })
+            .collect()
     }
 
     pub(crate) async fn creation_is_absent(
@@ -1206,6 +1231,113 @@ impl WorkspaceGit {
         self.confirm_subject(preparation, &subject, deadline)
             .await?;
         Ok((subject.head, candidates.into_iter().collect()))
+    }
+
+    /// Admit only frozen scratch directories outside the tracked Git paths.
+    #[cfg(windows)]
+    pub(crate) async fn scratch_reclaim_scan(
+        &self,
+        preparation: &WorkspacePreparation,
+        scratch: &[String],
+        deadline: Instant,
+    ) -> Result<ScratchReclaimScan> {
+        let subject = self.subject(preparation, deadline).await?;
+        let root = &subject.target.root;
+        let mut directories = BTreeSet::new();
+        for name in scratch {
+            let path = root.join(scratch_relative(name)?);
+            match fs::symlink_metadata(&path) {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(_) => {
+                    return Err(problem(
+                        ErrorCode::Unavailable,
+                        "scratch directory cannot be inspected",
+                    ));
+                }
+                Ok(_) => {}
+            }
+            let path = canonical_root(&path_text(&path)?)?;
+            let relative = path.strip_prefix(root).map_err(|_| {
+                problem(
+                    ErrorCode::NotAllowed,
+                    "scratch directory escapes the managed worktree",
+                )
+            })?;
+            if relative.as_os_str().is_empty()
+                || relative.components().any(|part| {
+                    crate::platform::script_file::protected_cleanup_name(
+                        &part.as_os_str().to_string_lossy(),
+                    )
+                })
+            {
+                return Err(problem(
+                    ErrorCode::NotAllowed,
+                    "scratch directory overlaps a protected path",
+                ));
+            }
+            directories.insert(path);
+        }
+        let index = self.git.cached_index_paths(root, deadline).await?;
+        let head = self.git.head_tree_paths(root, deadline).await?;
+        for tracked in index.union(&head) {
+            if Instant::now() >= deadline {
+                return Err(problem(
+                    ErrorCode::Unavailable,
+                    "scratch preflight deadline elapsed",
+                ));
+            }
+            let path = root.join(scratch_relative(tracked)?);
+            let key = workspace_path_key(&path_text(&path)?).into_owned();
+            // Resolve Windows aliases when the tracked path exists.
+            let resolved = fs::canonicalize(&path)
+                .ok()
+                .and_then(|path| path_text(&path).ok())
+                .map(|path| workspace_path_key(&path).into_owned());
+            directories.retain(|directory| {
+                let directory = directory.to_string_lossy();
+                let directory = workspace_path_key(&directory);
+                let directory = Path::new(directory.as_ref());
+                [Some(key.as_str()), resolved.as_deref()]
+                    .into_iter()
+                    .flatten()
+                    .all(|tracked| {
+                        let tracked = Path::new(tracked);
+                        !tracked.starts_with(directory) && !directory.starts_with(tracked)
+                    })
+            });
+        }
+        let mut selected: Vec<PathBuf> = Vec::new();
+        for directory in directories {
+            if !selected
+                .iter()
+                .any(|ancestor| directory.starts_with(ancestor))
+            {
+                selected.push(directory);
+            }
+        }
+        Ok(ScratchReclaimScan {
+            subject,
+            index,
+            directories: selected,
+        })
+    }
+
+    #[cfg(windows)]
+    pub(crate) async fn confirm_scratch_reclaim(
+        &self,
+        preparation: &WorkspacePreparation,
+        scan: &ScratchReclaimScan,
+        deadline: Instant,
+    ) -> Result<()> {
+        let root = &scan.subject.target.root;
+        if self.git.cached_index_paths(root, deadline).await? != scan.index {
+            return Err(problem(
+                ErrorCode::IdentityChanged,
+                "Git index changed before scratch reclaim",
+            ));
+        }
+        self.confirm_subject(preparation, &scan.subject, deadline)
+            .await
     }
 
     async fn scratch_listing(

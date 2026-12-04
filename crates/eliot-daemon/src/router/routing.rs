@@ -30,11 +30,7 @@ pub(super) struct LaunchRouting<'a> {
 
 impl LaunchRouting<'_> {
     fn automatic(self, principal: &Principal) -> bool {
-        self.owner_automation
-            || matches!(
-                principal,
-                Principal::Agent { .. } | Principal::ProjectRule { .. }
-            )
+        self.owner_automation || matches!(principal, Principal::Agent { .. })
     }
 }
 
@@ -773,14 +769,6 @@ impl Router {
         {
             return Ok(Err(RouteSkipReason::Unauthorized));
         }
-        if let Principal::ProjectRule { registration } = principal
-            && !registration
-                .profiles
-                .iter()
-                .any(|approved| approved == name)
-        {
-            return Ok(Err(RouteSkipReason::Unauthorized));
-        }
         let inherited_snapshot = parent.is_some_and(|parent| parent.profile == name);
         let mut snapshot = if let Some(parent) = parent.filter(|parent| parent.profile == name) {
             parent.profile_snapshot.clone()
@@ -907,7 +895,10 @@ impl Router {
             }
         } else {
             let cmd = snapshot["cmd"].as_str();
-            match crate::adhoc::resolve_profile_command_until(name, &harness, cmd, deadline).await {
+            match self
+                .resolve_launch_executable(name, &harness, cmd, deadline)
+                .await
+            {
                 Ok(candidate) => {
                     crate::adhoc::write_profile_command_snapshot(&mut snapshot, candidate)?;
                 }

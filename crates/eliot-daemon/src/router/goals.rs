@@ -659,7 +659,7 @@ impl Router {
         principal: &Principal,
         run_check: GoalCheckRunner,
     ) -> Result<Value> {
-        let cancellation = self.run_cancellation_receiver();
+        let cancellation = self.operation_cancellation_receiver();
         self.goal_round_with_cancellation(params, principal, run_check, cancellation, true)
             .await
     }
@@ -849,6 +849,32 @@ impl Router {
         let mut attempt_timeout_ms = check_timeout_ms;
         let mut check_duration_ms = 0_i64;
         let check_cwd = definition.check_cwd.clone().or(probe.workspace.clone());
+        let reserve_blocked = match self
+            .disk_reserve_blocker(check_cwd.as_deref().map(std::path::Path::new))
+            .await
+        {
+            Ok(blocker) => blocker.is_some(),
+            Err(error) => {
+                crate::logging::record(
+                    &self.secret_policy_snapshot(),
+                    "daemon.goal_check_disk_reserve_unavailable",
+                    &[("agent", &request.agent)],
+                    Some(&error),
+                );
+                true
+            }
+        };
+        if reserve_blocked {
+            return claimed
+                .commit_decision(
+                    &probe,
+                    key,
+                    claim_seq,
+                    GoalRoundDecision::RetryCheck,
+                    Some("Check held until the configured disk reserve is available.".to_owned()),
+                )
+                .await;
+        }
         let outcome = loop {
             let program =
                 match program::resolve(definition.check[0].clone(), check_cwd.clone()).await {
@@ -1093,15 +1119,6 @@ impl Router {
             continuation: None,
         };
         let result = self.commit_goal_round(&principal, &request, &commit).await;
-        if probe.project_default
-            && result
-                .as_ref()
-                .is_ok_and(|value| value["view"]["status"] == "completed")
-            && let GoalRoundKey::Idle(seq) = commit.round_key
-            && let Some(fingerprint) = commit.fingerprint_before.as_deref()
-        {
-            project_worker::publish_goal_worktree_pass(self, seq, fingerprint, &definition).await;
-        }
         claimed.complete(result)
     }
 
@@ -1326,7 +1343,7 @@ pub(crate) async fn run_goal_driver(
     mut shutdown: watch::Receiver<bool>,
 ) -> Result<()> {
     router.note_worker_task_running("goal_driver");
-    let mut events = router.subscribe_rule_events();
+    let mut events = router.subscribe_events();
     let mut goal_changes = router.subscribe_goal_reconcile();
     let mut followup_tick = tokio::time::interval(std::time::Duration::from_secs(30));
     followup_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -1791,7 +1808,8 @@ impl Router {
     /// enablement, key, probe and gates. A scope violation is only known to
     /// the round, which then blocks the Goal for the Owner.
     pub(super) async fn goal_auto_round_will_check(&self, agent: &str, generation: i64) -> bool {
-        if !self.rule_firings_open() || !idle_goal_is_eligible(self, agent, Some(generation)).await
+        if !self.background_admission_open()
+            || !idle_goal_is_eligible(self, agent, Some(generation)).await
         {
             return false;
         }
@@ -1830,7 +1848,7 @@ async fn drive_goal_at_idle(
     cancellation: watch::Receiver<bool>,
 ) -> i64 {
     loop {
-        if !router.rule_firings_open() || *cancellation.borrow() {
+        if !router.background_admission_open() || *cancellation.borrow() {
             return idle_seq;
         }
         if !idle_goal_is_eligible(router, agent, Some(generation)).await {
@@ -1918,7 +1936,7 @@ async fn reconcile_idle_goals(
     pending: &mut HashMap<String, Event>,
     pending_reconcile: &mut BTreeMap<String, PendingReconcile>,
 ) {
-    if !router.rule_firings_open() {
+    if !router.background_admission_open() {
         return;
     }
     let candidates = {

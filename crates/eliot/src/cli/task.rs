@@ -1,5 +1,6 @@
 use super::{
     args::{TaskArgs, TaskCommand, TaskDoneArgs, TaskFactArgs},
+    reads::print_task_usage,
     support::{Failure, load_text, mutate_and_print, mutation_id, print_value, read_and_print},
 };
 use eliot_core::api::discovery::Checked;
@@ -178,12 +179,6 @@ async fn run_command(
     json_output: bool,
     supplied_id: Option<String>,
 ) -> Result<u8, Failure> {
-    let required_id = || {
-        supplied_id
-            .clone()
-            .ok_or_else(|| Failure::new(2, "task mutations require --id"))
-            .and_then(|id| mutation_id(Some(id)))
-    };
     match args.command {
         TaskCommand::Done(TaskDoneArgs {
             text,
@@ -221,7 +216,7 @@ async fn run_command(
             definition_json,
         } => {
             let request = TaskCreateRequest {
-                id: required_id()?,
+                id: mutation_id(supplied_id)?,
                 definition: definition_for_project(path, definition_json, &project)?,
             };
             mutate_and_print!(
@@ -240,7 +235,7 @@ async fn run_command(
         } => {
             let definition = edit_definition(path, definition_json, &data_dir, &task_id).await?;
             let request = TaskEditRequest {
-                id: required_id()?,
+                id: mutation_id(supplied_id)?,
                 task_id,
                 expected_rev,
                 definition,
@@ -259,7 +254,7 @@ async fn run_command(
             reason,
         } => {
             let request = TaskCancelRequest {
-                id: required_id()?,
+                id: mutation_id(supplied_id)?,
                 task_id,
                 expected_rev,
                 reason,
@@ -278,7 +273,7 @@ async fn run_command(
             reason,
         } => {
             let request = TaskStopRequest {
-                id: required_id()?,
+                id: mutation_id(supplied_id)?,
                 task_id,
                 expected_rev,
                 reason,
@@ -296,7 +291,7 @@ async fn run_command(
             expected_rev,
         } => {
             let request = TaskResumeRequest {
-                id: required_id()?,
+                id: mutation_id(supplied_id)?,
                 task_id,
                 expected_rev,
             };
@@ -316,7 +311,7 @@ async fn run_command(
             attempt_id,
         } => {
             let request = TaskSteerRequest {
-                id: required_id()?,
+                id: mutation_id(supplied_id)?,
                 task_id,
                 expected_rev,
                 r#gen: generation,
@@ -332,7 +327,7 @@ async fn run_command(
             attempt_id,
         } => {
             let request = TaskInterruptRequest {
-                id: required_id()?,
+                id: mutation_id(supplied_id)?,
                 task_id,
                 expected_rev,
                 r#gen: generation,
@@ -355,7 +350,7 @@ async fn run_command(
             expected_rev,
         } => {
             let request = TaskInfraFixedRequest {
-                id: required_id()?,
+                id: mutation_id(supplied_id)?,
                 task_id,
                 expected_rev,
             };
@@ -383,7 +378,7 @@ async fn run_command(
             gate_id,
         } => {
             let request = TaskBudgetApproveRequest {
-                id: required_id()?,
+                id: mutation_id(supplied_id)?,
                 task_id,
                 expected_rev,
                 gate_id,
@@ -419,7 +414,7 @@ async fn run_command(
             reject,
         } => {
             let request = TaskGateDecisionRequest {
-                id: required_id()?,
+                id: mutation_id(supplied_id)?,
                 task_id,
                 expected_rev,
                 gate_id,
@@ -461,7 +456,124 @@ async fn run_command(
                 content_digest,
                 offset,
             };
-            read_and_print!(&data_dir, json_output, "task.get", request, TaskGetResponse)
+            request.validate().map_err(Failure::for_read)?;
+            let response: TaskGetResponse =
+                super::support::call_typed(&data_dir, "task.get", &request)
+                    .await
+                    .map_err(Failure::for_read)?;
+            request
+                .validate_response(&response)
+                .map_err(Failure::invalid_response)?;
+            if json_output {
+                let value = serde_json::to_value(&response)
+                    .map_err(|_| Failure::new(4, "task.get response is invalid"))?;
+                print_value(&value, true);
+            } else if let Some(detail) = &response.detail {
+                print_task_detail(&response, detail);
+            } else {
+                let value = serde_json::to_value(&response)
+                    .map_err(|_| Failure::new(4, "task.get response is invalid"))?;
+                print_value(&value, false);
+            }
+            Ok(0)
         }
     }
+}
+
+fn print_task_detail(response: &TaskGetResponse, detail: &eliot_core::api::TaskDetailState) {
+    let task = &response.task;
+    outln!(
+        "Task {} rev {} gen {} status {:?}{}",
+        task.task_id,
+        task.rev,
+        task.r#gen,
+        task.status,
+        task.title
+            .as_deref()
+            .map_or_else(String::new, |title| format!(" — {title}"))
+    );
+    if response.section != "detail" {
+        outln!("{}", response.text);
+        return;
+    }
+
+    if detail.history.attempts.is_empty() {
+        outln!("  No retained Task Attempt history.");
+    }
+    for attempt in &detail.history.attempts {
+        outln!(
+            "  Attempt {} generation {} revision {} {:?} {:?}",
+            attempt.attempt_id,
+            attempt.generation,
+            attempt.authorized_rev,
+            attempt.role,
+            attempt.status,
+        );
+        if let Some(scope) = &attempt.native_scope {
+            outln!("    Native scope {scope}");
+        }
+        if let Some(native_ref) = &attempt.native_ref {
+            outln!("    Native reference {native_ref}");
+        }
+        if attempt.source_receipts.is_empty() {
+            outln!("    No retained Runtime source receipts.");
+        }
+        for receipt in &attempt.source_receipts {
+            outln!(
+                "    Runtime source receipt scope {:?} cursor {} batch {} digest {} events {}..{}",
+                receipt.scope,
+                receipt.cursor.as_deref().unwrap_or("unknown"),
+                receipt.batch_id.as_deref().unwrap_or("unknown"),
+                receipt.digest_hex.as_deref().unwrap_or("unknown"),
+                receipt
+                    .first_seq
+                    .map_or_else(|| "unknown".to_owned(), |seq| seq.to_string()),
+                receipt
+                    .last_seq
+                    .map_or_else(|| "unknown".to_owned(), |seq| seq.to_string()),
+            );
+        }
+        if attempt.source_receipts_truncated {
+            outln!("    Earlier Runtime source receipts are omitted.");
+        }
+        if attempt.turns.is_empty() {
+            outln!("    No retained turn receipts.");
+        }
+        for turn in &attempt.turns {
+            outln!(
+                "    Turn {} Task rev {} runtime {} operation {} event {} source {} kind {}",
+                turn.turn_id,
+                turn.task_rev,
+                turn.runtime_id,
+                turn.op_id,
+                turn.event_seq,
+                turn.source,
+                turn.kind,
+            );
+        }
+        for wip in &attempt.stop_wips {
+            outln!(
+                "    Stop WIP {:?} proof {:?} at {} parent {} commit {} ref {} scope {:?}",
+                wip.status,
+                wip.proof_kind,
+                wip.settled_at_ms,
+                wip.parent_oid,
+                wip.commit_oid,
+                wip.reference,
+                wip.scope,
+            );
+            let scan = serde_json::to_string(&wip.scan).unwrap_or_else(|_| "unknown".to_owned());
+            outln!("      Secret scan {scan}");
+        }
+        if attempt.turns_truncated {
+            outln!("    Earlier turn receipts are omitted.");
+        }
+        if attempt.stop_wips_truncated {
+            outln!("    Earlier Stop WIP receipts are omitted.");
+        }
+    }
+    if detail.history.truncated {
+        outln!("  Earlier Attempts are omitted.");
+    }
+    print_task_usage(&task.task_id, &detail.usage);
 }

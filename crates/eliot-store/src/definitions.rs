@@ -6,15 +6,17 @@ use eliot_core::api::{
     BudgetDefinition, NATIVE_DEFAULT_ROUTE_MODEL, ReviewDefinition, RouteDefinition,
     RouteQualification, RouteQualificationBinding, RouteQualificationStatus,
     RouteQualificationTarget, RouteQualifyRequest, RoutesDefinition, RoutesEditRequest,
-    RoutesGetResponse, TriggerAction, TriggersDefinition, TriggersEditRequest,
+    RoutesGetResponse, TriggerDefinition, TriggersDefinition, TriggersEditRequest,
     TriggersEditResponse, TriggersGetResponse, WorkflowDefinition, WorkflowEditRequest,
     WorkflowGetResponse, default_legacy_account_id, default_legacy_profile_account_id,
 };
+use eliot_core::api::{ConfigEditRequest, ConfigGetResponse, ExtensionConfig};
 use serde::{Serialize, de::DeserializeOwned};
 
 const ROUTES: &str = "routes";
 const WORKFLOW: &str = "workflow";
 const TRIGGERS: &str = "triggers";
+const CONFIG: &str = "config";
 const QUALIFY_ROUTE: &str = "routes.qualify";
 
 /// The immutable inputs task.create copies under the Store writer guard.
@@ -34,6 +36,44 @@ impl Store {
     pub fn route_qualification(&self, route_id: &str) -> Result<Option<RouteQualification>> {
         self.ensure_committed_reads()?;
         latest_qualification(&self.connection, route_id)
+    }
+
+    /// Successful executable evidence belonging to currently accepted routes.
+    pub fn qualified_executables(
+        &self,
+        harness: &str,
+        profile: Option<&str>,
+    ) -> Result<Vec<RouteQualificationBinding>> {
+        self.ensure_committed_reads()?;
+        let routes = self.routes_definition()?.definition;
+        let mut bindings = Vec::new();
+        for route in routes
+            .into_iter()
+            .flat_map(|routes| routes.route)
+            .filter(|route| {
+                route.harness == harness
+                    && profile.is_none_or(|name| route.qualification_profile() == name)
+            })
+        {
+            if let Some(record) = latest_qualification(&self.connection, &route.id)?
+                && record.refusal.is_none()
+                && record.binding.target.matches_route(&route)
+                && record
+                    .binding
+                    .target
+                    .executable
+                    .as_ref()
+                    .is_some_and(|executable| {
+                        executable
+                            .sha256
+                            .as_deref()
+                            .is_some_and(|digest| eliot_core::is_lowercase_hex(digest, 64))
+                    })
+            {
+                bindings.push(record.binding);
+            }
+        }
+        Ok(bindings)
     }
 
     pub fn check_route_qualification(
@@ -81,7 +121,7 @@ impl Store {
             }
             return Ok(None);
         }
-        validate_id_age(&request.id, now)?;
+        validate_external_call_id(&tx, &request.id, now)?;
         let digest = qualification_request_digest(request, task_id)?;
         insert_write_tx(
             &tx,
@@ -204,6 +244,34 @@ impl Store {
         routes(&self.connection)
     }
 
+    pub fn extension_config(&self) -> Result<ConfigGetResponse> {
+        self.ensure_committed_reads()?;
+        let (config_rev, definition) = head(&self.connection, CONFIG)?;
+        Ok(ConfigGetResponse {
+            config_rev,
+            definition: definition.unwrap_or_default(),
+        })
+    }
+
+    pub fn edit_extension_config(
+        &mut self,
+        request: &ConfigEditRequest,
+        now: i64,
+    ) -> Result<ConfigGetResponse> {
+        let config_rev = self.edit_definition(
+            CONFIG,
+            &request.id,
+            request.expected_rev,
+            &request.definition,
+            now,
+            |_, _, definition| definition.validate(),
+        )?;
+        Ok(ConfigGetResponse {
+            config_rev,
+            definition: request.definition.clone(),
+        })
+    }
+
     pub fn workflow_definition(&self) -> Result<WorkflowGetResponse> {
         self.ensure_committed_reads()?;
         let (workflow_rev, definition) = head(&self.connection, WORKFLOW)?;
@@ -241,14 +309,13 @@ impl Store {
         })
     }
 
-    pub fn trigger_action_at(&self, trigger_id: &str, rev: i64) -> Result<TriggerAction> {
+    pub fn trigger_definition_at(&self, trigger_id: &str, rev: i64) -> Result<TriggerDefinition> {
         self.ensure_committed_reads()?;
         let definition: TriggersDefinition = at_revision(&self.connection, TRIGGERS, rev)?;
         definition
             .triggers
             .into_iter()
             .find(|trigger| trigger.id == trigger_id)
-            .map(|trigger| trigger.action)
             .ok_or_else(|| Error::new(ErrorCode::SourceIntegrity, "firing definition is missing"))
     }
 
@@ -355,7 +422,7 @@ impl Store {
             }
             return parse_definition(&revision);
         }
-        validate_id_age(id, now)?;
+        validate_external_call_id(&tx, id, now)?;
         let current = revision(&tx, kind)?;
         if expected_rev != current {
             return Err(Error::new(
@@ -379,8 +446,9 @@ impl Store {
         workflow: Option<&WorkflowDefinition>,
         routes: Option<SettingsRouteUpdate>,
         seed_retained_routes: bool,
+        config: Option<&ExtensionConfig>,
     ) -> Result<()> {
-        if workflow.is_none() && routes.is_none() {
+        if workflow.is_none() && routes.is_none() && config.is_none() {
             return Ok(());
         }
         self.ensure_writer_healthy()?;
@@ -393,6 +461,12 @@ impl Store {
         {
             workflow.validate()?;
             insert_definition(&tx, WORKFLOW, 1, workflow)?;
+        }
+        if let Some(config) = config
+            && revision(&tx, CONFIG)? == 0
+        {
+            config.validate()?;
+            insert_definition(&tx, CONFIG, 1, config)?;
         }
         if let Some(update) = routes {
             let mut routes = update.definition;

@@ -42,6 +42,17 @@ const MAX_CONFLICT_PATH_BYTES: usize = 4 * 1024;
 const SECRET_SCAN_TIMEOUT: Duration = Duration::from_secs(60);
 const SECRET_SCANNER: &str = "betterleaks";
 const MAX_SECRET_SCAN_CONFIG_BYTES: usize = 16 * 1024;
+const PUBLICATION_SCAN_ARGS: [&str; 9] = [
+    "stdin",
+    "--silent",
+    "--no-color",
+    "--redact=100",
+    "--log-level=warn",
+    "--exit-code=42",
+    "--no-allow-signatures",
+    "--analyze=false",
+    "--validate=false",
+];
 
 pub(crate) struct PreparedSecretScan {
     pub(crate) key: SecretScanKey,
@@ -50,9 +61,22 @@ pub(crate) struct PreparedSecretScan {
     source: String,
     revision: String,
     environment: LocalProcessEnvironment,
+    publication_text: Option<Vec<u8>>,
 }
 
 impl PreparedSecretScan {
+    pub(crate) fn with_publication_text(mut self, text: Vec<u8>) -> Self {
+        let publication_digest = sha256_hex(&text);
+        let command_identity = format!(
+            "{}\n{}\n{publication_digest}",
+            self.key.command_digest,
+            PUBLICATION_SCAN_ARGS.join("\n"),
+        );
+        self.key.command_digest = sha256_hex(command_identity.as_bytes());
+        self.publication_text = Some(text);
+        self
+    }
+
     pub(crate) async fn run(
         &self,
         policy: Arc<SecretPolicy>,
@@ -66,38 +90,61 @@ impl PreparedSecretScan {
         command
             .current_dir(&self.source)
             .args(secret_scan_args(&self.revision));
-        let output =
-            run_owned_process(command, Vec::new(), SECRET_SCAN_TIMEOUT, policy, shutdown).await;
-        // Only the fixed exit classification crosses the scanner boundary.
-        // Even redacted scanner output can contain sensitive paths and rule text.
-        let outcome = match output {
-            ProcessOutcome::Completed(capture)
-                if capture.status.success()
-                    && capture.custody_proven()
-                    && capture.stderr.eof
-                    && !capture.stderr.read_error
-                    && !capture.stderr.truncated
-                    && capture.stderr.text.is_empty() =>
-            {
-                SecretScanOutcome::Passed
-            }
-            ProcessOutcome::Failed {
-                reason: ProcessFailure::Exit,
-                capture: Some(capture),
-            } if capture.status.code() == Some(42) && capture.custody_proven() => {
-                SecretScanOutcome::Finding
-            }
-            _ => return SecretScanOutcome::Unavailable,
-        };
-        if executable_digest(&self.scanner)
-            .await
-            .is_ok_and(|digest| digest == self.scanner_digest)
+        let output = run_owned_process(
+            command,
+            Vec::new(),
+            SECRET_SCAN_TIMEOUT,
+            policy.clone(),
+            shutdown.clone(),
+        )
+        .await;
+        let mut outcome = secret_scan_outcome(output);
+        if outcome == SecretScanOutcome::Passed
+            && let Some(text) = &self.publication_text
+        {
+            let mut command = self.environment.command(&self.scanner);
+            command
+                .current_dir(&self.source)
+                .args(PUBLICATION_SCAN_ARGS);
+            let output =
+                run_owned_process(command, text.clone(), SECRET_SCAN_TIMEOUT, policy, shutdown)
+                    .await;
+            outcome = secret_scan_outcome(output);
+        }
+        if outcome != SecretScanOutcome::Unavailable
+            && executable_digest(&self.scanner)
+                .await
+                .is_ok_and(|digest| digest == self.scanner_digest)
             && ensure_no_scan_ignore(Path::new(&self.source)).is_ok()
         {
             outcome
         } else {
             SecretScanOutcome::Unavailable
         }
+    }
+}
+
+fn secret_scan_outcome(output: ProcessOutcome) -> eliot_store::SecretScanOutcome {
+    use eliot_store::SecretScanOutcome;
+    // Even redacted scanner output can contain sensitive paths and rule text.
+    match output {
+        ProcessOutcome::Completed(capture)
+            if capture.status.success()
+                && capture.custody_proven()
+                && capture.stderr.eof
+                && !capture.stderr.read_error
+                && !capture.stderr.truncated
+                && capture.stderr.text.is_empty() =>
+        {
+            SecretScanOutcome::Passed
+        }
+        ProcessOutcome::Failed {
+            reason: ProcessFailure::Exit,
+            capture: Some(capture),
+        } if capture.status.code() == Some(42) && capture.custody_proven() => {
+            SecretScanOutcome::Finding
+        }
+        _ => SecretScanOutcome::Unavailable,
     }
 }
 
@@ -194,6 +241,7 @@ pub(crate) async fn prepare_secret_scan(
         source,
         revision,
         environment,
+        publication_text: None,
     })
 }
 

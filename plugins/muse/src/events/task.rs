@@ -9,7 +9,6 @@ use eliot_plugin::{
 };
 use serde_json::Value;
 use std::{
-    collections::HashMap,
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -32,13 +31,7 @@ struct Source {
     pending: watch::Sender<u64>,
     published: watch::Receiver<()>,
     publisher: JoinHandle<Result<()>>,
-    activity: Mutex<Activity>,
-}
-
-#[derive(Default)]
-struct Activity {
-    turn: Option<(ActiveInstant, u64)>,
-    tools: HashMap<String, ActiveInstant>,
+    turn_started_at: Mutex<Option<ActiveInstant>>,
 }
 
 #[derive(Clone, Copy)]
@@ -111,36 +104,23 @@ impl TaskSource {
             pending,
             published,
             publisher,
-            activity: Mutex::new(Activity::default()),
+            turn_started_at: Mutex::new(None),
         }))
     }
 
-    pub(crate) fn bind_turn_budget(&self, budget: u64) -> Result<()> {
-        let mut activity = self.0.activity.lock().map_err(|_| {
-            Error::new(
-                ErrorCode::SourceIntegrity,
-                "Muse Runtime activity is unavailable",
-            )
-        })?;
-        activity.turn = Some((ActiveInstant::now()?, budget));
-        Ok(())
+    pub(super) fn scope(&self) -> &CommandScope {
+        &self.0.scope
     }
 
-    pub(crate) fn work_time_left(&self, tool_limit: u64) -> Result<Option<u64>> {
-        let activity = self.0.activity.lock().map_err(|_| {
+    pub(super) fn start_turn_clock(&self) -> Result<()> {
+        let mut started_at = self.0.turn_started_at.lock().map_err(|_| {
             Error::new(
                 ErrorCode::SourceIntegrity,
-                "Muse Runtime activity is unavailable",
+                "Muse Runtime turn clock is unavailable",
             )
         })?;
-        let Some((turn, turn_limit)) = activity.turn else {
-            return Ok(None);
-        };
-        let mut left = turn_limit.saturating_sub(turn.elapsed_ms()?);
-        for clock in activity.tools.values() {
-            left = left.min(tool_limit.saturating_sub(clock.elapsed_ms()?));
-        }
-        Ok(Some(left))
+        *started_at = Some(ActiveInstant::now()?);
+        Ok(())
     }
 
     pub(super) async fn retain(
@@ -162,34 +142,20 @@ impl TaskSource {
                 "Muse Task event binding contains a credential",
             ));
         }
-        {
-            let mut activity = self.0.activity.lock().map_err(|_| {
+        if kind == "turn.completed" {
+            let mut started_at = self.0.turn_started_at.lock().map_err(|_| {
                 Error::new(
                     ErrorCode::SourceIntegrity,
-                    "Muse Runtime activity is unavailable",
+                    "Muse Runtime turn clock is unavailable",
                 )
             })?;
-            match (kind, data["item_id"].as_str()) {
-                ("tool.started", Some(id)) => {
-                    activity
-                        .tools
-                        .entry(id.to_owned())
-                        .or_insert(ActiveInstant::now()?);
-                }
-                ("tool.completed", Some(id)) => {
-                    activity.tools.remove(id);
-                }
-                ("turn.completed", _) => {
-                    if let Some((started, _)) = activity.turn {
-                        data["active_elapsed_ms"] = Value::from(started.elapsed_ms()?);
-                    }
-                    *activity = Activity::default();
-                }
-                _ => {}
+            if let Some(started) = *started_at {
+                data["active_elapsed_ms"] = Value::from(started.elapsed_ms()?);
+                *started_at = None;
             }
         }
         policy.redact_values(&mut data);
-        let scope = &self.0.scope;
+        let scope = self.scope();
         let batch = TaskSourceBatch {
             scope: scope.clone(),
             batch_id: eliot_core::task_revision_digest(

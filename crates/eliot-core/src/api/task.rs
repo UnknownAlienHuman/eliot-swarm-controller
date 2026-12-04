@@ -1664,6 +1664,8 @@ pub struct TaskDetailState {
     pub budget: TaskBudgetView,
     #[serde(default)]
     pub usage: super::TaskUsageView,
+    #[serde(default)]
+    pub history: TaskAttemptHistoryView,
     pub gate: Option<TaskGateView>,
     pub stop: Option<TaskStopView>,
     pub wait: Option<super::OwnerWait>,
@@ -1671,6 +1673,168 @@ pub struct TaskDetailState {
     pub decisions: Vec<TaskDecisionGroup>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub edit_goal: Option<String>,
+}
+
+/// Bounded committed receipts that identify retained Task and Attempt history.
+#[derive(Clone, Debug, Default, PartialEq, Eq, JsonSchema, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct TaskAttemptHistoryView {
+    pub attempts: Vec<TaskAttemptHistory>,
+    pub truncated: bool,
+}
+
+impl TaskAttemptHistoryView {
+    fn validate(&self, task_id: &str) -> Result<()> {
+        if self.attempts.len() > super::MAX_USAGE_ATTEMPTS {
+            return Err(invalid_reply());
+        }
+        let mut attempt_ids = std::collections::BTreeSet::new();
+        for attempt in &self.attempts {
+            if !valid_text(&attempt.attempt_id)
+                || attempt.generation < 0
+                || (attempt.role == crate::AttemptRole::Executor && attempt.generation == 0)
+                || attempt.authorized_rev < 1
+                || !attempt_ids.insert(&attempt.attempt_id)
+                || attempt.turns.len() > super::MAX_ATTEMPT_USAGE_TURNS
+                || attempt.stop_wips.len() > super::MAX_ATTEMPT_USAGE_TURNS
+                || attempt.native_scope.is_some() != attempt.native_ref.is_some()
+            {
+                return Err(invalid_reply());
+            }
+            if attempt.source_receipts.len() > super::MAX_ATTEMPT_USAGE_TURNS {
+                return Err(invalid_reply());
+            }
+            let mut source_scopes = std::collections::BTreeSet::new();
+            for source in &attempt.source_receipts {
+                if source.scope.validate().is_err()
+                    || source.scope.task != task_id
+                    || source.scope.attempt_id != attempt.attempt_id
+                    || source.scope.r#gen != attempt.generation
+                    || !source_scopes.insert(&source.scope.op_id)
+                {
+                    return Err(invalid_reply());
+                }
+                if source
+                    .cursor
+                    .as_deref()
+                    .is_some_and(|value| !valid_text(value))
+                    || source
+                        .batch_id
+                        .as_deref()
+                        .is_some_and(|value| !valid_text(value))
+                    || source
+                        .digest_hex
+                        .as_deref()
+                        .is_some_and(|value| !valid_digest(value))
+                    || source.first_seq.is_some_and(|value| value < 0)
+                    || source.last_seq.is_some_and(|value| value < 0)
+                    || source.first_seq.is_some() != source.last_seq.is_some()
+                    || source
+                        .first_seq
+                        .zip(source.last_seq)
+                        .is_some_and(|(first, last)| first > last)
+                {
+                    return Err(invalid_reply());
+                }
+            }
+            let mut turns = std::collections::BTreeSet::new();
+            for turn in &attempt.turns {
+                if turn.task_rev < 1
+                    || turn.event_seq < 0
+                    || !valid_text(&turn.runtime_id)
+                    || !valid_text(&turn.op_id)
+                    || !valid_text(&turn.turn_id)
+                    || !valid_text(&turn.source)
+                    || !valid_text(&turn.kind)
+                    || !turns.insert((turn.task_rev, &turn.runtime_id, &turn.op_id, &turn.turn_id))
+                {
+                    return Err(invalid_reply());
+                }
+            }
+            let mut stops = std::collections::BTreeSet::new();
+            for stop in &attempt.stop_wips {
+                if stop.scope.validate().is_err()
+                    || stop.scope.task != task_id
+                    || stop.scope.attempt_id != attempt.attempt_id
+                    || stop.scope.r#gen != attempt.generation
+                    || stop.scope.rev < 1
+                    || stop.settled_at_ms < 0
+                    || !super::is_git_oid(&stop.parent_oid)
+                    || !super::is_git_oid(&stop.commit_oid)
+                    || stop.parent_oid == stop.commit_oid
+                    || stop.reference != format!("refs/swarm/wip/{}", stop.commit_oid)
+                    || stop.scan.tip != stop.commit_oid
+                    || !super::is_git_oid(&stop.scan.base)
+                    || !super::is_git_oid(&stop.scan.tree)
+                    || !stops.insert(&stop.scope.op_id)
+                {
+                    return Err(invalid_reply());
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, JsonSchema, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct TaskAttemptHistory {
+    pub attempt_id: String,
+    pub generation: i64,
+    pub authorized_rev: i64,
+    pub role: crate::AttemptRole,
+    pub status: crate::AttemptStatus,
+    pub native_scope: Option<String>,
+    pub native_ref: Option<String>,
+    pub source_receipts: Vec<TaskRuntimeSourceReceipt>,
+    pub source_receipts_truncated: bool,
+    pub turns: Vec<TaskTurnReceipt>,
+    pub turns_truncated: bool,
+    pub stop_wips: Vec<TaskStopWipReceipt>,
+    pub stop_wips_truncated: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, JsonSchema, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct TaskRuntimeSourceReceipt {
+    pub scope: crate::CommandScope,
+    pub cursor: Option<String>,
+    pub batch_id: Option<String>,
+    pub digest_hex: Option<String>,
+    pub first_seq: Option<i64>,
+    pub last_seq: Option<i64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, JsonSchema, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct TaskTurnReceipt {
+    pub task_rev: i64,
+    pub runtime_id: String,
+    pub op_id: String,
+    pub turn_id: String,
+    pub event_seq: i64,
+    pub source: String,
+    pub kind: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, JsonSchema, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct TaskStopWipReceipt {
+    pub scope: crate::CommandScope,
+    pub status: TaskStopStatus,
+    pub proof_kind: TaskStopProofKind,
+    pub settled_at_ms: i64,
+    pub parent_oid: String,
+    pub commit_oid: String,
+    pub reference: String,
+    pub scan: SecretScanKey,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, JsonSchema, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskStopProofKind {
+    ProcessExited,
+    ConfirmedAbsent,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, JsonSchema, Deserialize, Serialize)]
@@ -1833,6 +1997,7 @@ impl TaskGetRequest {
         }
         if let Some(detail) = &reply.detail {
             detail.usage.validate()?;
+            detail.history.validate(&self.task_id)?;
             TaskBudgetGetRequest {
                 task_id: self.task_id.clone(),
             }

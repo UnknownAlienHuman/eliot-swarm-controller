@@ -27,6 +27,12 @@
 
 Два вида — cron и on_event — создают Task либо сообщение через обычный admission. Канонические identity, checkpoint и обработка отказов — [config.md](config.md#триггеры-расписание-и-события). Backpressure и потеря ACK не отключают trigger и не теряют pending firing; повтор использует прежний id. Постоянный отказ отключает только затронутую ревизию с уведомлением. Scheduler владеет operational checkpoint, config API — принятым определением.
 
+The legacy cutover checks configured owner and project automation and retained
+Rule, timer and Run outcomes before starting trigger dispatch. Resolve a
+reported legacy command with its original ID on the previous release.
+The accepted scheduler and manual folder intake share the retained folder source
+dedupe. [Trigger configuration and migration](config.md#триггеры-расписание-и-события)
+
 ### Наблюдение и атрибуция
 
 - Наблюдение нативных сессий (вторая волна): discover читает каталоги сессий харнессов на машине и показывает их в desktop только для чтения. Взять сессию под управление — swarm adopt: создаётся Task и Attempt с gen 1, дальше обычный цикл. Процессы, которые Swarm не запускал, он не сигналит никогда.
@@ -37,12 +43,26 @@
 - Расход: Attempt хранит usage (токены вход и выход, стоимость, если известна; source = provider/estimate/unknown), число ходов и исход хода (success, failed, interrupted) из структурированных событий харнесса.
 - `swarm usage --task TASK` and Fluent Task detail show recent turns per retained Attempt, its budget reservation status, and native child turns linked to the parent turn. Agent, project and tree usage reads show recent turns by Agent and include registered native children. Codex child model evidence comes from its own session's exact turn record or a reroute notification for that child turn. Missing model and token evidence stays unknown. Input, cache and reasoning counters retain their native attribution and may overlap.
 - A late turn report adds evidence to the exact original source and turn after its terminal receipt, including the frozen revision for Task receipts. A provider charge stays in its original unit. A Task Runtime's own turn can show an estimate from its frozen route price when no provider charge was reported. Native child charges use the child's reported evidence. Late evidence and usage reads leave budget debit and unresolved reservations with the original ledger.
-- Хранение: Event — 30 дней; Stop, Verdict и Gate — без срока; Delivery в финале — 7 дней; id внешних вызовов — 7 дней, повтор старше окна получает id\_expired, а не исполняется заново; pending trigger сохраняет необходимые source/definition и admission receipt до разрешения по config.md; runtime journal ограничен по байтам и кадрируется с CRC. Обрезается только структурно неполный последний кадр; полный кадр с ошибкой CRC/sequence требует recovery, не молчаливого пропуска. При переполнении CLI агента получает ошибку, а не ложный успех. Формат Store/control.log и восстановление полного диска — [store.md](store.md), runtime journal — [runtime.md](runtime.md).
+- `swarm task get --task-id TASK --section detail` and Fluent Task detail show retained Attempt history, native turn and source receipts, and the Stop scope and exact OIDs recorded for stop-time WIP. The bounded read reports truncation.
+- Startup settles legacy reset intents under their recorded Workspace and Git common directory. An intent that never began applying can release when writer exit is proven. An interrupted apply keeps its fence until writer exit is proven and the Owner inspects the original checkout and releases the fence from the Inbox. Registered refs stay available through private repository collection. Live verification requires an upgrade with an interrupted reset and readback of the same Task after restart.
+- Хранение: Event — 30 дней; Stop, Verdict и Gate — без срока; Delivery в финале — 7 дней; id внешних вызовов — 7 дней, повтор отсутствующего receipt старше окна получает id\_expired, а не исполняется заново. Точный сохранённый receipt продолжает readback исхода. При миграции Store отсутствующий id из прежнего окна остаётся fenced, а retention watermark движется только вперёд вместе с удалением receipt, поэтому откат системных часов не оживляет удалённый id. Pending trigger сохраняет необходимые source/definition и admission receipt до разрешения по config.md; runtime journal ограничен по байтам и кадрируется с CRC. Обрезается только структурно неполный последний кадр; полный кадр с ошибкой CRC/sequence требует recovery, не молчаливого пропуска. При переполнении CLI агента получает ошибку, а не ложный успех. Формат Store/control.log и восстановление полного диска — [store.md](store.md), runtime journal — [runtime.md](runtime.md).
 - Диск: доля свободного места ниже 5 % даёт предупреждение, а не универсальный запрет запуска на большом томе. Новые claim закрываются при свободном месте ниже настроенного `disk_reserve_mb` (стартово 256 МиБ) или невозможности принять обязательную запись/подготовить worktree. Настройка задаётся владельцем; ошибки фактической записи всегда обрабатываются по Store-контракту. WIP-коммит делается только по протоколу остановки поколения ([daemon.md](daemon.md), раздел 3), а не на каждом turn\_end; отката хода в целевой модели нет ([task-controller.md](task-controller.md), «Ход работы»).
 - Если запись Store не проходит из-за полного диска/IO error, dispatch закрывается; принятая Task не продолжает запуск новых side effects. Известные local Runtime можно best-effort физически остановить; если `task.stop` не получил durable Store commit, клиент получает `degraded/unavailable`, а не подтверждение принятого stop. После освобождения места Swarm сверяет SQLite, control.log/runtime journal и Git, прежде чем открывать dispatch. Секреты, команды или состояние задач не удаляются автоматически ради продолжения работы.
 - A daemon panic writes a private marker with the process identity and a bounded, redacted backtrace. On recovery the Store commits one informational Owner Envelope for that identity before Swarm removes the marker. An unavailable Store or interrupted removal leaves the original marker for replay. Status and relevant diagnosis show the previous crash and recovery action. Service-manager restart exhaustion retains its separate evidence and identity.
 
-Build-каталоги и кеши завершённой попытки удаляются вместе с её worktree; незавершённые сохраняются до сверки (ADA SYS-D28).
+The daemon checks the Store and destination volumes before new launches, turns,
+and build-capable checks. Below the accepted reserve, it holds new effects and
+records one Owner Envelope per affected volume. The queued work checks the
+reserve again on retry. Stop, cancel, and readback can still reconcile custody.
+
+On Windows, a bounded sweep reclaims frozen-profile scratch in a managed
+worktree after the Agent generation is terminal and its custody is closed.
+The sweep also runs when automatic whole-worktree cleanup is disabled. The
+worktree, Git refs, tracked files, and changes outside the declared scratch
+stay available. Stand expiry uses the registered stand identity, expiry, and
+custody evidence.
+
+**Донор:** `crates/eliot-daemon/src/router/task_records.rs`, `crates/eliot-store/src/task_attempts.rs`, `crates/eliot-daemon/src/router/legacy_reset_settlement.rs` and `crates/eliot-daemon/src/work_truth_repo.rs` supply the Stage 12 Task detail and reset settlement paths.
 
 ### Рестарт, обновление, откат, упаковка
 

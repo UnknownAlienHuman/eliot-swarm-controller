@@ -545,7 +545,7 @@ pub(super) fn admission_response(response: &impl serde::Serialize) -> Result<Val
         .map_err(|_| Error::new(ErrorCode::Internal, "Task receipt encoding failed"))
 }
 
-fn create_task_definition_tx(
+pub(super) fn create_task_definition_tx(
     tx: &Transaction<'_>,
     request: &TaskCreateRequest,
     policy: Result<AcceptedWorkflowPolicy>,
@@ -625,6 +625,39 @@ pub(super) fn create_folder_task_tx(
         };
         create_task_definition_tx(tx, request, Ok(policy), Ok(()), now)
     })
+}
+
+impl Store {
+    /// Commit a manual or trigger-backed folder intake through the shared Task
+    /// admission receipt. The callback performs source dedupe and writes.
+    pub(super) fn folder_task_admission_tx(
+        &mut self,
+        id: &str,
+        request: &impl serde::Serialize,
+        secrets: &core::SecretPolicy,
+        now: i64,
+        trigger: Option<crate::TriggerAdmission<'_>>,
+        apply: impl FnOnce(
+            &Transaction<'_>,
+            &Value,
+        ) -> Result<TaskAdmissionOutcome<TaskMutationResponse>>,
+    ) -> Result<Change<TaskMutationResponse>> {
+        let principal = if trigger.is_some() {
+            "trigger"
+        } else {
+            "folder"
+        };
+        let mut admission = TaskAdmission::prepare(
+            principal,
+            id,
+            "triggers.folder_intake",
+            request,
+            secrets,
+            now,
+        )?;
+        admission.trigger = trigger;
+        self.task_write(|tx| admission.commit_with(tx, |tx, payload| apply(tx, payload)))
+    }
 }
 
 pub(super) fn folder_task_create_receipt_on(
@@ -1597,8 +1630,7 @@ fn initial_task_counters() -> Result<String> {
     encode_json(&json!({
         "false_done":0, "review_rejects":0, "launch_failures":0, "aux_restarts":0,
         "stop_blocks":0, "replacements":0, "no_progress_turns":0, "no_progress":0,
-        "silence":0, "restarts_10min":0, "cant":0, "turn_deadlines":0,
-        "tool_deadlines":0, "auto_extends":0,
+        "restarts_10min":0, "cant":0, "auto_extends":0,
     }))
 }
 

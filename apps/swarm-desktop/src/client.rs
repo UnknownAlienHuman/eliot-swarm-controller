@@ -1159,16 +1159,6 @@ pub async fn wait_command(
     eliot_client::wait_command(data_dir, &CommandGetRequest::new(id), deadline).await
 }
 
-/// Server-side wait (`swarm.wait`) until every listed command is terminal;
-/// false when `deadline` passes first.
-pub async fn wait_commands(
-    data_dir: &Path,
-    ids: Vec<String>,
-    deadline: tokio::time::Instant,
-) -> Result<bool> {
-    eliot_client::wait_terminal(data_dir, ids, Vec::new(), deadline).await
-}
-
 /// What a launch freezes: a stored profile, or the Owner ad-hoc snapshot
 /// of one harness with optional model/effort (absent = native default) and
 /// access level (`ask`/`auto`/`full`; absent = the harness's safe defaults).
@@ -1964,42 +1954,6 @@ pub async fn binding_get(
     request: &eliot_core::api::BindingGetRequest,
 ) -> Result<eliot_core::api::BindingGetResponse> {
     call(data_dir, request).await
-}
-
-/// The newest retained checkpoints of one exact Agent run, newest first
-/// (`checkpoint.list`), for Details › Work.
-pub async fn checkpoint_list(
-    data_dir: &Path,
-    agent: &str,
-    generation: i64,
-    limit: usize,
-) -> Result<eliot_core::api::CheckpointListResponse> {
-    let request = eliot_core::api::CheckpointListRequest {
-        agent: agent.to_owned(),
-        generation,
-        limit,
-        cursor: None,
-    };
-    call(data_dir, &request).await
-}
-
-/// The first page of one checkpoint's staged and worktree manifest metadata
-/// at its exact ref and object ID (`checkpoint.get`); no file bodies.
-pub async fn checkpoint_get(
-    data_dir: &Path,
-    agent: &str,
-    generation: i64,
-    entry: &eliot_core::api::CheckpointListEntry,
-) -> Result<eliot_core::api::CheckpointGetResponse> {
-    let request = eliot_core::api::CheckpointGetRequest {
-        agent: agent.to_owned(),
-        generation,
-        checkpoint_ref: entry.checkpoint_ref.clone(),
-        oid: entry.oid.clone(),
-        limit: 100,
-        cursor: None,
-    };
-    call(data_dir, &request).await
 }
 
 /// An Agent's active advisory claims (`claim.list`), for Details › Work.
