@@ -1005,31 +1005,31 @@ impl PluginHost {
                 })?,
             )
             .await;
-        let native = match native {
-            Ok(native) => native,
+        let native_session = match native {
+            Ok(native) => TaskNativeSession {
+                native_scope: native
+                    .get("native_scope")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| {
+                        Error::new(ErrorCode::NativeReadback, "Task start omitted native scope")
+                    })?
+                    .to_owned(),
+                native_ref: native
+                    .get("native_ref")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| {
+                        Error::new(
+                            ErrorCode::NativeReadback,
+                            "Task start omitted native session ID",
+                        )
+                    })?
+                    .to_owned(),
+            },
             Err(error) if pre_native_auth_refusal(&error).is_some() => return Err(error),
-            Err(error) => {
-                return Err(error.with_code(ErrorCode::Unknown));
-            }
-        };
-        let native_session = TaskNativeSession {
-            native_scope: native
-                .get("native_scope")
-                .and_then(Value::as_str)
-                .ok_or_else(|| {
-                    Error::new(ErrorCode::NativeReadback, "Task start omitted native scope")
-                })?
-                .to_owned(),
-            native_ref: native
-                .get("native_ref")
-                .and_then(Value::as_str)
-                .ok_or_else(|| {
-                    Error::new(
-                        ErrorCode::NativeReadback,
-                        "Task start omitted native session ID",
-                    )
-                })?
-                .to_owned(),
+            Err(error) => match self.read_live_task_start(&request.scope).await {
+                Ok(Some(session)) => session,
+                _ => return Err(error.with_code(ErrorCode::Unknown)),
+            },
         };
         native_session.validate()?;
         if request.external_adoption && request.resume_session.as_ref() != Some(&native_session) {
