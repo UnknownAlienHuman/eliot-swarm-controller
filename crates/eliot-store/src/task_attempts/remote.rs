@@ -90,6 +90,7 @@ impl Store {
     pub fn begin_remote_task_start(
         &mut self,
         scope: &CommandScope,
+        qualification: &RouteQualificationBinding,
         vendor: &str,
         repository_owner: &str,
         repository_name: &str,
@@ -120,10 +121,13 @@ impl Store {
             ));
         }
 
+        let executable = qualification.target.executable.as_ref().ok_or_else(|| {
+            Error::new(
+                ErrorCode::ProfileError,
+                "Qualified remote adapter executable evidence is missing",
+            )
+        })?;
         self.task_write(|tx| {
-            if !super::runtime::validate_remote_start_dispatch_on(tx,scope,now)? {
-                return Ok(false);
-            }
             let Some(intent) = super::runtime::load_task_runtime_intent_on(tx, scope)? else {
                 return Ok(false);
             };
@@ -148,7 +152,7 @@ impl Store {
                     "Remote LaunchMarker does not match its Task Attempt scope",
                 ));
             }
-            if !begin_remote_runtime_intent_tx(tx, scope, now)? {
+            if !super::runtime::begin_task_start_tx(tx, &intent, qualification, executable, now)? {
                 return Ok(false);
             }
             db!(tx.execute(

@@ -120,7 +120,7 @@ impl Router {
                 )
                 .into());
             }
-            let (_, project, prompt, _) = self.task_start_inputs(&intent).await?;
+            let (qualification, project, prompt, _) = self.task_start_inputs(&intent).await?;
             let cloud = CloudProject::from_registration(&project)?;
             qualify_cloud_policy(
                 &cloud.forge,
@@ -137,10 +137,10 @@ impl Router {
                 )
                 .into());
             }
-            Ok::<_, super::TaskStartInputError>((project, prompt, cloud))
+            Ok::<_, super::TaskStartInputError>((qualification, project, prompt, cloud))
         }
         .await;
-        let (project, prompt, cloud) = match ready {
+        let (qualification, project, prompt, cloud) = match ready {
             Ok(input) => input,
             Err(failure) => return self.refuse_task_start_input(scope, failure).await,
         };
@@ -183,22 +183,9 @@ impl Router {
             {
                 return Ok(());
             }
-            if !store.executor_start_gate_current(&intent)? {
-                drop(store);
-                return self
-                    .refuse_task_start(
-                        scope,
-                        TaskLaunchRefusal::Other,
-                        None,
-                        &Error::new(
-                            ErrorCode::ProfileError,
-                            "Executor Gate basis changed before cloud start",
-                        ),
-                    )
-                    .await;
-            }
             store.begin_remote_task_start(
                 scope,
+                &qualification,
                 VENDOR,
                 &cloud.owner,
                 &cloud.repository,
@@ -206,10 +193,17 @@ impl Router {
                 &cloud.forge_digest,
                 &marker,
                 now_ms(),
-            )?
+            )
         };
-        if !sending {
-            return Ok(());
+        match sending {
+            Ok(true) => {}
+            Ok(false) => return Ok(()),
+            Err(error) if matches!(error.code, ErrorCode::NotAllowed | ErrorCode::ProfileError) => {
+                return self
+                    .refuse_task_start(scope, TaskLaunchRefusal::Other, None, &error)
+                    .await;
+            }
+            Err(error) => return Err(error),
         }
         let reply = self
             .call_copilot(

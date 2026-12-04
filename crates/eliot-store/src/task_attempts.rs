@@ -39,27 +39,6 @@ use eliot_core::{
     reduce_task_execution,
 };
 
-fn begin_remote_runtime_intent_tx(
-    tx: &Transaction<'_>,
-    scope: &CommandScope,
-    now: i64,
-) -> Result<bool> {
-    Ok(db!(tx.execute(
-        "UPDATE task_runtime_intents SET state='sending',updated_at=?2
-         WHERE op_id=?1 AND task_id=?3 AND rev=?4 AND gen=?5 AND attempt_id=?6
-           AND kind='start' AND state='planned' AND scope_json=?7",
-        params![
-            scope.op_id,
-            now,
-            scope.task,
-            scope.rev,
-            scope.r#gen,
-            scope.attempt_id,
-            encode_json(scope)?
-        ],
-    )) == 1)
-}
-
 fn settle_remote_start_intent_tx(
     tx: &Transaction<'_>,
     scope: &CommandScope,
@@ -1627,56 +1606,49 @@ pub(super) mod runtime {
         }))
     }
 
-    pub(super) fn validate_remote_start_dispatch_on(
+    pub(super) fn begin_task_start_tx(
         tx: &Transaction<'_>,
-        scope: &CommandScope,
+        intent: &TaskRuntimeIntent,
+        qualification: &RouteQualificationBinding,
+        executable: &RouteExecutableIdentity,
         now: i64,
     ) -> Result<bool> {
-        let Some(intent) = load_task_runtime_intent_on(tx, scope)? else {
-            return Ok(false);
-        };
-        let (status, current_attempt, held_reason): (TaskStatus, Option<String>, Option<String>) = tx
-            .query_row(
-                "SELECT status,current_attempt_id,held_reason FROM tasks WHERE id=?1 AND rev=?2 AND gen=?3",
-                params![scope.task,scope.rev,scope.r#gen],
-                |row| Ok((read_runtime_enum_from_row(row,0)?,row.get(1)?,row.get(2)?)),
-            ).optional().map_err(sql_error!())?
-            .unwrap_or((TaskStatus::Cancelled,None,None));
-        if intent.intent_kind != TaskIntentKind::Start
-            || intent.dispatch_state != TaskDispatchState::Planned
-            || intent.scope != *scope
-            || intent.attempt.role != AttemptRole::Executor
-            || intent.attempt.route_binding.harness != "copilot"
-            || intent.attempt.status != AttemptStatus::Starting
-            || !intent
-                .attempt
-                .role
-                .matches_task(status, held_reason.as_deref())
-            || current_attempt.as_deref() != Some(scope.attempt_id.as_str())
-            || (status != TaskStatus::Running && intent.attempt.deadline_ms <= now)
-        {
+        if !task_start_authority_on(tx, intent, qualification, executable, now)? {
             return Ok(false);
         }
-        if !super::admission_gate::claim_sender_admitted_on(
-            tx,
-            scope,
-            &intent.attempt.route_binding,
-        )? {
+        let scope = &intent.scope;
+        let changed = tx
+            .execute(
+                "UPDATE task_runtime_intents SET state='sending',updated_at=?2
+             WHERE op_id=?1 AND kind='start' AND state='planned'",
+                params![scope.op_id, now],
+            )
+            .map_err(sql_error!())?;
+        if changed != 1 {
             return Ok(false);
         }
-        let (Some(qualification), Some(executable)) = (
-            intent.qualification_binding.as_ref(),
-            intent.qualified_executable.as_ref(),
-        ) else {
-            return Ok(false);
-        };
-        route_qualification_is_exact(
-            tx,
-            &intent.attempt.route_binding,
-            qualification,
-            executable,
-            scope,
-        )
+        let changed = tx
+            .execute(
+                "UPDATE task_attempt_custody SET qualified_executable_json=?4,updated_at=?5,
+                qualification_binding_json=?6
+             WHERE task_id=?1 AND gen=?2 AND attempt_id=?3",
+                params![
+                    scope.task,
+                    scope.r#gen,
+                    scope.attempt_id,
+                    encode_runtime_json(executable)?,
+                    now,
+                    encode_runtime_json(qualification)?,
+                ],
+            )
+            .map_err(sql_error!())?;
+        if changed != 1 {
+            return Err(Error::new(
+                ErrorCode::Conflict,
+                "Task qualification custody changed",
+            ));
+        }
+        Ok(true)
     }
 
     impl Store {
@@ -2184,40 +2156,7 @@ pub(super) mod runtime {
                 let Some(intent) = load_task_runtime_intent_on(tx, scope)? else {
                     return Ok(false);
                 };
-                if !task_start_authority_on(tx, &intent, qualification, executable, now)? {
-                    return Ok(false);
-                }
-                let changed = tx
-                    .execute(
-                        "UPDATE task_runtime_intents SET state='sending',updated_at=?2
-                     WHERE op_id=?1 AND kind='start' AND state='planned'",
-                        params![scope.op_id, now],
-                    )
-                    .map_err(sql_error!())?;
-                if changed != 1 {
-                    return Ok(false);
-                }
-                tx.execute(
-                    "UPDATE task_attempt_custody SET qualified_executable_json=?4,updated_at=?5,
-                        qualification_binding_json=?6
-                 WHERE task_id=?1 AND gen=?2 AND attempt_id=?3",
-                    params![
-                        scope.task,
-                        scope.r#gen,
-                        scope.attempt_id,
-                        encode_runtime_json(executable)?,
-                        now,
-                        encode_runtime_json(qualification)?,
-                    ],
-                )
-                .map_err(sql_error!())?;
-                if tx.changes() != 1 {
-                    return Err(Error::new(
-                        ErrorCode::Conflict,
-                        "Task qualification custody changed",
-                    ));
-                }
-                Ok(true)
+                begin_task_start_tx(tx, &intent, qualification, executable, now)
             })
         }
 
