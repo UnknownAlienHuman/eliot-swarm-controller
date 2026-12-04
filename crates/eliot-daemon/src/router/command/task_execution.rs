@@ -1836,7 +1836,7 @@ impl Router {
                 "Read .swarm/task.md and plan the goal without editing project files. \
                  Use the managed Swarm MCP server to submit the full next set of children through task.plan. \
                  Use task_id {}, rev {}, gen {}, and attempt_id {}. \
-                 Include each child's allocation and the original criterion IDs it covers. \
+                 Include the original criterion IDs that each child covers. \
                  After an accepted_pending receipt, your plan is queued for application after this Attempt stops. \
                  Use the committed child and review evidence below when updating a plan.\n\n{context}",
                 scope.task, scope.rev, scope.r#gen, scope.attempt_id,
