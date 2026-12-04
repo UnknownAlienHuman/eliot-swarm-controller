@@ -1992,7 +1992,7 @@ fn replacement_replay(release: &ReleaseInfo, sha256: &str) -> Option<StoreReplac
     // The deployed Windows schema-191 image predates the capability field.
     // Its replay accepts only the legacy intent shape. Match its exact bytes.
     const WINDOWS_191_REPLAY_SHA256: &str =
-        "db2f4554c4f9cf2c505af17d49609b6d338471c16b4dba78667c2785e7a49e7";
+        "db2f4554c4f9cf2c505af17d49609b6d338471c16b4dbda78667c2785e7a49e7";
     (cfg!(windows)
         && release.store_replacement_protocol == 0
         && release.store_schema == 191
