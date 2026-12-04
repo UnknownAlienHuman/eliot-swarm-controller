@@ -174,6 +174,21 @@ async fn wait_for_stop_exit_proof(
         if proof.is_complete() {
             return Ok(proof);
         }
+        #[cfg(windows)]
+        {
+            let key = AgentKey {
+                id: agent.id.clone(),
+                generation: agent.generation,
+            };
+            let actor_present = state.running.lock_recover().contains_key(&key);
+            if proof.process_custody_exited
+                && !proof.native_source_drained
+                && !actor_present
+                && settle_completed_orphan_source_reader(&state, agent, until).await
+            {
+                continue;
+            }
+        }
         if Instant::now() >= until {
             break proof;
         }
@@ -201,6 +216,45 @@ async fn wait_for_stop_exit_proof(
                 .unwrap_or("process/source proof is incomplete"),
         ),
     ))
+}
+
+#[cfg(windows)]
+async fn settle_completed_orphan_source_reader(
+    state: &Arc<HostState>,
+    agent: &Agent,
+    until: Instant,
+) -> bool {
+    let key = AgentKey {
+        id: agent.id.clone(),
+        generation: agent.generation,
+    };
+    let Some(reader) = state.source_readers.lock_recover().get(&key).cloned() else {
+        return false;
+    };
+    if Instant::now() > until {
+        return false;
+    }
+    if !reader.is_finished() {
+        // Process custody is already proven empty and the actor is no longer
+        // registered. Abort only this generation's orphaned reader; the
+        // caller retries until Tokio confirms its future has been dropped.
+        reader.abort();
+        return false;
+    }
+    matches!(
+        timeout_at(
+            until,
+            settle_drained_source_exit(
+                &Arc::downgrade(state),
+                &key,
+                true,
+                true,
+                "owned_source_reader_completed_after_process_exit",
+            ),
+        )
+        .await,
+        Ok(Ok(()))
+    )
 }
 
 pub(crate) type SecretSet = Arc<Mutex<HashSet<String>>>;
@@ -695,6 +749,7 @@ struct HostState {
     late_batch_causes: Mutex<HashMap<AgentKey, String>>,
     planned_restart_cutoff: Mutex<Option<String>>,
     running: Mutex<RunningPlugins>,
+    source_readers: Mutex<HashMap<AgentKey, tokio::task::AbortHandle>>,
     planned_stops: Mutex<HashMap<AgentKey, Arc<Mutex<Option<DeferredLoss>>>>>,
     startup_gate: AsyncMutex<()>,
     startup_closed: AtomicBool,
@@ -703,6 +758,20 @@ struct HostState {
     discovery_closed: AtomicBool,
     reader_slots: Arc<Semaphore>,
     launch_reader_slots: Arc<Semaphore>,
+}
+
+fn spawn_tracked_source_reader(
+    state: &Arc<HostState>,
+    key: &AgentKey,
+    connection: PluginConnection,
+    source: EventSource,
+) -> tokio::task::JoinHandle<()> {
+    let reader = tokio::spawn(serve_plugin_requests(connection, source));
+    state
+        .source_readers
+        .lock_recover()
+        .insert(key.clone(), reader.abort_handle());
+    reader
 }
 
 struct AgentActorConfig {
@@ -1472,7 +1541,9 @@ impl PluginHost {
                 },
             }),
         );
-        let event_task = tokio::spawn(serve_plugin_requests(
+        let event_task = spawn_tracked_source_reader(
+            &self.state,
+            &key,
             connection,
             EventSource {
                 store: Arc::clone(&self.state.store),
@@ -1488,7 +1559,7 @@ impl PluginHost {
                 command_guard_policy,
                 journal: Some(journal.clone()),
             },
-        ));
+        );
         let actor = actor::ReadyAgentActor {
             state: Arc::downgrade(&self.state),
             monitoring: self.state.monitoring.clone(),
@@ -1546,6 +1617,7 @@ impl PluginHost {
                 late_batch_causes: Mutex::new(HashMap::new()),
                 planned_restart_cutoff: Mutex::new(None),
                 running: Mutex::new(RunningPlugins::default()),
+                source_readers: Mutex::new(HashMap::new()),
                 planned_stops: Mutex::new(HashMap::new()),
                 startup_gate: AsyncMutex::new(()),
                 startup_closed: AtomicBool::new(false),
@@ -2017,7 +2089,9 @@ impl PluginHost {
         let stderr_view = stderr_capture.view();
 
         let client = connection.client();
-        let event_task = tokio::spawn(serve_plugin_requests(
+        let event_task = spawn_tracked_source_reader(
+            &self.state,
+            &key,
             connection,
             EventSource {
                 store: Arc::clone(&self.state.store),
@@ -2033,7 +2107,7 @@ impl PluginHost {
                 command_guard_policy: CommandGuardPolicy::from_profile(&agent.profile_snapshot)?,
                 journal: Some(journal.clone()),
             },
-        ));
+        );
         let (message_tx, message_rx) = mpsc::channel(16);
         let (started_tx, started_rx) = oneshot::channel();
         let actor_key = key.clone();
@@ -5841,6 +5915,7 @@ async fn settle_drained_source_exit(
             let events = store.record_owned_reader_drained(&key.id, key.generation, now_ms())?;
             host.bus.publish(&events);
             drop(store);
+            host.source_readers.lock_recover().remove(key);
             if native_children::has_native_child_grant(&host.store, &key.id).await? {
                 native_children::mark_children_unavailable(
                     &host.store,
