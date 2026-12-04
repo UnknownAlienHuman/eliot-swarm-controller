@@ -83,6 +83,33 @@ pub(crate) async fn reconcile(
                 missing: "custody_probe_failed",
             }
         });
+        #[cfg(any(windows, target_os = "linux"))]
+        match context
+            .router
+            .reap_refused_runtime(
+                &generation,
+                matches!(
+                    custody,
+                    RestartCustody::Closed {
+                        orphan_possible: false,
+                        ..
+                    }
+                ),
+                !first_pass,
+            )
+            .await
+        {
+            Ok(false) => {}
+            Ok(true) => {
+                remaining.push(generation);
+                continue;
+            }
+            Err(error) => {
+                context.log("daemon.runtime_retirement_failed", &generation, &error);
+                remaining.push(generation);
+                continue;
+            }
+        }
         let now = now_ms();
         let committed = match custody {
             RestartCustody::Closed {
