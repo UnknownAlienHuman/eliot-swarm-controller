@@ -178,7 +178,7 @@ impl Router {
         &self,
         launch: &SubmitCommand,
     ) -> Result<Option<TaskMutationResponse>> {
-        use eliot_core::api::{GoalDefinition, TaskDefinition, TaskMode};
+        use eliot_core::api::{TaskDefinition, TaskMode};
 
         if let Some(receipt) = self.inner.store.lock().await.launch_task_receipt(launch)? {
             return Ok(Some(receipt));
@@ -201,15 +201,12 @@ impl Router {
             return Ok(None);
         };
         reject_launch_derived_keys(&launch.args)?;
-        let mut prepared = launch.clone();
-        prepared.args["registered_project"] = json!(&project);
-        super::goals::launch::freeze_launch_goal(self, &mut prepared, &Principal::Owner).await?;
-        let Some(goal) = prepared.args.get(eliot_core::PROJECT_CHECK_GOAL_ARG) else {
+        let mut args = launch.args.clone();
+        args["registered_project"] = json!(&project);
+        let Some(goal) = super::goals::launch::resolve_task_launch_goal(self, &args).await? else {
             return Ok(None);
         };
         launch.validate_no_agent_bindings("Task launch omits Agent, turn and request bindings")?;
-        let goal: GoalDefinition = serde_json::from_value(goal.clone())
-            .map_err(|_| Error::new(ErrorCode::SourceIntegrity, "Frozen launch Goal is invalid"))?;
         let unsupported = |detail: &str| {
             Error::new(
                 ErrorCode::Unsupported,
@@ -240,7 +237,6 @@ impl Router {
         }
         if let Some((field, _)) = [
             ("max_turns", goal.max_turns),
-            ("max_rounds", goal.max_rounds),
             ("max_without_progress", goal.max_without_progress),
         ]
         .into_iter()
