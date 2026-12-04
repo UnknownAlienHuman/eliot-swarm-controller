@@ -1957,8 +1957,7 @@ impl Store {
         };
         let remote = remote
             .map(|fence| {
-                let scope = super::tasks::RemoteScope::Agents(&request.to);
-                let project = fence.admit_tx(&tx, MAIL_SEND_METHOD, scope)?;
+                let project = fence.admit_recipients_tx(&tx, MAIL_SEND_METHOD, &request.to)?;
                 Ok::<_, Error>((fence, project))
             })
             .transpose()?;

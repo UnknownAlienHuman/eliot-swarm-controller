@@ -668,6 +668,16 @@ impl RemoteFence {
         Ok(())
     }
 
+    /// Admit mail whose recipients must all belong to granted Projects.
+    pub(super) fn admit_recipients_tx(
+        &self,
+        tx: &Transaction<'_>,
+        method: &str,
+        agents: &[String],
+    ) -> Result<String> {
+        self.admit_tx(tx, method, RemoteScope::Agents(agents))
+    }
+
     /// Recheck the current Grant inside the admitting transaction and return
     /// the primary Project for the audit Event.
     pub(super) fn admit_tx(

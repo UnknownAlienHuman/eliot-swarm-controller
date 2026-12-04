@@ -29,13 +29,47 @@ Remote MCP выключен в локальном профиле одной ма
 4. Daemon проверяет реестр, principal, флаг `remote`, текущий Grant и область Project до вызова метода. При действующем Grant запрос за пределами области метода или проекта получает структурированную ошибку MCP tool с `code = not_allowed`. Project для Task определяется по Store. Явный `project_id` вне Grant отклоняется, а `task.list` без фильтра возвращает только Tasks разрешённых проектов. Отказ не создаёт изменений в Store.
 5. Мутация получает клиентский id до эффекта; Store фиксирует результат и Event в одной транзакции. Повтор с тем же id возвращает сохранённый результат, изменённый запрос с тем же id получает id_conflict. The Store rechecks the effective Grant revision, expiry and resolved project scope at mutation admission, in the same transaction that admits the action.
 
+## Набор менеджера
+
+Owner decision of 2026-12-04: ChatGPT Dot and the muse.ai Muse Agent are general project managers over Swarm. They lead Projects through Tasks and Agents (give, check, review, control) and also act as auditors. Muse Agent has only this remote path; Dot also has the local CLI with full Owner power. A remote manager therefore acts with delegated Owner authority, narrowed per call by its Grant's methods and Projects.
+
+The registry marks these methods `remote = true` with principal `RemoteManager`. The Grant still lists the methods it allows:
+
+- discovery: `api.methods`, `api.help`;
+- Task reads: `task.list`, `task.get` (`section=detail` returns usage, Attempt history, Gate, wait and decisions), `task.gate.get`, `task.turn_control.get`;
+- Project and Agent reads: `project.overview`, `agent.list` with `project`, `agent.get`, `agent.result`, `usage.summary` by `agent`, `root` or `project`, `mail.inbox` with `agent`;
+- Task actions: `task.create`, `task.edit`, `task.cancel`, `task.stop`, `task.resume`, `task.steer`, `task.interrupt`, `task.manager.start`, `task.gate.decide`;
+- messages: `mail.send` to Agents of granted Projects.
+
+Project scope. Before the handler, the daemon resolves each call's Project from the Store. It uses the Task of `task_id`, `definition.project_id`, `project` or the registered Project of the named Agent. A remote method without a scope rule is refused. `task.list` filters its page by the Grant. A missing Task or Agent gets the same `not_allowed` as one outside the Grant.
+
+Admission. The Store runs one synchronous remote mutation as the delegated Owner, fenced by the verified identity and the authorized Grant revision. The admitting transaction rechecks Grant revision, expiry and method, and checks every touched Project: Task, definition, dependencies and mail recipients. It refuses a pending project transfer and a definition that disables required review. It then commits the `remote.mutation` Event next to the outcome. Task admissions, `task.cancel`, `task.manager.start` and `mail.send` apply this fence. A `remote_access:<sha256>` principal that reaches a Store write without it is refused. Fenced mutations are not entered in the Owner control journal. Receipts carry the Owner principal, so same-id readback works as for the Owner; the Event keeps the identity digest.
+
+Limits inside the set:
+
+- `task.gate.decide` decides review, analysis and dependency Gates. Claim binds an Owner route; merge publishes to main; cleanup deletes a Workspace. Those Gates stay with the Owner.
+- `task.manager.start` records `RemoteGrant` authority, so a workflow with claim Gate `owner` still waits for the Owner.
+- `task.verdict` stays with the assigned reviewer or analyst Attempt; a manager's review verdict is its Gate decision.
+- Mail from a remote manager is delivered as Owner mail.
+
+Owner-only, never remote:
+
+- settings, `config.*`, `routes.*`, `workflow.*`, `triggers.*` and profiles;
+- credentials, `auth.*` and `inference.client.*`;
+- `daemon.*`, maintenance and update control;
+- `owner.inbox` and `owner.decide`;
+- merge and cleanup Gates, `cleanup.*`, `agent.delete` and `agent.archive`;
+- `project.transfer` and `project.assignment.*`;
+- `provider.clear_hold`;
+- `task.adopt`, which reads local native sessions, and `task.infra_fixed`, which confirms a local infrastructure repair.
+
 ## Инварианты
 
 - Origin слушает только 127.0.0.1; наружу доступен только через исходящий tunnel. Нет HTTP MCP моста без JWT-проверки.
 - Swarm пишет ingress для локально управляемого туннеля. Правило направляет защищённый Access hostname на origin и возвращает 404 для остальных hostname. Супервизор включает нормализацию при запуске cloudflared.
 - Access не заменяет проверку на origin. JWT, подпись, issuer, audience и временные claims проверяются для каждого запроса.
 - Принципал remote_manager — пользователь с непустым `sub`. Service-token запросы явно не поддерживаются этим human Grant-контрактом.
-- Удалённые методы выключены по умолчанию. Методы владельца — approve, изменение workflow, отмена чужих задач, настройки — не доступны удалённо без отдельного явного контракта и Grant.
+- Удалённые методы выключены по умолчанию. Remote callers reach only the [manager set](#набор-менеджера); Owner-only methods are never remote.
 - Изменение Grant действует на следующий вызов уже открытой session; сервер не кэширует права дольше rev, которую он прочитал.
 - Привязка identity не зависит от email и не меняется при обновлении отображаемого профиля.
 - Удалённая мутация проходит общую идемпотентность command id и commit-before-ack в [core.md](core.md).
@@ -62,10 +96,11 @@ Remote MCP выключен в локальном профиле одной ма
 - В той же сессии с действующим Grant проверьте `not_allowed` для метода вне Grant и для `task.create` в другом зарегистрированном Project. По исходному ID проверьте отсутствие новой Task, квитанции о мутации и Event. После отзыва Grant следующий запрос с действующей Access identity получает HTTP 403. Проверьте отсутствие изменений в Store и для этого запроса.
 - Verify that alternate path forms, including encoded separators, dot segments and semicolon parameters, pass the same Access and origin checks as the protected endpoint or are rejected. Use the qualified cloudflared release with ingress normalization explicitly enabled.
 - Повтор после потерянного ответа возвращает сохранённый результат; в Store нет второго Event/побочного эффекта.
+- With a manager Grant: create a Task, steer, interrupt, stop and resume, edit, decide a review Gate, cancel, mail an Agent, and read detail and usage. An Owner-only method and a Task outside the granted Project get `not_allowed`. A lost `task.create` reply is read back by its id, and revoking the Grant applies on the next call.
 - Конечные defaults и owner overrides body, request-rate, Grant/session limits из config.md отклоняют превышение до метода; новый пользователь не обязан выдумывать эти значения для первого запуска.
 
 **Зависит от.** [plugins/README.md](plugins/README.md), [cli-mcp.md](cli-mcp.md), [core.md](core.md), [security.md](security.md), [plugins/cloud-agents.md](plugins/cloud-agents.md).
 
 **Этап.** [Этап 11: облако и удалённый MCP](../backlog.md#этап-11-облако-и-удалённый-mcp).
 
-**Донор:** супервизор в `crates/eliot-daemon/src/cloud_mcp.rs`, проверка JWT в `crates/eliot/src/mcp/origin_auth.rs` и конфигурация в `crates/eliot-daemon/src/config.rs`.
+**Донор:** супервизор в `crates/eliot-daemon/src/cloud_mcp.rs`, проверка JWT в `crates/eliot/src/mcp/origin_auth.rs` и конфигурация в `crates/eliot-daemon/src/config.rs`; manager set flags in `crates/eliot-core/src/api/discovery.rs`, scope check `authorize_remote_scope` in `crates/eliot-daemon/src/router/auth.rs`, admission fence `Store::as_remote_manager` in `crates/eliot-store/src/tasks.rs`.
