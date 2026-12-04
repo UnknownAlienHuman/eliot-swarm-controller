@@ -84,6 +84,7 @@ const DEFINITION_CODEC_VERSION: i64 = 191;
 const REPAIR_STRINGIFIED_ROUTES_VERSION: i64 = 192;
 const TASK_COUNTER_BUDGET_REMOVAL_VERSION: i64 = 193;
 const FIRST_OWNER_MESSAGE_HANDOFF_VERSION: i64 = 194;
+const DAEMON_PANIC_EVIDENCE_VERSION: i64 = 195;
 const DEFINITIONS_OBJECT_CHECK_VERSION: i64 = 196;
 
 pub(super) fn validate_read_only_schema(connection: &Connection) -> Result<()> {
@@ -4068,6 +4069,13 @@ impl Store {
                     admission::FIRST_OWNER_MESSAGE_PREDICATE
                 ),
                 Some(FIRST_OWNER_MESSAGE_HANDOFF_VERSION),
+            )?;
+        }
+        if current < DAEMON_PANIC_EVIDENCE_VERSION {
+            self.migrate_sql(
+                "ALTER TABLE messages ADD COLUMN panic_evidence_json TEXT
+                     CHECK(panic_evidence_json IS NULL OR json_valid(panic_evidence_json));",
+                Some(DAEMON_PANIC_EVIDENCE_VERSION),
             )?;
         }
         if current < DEFINITIONS_OBJECT_CHECK_VERSION {

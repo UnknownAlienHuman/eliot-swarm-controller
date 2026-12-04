@@ -1,9 +1,6 @@
 //! Project registrations, approved actions and chat workspace configuration.
 
-use super::{
-    FileConfig, MAX_PROFILE_NAME_LEN, MAX_PROFILES, config_error_at, read_config,
-    validate_profile_name,
-};
+use super::{FileConfig, MAX_PROFILES, config_error_at, read_config, validate_profile_name};
 use crate::command_guard::ProjectCommandGuard;
 use eliot_client::data_dir::{
     chats_root_error, path_comparison_key, resolve_chat_directory, resolve_existing_prefix,
@@ -348,7 +345,10 @@ pub(super) fn project_registrations_in(
             offset,
             id,
             "profiles",
-            |profile| global_profiles.contains(profile) && validate_profile_name(profile).is_ok(),
+            |profile| {
+                core::api::cloud_route_selector(profile).is_some()
+                    || (global_profiles.contains(profile) && validate_profile_name(profile).is_ok())
+            },
         )?;
         let actions =
             normalize_project_allowlist(&entry.actions, source, offset, id, "actions", |action| {
@@ -469,7 +469,7 @@ fn normalize_project_allowlist(
     let mut seen = HashSet::with_capacity(values.len());
     for raw in values {
         let value = raw.trim();
-        if value.is_empty() || value.len() > MAX_PROFILE_NAME_LEN || !allowed(value) {
+        if !allowed(value) {
             return Err(config_error_at(
                 source,
                 offset,
@@ -477,7 +477,7 @@ fn normalize_project_allowlist(
                 if field == "actions" {
                     "only implemented command and project assignment actions may be approved"
                 } else {
-                    "must name an existing global profile"
+                    "must name an existing global profile or use cloud:<route-id>"
                 },
                 ErrorCode::ProfileError,
             ));

@@ -8,8 +8,8 @@ use eliot_core::{Error, ErrorCode, Result};
 use eliot_store::{
     IntegrationOutcome, IntegrationPhase, IntegrationRebuildInput, SecretScanOutcome,
     SecretScanWork, TaskCheckStep, TaskExternalCiWork, TaskForgeIntent, TaskForgeOutcome,
-    TaskIntegrationStep, TaskPublicationCandidate, TaskPublicationText, TaskPushAdmission,
-    TaskPushTarget,
+    TaskIntegrationStep, TaskPublicationCandidate, TaskPublicationText, TaskPublicationWork,
+    TaskPushAdmission, TaskPushTarget,
 };
 use std::{
     collections::{BTreeMap, HashMap},
@@ -36,6 +36,7 @@ impl Router {
     ) -> Result<()> {
         let mut workers = JoinSet::new();
         let mut running = HashMap::new();
+        let mut last_repository = None;
         let mut next_check = Instant::now();
         self.note_worker_task_running(Self::TASK_PUBLICATION);
         let recovered = self
@@ -60,7 +61,7 @@ impl Router {
                     result?;
                 }
                 () = tokio::time::sleep_until(next_check) => {
-                    self.schedule_publication(&shutdown, &mut workers, &mut running).await?;
+                    self.schedule_publication(&shutdown, &mut workers, &mut running, &mut last_repository).await?;
                     next_check = Instant::now() + RECHECK_INTERVAL;
                 }
             }
@@ -80,52 +81,63 @@ impl Router {
         shutdown: &watch::Receiver<bool>,
         workers: &mut JoinSet<(String, Result<()>)>,
         running: &mut HashMap<String, bool>,
+        last_repository: &mut Option<String>,
     ) -> Result<()> {
-        let (steps, candidates) = {
+        let (recovery, work) = {
             let mut store = self.inner.store.lock().await;
             let now = now_ms();
             let events = store.release_expired_integration_review_reservations(now)?;
             self.publish_locked(&events);
             // One expired-origin probe can make progress under load while
             // leaving the other slots available for regular publication.
-            let mut steps = if running.values().any(|recovering| *recovering) {
-                Vec::new()
+            let recovery = if running.values().any(|recovering| *recovering) {
+                None
             } else {
-                store.integration_steps(true, now)?
+                store.expired_origin_step(now)?
             };
-            steps.extend(store.integration_steps(false, now)?);
-            (steps, store.integration_candidates()?)
+            (
+                recovery,
+                store.task_publication_work(last_repository.as_deref())?,
+            )
         };
-        for step in steps {
-            if running.len() >= MAX_REPOSITORIES {
-                return Ok(());
-            }
-            let repository = step.transport.common_dir.clone();
-            if running.contains_key(&repository) {
-                continue;
-            }
-            running.insert(repository.clone(), step.origin_wait_expired);
-            let router = self.clone();
-            let shutdown = shutdown.clone();
-            workers.spawn(async move {
-                let result = router.advance_publication(step, shutdown).await;
-                (repository, result)
-            });
-        }
-        for (task, project, repository) in candidates {
+        let recovery = recovery.map(|step| TaskPublicationWork::Step(Box::new(step)));
+        for work in recovery.into_iter().chain(work) {
             if running.len() >= MAX_REPOSITORIES {
                 break;
             }
-            if running.contains_key(&repository) {
+            let (repository, recovering) = match &work {
+                TaskPublicationWork::Step(step) => {
+                    (&step.transport.common_dir, step.origin_wait_expired)
+                }
+                TaskPublicationWork::Candidate { common_dir, .. } => (common_dir, false),
+            };
+            if running.contains_key(repository) {
                 continue;
             }
-            running.insert(repository.clone(), false);
+            // Move past every regular dispatch, including a Step that only
+            // checks a blocker. The reserved origin probe is outside the rotation.
+            if !recovering {
+                *last_repository = Some(repository.clone());
+            }
+            let repository = repository.clone();
+            running.insert(repository.clone(), recovering);
             let router = self.clone();
             let shutdown = shutdown.clone();
             workers.spawn(async move {
-                let result = router
-                    .start_publication(&task, &project, &repository, shutdown)
-                    .await;
+                let result = match work {
+                    TaskPublicationWork::Step(step) => {
+                        router.advance_publication(*step, shutdown).await
+                    }
+                    TaskPublicationWork::Candidate {
+                        task_id,
+                        project_id,
+                        ..
+                    } => {
+                        router
+                            .start_publication(&task_id, &project_id, &repository, shutdown)
+                            .await
+                    }
+                };
                 (repository, result)
             });
         }

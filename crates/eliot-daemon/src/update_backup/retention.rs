@@ -363,11 +363,23 @@ pub(super) fn verify_restored_retirement(
     last_part: u64,
     id: &str,
     manifest: &BackupControlManifest,
+    store: &Store,
 ) -> Result<bool> {
     let Some(receipt) = read_receipt(plugins, name)? else {
         return Ok(false);
     };
-    require_receipt_coverage(&receipt, id, manifest)?;
+    if !receipt.covered_backups.contains_key(id) {
+        let binding = &receipt.binding;
+        let identity = format!("{:?}, start {}", binding.scope, binding.start_op_id);
+        let (_, closed) = restore_runtime_binding(store, binding, &identity)?;
+        if !closed {
+            return Err(restore_gap(format!(
+                "Restore point {id} does not prove the Runtime was already retired"
+            )));
+        }
+    } else {
+        require_receipt_coverage(&receipt, id, manifest)?;
+    }
     let mut budget = MAX_PROOF_BYTES;
     verify_parts(plugins, name, last_part, &receipt, &mut budget, true, None)?;
     Ok(true)
