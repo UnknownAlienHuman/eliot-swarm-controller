@@ -234,6 +234,7 @@ pub(crate) struct EventStatus {
     pub stopped: bool,
     pub session_history_failure_at: Option<Instant>,
     pub compaction: Option<CompactionProgress>,
+    pub network_permission_revoked: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -332,6 +333,15 @@ enum Control {
         reply: oneshot::Sender<Result<()>>,
     },
     BeginStop {
+        reply: oneshot::Sender<Result<()>>,
+    },
+    BeginRestart {
+        reply: oneshot::Sender<Result<()>>,
+    },
+    ReplaceTransport {
+        native: NativeClient,
+        frames: mpsc::Receiver<NativeFrame>,
+        stream: watch::Receiver<StreamState>,
         reply: oneshot::Sender<Result<()>>,
     },
     EndStop {
@@ -591,6 +601,25 @@ impl EventHandle {
         self.send(|reply| Control::BeginStop { reply }).await
     }
 
+    pub(crate) async fn begin_restart(&self) -> Result<()> {
+        self.send(|reply| Control::BeginRestart { reply }).await
+    }
+
+    pub(crate) async fn replace_transport(
+        &self,
+        native: NativeClient,
+        frames: mpsc::Receiver<NativeFrame>,
+        stream: watch::Receiver<StreamState>,
+    ) -> Result<()> {
+        self.send(|reply| Control::ReplaceTransport {
+            native,
+            frames,
+            stream,
+            reply,
+        })
+        .await
+    }
+
     pub async fn end_stop(&self) -> Result<()> {
         self.send(|reply| Control::EndStop { reply }).await
     }
@@ -775,6 +804,15 @@ impl EventProcessor {
                 let _ = reply.send(Ok(()));
                 true
             }
+            Control::BeginRestart { reply } => {
+                let result = self.require_idle_restart();
+                if result.is_ok() {
+                    self.stop_drain.begin();
+                }
+                let _ = reply.send(result);
+                true
+            }
+            Control::ReplaceTransport { .. } => unreachable!("handled by the transport loop"),
             Control::EndStop { reply } => {
                 if let StopRequest::Ready(receipt) = self.stop_drain.request(
                     reply,
@@ -805,6 +843,25 @@ impl EventProcessor {
                 false
             }
         }
+    }
+
+    fn require_idle_restart(&self) -> Result<()> {
+        if let Some(reason) = self.status.failure.as_ref().or(self.loss_reason.as_ref()) {
+            return Err(Error::new(ErrorCode::NativeNotDispatched, reason.clone()));
+        }
+        if !self.status.ready
+            || self.status.active_turn_id.is_some()
+            || self.status.active_command_id.is_some()
+            || self.status.compaction.is_some()
+            || self.status.source_unknown
+            || !self.pending_requests.is_empty()
+        {
+            return Err(Error::new(
+                ErrorCode::NativeNotDispatched,
+                "Codex event source has no confirmed idle restart boundary",
+            ));
+        }
+        Ok(())
     }
 
     async fn handle_stream_state(&mut self, current: StreamState) {
@@ -2679,6 +2736,11 @@ impl EventProcessor {
         };
         if terminal_committed {
             self.late_turn_usage = Some((notification.turn.id.clone(), turn_usage_snapshot));
+            self.status.network_permission_revoked |= notification.turn.status
+                == NativeTurnStatus::Failed
+                && notification.turn.error.as_ref().is_some_and(|error| {
+                    error.message.trim() == crate::host::NETWORK_PERMISSION_REVOKED
+                });
         }
         let closed_requests = self
             .transport_requests
@@ -3233,6 +3295,26 @@ async fn run(
             }
             control = controls.recv() => {
                 match control {
+                    Some(Control::ReplaceTransport { native, frames: replacement, stream: replacement_stream, reply }) => {
+                        let result = if processor.stop_drain.is_drained() {
+                            processor.require_idle_restart()
+                        } else {
+                            Err(Error::new(ErrorCode::Unknown, "Codex old event stream has not drained"))
+                        };
+                        if result.is_ok() {
+                            frames = replacement;
+                            stream = replacement_stream;
+                            processor.native = native;
+                            processor.stop_drain = StopDrain::default();
+                            processor.accept_frames = true;
+                            processor.status.network_permission_revoked = false;
+                            processor.resolved_transport_ids.clear();
+                            processor.resolved_transport_order.clear();
+                            processor.status.native_drained = false;
+                            let _ = status_tx.send(processor.status.clone());
+                        }
+                        let _ = reply.send(result);
+                    }
                     Some(control) => {
                         if !processor.handle_control(control).await {
                             break;
