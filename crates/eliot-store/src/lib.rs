@@ -444,25 +444,51 @@ fn decode_owner_rules_delivery(value: &str) -> Result<StoredOwnerRulesDelivery> 
 }
 
 fn sql_error(error: rusqlite::Error) -> Error {
-    if matches!(
-        &error,
-        rusqlite::Error::SqliteFailure(_, Some(message))
-            if message.as_str() == "switch_child_id_reserved"
-    ) {
-        Error::new(
+    use rusqlite::ErrorCode as SqliteCode;
+
+    let rusqlite::Error::SqliteFailure(failure, message) = &error else {
+        return match error {
+            rusqlite::Error::QueryReturnedNoRows => {
+                Error::new(ErrorCode::Internal, "SQLite query returned no rows")
+                    .with_where("store.sqlite.mapping")
+            }
+            rusqlite::Error::InvalidColumnType(index, _, kind) => Error::new(
+                ErrorCode::Internal,
+                format!("SQLite column {index} has unexpected type {kind}"),
+            )
+            .with_where("store.sqlite.mapping"),
+            _ => Error::new(ErrorCode::Internal, error.to_string()),
+        };
+    };
+    if message.as_deref() == Some("switch_child_id_reserved") {
+        return Error::new(
             ErrorCode::IdConflict,
             "mutation id is reserved by an unsettled switch",
-        )
-    } else if matches!(
-        error.sqlite_error_code(),
-        Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
+        );
+    }
+    if matches!(
+        failure.code,
+        SqliteCode::DatabaseBusy | SqliteCode::DatabaseLocked
     ) {
-        Error::new(
+        return Error::new(
             ErrorCode::Busy,
             "SQLite lock unavailable for Store operation",
-        )
-    } else {
-        Error::new(ErrorCode::Internal, error.to_string())
+        );
+    }
+    // Display the extended result code and its static SQLite description.
+    // The optional driver message can include SQL, trigger text or values.
+    let error = Error::new(ErrorCode::Internal, format!("SQLite {failure}"));
+    match failure.code {
+        SqliteCode::SystemIoFailure
+        | SqliteCode::DiskFull
+        | SqliteCode::ReadOnly
+        | SqliteCode::CannotOpen
+        | SqliteCode::DatabaseCorrupt
+        | SqliteCode::NotADatabase => error
+            .with_where("store.sqlite.persistence")
+            .with_persistence_failure(),
+        SqliteCode::ConstraintViolation => error.with_where("store.sqlite.constraint"),
+        _ => error.with_where("store.sqlite.statement"),
     }
 }
 
@@ -500,17 +526,19 @@ fn commit_transaction(tx: Transaction<'_>, write_faulted: &Cell<bool>) -> Result
         return Ok(());
     };
     let error = sql_error(error);
-    if error.code == ErrorCode::Busy {
-        if !tx.is_autocommit() && tx.rollback().is_ok() {
-            return Err(error);
-        }
+    if error.is_persistence_failure() {
         write_faulted.set(true);
+    }
+    if !tx.is_autocommit() && tx.rollback().is_ok() {
+        return Err(error);
+    }
+    write_faulted.set(true);
+    if error.code == ErrorCode::Busy {
         return Err(Error::new(
             ErrorCode::Internal,
             "Store commit could not be settled",
         ));
     }
-    write_faulted.set(true);
     Err(error)
 }
 
@@ -843,13 +871,14 @@ impl Store {
 
     fn fault_on_persistence_error<T>(&self, result: &Result<T>) {
         if let Err(error) = result
-            && error.code == ErrorCode::Internal
+            && (error.is_persistence_failure() || !self.connection.is_autocommit())
         {
             self.write_faulted.set(true);
         }
     }
 
-    /// Whether a previous SQLite commit failure fenced this Store instance.
+    /// Whether a SQLite persistence failure or unsettled transaction fenced
+    /// this Store instance.
     pub fn is_write_faulted(&self) -> bool {
         self.write_faulted.get()
     }

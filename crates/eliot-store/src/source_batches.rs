@@ -589,15 +589,17 @@ fn task_batch_ack(
     Ok(BatchAck {
         first_seq: intent.source_last_batch_first_seq.ok_or_else(|| {
             Error::new(
-                ErrorCode::Internal,
+                ErrorCode::Unknown,
                 "Task source batch receipt is missing its first sequence",
             )
+            .with_where("store.source_batch.receipt")
         })?,
         last_seq: intent.source_last_batch_last_seq.ok_or_else(|| {
             Error::new(
-                ErrorCode::Internal,
+                ErrorCode::Unknown,
                 "Task source batch receipt is missing its last sequence",
             )
+            .with_where("store.source_batch.receipt")
         })?,
         cursor,
         dropped_unclassified: 0,
@@ -816,8 +818,9 @@ impl Store {
             ));
         }
         self.ensure_writer_healthy()?;
-        let result =
-            self.put_task_batch_inner(runtime, batch, exact_secrets, now, turn_capture.as_ref());
+        let result = self
+            .put_task_batch_inner(runtime, batch, exact_secrets, now, turn_capture.as_ref())
+            .map_err(source_batch_error);
         self.fault_on_persistence_error(&result);
         result
     }
@@ -1795,9 +1798,10 @@ impl Store {
                 tx.execute_batch("SAVEPOINT ready_tool_batch")
                     .map_err(sql_error)?;
                 let outcome =
-                    Self::put_batch_tx(&tx, batch.into_batch(), None, None, None, None, now);
+                    Self::put_batch_tx(&tx, batch.into_batch(), None, None, None, None, now)
+                        .map_err(source_batch_error);
                 if let Err(error) = &outcome {
-                    if matches!(error.code.as_str(), "internal" | "unknown") {
+                    if error.is_persistence_failure() {
                         return Err(error.clone());
                     }
                     tx.execute_batch("ROLLBACK TO ready_tool_batch")
@@ -1809,7 +1813,8 @@ impl Store {
             }
             commit_source_batch(tx, &self.write_faulted)?;
             Ok(outcomes)
-        })();
+        })()
+        .map_err(source_batch_error);
         self.fault_on_persistence_error(&result);
         match result {
             Ok(outcomes) => outcomes,
@@ -1874,7 +1879,7 @@ impl Store {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql_error)?;
+            .map_err(|error| source_batch_error(sql_error(error)))?;
         let result = Self::put_batch_tx(
             &tx,
             batch,
@@ -1889,7 +1894,7 @@ impl Store {
                 commit_source_batch(tx, &self.write_faulted)?;
                 Ok(commit)
             }
-            Err(error) => Err(error),
+            Err(error) => Err(source_batch_error(error)),
         }
     }
 
@@ -2242,15 +2247,17 @@ impl Store {
                 let ack = BatchAck {
                     first_seq: source.last_batch_first_seq.ok_or_else(|| {
                         Error::new(
-                            ErrorCode::Internal,
+                            ErrorCode::Unknown,
                             "source batch ack is missing its first sequence",
                         )
+                        .with_where("store.source_batch.receipt")
                     })?,
                     last_seq: source.last_batch_last_seq.ok_or_else(|| {
                         Error::new(
-                            ErrorCode::Internal,
+                            ErrorCode::Unknown,
                             "source batch ack is missing its last sequence",
                         )
+                        .with_where("store.source_batch.receipt")
                     })?,
                     cursor: source.cursor,
                     dropped_unclassified: source.last_batch_dropped,
@@ -2809,18 +2816,30 @@ fn load_native_diagnostic_counts(
         .map_err(sql_error)
 }
 
-// Statement errors return before COMMIT. If COMMIT itself fails, a
-// successful explicit rollback proves no write. Otherwise retain uncertainty.
+fn source_batch_error(error: Error) -> Error {
+    if error.is_persistence_failure() {
+        // Keep the original id pending for readback/retry after writer recovery.
+        error.with_code(ErrorCode::Unknown)
+    } else if error.failure_where.as_deref() == Some("store.sqlite.constraint") {
+        error.with_code(ErrorCode::SourceIntegrity)
+    } else {
+        error
+    }
+}
+
+// If COMMIT fails, an explicit rollback proves no write. Otherwise preserve
+// the SQLite detail and let the source recover by its original batch id.
 fn commit_source_batch(tx: Transaction<'_>, write_faulted: &Cell<bool>) -> Result<()> {
     let Err(error) = commit_sql(&tx) else {
         return Ok(());
     };
+    let error = source_batch_error(sql_error(error));
+    if error.is_persistence_failure() {
+        write_faulted.set(true);
+    }
     if !tx.is_autocommit() && tx.rollback().is_ok() {
-        return Err(sql_error(error));
+        return Err(error);
     }
     write_faulted.set(true);
-    Err(Error::new(
-        ErrorCode::Unknown,
-        "native batch commit could not be settled",
-    ))
+    Err(error.with_code(ErrorCode::Unknown))
 }

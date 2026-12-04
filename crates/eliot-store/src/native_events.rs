@@ -1123,10 +1123,10 @@ fn persist_message_completed(
         ..
     } = scope;
     if text.len() > MAX_EVENT_BYTES {
-        return Err(Error::new(
-            ErrorCode::FrameTooLarge,
-            "final message exceeds 64 KiB",
-        ));
+        return Err(
+            Error::new(ErrorCode::FrameTooLarge, "final message exceeds 64 KiB")
+                .with_where("store.source_batch.message"),
+        );
     }
     if let Some(command_id) = command_id {
         let command = load_command_record(tx, command_id)?.ok_or_else(|| {
@@ -1134,6 +1134,7 @@ fn persist_message_completed(
                 ErrorCode::SourceIntegrity,
                 "message.completed references an unknown command",
             )
+            .with_where("store.source_batch.message")
         })?;
         require_effect_command(&command, agent_num, generation, "send", command_id)?;
         if command.command.turn_id.as_deref() != Some(turn_id)
@@ -1142,7 +1143,8 @@ fn persist_message_completed(
             return Err(Error::new(
                 ErrorCode::SourceIntegrity,
                 "message.completed is not bound to the command's exact active turn",
-            ));
+            )
+            .with_where("store.source_batch.message"));
         }
     } else {
         require_unbound_native_turn(scope, turn_id)?;
@@ -1159,7 +1161,8 @@ fn persist_message_completed(
         return Err(Error::new(
             ErrorCode::SourceIntegrity,
             "message.completed does not target the exact running turn",
-        ));
+        )
+        .with_where("store.source_batch.message"));
     }
     if scope.native_event.data["model_output"].as_bool() != Some(false) {
         confirm_inline_mail_tx(
