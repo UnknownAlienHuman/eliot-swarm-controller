@@ -2703,7 +2703,7 @@ mod runtime {
                         now,
                         encoded_identity,
                     ],
-                ).map_err(sql_error)?;
+                ).map_err(sql_error!())?;
                 if changed != 1 {
                     return Err(Error::new(
                         ErrorCode::ProcessCustodyUnproven,

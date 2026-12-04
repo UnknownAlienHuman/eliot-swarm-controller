@@ -492,7 +492,7 @@ fn project_task_controls(
                 |row| row.get::<_, Option<String>>(0),
             )
             .optional()
-            .map_err(sql_error)?
+            .map_err(sql_error!())?
             .flatten();
         if let Some(harness) = harness {
             choices.push(action(
