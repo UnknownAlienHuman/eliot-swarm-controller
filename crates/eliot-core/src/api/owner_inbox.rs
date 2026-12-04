@@ -28,10 +28,11 @@ pub enum OwnerInboxKind {
     CleanupWorktrees,
     ProjectCheck,
     TaskWait,
+    TriggerWait,
 }
 
 impl OwnerInboxKind {
-    pub const ALL: [Self; 16] = [
+    pub const ALL: [Self; 17] = [
         Self::HarnessRequest,
         Self::UnknownCommand,
         Self::UnknownTurn,
@@ -48,6 +49,7 @@ impl OwnerInboxKind {
         Self::CleanupWorktrees,
         Self::ProjectCheck,
         Self::TaskWait,
+        Self::TriggerWait,
     ];
 
     pub const fn as_str(self) -> &'static str {
@@ -68,6 +70,7 @@ impl OwnerInboxKind {
             Self::CleanupWorktrees => "cleanup_worktrees",
             Self::ProjectCheck => "project_check",
             Self::TaskWait => "task_wait",
+            Self::TriggerWait => "trigger_wait",
         }
     }
 }
