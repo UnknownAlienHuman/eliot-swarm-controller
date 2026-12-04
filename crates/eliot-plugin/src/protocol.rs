@@ -277,7 +277,8 @@ pub struct ProfileStoreParams {
 pub struct NativeArchiveParams {
     pub profile: Value,
     pub native_ref: String,
-    /// Retained store selectors for a store-bound metadata reader.
+    /// Prepared environment for a workspace-bound reader or retained store
+    /// selectors for a store-bound reader.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_environment: Option<Value>,
     /// The Agent whose frozen store the reader must prove it serves before

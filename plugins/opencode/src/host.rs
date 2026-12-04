@@ -820,7 +820,11 @@ impl OpenCodePlugin {
         let TargetEnvironment {
             variables: environment,
             mut secrets,
-        } = target_environment(None, params.profile.get("pass_env"), "OpenCode")?;
+        } = target_environment(
+            params.target_environment.as_ref(),
+            params.profile.get("pass_env"),
+            "OpenCode",
+        )?;
         secrets.push(initialized.credential.clone());
         let envelope = Instant::now() + ARCHIVE_ENVELOPE;
         let mut server = OwnedServer::spawn_archive_reader(

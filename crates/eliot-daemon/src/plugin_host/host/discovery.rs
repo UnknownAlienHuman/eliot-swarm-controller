@@ -980,10 +980,15 @@ impl PluginHost {
             require_proxy_capability(&profile, &manifest)?;
             // The OpenCode reader proves its served store derives this exact
             // retained scope before the delete; the workspace binds the
-            // server's directory context. Codex pins its store through the
+            // server's directory context and the prepared environment allows
+            // its native process to start. Codex pins its store through the
             // frozen binding inside the profile.
             let request = NativeArchiveParams {
-                target_environment: (!workspace_bound).then(|| history_environment(&profile)),
+                target_environment: Some(if workspace_bound {
+                    environment
+                } else {
+                    history_environment(&profile)
+                }),
                 profile,
                 native_ref,
                 agent_id: workspace_bound.then(|| agent.id.clone()),
