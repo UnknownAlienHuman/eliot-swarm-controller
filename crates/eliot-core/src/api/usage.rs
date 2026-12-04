@@ -435,6 +435,7 @@ pub struct NativeChildUsageTurn {
 pub struct AttemptUsage {
     pub attempt_id: String,
     pub generation: i64,
+    pub wall_ms: Option<u64>,
     pub reservation_unresolved: bool,
     pub turns: Vec<UsageTurn>,
     pub turns_truncated: bool,

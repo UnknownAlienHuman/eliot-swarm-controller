@@ -7,7 +7,7 @@ use super::task_attempts::{
     persist_task_result_transition_tx, task_check_continuation_on, task_integration_rework_on,
 };
 use super::tasks::{
-    PENDING_TASK_DONE, bind_task_secret_scan_tx, open_budget_gate_tx, record_report_gate_tx,
+    PENDING_TASK_DONE, bind_task_secret_scan_tx, record_report_gate_tx,
     record_task_queue_ticket_tx, replace_task_check_result_tx, settle_task_submission_tx,
     task_result_on, task_summary,
 };
@@ -246,7 +246,7 @@ impl Store {
                 || !state.current_attempt.as_ref().is_some_and(|attempt| {
                     attempt.role == eliot_core::AttemptRole::Executor
                         && attempt.status == AttemptStatus::Stopped
-                        && attempt.budget_charge == eliot_core::BudgetCharge::Spent
+                        && attempt.native_work == core::NativeWorkEvidence::Observed
                 })
             {
                 if let Some(existing) = task_result_on(tx, &scope.task)?
@@ -921,15 +921,8 @@ impl Store {
             if transition.state.status == TaskStatus::Queued {
                 record_task_queue_ticket_tx(tx, task, event.seq)?;
             }
-            if event_kind == "task.checks_red" {
-                if transition.state.false_done >= 2 {
-                    events.extend(enter_task_analysis_tx(tx,scope,&event,now)?);
-                } else if transition.state.held_reason.as_deref() == Some("budget") {
-                    let mut underlying = transition.state.clone();
-                    underlying.status = TaskStatus::Ready;
-                    underlying.held_reason = None;
-                    events.push(open_budget_gate_tx(tx, &underlying, now)?);
-                }
+            if event_kind == "task.checks_red" && transition.state.false_done >= 2 {
+                events.extend(enter_task_analysis_tx(tx, scope, &event, now)?);
             }
             events.push(event);
             events.sort_unstable_by_key(|event| event.seq);
@@ -1124,7 +1117,7 @@ fn scan_scope_is_ready(state: &core::TaskExecutionState) -> bool {
             && state.current_attempt.as_ref().is_some_and(|attempt| {
                 attempt.role == eliot_core::AttemptRole::Executor
                     && attempt.status == AttemptStatus::Stopped
-                    && attempt.budget_charge == eliot_core::BudgetCharge::Spent
+                    && attempt.native_work == core::NativeWorkEvidence::Observed
             })
 }
 
