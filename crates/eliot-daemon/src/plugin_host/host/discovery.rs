@@ -483,7 +483,7 @@ impl PluginHost {
                 if !manifest.verbs.iter().any(|value| value == verb) {
                     return Err(Error::new(ErrorCode::Unsupported, "adapter has no matching managed start verb"));
                 }
-                params.source_plan = Some(super::manifest_source_plan(&manifest, &harness)?);
+                params.source_plan = manifest.sources.get("controlled").map(|plan| json!(plan));
                 let wire = serde_json::to_value(params).map_err(|_| Error::new(ErrorCode::Unknown, "cannot encode start plan"))?;
                 let reply = reader.client.call(method, wire, until).await?;
                 if reply != json!({"validated":true}) {

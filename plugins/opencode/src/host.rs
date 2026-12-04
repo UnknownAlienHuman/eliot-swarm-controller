@@ -221,6 +221,7 @@ struct OpenCodePlugin {
 }
 
 struct Initialized {
+    protocol: eliot_plugin::protocol::PluginProtocolVersion,
     credential: String,
     instance_dir: String,
     store_root: String,
@@ -634,8 +635,11 @@ impl OpenCodePlugin {
                 "OpenCode Runtime readback differs from its start binding",
             ));
         }
+        let Some(initialized) = &self.initialized else {
+            return Ok(Value::Null);
+        };
         if let Some(session) = &self.task {
-            return Ok(session.runtime_start_readback(self.initialized.as_ref()));
+            return Ok(session.runtime_start_readback(initialized));
         }
         let Some(session) = self.session.as_ref().filter(|session| {
             session.start_command_id == offered.start_op_id && session.phase == SessionPhase::Ready
@@ -645,13 +649,10 @@ impl OpenCodePlugin {
         let Some(native_ref) = session.session_id.as_ref() else {
             return Ok(Value::Null);
         };
-        let instance_dir = self
-            .initialized
-            .as_ref()
-            .map(|instance| &instance.instance_dir);
+        let manifest = opencode_manifest().with_protocol(initialized.protocol);
         Ok(
             json!({"native_scope":session.native_scope,"native_ref":native_ref,
-            "instance_dir":instance_dir,"manifest":opencode_manifest()}),
+            "instance_dir":initialized.instance_dir,"manifest":manifest}),
         )
     }
 
@@ -723,6 +724,7 @@ impl OpenCodePlugin {
         let params: InitializeParams =
             decode(raw, "OpenCode plugin initialize params are invalid")?;
         let store_root = params.store_root.clone().unwrap_or_default();
+        let protocol = params.select_protocol()?;
         if !initialize_fields_valid(&params)
             || params.store_root.is_none()
             || !Path::new(&store_root).is_absolute()
@@ -730,11 +732,12 @@ impl OpenCodePlugin {
         {
             return Err(Error::new(
                 ErrorCode::Invalid,
-                "OpenCode plugin initialize requires protocol, private instance directory, absolute store root, and credential",
+                "OpenCode plugin initialize requires a private instance directory, absolute store root, and credential",
             ));
         }
         if let Some(existing) = &self.initialized {
-            if existing.credential != params.credential
+            if existing.protocol != protocol
+                || existing.credential != params.credential
                 || existing.instance_dir != params.instance_dir
                 || existing.store_root != store_root
             {
@@ -745,12 +748,13 @@ impl OpenCodePlugin {
             }
         } else {
             self.initialized = Some(Initialized {
+                protocol,
                 credential: params.credential,
                 instance_dir: params.instance_dir,
                 store_root,
             });
         }
-        serde_json::to_value(opencode_manifest()).map_err(|_| {
+        serde_json::to_value(opencode_manifest().with_protocol(protocol)).map_err(|_| {
             Error::new(
                 ErrorCode::Internal,
                 "OpenCode plugin manifest could not be encoded",

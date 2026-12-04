@@ -44,7 +44,7 @@ use eliot_store::{AgentLossEvidence, OwnedExitProof};
 use serde_json::{Map, Value, json};
 use source_intake::serve_plugin_requests;
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{HashMap, HashSet},
     ffi::OsString,
     future::Future,
     path::{Path, PathBuf},
@@ -1379,14 +1379,7 @@ impl PluginHost {
                 "Authenticated Agent Runtime differs from the retained start or native session",
             ));
         }
-        let manifest: PluginManifest = serde_json::from_value(readback["manifest"].clone())
-            .map_err(|_| {
-                Error::new(
-                    ErrorCode::Unsupported,
-                    "Retained Codex Runtime has no compatible manifest",
-                )
-            })?;
-        manifest_source_plan(&manifest, &agent.harness)?;
+        let manifest = compatible_manifest(readback["manifest"].clone(), &agent.harness)?;
         let verbs = manifest.verbs.into_iter().collect();
         let credential = bootstrap.source_credential();
         let (target_environment, _) = build_target_environment(
@@ -3817,7 +3810,8 @@ async fn initialize_agent(actor: &AgentActorConfig, client: &PluginClient) -> Re
         .call(
             "initialize",
             json!({
-                "protocol": "eliot-plugin/1",
+                "protocol": eliot_plugin::protocol::PLUGIN_PROTOCOL,
+                "protocol_range": eliot_plugin::protocol::PLUGIN_PROTOCOL_RANGE,
                 "credential": actor.plugin_credential,
                 "instance_dir": actor.instance_dir,
                 "store_root": actor.store_root,
@@ -3827,14 +3821,12 @@ async fn initialize_agent(actor: &AgentActorConfig, client: &PluginClient) -> Re
         )
         .await
         .map_err(|error| redact_native_error(error, &actor.source_credentials))?;
-    let manifest: PluginManifest = serde_json::from_value(init).map_err(|_| {
-        Error::new(
-            ErrorCode::Unsupported,
-            "Agent plugin returned a malformed manifest",
-        )
-    })?;
+    let mut manifest = compatible_manifest(init, &actor.agent.harness)?;
     require_proxy_capability(&actor.agent.profile_snapshot, &manifest)?;
-    let source_plan = manifest_source_plan(&manifest, &actor.agent.harness)?;
+    let plan = manifest
+        .sources
+        .remove("controlled")
+        .ok_or_else(unsupported_manifest)?;
     if !manifest
         .verbs
         .iter()
@@ -3853,13 +3845,6 @@ async fn initialize_agent(actor: &AgentActorConfig, client: &PluginClient) -> Re
         &actor.key,
         manifest.verbs.into_iter().collect(),
     )?;
-    let plan: BTreeMap<String, String> =
-        serde_json::from_value(source_plan.clone()).map_err(|_| {
-            Error::new(
-                ErrorCode::Internal,
-                "validated source plan could not be decoded",
-            )
-        })?;
     let state = actor.state.upgrade().ok_or_else(|| {
         Error::new(
             ErrorCode::Unknown,
@@ -3876,7 +3861,7 @@ async fn initialize_agent(actor: &AgentActorConfig, client: &PluginClient) -> Re
             now_ms(),
         )?;
     }
-    Ok(source_plan)
+    Ok(json!(plan))
 }
 
 fn require_proxy_capability(profile: &Value, manifest: &PluginManifest) -> Result<()> {
@@ -4794,17 +4779,22 @@ fn validate_shutdown(value: Value) -> Result<Value> {
     }
 }
 
-fn manifest_source_plan(manifest: &PluginManifest, harness: &str) -> Result<Value> {
+/// Only the capabilities understood by this host can reach an effect or a
+/// Store ownership grant. Optional future entries do not affect the rest.
+fn compatible_manifest(value: Value, harness: &str) -> Result<PluginManifest> {
+    let mut manifest: PluginManifest =
+        serde_json::from_value(value).map_err(|_| unsupported_manifest())?;
+    manifest.validate_version()?;
+    let capabilities =
+        HarnessCapabilities::for_harness(harness).ok_or_else(unsupported_manifest)?;
     if manifest.name != harness
-        || manifest.protocol != "eliot-plugin/1"
         || !manifest.available
         || manifest.mode != "per_agent"
-        || manifest.version.trim().is_empty()
+        || manifest.features.start_requires_input
     {
         return Err(unsupported_manifest());
     }
 
-    let verbs: HashSet<_> = manifest.verbs.iter().map(String::as_str).collect();
     let implemented_verbs = [
         "launch",
         "send",
@@ -4821,71 +4811,47 @@ fn manifest_source_plan(manifest: &PluginManifest, harness: &str) -> Result<Valu
         "configure",
         "compact",
     ];
+    manifest.verbs.retain(|verb| {
+        (implemented_verbs.contains(&verb.as_str())
+            || capabilities.manifest_extra_verbs.contains(&verb.as_str()))
+            && (verb != "compact" || capabilities.compact)
+    });
+    let verbs: HashSet<_> = manifest.verbs.iter().map(String::as_str).collect();
     if verbs.len() != manifest.verbs.len()
-        || verbs.len() < 3
         || !["launch", "send", "stop"]
             .iter()
             .all(|required| verbs.contains(required))
-        || verbs.iter().any(|verb| {
-            !implemented_verbs.contains(verb)
-                && !HarnessCapabilities::of(harness)
-                    .manifest_extra_verbs
-                    .contains(verb)
-        })
-        || !manifest.child_verbs.is_empty()
-        || manifest.features.start_requires_input
-        || (manifest.features.native_children
-            && eliot_core::native_child_families_for_harness(harness).is_none())
     {
         return Err(unsupported_manifest());
     }
-
-    if HarnessCapabilities::for_harness(harness).is_none() {
-        return Err(unsupported_manifest());
-    }
-    if verbs.contains("compact") && !HarnessCapabilities::of(harness).compact {
-        return Err(unsupported_manifest());
-    }
+    manifest.child_verbs.clear();
+    manifest.features.native_children &=
+        eliot_core::native_child_families_for_harness(harness).is_some();
     let mandatory_families = ["message", "session", "turn"];
     let allowed_families = ["message", "request", "session", "tool", "turn"];
-    if manifest
-        .sources
-        .keys()
-        .any(|mode| !matches!(mode.as_str(), "controlled" | "observed"))
-    {
-        return Err(unsupported_manifest());
-    }
-    match manifest.sources.get("observed") {
-        Some(observed)
-            if manifest.features.observe
-                && !observed.is_empty()
-                && observed.iter().all(|(family, mechanism)| {
-                    allowed_families.contains(&family.as_str()) && mechanism == "native_read"
-                }) => {}
-        None if !manifest.features.observe => {}
-        _ => return Err(unsupported_manifest()),
-    }
+    manifest.sources.retain(|mode, families| {
+        let mechanism = match mode.as_str() {
+            "controlled" => "stream",
+            "observed" if manifest.features.observe => "native_read",
+            _ => return false,
+        };
+        families.retain(|family, declared| {
+            allowed_families.contains(&family.as_str()) && declared == mechanism
+        });
+        !families.is_empty()
+    });
+    manifest.features.observe = manifest.sources.contains_key("observed");
     let controlled = manifest
         .sources
         .get("controlled")
         .ok_or_else(unsupported_manifest)?;
-    if controlled
-        .keys()
-        .any(|family| !allowed_families.contains(&family.as_str()))
-        || mandatory_families
-            .iter()
-            .any(|family| controlled.get(*family).map(String::as_str) != Some("stream"))
-        || controlled.values().any(|mechanism| mechanism != "stream")
+    if !mandatory_families
+        .iter()
+        .all(|family| controlled.contains_key(*family))
     {
         return Err(unsupported_manifest());
     }
-
-    Ok(Value::Object(
-        controlled
-            .iter()
-            .map(|(family, mechanism)| (family.clone(), Value::String(mechanism.clone())))
-            .collect(),
-    ))
+    Ok(manifest)
 }
 
 fn unsupported_manifest() -> Error {

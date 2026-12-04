@@ -948,11 +948,12 @@ impl PluginHost {
                 credential: credential.clone(),
             },
         )?;
-        let _manifest = client
+        let manifest = client
             .call(
                 "initialize",
                 serde_json::json!({
-                    "protocol": "eliot-plugin/1",
+                    "protocol": eliot_plugin::protocol::PLUGIN_PROTOCOL,
+                    "protocol_range": eliot_plugin::protocol::PLUGIN_PROTOCOL_RANGE,
                     "credential": credential,
                     "instance_dir": instance_dir.to_string_lossy(),
                     "store_root": self.state.data_root.join("plugins").to_string_lossy(),
@@ -961,6 +962,7 @@ impl PluginHost {
                 Instant::now() + Duration::from_secs(30),
             )
             .await?;
+        super::compatible_manifest(manifest, harness)?;
         let start_params = TaskAttemptStartParams {
             scope: request.scope.clone(),
             deadlines: request.deadlines,
@@ -1421,7 +1423,8 @@ impl PluginHost {
         readback: &CommandScope,
     ) -> Result<Option<Vec<eliot_core::Event>>> {
         use eliot_plugin::peer::journal::Binding;
-        if !self.detached_runtime_enabled(&intent.attempt.route_binding.harness) {
+        let harness = &intent.attempt.route_binding.harness;
+        if !self.detached_runtime_enabled(harness) {
             return Ok(None);
         }
         let identity = intent.process_identity.clone().ok_or_else(|| {
@@ -1450,11 +1453,12 @@ impl PluginHost {
                 return Ok(None);
             }
             let value = super::read_runtime_start(&client, &binding).await?;
+            let session = task_session_readback(&value, harness)?;
             let change = self.state.store.lock().await.settle_task_start_adoption(
                 scope,
                 readback,
                 &identity,
-                &task_session_readback(&value),
+                &session,
                 now_ms(),
             )?;
             return Ok(change.value.then_some(change.events));
@@ -1475,7 +1479,7 @@ impl PluginHost {
         let (reader, writer) = tokio::io::split(stream);
         let connection = super::PluginConnection::new(reader, writer);
         let value = super::read_runtime_start(&connection.client(), &binding).await?;
-        let session = task_session_readback(&value);
+        let session = task_session_readback(&value, harness)?;
         let journal = open_runtime_journal(&self.state.data_root, binding, false)
             .await?
             .ok_or_else(|| {
@@ -1940,14 +1944,20 @@ pub(crate) fn task_scope_key(scope: &CommandScope) -> String {
 }
 
 #[cfg(any(windows, target_os = "linux"))]
-fn task_session_readback(value: &Value) -> TaskNativeSession {
-    TaskNativeSession {
+fn task_session_readback(value: &Value, harness: &str) -> Result<TaskNativeSession> {
+    if let Some(manifest) = value.get("manifest") {
+        super::compatible_manifest(manifest.clone(), harness)?;
+    } else {
+        // Earlier Task Runtime readbacks omit the manifest and ran only v1.0.
+        eliot_plugin::protocol::validate_plugin_protocol(eliot_plugin::protocol::PLUGIN_PROTOCOL)?;
+    }
+    Ok(TaskNativeSession {
         native_scope: value["native_scope"]
             .as_str()
             .unwrap_or_default()
             .to_owned(),
         native_ref: value["native_ref"].as_str().unwrap_or_default().to_owned(),
-    }
+    })
 }
 
 fn task_native_session(

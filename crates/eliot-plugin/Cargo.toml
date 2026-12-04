@@ -9,6 +9,8 @@ workspace = true
 
 [dependencies]
 eliot-core.workspace = true
+# Reuse the workspace's existing MIT OR Apache-2.0 SemVer parser.
+semver = "1.0.28"
 futures-util.workspace = true
 serde.workspace = true
 serde_json.workspace = true

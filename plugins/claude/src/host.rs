@@ -48,6 +48,7 @@ struct ClaudePlugin {
 }
 
 struct Initialized {
+    protocol: eliot_plugin::protocol::PluginProtocolVersion,
     credential: String,
     instance_dir: String,
 }
@@ -609,14 +610,16 @@ impl ClaudePlugin {
 
     fn initialize(&mut self, raw: &Value) -> Result<Value> {
         let params: InitializeParams = decode(raw, "Claude plugin initialize params are invalid")?;
+        let protocol = params.select_protocol()?;
         if !initialize_fields_valid(&params) {
             return Err(Error::new(
                 ErrorCode::Invalid,
-                "Claude plugin initialize requires protocol, private instance directory, and credential",
+                "Claude plugin initialize requires a private instance directory, and credential",
             ));
         }
         if let Some(existing) = &self.initialized {
-            if existing.credential != params.credential
+            if existing.protocol != protocol
+                || existing.credential != params.credential
                 || existing.instance_dir != params.instance_dir
             {
                 return Err(Error::new(
@@ -626,11 +629,12 @@ impl ClaudePlugin {
             }
         } else {
             self.initialized = Some(Initialized {
+                protocol,
                 credential: params.credential,
                 instance_dir: params.instance_dir,
             });
         }
-        serde_json::to_value(claude_manifest()).map_err(|_| {
+        serde_json::to_value(claude_manifest().with_protocol(protocol)).map_err(|_| {
             Error::new(
                 ErrorCode::Internal,
                 "Claude plugin manifest could not be encoded",
