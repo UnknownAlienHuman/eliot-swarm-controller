@@ -107,9 +107,27 @@ native queue before the selector changed.
 
 The installed `turn/steer` result must echo the submitted `commandId`, the exact
 `expectedTurnId` as `turnId`, and `status="accepted"` (1.4.0-R4161.1 exported
-MSP schema). A malformed result or contradictory echo is a diagnostic
-`harness_contract_mismatch` at this section; the effect remains unknown. A
-native refusal alone does not prove a contract mismatch or an upstream failure.
+MSP schema; the 1.4.25 export keeps `accepted` as the only documented status
+with an open enum). A malformed result or contradictory echo is a diagnostic
+`harness_contract_mismatch` at this section; the effect is then read back
+instead of guessed. A native refusal alone does not prove a contract mismatch
+or an upstream failure.
+
+Settlement by evidence (verified live against 1.4.25): an echo-clean
+`accepted` (or a future `queued`) means native owns the input — an accepted
+steer lands as a turn item carrying the submitted command id and queues for
+model delivery — so it settles applied and is never submitted again. A native
+refusal that proves non-admission (1.4.25 answers a dead turn with
+`commandRejected` and lands nothing) settles rejected; with
+`_fallback_to_next_input` the existing settle-time move delivers it at the
+next input. Any other response — contradictory echo, unparseable body,
+timeout, or an error that leaves admission unruled-out — triggers one bounded
+`session/read` with items: absorption (command-id item join, else exact-text
+queue join, in memory only) settles applied, proven absence settles rejected,
+and only an unreadable log stays unknown. Every steer outcome persists its
+bounded content-free native shape (`native_steer`) and absorption verdict
+(`absorbed`), preserved across the next-input move, so production stays
+diagnosable.
 
 | Eliot verb | Installed MSP mechanism to verify |
 | --- | --- |

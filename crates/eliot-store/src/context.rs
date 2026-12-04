@@ -1733,7 +1733,8 @@ pub(super) fn settle_ended_turn_context_tx(
         let args = decode_inject_args(&record.command.args)?;
         let expired = args.expires_at_ms.is_some_and(|expires| expires <= now);
         if can_move && !expired && allows_next_input_fallback(tx, &record, &args)? {
-            let outcome = move_context_to_next_input(tx, &command_id, now)?;
+            let outcome =
+                move_context_to_next_input(tx, &command_id, now, record.command.outcome.as_ref())?;
             events.push(super::native_events::PendingCommandEvent {
                 command_id: command_id.clone(),
                 state: CommandState::Accepted,
@@ -1765,28 +1766,9 @@ pub(super) fn settle_ended_turn_context_tx(
             }),
         });
     }
-    // The captured turn just ended, so nothing more can land in it: an
-    // inject that went unknown there (e.g. a steer the turn did not absorb)
-    // settles deterministically instead of stranding forever. With fallback
-    // allowed it moves to next_input like its accepted siblings; without the
-    // flag it stays unknown for Owner assertion exactly as before.
-    for command_id in
-        pending_turn_command_ids(tx, UNKNOWN_TURN_CONTEXT, agent_num, generation, turn_id)?
-    {
-        let record = load_command_record(tx, &command_id)?
-            .ok_or_else(|| Error::new(ErrorCode::SourceIntegrity, "turn context disappeared"))?;
-        let args = decode_inject_args(&record.command.args)?;
-        let expired = args.expires_at_ms.is_some_and(|expires| expires <= now);
-        if !(can_move && !expired && allows_next_input_fallback(tx, &record, &args)?) {
-            continue;
-        }
-        let outcome = move_context_to_next_input(tx, &command_id, now)?;
-        events.push(super::native_events::PendingCommandEvent {
-            command_id: command_id.clone(),
-            state: CommandState::Accepted,
-            data: json!({"command_id": command_id, "outcome": outcome}),
-        });
-    }
+    // Unknowns stay unknown here: an uncertain effect must be read back, not
+    // repeated. Only rejected fallbacks move, at settle time, once the plugin
+    // has proven no effect.
     let pending_steers = if safe_point_steers {
         pending_turn_command_ids(tx, PENDING_TURN_STEERS, agent_num, generation, turn_id)?
     } else {
@@ -1845,8 +1827,19 @@ pub(super) fn move_context_to_next_input(
     tx: &Transaction<'_>,
     id: &str,
     now: i64,
+    prior: Option<&Value>,
 ) -> Result<Value> {
-    let outcome = json!({"delivery": "moved", "application_point": "next_input"});
+    let mut outcome = json!({"delivery": "moved", "application_point": "next_input"});
+    // A moved steer keeps its bounded native evidence so production stays
+    // diagnosable after the move replaces the outcome.
+    if let Some(shape) = prior.and_then(|value| value.get("native_steer")) {
+        outcome["prior_steer"] = json!({
+            "state": prior.and_then(|value| value.get("state")),
+            "absorbed": prior.and_then(|value| value.get("absorbed")),
+            "readback": prior.and_then(|value| value.get("readback")),
+            "native_steer": shape,
+        });
+    }
     // The original request digest and captured request turn still govern replay.
     db!(tx.execute(
         "UPDATE commands SET args = json_set(args, '$.point', 'next_input'),
@@ -2119,15 +2112,6 @@ const PENDING_TURN_STEERS: &str = "SELECT id FROM commands INDEXED BY commands_t
                AND state IN ('accepted', 'queued')
                AND turn_id = ?3
              ORDER BY created_at, rowid";
-
-// Unknown-state injects bound to the ended turn. The partial
-// commands_context_pending index only covers accepted/queued rows, so this
-// mirrors the claimed-context reads over commands_target instead.
-const UNKNOWN_TURN_CONTEXT: &str = "SELECT c.id FROM commands AS c INDEXED BY commands_target
-             WHERE c.target = ?1 AND c.generation = ?2 AND c.verb = 'inject'
-               AND c.state = 'unknown' AND c.turn_id = ?3
-               AND json_extract(c.args, '$.point') IN ('turn_safe_point', 'active_turn')
-             ORDER BY c.created_at, c.rowid";
 
 fn pending_turn_command_ids(
     tx: &Transaction<'_>,
