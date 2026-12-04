@@ -47,6 +47,7 @@ use eliot_plugin::{
         ProfileStoreParams, stream_sources,
     },
     resume::ResumePreflight,
+    retry::{Readiness, settle_readiness},
     session::{
         ModelSelection, attach_reply_diagnostics, begin_stop, decode, ensure_dedicated_reader,
         ensure_reader_harness, initialize_fields_valid, is_passed_env, is_secret_name,
@@ -3113,15 +3114,25 @@ impl CodexPlugin {
         };
         // The native shell sandbox can deny local IPC. Verify that the
         // separate managed reporting path is usable before sending Task input.
-        Self::read_mcp_status(
-            &client,
-            &native_ref,
-            (mcp_policy == McpPolicy::Minimal).then_some(mcp_allow.as_slice()),
-            Some(&server),
-            &["swarm_search", "swarm_run"],
-            &metadata_secrets,
-        )
+        settle_readiness(Instant::now() + Duration::from_secs(5), async |deadline| {
+            let status = Self::read_mcp_status(
+                &client,
+                &native_ref,
+                (mcp_policy == McpPolicy::Minimal).then_some(mcp_allow.as_slice()),
+                Some(&server),
+                &["swarm_search", "swarm_run"],
+                &metadata_secrets,
+                Some(deadline),
+            )
+            .await;
+            if status.as_ref().is_err_and(|error| error.code == ErrorCode::Busy) {
+                Readiness::Pending(status)
+            } else {
+                Readiness::Settled(status)
+            }
+        })
         .await
+        .ok_or_else(|| Error::new(ErrorCode::NativeReadback, "Codex omitted the managed reporting inventory"))?
         .map_err(|error| {
             let message = format!(
                 "Codex Task reporting could not be qualified: {}. Check the managed Swarm MCP configuration for this route",
@@ -4825,6 +4836,7 @@ impl CodexPlugin {
                 (!plan.provider_probe).then_some(plan.mcp_server_name.as_str()),
                 &[],
                 &plan.metadata_secrets,
+                None,
             )
             .await
             {
@@ -5207,12 +5219,14 @@ impl CodexPlugin {
         own_mcp_server: Option<&str>,
         required_own_tools: &[&str],
         metadata_secrets: &[String],
+        deadline: Option<Instant>,
     ) -> Result<McpReadback> {
         let mut accumulated: Vec<String> = Vec::new();
         let mut seen: HashSet<String> = HashSet::new();
         let mut cursor: Option<String> = None;
         let mut incomplete = true;
         let mut own_tools_ready = required_own_tools.is_empty();
+        let mut own_tools_starting = false;
         for _ in 0..crate::mcp::MAX_MCP_STATUS_PAGES {
             let mut params = json!({
                 "detail": "toolsAndAuthOnly",
@@ -5223,7 +5237,11 @@ impl CodexPlugin {
                 params["cursor"] = Value::String(cursor.to_owned());
             }
             let response = client
-                .call("mcpServerStatus/list", params, Instant::now() + RPC_TIMEOUT)
+                .call(
+                    "mcpServerStatus/list",
+                    params,
+                    deadline.unwrap_or_else(|| Instant::now() + RPC_TIMEOUT),
+                )
                 .await
                 .map_err(|error| {
                     // The inventory is a read: no input was dispatched, so a
@@ -5240,16 +5258,22 @@ impl CodexPlugin {
                 own_mcp_server.unwrap_or_default(),
             )?;
             if !own_tools_ready && let Some(entries) = response["data"].as_array() {
-                own_tools_ready = entries.iter().any(|entry| {
-                    entry["name"].as_str() == own_mcp_server
-                        && entry["runtimeStatus"].as_str() == Some("connected")
-                        && entry["toolsError"].is_null()
-                        && entry["tools"].as_object().is_some_and(|tools| {
-                            required_own_tools
-                                .iter()
-                                .all(|tool| tools.contains_key(*tool))
-                        })
-                });
+                for entry in entries
+                    .iter()
+                    .filter(|entry| entry["name"].as_str() == own_mcp_server)
+                {
+                    match entry["runtimeStatus"].as_str() {
+                        Some("notStarted" | "starting") => own_tools_starting = true,
+                        Some("connected") if entry["toolsError"].is_null() => {
+                            own_tools_ready |= entry["tools"].as_object().is_some_and(|tools| {
+                                required_own_tools
+                                    .iter()
+                                    .all(|tool| tools.contains_key(*tool))
+                            });
+                        }
+                        _ => {}
+                    }
+                }
             }
             let names = Value::Array(page.effective.iter().cloned().map(Value::String).collect());
             if SecretPolicy::new(metadata_secrets.iter().cloned()).contains_value(&names) {
@@ -5271,6 +5295,12 @@ impl CodexPlugin {
             ));
         }
         if !own_tools_ready {
+            if own_tools_starting {
+                return Err(Error::new(
+                    ErrorCode::Busy,
+                    "Codex managed reporting tools are still starting",
+                ));
+            }
             return Err(Error::new(
                 ErrorCode::ProfileError,
                 "Codex did not connect the managed Swarm MCP server with its reporting tools",
@@ -5872,6 +5902,7 @@ impl CodexPlugin {
                 (!plan.provider_probe).then_some(plan.mcp_server_name.as_str()),
                 &[],
                 &plan.metadata_secrets,
+                None,
             )
             .await?;
         }
