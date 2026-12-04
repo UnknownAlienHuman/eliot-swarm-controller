@@ -448,11 +448,9 @@ impl Plugin {
             "runtime.start_readback" => self
                 .runtime_start_readback(&request.params)
                 .map(DispatchOutcome::Immediate),
-            "quota.read" => Ok(DispatchOutcome::Immediate(json!({
-                "status":"unsupported",
-                "note":"Antigravity has no verified read-only quota path",
-                "details":{},
-            }))),
+            "quota.read" => crate::install::quota_read(&request.params)
+                .await
+                .map(DispatchOutcome::Immediate),
             "profile.store" => Err(Error::new(
                 ErrorCode::Unsupported,
                 "Antigravity exposes no verified metadata-only native-store readback",
