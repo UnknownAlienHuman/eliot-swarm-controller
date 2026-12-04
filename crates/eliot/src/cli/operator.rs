@@ -427,8 +427,12 @@ async fn stand_shutdown(
     Ok(response)
 }
 
-pub(super) async fn start_owned(data_dir: &Path, binary: &Path) -> Result<u32, Failure> {
-    start_owned_inner(data_dir, binary, None, false, None)
+pub(super) async fn start_owned(
+    data_dir: &Path,
+    binary: &Path,
+    working_directory: &Path,
+) -> Result<u32, Failure> {
+    start_owned_inner(data_dir, binary, None, false, Some(working_directory))
         .await
         .map(|info| info.pid)
 }
