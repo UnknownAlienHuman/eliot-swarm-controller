@@ -2122,7 +2122,18 @@ impl Store {
         if artifact.kind == ArtifactKind::DataDir
             && artifact.purpose == core::api::SWARM_RETIRED_OPENCODE_STORE_PURPOSE
         {
-            let agent = self.retired_native_store_anchor(&artifact.agent)?;
+            let agent = match self.retired_native_store_anchor(&artifact.agent) {
+                Ok(agent) => agent,
+                Err(error)
+                    if matches!(
+                        error.code.as_str(),
+                        "agent_not_quiescent" | "native_scope_unverified" | "not_found"
+                    ) =>
+                {
+                    return Ok(false);
+                }
+                Err(error) => return Err(error),
+            };
             return Ok(agent.generation == artifact.generation
                 && agent.project == artifact.project
                 && artifact.state == "registered"
