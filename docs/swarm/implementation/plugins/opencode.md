@@ -60,6 +60,14 @@ On Swarm `79a1b84c` with OpenCode v2.4.4, cleanup
 found the sibling session in the same database.
 [Cleanup and custody map](../../code-map.toml)
 
+On Swarm `cb7c3c25` with OpenCode v2.4.4, Windows cleanup reclaimed a
+per-Agent transfer store created by Swarm `9c722403` and a shared login store
+created by Swarm `335b1a24`. Cleanup receipts `01M917FVJW6ME6MQQ51G58JV9A`
+and `01M917GHKVNGM92QC9Z629J2TZ` confirmed directory removal. The shared
+store stayed in place after the first session was archived and the second
+session was still present. Both layouts refused a junction substituted after
+planning, preserved the private native default, and were torn down.
+
 Task turn steering, in-place Task revision and credential rotation, per-send
 effort overrides and interactive Task-native approval and form handling are
 unsupported. Ordinary chat keeps its existing native approvals and settings.
