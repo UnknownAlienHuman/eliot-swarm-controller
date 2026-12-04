@@ -267,6 +267,8 @@ pub(crate) struct TurnFacts {
     pub final_text: Option<String>,
     pub terminal: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub native_error: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub provider_response_withheld_evidence: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub provider_response_withheld_fact: Option<eliot_core::api::ProviderResponseWithheldFact>,
@@ -2665,7 +2667,14 @@ impl EventProcessor {
                     .map(|error| error.failure_origin())
                     .unwrap_or(eliot_core::FailureOrigin::Unknown)
             };
-            let evidence = if provider_response_withheld {
+            let evidence = if notification
+                .turn
+                .error
+                .as_ref()
+                .is_some_and(NativeTurnError::is_cyber_policy_refusal)
+            {
+                "CodexErrorInfo reports cyberPolicy"
+            } else if provider_response_withheld {
                 "Codex final failed turn error matches the provider hardware-key response-withheld message"
             } else if origin == eliot_core::FailureOrigin::Provider {
                 "CodexErrorInfo reports structured upstream rate, quota, auth, model or HTTP failure"
@@ -2713,6 +2722,7 @@ impl EventProcessor {
             data["usage"] = serde_json::to_value(&usage).unwrap_or(Value::Null);
         }
         attach_native_error(&mut data, notification.turn.error.as_ref(), &secrets);
+        let native_error = data.get("native_error").cloned();
         if let Some(text) = self.final_text.as_ref() {
             attach_final_text(&mut data, text);
         }
@@ -2766,6 +2776,7 @@ impl EventProcessor {
             status: Some(status_text),
             final_text: self.final_text.take(),
             terminal: true,
+            native_error,
             provider_response_withheld_evidence: withheld_fact
                 .as_ref()
                 .map(|_| crate::native::types::WITHHELD_LEGACY_EVIDENCE),
@@ -2878,6 +2889,7 @@ impl EventProcessor {
                 terminal: false,
                 provider_response_withheld_evidence: None,
                 provider_response_withheld_fact: None,
+                native_error: None,
             });
         }
         self.status.stopped = true;
@@ -2963,6 +2975,7 @@ pub(crate) fn task_native_fact(
     expected_thread: &str,
     expected_turn: &str,
     observed_at: Option<TaskClock>,
+    secrets: &SecretPolicy,
 ) -> Result<Option<eliot_core::NativeEvent>> {
     if expected_thread.trim().is_empty() || expected_turn.trim().is_empty() {
         return Err(Error::new(
@@ -3054,7 +3067,11 @@ pub(crate) fn task_native_fact(
                 && let Some(error) = notification.turn.error.as_ref()
             {
                 let withheld = error.response_withheld_fact();
-                if let Some(fact) = &withheld {
+                if error.is_cyber_policy_refusal() {
+                    data["origin"] = json!("provider");
+                    data["origin_evidence"] = json!("CodexErrorInfo reports cyberPolicy");
+                    attach_native_error(&mut data, Some(error), secrets);
+                } else if let Some(fact) = &withheld {
                     crate::native::types::attach_response_withheld_fact(&mut data, fact);
                     data["origin"] = json!("provider");
                     data["origin_evidence"] =
@@ -3369,11 +3386,19 @@ async fn run(
     }
 }
 
-/// Shared bounded native-error attachment, projecting the Codex turn
-/// error to its message. Kept under the local path for the terminal-data
-/// tests.
-fn attach_native_error(data: &mut Value, error: Option<&NativeTurnError>, policy: &SecretPolicy) {
-    shared_attach_native_error(data, error.map(|error| error.message.as_str()), policy);
+/// Retain the native refusal reason as a diagnostic, separate from route restrictions.
+pub(crate) fn attach_native_error(
+    data: &mut Value,
+    error: Option<&NativeTurnError>,
+    policy: &SecretPolicy,
+) {
+    let Some(error) = error else { return };
+    eliot_plugin::session::attach_native_error_with_code(
+        data,
+        Some(&error.message),
+        error.is_cyber_policy_refusal().then_some("cyber_policy"),
+        policy,
+    );
 }
 
 fn native_error_notice_kind(error: &NativeTurnError, will_retry: bool) -> NativeNoticeKind {
