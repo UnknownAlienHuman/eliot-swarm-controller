@@ -40,6 +40,7 @@ pub use agent_start::{
     TaskCorrectionBinding, TaskInputCorrections, TaskNativeSession, TaskRevisionAck,
     TaskRevisionChangedParams, TaskSendConfig, task_revision_digest,
 };
+pub use api::native_profile::CyberAccessProgram;
 pub use background_wake::{
     BACKGROUND_SERVER_TOPIC, BACKGROUND_WAKE_AMBIGUOUS_TAIL, BACKGROUND_WAKE_NOTE_KIND,
     BACKGROUND_WAKE_PRINCIPAL, ConfiguredMcpServer, DEFAULT_BACKGROUND_WAKE_MAX_WAIT_SECS,

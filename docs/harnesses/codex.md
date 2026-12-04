@@ -122,6 +122,24 @@ approval_policy = "never"
 pass_env = ["CODEX_HOME"]
 ```
 
+### Cyber access programs
+
+An optional Codex profile may set `cyber_access_program` to one of the exact
+native values `standard`, `daybreakBlue`, or `daybreakRed`. Swarm freezes the
+selection with the profile and sends it on each `turn/start`. Set `standard`
+explicitly to request standard behavior. An omitted setting leaves the field
+out of the native request. [Codex app-server guidance](https://help.openai.com/en/articles/20001607-using-daybreak-in-codex-cli).
+
+The exact model must advertise the configured value in
+`availableAccessPrograms.cyber`. `swarm doctor` checks the profile model or
+the catalogue's native default. `swarm routes qualify` checks the managed
+route's model. The Runtime checks the selection at startup and checks a
+different per-turn model before dispatching it. Codex still applies its
+account and sign-in requirements when processing the turn.
+
+For Daybreak Blue, add `cyber_access_program = "daybreakBlue"` to the named
+profile and run `swarm doctor` to check the selected model.
+
 For command approval callbacks, change `approval_policy` to `"on-request"`. For native
 questions, add optional `collaboration_mode = "plan"` to the profile; the live question
 exercise used `permissions = "read-only"`. The mode also accepts `"default"`; omission
