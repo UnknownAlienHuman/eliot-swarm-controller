@@ -211,18 +211,23 @@ impl PluginHost {
             };
         }
         let harness = request.profile["harness"].as_str().unwrap_or_default();
-        let opened = self
-            .open_reader_with_cleanup(
-                &AgentKey {
-                    id: "turn-evidence".to_owned(),
-                    generation: 0,
-                },
+        let key = AgentKey {
+            id: "turn-evidence".to_owned(),
+            generation: 0,
+        };
+        let opened = if method == "task.turn_evidence" {
+            self.open_task_turn_reader(&key, harness, &request.profile, &request.target_environment)
+                .await
+        } else {
+            self.open_reader_with_cleanup(
+                &key,
                 harness,
                 &request.profile,
                 &request.target_environment,
                 None,
             )
-            .await;
+            .await
+        };
         let mut reader = match opened.result {
             Ok(reader) => reader,
             Err(error) => return failed_metadata_open(error, opened.cleanup_confirmed, method),
