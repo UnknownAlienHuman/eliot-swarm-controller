@@ -785,7 +785,7 @@ impl Router {
         submission: &TaskDoneSubmission,
     ) -> Result<TaskDoneObservation> {
         let scope = &submission.scope;
-        let (definition, input, registration) = {
+        let (definition, input, registration, rework) = {
             let store = self.inner.store.lock().await;
             let (_, definition) = store.task_definition(&scope.task)?;
             if definition.kind == TaskKind::Report {
@@ -804,7 +804,7 @@ impl Router {
                     },
                 );
             }
-            let input = store.task_result_workspace(scope)?;
+            let (input, rework) = store.task_submission_workspace(scope)?;
             let registration = store
                 .get_project_registration("owner", &definition.project_id)?
                 .ok_or_else(|| {
@@ -813,7 +813,7 @@ impl Router {
                         "The Task project registration is unavailable",
                     )
                 })?;
-            (definition, input, registration)
+            (definition, input, registration, rework)
         };
         crate::automation::verify_project_registration(&self.inner.data_root, &registration)
             .await?;
@@ -825,10 +825,19 @@ impl Router {
                 eliot_core::AttemptRole::Executor,
                 &input,
                 submission.request.no_change,
+                rework.as_ref(),
             )
             .await?;
+        if !workspace.rework_complete {
+            return Ok(TaskDoneObservation::MissingChange(format!(
+                "The Task has no corrected commit on the required publication base {}. Resolve the rejected integration before submitting done.",
+                input.base_oid,
+            )));
+        }
         if !submission.request.no_change && workspace.paths.is_empty() {
-            return Ok(TaskDoneObservation::MissingChange);
+            return Ok(TaskDoneObservation::MissingChange(
+                "No committed diff against the Workspace base.".to_owned(),
+            ));
         }
         let project = crate::config::load_project_registration_config(&self.inner.data_root)?
             .into_iter()
@@ -849,9 +858,12 @@ impl Router {
             && workspace.commit != input.base_oid
             && verification_rejection.is_none()
         {
-            return Ok(TaskDoneObservation::Unavailable(
-                "No-change review requires the Workspace at its frozen base commit.".to_owned(),
-            ));
+            let detail = "No-change review requires the Workspace at its frozen base commit.";
+            return Ok(if rework.is_some() {
+                TaskDoneObservation::MissingChange(detail.to_owned())
+            } else {
+                TaskDoneObservation::Unavailable(detail.to_owned())
+            });
         }
         Ok(TaskDoneObservation::Change {
             base: input.base_oid,

@@ -2,8 +2,9 @@
 
 use super::definitions::workflow_at_revision;
 use super::task_attempts::{
-    enter_task_analysis_tx, load_task_execution_state_on, persist_task_execution_transition_tx,
-    persist_task_result_transition_tx, task_check_continuation_on,
+    TaskIntegrationRework, enter_task_analysis_tx, load_task_execution_state_on,
+    persist_task_execution_transition_tx, persist_task_result_transition_tx,
+    task_check_continuation_on, task_integration_rework_on,
 };
 use super::tasks::{
     PENDING_TASK_DONE, bind_task_secret_scan_tx, budget_workflow, open_budget_gate_tx,
@@ -81,7 +82,7 @@ pub enum TaskDoneObservation {
         detector_fingerprint: String,
         verification_rejection: Option<String>,
     },
-    MissingChange,
+    MissingChange(String),
     Report,
     Unavailable(String),
 }
@@ -232,6 +233,7 @@ impl Store {
         read_submission(&self.connection, task)
     }
 
+    /// Read the Workspace for an already frozen result using its check base.
     pub fn task_result_workspace(&self, scope: &CommandScope) -> Result<WorkspacePreparationInput> {
         self.ensure_committed_reads()?;
         let state = load_task_execution_state_on(&self.connection, &scope.task)?;
@@ -242,6 +244,19 @@ impl Store {
             ));
         }
         task_scope_workspace_on(&self.connection, scope)
+    }
+
+    /// Use the main OID from a rejected merge test when observing a fresh submission.
+    pub fn task_submission_workspace(
+        &self,
+        scope: &CommandScope,
+    ) -> Result<(WorkspacePreparationInput, Option<TaskIntegrationRework>)> {
+        let mut input = self.task_result_workspace(scope)?;
+        let rework = task_integration_rework_on(&self.connection, scope)?;
+        if let Some(rework) = &rework {
+            input.base_oid.clone_from(&rework.required_base);
+        }
+        Ok((input, rework))
     }
 
     pub fn record_task_done_observation(
@@ -265,6 +280,12 @@ impl Store {
             let mut rejected = false;
             let (disposition, event_kind, detail) = match observation {
                 TaskDoneObservation::Change { base, tree, commit, detector_fingerprint, verification_rejection } if task.kind == TaskKind::Change => {
+                    if let Some(rework) = task_integration_rework_on(tx, scope)?
+                        && (base != rework.required_base || commit == rework.rejected_commit)
+                    {
+                        return Err(Error::new(ErrorCode::SourceIntegrity,
+                            "Task result does not match the rejected merge test's continuation"));
+                    }
                     let explanation = if submission.request.no_change && verification_rejection.is_none() {
                         if base != commit {
                             return Err(Error::new(ErrorCode::SourceIntegrity, "No-change observation differs from the frozen base"));
@@ -320,8 +341,8 @@ impl Store {
                     });
                     (transition, event_kind, detail)
                 }
-                TaskDoneObservation::MissingChange if task.kind == TaskKind::Change => {
-                    (TaskResultTransition::MissingChange, "task.false_done", Some("No committed diff against the Workspace base.".to_owned()))
+                TaskDoneObservation::MissingChange(detail) if task.kind == TaskKind::Change => {
+                    (TaskResultTransition::MissingChange, "task.false_done", Some(detail))
                 }
                 TaskDoneObservation::Report if task.kind == TaskKind::Report => {
                     let artifact = submission.request.text.as_ref().filter(|text| !text.trim().is_empty())
@@ -943,6 +964,41 @@ pub(crate) fn task_scope_workspace_on(
     let mut preparation = stored.preparation;
     if let Some(handoff) = stored.handoff {
         preparation.base_oid = handoff.comparison_base;
+    }
+    if let Some(rework) = task_integration_rework_on(conn, scope)? {
+        if core::workspace_path_key(&preparation.repo_common_dir)
+            != core::workspace_path_key(&rework.common_dir)
+        {
+            return Err(Error::new(
+                ErrorCode::IdentityChanged,
+                "Task Workspace is outside the rejected merge test repository",
+            ));
+        }
+        let result = super::tasks::task_result_on(conn, &scope.task)?;
+        let frozen_base = match result {
+            Some(TaskResult::Change {
+                scope: author,
+                base,
+                ..
+            })
+            | Some(TaskResult::NoChange {
+                scope: author,
+                base_oid: base,
+                ..
+            }) if author.task == scope.task
+                && author.rev == scope.rev
+                && author.r#gen == scope.r#gen
+                && author.attempt_id == scope.attempt_id =>
+            {
+                Some(base)
+            }
+            _ => None,
+        };
+        if let Some(base) = frozen_base {
+            preparation.base_oid = base;
+        } else if preparation.base_oid == rework.rejected_commit {
+            preparation.base_oid = rework.original_base;
+        }
     }
     Ok(preparation)
 }

@@ -416,6 +416,7 @@ impl Router {
                     admission.source_role,
                     &admission.workspace,
                     false,
+                    None,
                 )
                 .await?;
             (frozen.tree, frozen.commit)
@@ -1628,12 +1629,28 @@ impl Router {
             initial_input.push_str(&format!(
                 "\n\nTask handoff from executor Attempt {} (generation {}, revision {}). \
                  This Workspace started at its verified committed tip {}. Continue the remaining work \
-                 from that commit using the current task card. The Task comparison base is {}.",
+                 from that commit using the current task card. The previous comparison base was {}.",
                 handoff.source.attempt_id,
                 handoff.source.r#gen,
                 handoff.source_revision,
                 handoff.tip,
                 handoff.comparison_base,
+            ));
+        }
+        if intent.attempt.role == AttemptRole::Executor
+            && let Some(rework) = self
+                .inner
+                .store
+                .lock()
+                .await
+                .task_integration_rework(&intent.scope)?
+        {
+            initial_input.push_str(&format!(
+                "\n\nThe integrator rejected Task commit {} against publication main at {}. \
+                 Keep the Task's changes on this Workspace branch. Merge that exact main commit \
+                 (or rebase the Task changes onto it), resolve the integration failure, and \
+                 commit the corrected result before submitting done.",
+                rework.rejected_commit, rework.required_base,
             ));
         }
         Ok(TaskAttemptRuntime {

@@ -258,7 +258,11 @@ fn resume_tx(
             TaskStatus::Running => {
                 let definition = current_definition(tx, task, state.rev)?;
                 let operation = format!("owner-resume-{}", request.id);
-                let text = "The Owner resumed this Task. Continue the current Task revision.";
+                let text = if state.false_done > 0 {
+                    "The Owner resumed this Task. Address the previous done refusal before submitting again."
+                } else {
+                    "The Owner resumed this Task. Continue the current Task revision."
+                };
                 let continuation =
                     task_check_continuation_on(tx, task, operation.clone(), text.to_owned())?;
                 if continuation.wait_for_budget {
