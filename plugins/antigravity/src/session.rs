@@ -341,6 +341,7 @@ impl Session {
         plan: &Plan,
         peer: &PeerClient,
         credential: &str,
+        owner_rules: Option<&str>,
     ) -> Result<Value> {
         let task = self.state.lock().await.is_task();
         if !task {
@@ -408,7 +409,7 @@ impl Session {
                 "Antigravity did not negotiate ACP v1",
             ));
         }
-        let owner_rules_meta = owner_rules_session_meta(&init, params.owner_rules.as_deref())?;
+        let owner_rules_meta = owner_rules_session_meta(&init, owner_rules)?;
         if (task || plan.resume().is_some()) && !init.supports_load() && !init.supports_resume() {
             return Err(Error::new(
                 ErrorCode::Unsupported,
