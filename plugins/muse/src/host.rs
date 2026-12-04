@@ -171,14 +171,13 @@ struct MusePlugin {
     original_start: Option<[u8; 32]>,
     start_response: Option<Value>,
     task: Option<task::TaskSession>,
-    task_deadlines: Option<eliot_core::RuntimeDeadlines>,
 }
 
 enum HostLoopEvent {
     Request(Option<(RpcRequest, PeerClient)>),
     NativeExit,
     ForceModelStop,
-    BoundsExpired(Result<()>),
+    DaemonLost(Result<()>),
 }
 
 struct Initialized {
@@ -277,14 +276,9 @@ pub(crate) async fn run_attached(
                 .session
                 .as_ref()
                 .map(|session| session.events.clone());
-            let task_timer = wait_for_task_deadline(
-                events.clone(),
-                plugin.task_deadlines.map(|deadline| deadline.tool_ms),
-            );
             tokio::select! {
                 biased;
-                result = &mut outage => HostLoopEvent::BoundsExpired(result),
-                result = task_timer => HostLoopEvent::BoundsExpired(result),
+                result = &mut outage => HostLoopEvent::DaemonLost(result),
                 () = eliot_plugin::native_lifecycle::wait_for_native_exit(
                     plugin.session.as_mut().map(|session| &mut session.native.transport)
                 ) => HostLoopEvent::NativeExit,
@@ -299,7 +293,7 @@ pub(crate) async fn run_attached(
             }
         };
         match event {
-            HostLoopEvent::BoundsExpired(result) => {
+            HostLoopEvent::DaemonLost(result) => {
                 if let Some(task) = &plugin.task {
                     let scope = task.scope.clone();
                     native_retirement = plugin.stop_task_session(&scope).await.map(|_| ());
@@ -458,29 +452,6 @@ async fn watch_muse_attachment(
                     }
                 }
                 () = eliot_plugin::retry::wait_until(Some(Instant::now() + std::time::Duration::from_millis(left))) => {}
-            }
-        }
-    }
-}
-
-async fn wait_for_task_deadline(
-    events: Option<EventHandle>,
-    tool_limit: Option<u64>,
-) -> Result<()> {
-    let (Some(events), Some(tool_limit)) = (events, tool_limit) else {
-        return std::future::pending().await;
-    };
-    loop {
-        match events.task_time_left(tool_limit)? {
-            Some(0) => {
-                return Err(Error::new(
-                    ErrorCode::Timeout,
-                    "Muse Task active turn or tool deadline elapsed",
-                ));
-            }
-            left => {
-                let delay = std::time::Duration::from_millis(left.unwrap_or(1_000).min(1_000));
-                eliot_plugin::retry::wait_until(Some(Instant::now() + delay)).await;
             }
         }
     }
@@ -648,7 +619,6 @@ impl MusePlugin {
             task_scope.clone(),
             workspace.to_owned(),
         ));
-        self.task_deadlines = Some(params.deadlines);
         self.original_start = Some(digest);
         let peer = peer.clone().following(source.daemon.clone());
         let result = self

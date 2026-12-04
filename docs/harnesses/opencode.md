@@ -121,10 +121,12 @@ status established by the exact `session.execution.*` event type. Malformed
 JSON ends the stream. An oversized SSE frame is drained to its boundary,
 recorded as a coverage gap, and the stream continues.
 
-The 30-minute inactivity deadline starts at turn association and resets on
-bound execution activity. At expiry, an absent terminal settles the outcome as
-`unknown` with `native_terminal_deadline`. Later bound facts still commit and
-the exact native terminal can resolve the outcome.
+The shared Runtime detector observes bound native events and CPU/IO growth in
+the verified process family. A silent turn stays active while the family grows.
+After 30 minutes with neither native events nor family growth, the outcome is
+`unknown` with `native_progress_stalled` and numeric evidence under the exact
+turn binding. Later bound facts still commit and the exact native terminal can
+resolve the outcome.
 
 ## Native mapping
 

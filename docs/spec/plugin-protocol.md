@@ -1128,14 +1128,16 @@ evidence and resolves that turn once ([turn resolution](api.md#input-turn-and-un
 Every other late fact is refused. Retiring or duplicate
 exit observations cannot settle a newer generation and never authorize replay.
 
-Claude and OpenCode arm a 30-minute inactivity deadline at the committed turn
-start. Native progress bound to that turn resets it, including live deltas that
-the adapter does not journal. When the deadline expires, the adapter commits
-`turn.unknown` with reason `native_terminal_deadline`. The live turn binding and
-pending requests stay in place. Later bound facts still commit, later sends stay
-fenced, and the exact native terminal can resolve the unknown outcome. Debug
-private stands can shorten the interval with `SWARM_QA_NATIVE_INACTIVITY_MS`
-(positive integer milliseconds up to the production interval).
+The shared Runtime stall detector observes native progress bound to the turn,
+including live deltas that the adapter does not journal, and CPU/IO growth in
+the verified turn process family. A long silent build or benchmark remains live
+while its family grows. After 30 minutes with neither native events nor family
+growth, the Store commits `turn.unknown` with reason
+`native_progress_stalled` and numeric evidence under the exact binding. The
+Owner Envelope reports that evidence. The live turn binding and pending requests
+stay in place. Later bound facts still commit, later sends stay fenced, and the
+exact native terminal can resolve the unknown outcome. A family exit while the
+turn is open follows the existing exit/recovery path.
 An event owner closing before the tail barrier or a drain deadline expiring is
 an explicit unknown retirement error, never successful tail settlement. Retirement
 still ends the unusable plugin; the daemon records missing native evidence as gaps

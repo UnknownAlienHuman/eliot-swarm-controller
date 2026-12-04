@@ -147,8 +147,6 @@ child_attempts = 4             # детская порция корню за к�
 child_wall_hours = 2
 
 [limits]
-turn_max_min = 60
-tool_max_min = 20
 daemon_lost_min = 10      # runtime останавливает харнесс, если демон недоступен дольше (в протоколе — секунды)
 claim_ttl_min = 10
 check_ttl_min = 30
@@ -163,7 +161,7 @@ disk_reserve_mb = 256     # минимальный резерв тома; 5% —
 
 Task definition имеет `mode = "direct"` по умолчанию или `mode = "aggregate"`. Aggregate root — `kind = "report"`, начинается в `held(children)` с `plan_ready = false`; bounded manager Attempt планирует на том же goal budget, без отдельного analyst split. Принятый полный child plan применяется атомарно только после остановки и drain менеджера; retained child ids/revisions, новые определения, budget allocations и criteria mapping проходят валидацию вместе. Детали переходов и полей — [automata.md](automata.md) и [task-controller.md](task-controller.md).
 
-Пороги детектора (тишина, нет прогресса, отказы ревью, дедлайны ходов, false_done) в этот файл не входят: их место — [task-controller.md](task-controller.md), до замера они стартовые (гипотеза).
+Пороги качества завершённых ходов и отказы ревью в этот файл не входят: их место — [task-controller.md](task-controller.md). Единое внутреннее 30-минутное окно застоя открытого хода определено в [runtime.md](runtime.md), а не настраивается в workflow.
 
 [checks.*]: обязательная проверка без gate или artifact — ошибка схемы. Поддержанный artifact — `subject.commit`: неизменный commit проверяемого дерева; для no_change это база, без фиктивного Candidate. Команда задаётся полностью; неописанные подстановки вроде `{crate}` отклоняются до запуска. Набор проверок выбирается для задачи и закрепляется в ревизии workflow; пример не требует запускать весь workspace. exclusive — имя ресурса, который проверка занимает одна.
 
@@ -187,7 +185,6 @@ account = "acct-1"
 priority = 1
 fallback = []                  # только явно разрешённые владельцем route id, без циклов
 price = "unknown"              # "unknown" или [вход, выход] в USD за 1M токенов
-turn_max_min = 55              # необязательно; не выше общего и нативного предела
 verified_version = "<проверенная версия>" # заменяется фактической версией после квалификации; обновление харнесса переквалифицируется само (hooks.md)
 
 [probe]

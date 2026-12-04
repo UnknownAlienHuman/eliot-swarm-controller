@@ -295,7 +295,7 @@ impl MusePlugin {
             request.text,
             eliot_core::display_path(&cli.to_string_lossy())
         );
-        events.set_task_turn_budget(request.budget_ms)?;
+        events.start_task_turn_clock()?;
         self.task.as_mut().expect("Task was checked").initial = Some(InitialTurn {
             operation_id: request.scope.op_id.clone(),
             digest,

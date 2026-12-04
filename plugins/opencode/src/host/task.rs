@@ -21,11 +21,20 @@ pub(crate) struct TaskSource {
     retained: watch::Sender<u64>,
     published: watch::Receiver<bool>,
     secrets: SecretPolicy,
+    peer: PeerClient,
+    credential: String,
+    progress: std::sync::Arc<eliot_plugin::runtime_progress::RuntimeProgressPulse>,
     activity: watch::Sender<TaskActivity>,
     interrupt_guard: std::sync::Arc<tokio::sync::Mutex<()>>,
 }
 
 impl TaskSource {
+    pub(crate) fn pulse_progress(&self, turn_id: &str) {
+        let scope = serde_json::to_value(&self.scope).ok();
+        self.progress
+            .pulse(Some(self.peer.clone()), turn_id, &self.credential, scope);
+    }
+
     pub(crate) async fn retain(
         &self,
         kind: &str,
@@ -47,7 +56,6 @@ impl TaskSource {
                 "OpenCode Task source contains a secret binding",
             ));
         }
-        let tool = data["item_id"].as_str().map(str::to_owned);
         let batch = TaskSourceBatch {
             scope: self.scope.clone(),
             batch_id: eliot_core::task_revision_digest(
@@ -62,22 +70,8 @@ impl TaskSource {
             }],
         };
         self.sink.retain_task(batch, &self.journal).await?;
-        match (kind, tool) {
-            ("tool.started", Some(id)) => {
-                let now = ActiveInstant::now()?;
-                self.activity.send_modify(|activity| {
-                    activity.tools.insert(id, now);
-                });
-            }
-            ("tool.completed", Some(id)) => {
-                self.activity.send_modify(|activity| {
-                    activity.tools.remove(&id);
-                });
-            }
-            ("turn.completed", _) => {
-                self.activity.send_replace(TaskActivity::default());
-            }
-            _ => {}
+        if kind == "turn.completed" {
+            self.activity.send_replace(TaskActivity::default());
         }
         self.retained
             .send_modify(|retained| *retained = retained.wrapping_add(1));
@@ -215,29 +209,14 @@ impl ActiveInstant {
 #[derive(Clone, Default)]
 struct TaskActivity {
     turn: Option<(ActiveInstant, u64)>,
-    tools: std::collections::BTreeMap<String, ActiveInstant>,
 }
 
 impl TaskActivity {
-    fn work_deadline(
-        &self,
-        limits: RuntimeDeadlines,
-    ) -> Result<Option<(u64, &'static str, Option<&str>)>> {
+    fn budget_left(&self) -> Result<Option<u64>> {
         let Some((started, budget)) = self.turn else {
             return Ok(None);
         };
-        let mut deadline = if budget < limits.turn_ms {
-            (started.time_left(budget)?, "wall", None)
-        } else {
-            (started.time_left(limits.turn_ms)?, "turn", None)
-        };
-        for (id, started) in &self.tools {
-            let left = started.time_left(limits.tool_ms)?;
-            if left < deadline.0 {
-                deadline = (left, "tool", Some(id.as_str()));
-            }
-        }
-        Ok(Some(deadline))
+        Ok(Some(started.time_left(budget)?))
     }
 }
 
@@ -245,7 +224,7 @@ fn worker_exit(result: std::result::Result<Result<()>, tokio::task::JoinError>) 
     result.map_err(|_| Error::new(ErrorCode::Unknown, "OpenCode Task Runtime worker closed"))?
 }
 
-async fn watch_deadlines(
+async fn watch_runtime(
     source: TaskSource,
     limits: RuntimeDeadlines,
     events: EventHandle,
@@ -255,6 +234,7 @@ async fn watch_deadlines(
 ) -> Result<()> {
     let mut activity = source.activity.subscribe();
     let mut offline = None;
+    let mut budget_interrupt_sent = false;
     loop {
         if daemon
             .borrow_and_update()
@@ -266,23 +246,33 @@ async fn watch_deadlines(
             offline = Some(ActiveInstant::now()?);
         }
         let snapshot = activity.borrow_and_update().clone();
-        let work = snapshot.work_deadline(limits)?;
+        if snapshot.turn.is_none() {
+            budget_interrupt_sent = false;
+        }
+        let budget = if budget_interrupt_sent {
+            None
+        } else {
+            snapshot.budget_left()?
+        };
         let loss = offline
             .map(|since| since.time_left(limits.daemon_loss_ms))
             .transpose()?;
-        if let Some((_, reason, tool)) = work
-            .filter(|(left, _, _)| *left == 0)
-            .or_else(|| (loss == Some(0)).then_some((0, "daemon_loss", None)))
-        {
+        let reason = if loss == Some(0) {
+            Some("daemon_loss")
+        } else if budget == Some(0) {
+            Some("task_budget_wall_exhausted")
+        } else {
+            None
+        };
+        if let Some(reason) = reason {
             let _guard = source.interrupt_guard.lock().await;
             let status = events.current_status().await?;
             let turn = status.active_turn_id.as_deref();
             let notice = eliot_core::task_revision_digest(
                 format!(
-                    "opencode-deadline\0{}\0{}\0{reason}\0{}",
+                    "opencode-runtime\0{}\0{}\0{reason}",
                     source.scope.op_id,
-                    turn.unwrap_or_default(),
-                    tool.unwrap_or_default()
+                    turn.unwrap_or_default()
                 )
                 .as_bytes(),
             );
@@ -291,15 +281,13 @@ async fn watch_deadlines(
                     "turn.notice",
                     notice.clone(),
                     json!({
-                        "code":"runtime_deadline", "deadline":reason, "turn_id":turn, "item_id":tool
+                        "code":reason, "turn_id":turn
                     }),
                 )
                 .await?;
             if let Some(turn) = turn
                 && events.check_turn(turn).await?
             {
-                // This evidence uses the common deadline journal receipt, with
-                // the native session in the thread identity slot.
                 source
                     .journal
                     .begin(
@@ -311,11 +299,11 @@ async fn watch_deadlines(
                     .await?;
                 let until = Instant::now() + RPC_TIMEOUT;
                 let _ = http.interrupt(&session_id, until).await;
-                events.await_terminal(turn, until).await?;
-            } else if reason != "daemon_loss" && status.last_turn.is_none() {
+                events.await_terminal_until(turn, until).await?;
+            } else if reason == "task_budget_wall_exhausted" && status.last_turn.is_none() {
                 return Err(Error::new(
                     ErrorCode::Unknown,
-                    "OpenCode Task deadline elapsed before its native turn was bound",
+                    "OpenCode Task budget wall exhausted before its native turn was bound",
                 ));
             }
             if reason == "daemon_loss" {
@@ -324,9 +312,9 @@ async fn watch_deadlines(
                     "OpenCode Task daemon-loss deadline elapsed",
                 ));
             }
+            budget_interrupt_sent = true;
         }
-        let next = work
-            .map(|(left, _, _)| left)
+        let next = budget
             .into_iter()
             .chain(loss)
             .min()
@@ -605,7 +593,7 @@ impl TaskSession {
                     .http()
                     .interrupt(&self.native.native_ref, until)
                     .await;
-                self.events.await_terminal(&turn_id, until).await?;
+                self.events.await_terminal_until(&turn_id, until).await?;
             }
             if !self.is_idle().await? {
                 return Err(Error::new(
@@ -961,6 +949,11 @@ impl OpenCodePlugin {
             retained,
             published: published_rx,
             secrets: SecretPolicy::new(&secrets),
+            peer: peer.clone().following(daemon.clone()),
+            credential: initialized.credential.clone(),
+            progress: std::sync::Arc::new(
+                eliot_plugin::runtime_progress::RuntimeProgressPulse::default(),
+            ),
             activity,
             interrupt_guard: std::sync::Arc::new(tokio::sync::Mutex::new(())),
         };
@@ -985,7 +978,7 @@ impl OpenCodePlugin {
                 task_source: Some(source.clone()),
             },
         );
-        let watchdog = tokio::spawn(watch_deadlines(
+        let watchdog = tokio::spawn(watch_runtime(
             source.clone(),
             params.deadlines,
             events.clone(),
