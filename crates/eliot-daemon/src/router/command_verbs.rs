@@ -225,15 +225,22 @@ impl Router {
         verb: &str,
         settled: Option<Result<UserEventDispatch>>,
     ) {
-        // The effect committed with the dispatch; settle its already-known
-        // outcome without touching the writer again. A missing outcome
-        // settles Unknown and resolves by same-id readback.
-        let committed = settled.unwrap_or_else(|| {
-            Err(Error::new(
-                ErrorCode::Unknown,
-                "user-event effect outcome missing",
-            ))
-        });
+        // A grouped dispatch threads its already-known outcome through;
+        // the fast path commits the effect here, exactly like before.
+        let committed = match settled {
+            Some(outcome) => outcome,
+            None => {
+                let mut store = self.inner.store.lock().await;
+                let result =
+                    store.commit_user_event(id, |data| self.redact_native_value(data), now_ms());
+                if let Ok(UserEventDispatch::Applied(events)) = &result
+                    && !events.is_empty()
+                {
+                    self.publish_locked(events);
+                }
+                result
+            }
+        };
         match committed {
             Ok(UserEventDispatch::Applied(_)) => {}
             Ok(UserEventDispatch::Rejected(error)) => {

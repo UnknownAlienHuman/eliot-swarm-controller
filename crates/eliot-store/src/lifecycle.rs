@@ -559,6 +559,39 @@ impl Store {
     /// Decode the dispatched local event from its durable command and commit
     /// the event and Applied settlement together. The redactor runs before
     /// binding an attention report or persisting any payload.
+    /// Commit one user-event effect and its Applied settlement together.
+    /// Single-shot path for uncontended dispatch; grouped dispatch shares
+    /// the same prepare/apply steps.
+    pub fn commit_user_event(
+        &mut self,
+        command_id: &str,
+        redact: impl FnOnce(&mut Value),
+        now: i64,
+    ) -> Result<UserEventDispatch> {
+        self.ensure_writer_healthy()?;
+        let result = (|| {
+            let tx = self
+                .connection
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(sql_error!())?;
+            match prepare_user_event_tx(&tx, command_id)? {
+                PreparedUserEvent::Rejected(error) => Ok(UserEventDispatch::Rejected(error)),
+                PreparedUserEvent::Failed(error) => Err(error),
+                PreparedUserEvent::Replay => {
+                    commit_transaction(tx, &self.write_faulted)?;
+                    Ok(UserEventDispatch::Applied(Vec::new()))
+                }
+                PreparedUserEvent::Ready(ready) => {
+                    let outcome = apply_user_event_tx(&tx, command_id, *ready, redact, now)?;
+                    commit_transaction(tx, &self.write_faulted)?;
+                    Ok(outcome)
+                }
+            }
+        })();
+        self.fault_on_persistence_error(&result);
+        result
+    }
+
     /// Commit a rule coordination effect and its Applied settlement together.
     pub fn commit_rule_coordination(
         &mut self,
