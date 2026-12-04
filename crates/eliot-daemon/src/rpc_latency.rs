@@ -61,6 +61,20 @@ pub(crate) fn observes_admission() -> bool {
         .unwrap_or(false)
 }
 
+pub(crate) fn store_wait() -> Duration {
+    STORE_TIMING
+        .try_with(|timing| timing.get().wait)
+        .unwrap_or_default()
+}
+
+pub(crate) fn set_store_wait(wait: Duration) {
+    let _ = STORE_TIMING.try_with(|timing| {
+        let mut sample = timing.get();
+        sample.wait = wait;
+        timing.set(sample);
+    });
+}
+
 pub(crate) fn measure_admission<T>(work: impl FnOnce() -> T) -> T {
     if !observes_admission() {
         return work();
