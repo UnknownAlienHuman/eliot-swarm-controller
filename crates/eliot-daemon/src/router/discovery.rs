@@ -194,7 +194,12 @@ impl Router {
             return Err(unavailable_method(&request.method, principal));
         };
         let full = request.full.unwrap_or(false);
-        let identity = self.identity(principal).await?;
+        // The registry has already authorized this method. Remote help has no
+        // local Agent identity or coordination scopes to fill into its metadata.
+        let identity = match principal {
+            Principal::RemoteAccess(_) => None,
+            _ => Some(self.identity(principal).await?),
+        };
         let aliases: &[&str] = match method.name {
             "api.identity" => &["swarm identity"],
             "project.transfer" => &["swarm project transfer"],
@@ -257,7 +262,9 @@ impl Router {
         let mut example = (method.example)();
         // Examples use the caller's actual Agent where a concrete self target
         // is useful. IDs for retained resources must be replaced by a real id.
-        if let Some(id) = identity.agent_id.as_deref()
+        if let Some(id) = identity
+            .as_ref()
+            .and_then(|identity| identity.agent_id.as_deref())
             && method.name == "mail.send"
         {
             example["to"] = json!([id]);
@@ -273,11 +280,12 @@ impl Router {
         {
             example["agent"] = json!("a1");
         }
-        let scopes = if full {
-            method_scopes(method.name, principal, &identity)
-        } else {
-            Vec::new()
-        };
+        let scopes = identity
+            .as_ref()
+            .filter(|_| full)
+            .map_or_else(Vec::new, |identity| {
+                method_scopes(method.name, principal, identity)
+            });
         // Compact by default: compact field descriptors (requiredness,
         // types, enums, nested shapes and documented constraints) stand in
         // for the full JSON Schemas (fields, one example, limits).
@@ -301,7 +309,11 @@ impl Router {
             request_schema,
             response_schema,
             example: json!({"method":method.name,"params":example}),
-            mutation_id: if full || method.name.starts_with("inference.") {
+            mutation_id: if matches!(principal, Principal::RemoteAccess(_))
+                && is_mutation_id_method(method.name)
+            {
+                "Supply and retain a fresh ULID in id before sending. To recover a lost reply, resend the identical payload with that same id.".to_owned()
+            } else if full || method.name.starts_with("inference.") {
                 mutation_id_help(method).to_owned()
             } else if is_mutation_id_method(method.name) {
                 "Direct callers supply a fresh ULID in id. MCP can mint one. Reuse the same id for exact retries.".to_owned()
