@@ -37,8 +37,6 @@ pub mod height {
     pub const HEADER: f64 = 52.0;
     /// A page's title row.
     pub const TITLE_ROW: f64 = 40.0;
-    /// A status pill or file chip.
-    pub const BADGE: f64 = 24.0;
     /// A labelled form row.
     pub const FORM_ROW: f64 = 40.0;
     /// A two-line list row.
@@ -227,8 +225,6 @@ pub mod layout {
     pub const DIALOG_PICKER_WIDTH: f64 = 136.0;
     /// A status dot in a row.
     pub const DOT: f64 = DOT_WAIT;
-    /// The dot of a status pill.
-    pub const BADGE_DOT: f64 = 6.0;
     /// Dividers and the app's own strokes (§4.4 `content.stroke`).
     pub const HAIRLINE: f64 = 1.0;
     /// The decision panel's outline.
@@ -285,9 +281,6 @@ pub mod page {
     pub const KEY_COLUMN: f64 = 120.0;
     /// A page's search field (Agents).
     pub const SEARCH: f64 = 240.0;
-    /// The rule editor's word column and its Repeat count.
-    pub const SENTENCE_WORD: f64 = 72.0;
-    pub const REPEAT_FIELD: f64 = 96.0;
     /// The Agents tree's star shares of a row's width: the task (its
     /// title is the text that matters) and each of Model and Activity.
     pub const FLEET_TASK_SHARE: f64 = 3.0;

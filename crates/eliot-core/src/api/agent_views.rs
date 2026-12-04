@@ -2,9 +2,7 @@
 //! Store authorization and the exact workspace target remain Router decisions.
 
 use super::instructions::InstructionDeliveryView;
-use super::{
-    GitView, HeavySummaryView, ObservationView, ScriptInterpreter, StatsCoverage, WorkSummaryView,
-};
+use super::{GitView, HeavySummaryView, ObservationView, StatsCoverage, WorkSummaryView};
 use crate::ErrorCode;
 use crate::{
     Agent, AgentEdit, AgentState, Command, CommandState, Error, NativeChildActivity,
@@ -1797,8 +1795,6 @@ pub struct ProjectRegistrationView {
     pub repo_common_dir: String,
     pub profiles: Vec<String>,
     pub actions: Vec<String>,
-    pub interpreters: BTreeMap<String, ScriptInterpreter>,
-    pub run_env: Vec<String>,
     #[serde(default)]
     pub git: Option<ProjectGitView>,
     pub revision: i64,
@@ -1958,7 +1954,6 @@ impl ProjectRegistrationView {
         self.policy_usage.validate()?;
         validate_project_allowset(&self.profiles, "profiles")?;
         validate_project_allowset(&self.actions, "actions")?;
-        validate_project_run_env(&self.run_env)?;
         if let Some(git) = &self.git {
             git.validate()?;
         }
@@ -1986,20 +1981,6 @@ impl ProjectRegistrationView {
             {
                 return Err(invalid_response());
             }
-        }
-        for (reference, interpreter) in &self.interpreters {
-            if reference.is_empty()
-                || reference.len() > 128
-                || !reference
-                    .chars()
-                    .all(|character| character.is_ascii_alphanumeric() || "-_".contains(character))
-            {
-                return Err(Error::new(
-                    ErrorCode::Invalid,
-                    "project interpreter reference is invalid",
-                ));
-            }
-            interpreter.validate()?;
         }
         Ok(())
     }
@@ -2260,12 +2241,6 @@ pub enum StatusBlocker {
     /// before the bound) never trips this fallback.
     CommandUnsettledMore {
         count: usize,
-    },
-    /// A live script Run worker with no unsettled command row of its own
-    /// (the row already settled while the worker finishes). Drain waits for
-    /// the worker instead of exiting early.
-    ScriptRunActive {
-        run_id: String,
     },
     StoreWriteFaulted,
     CommandUnknown {
@@ -3025,29 +3000,6 @@ fn validate_project_allowset(values: &[String], field: &str) -> Result<()> {
         return Err(Error::new(
             ErrorCode::Invalid,
             format!("project {field} must contain unique nonempty values"),
-        ));
-    }
-    Ok(())
-}
-
-fn validate_project_run_env(values: &[String]) -> Result<()> {
-    let mut unique = BTreeSet::new();
-    if values.iter().any(|value| {
-        let mut characters = value.chars();
-        let valid = characters
-            .next()
-            .is_some_and(|character| character.is_ascii_alphabetic() || character == '_')
-            && characters.all(|character| character.is_ascii_alphanumeric() || character == '_');
-        let key = if cfg!(windows) {
-            value.to_ascii_uppercase()
-        } else {
-            value.clone()
-        };
-        !valid || !unique.insert(key)
-    }) {
-        return Err(Error::new(
-            ErrorCode::Invalid,
-            "project run_env must contain unique environment names",
         ));
     }
     Ok(())

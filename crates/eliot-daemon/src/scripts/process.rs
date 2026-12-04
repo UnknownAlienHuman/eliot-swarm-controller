@@ -10,7 +10,7 @@ use crate::{
 #[cfg(windows)]
 use eliot_core::ErrorCode;
 use eliot_core::{Error, SecretPolicy, StderrSnapshot, limits::MAX_FRAME_BYTES};
-use eliot_plugin::{StderrCapture, spawn_stderr, spawn_stderr_prefix};
+use eliot_plugin::{StderrCapture, spawn_stderr};
 use std::{
     ffi::{OsStr, OsString},
     io,
@@ -342,7 +342,7 @@ struct InterruptedProcess<'a> {
 /// exit, all required pipe drainage and owned-custody quiescence are known.
 #[expect(
     clippy::disallowed_types,
-    reason = "This runner accepts the script command and settles its owned process family."
+    reason = "This runner settles the command's owned process family."
 )]
 pub(crate) async fn run_owned_process(
     command: Command,
@@ -351,36 +351,7 @@ pub(crate) async fn run_owned_process(
     policy: Arc<SecretPolicy>,
     cancellation: watch::Receiver<bool>,
 ) -> ProcessOutcome {
-    run_owned_process_with_stderr(
-        command,
-        stdin,
-        timeout,
-        policy,
-        cancellation,
-        StderrExcerpt::Tail,
-    )
-    .await
-}
-
-#[derive(Clone, Copy)]
-pub(crate) enum StderrExcerpt {
-    Tail,
-    Prefix,
-}
-
-#[expect(
-    clippy::disallowed_types,
-    reason = "This runner captures the selected stderr view for an owned script process."
-)]
-pub(crate) async fn run_owned_process_with_stderr(
-    command: Command,
-    stdin: Vec<u8>,
-    timeout: Duration,
-    policy: Arc<SecretPolicy>,
-    cancellation: watch::Receiver<bool>,
-    stderr: StderrExcerpt,
-) -> ProcessOutcome {
-    run_supervised_process(command, stdin, timeout, policy, cancellation, stderr, None).await
+    run_supervised_process(command, stdin, timeout, policy, cancellation, None).await
 }
 
 #[expect(
@@ -416,7 +387,6 @@ pub(crate) async fn run_integration_process_with_input(
         timeout,
         policy,
         cancellation,
-        StderrExcerpt::Tail,
         Some(ProcessLease::Integration(lease)),
     )
     .await
@@ -434,16 +404,7 @@ pub(crate) async fn run_check_process(
     cancellation: watch::Receiver<bool>,
     lease: Option<ProcessLease>,
 ) -> ProcessOutcome {
-    run_supervised_process(
-        command,
-        stdin,
-        timeout,
-        policy,
-        cancellation,
-        StderrExcerpt::Tail,
-        lease,
-    )
-    .await
+    run_supervised_process(command, stdin, timeout, policy, cancellation, lease).await
 }
 
 #[expect(
@@ -456,7 +417,6 @@ async fn run_supervised_process(
     timeout: Duration,
     policy: Arc<SecretPolicy>,
     cancellation: watch::Receiver<bool>,
-    stderr: StderrExcerpt,
     lease: Option<ProcessLease>,
 ) -> ProcessOutcome {
     if stdin.len() > MAX_FRAME_BYTES {
@@ -486,7 +446,6 @@ async fn run_supervised_process(
         timeout,
         policy,
         cancellation,
-        stderr,
         lease.clone(),
     ))
     .await
@@ -551,7 +510,6 @@ async fn run_owned_process_inner(
     timeout: Duration,
     policy: Arc<SecretPolicy>,
     mut cancellation: watch::Receiver<bool>,
-    stderr: StderrExcerpt,
     lease: Option<ProcessLease>,
 ) -> ProcessOutcome {
     let Some(deadline) = Instant::now().checked_add(timeout) else {
@@ -629,10 +587,7 @@ async fn run_owned_process_inner(
                     check_stderr: None,
                 })
             }),
-            Some(match stderr {
-                StderrExcerpt::Tail => spawn_stderr(stderr_pipe, policy),
-                StderrExcerpt::Prefix => spawn_stderr_prefix(stderr_pipe, policy),
-            }),
+            Some(spawn_stderr(stderr_pipe, policy)),
         ),
     };
     let mut io = ProcessIo {

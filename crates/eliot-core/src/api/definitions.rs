@@ -355,7 +355,17 @@ pub struct TriggerDefinition {
     pub cron: Option<TriggerCron>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub on_event: Option<TriggerOnEvent>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder: Option<TriggerFolderSource>,
     pub action: TriggerAction,
+}
+
+#[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TriggerFolderSource {
+    pub key: String,
+    pub path: String,
+    pub max_busy: u64,
 }
 
 fn trigger_enabled() -> bool {
@@ -436,6 +446,16 @@ pub struct TriggersEditRequest {
 pub struct TriggersEditResponse {
     pub triggers_rev: i64,
     pub definition: TriggersDefinition,
+}
+
+#[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TriggerFolderIntakeRequest {
+    pub id: String,
+    pub trigger_id: String,
+    pub expected_rev: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub include: Option<String>,
 }
 
 #[derive(schemars::JsonSchema, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1474,6 +1494,7 @@ impl TriggersDefinition {
             return Err(Error::new(ErrorCode::Invalid, "too many triggers"));
         }
         let mut ids = BTreeSet::new();
+        let mut folder_keys = BTreeSet::new();
         for trigger in &self.triggers {
             require_id(&trigger.id, "trigger id")?;
             if !ids.insert(&trigger.id) {
@@ -1490,6 +1511,36 @@ impl TriggersDefinition {
                     ErrorCode::Invalid,
                     "trigger requires exactly one of cron or on_event",
                 ));
+            }
+            if let Some(folder) = &trigger.folder {
+                if !folder_keys.insert(&folder.key)
+                    || folder.key.is_empty()
+                    || folder.key.len() > 128
+                    || !folder
+                        .key
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+                    || !(1..=1_000).contains(&folder.max_busy)
+                    || folder.path.len() > 4096
+                    || folder.path.chars().any(char::is_control)
+                    || !std::path::Path::new(&folder.path).is_absolute()
+                {
+                    return Err(Error::new(
+                        ErrorCode::Invalid,
+                        "invalid folder trigger source",
+                    ));
+                }
+                if trigger.cron.is_none()
+                    || !matches!(&trigger.action, TriggerAction::Task { definition }
+                        if definition.kind == super::TaskKind::Change
+                            && definition.mode == super::TaskMode::Direct
+                            && !definition.checks.is_empty())
+                {
+                    return Err(Error::new(
+                        ErrorCode::Invalid,
+                        "folder source requires a cron trigger with a direct change Task and checks",
+                    ));
+                }
             }
             if let Some(cron) = &trigger.cron
                 && (cron.expression.trim().is_empty()
@@ -1749,6 +1800,59 @@ impl super::discovery::Checked for TriggersEditRequest {
     type Reply = TriggersEditResponse;
     const METHOD: &'static str =
         super::discovery::METHODS[super::discovery::MethodHandler::TriggersEdit as usize].name;
+    fn check(&self) -> Result<()> {
+        self.validate()
+    }
+    fn check_reply(&self, reply: &Self::Reply) -> Result<()> {
+        self.validate_response(reply)
+    }
+}
+
+impl TriggerFolderIntakeRequest {
+    pub fn validate(&self) -> Result<()> {
+        super::agent_lifecycle::validate_ulid(&self.id)?;
+        require_id(&self.trigger_id, "trigger id")?;
+        if self.expected_rev < 1 {
+            return Err(Error::invalid_field(
+                "expected_rev",
+                "positive trigger revision",
+            ));
+        }
+        if self.include.as_ref().is_some_and(|brief| {
+            brief.is_empty()
+                || brief.len() > 255
+                || brief.contains(['/', '\\'])
+                || brief.chars().any(char::is_control)
+        }) {
+            return Err(Error::invalid_field("include", "a single brief filename"));
+        }
+        Ok(())
+    }
+
+    pub fn validate_response(&self, reply: &super::TaskMutationResponse) -> Result<()> {
+        super::agent_lifecycle::validate_ulid(&reply.task_id)?;
+        if reply.id != reply.task_id
+            || reply.budget_root_id != reply.task_id
+            || reply.rev != 1
+            || reply.status != super::TaskStatus::Ready
+            || reply.held_reason.is_some()
+            || reply.plan_ready
+            || reply.edit_disposition.is_some()
+        {
+            return Err(Error::new(
+                ErrorCode::SourceIntegrity,
+                "invalid folder Task receipt",
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl super::discovery::Checked for TriggerFolderIntakeRequest {
+    type Reply = super::TaskMutationResponse;
+    const METHOD: &'static str = super::discovery::METHODS
+        [super::discovery::MethodHandler::TriggerFolderIntake as usize]
+        .name;
     fn check(&self) -> Result<()> {
         self.validate()
     }

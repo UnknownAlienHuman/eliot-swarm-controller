@@ -3,9 +3,10 @@ use std::{fs::File, io::Read, path::Path};
 
 use eliot_core::api::{
     RouteQualification, RouteQualifyRequest, RoutesDefinition, RoutesEditRequest, RoutesGetRequest,
-    RoutesGetResponse, RoutesQualificationRequest, RoutesQualificationResponse, TriggersDefinition,
-    TriggersEditRequest, TriggersEditResponse, TriggersGetRequest, TriggersGetResponse,
-    WorkflowDefinition, WorkflowEditRequest, WorkflowGetRequest, WorkflowGetResponse,
+    RoutesGetResponse, RoutesQualificationRequest, RoutesQualificationResponse,
+    TaskMutationResponse, TriggerFolderIntakeRequest, TriggersDefinition, TriggersEditRequest,
+    TriggersEditResponse, TriggersGetRequest, TriggersGetResponse, WorkflowDefinition,
+    WorkflowEditRequest, WorkflowGetRequest, WorkflowGetResponse,
 };
 use eliot_core::{Error, ErrorCode};
 
@@ -227,6 +228,34 @@ pub(crate) async fn run_triggers(
             print_value(
                 &serde_json::to_value(response)
                     .map_err(|_| Failure::new(4, "invalid triggers edit response"))?,
+                json_output,
+            );
+        }
+        TriggersCommand::FolderIntake {
+            trigger,
+            expected_rev,
+            include,
+        } => {
+            let request = TriggerFolderIntakeRequest {
+                id: mutation_id(id)?,
+                trigger_id: trigger,
+                expected_rev,
+                include,
+            };
+            request.validate().map_err(Failure::for_mutation)?;
+            let response: TaskMutationResponse = crate::cli::support::call_typed(
+                data_dir.as_ref(),
+                "triggers.folder_intake",
+                &request,
+            )
+            .await
+            .map_err(Failure::for_mutation)?;
+            request
+                .validate_response(&response)
+                .map_err(Failure::invalid_response)?;
+            print_value(
+                &serde_json::to_value(response)
+                    .map_err(|_| Failure::new(4, "invalid folder intake response"))?,
                 json_output,
             );
         }

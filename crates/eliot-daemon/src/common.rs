@@ -29,3 +29,26 @@ pub(crate) fn valid_environment_name(name: &str) -> bool {
     matches!(chars.next(), Some('_' | 'A'..='Z' | 'a'..='z'))
         && chars.all(|character| character == '_' || character.is_ascii_alphanumeric())
 }
+
+pub(crate) fn random_256_bit_token() -> String {
+    let mut bytes = [0_u8; 32];
+    for chunk in bytes.chunks_mut(10) {
+        // Ulid::generate uses rand's thread CSPRNG; its low 80 bits are random, independent
+        // of the timestamp field. Four fields provide 320 random bits; retain exactly 256.
+        let random = ulid::Ulid::generate().random().to_be_bytes();
+        let random_bytes = &random[6..];
+        let take = chunk.len();
+        chunk.copy_from_slice(&random_bytes[..take]);
+    }
+    lower_hex(&bytes)
+}
+
+fn lower_hex(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut output = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        output.push(HEX[(byte >> 4) as usize] as char);
+        output.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    output
+}

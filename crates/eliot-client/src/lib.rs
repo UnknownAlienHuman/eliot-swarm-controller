@@ -31,8 +31,9 @@ pub use rpc::{
     CallTimings, MAX_RPC_FRAME_BYTES, cached_harness_ui, client_call, client_call_measured,
     client_call_typed, client_call_with_agent_mcp_tool, client_call_with_explicit_agent_mcp_tool,
     client_call_with_owner_credential, client_call_with_remote_context,
-    client_call_with_remote_mcp_tool, harness_ui, is_read_only, require_agent_identity,
-    verify_explicit_agent_identity, wait_command, wait_terminal,
+    client_call_with_remote_mcp_tool, edit_triggers, folder_intake, get_triggers, harness_ui,
+    is_read_only, require_agent_identity, verify_explicit_agent_identity, wait_command,
+    wait_terminal,
 };
 
 fn io_error(action: &str, error: std::io::Error) -> eliot_core::Error {

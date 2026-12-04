@@ -5,16 +5,13 @@
 //! blocks. Shared admission, read and progress helpers stay in the parent
 //! module; per-verb executors live in `command_verbs`. Native I/O still runs
 //! outside the Store lock exactly as before.
-use super::{
-    MODE_FORCE, Router, RouterInner, RunWorkerHandle, validate_project_rule_launch_command,
-    validate_project_rule_resume_command, validate_retained_resume_agent,
-};
+use super::{MODE_FORCE, Router, validate_retained_resume_agent};
 use crate::common::now_ms;
 use crate::router::plugin_host::PendingCommand;
 use eliot_core::ErrorCode;
 use eliot_core::{
     Agent, AgentState, Command, CommandState, CompactionFailure, Error, Event, FailureOrigin,
-    FrozenScriptRun, InjectPoint, Result, SecretPolicy, WorkspacePhase,
+    InjectPoint, Result, SecretPolicy, WorkspacePhase,
     api::{
         FrozenGitFetch, HarnessCapabilities, ProjectRegistrationView, RouteQualificationBinding,
         configure_uses_native_session,
@@ -26,8 +23,8 @@ use eliot_plugin::{MAX_EVENT_BYTES, sync::LockExt};
 use futures_util::future::BoxFuture;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::sync::{Arc, Weak, atomic::Ordering};
-use tokio::sync::{broadcast, oneshot, watch};
+use std::sync::atomic::Ordering;
+use tokio::sync::broadcast;
 
 mod task_execution;
 
@@ -61,43 +58,6 @@ struct ObserverCommandResult {
     reason: Option<String>,
 }
 
-pub(super) struct RunWorkerCompletion {
-    pub(super) router: Weak<RouterInner>,
-    pub(super) run_id: String,
-    pub(super) completed: watch::Sender<bool>,
-    pub(super) finished: bool,
-}
-
-impl RunWorkerCompletion {
-    pub(super) fn finish(&mut self) {
-        if self.finished {
-            return;
-        }
-        self.completed.send_replace(true);
-        if let Some(router) = self.router.upgrade() {
-            router.run_workers.lock_recover().remove(&self.run_id);
-        }
-        self.finished = true;
-    }
-}
-
-impl Drop for RunWorkerCompletion {
-    fn drop(&mut self) {
-        if !self.finished {
-            self.completed.send_replace(true);
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum RunWorkerStart {
-    Started,
-    AlreadyActive,
-    ForceRequested,
-}
-
-/// A command that passed every pre-dispatch gate with the inputs its
-/// dispatch and execution need.
 struct PreparedCommand {
     command: Command,
     git_fetch_registration: Option<ProjectRegistrationView>,
@@ -147,10 +107,7 @@ impl Router {
         }
         let mut receiver = self.inner.bus.subscribe();
         let prepare_started = std::time::Instant::now();
-        let Some(prepared) = self
-            .prepare_command_dispatch(&id, linked_id.is_some())
-            .await
-        else {
+        let Some(prepared) = self.prepare_command_dispatch(&id).await else {
             return;
         };
         crate::logging::record_debug(
@@ -185,15 +142,11 @@ impl Router {
         .await;
     }
 
-    /// Run every pre-dispatch gate in order: load, script gates, Git fetch
-    /// registration, project authority, workspace preparation, then launch
+    /// Run every pre-dispatch gate in order: load, Git registration,
+    /// workspace preparation, then launch
     /// and resume start inputs. Each gate settles its own rejection; `None`
     /// means the caller must return without dispatching.
-    async fn prepare_command_dispatch(
-        &self,
-        id: &str,
-        has_linked: bool,
-    ) -> Option<PreparedCommand> {
+    async fn prepare_command_dispatch(&self, id: &str) -> Option<PreparedCommand> {
         let command = match self.load_command_for_dispatch(id).await {
             Ok(Some(command))
                 if matches!(command.state, CommandState::Accepted | CommandState::Queued) =>
@@ -218,16 +171,7 @@ impl Router {
                 return None;
             }
         }
-        if !self.check_script_dispatch_gate(id, &command).await {
-            return None;
-        }
         let git_fetch_registration = self.load_git_fetch_registration(id, &command).await.ok()?;
-        if !self
-            .check_project_dispatch(id, &command, &git_fetch_registration, has_linked)
-            .await
-        {
-            return None;
-        }
         let assignment = self.inner.store.lock().await.check_assignment_dispatch(id);
         if let Err(error) = assignment {
             self.reject_undispatched_error(id, &error).await;
@@ -240,10 +184,6 @@ impl Router {
             return None;
         }
         let inputs = self.load_dispatch_binding(id, &command).await?;
-        if let Err(error) = self.check_rule_worktree_guard(&command).await {
-            self.reject_undispatched_error(id, &error).await;
-            return None;
-        }
         Some(PreparedCommand {
             command,
             git_fetch_registration,
@@ -284,56 +224,6 @@ impl Router {
         self.signal_progress();
     }
 
-    /// Reject `run` commands outside owner/project authority and re-verify
-    /// the frozen owner Run before dispatch. Returns false after settling.
-    async fn check_script_dispatch_gate(&self, id: &str, command: &Command) -> bool {
-        if command.verb == "run"
-            && command.principal != "owner"
-            && !command.principal.starts_with("project:")
-        {
-            self.reject_undispatched_error(
-                id,
-                &Error::new(
-                    ErrorCode::Unsupported,
-                    "run commands need owner or project authority",
-                )
-                .with_where("router.dispatch.script_gate")
-                .with_origin(
-                    FailureOrigin::Swarm,
-                    "script dispatch gate: principal is neither owner nor project",
-                ),
-            )
-            .await;
-            return false;
-        }
-        if command.verb == "run" && command.principal == "owner" {
-            let frozen: FrozenScriptRun = match serde_json::from_value(command.args.clone()) {
-                Ok(frozen) => frozen,
-                Err(_) => {
-                    self.reject_undispatched_error(
-                        id,
-                        &Error::new(
-                            ErrorCode::Invalid,
-                            "run args are not a valid frozen script run",
-                        )
-                        .with_where("router.dispatch.script_gate")
-                        .with_origin(
-                            FailureOrigin::Swarm,
-                            "script dispatch gate: frozen run args failed validation",
-                        ),
-                    )
-                    .await;
-                    return false;
-                }
-            };
-            if let Err(error) = self.verify_global_run(&frozen).await {
-                self.reject_undispatched_error(id, &error).await;
-                return false;
-            }
-        }
-        true
-    }
-
     /// Validate the frozen `git.fetch` args and load its project
     /// registration. `Err` means the rejection was settled already.
     async fn load_git_fetch_registration(
@@ -361,11 +251,6 @@ impl Router {
             };
             let principal_matches = match (command.principal.as_str(), frozen.caller.as_ref()) {
                 ("owner", None) => true,
-                (principal, None)
-                    if principal.strip_prefix("project:") == Some(frozen.repository.as_str()) =>
-                {
-                    true
-                }
                 (principal, Some(caller)) => {
                     principal == format!("agent:{}:{}", caller.agent, caller.generation)
                 }
@@ -510,8 +395,7 @@ impl Router {
                 return Err(());
             }
         };
-        let project_principal = command.principal.strip_prefix("project:");
-        if command.principal != "owner" && project_principal != Some(frozen.repository.as_str()) {
+        if command.principal != "owner" {
             self.reject_undispatched_error(
                 id,
                 &Error::new(
@@ -554,109 +438,6 @@ impl Router {
                 Err(())
             }
         }
-    }
-
-    /// Enforce project-rule authority for a project-principal command: the
-    /// registration must load and verify, then launch, resume, and targeted
-    /// verbs each keep their own fences. Returns false after settling.
-    async fn check_project_dispatch(
-        &self,
-        id: &str,
-        command: &Command,
-        git_fetch_registration: &Option<ProjectRegistrationView>,
-        has_linked: bool,
-    ) -> bool {
-        let Some(project_id) = command.principal.strip_prefix("project:") else {
-            return true;
-        };
-        let registration = if matches!(command.verb.as_str(), "git.fetch" | "git.integrate") {
-            match git_fetch_registration {
-                Some(registration) => Ok(Some(registration.clone())),
-                None => Err(Error::new(
-                    ErrorCode::NotAllowed,
-                    "Git fetch registration is unavailable",
-                )),
-            }
-        } else {
-            let store = self.inner.store.lock().await;
-            store.get_project_registration("owner", project_id)
-        };
-        let registration = match registration {
-            Ok(Some(registration)) => registration,
-            Ok(None) => {
-                self.reject_undispatched_error(
-                    id,
-                    &Error::new(ErrorCode::NotAllowed, "project registration is unavailable")
-                        .with_where("router.dispatch.project_gate")
-                        .with_origin(
-                            FailureOrigin::Swarm,
-                            "project dispatch gate: registration missing",
-                        ),
-                )
-                .await;
-                return false;
-            }
-            Err(error) => {
-                self.reject_undispatched_error(id, &error).await;
-                return false;
-            }
-        };
-        if let Err(error) =
-            crate::automation::verify_project_registration(&self.inner.data_root, &registration)
-                .await
-        {
-            self.reject_undispatched_error(id, &error).await;
-            return false;
-        }
-        if command.verb == "launch" {
-            if let Err(error) = validate_project_rule_launch_command(&registration, command) {
-                self.reject_undispatched_error(id, &error).await;
-                return false;
-            }
-        } else if command.verb == "resume" {
-            if let Err(error) =
-                validate_project_rule_resume_command(&registration, command, has_linked)
-            {
-                self.reject_undispatched_error(id, &error).await;
-                return false;
-            }
-            if let Err(error) = self
-                .verify_project_rule_resume_after_admission(&registration, command)
-                .await
-            {
-                self.reject_undispatched_error(id, &error).await;
-                return false;
-            }
-        } else if matches!(
-            command.verb.as_str(),
-            "stop" | "send" | "steer" | "interrupt" | "approve" | "deny" | "answer"
-        ) {
-            let (Some(target), Some(generation)) = (command.target.as_deref(), command.generation)
-            else {
-                self.reject_undispatched_error(
-                    id,
-                    &Error::new(
-                        ErrorCode::Invalid,
-                        "targeted verbs need an exact target and generation",
-                    )
-                    .with_where("router.dispatch.project_gate")
-                    .with_origin(
-                        FailureOrigin::Swarm,
-                        "project dispatch gate: command target binding missing",
-                    ),
-                )
-                .await;
-                return false;
-            };
-            if let Err(error) = self
-                .verify_project_rule_target(&registration, target, generation)
-                .await
-            {
-                self.reject_undispatched_error(id, &error).await;
-                return false;
-            }
-        }
-        true
     }
 
     /// Prepare the managed workspace for a start verb before dispatch.
@@ -1491,8 +1272,8 @@ impl Router {
     }
 
     /// Run native I/O for one Store-confirmed dispatch and settle it, keeping
-    /// the order committed dispatch, native I/O, then settlement. `run` and
-    /// `git.fetch` and `git.integrate` carry their own settlement; every other verb loads its
+    /// the order committed dispatch, native I/O, then settlement. `git.fetch`
+    /// and `git.integrate` carry their own settlement. Every other verb loads its
     /// Agent and runs one verb-family helper.
     async fn execute_dispatched_command(
         &self,
@@ -1583,10 +1364,6 @@ impl Router {
             }
             return;
         }
-        if dispatched.verb == "run" {
-            self.execute_run_command(dispatched).await;
-            return;
-        }
         if dispatched.verb == "git.integrate" {
             self.execute_git_integrate_command(&id, dispatched, git_fetch_registration)
                 .await;
@@ -1648,85 +1425,6 @@ impl Router {
         if trailing_signal {
             self.signal_progress();
         }
-    }
-}
-
-impl Router {
-    pub(super) fn start_run_worker(&self, command: Command) -> RunWorkerStart {
-        let run_id = command.id.clone();
-        let mut workers = self.inner.run_workers.lock_recover();
-        if workers.contains_key(&run_id) {
-            return RunWorkerStart::AlreadyActive;
-        }
-        if self.inner.mode.load(Ordering::SeqCst) == MODE_FORCE {
-            return RunWorkerStart::ForceRequested;
-        }
-
-        let (start_tx, start_rx) = oneshot::channel();
-        let (completed_tx, completed_rx) = watch::channel(false);
-        let worker_id = run_id.clone();
-        let worker_router = self.clone();
-        let registry = Arc::downgrade(&self.inner);
-        let task = tokio::spawn(async move {
-            let mut completion = RunWorkerCompletion {
-                router: registry,
-                run_id: worker_id,
-                completed: completed_tx,
-                finished: false,
-            };
-            if start_rx.await.is_ok() {
-                crate::scripts::execute_dispatched(worker_router, command).await;
-            }
-            completion.finish();
-        });
-        workers.insert(
-            run_id,
-            RunWorkerHandle {
-                task,
-                completed: completed_rx,
-            },
-        );
-        drop(workers);
-        let _ = start_tx.send(());
-        RunWorkerStart::Started
-    }
-
-    pub(super) async fn wait_run_worker(&self, run_id: &str) {
-        let completed = self
-            .inner
-            .run_workers
-            .lock_recover()
-            .get(run_id)
-            .map(|worker| worker.completed.clone());
-        if let Some(mut completed) = completed {
-            loop {
-                if *completed.borrow_and_update() {
-                    break;
-                }
-                if completed.changed().await.is_err() {
-                    break;
-                }
-            }
-        }
-        let worker = self.inner.run_workers.lock_recover().remove(run_id);
-        if let Some(worker) = worker
-            && worker.task.await.is_err()
-        {
-            self.settle_run_worker_unknown(run_id, "script_worker_failed")
-                .await;
-        }
-    }
-
-    pub(super) async fn settle_run_cancelled_before_start(&self, run_id: &str) {
-        let process = crate::scripts::unobserved_process_result(true);
-        let outcome = json!({
-            "code": "failed",
-            "cause": "script_cancelled_before_start",
-            "process": process,
-        });
-        let _ = self
-            .settle(run_id, CommandState::Failed, Some(outcome))
-            .await;
     }
 }
 
