@@ -106,8 +106,9 @@ impl PluginHost {
                     let read = async {
                         let manifest = reader.initialize(harness, until).await?;
                         require_proxy_capability(&profile, &manifest)?;
+                        let expected = json!({"released": true, "native": payload["native"]});
                         let value = reader.client.call(METHOD, payload, until).await?;
-                        if !value.is_null() {
+                        if value != expected {
                             return Err(Error::new(
                                 ErrorCode::SourceIntegrity,
                                 "Muse returned an invalid custody response",

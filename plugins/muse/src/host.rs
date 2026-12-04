@@ -3413,7 +3413,7 @@ impl MusePlugin {
                 .await;
             result?;
             close?;
-            Ok(Value::Null)
+            Ok(json!({"released": true, "native": probe.native}))
         }
     }
 
