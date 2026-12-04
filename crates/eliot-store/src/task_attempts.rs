@@ -1321,7 +1321,21 @@ mod runtime {
                       ORDER BY si.created_at DESC,si.rev DESC,si.op_id DESC LIMIT 1),
                     CASE WHEN i.kind='revision_changed' AND i.state='planned'
                          AND t.status='running' AND a.status='running' THEN i.created_at END,
-                    a.independence
+                    a.independence,
+                    (i.kind='start' AND i.state IN ('planned','sending')
+                     AND c.process_identity_json IS NULL
+                     AND c.native_scope IS NOT NULL AND c.native_ref IS NOT NULL
+                     AND COALESCE(c.turn_start_state,'') NOT IN ('sending','unknown')
+                     AND EXISTS (
+                       SELECT 1 FROM task_runtime_intents s
+                       WHERE s.task_id=i.task_id AND s.gen=i.gen AND s.attempt_id=i.attempt_id
+                         AND s.kind='stop' AND s.state='confirmed_absent')
+                     AND NOT EXISTS (
+                       SELECT 1 FROM task_runtime_intents p
+                       WHERE p.task_id=i.task_id AND p.gen=i.gen AND p.attempt_id=i.attempt_id
+                         AND p.op_id<>i.op_id
+                         AND p.kind IN ('start','stop','readback','revision_changed')
+                         AND (p.state IN ('sending','unknown') OR (p.kind='stop' AND p.state='planned'))))
              FROM task_runtime_intents i
              JOIN tasks t ON t.id=i.task_id
              JOIN task_attempts a ON a.task_id=i.task_id AND a.gen=i.gen AND a.attempt_id=i.attempt_id
@@ -1364,6 +1378,7 @@ mod runtime {
                     row.get::<_, Option<String>>(30)?,
                     row.get::<_, Option<i64>>(31)?,
                     row.get::<_, Option<String>>(32)?,
+                    row.get::<_, bool>(33)?,
                 ))
             },
         )
@@ -1403,6 +1418,7 @@ mod runtime {
             recovery_start_scope_json,
             running_revision_created_at,
             independence,
+            retained_resume,
         )) = row
         else {
             return Ok(None);
@@ -1511,6 +1527,7 @@ mod runtime {
                 .transpose()?,
             native_scope,
             native_ref,
+            retained_resume,
             turn_id,
             initial_turn_op_id: turn_start_op_id,
             initial_turn_state: turn_start_state
@@ -2034,7 +2051,10 @@ mod runtime {
         ) -> Result<bool> {
             scope.validate()?;
             self.task_write(|tx| {
-                if !task_start_authority_on(tx, scope, qualification, executable, now)? {
+                let Some(intent) = load_task_runtime_intent_on(tx, scope)? else {
+                    return Ok(false);
+                };
+                if !task_start_authority_on(tx, &intent, qualification, executable, now)? {
                     return Ok(false);
                 }
                 let changed = tx
@@ -2048,10 +2068,9 @@ mod runtime {
                     return Ok(false);
                 }
                 tx.execute(
-                    "UPDATE task_attempt_custody SET qualified_executable_json=?4,updated_at=?5
-                 WHERE task_id=?1 AND gen=?2 AND attempt_id=?3
-                   AND qualification_binding_json=?6
-                   AND (qualified_executable_json IS NULL OR qualified_executable_json=?4)",
+                    "UPDATE task_attempt_custody SET qualified_executable_json=?4,updated_at=?5,
+                        qualification_binding_json=?6
+                 WHERE task_id=?1 AND gen=?2 AND attempt_id=?3",
                     params![
                         scope.task,
                         scope.r#gen,
@@ -2610,12 +2629,12 @@ mod runtime {
                 let unresolved: bool = tx.query_row(
                     "SELECT c.process_identity_json IS NOT NULL
                        OR (c.workspace_process_json IS NOT NULL AND c.workspace_state NOT IN ('ready','removed'))
-                       OR ((c.native_scope IS NOT NULL OR c.native_ref IS NOT NULL OR c.turn_start_op_id IS NOT NULL)
+                       OR (NOT ?4 AND (c.native_scope IS NOT NULL OR c.native_ref IS NOT NULL OR c.turn_start_op_id IS NOT NULL)
                            AND NOT (c.native_scope IS NOT NULL AND c.native_ref IS NOT NULL AND EXISTS (
                              SELECT 1 FROM task_runtime_intents r WHERE r.attempt_id=c.attempt_id
                              AND r.kind='readback' AND r.state='confirmed_absent')))
                      FROM task_attempt_custody c WHERE c.task_id=?1 AND c.gen=?2 AND c.attempt_id=?3",
-                    params![scope.task,scope.r#gen,scope.attempt_id],
+                    params![scope.task,scope.r#gen,scope.attempt_id,intent.retained_resume],
                     |row| row.get(0),
                 ).optional().map_err(sql_error)?.ok_or_else(|| Error::new(
                     ErrorCode::SourceIntegrity, "Task Attempt custody is missing"))?;
@@ -3752,18 +3771,14 @@ mod runtime {
 
     fn task_start_authority_on(
         tx: &Transaction<'_>,
-        scope: &CommandScope,
+        intent: &TaskRuntimeIntent,
         qualification: &RouteQualificationBinding,
         executable: &RouteExecutableIdentity,
         now: i64,
     ) -> Result<bool> {
-        let intent = load_task_runtime_intent_on(tx, scope)?;
-        let Some(intent) = intent else {
-            return Ok(false);
-        };
+        let scope = &intent.scope;
         if intent.intent_kind != TaskIntentKind::Start
             || intent.dispatch_state != TaskDispatchState::Planned
-            || intent.qualification_binding.as_ref() != Some(qualification)
             || qualification.target.executable.as_ref() != Some(executable)
             || !matches!(intent.attempt.status, AttemptStatus::Starting)
             || intent
@@ -3772,6 +3787,12 @@ mod runtime {
                 .is_none_or(|workspace| !workspace.ready)
         {
             return Ok(false);
+        }
+        if !intent.accepts_start_qualification(qualification) {
+            return Err(Error::new(
+                ErrorCode::ProfileError,
+                "Task route qualification does not match the retained Attempt",
+            ));
         }
         let current: Option<(TaskStatus, Option<String>, Option<String>)> = tx
             .query_row(
@@ -4459,6 +4480,8 @@ pub struct TaskRuntimeIntent {
     pub process_identity: Option<ProcessIdentity>,
     pub native_scope: Option<String>,
     pub native_ref: Option<String>,
+    /// A new start against a settled Runtime and its retained session.
+    pub retained_resume: bool,
     pub turn_id: Option<String>,
     pub initial_turn_op_id: Option<String>,
     pub initial_turn_state: Option<TaskDispatchState>,
@@ -4468,6 +4491,23 @@ pub struct TaskRuntimeIntent {
     pub recovery_start: Option<CommandScope>,
     pub revision_boundary_deadline_ms: Option<i64>,
     pub changed_at_ms: i64,
+}
+
+impl TaskRuntimeIntent {
+    pub fn accepts_start_qualification(&self, qualification: &RouteQualificationBinding) -> bool {
+        let Some(previous) = &self.qualification_binding else {
+            return false;
+        };
+        if !self.retained_resume {
+            return previous == qualification
+                && self.qualified_executable.as_ref().is_none_or(|executable| {
+                    qualification.target.executable.as_ref() == Some(executable)
+                });
+        }
+        let mut target = qualification.target.clone();
+        target.executable.clone_from(&previous.target.executable);
+        target == previous.target
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

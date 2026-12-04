@@ -973,11 +973,12 @@ impl Router {
                 return self.refuse_task_start(&scope, true, &error).await;
             }
         }
-        let (qualification, project, task_md) = match self.task_start_inputs(&intent).await {
-            Ok(inputs) => inputs,
-            Err(error) if transient_admission_change(&error) => return Ok(()),
-            Err(error) => return self.refuse_task_start(&scope, true, &error).await,
-        };
+        let (qualification, project, task_md, resume_session) =
+            match self.task_start_inputs(&intent).await {
+                Ok(inputs) => inputs,
+                Err(error) if transient_admission_change(&error) => return Ok(()),
+                Err(error) => return self.refuse_task_start(&scope, true, &error).await,
+            };
         let workspace = match self
             .inner
             .workspaces
@@ -1017,7 +1018,14 @@ impl Router {
         };
         let card_digest = eliot_core::task_revision_digest(task_md.as_bytes());
         let request = match self
-            .task_attempt_runtime(intent, qualification, executable, workspace, card_digest)
+            .task_attempt_runtime(
+                intent,
+                qualification,
+                executable,
+                workspace,
+                card_digest,
+                resume_session,
+            )
             .await
         {
             Ok(request) => request,
@@ -1089,7 +1097,25 @@ impl Router {
         RouteQualificationBinding,
         eliot_core::api::ProjectRegistrationView,
         String,
+        Option<TaskNativeSession>,
     )> {
+        let resume_session = match (&intent.native_scope, &intent.native_ref) {
+            (None, None) => None,
+            (Some(native_scope), Some(native_ref)) => {
+                let session = TaskNativeSession {
+                    native_scope: native_scope.clone(),
+                    native_ref: native_ref.clone(),
+                };
+                session.validate()?;
+                Some(session)
+            }
+            _ => {
+                return Err(Error::new(
+                    ErrorCode::SourceIntegrity,
+                    "Task retained native session binding is incomplete",
+                ));
+            }
+        };
         let task_md = self.task_card_for_intent(intent).await?;
         let (project, route) = {
             let store = self.inner.store.lock().await;
@@ -1104,10 +1130,16 @@ impl Router {
             let route = store.selected_route(&intent.attempt.route_binding.route_id)?;
             (project, route)
         };
-        let qualification = self.task_route_qualification(&route, false).await?;
-        if intent.qualification_binding.as_ref() != Some(&qualification)
-            || accepted_task_route(intent.attempt.route_binding.routes_rev, &qualification).as_ref()
-                != Some(&intent.attempt.route_binding)
+        let retained_resume =
+            intent.dispatch_state == TaskDispatchState::Planned && intent.retained_resume;
+        let qualification = self
+            .task_route_qualification(&route, retained_resume)
+            .await?;
+        if !intent.accepts_start_qualification(&qualification)
+            || (!retained_resume
+                && accepted_task_route(intent.attempt.route_binding.routes_rev, &qualification)
+                    .as_ref()
+                    != Some(&intent.attempt.route_binding))
             || self
                 .inner
                 .store
@@ -1121,7 +1153,7 @@ impl Router {
                 "Task route qualification is no longer current",
             ));
         }
-        Ok((qualification, project, task_md))
+        Ok((qualification, project, task_md, resume_session))
     }
 
     async fn edited_start_is_superseded(&self, intent: &TaskRuntimeIntent) -> Result<bool> {
@@ -1453,6 +1485,7 @@ impl Router {
             Option<eliot_store::TaskWorkspaceHandoff>,
         ),
         card_digest: String,
+        resume_session: Option<TaskNativeSession>,
     ) -> Result<TaskAttemptRuntime> {
         let workflow = self
             .inner
@@ -1506,14 +1539,6 @@ impl Router {
         let target_environment = Value::Object(
             crate::router::plugin_host::build_process_environment(&profile)?,
         );
-        let resume_session =
-            intent
-                .native_scope
-                .zip(intent.native_ref)
-                .map(|(native_scope, native_ref)| TaskNativeSession {
-                    native_scope,
-                    native_ref,
-                });
         crate::proxy::check_profile_ready(&profile)
             .await
             .map_err(|error| error.with_code(ErrorCode::ProfileError))?;
