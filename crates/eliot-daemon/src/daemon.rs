@@ -640,6 +640,10 @@ async fn initialize_runtime(
         .reconcile_switch_checkout_fences(now_ms())?;
     bus.publish(&switch_events);
     router.note_events(&switch_events);
+    store
+        .lock()
+        .await
+        .bind_startup_recovery(daemon_config.on_restart != crate::config::OnRestart::Hold)?;
     logging::record(&policy, "daemon.capacity_reconciled", &[], None);
     logging::record_debug(
         &policy,
@@ -958,6 +962,7 @@ async fn spawn_workers(
             .recover_restart_agents(capacity.on_restart)
             .await;
         capacity.router.finish_update_boot(boot.is_ok());
+        let retry_resume = boot.is_err();
         if let Err(error) = boot {
             logging::record(
                 &capacity.policy,
@@ -970,8 +975,8 @@ async fn spawn_workers(
             );
         }
         restart_ready.send_replace(true);
-        if capacity_retained > 0 {
-            restart_capacity::recheck(capacity).await;
+        if capacity_retained > 0 || retry_resume {
+            restart_capacity::recheck(capacity, retry_resume).await;
         }
     });
     let operations_router = router.clone();

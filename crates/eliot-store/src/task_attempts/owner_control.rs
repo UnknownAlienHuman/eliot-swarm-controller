@@ -274,9 +274,12 @@ fn resume_tx(
         );
     }
     if task_infra_custody_open_on(tx, task)? {
+        let blocker = task_infra_custody_blocker(tx, task)?;
         return Err(Error::new(
             ErrorCode::Busy,
-            "Task stop custody is unresolved. Swarm will keep checking it. Read the Task before retrying resume with the same id.",
+            format!(
+                "Task stop custody is unresolved ({blocker}). Swarm will keep checking it; retry resume with the same id after it settles."
+            ),
         ));
     }
 
@@ -401,6 +404,34 @@ fn resume_tx(
         false,
         events,
     )
+}
+
+fn task_infra_custody_blocker(tx: &Transaction<'_>, task: &str) -> Result<String> {
+    let blocker = db!(
+        tx.query_row(
+            "SELECT a.attempt_id,i.op_id,i.kind,i.state,a.status
+             FROM tasks t JOIN task_attempts a ON a.attempt_id=t.current_attempt_id AND a.task_id=t.id
+             LEFT JOIN task_runtime_intents i ON i.attempt_id=a.attempt_id
+               AND (i.state IN ('sending','unknown') OR (i.kind='stop' AND i.state='planned'))
+             WHERE t.id=?1
+             ORDER BY CASE WHEN i.op_id IS NOT NULL THEN 0 ELSE 1 END,
+                      i.created_at DESC,i.op_id DESC LIMIT 1",
+            [task],
+            |row| {
+                let attempt: String = row.get(0)?;
+                if let Some(op_id) = row.get::<_, Option<String>>(1)? {
+                    let kind: String = row.get(2)?;
+                    let state: String = row.get(3)?;
+                    Ok(format!("Attempt {attempt}, runtime operation {op_id} ({kind} {state})"))
+                } else {
+                    let state: String = row.get(4)?;
+                    Ok(format!("Attempt {attempt} (status {state}) has open custody without an unsettled runtime operation"))
+                }
+            },
+        )
+        .optional()
+    );
+    Ok(blocker.unwrap_or_else(|| "current Attempt custody evidence is incomplete".into()))
 }
 
 fn outcome(
