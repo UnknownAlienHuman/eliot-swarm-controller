@@ -273,7 +273,7 @@ impl Store {
 
     pub fn workflow_definition(&self) -> Result<WorkflowGetResponse> {
         self.ensure_committed_reads()?;
-        let (workflow_rev, definition) = head(&self.connection, WORKFLOW)?;
+        let (workflow_rev, definition) = workflow_head(&self.connection)?;
         Ok(WorkflowGetResponse {
             workflow_rev,
             definition,
@@ -774,8 +774,9 @@ fn insert_definition(
     let encoded = serde_json::to_string(definition)
         .map_err(|_| Error::new(ErrorCode::Invalid, "definition could not be serialized"))?;
     tx.execute(
-        "INSERT INTO accepted_definitions(kind, revision, definition) VALUES (?1, ?2, ?3)",
-        params![kind, revision, encoded],
+        "INSERT INTO accepted_definitions(kind, revision, definition, codec_version)
+         VALUES (?1, ?2, ?3, ?4)",
+        params![kind, revision, encoded, DEFINITION_CODEC],
     )
     .map_err(sql_error!())?;
     Ok(())
@@ -806,19 +807,23 @@ fn revision(conn: &Connection, kind: &str) -> Result<i64> {
 }
 
 fn head<T: DeserializeOwned>(conn: &Connection, kind: &str) -> Result<(i64, Option<T>)> {
-    let row: Option<(i64, String)> = conn
+    let row: Option<(i64, String, i64)> = conn
         .query_row(
-            "SELECT revision, definition FROM accepted_definitions
+            "SELECT revision, definition, codec_version FROM accepted_definitions
          WHERE kind = ?1 ORDER BY revision DESC LIMIT 1",
             [kind],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .optional()
         .map_err(sql_error!())?;
     match row {
-        Some((rev, raw)) => Ok((rev, Some(parse_definition(&raw)?))),
+        Some((rev, raw, codec)) => Ok((rev, Some(decode_accepted(kind, rev, codec, &raw)?))),
         None => Ok((0, None)),
     }
+}
+
+pub(super) fn workflow_head(conn: &Connection) -> Result<(i64, Option<WorkflowDefinition>)> {
+    head(conn, WORKFLOW)
 }
 
 fn at_revision<T: DeserializeOwned>(conn: &Connection, kind: &str, rev: i64) -> Result<T> {
@@ -837,20 +842,99 @@ pub(super) fn workflow_at_revision(
     definition_at_revision(conn, WORKFLOW, rev)
 }
 
+pub(super) fn route_at_binding(
+    conn: &Connection,
+    binding: &AcceptedRouteBinding,
+) -> Result<Option<RouteDefinition>> {
+    let definition: Option<RoutesDefinition> =
+        definition_at_revision(conn, ROUTES, binding.routes_rev)?;
+    Ok(definition.and_then(|routes| {
+        routes
+            .route
+            .into_iter()
+            .find(|route| route.id == binding.route_id)
+    }))
+}
+
+pub(super) fn triggers_at_revision(
+    conn: &Connection,
+    rev: i64,
+) -> Result<Option<TriggersDefinition>> {
+    definition_at_revision(conn, TRIGGERS, rev)
+}
+
 fn definition_at_revision<T: DeserializeOwned>(
     conn: &Connection,
     kind: &str,
     rev: i64,
 ) -> Result<Option<T>> {
-    let raw: Option<String> = conn
+    let row: Option<(String, i64)> = conn
         .query_row(
-            "SELECT definition FROM accepted_definitions WHERE kind = ?1 AND revision = ?2",
+            "SELECT definition, codec_version FROM accepted_definitions WHERE kind = ?1 AND revision = ?2",
             params![kind, rev],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()
         .map_err(sql_error!())?;
-    raw.as_deref().map(parse_definition).transpose()
+    row.map(|(raw, codec)| decode_accepted(kind, rev, codec, &raw))
+        .transpose()
+}
+
+const DEFINITION_CODEC: i64 = 1;
+const DEFINITION_DECODE_LOCATION: &str = "store.definition.decode";
+
+/// Decode failures are scoped to one accepted revision, including future codecs.
+pub fn is_definition_decode_failure(error: &Error) -> bool {
+    error.failure_where.as_deref() == Some(DEFINITION_DECODE_LOCATION)
+}
+
+fn decode_accepted<T: DeserializeOwned>(kind: &str, rev: i64, codec: i64, raw: &str) -> Result<T> {
+    let decoded = match codec {
+        DEFINITION_CODEC => serde_json::from_str(raw).ok(),
+        0 => serde_json::from_str(raw)
+            .ok()
+            .or_else(|| serde_json::from_value(legacy_definition(kind, raw)?).ok()),
+        _ => None,
+    };
+    decoded.ok_or_else(|| {
+        Error::new(
+            ErrorCode::SourceIntegrity,
+            format!("Accepted {kind} revision {rev} (codec {codec}) could not be decoded. Owner can publish a compatible definition with {kind}.edit using expected_rev {rev}. For a pinned revision, use a release that supports that revision."),
+        )
+        .with_where(DEFINITION_DECODE_LOCATION)
+    })
+}
+
+fn unwrap_legacy_json(value: &mut Value) -> Option<()> {
+    if let Value::String(text) = value {
+        *value = serde_json::from_str(text).ok()?;
+    }
+    Some(())
+}
+
+// Historical storage encoded route objects and, in some releases, whole
+// definitions as JSON strings. Only known retired fields are removed. Unknown
+// policy fields must never be silently ignored by a release that cannot apply them.
+fn legacy_definition(kind: &str, raw: &str) -> Option<Value> {
+    let mut value = serde_json::from_str(raw).ok()?;
+    unwrap_legacy_json(&mut value)?;
+    let object = value.as_object_mut()?;
+    if kind == ROUTES
+        && let Some(routes) = object.get_mut("route")
+    {
+        unwrap_legacy_json(routes)?;
+        for route in routes.as_array_mut()? {
+            unwrap_legacy_json(route)?;
+            route.as_object_mut()?.remove("turn_max_min");
+        }
+    } else if kind == WORKFLOW
+        && let Some(limits) = object.get_mut("limits")
+    {
+        let limits = limits.as_object_mut()?;
+        limits.remove("turn_max_min");
+        limits.remove("tool_max_min");
+    }
+    Some(value)
 }
 
 fn parse_definition<T: DeserializeOwned>(encoded: &str) -> Result<T> {

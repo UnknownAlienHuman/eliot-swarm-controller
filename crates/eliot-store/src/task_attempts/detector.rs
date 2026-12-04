@@ -643,19 +643,17 @@ fn task_check_evidence_on(
     fingerprint: &str,
     project_check_required: bool,
 ) -> Result<Option<CheckEvidence>> {
-    let workflow: String = db!(conn.query_row(
-        "SELECT w.definition FROM tasks t JOIN accepted_definitions w ON w.kind='workflow'
-         AND w.revision=COALESCE(t.workflow_rev,t.creation_workflow_rev) WHERE t.id=?1 AND t.rev=?2",
-        params![scope.task,scope.rev],
+    let workflow_rev: i64 = db!(conn.query_row(
+        "SELECT COALESCE(workflow_rev,creation_workflow_rev) FROM tasks WHERE id=?1 AND rev=?2",
+        params![scope.task, scope.rev],
         |row| row.get(0),
     ));
-    let workflow: core::api::WorkflowDefinition =
-        serde_json::from_str(&workflow).map_err(|_| {
-            Error::new(
-                ErrorCode::SourceIntegrity,
-                "Stored Task workflow is invalid",
-            )
-        })?;
+    let workflow = definitions::workflow_at_revision(conn, workflow_rev)?.ok_or_else(|| {
+        Error::new(
+            ErrorCode::SourceIntegrity,
+            "Stored Task workflow is missing",
+        )
+    })?;
     let mut keys: std::collections::BTreeMap<String, (String, Option<i32>, Option<String>)> =
         workflow
             .checks

@@ -4,7 +4,7 @@ use crate::context::UNDISPATCHED_SWARM_NOTE_SQL;
 use eliot_core::ErrorCode;
 use eliot_core::api::{
     GoalMode, GoalStatus, LaunchIntentState, LaunchIntentView, OwnerAction, OwnerInboxItem,
-    OwnerInboxKind, OwnerWait, SwarmLiveness, TaskGateState, TaskGateSubject,
+    OwnerInboxKind, OwnerWait, SwarmLiveness, TaskGateState, TaskGateSubject, TaskVerdictSubject,
 };
 use eliot_core::liveness::{self, AgentWaitEvidence, LivenessObject, Mover};
 use rusqlite::{CachedStatement, Connection, OptionalExtension, ToSql};
@@ -3102,15 +3102,31 @@ fn project_task_owner_wait(
     };
 
     let mut choices = Vec::new();
+    let mut inspect_args = json!({"task_id": row.task_id});
     if matches!(
         wait.reason.as_str(),
-        "gate:accept_review" | "gate:analysis_verdict"
+        "gate" | "gate:accept_review" | "gate:analysis_verdict"
     ) && let Some(gate) = super::task_attempts::verdict_task_gate_on(db, &row.task_id)?
     {
+        let report_gate = matches!(
+            gate.subject,
+            TaskGateSubject::AcceptReview {
+                result: TaskVerdictSubject::Report { .. },
+                ..
+            }
+        );
+        if report_gate {
+            inspect_args["section"] = json!("result");
+            inspect_args["rev"] = json!(gate.rev);
+            wait.next_step = "Read the saved report to decide the acceptance Gate.".to_owned();
+            wait.owner_action = Some("Approve or reject the saved report.".to_owned());
+        }
         if super::tasks::task_infra_custody_open_on(db, &row.task_id)? {
             wait.next_step =
                 "Swarm will recheck the Gate after the assigned Runtime drains.".to_owned();
             wait.owner_action = None;
+        } else if report_gate {
+            append_task_gate_choices(&mut choices, &gate);
         } else {
             choices.push(approve_task_gate(&gate));
         }
@@ -3123,11 +3139,7 @@ fn project_task_owner_wait(
     {
         append_task_gate_choices(&mut choices, &gate);
     }
-    choices.push(action(
-        "inspect",
-        "task.get",
-        json!({"task_id": row.task_id}),
-    ));
+    choices.push(action("inspect", "task.get", inspect_args));
     let mut detail = row.detail;
     let mut executor_gate_id = None;
     if row.status == TaskStatus::Held

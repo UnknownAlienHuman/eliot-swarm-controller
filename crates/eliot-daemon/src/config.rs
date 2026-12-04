@@ -2383,7 +2383,11 @@ pub(crate) fn bootstrap_definitions(
     policy: &core::SecretPolicy,
 ) -> core::Result<()> {
     use core::api::{ExtensionConfig, WorkflowDefinition};
-    let extension_config = if store.extension_config()?.config_rev == 0 {
+    let extension = boot_definition(store.extension_config(), policy)?;
+    let extension_config = if extension
+        .as_ref()
+        .is_some_and(|accepted| accepted.config_rev == 0)
+    {
         let source = read_config_source(data_root)?.unwrap_or_default();
         let source =
             settings::project_source_sections(&source, core::api::EXTENSION_CONFIG_SECTIONS);
@@ -2394,7 +2398,8 @@ pub(crate) fn bootstrap_definitions(
     } else {
         None
     };
-    let workflow = if store.workflow_definition()?.workflow_rev == 0 {
+    let accepted_workflow = boot_definition(store.workflow_definition(), policy)?;
+    let workflow = if accepted_workflow.is_some_and(|accepted| accepted.workflow_rev == 0) {
         Some(
             read_definition_source(data_root, "workflow.toml")?
                 .as_deref()
@@ -2405,8 +2410,11 @@ pub(crate) fn bootstrap_definitions(
     } else {
         None
     };
-    let accepted = store.routes_definition()?;
-    let (routes, seed_retained_routes) = if accepted.routes_rev == 0 {
+    let accepted = boot_definition(store.routes_definition(), policy)?;
+    let (routes, seed_retained_routes) = if accepted
+        .as_ref()
+        .is_some_and(|accepted| accepted.routes_rev == 0)
+    {
         let (definition, seed_retained_routes) =
             match read_definition_source(data_root, "routes.toml")? {
                 Some(source) => (core::api::RoutesDefinition::from_toml(&source)?, false),
@@ -2419,11 +2427,17 @@ pub(crate) fn bootstrap_definitions(
             }),
             seed_retained_routes,
         )
-    } else {
+    } else if let Some(accepted) = accepted {
         (
-            plan_loaded_profile_routes(data_root, store, accepted)?,
+            boot_definition(
+                plan_loaded_profile_routes(data_root, store, accepted),
+                policy,
+            )?
+            .flatten(),
             false,
         )
+    } else {
+        (None, false)
     };
     if let Some(workflow) = &workflow {
         require_definition_safe(workflow, policy)?;
@@ -2437,11 +2451,30 @@ pub(crate) fn bootstrap_definitions(
         seed_retained_routes,
         extension_config.as_ref(),
     )?;
-    let accepted = store.extension_config()?;
-    if let Err(error) = settings::export_extension_config(data_root, &accepted.definition) {
+    if let Some(accepted) = boot_definition(store.extension_config(), policy)?
+        && let Err(error) = settings::export_extension_config(data_root, &accepted.definition)
+    {
         crate::logging::record(policy, "config.extension_export_failed", &[], Some(&error));
     }
     Ok(())
+}
+
+fn boot_definition<T>(
+    result: core::Result<T>,
+    policy: &core::SecretPolicy,
+) -> core::Result<Option<T>> {
+    match result {
+        Err(error) if eliot_store::is_definition_decode_failure(&error) => {
+            crate::logging::record(
+                policy,
+                "config.accepted_definition_unavailable",
+                &[],
+                Some(&error),
+            );
+            Ok(None)
+        }
+        result => result.map(Some),
+    }
 }
 
 pub(crate) fn validate_extension_environment<'a>(

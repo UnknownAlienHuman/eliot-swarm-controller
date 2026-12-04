@@ -839,11 +839,7 @@ fn analysis_author_family_on(
     conn: &Connection,
     binding: &AcceptedRouteBinding,
 ) -> Result<Option<String>> {
-    conn.query_row(
-        "SELECT json_extract(r.value, '$.family') FROM accepted_definitions d,json_each(d.definition,'$.route') r
-         WHERE d.kind='routes' AND d.revision=?1 AND json_extract(r.value,'$.id')=?2",
-        params![binding.routes_rev,binding.route_id], |row| row.get::<_,Option<String>>(0),
-    ).optional().map_err(sql_error!()).map(Option::flatten)
+    Ok(definitions::route_at_binding(conn, binding)?.map(|route| route.family))
 }
 
 fn review_slot_available(conn: &Connection, state: &core::TaskExecutionState) -> Result<bool> {
@@ -1048,15 +1044,18 @@ pub(crate) fn apply_review_gate_tx(
     now: i64,
 ) -> Result<Vec<Event>> {
     let task = &request.task_id;
-    let state = load_task_execution_state_on(tx, task)?;
+    let mut state = load_task_execution_state_on(tx, task)?;
     let stale = || {
         Error::new(
             ErrorCode::StaleSubject,
             "Review Gate no longer refers to the current result",
         )
     };
+    let legacy_report = state.held_reason.as_deref() == Some("gate")
+        && verdict_id.is_none()
+        && matches!(subject, TaskVerdictSubject::Report { .. });
     if state.status != TaskStatus::Held
-        || state.held_reason.as_deref() != Some("gate:accept_review")
+        || (!legacy_report && state.held_reason.as_deref() != Some("gate:accept_review"))
         || subject.coordinates() != (task.as_str(), state.rev, state.r#gen)
     {
         return Err(stale());
@@ -1070,6 +1069,10 @@ pub(crate) fn apply_review_gate_tx(
     let review = review_result_on(tx, &state)?;
     if review.subject != *subject {
         return Err(stale());
+    }
+    if legacy_report {
+        // Apply the canonical reducer transition to the verified legacy Gate.
+        state.held_reason = Some("gate:accept_review".to_owned());
     }
     if request.reject.is_none() {
         require_review_acceptance_on(tx, &review)?;
@@ -1352,16 +1355,15 @@ pub(crate) fn accepted_code_review_on(
 }
 
 fn task_verdict_workflow(conn: &Connection, task: &str) -> Result<WorkflowDefinition> {
-    let raw: String = db!(conn.query_row(
-        "SELECT w.definition FROM tasks t JOIN accepted_definitions w ON w.kind='workflow'
-           AND w.revision=COALESCE(t.workflow_rev,t.creation_workflow_rev) WHERE t.id=?1",
+    let rev: i64 = db!(conn.query_row(
+        "SELECT COALESCE(workflow_rev,creation_workflow_rev) FROM tasks WHERE id=?1",
         [task],
         |row| row.get(0),
     ));
-    serde_json::from_str(&raw).map_err(|_| {
+    definitions::workflow_at_revision(conn, rev)?.ok_or_else(|| {
         Error::new(
             ErrorCode::SourceIntegrity,
-            "Stored Task workflow is invalid",
+            "Stored Task workflow is missing",
         )
     })
 }

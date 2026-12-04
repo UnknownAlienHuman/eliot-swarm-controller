@@ -2128,12 +2128,8 @@ fn read_step(conn: &Connection, id: &str) -> Result<TaskIntegrationStep> {
 }
 
 fn integration_deadline(conn: &Connection, step: &TaskIntegrationStep) -> Result<i64> {
-    let raw: String = db!(conn.query_row(
-        "SELECT definition FROM accepted_definitions WHERE kind='workflow' AND revision=?1",
-        [step.candidate.workflow_rev],
-        |row| row.get(0),
-    ));
-    let workflow: core::api::WorkflowDefinition = decode_step(&raw)?;
+    let workflow = super::definitions::workflow_at_revision(conn, step.candidate.workflow_rev)?
+        .ok_or_else(|| stale("Integration workflow revision is missing"))?;
     let ttl = i64::try_from(workflow.limits.integrate_ttl_min)
         .unwrap_or(i64::MAX)
         .saturating_mul(60_000);

@@ -80,7 +80,8 @@ const EXTERNAL_CALL_ID_RETENTION_VERSION: i64 = 187;
 const TASK_REMOTE_RUNTIME_VERSION: i64 = 188;
 const TASK_REMOTE_FORGE_BINDING_VERSION: i64 = 189;
 const TASK_STOP_CALLBACKS_VERSION: i64 = 190;
-const TASK_COUNTER_BUDGET_REMOVAL_VERSION: i64 = 191;
+const DEFINITION_CODEC_VERSION: i64 = 191;
+const TASK_COUNTER_BUDGET_REMOVAL_VERSION: i64 = 193;
 
 fn has_restart_continuation_brief_column(connection: &Connection) -> Result<bool> {
     connection
@@ -3755,7 +3756,9 @@ impl Store {
                                                 ORDER BY CAST(route.key AS INTEGER))
                         FROM json_each(saved.definition,'$.route') AS route
                     )))
-                    WHERE kind='routes' AND json_type(definition,'$.route')='array';
+                    WHERE kind='routes' AND json_type(definition,'$.route')='array'
+                      AND NOT EXISTS (SELECT 1 FROM json_each(definition,'$.route') AS entry
+                                      WHERE entry.type='text' AND NOT json_valid(entry.value));
                  UPDATE tasks SET counters=json_remove(counters,'$.silence','$.turn_deadlines','$.tool_deadlines');
                  CREATE INDEX events_task_turn_progress ON events(task_id,task_gen,attempt_id,runtime_id,seq DESC)
                     WHERE task_id IS NOT NULL AND family IN ('turn','message','tool','request');",
@@ -3871,6 +3874,13 @@ impl Store {
                      ON task_stop_callbacks(task_id,rev,gen,event_seq DESC)
                      WHERE snapshot IS NOT NULL;",
                 Some(TASK_STOP_CALLBACKS_VERSION),
+            )?;
+        }
+        if current < DEFINITION_CODEC_VERSION {
+            self.migrate_sql(
+                "ALTER TABLE accepted_definitions ADD COLUMN codec_version INTEGER NOT NULL
+                     DEFAULT 0 CHECK (codec_version >= 0);",
+                Some(DEFINITION_CODEC_VERSION),
             )?;
         }
         if current < TASK_COUNTER_BUDGET_REMOVAL_VERSION {
