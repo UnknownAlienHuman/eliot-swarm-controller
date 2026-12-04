@@ -618,15 +618,14 @@ pub(super) fn print_task_usage(task: &str, usage: &eliot_core::api::TaskUsageVie
         outln!("  No retained Attempt usage.");
     }
     for attempt in &usage.attempts {
+        let wall_time = attempt
+            .wall_ms
+            .map_or_else(|| "unknown".to_owned(), |elapsed| format!("{elapsed} ms"));
         outln!(
-            "  Attempt {}#{} reservation {}",
+            "  Attempt {}#{} active wall time {}",
             attempt.attempt_id,
             attempt.generation,
-            if attempt.reservation_unresolved {
-                "unresolved"
-            } else {
-                "none unresolved"
-            }
+            wall_time,
         );
         if attempt.turns.is_empty() {
             outln!("    No retained turns; usage is unknown.");
@@ -934,6 +933,9 @@ pub(crate) fn print_doctor_table(response: &HarnessDoctorResponse) {
             "  repair: remove `cmd` from `[profiles.{}]` and save Profiles to follow the vendor installation.",
             issue.profile
         );
+    }
+    for (profile, reason) in &response.profile_cyber_access_program_issues {
+        outln!("Codex profile {profile} has an unverified cyber access program. {reason}");
     }
     if response.owner_rules_check_unavailable {
         outln!("Owner rules comparison unavailable");

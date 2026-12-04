@@ -706,6 +706,26 @@ impl Store {
         Ok(self.owned_exit_proof(agent, generation)?.is_complete())
     }
 
+    /// Durable release evidence survives pruning of exited process rows. An
+    /// open OS or native source still fences restore for this generation.
+    pub fn has_retired_runtime_custody(&self, agent: &str, generation: i64) -> Result<bool> {
+        self.ensure_committed_reads()?;
+        let agent = parse_agent_id(agent)?;
+        if !has_native_source_drain_tx(&self.connection, agent, generation)? {
+            return Ok(false);
+        }
+        let owner = format!("agent:{}#{generation}", format_agent_id(agent));
+        self.connection
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM source_state
+                      WHERE agent=?1 AND generation=?2 AND source='os' AND state='closed')
+                    AND NOT EXISTS(SELECT 1 FROM processes WHERE owner=?3 AND state<>'exited')",
+                params![agent, generation, owner],
+                |row| row.get(0),
+            )
+            .map_err(sql_error!())
+    }
+
     /// Bind recorded process exit to this Store's exact local Windows Job.
     /// The caller still has to verify the named Job and close the OS source.
     #[cfg(windows)]
@@ -1110,9 +1130,9 @@ pub(super) fn reserve_tx(
     generation: i64,
     policy: Option<&PolicyLoader>,
     interactive_owner_launch: bool,
-) -> Result<()> {
+) -> Result<Option<Value>> {
     if agent.observe_only {
-        return Ok(());
+        return Ok(None);
     }
     if generation <= 0 {
         return Err(Error::new(
@@ -1123,9 +1143,9 @@ pub(super) fn reserve_tx(
 
     let id = parse_agent_id(&agent.id)?;
     let (revision, routes) = definitions::require_routing_policy(tx)?;
-    let binding = definitions::resolve_route(revision, &routes, agent)?;
+    let binding = definitions::resolve_route(tx, revision, &routes, agent)?;
     match reservation_generation_tx(tx, id)? {
-        Some(reserved) if reserved == generation => return Ok(()),
+        Some(reserved) if reserved == generation => return Ok(None),
         Some(reserved) => {
             return Err(Error::new(
                 ErrorCode::CapacityUnavailable,
@@ -1137,6 +1157,7 @@ pub(super) fn reserve_tx(
         None => {}
     }
 
+    let original = definitions::frozen_binding(agent)?;
     require_account_room(
         tx,
         &binding.account_id,
@@ -1186,8 +1207,18 @@ pub(super) fn reserve_tx(
             }
         }
     }
-    bind_agent_account_tx(tx, id, &binding)?;
-    set_reservation_generation_tx(tx, id, None, generation)
+    // A renamed route authorizes admission without rewriting the identity of
+    // a retained native session or dropping its old provider restriction scopes.
+    bind_agent_account_tx(tx, id, original.as_ref().unwrap_or(&binding))?;
+    set_reservation_generation_tx(tx, id, None, generation)?;
+    Ok((original.is_none() && agent.generation > 0).then(|| {
+        json!({
+            "severity": "warning",
+            "reason": "missing_frozen_binding",
+            "current_route_id": binding.route_id,
+            "current_routes_rev": binding.routes_rev,
+        })
+    }))
 }
 
 /// The union keeps the same Agent generation in one slot as its reservation
@@ -1272,7 +1303,7 @@ pub(super) fn migrate_account_bindings_tx(
         let Some(agent) = load_agent_by_num(tx, id)? else {
             continue;
         };
-        match definitions::resolve_route(1, routes, &agent) {
+        match definitions::resolve_route(tx, 1, routes, &agent) {
             Ok(binding) => bind_agent_account_tx(tx, id, &binding)?,
             Err(error) if error.code == ErrorCode::ProfileError => {
                 if let Some(account) = agent.profile_snapshot["account"].as_str() {
@@ -1572,15 +1603,18 @@ impl Store {
         let mut candidate = Agent::new("a1", "routing", harness, profile, 0);
         candidate.profile_snapshot = snapshot.clone();
         let (revision, routes) = definitions::require_routing_policy(&self.connection)?;
-        let binding = match definitions::resolve_route(revision, &routes, &candidate) {
-            Ok(binding) => binding,
-            Err(error) if error.code == ErrorCode::ProfileError => return Ok(Some(error)),
-            Err(error) => return Err(error),
-        };
-        candidate.profile_snapshot[AcceptedRouteBinding::SNAPSHOT_FIELD] =
-            serde_json::to_value(&binding).map_err(|_| {
-                Error::new(ErrorCode::Internal, "route binding could not be encoded")
-            })?;
+        let binding =
+            match definitions::resolve_route(&self.connection, revision, &routes, &candidate) {
+                Ok(binding) => binding,
+                Err(error) if error.code == ErrorCode::ProfileError => return Ok(Some(error)),
+                Err(error) => return Err(error),
+            };
+        if definitions::frozen_binding(&candidate)?.is_none() {
+            candidate.profile_snapshot[AcceptedRouteBinding::SNAPSHOT_FIELD] =
+                serde_json::to_value(&binding).map_err(|_| {
+                    Error::new(ErrorCode::Internal, "route binding could not be encoded")
+                })?;
+        }
         if let Err(error) = provider_holds::launch_probe(&self.connection, &candidate, probe_at) {
             return if error.code == ErrorCode::ProviderHeld {
                 Ok(Some(error))

@@ -811,7 +811,7 @@ pub(crate) async fn start_daemon(data_dir: &Path, json_output: bool) -> Result<u
     let executable = std::env::current_exe()
         .map_err(|error| Failure::new(1, format!("cannot locate Eliot executable: {error}")))?;
     eliot_client::startup::start_daemon_process(&executable, data_dir)
-        .map_err(|error| Failure::new(1, format!("cannot start daemon: {error}")))?;
+        .map_err(Failure::for_read)?;
     let log_path = data_dir.join("logs").join("daemon.log");
     if json_output {
         diag!("daemon starting");

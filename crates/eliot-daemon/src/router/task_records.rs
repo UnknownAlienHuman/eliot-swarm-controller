@@ -3,13 +3,13 @@ use super::*;
 use eliot_core::ErrorCode;
 use eliot_core::api::{
     BindingGetRequest, BindingGetResponse, BindingListRequest, BindingListResponse, SecretScanKey,
-    TaskBudgetApproveRequest, TaskBudgetGetRequest, TaskBudgetView, TaskCancelRequest,
-    TaskControlResponse, TaskCreateRequest, TaskEditRequest, TaskGateDecisionRequest,
-    TaskGateGetRequest, TaskGateGetResponse, TaskGetRequest, TaskGetResponse,
-    TaskInfraFixedRequest, TaskInterruptRequest, TaskKind, TaskListRequest, TaskListResponse,
-    TaskManagerStartRequest, TaskManagerStartResponse, TaskMutationResponse, TaskPlanRequest,
-    TaskPlanResponse, TaskResult, TaskResumeRequest, TaskStatus, TaskSteerRequest, TaskStopRequest,
-    TaskTurnAction, TaskTurnControlGetRequest, TaskTurnControlReceipt, TaskTurnControlState,
+    TaskCancelRequest, TaskControlResponse, TaskCreateRequest, TaskEditRequest,
+    TaskGateDecisionRequest, TaskGateGetRequest, TaskGateGetResponse, TaskGetRequest,
+    TaskGetResponse, TaskInfraFixedRequest, TaskInterruptRequest, TaskKind, TaskListRequest,
+    TaskListResponse, TaskManagerStartRequest, TaskManagerStartResponse, TaskMutationResponse,
+    TaskPlanRequest, TaskPlanResponse, TaskResult, TaskResumeRequest, TaskStatus, TaskSteerRequest,
+    TaskStopRequest, TaskTurnAction, TaskTurnControlGetRequest, TaskTurnControlReceipt,
+    TaskTurnControlState, task_plan_section,
 };
 use eliot_store::{
     SecretScanOutcome, SecretScanWork, Store, TaskCheckStep, TaskCheckWork, TaskDoneObservation,
@@ -18,38 +18,6 @@ use eliot_store::{
 use pulldown_cmark::{Event, Parser, Tag, TagEnd};
 
 impl Router {
-    pub(super) async fn task_budget_get(
-        &self,
-        params: RpcParams<'_, TaskBudgetGetRequest>,
-    ) -> Result<RpcReply<TaskBudgetView>> {
-        let request = params.decode()?;
-        request.validate()?;
-        task_reply(
-            self.inner
-                .store
-                .lock()
-                .await
-                .task_budget(&request.task_id)?,
-        )
-    }
-
-    pub(super) async fn task_budget_approve(
-        &self,
-        params: RpcParams<'_, TaskBudgetApproveRequest>,
-        principal: &Principal,
-    ) -> Result<RpcReply<TaskMutationResponse>> {
-        let request = params.decode()?;
-        let policy = self.secret_policy_snapshot();
-        let mut store = self.inner.store.lock().await;
-        super::owner_inbox::check_binding(&store)?;
-        self.flush_task_controls(&mut store)?;
-        let change =
-            store.approve_task_budget(&principal_name(principal), &request, &policy, now_ms())?;
-        self.flush_task_controls(&mut store)?;
-        self.publish_locked(&change.events);
-        task_reply(change.value)
-    }
-
     pub(super) async fn task_gate_get(
         &self,
         params: RpcParams<'_, TaskGateGetRequest>,
@@ -210,7 +178,7 @@ impl Router {
         &self,
         launch: &SubmitCommand,
     ) -> Result<Option<TaskMutationResponse>> {
-        use eliot_core::api::{GoalDefinition, TaskDefinition, TaskMode};
+        use eliot_core::api::{TaskDefinition, TaskMode};
 
         if let Some(receipt) = self.inner.store.lock().await.launch_task_receipt(launch)? {
             return Ok(Some(receipt));
@@ -233,15 +201,12 @@ impl Router {
             return Ok(None);
         };
         reject_launch_derived_keys(&launch.args)?;
-        let mut prepared = launch.clone();
-        prepared.args["registered_project"] = json!(&project);
-        super::goals::launch::freeze_launch_goal(self, &mut prepared, &Principal::Owner).await?;
-        let Some(goal) = prepared.args.get(eliot_core::PROJECT_CHECK_GOAL_ARG) else {
+        let mut args = launch.args.clone();
+        args["registered_project"] = json!(&project);
+        let Some(goal) = super::goals::launch::resolve_task_launch_goal(self, &args).await? else {
             return Ok(None);
         };
         launch.validate_no_agent_bindings("Task launch omits Agent, turn and request bindings")?;
-        let goal: GoalDefinition = serde_json::from_value(goal.clone())
-            .map_err(|_| Error::new(ErrorCode::SourceIntegrity, "Frozen launch Goal is invalid"))?;
         let unsupported = |detail: &str| {
             Error::new(
                 ErrorCode::Unsupported,
@@ -272,7 +237,6 @@ impl Router {
         }
         if let Some((field, _)) = [
             ("max_turns", goal.max_turns),
-            ("max_rounds", goal.max_rounds),
             ("max_without_progress", goal.max_without_progress),
         ]
         .into_iter()
@@ -713,7 +677,14 @@ impl Router {
         let request = params.decode()?;
         request.validate()?;
         let policy = self.secret_policy_snapshot();
-        let (mut task, definition, attempt, claim_blocker, result, detail) = {
+        let plan_section = task_plan_section(&request.section);
+        if plan_section.is_some() && matches!(principal, Principal::RemoteAccess(_)) {
+            return Err(Error::new(
+                ErrorCode::NotAllowed,
+                "Task plan receipts require the Owner",
+            ));
+        }
+        let (mut task, definition, attempt, claim_blocker, section_value, detail) = {
             let store = self.inner.store.lock().await;
             let (task, definition) = match store.task_definition(&request.task_id) {
                 Ok(task) => task,
@@ -731,8 +702,10 @@ impl Router {
                 return Err(Error::new(ErrorCode::NotAllowed, "Task is unavailable"));
             }
             let (attempt, claim_blocker) = store.task_execution_projection(&request.task_id)?;
-            let result = if request.section == "result" {
-                store.task_result(&request.task_id)?
+            let section_value = if let Some(section) = plan_section {
+                Some(store.task_plan_receipts(&request.task_id, section)?)
+            } else if request.section == "result" {
+                Some(json!(store.task_result(&request.task_id)?))
             } else {
                 None
             };
@@ -753,7 +726,6 @@ impl Router {
                 };
                 Some(eliot_core::api::TaskDetailState {
                     stop,
-                    budget: store.task_budget(&request.task_id)?,
                     usage: store.task_attempt_usage(&request.task_id)?,
                     history: store.task_attempt_history(&request.task_id)?,
                     gate,
@@ -767,7 +739,14 @@ impl Router {
             } else {
                 None
             };
-            (task, definition, attempt, claim_blocker, result, detail)
+            (
+                task,
+                definition,
+                attempt,
+                claim_blocker,
+                section_value,
+                detail,
+            )
         };
         if detail.is_some() {
             task.set_title(&definition.goal, &policy);
@@ -777,7 +756,7 @@ impl Router {
             &definition,
             attempt,
             claim_blocker,
-            result.as_ref(),
+            section_value,
             &request,
             &policy,
         )?;

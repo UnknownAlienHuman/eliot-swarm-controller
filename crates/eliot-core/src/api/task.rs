@@ -501,11 +501,7 @@ impl TaskInfraFixedRequest {
     }
 
     pub fn validate_response(&self, reply: &TaskMutationResponse) -> Result<()> {
-        if reply.id != self.id
-            || reply.task_id != self.task_id
-            || reply.rev != self.expected_rev
-            || validate_ulid(&reply.budget_root_id).is_err()
-        {
+        if reply.id != self.id || reply.task_id != self.task_id || reply.rev != self.expected_rev {
             return Err(invalid_reply());
         }
         Ok(())
@@ -514,18 +510,6 @@ impl TaskInfraFixedRequest {
 
 pub const MAX_TASK_REASON_BYTES: usize = 4096;
 pub const MAX_TASK_GATE_ID_BYTES: usize = 256;
-
-/// Owner request to approve the currently open budget-extension Gate.
-#[derive(Clone, Debug, PartialEq, Eq, JsonSchema, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct TaskBudgetApproveRequest {
-    /// Caller-retained ULID for exact replay.
-    pub id: String,
-    pub task_id: String,
-    pub expected_rev: i64,
-    #[schemars(length(min = 1, max = MAX_TASK_GATE_ID_BYTES), extend("x-maxBytes" = MAX_TASK_GATE_ID_BYTES))]
-    pub gate_id: String,
-}
 
 /// Read the current owner Gate by its Task.
 #[derive(Clone, Debug, PartialEq, Eq, JsonSchema, Deserialize, Serialize)]
@@ -781,30 +765,11 @@ impl TaskGateDecisionRequest {
             || reply.task_id != self.task_id
             || (reply.rev != self.expected_rev
                 && (self.reject.is_some() || self.expected_rev.checked_add(1) != Some(reply.rev)))
-            || validate_ulid(&reply.budget_root_id).is_err()
         {
             return Err(invalid_reply());
         }
         Ok(())
     }
-}
-
-/// Current durable budget state for one Task.
-#[derive(Clone, Debug, PartialEq, JsonSchema, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct TaskBudgetView {
-    pub task_id: String,
-    pub rev: i64,
-    pub status: TaskStatus,
-    pub attempts_left: i64,
-    pub wall_left_ms: i64,
-    pub wall_reserved_ms: i64,
-    pub usd_left: Option<f64>,
-    pub unknown_charge: bool,
-    pub auto_extends: i64,
-    pub gate_id: Option<String>,
-    pub extend_attempts: i64,
-    pub extend_wall_hours: i64,
 }
 
 /// The role of a Task verdict author.  The daemon derives the author Attempt
@@ -1108,26 +1073,32 @@ impl TaskManagerStartRequest {
 pub const MAX_TASK_PLAN_CHILDREN: usize = 10;
 
 #[derive(Clone, Debug, PartialEq, JsonSchema, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct TaskPlanAllocation {
-    pub attempts: u32,
-    pub wall_ms: u64,
-    pub usd: Option<f64>,
-}
-
-#[derive(Clone, Debug, PartialEq, JsonSchema, Deserialize, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum TaskPlanChild {
     Retained {
         task_id: String,
         expected_rev: i64,
         criteria: Vec<String>,
-        allocation: Option<TaskPlanAllocation>,
+        #[serde(
+            default,
+            skip_serializing,
+            rename = "allocation",
+            deserialize_with = "super::definitions::ignore_retired_field"
+        )]
+        #[schemars(skip)]
+        legacy_allocation: (),
     },
     New {
         definition: TaskDefinition,
         criteria: Vec<String>,
-        allocation: TaskPlanAllocation,
+        #[serde(
+            default,
+            skip_serializing,
+            rename = "allocation",
+            deserialize_with = "super::definitions::ignore_retired_field"
+        )]
+        #[schemars(skip)]
+        legacy_allocation: (),
     },
 }
 
@@ -1179,12 +1150,12 @@ impl TaskPlanBody {
         }
         let mut retained = BTreeSet::new();
         for child in &self.0 {
-            let (criteria, allocation) = match child {
+            let criteria = match child {
                 TaskPlanChild::Retained {
                     task_id,
                     expected_rev,
                     criteria,
-                    allocation,
+                    ..
                 } => {
                     validate_ulid(task_id)?;
                     if task_id == parent_id || *expected_rev < 1 || !retained.insert(task_id) {
@@ -1193,15 +1164,15 @@ impl TaskPlanBody {
                             "unique retained children at positive revisions",
                         ));
                     }
-                    (criteria, allocation.as_ref())
+                    criteria
                 }
                 TaskPlanChild::New {
                     definition,
                     criteria,
-                    allocation,
+                    ..
                 } => {
                     definition.validate()?;
-                    (criteria, Some(allocation))
+                    criteria
                 }
             };
             if criteria.is_empty()
@@ -1212,15 +1183,6 @@ impl TaskPlanBody {
                 return Err(Error::invalid_field(
                     "criteria",
                     "unique owner criterion IDs",
-                ));
-            }
-            if allocation.is_some_and(|value| {
-                value.wall_ms > i64::MAX as u64
-                    || value.usd.is_some_and(|usd| !usd.is_finite() || usd < 0.0)
-            }) {
-                return Err(Error::invalid_field(
-                    "allocation",
-                    "nonnegative bounded budget",
                 ));
             }
         }
@@ -1297,13 +1259,11 @@ pub enum TaskEditDisposition {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, JsonSchema, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
 pub struct TaskMutationResponse {
     pub id: String,
     pub task_id: String,
     pub rev: i64,
     pub status: TaskStatus,
-    pub budget_root_id: String,
     pub held_reason: Option<String>,
     pub plan_ready: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1320,7 +1280,6 @@ impl TaskCreateRequest {
         let aggregate = self.definition.mode == TaskMode::Aggregate;
         if reply.id != self.id
             || reply.task_id != self.id
-            || reply.budget_root_id != self.id
             || reply.rev != 1
             || reply.plan_ready
             || (aggregate
@@ -1348,10 +1307,7 @@ impl TaskEditRequest {
     }
 
     pub fn validate_response(&self, reply: &TaskMutationResponse) -> Result<()> {
-        if reply.id != self.id
-            || reply.task_id != self.task_id
-            || validate_ulid(&reply.budget_root_id).is_err()
-        {
+        if reply.id != self.id || reply.task_id != self.task_id {
             return Err(invalid_reply());
         }
         match &reply.edit_disposition {
@@ -1440,42 +1396,7 @@ impl TaskCancelRequest {
     }
 
     pub fn validate_response(&self, reply: &TaskMutationResponse) -> Result<()> {
-        if reply.id != self.id
-            || reply.task_id != self.task_id
-            || reply.rev < self.expected_rev
-            || validate_ulid(&reply.budget_root_id).is_err()
-        {
-            return Err(invalid_reply());
-        }
-        Ok(())
-    }
-}
-
-impl TaskBudgetApproveRequest {
-    pub fn validate(&self) -> Result<()> {
-        validate_ulid(&self.id)?;
-        validate_ulid(&self.task_id)?;
-        if self.expected_rev < 1 {
-            return Err(Error::invalid_field(
-                "expected_rev",
-                "positive Task revision",
-            ));
-        }
-        if !valid_text(&self.gate_id) || self.gate_id.len() > MAX_TASK_GATE_ID_BYTES {
-            return Err(Error::invalid_field(
-                "gate_id",
-                "nonblank Gate ID up to 256 UTF-8 bytes",
-            ));
-        }
-        Ok(())
-    }
-
-    pub fn validate_response(&self, reply: &TaskMutationResponse) -> Result<()> {
-        if reply.id != self.id
-            || reply.task_id != self.task_id
-            || reply.rev < self.expected_rev
-            || validate_ulid(&reply.budget_root_id).is_err()
-        {
+        if reply.id != self.id || reply.task_id != self.task_id || reply.rev < self.expected_rev {
             return Err(invalid_reply());
         }
         Ok(())
@@ -1499,7 +1420,6 @@ const fn default_list_limit() -> usize {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, JsonSchema, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
 pub struct TaskSummary {
     pub task_id: String,
     pub project_id: String,
@@ -1510,7 +1430,6 @@ pub struct TaskSummary {
     pub kind: TaskKind,
     pub mode: TaskMode,
     pub review: bool,
-    pub budget_root_id: String,
     pub creation_workflow_rev: i64,
     pub plan_ready: bool,
     pub exported_rev: Option<i64>,
@@ -1539,7 +1458,6 @@ impl TaskSummary {
         if validate_ulid(&self.task_id).is_err()
             || (!self.project_id.is_empty()
                 && (!valid_text(&self.project_id) || self.project_id.len() > 256))
-            || validate_ulid(&self.budget_root_id).is_err()
             || self.rev < 1
             || self.r#gen < 0
             || self.creation_workflow_rev < 1
@@ -1617,14 +1535,33 @@ pub struct TaskGetRequest {
     pub offset: Option<usize>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, JsonSchema, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct TaskBudgetGetRequest {
-    pub task_id: String,
-}
-
 fn default_task_section() -> String {
     "task.md".to_owned()
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum TaskPlanSection<'a> {
+    Proposals { after: Option<&'a str> },
+    Proposal { id: &'a str, after: i64 },
+}
+
+/// The plan section pages proposal summaries by ULID and replay receipts by Event sequence.
+pub fn task_plan_section(section: &str) -> Option<TaskPlanSection<'_>> {
+    if section == "plan" {
+        return Some(TaskPlanSection::Proposals { after: None });
+    }
+    let selector = section.strip_prefix("plan:")?;
+    if let Some(after) = selector.strip_prefix("after:") {
+        validate_ulid(after).ok()?;
+        return Some(TaskPlanSection::Proposals { after: Some(after) });
+    }
+    let (id, after) = if let Some((id, after)) = selector.split_once(':') {
+        (id, after.parse().ok()?)
+    } else {
+        (selector, 0)
+    };
+    validate_ulid(id).ok()?;
+    (after >= 0).then_some(TaskPlanSection::Proposal { id, after })
 }
 
 pub fn task_definition_source_index(section: &str) -> Option<usize> {
@@ -1661,7 +1598,6 @@ pub struct TaskGetResponse {
 #[derive(Clone, Debug, PartialEq, JsonSchema, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct TaskDetailState {
-    pub budget: TaskBudgetView,
     #[serde(default)]
     pub usage: super::TaskUsageView,
     #[serde(default)]
@@ -1971,7 +1907,8 @@ impl TaskGetRequest {
                 | "checks"
                 | "result"
                 | "sources"
-        ) || task_definition_source_index(&self.section).is_some() && self.rev.is_some())
+        ) || task_plan_section(&self.section).is_some()
+            || task_definition_source_index(&self.section).is_some() && self.rev.is_some())
             || self.rev.is_some_and(|rev| rev < 1)
             || self
                 .content_digest
@@ -1998,10 +1935,6 @@ impl TaskGetRequest {
         if let Some(detail) = &reply.detail {
             detail.usage.validate()?;
             detail.history.validate(&self.task_id)?;
-            TaskBudgetGetRequest {
-                task_id: self.task_id.clone(),
-            }
-            .validate_response(&detail.budget)?;
             TaskGateGetRequest {
                 task_id: self.task_id.clone(),
                 workspace_id: None,
@@ -2009,26 +1942,21 @@ impl TaskGetRequest {
             .validate_response(&TaskGateGetResponse {
                 gate: detail.gate.clone(),
             })?;
-            if detail.budget.rev != reply.task.rev
-                || detail.budget.status != reply.task.status
-                || detail.gate.as_ref().is_some_and(|gate| {
-                    gate.rev != reply.task.rev
-                        || gate.r#gen != reply.task.r#gen
-                        || matches!(gate.subject, TaskGateSubject::Cleanup { .. })
-                })
-                || detail.stop.as_ref().is_some_and(|stop| {
-                    stop.scope.validate().is_err()
-                        || stop.scope.task != self.task_id
-                        || stop.scope.rev > reply.task.rev
-                        || reply.attempt.as_ref().map_or(
-                            stop.scope.r#gen != reply.task.r#gen,
-                            |attempt| {
-                                stop.scope.attempt_id != attempt.id
-                                    || stop.scope.r#gen != attempt.r#gen
-                            },
-                        )
-                })
-            {
+            if detail.gate.as_ref().is_some_and(|gate| {
+                gate.rev != reply.task.rev
+                    || gate.r#gen != reply.task.r#gen
+                    || matches!(gate.subject, TaskGateSubject::Cleanup { .. })
+            }) || detail.stop.as_ref().is_some_and(|stop| {
+                stop.scope.validate().is_err()
+                    || stop.scope.task != self.task_id
+                    || stop.scope.rev > reply.task.rev
+                    || reply.attempt.as_ref().map_or(
+                        stop.scope.r#gen != reply.task.r#gen,
+                        |attempt| {
+                            stop.scope.attempt_id != attempt.id || stop.scope.r#gen != attempt.r#gen
+                        },
+                    )
+            }) {
                 return Err(invalid_reply());
             }
         }
@@ -2049,32 +1977,6 @@ impl TaskGetRequest {
             || reply.next_offset.is_some_and(|next| {
                 reply.offset.checked_add(reply.text.len()) != Some(next) || next <= reply.offset
             })
-        {
-            return Err(invalid_reply());
-        }
-        Ok(())
-    }
-}
-
-impl TaskBudgetGetRequest {
-    pub fn validate(&self) -> Result<()> {
-        validate_ulid(&self.task_id)
-    }
-
-    pub fn validate_response(&self, reply: &TaskBudgetView) -> Result<()> {
-        if reply.task_id != self.task_id
-            || reply.rev < 1
-            || reply.attempts_left < 0
-            || reply.wall_left_ms < 0
-            || reply.wall_reserved_ms < 0
-            || reply.usd_left.is_some_and(|usd| !usd.is_finite())
-            || reply.auto_extends < 0
-            || reply
-                .gate_id
-                .as_deref()
-                .is_some_and(|gate| !valid_text(gate) || gate.len() > MAX_TASK_GATE_ID_BYTES)
-            || reply.extend_attempts < 0
-            || reply.extend_wall_hours < 0
         {
             return Err(invalid_reply());
         }

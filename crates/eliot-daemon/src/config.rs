@@ -1752,6 +1752,8 @@ struct ProfileEntry {
     #[serde(default)]
     collaboration_mode: Option<String>,
     #[serde(default)]
+    cyber_access_program: Option<core::CyberAccessProgram>,
+    #[serde(default)]
     permissions: Option<String>,
     #[serde(default)]
     approval_policy: Option<String>,
@@ -1994,7 +1996,12 @@ pub(crate) fn resolve_profile_cached(
 
 /// Launch-time profile resolution over already parsed source text. The same
 /// path validates an edited draft before `settings.save` replaces the file,
-/// so a saved profile is one the next launch can resolve.
+/// so a saved profile is one the next launch can resolve. Only the requested
+/// profile closure is validated here (the name itself plus the child, account
+/// and proxy references its own freeze steps check): one invalid sibling name
+/// must not fence resolving an unrelated valid profile. Unrelated names are
+/// reported lazily when they are resolved; `settings.save` still covers every
+/// profile by resolving each one.
 fn resolve_profile_in(config: &FileConfig, source: &str, name: &str) -> core::Result<Value> {
     validate_profile_name(name)?;
     if config.profiles.len() > MAX_PROFILES {
@@ -2002,39 +2009,6 @@ fn resolve_profile_in(config: &FileConfig, source: &str, name: &str) -> core::Re
             ErrorCode::ProfileError,
             "config.toml: profiles: profile count exceeds 256 entries",
         ));
-    }
-    for (profile_name, entry) in &config.profiles {
-        if validate_profile_name(profile_name).is_err() {
-            return Err(config_error_at(
-                source,
-                entry.span().start,
-                "profiles",
-                "invalid profile name",
-                ErrorCode::ProfileError,
-            ));
-        }
-    }
-    for (account_name, entry) in &config.accounts {
-        if validate_profile_name(account_name).is_err() {
-            return Err(config_error_at(
-                source,
-                entry.span().start,
-                "accounts",
-                "invalid account name",
-                ErrorCode::ProfileError,
-            ));
-        }
-    }
-    for (proxy_name, entry) in &config.proxies {
-        if validate_profile_name(proxy_name).is_err() {
-            return Err(config_error_at(
-                source,
-                entry.span().start,
-                "proxies",
-                "invalid proxy name",
-                ErrorCode::ProfileError,
-            ));
-        }
     }
     let entry = config.profiles.get(name).ok_or_else(|| {
         core::Error::new(
@@ -3016,6 +2990,12 @@ fn snapshot_from_entry(
                     && entry.project_doc_max_bytes.is_some(),
                 "project_doc_max_bytes has no mapping on this harness",
             ),
+            (
+                "cyber_access_program",
+                !ProfileCapabilities::of(harness).cyber_access_program
+                    && entry.cyber_access_program.is_some(),
+                "cyber access programs have no mapping on this harness",
+            ),
         ],
     )?;
     let mapping = ProfileCapabilities::of(harness)
@@ -3063,6 +3043,18 @@ fn snapshot_from_entry(
     };
     let mut snapshot = profile_snapshot(harness, model, effort);
     (mapping.fields)(&native, &mut snapshot).map_err(native_refusal)?;
+    if let Some(program) = entry.cyber_access_program {
+        snapshot.insert(
+            "cyber_access_program".to_owned(),
+            serde_json::to_value(program).map_err(|_| {
+                site.error(
+                    "cyber_access_program",
+                    "could not encode selected cyber access program",
+                    ErrorCode::ProfileError,
+                )
+            })?,
+        );
+    }
     if !entry.process_requirements.is_empty() {
         snapshot.insert(
             "process_requirements".to_owned(),
@@ -3289,6 +3281,17 @@ fn insert_profile_tail(
 /// Used by the `models.catalog` aggregate to merge profile-scoped provider
 /// previews independently of the ad-hoc read.
 pub(crate) fn profile_names_for_harness(data_root: &Path, harness: &str) -> Vec<String> {
+    matching_profile_names(data_root, |entry| entry.harness.trim() == harness)
+}
+
+pub(crate) fn profiles_with_cyber_access_program(data_root: &Path) -> Vec<String> {
+    matching_profile_names(data_root, |entry| entry.cyber_access_program.is_some())
+}
+
+fn matching_profile_names(
+    data_root: &Path,
+    matches: impl Fn(&ProfileEntry) -> bool,
+) -> Vec<String> {
     let source = match read_config_source(data_root) {
         Ok(Some(source)) => source,
         _ => return Vec::new(),
@@ -3300,7 +3303,7 @@ pub(crate) fn profile_names_for_harness(data_root: &Path, harness: &str) -> Vec<
     let mut names: Vec<String> = config
         .profiles
         .iter()
-        .filter(|(_, entry)| entry.get_ref().harness.trim() == harness)
+        .filter(|(_, entry)| matches(entry.get_ref()))
         .map(|(name, _)| name.clone())
         .collect();
     names.sort();

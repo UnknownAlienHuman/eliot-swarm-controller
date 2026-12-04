@@ -1,11 +1,9 @@
-use super::owner_inbox::OwnerInboxItemSink;
 use super::*;
 use eliot_core::ErrorCode;
 use eliot_core::api::auth_login::{
     AuthConsoleIdentity, AuthDesktopClaimResponse, AuthDesktopReportRequest,
     AuthDesktopReportResponse, AuthDesktopState, AuthDesktopWork, AuthLoginStatus,
 };
-use eliot_core::api::{OwnerAction, OwnerInboxItem, OwnerInboxKind, SwarmLiveness};
 
 const COOLDOWN_MS: i64 = 5 * 60 * 1000;
 const CLAIM_TIMEOUT_MS: i64 = 15 * 1000;
@@ -551,74 +549,4 @@ fn settle_auth_holds(tx: &Transaction<'_>, harness: &str, now: i64) -> Result<Ve
         )?);
     }
     Ok(events)
-}
-
-pub(super) fn project_harness_auth(
-    db: &Connection,
-    now: i64,
-    items: &mut dyn OwnerInboxItemSink,
-    _liveness: &mut SwarmLiveness,
-    keys: &[&dyn rusqlite::ToSql],
-) -> Result<()> {
-    let mut statement = db.prepare_cached(if keys.is_empty() {
-        "SELECT harness, revision, phase, first_seen, signed_out, recovered FROM harness_auth WHERE resolved=0"
-    } else {
-        "SELECT harness, revision, phase, first_seen, signed_out, recovered FROM harness_auth WHERE resolved=0 AND harness=?1"
-    }).map_err(sql_error!())?;
-    let mut rows = statement.query(keys).map_err(sql_error!())?;
-    while let Some(row) = rows.next().map_err(sql_error!())? {
-        let harness: String = row.get(0).map_err(sql_error!())?;
-        let revision: String = row.get(1).map_err(sql_error!())?;
-        let phase: String = row.get(2).map_err(sql_error!())?;
-        let first_seen: i64 = row.get(3).map_err(sql_error!())?;
-        let signed_out: bool = row.get(4).map_err(sql_error!())?;
-        let recovered: bool = row.get(5).map_err(sql_error!())?;
-        let detail = match phase.as_str() {
-            "open" => "The sign-in window is open. Complete sign-in with the vendor.",
-            "queued" if recovered => "A sign-in claim expired. Swarm queued it again.",
-            "queued" => "Swarm is waiting for the interactive desktop to handle sign-in.",
-            "claimed" => "Swarm is waiting for the desktop to confirm the sign-in window.",
-            "unknown" => {
-                "Swarm could not confirm whether the sign-in window opened. Complete sign-in with the vendor to clear this item."
-            }
-            "closed" if recovered => "The previous sign-in console process exited.",
-            "closed" => "The sign-in window closed. Swarm is checking the vendor sign-in status.",
-            "failed" => "The desktop could not open the vendor sign-in window.",
-            _ => "This installation has no supported interactive vendor sign-in command.",
-        };
-        let choices = (!matches!(phase.as_str(), "unsupported" | "unknown"))
-            .then(|| OwnerAction {
-                choice: "sign_in".to_owned(),
-                method: "auth.login".to_owned(),
-                args: json!({"harness": harness, "revision": revision}),
-                confirmation: None,
-            })
-            .into_iter()
-            .collect();
-        items.push(OwnerInboxItem {
-            kind: OwnerInboxKind::HarnessAuth,
-            subject: harness,
-            revision,
-            age_ms: now.saturating_sub(first_seen),
-            reason: if phase == "unknown" {
-                "auth_attempt_unknown"
-            } else if signed_out {
-                "auth_required"
-            } else {
-                "auth_requested"
-            }
-            .to_owned(),
-            detail: Some(detail.to_owned()),
-            recommended: None,
-            choices,
-            instructions: None,
-            envelope: None,
-            wait: None,
-            group: None,
-            blocks_work: false,
-            outcome_unknown: phase == "unknown",
-            audit_history: None,
-        });
-    }
-    Ok(())
 }

@@ -20,9 +20,67 @@ impl Store {
         is_parked(&self.connection, id)
     }
 
-    /// Page only Stops admitted by a cancelled preparation. Repeat the
+    /// On the first upgrade from a release without a commit event, recover
+    /// the preparation binding from the exact shutdown receipt being booted.
+    pub fn import_update_commit(&mut self, attempt: &str, now: i64) -> Result<Option<Event>> {
+        let Some((principal, method, digest, result)) = write_binding(&self.connection, attempt)?
+        else {
+            return Ok(None);
+        };
+        if principal != "owner"
+            || method != "daemon.shutdown"
+            || decode_json(&result)?["mode"] != "restart"
+        {
+            return Ok(None);
+        }
+        let preparations = {
+            let mut query = self
+                .connection
+                .prepare(
+                    "SELECT DISTINCT json_extract(c.args,'$.update_stop_preparation')
+                 FROM commands c JOIN agents a ON a.id=c.target AND a.generation=c.generation
+                 WHERE c.verb='stop' AND c.principal='owner' AND c.state='applied'
+                   AND c.expected_turn_id IS NOT NULL
+                   AND json_type(c.args,'$.update_stop_preparation')='text'
+                   AND a.state='stopped' AND a.archived=0",
+                )
+                .map_err(sql_error!())?;
+            let rows = query
+                .query_map([], |row| row.get::<_, String>(0))
+                .map_err(sql_error!())?;
+            rows.collect::<std::result::Result<Vec<_>, _>>()
+                .map_err(sql_error!())?
+        };
+        for restart_id in preparations {
+            let payload = json!({"mode":"restart","restart_id":restart_id,"backup":true,"lossless_drain":true});
+            if canonical::digest(&payload)?.as_slice() != digest {
+                continue;
+            }
+            self.ensure_writer_healthy()?;
+            let tx = self
+                .connection
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(sql_error!())?;
+            let already_recorded = tx
+                .query_row(
+                    "SELECT EXISTS (SELECT 1 FROM events WHERE kind='daemon.update_committed'
+                   AND json_extract(data,'$.restart_id')=?1)",
+                    [&restart_id],
+                    |row| row.get::<_, bool>(0),
+                )
+                .map_err(sql_error!())?;
+            let event = (!already_recorded)
+                .then(|| record_update_committed(&tx, &restart_id, now))
+                .transpose()?;
+            commit_transaction(tx, &self.write_faulted)?;
+            return Ok(event);
+        }
+        Ok(None)
+    }
+
+    /// Page only Stops admitted by a settled update preparation. Repeat the
     /// generation and authority checks when admitting their continuations.
-    pub fn cancelled_update_stops(
+    pub fn settled_update_stops(
         &self,
         restart_id: Option<&str>,
         after: Option<(i64, i64)>,
@@ -41,7 +99,8 @@ impl Store {
                AND c.state IN ('accepted','queued','dispatched','unknown','applied','failed')
                AND a.archived=0 AND (a.depth,c.rowid)>(?2,?3)
                AND (?1 IS NULL OR json_extract(c.args,'$.update_stop_preparation')=?1)
-               AND EXISTS (SELECT 1 FROM events e WHERE e.kind='daemon.update_cancelled'
+               AND EXISTS (SELECT 1 FROM events e
+                     WHERE e.kind IN ('daemon.update_cancelled','daemon.update_committed')
                      AND json_extract(e.data,'$.restart_id')=
                            json_extract(c.args,'$.update_stop_preparation'))
              ORDER BY a.depth,c.rowid LIMIT ?4",
@@ -60,7 +119,7 @@ impl Store {
             let command = load_command(&self.connection, &id)?.ok_or_else(|| {
                 Error::new(
                     ErrorCode::SourceIntegrity,
-                    "cancelled update Stop disappeared",
+                    "settled update Stop disappeared",
                 )
             })?;
             Ok((cursor, command))
@@ -164,13 +223,25 @@ pub(super) fn park_new(tx: &Transaction<'_>, restart_id: &str, id: &str) -> Resu
 }
 
 /// Mark the exact preparation in the transaction that seals its restart.
-pub(super) fn seal(tx: &Transaction<'_>, restart_id: &str) -> Result<()> {
+pub(super) fn seal(tx: &Transaction<'_>, restart_id: &str, now: i64) -> Result<Event> {
     tx.execute(
         "UPDATE restart_deferred_sends SET sealed=1 WHERE restart_id=?1",
         [restart_id],
     )
     .map_err(sql_error!())?;
-    Ok(())
+    record_update_committed(tx, restart_id, now)
+}
+
+fn record_update_committed(tx: &Transaction<'_>, restart_id: &str, now: i64) -> Result<Event> {
+    insert_daemon_event(
+        tx,
+        now,
+        "daemon.update_committed",
+        "daemon",
+        None,
+        None,
+        json!({"restart_id": restart_id}),
+    )
 }
 
 impl Store {

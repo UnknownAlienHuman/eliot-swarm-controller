@@ -6,6 +6,8 @@
 //! <https://learn.chatgpt.com/docs/app-server> and
 //! <https://learn.chatgpt.com/docs/models>, plus upstream protocol sources at
 //! <https://github.com/openai/codex/tree/main/codex-rs/app-server-protocol/src>.
+//! Cyber access-program metadata and turn selection were verified against
+//! installed Codex 0.173.0's generated experimental schema.
 //!
 //! Upstream license inspected once via `openai/codex` LICENSE (Apache-2.0):
 //! no SDK/model-loop code is copied here and no full generated schema is
@@ -15,7 +17,7 @@
 //! L2.2 control verbs (steer/interrupt/deltas) return with a real caller.
 
 use eliot_core::{
-    ProviderRestriction, ProviderRestrictionKind,
+    CyberAccessProgram, ProviderRestriction, ProviderRestrictionKind,
     api::{ProviderResponseWithheldDetection, ProviderResponseWithheldFact},
 };
 use serde::{Deserialize, Serialize};
@@ -93,6 +95,14 @@ pub struct NativeReasoningEffortOption {
     pub reasoning_effort: String,
 }
 
+/// Cyber access program advertisements in fresh `v2/ModelListResponse.json`.
+/// Keep advertised values as strings so newer server programs remain readable.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NativeModelAccessPrograms {
+    pub cyber: Vec<String>,
+}
+
 /// Minimal `Model` from fresh `v2/ModelListResponse.json`.
 /// Required keys kept exact; everything else is optional/ignored.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -106,6 +116,8 @@ pub struct NativeModelEntry {
     pub is_default: bool,
     pub default_reasoning_effort: String,
     pub supported_reasoning_efforts: Vec<NativeReasoningEffortOption>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub available_access_programs: Option<NativeModelAccessPrograms>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_service_tier: Option<String>,
     #[serde(default)]
@@ -487,6 +499,8 @@ pub struct NativeTurnStartParams {
     pub sandbox_policy: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_user_message_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cyber_access_program: Option<CyberAccessProgram>,
 }
 
 // ---------------------------------------------------------------------------

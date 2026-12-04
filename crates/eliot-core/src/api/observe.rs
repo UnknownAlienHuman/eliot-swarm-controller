@@ -672,6 +672,8 @@ pub struct HarnessDoctorResponse {
     pub harnesses: Vec<DoctorHarnessEntry>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub profile_command_issues: Vec<ProfileCommandIssue>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub profile_cyber_access_program_issues: std::collections::BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub profile_first_calls: Vec<super::usage::ProfileFirstCallInput>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]

@@ -53,7 +53,7 @@ impl NativeStdioConfig for CodexStdioConfig {
     }
 
     /// These installed 0.167.1 item deltas are high-volume but intentionally
-    /// outside the normalized event projection. Skip them before the lossy
+    /// outside the normalized event projection. Skip them before the bounded
     /// queue; unrecognized methods still reach the event task for diagnostics.
     fn consumes_notification(method: &str) -> bool {
         !matches!(

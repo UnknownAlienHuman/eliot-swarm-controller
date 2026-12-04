@@ -3,8 +3,7 @@
 use super::{DEFAULT_LIMIT, MAX_LIMIT, mutations::nullable, reads::validate_identifier};
 use crate::ErrorCode;
 use crate::limits::MAX_COMMAND_ID_BYTES;
-use crate::routing::validate_provider_scope;
-use crate::{Error, ProviderHold, Result};
+use crate::{Error, ProviderHold, Result, validate_provider_scope};
 use serde::{Deserialize, Serialize};
 
 #[derive(schemars::JsonSchema, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

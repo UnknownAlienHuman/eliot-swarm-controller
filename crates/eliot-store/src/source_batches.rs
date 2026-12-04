@@ -573,8 +573,7 @@ fn is_late_task_fact(event: &NativeEvent) -> bool {
         && matches!(
             event.data["code"].as_str(),
             Some(
-                "task_budget_wall_exhausted"
-                    | "runtime_deadline"
+                "runtime_deadline"
                     | "task_shutdown_interrupt"
                     | "task_turn_control_receipt"
                     | "task_correction_receipt"
@@ -641,18 +640,16 @@ impl Store {
             native_children::require_retained_grant(&self.connection, producer, batch)?;
         }
         let agent = parse_agent_id(&batch.agent_id)?;
-        let Some(source) =
+        if let Some(source) =
             load_source_state(&self.connection, agent, batch.generation, &batch.source)?
-        else {
-            return Ok(None);
-        };
-        let digest = batch.semantic_digest().map_err(|_| {
-            Error::new(
-                ErrorCode::SourceIntegrity,
-                "invalid Agent journal batch digest",
-            )
-        })?;
-        if source.last_batch_id.as_deref() == Some(&batch.batch_id) {
+            && source.last_batch_id.as_deref() == Some(&batch.batch_id)
+        {
+            let digest = batch.semantic_digest().map_err(|_| {
+                Error::new(
+                    ErrorCode::SourceIntegrity,
+                    "invalid Agent journal batch digest",
+                )
+            })?;
             let (Some(first_seq), Some(last_seq)) =
                 (source.last_batch_first_seq, source.last_batch_last_seq)
             else {

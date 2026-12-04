@@ -18,6 +18,45 @@ pub(super) enum UnavailableChild {
     Retired,
 }
 
+/// A bounded native child observation completed outside the event actor.
+pub(super) enum ChildReadback {
+    LateActivity(LateChildActivity),
+    UnannouncedParents {
+        owned: String,
+        candidates: Vec<(String, String)>,
+    },
+    TurnModel {
+        child: String,
+        terminal: ChildTerminal,
+        model: Option<String>,
+    },
+}
+
+pub(super) struct ChildTerminal {
+    turn_id: String,
+    status: NativeTurnStatus,
+    native_status: String,
+    data: Value,
+}
+
+pub(super) struct LateChildActivity {
+    sequence: u64,
+    producer: String,
+    turn: String,
+    site: &'static str,
+    activity: OwnedSubAgentActivity,
+    terminal: bool,
+    method: String,
+    params: Value,
+    bytes: usize,
+}
+
+struct OwnedSubAgentActivity {
+    thread: String,
+    kind: String,
+    item_id: String,
+}
+
 pub(super) struct ChildState {
     binding: ChildBinding,
     writes_blocked: bool,
@@ -204,6 +243,11 @@ pub(super) struct ChildThreads {
     pub(super) parents: HashMap<String, String>,
     pub(super) spawn_items: HashMap<String, String>,
     pub(super) spawn_turns: HashMap<String, String>,
+    unannounced_readback_pending: bool,
+    late_activity_sequence: u64,
+    late_activity_next: u64,
+    late_activity_results: BTreeMap<u64, LateChildActivity>,
+    late_activity_bytes: usize,
 }
 
 #[derive(Default, PartialEq, Eq)]
@@ -337,16 +381,131 @@ impl ChildThreads {
     }
 }
 impl EventProcessor {
-    pub(super) async fn handle_late_sub_agent_activity(
-        &mut self,
-        method: &str,
-        params: &Value,
-    ) -> bool {
+    pub(super) async fn handle_child_readback(&mut self, result: ChildReadback) {
+        match result {
+            ChildReadback::LateActivity(result) => {
+                // A completed lookup cannot overtake the earlier spawn announcement.
+                self.children
+                    .late_activity_results
+                    .insert(result.sequence, result);
+                while let Some(result) = self
+                    .children
+                    .late_activity_results
+                    .remove(&self.children.late_activity_next)
+                {
+                    self.children.late_activity_next =
+                        self.children.late_activity_next.wrapping_add(1);
+                    self.apply_late_child_activity(result).await;
+                }
+            }
+            ChildReadback::UnannouncedParents { owned, candidates } => {
+                self.children.unannounced_readback_pending = false;
+                if self.status.thread_id.as_deref() != Some(&owned) {
+                    return;
+                }
+                let mut candidates: BTreeMap<String, String> = candidates.into_iter().collect();
+                while let Some((child, parent)) = candidates
+                    .iter()
+                    .find(|(_, parent)| {
+                        *parent == &owned
+                            || self
+                                .child_states
+                                .get(*parent)
+                                .is_some_and(|state| state.ready_committed)
+                    })
+                    .map(|(child, parent)| (child.clone(), parent.clone()))
+                {
+                    candidates.remove(&child);
+                    if self.children.is_unconfirmed(&child)
+                        && self.children.confirm(&owned, &child).is_ok()
+                    {
+                        self.children.parents.insert(child.clone(), parent);
+                        if let Err(error) = self.ensure_child_registered(&child).await {
+                            let reason = format!(
+                                "Codex child readback could not be committed ({})",
+                                error.code
+                            );
+                            self.stream_source()
+                                .note_event_failure(&error, &reason)
+                                .await;
+                        }
+                    }
+                }
+            }
+            ChildReadback::TurnModel {
+                child,
+                terminal,
+                model,
+            } => {
+                if !self.child_terminal_readbacks.remove(&child) {
+                    return;
+                }
+                if let Err(error) = self.finish_child_turn(&child, terminal, model).await
+                    && error.failure_where.as_deref() != Some("plugin.events.put")
+                {
+                    let reason = format!(
+                        "Codex child turn/completed could not be normalized ({})",
+                        error.code
+                    );
+                    self.record_child_gap_visible(&child, &reason).await;
+                }
+                if self.child_early_lost.remove(&child) {
+                    self.record_child_gap_visible(
+                        &child,
+                        "Codex child frame buffer exceeded its bound during terminal readback",
+                    )
+                    .await;
+                }
+                let _ = self.flush_child_buffer(&child).await;
+            }
+        }
+    }
+
+    async fn apply_late_child_activity(&mut self, result: LateChildActivity) {
+        let LateChildActivity {
+            producer,
+            turn,
+            site,
+            activity,
+            terminal,
+            method,
+            params,
+            bytes,
+            ..
+        } = result;
+        self.children.late_activity_bytes = self.children.late_activity_bytes.saturating_sub(bytes);
+        if !terminal {
+            self.handle_owned_notification(method, params).await;
+            return;
+        }
+        if !self.status.ready || self.status.thread_id.as_deref() != Some(&producer) {
+            return;
+        }
+        if activity.kind == "started" && self.children.confirm(&producer, &activity.thread).is_ok()
+        {
+            let _ = self
+                .bind_sub_agent_activity(&producer, &activity.thread, Some(&turn), true)
+                .await;
+        }
+        let activity = SubAgentActivity {
+            thread: &activity.thread,
+            kind: &activity.kind,
+            item_id: &activity.item_id,
+        };
+        let _ = self
+            .record_sub_agent_activity(&producer, &turn, site, activity)
+            .await;
+    }
+
+    pub(super) fn handle_late_sub_agent_activity(&mut self, method: &str, params: &Value) -> bool {
         let site = match method {
             "item/started" => "codex.native_rpc.late_subagent.item_started",
             "item/completed" => "codex.native_rpc.late_subagent.item_completed",
             _ => return false,
         };
+        if self.child_readbacks.len() >= MAX_CHILD_THREADS {
+            return false;
+        }
         let (Some(producer), Some(turn)) = (params["threadId"].as_str(), params["turnId"].as_str())
         else {
             return false;
@@ -365,39 +524,61 @@ impl EventProcessor {
         if activity.thread == producer {
             return false;
         }
+        let bytes = serde_json::to_vec(params)
+            .map(|encoded| encoded.len())
+            .unwrap_or(MAX_CHILD_BUFFER_BYTES.saturating_add(1));
+        if bytes > MAX_CHILD_BUFFER_BYTES
+            || self.children.late_activity_bytes.saturating_add(bytes) > MAX_CHILD_BUFFER_BYTES
+        {
+            return false;
+        }
         let terminal = self
             .status
             .last_turn
             .as_ref()
             .is_some_and(|last| last.turn_id == turn && last.terminal);
-        if !terminal
-            && !crate::host::find_owned_turn(
-                &self.native,
+        let activity = OwnedSubAgentActivity {
+            thread: activity.thread.to_owned(),
+            kind: activity.kind.to_owned(),
+            item_id: activity.item_id.to_owned(),
+        };
+        let sequence = self.children.late_activity_sequence;
+        self.children.late_activity_sequence = self.children.late_activity_sequence.wrapping_add(1);
+        self.children.late_activity_bytes = self.children.late_activity_bytes.saturating_add(bytes);
+        let native = self.native.clone();
+        let producer = producer.to_owned();
+        let turn = turn.to_owned();
+        let method = method.to_owned();
+        let params = params.clone();
+        self.child_readbacks.spawn(async move {
+            let terminal = terminal
+                || crate::host::find_owned_turn(
+                    &native,
+                    &producer,
+                    &turn,
+                    Instant::now() + EVENT_DEADLINE,
+                )
+                .await
+                .ok()
+                .flatten()
+                .is_some_and(|turn| {
+                    matches!(
+                        turn["status"].as_str(),
+                        Some("completed" | "interrupted" | "failed")
+                    )
+                });
+            ChildReadback::LateActivity(LateChildActivity {
+                sequence,
                 producer,
                 turn,
-                Instant::now() + EVENT_DEADLINE,
-            )
-            .await
-            .ok()
-            .flatten()
-            .is_some_and(|turn| {
-                matches!(
-                    turn["status"].as_str(),
-                    Some("completed" | "interrupted" | "failed")
-                )
+                site,
+                activity,
+                terminal,
+                method,
+                params,
+                bytes,
             })
-        {
-            return false;
-        }
-
-        if activity.kind == "started" && self.children.confirm(producer, activity.thread).is_ok() {
-            let _ = self
-                .bind_sub_agent_activity(producer, activity.thread, Some(turn), true)
-                .await;
-        }
-        let _ = self
-            .record_sub_agent_activity(producer, turn, site, activity)
-            .await;
+        });
         true
     }
 
@@ -422,80 +603,60 @@ impl EventProcessor {
         }
     }
 
-    pub(super) async fn reconcile_unannounced_children(
-        &mut self,
-        frames: &mpsc::Receiver<NativeFrame>,
-    ) {
+    pub(super) fn reconcile_unannounced_children(&mut self, frames: &mpsc::Receiver<NativeFrame>) {
         if self.children.settlement == ChildSettlement::Open || self.children.has_pending() {
             return;
         }
         if self.children.settlement == ChildSettlement::ReadbackPending {
             self.children.settlement = ChildSettlement::Draining;
             if self.loss_reason.is_none() && !self.writes_blocked && !self.gap_reported {
-                self.read_unannounced_child_parents().await;
+                self.start_unannounced_child_readback();
+            } else {
+                self.finish_unannounced_children();
             }
         }
         // A spawn announcement can arrive while thread/read is in flight.
-        if frames.is_empty() {
+        if frames.is_empty() && !self.children.unannounced_readback_pending {
             self.finish_unannounced_children();
         }
     }
 
-    async fn read_unannounced_child_parents(&mut self) {
+    fn start_unannounced_child_readback(&mut self) {
         let Some(owned) = self.status.thread_id.clone() else {
             return;
         };
-        let deadline = Instant::now() + EVENT_DEADLINE;
-        let mut candidates = BTreeMap::new();
-        for child in &self.children.unconfirmed {
-            if Instant::now() >= deadline {
-                break;
-            }
-            let response = self
-                .native
-                .call(
-                    "thread/read",
-                    json!({"threadId": child, "includeTurns": false}),
-                    deadline,
-                )
-                .await;
-            if let Ok(value) = response
-                && let Ok(ThreadReadback { thread }) = serde_json::from_value(value)
-                && thread["id"].as_str() == Some(child)
-                && let Some(parent) = readback_parent(&thread)
-            {
-                candidates.insert(child.clone(), parent.to_owned());
-            }
-        }
-        // A readback only proves the immediate parent. Register a descendant
-        // after its own parent is bound to this generation and acknowledged.
-        while let Some((child, parent)) = candidates
+        let children: Vec<String> = self
+            .children
+            .unconfirmed
             .iter()
-            .find(|(_, parent)| {
-                *parent == &owned
-                    || self
-                        .child_states
-                        .get(*parent)
-                        .is_some_and(|s| s.ready_committed)
-            })
-            .map(|(child, parent)| (child.clone(), parent.clone()))
-        {
-            candidates.remove(&child);
-            if self.children.is_unconfirmed(&child) && self.children.confirm(&owned, &child).is_ok()
-            {
-                // thread/read carries ancestry, without the initiating turn.
-                self.children.parents.insert(child.clone(), parent);
-                if let Err(error) = self.ensure_child_registered(&child).await {
-                    let reason = format!(
-                        "Codex child readback could not be committed ({})",
-                        error.code
-                    );
-                    self.stream_source()
-                        .note_event_failure(&error, &reason)
-                        .await;
+            .take(MAX_CHILD_THREADS)
+            .cloned()
+            .collect();
+        let native = self.native.clone();
+        self.children.unannounced_readback_pending = true;
+        self.child_readbacks.spawn(async move {
+            let deadline = Instant::now() + EVENT_DEADLINE;
+            let mut candidates = Vec::new();
+            for child in children {
+                if Instant::now() >= deadline {
+                    break;
+                }
+                if let Ok(value) = native
+                    .call(
+                        "thread/read",
+                        json!({"threadId": child, "includeTurns": false}),
+                        deadline,
+                    )
+                    .await
+                    && let Ok(ThreadReadback { thread }) = serde_json::from_value(value)
+                    && thread["id"].as_str() == Some(child.as_str())
+                    && let Some(parent) = readback_parent(&thread)
+                {
+                    candidates.push((child, parent.to_owned()));
                 }
             }
-        }
+            ChildReadback::UnannouncedParents { owned, candidates }
+        });
     }
 
     fn finish_unannounced_children(&mut self) {
@@ -798,6 +959,16 @@ impl EventProcessor {
         ) {
             return;
         }
+        if self.child_terminal_readbacks.contains(&child_thread) {
+            self.buffer_child_frame(
+                &child_thread,
+                BufferedNativeFrame::Notification {
+                    method: method.to_owned(),
+                    params,
+                },
+            );
+            return;
+        }
         if method == "thread/started" {
             if let Err(error) = self.observe_thread_started(&params).await {
                 self.handle_thread_started_error(&child_thread, error).await;
@@ -924,6 +1095,10 @@ impl EventProcessor {
         if queue.len() >= MAX_EARLY_FRAMES_PER_CHILD
             || self.child_buffer_bytes.saturating_add(size) > MAX_CHILD_BUFFER_BYTES
         {
+            if self.child_terminal_readbacks.contains(child_thread) {
+                self.child_early_lost.insert(child_thread.to_owned());
+                return;
+            }
             let discarded: usize = queue.iter().map(child_frame_size).sum();
             queue.clear();
             self.child_buffer_bytes = self.child_buffer_bytes.saturating_sub(discarded);
@@ -1176,6 +1351,9 @@ impl EventProcessor {
     }
 
     async fn flush_child_buffer(&mut self, child_thread: &str) -> Result<()> {
+        if self.child_terminal_readbacks.contains(child_thread) {
+            return Ok(());
+        }
         let Some(mut queue) = self.child_buffers.remove(child_thread) else {
             return Ok(());
         };
@@ -1259,6 +1437,13 @@ impl EventProcessor {
                 BufferedNativeFrame::Request { id, method, params } => {
                     self.reject_child_request(id, &method, &params).await;
                 }
+            }
+            if self.child_terminal_readbacks.contains(child_thread) {
+                // The terminal is held separately. Keep the following frames in FIFO order.
+                if !queue.is_empty() {
+                    self.child_buffers.insert(child_thread.to_owned(), queue);
+                }
+                break;
             }
         }
         if let Some(error) = first_unresolved {
@@ -1597,18 +1782,70 @@ impl EventProcessor {
                 )
             })?;
         self.settle_spawn_window_for(child_thread);
-        let effective_model = if let Some(model) = self
+        let turn = notification.turn;
+        let mut data = json!({"turn_id": turn.id, "status": turn_status(&turn.status)});
+        let policy = SecretPolicy::new(self.secrets.iter().cloned());
+        attach_native_error(&mut data, turn.error.as_ref(), &policy);
+        let terminal = ChildTerminal {
+            turn_id: turn.id,
+            status: turn.status,
+            native_status,
+            data,
+        };
+        let state = self
             .child_states
             .get(child_thread)
-            .and_then(|state| state.effective_model.as_ref())
-            .filter(|(turn_id, _)| turn_id == &notification.turn.id)
-            .map(|(_, model)| model.clone())
+            .ok_or_else(|| Error::new(ErrorCode::BadState, "Codex child state missing"))?;
+        let effective_model = state
+            .effective_model
+            .as_ref()
+            .filter(|(turn_id, _)| turn_id == &terminal.turn_id)
+            .map(|(_, model)| model.clone());
+        if effective_model.is_none()
+            && terminal.status != NativeTurnStatus::InProgress
+            && self.accept_frames
+            && self.child_readbacks.len() < MAX_CHILD_THREADS
+            && let Some(home) = self.codex_home.clone()
         {
-            Some(model)
-        } else {
-            self.read_child_turn_model(child_thread, &notification.turn.id)
-                .await
-        };
+            let native = self.native.clone();
+            let secrets = self.secrets.clone();
+            let child = child_thread.to_owned();
+            let native_ref = state.binding.native_ref.clone();
+            self.child_terminal_readbacks.insert(child.clone());
+            self.child_readbacks.spawn(async move {
+                let model = super::read_child_turn_model(
+                    &native,
+                    &home,
+                    &native_ref,
+                    &child,
+                    &terminal.turn_id,
+                    &secrets,
+                )
+                .await;
+                ChildReadback::TurnModel {
+                    child,
+                    terminal,
+                    model,
+                }
+            });
+            return Ok(());
+        }
+        self.finish_child_turn(child_thread, terminal, effective_model)
+            .await
+    }
+
+    async fn finish_child_turn(
+        &mut self,
+        child_thread: &str,
+        terminal: ChildTerminal,
+        effective_model: Option<String>,
+    ) -> Result<()> {
+        let ChildTerminal {
+            turn_id,
+            status,
+            native_status,
+            mut data,
+        } = terminal;
         let host = self.host.clone();
         let credential = self.credential.clone();
         let sink = &mut self.sink;
@@ -1616,7 +1853,7 @@ impl EventProcessor {
             .child_states
             .get_mut(child_thread)
             .ok_or_else(|| Error::new(ErrorCode::BadState, "Codex child state missing"))?;
-        if notification.turn.status == NativeTurnStatus::InProgress {
+        if status == NativeTurnStatus::InProgress {
             return state
                 .record_gap(
                     sink,
@@ -1626,7 +1863,7 @@ impl EventProcessor {
                 )
                 .await;
         }
-        if matches!(&notification.turn.status, NativeTurnStatus::Other) {
+        if matches!(&status, NativeTurnStatus::Other) {
             state
                 .record_unclassified(
                     child_thread,
@@ -1638,18 +1875,14 @@ impl EventProcessor {
                 )
                 .await?;
         }
-        let status_text = turn_status(&notification.turn.status);
-        let mut data = json!({
-            "turn_id": notification.turn.id,
-            "status": status_text,
-        });
+        let status_text = turn_status(&status);
         if let Some(model) = effective_model {
             data["effective_model"] = Value::String(model);
         }
-        if matches!(&notification.turn.status, NativeTurnStatus::Other) {
+        if matches!(&status, NativeTurnStatus::Other) {
             data["outcome"] = json!("unknown");
         }
-        let active = state.lifecycle.active_turn.as_deref() == Some(notification.turn.id.as_str());
+        let active = state.lifecycle.active_turn.as_deref() == Some(turn_id.as_str());
         let snapshots = active.then(|| state.turn_usage.take()).flatten();
         let turn_usage = snapshots.as_ref().and_then(TurnUsageSnapshots::expenditure);
         if let Some(usage) = turn_usage {
@@ -1660,26 +1893,19 @@ impl EventProcessor {
                 )
             })?;
         }
-        let policy = SecretPolicy::new(self.secrets.iter().cloned());
-        attach_native_error(&mut data, notification.turn.error.as_ref(), &policy);
         if let Some(text) = state.final_text.as_deref() {
             attach_final_text(&mut data, text);
         }
-        let native_id = event_id(
-            child_thread,
-            &notification.turn.id,
-            &notification.turn.id,
-            "turn.completed",
-        )?;
+        let native_id = event_id(child_thread, &turn_id, &turn_id, "turn.completed")?;
         state
             .commit_event(sink, &host, &credential, "turn.completed", native_id, data)
             .await?;
         if state
             .late_turn_usage
             .as_ref()
-            .is_none_or(|(turn, _)| turn != &notification.turn.id)
+            .is_none_or(|(turn, _)| turn != &turn_id)
         {
-            state.late_turn_usage = Some((notification.turn.id, snapshots));
+            state.late_turn_usage = Some((turn_id, snapshots));
         }
         if active || state.lifecycle.active_turn.is_none() {
             state.final_text = None;
@@ -1687,25 +1913,6 @@ impl EventProcessor {
             state.lifecycle.completed(Some(&status_text));
         }
         Ok(())
-    }
-
-    async fn read_child_turn_model(&self, child_thread: &str, turn_id: &str) -> Option<String> {
-        let home = self.codex_home.clone()?;
-        let native_ref = self
-            .child_states
-            .get(child_thread)?
-            .binding
-            .native_ref
-            .clone();
-        super::read_child_turn_model(
-            &self.native,
-            &home,
-            &native_ref,
-            child_thread,
-            turn_id,
-            &self.secrets,
-        )
-        .await
     }
 
     async fn observe_child_spawn(

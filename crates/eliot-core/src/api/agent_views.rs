@@ -169,6 +169,7 @@ pub fn agent_status_line(
             ProviderRestrictionKind::ModelRemoved => "model unavailable",
             ProviderRestrictionKind::ModelMismatch => "model mismatch",
             ProviderRestrictionKind::Breaker => "route breaker open",
+            ProviderRestrictionKind::Outage => "provider outage",
         };
         let waiting_for_provider = active_turn.is_some()
             && (matches!(
@@ -1456,6 +1457,16 @@ pub struct ProjectGitPublicationView {
     pub task_publication: TaskPublicationMode,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hardened: Option<HardenedGitHubPublication>,
+}
+
+impl ProjectGitPublicationView {
+    pub fn supports_hardened_task_publication(&self) -> bool {
+        self.hardened.as_ref().is_none_or(|policy| {
+            self.task_publication == TaskPublicationMode::Main
+                || (self.task_publication == TaskPublicationMode::PullRequest
+                    && policy.app.is_none())
+        })
+    }
 }
 
 #[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

@@ -482,7 +482,7 @@ impl PluginHost {
             )
         })?;
         let deadline = Instant::now() + Duration::from_secs(90);
-        let value = tokio::time::timeout_at(deadline, async {
+        let result = tokio::time::timeout_at(deadline, async {
             client
                 .begin_task_effect(scope, op_id, METHOD, &params)
                 .await?;
@@ -494,7 +494,17 @@ impl PluginHost {
             client.call(METHOD, params, deadline).await
         })
         .await
-        .map_err(|_| Error::new(ErrorCode::Unknown, "Task input deadline elapsed"))??;
+        .map_err(|_| Error::new(ErrorCode::Unknown, "Task input deadline elapsed"))?;
+        if result
+            .as_ref()
+            .is_err_and(eliot_core::api::harness::is_codex_account_fence)
+        {
+            let mut store = self.state.store.lock().await;
+            current_task_input_context(&store, scope, &runtime)?;
+            let events = store.hold_task_provider_auth(scope, now_ms())?;
+            self.state.bus.publish(&events);
+        }
+        let value = result?;
         value
             .get("turn_id")
             .and_then(Value::as_str)
@@ -1142,6 +1152,9 @@ impl PluginHost {
             .await;
         let turn = match turn {
             Ok(turn) => turn,
+            Err(error) if eliot_core::api::harness::is_codex_account_fence(&error) => {
+                return Err(error);
+            }
             Err(error) => {
                 if let Some(native_session) = receipt.native_session.as_ref()
                     && self

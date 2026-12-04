@@ -2278,7 +2278,19 @@ fn admit_start_postlude_tx(
                 .checked_add(1)
                 .ok_or_else(|| Error::new(ErrorCode::BadState, "generation overflow"))?
         };
-        capacity::reserve_tx(tx, &agent, generation, policy, interactive_owner_launch)?;
+        if let Some(warning) =
+            capacity::reserve_tx(tx, &agent, generation, policy, interactive_owner_launch)?
+        {
+            events.push(insert_daemon_command_event(
+                tx,
+                now,
+                "route.binding_repaired",
+                Some(agent_num),
+                command.generation,
+                &request.id,
+                warning,
+            )?);
+        }
     }
     Ok((command, linked_command))
 }
@@ -2686,8 +2698,10 @@ fn submit_tx_mode(
 }
 
 /// Candidate `c` is an admitted launch or user SEND, including an explicit
-/// Resume's linked input. Use the same predicate for admission and backfill.
-/// The trim set is Unicode White_Space, matching Rust's command validation.
+/// Resume's linked input and a handoff brief: the brief is the successor's
+/// first Owner task text when its launch carries none. Use the same predicate
+/// for admission and backfill. The trim set is Unicode White_Space, matching
+/// Rust's command validation.
 pub(super) const FIRST_OWNER_MESSAGE_PREDICATE: &str = "
     c.principal = 'owner'
     AND c.state <> 'rejected'
@@ -2700,6 +2714,9 @@ pub(super) const FIRST_OWNER_MESSAGE_PREDICATE: &str = "
     AND (c.verb = 'launch' AND json_type(c.args, '$._provider_probe') IS NULL
          OR c.verb = 'send' AND json_type(c.args, '$.notice_kind') IS NULL
          AND (c.parent_command IS NULL OR c.link_kind = 'selector'
+              OR c.link_kind = 'handoff' AND EXISTS (
+                  SELECT 1 FROM commands p WHERE p.id = c.parent_command
+                    AND p.verb = 'handoff')
               OR c.link_kind = 'send' AND EXISTS (
                   SELECT 1 FROM commands p WHERE p.id = c.parent_command
                     AND p.verb = 'resume'

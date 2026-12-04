@@ -3,8 +3,8 @@ mod task_child_usage;
 pub(crate) use task_child_usage::{TaskChildFrame, TaskChildUsageTracker};
 mod warnings;
 use self::children::{
-    ChildState, ChildThreads, UnavailableChild, spawned_item_id, spawned_parent_thread,
-    top_level_parent_thread,
+    ChildReadback, ChildState, ChildThreads, UnavailableChild, spawned_item_id,
+    spawned_parent_thread, top_level_parent_thread,
 };
 use crate::native_child::{
     ChildBinding, binding_from_ack, build_registration, is_admission_rejection, register_child,
@@ -39,6 +39,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::time::Instant as StdInstant;
 use tokio::{
     sync::{mpsc, oneshot, watch},
+    task::{JoinError, JoinSet},
     time::{Instant, timeout_at},
 };
 
@@ -233,6 +234,7 @@ pub(crate) struct EventStatus {
     pub stopped: bool,
     pub session_history_failure_at: Option<Instant>,
     pub compaction: Option<CompactionProgress>,
+    pub network_permission_revoked: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -333,6 +335,15 @@ enum Control {
     BeginStop {
         reply: oneshot::Sender<Result<()>>,
     },
+    BeginRestart {
+        reply: oneshot::Sender<Result<()>>,
+    },
+    ReplaceTransport {
+        native: NativeClient,
+        frames: mpsc::Receiver<NativeFrame>,
+        stream: watch::Receiver<StreamState>,
+        reply: oneshot::Sender<Result<()>>,
+    },
     EndStop {
         reply: oneshot::Sender<Result<()>>,
     },
@@ -431,6 +442,8 @@ struct EventProcessor {
     unavailable_children: HashMap<String, UnavailableChild>,
     child_early_lost: HashSet<String>,
     child_pending: HashMap<String, ChildRegistration>,
+    child_readbacks: JoinSet<ChildReadback>,
+    child_terminal_readbacks: HashSet<String>,
     children: ChildThreads,
     /// The native transport itself was lost (queue overflow, unplanned close,
     /// malformed frame, unplanned reader end): facts may be missing, so the source
@@ -588,6 +601,25 @@ impl EventHandle {
         self.send(|reply| Control::BeginStop { reply }).await
     }
 
+    pub(crate) async fn begin_restart(&self) -> Result<()> {
+        self.send(|reply| Control::BeginRestart { reply }).await
+    }
+
+    pub(crate) async fn replace_transport(
+        &self,
+        native: NativeClient,
+        frames: mpsc::Receiver<NativeFrame>,
+        stream: watch::Receiver<StreamState>,
+    ) -> Result<()> {
+        self.send(|reply| Control::ReplaceTransport {
+            native,
+            frames,
+            stream,
+            reply,
+        })
+        .await
+    }
+
     pub async fn end_stop(&self) -> Result<()> {
         self.send(|reply| Control::EndStop { reply }).await
     }
@@ -693,6 +725,8 @@ impl EventProcessor {
             unavailable_children: HashMap::new(),
             child_early_lost: HashSet::new(),
             child_pending: HashMap::new(),
+            child_readbacks: JoinSet::new(),
+            child_terminal_readbacks: HashSet::new(),
             children: ChildThreads::default(),
             transport_loss: false,
             source_health_attempted: false,
@@ -770,6 +804,15 @@ impl EventProcessor {
                 let _ = reply.send(Ok(()));
                 true
             }
+            Control::BeginRestart { reply } => {
+                let result = self.require_idle_restart();
+                if result.is_ok() {
+                    self.stop_drain.begin();
+                }
+                let _ = reply.send(result);
+                true
+            }
+            Control::ReplaceTransport { .. } => unreachable!("handled by the transport loop"),
             Control::EndStop { reply } => {
                 if let StopRequest::Ready(receipt) = self.stop_drain.request(
                     reply,
@@ -800,6 +843,25 @@ impl EventProcessor {
                 false
             }
         }
+    }
+
+    fn require_idle_restart(&self) -> Result<()> {
+        if let Some(reason) = self.status.failure.as_ref().or(self.loss_reason.as_ref()) {
+            return Err(Error::new(ErrorCode::NativeNotDispatched, reason.clone()));
+        }
+        if !self.status.ready
+            || self.status.active_turn_id.is_some()
+            || self.status.active_command_id.is_some()
+            || self.status.compaction.is_some()
+            || self.status.source_unknown
+            || !self.pending_requests.is_empty()
+        {
+            return Err(Error::new(
+                ErrorCode::NativeNotDispatched,
+                "Codex event source has no confirmed idle restart boundary",
+            ));
+        }
+        Ok(())
     }
 
     async fn handle_stream_state(&mut self, current: StreamState) {
@@ -883,44 +945,19 @@ impl EventProcessor {
                     self.handle_child_notification(&method, params).await;
                     return;
                 }
-                if self.handle_late_sub_agent_activity(&method, &params).await {
+                if self.handle_late_sub_agent_activity(&method, &params) {
                     return;
                 }
-                // Only a non-retrying error for the owned thread itself
-                // can corroborate a SEND without an exact native turn ID.
-                // Turn-scoped notices may belong to an earlier request.
-                if method == "error"
-                    && self.status.ready
-                    && self.status.thread_id.as_deref().is_some_and(|thread| {
-                        params["threadId"].as_str() == Some(thread)
-                            && params["turnId"].is_null()
-                            && params["willRetry"] == false
-                            && params["error"]["message"]
-                                .as_str()
-                                .is_some_and(crate::native::types::history_missing_tool_output)
-                    })
-                {
-                    self.status.session_history_failure_at = Some(Instant::now());
-                }
-                if self.should_buffer(&method, &params) {
-                    self.buffer.push(
-                        BufferedNativeFrame::Notification { method, params },
-                        &mut self.loss_reason,
-                    );
-                } else if let Err(error) = self.process_notification(&method, params).await {
-                    // Method and error code only: no native payload text.
-                    let reason = format!(
-                        "Codex {method} notification could not be normalized ({})",
-                        error.code
-                    );
-                    self.stream_source()
-                        .note_event_failure(&error, &reason)
-                        .await;
-                }
+                self.handle_owned_notification(method, params).await;
             }
             None => {
-                self.stop_drain.mark_drained();
                 self.accept_frames = false;
+                // The pump has failed pending RPCs before closing the queue.
+                // Apply their receipts before settling child state and stop.
+                while let Some(readback) = self.child_readbacks.join_next().await {
+                    self.apply_child_readback(readback).await;
+                }
+                self.stop_drain.mark_drained();
                 if !self.stop_drain.is_planned() {
                     // Unplanned reader end: the transport is over.
                     self.transport_loss = true;
@@ -941,6 +978,50 @@ impl EventProcessor {
                     receipt.finish(self.finish_stop().await);
                 }
             }
+        }
+    }
+
+    async fn handle_owned_notification(&mut self, method: String, params: Value) {
+        // Only a non-retrying error for the owned thread itself
+        // can corroborate a SEND without an exact native turn ID.
+        // Turn-scoped notices may belong to an earlier request.
+        if method == "error"
+            && self.status.ready
+            && self.status.thread_id.as_deref().is_some_and(|thread| {
+                params["threadId"].as_str() == Some(thread)
+                    && params["turnId"].is_null()
+                    && params["willRetry"] == false
+                    && params["error"]["message"]
+                        .as_str()
+                        .is_some_and(crate::native::types::history_missing_tool_output)
+            })
+        {
+            self.status.session_history_failure_at = Some(Instant::now());
+        }
+        if self.should_buffer(&method, &params) {
+            self.buffer.push(
+                BufferedNativeFrame::Notification { method, params },
+                &mut self.loss_reason,
+            );
+        } else if let Err(error) = self.process_notification(&method, params).await {
+            // Method and error code only: no native payload text.
+            let reason = format!(
+                "Codex {method} notification could not be normalized ({})",
+                error.code
+            );
+            self.stream_source()
+                .note_event_failure(&error, &reason)
+                .await;
+        }
+    }
+
+    async fn apply_child_readback(
+        &mut self,
+        readback: std::result::Result<ChildReadback, JoinError>,
+    ) {
+        match readback {
+            Ok(readback) => self.handle_child_readback(readback).await,
+            Err(_) => self.defer_gap("Codex child readback worker ended without a receipt"),
         }
     }
 
@@ -1526,7 +1607,7 @@ impl EventProcessor {
             }
             let result = match frame {
                 BufferedNativeFrame::Notification { method, params } => {
-                    if self.handle_late_sub_agent_activity(&method, &params).await {
+                    if self.handle_late_sub_agent_activity(&method, &params) {
                         continue;
                     }
                     self.process_notification(&method, params).await
@@ -2655,6 +2736,11 @@ impl EventProcessor {
         };
         if terminal_committed {
             self.late_turn_usage = Some((notification.turn.id.clone(), turn_usage_snapshot));
+            self.status.network_permission_revoked |= notification.turn.status
+                == NativeTurnStatus::Failed
+                && notification.turn.error.as_ref().is_some_and(|error| {
+                    error.message.trim() == crate::host::NETWORK_PERMISSION_REVOKED
+                });
         }
         let closed_requests = self
             .transport_requests
@@ -2967,15 +3053,26 @@ pub(crate) fn task_native_fact(
             if notification.turn.status == NativeTurnStatus::Failed
                 && let Some(error) = notification.turn.error.as_ref()
             {
-                // `failure_origin` only reports provider when Codex supplied
-                // a recognized structured error taxonomy.  In particular, a
-                // free-form message alone remains harness evidence.
-                if error.failure_origin() == eliot_core::FailureOrigin::Provider {
+                let withheld = error.response_withheld_fact();
+                if let Some(fact) = &withheld {
+                    crate::native::types::attach_response_withheld_fact(&mut data, fact);
+                    data["origin"] = json!("provider");
+                    data["origin_evidence"] =
+                        json!("Codex confirmed a response withheld for provider authentication");
+                } else if error.failure_origin() == eliot_core::FailureOrigin::Provider {
                     data["origin"] = json!("provider");
                     data["origin_evidence"] =
                         json!("CodexErrorInfo reports a structured upstream failure");
                 }
-                if let Some(restriction) = error.task_provider_restriction() {
+                let restriction = withheld
+                    .map(|_| eliot_core::ProviderRestriction {
+                        kind: eliot_core::ProviderRestrictionKind::Auth,
+                        retry_after: None,
+                        code: Some("provider_response_withheld".to_owned()),
+                        http_status: None,
+                    })
+                    .or_else(|| error.task_provider_restriction());
+                if let Some(restriction) = restriction {
                     let value = serde_json::to_value(restriction).map_err(|_| {
                         Error::new(
                             ErrorCode::Internal,
@@ -3198,6 +3295,26 @@ async fn run(
             }
             control = controls.recv() => {
                 match control {
+                    Some(Control::ReplaceTransport { native, frames: replacement, stream: replacement_stream, reply }) => {
+                        let result = if processor.stop_drain.is_drained() {
+                            processor.require_idle_restart()
+                        } else {
+                            Err(Error::new(ErrorCode::Unknown, "Codex old event stream has not drained"))
+                        };
+                        if result.is_ok() {
+                            frames = replacement;
+                            stream = replacement_stream;
+                            processor.native = native;
+                            processor.stop_drain = StopDrain::default();
+                            processor.accept_frames = true;
+                            processor.status.network_permission_revoked = false;
+                            processor.resolved_transport_ids.clear();
+                            processor.resolved_transport_order.clear();
+                            processor.status.native_drained = false;
+                            let _ = status_tx.send(processor.status.clone());
+                        }
+                        let _ = reply.send(result);
+                    }
                     Some(control) => {
                         if !processor.handle_control(control).await {
                             break;
@@ -3205,6 +3322,9 @@ async fn run(
                     }
                     None => break,
                 }
+            }
+            Some(readback) = processor.child_readbacks.join_next(), if !processor.child_readbacks.is_empty() => {
+                processor.apply_child_readback(readback).await;
             }
             frame = frames.recv(), if accept_frames => {
                 if frame.is_none() {
@@ -3217,8 +3337,12 @@ async fn run(
         if frames.is_empty() {
             // Give any already queued spawn announcements first claim on the
             // early frames, then resolve remaining ancestry by native readback.
-            processor.reconcile_unannounced_children(&frames).await;
-            processor.report_gap_if_queue_empty(frames.is_empty()).await;
+            processor.reconcile_unannounced_children(&frames);
+            processor
+                .report_gap_if_queue_empty(
+                    frames.is_empty() && processor.child_readbacks.is_empty(),
+                )
+                .await;
         }
         // Full gaps close the Store gate when committed. A batch failure can
         // latch input locally without such a gap. Report that before exposing

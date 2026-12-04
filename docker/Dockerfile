@@ -3,6 +3,9 @@ FROM rust:1.100.1-trixie@sha256:93e5c1d19bd4c5af43700bb09111ce7de1f34e1658ce9a6e
 ARG ELIOT_GIT_SHA
 RUN useradd --uid 10001 --create-home swarm \
     && install -d -o 10001 -g 10001 /src /target
+# Lint the Linux-only code paths the Windows CI gate never sees. Build stage
+# only: the runtime image stays free of toolchains.
+RUN rustup component add clippy
 WORKDIR /src
 ENV CARGO_HOME=/home/swarm/.cargo CARGO_TARGET_DIR=/target RUSTUP_TOOLCHAIN=1.100.1 \
     CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 CARGO_INCREMENTAL=0

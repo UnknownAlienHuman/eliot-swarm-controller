@@ -5,6 +5,7 @@
 
 use std::time::Duration;
 
+use eliot_core::canonical_json_sha256;
 use serde_json::{Map, Value, json};
 use tokio::time::Instant;
 
@@ -81,7 +82,7 @@ struct HandlerBinding {
 struct Observation {
     event: usize,
     turn: String,
-    started_at: i64,
+    summary: [u8; 32],
     status: &'static str,
 }
 
@@ -164,30 +165,38 @@ impl TaskHooks {
         }) else {
             return;
         };
-        let Some(started_at) = run["startedAt"].as_i64().filter(|at| *at >= 0) else {
-            return;
-        };
-        let status = match run["status"].as_str() {
-            Some("completed") => "continued",
-            Some("failed") if timed_out(run) => "timed_out",
-            _ => "failed",
-        };
-        // The native ID identifies the handler. A timestamp can collapse
-        // repeated summaries for diagnostics only.
-        if let Some(prior) = self.observations.iter().find(|prior| {
-            prior.event == event && prior.turn == turn && prior.started_at == started_at
-        }) {
-            self.incomplete |= prior.status != status;
+        if run["startedAt"].as_i64().is_none_or(|at| at < 0) {
             return;
         }
         if self.observations.len() == MAX_OBSERVATIONS {
             self.incomplete = true;
             return;
         }
+        let Ok(summary) = canonical_json_sha256(run) else {
+            self.incomplete = true;
+            return;
+        };
+        // The handler ID repeats and native timestamps have second precision.
+        // Equal summaries leave the invocation count ambiguous, while a
+        // different summary can still supply an observation for this turn.
+        if self
+            .observations
+            .iter()
+            .any(|prior| prior.event == event && prior.turn == turn && prior.summary == summary)
+        {
+            self.incomplete = true;
+            return;
+        }
+        let status = match run["status"].as_str() {
+            Some("completed") => "continued",
+            Some("blocked") => "blocked",
+            Some("failed") if timed_out(run) => "timed_out",
+            _ => "failed",
+        };
         self.observations.push(Observation {
             event,
             turn: turn.to_owned(),
-            started_at,
+            summary,
             status,
         });
     }

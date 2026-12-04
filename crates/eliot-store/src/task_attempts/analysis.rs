@@ -7,7 +7,7 @@ use eliot_core::api::{
     TaskVerdictSubject,
 };
 use eliot_core::{
-    AnalysisSubject, AttemptRole, AttemptStatus, BudgetCharge, CommandScope, NativeWorkEvidence,
+    AnalysisSubject, AttemptRole, AttemptStatus, CommandScope, NativeWorkEvidence,
     RouteIndependence, TaskAttempt, TaskExecutionEvent,
     api::{RouteQualificationBinding, TaskStatus, WorkflowDefinition},
 };
@@ -303,7 +303,7 @@ impl Store {
             }
             let summary = task_summary(tx,&scope.task)?;
             let value = TaskMutationResponse {id:request.id.clone(),task_id:summary.task_id,rev:summary.rev,
-                status:summary.status,budget_root_id:summary.budget_root_id,held_reason:summary.held_reason,plan_ready:summary.plan_ready,edit_disposition:None};
+                status:summary.status,held_reason:summary.held_reason,plan_ready:summary.plan_ready,edit_disposition:None};
             let receipt = VerdictReceipt::Recorded { response: value.clone(), verdict: Box::new(verdict) };
             insert_task_admission_tx(tx,&request.id,&principal,"task.verdict",&digest,&scope.task,&receipt,now)?;
             Ok(Change {value,events})
@@ -381,23 +381,6 @@ impl Store {
             let review = require_review_input(tx, &state)?;
             if review.subject != *subject || review.author.attempt_id == scope.attempt_id {
                 return Err(Error::new(ErrorCode::StaleSubject, "Reviewer admission differs from the frozen result"));
-            }
-            let (wall, reserved, usd_left, unresolved) = super::super::tasks::budget_balance(tx, &scope.task)?;
-            if state.attempts_left <= 0 || wall <= 0 || unresolved || usd_left.is_some_and(|left| left <= 0.0) {
-                return super::hold_task_budget_tx(tx, &scope.task, &scope.op_id, now);
-            }
-            if wall <= reserved {
-                let missing_elapsed: bool = db!(tx.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM task_attempts a
-                     JOIN task_attempt_custody c USING(task_id,gen,attempt_id)
-                     JOIN task_runtime_intents i USING(task_id,gen,attempt_id)
-                     WHERE a.task_id=?1 AND a.role='executor' AND a.status='parked'
-                       AND c.stop_proof_json IS NOT NULL AND i.budget_wall_ms>0)",
-                    [&scope.task], |row| row.get(0),
-                ));
-                let reason = if missing_elapsed { "review_budget_receipt_missing" } else { "review_budget_reserved" };
-                super::super::tasks::sync_task_wait_tx(tx, &scope.task, Some(reason), now)?;
-                return Ok(Vec::new());
             }
             if matches!(subject, TaskVerdictSubject::CodeCandidate { .. }) {
                 let clean = match &review.clean_scan_key {
@@ -514,17 +497,6 @@ impl Store {
                 .frozen_range
                 .as_ref()
                 .is_some_and(|(tree, tip)| &scan.tree != tree || &scan.tip != tip)
-        {
-            return Ok(Change {
-                value: false,
-                events: Vec::new(),
-            });
-        }
-        let (wall, reserved, usd_left, unresolved) = budget_balance(tx, &subject.task_id)?;
-        if state.attempts_left <= 0
-            || wall <= reserved
-            || unresolved
-            || usd_left.is_some_and(|left| left <= 0.0)
         {
             return Ok(Change {
                 value: false,
@@ -664,13 +636,18 @@ pub(super) fn record_analyst_exit_tx(
     let Some(author) = author else {
         return Ok(None);
     };
+    if super::super::provider_holds::task_route_hold_on(tx, &analyst.route_binding, None)?.is_some()
+    {
+        super::super::tasks::restore_analysis_author_tx(tx, &state.task_id, &analyst.id, &author)?;
+        return Ok(None);
+    }
     let restarts = super::super::tasks::record_task_analyst_failure_tx(
         tx,
         &state.task_id,
         &analyst.id,
         &author,
     )?;
-    if restarts == 3 && state.attempts_left > 0 {
+    if restarts == 3 {
         super::infra::schedule_local_retry_tx(
             tx,
             &state.task_id,
@@ -816,9 +793,11 @@ fn admit_independent_attempt_tx(
         .map_err(sql_error!())?;
     let routes = definitions::routes(tx)?;
     let workflow = task_verdict_workflow(tx, &scope.task)?;
-    let (_, _, usd, _) = budget_balance(tx, &scope.task)?;
     let author_family = analysis_author_family_on(tx, author)?;
     let mut selected = None;
+    let mut candidate_count = 0usize;
+    let mut held_count = 0usize;
+    let mut held_scope = None;
     for choice in choices {
         if workflow.review.independence == "require"
             && choice.independence == RouteIndependence::SameModel
@@ -840,22 +819,36 @@ fn admit_independent_attempt_tx(
                 &route.model,
                 &route.family,
             )
-            || super::role_route_admission_blocker_on(
-                tx,
-                &project_id,
-                &choice.binding,
-                &choice.qualification,
-                usd.is_some(),
-                Some(scope),
-            )?
-            .is_some()
         {
+            continue;
+        }
+        candidate_count = candidate_count.saturating_add(1);
+        let blocker = super::role_route_admission_blocker_on(
+            tx,
+            &project_id,
+            &choice.binding,
+            &choice.qualification,
+            Some(scope),
+        )?;
+        if let Some(blocker) = blocker {
+            if blocker.reason == eliot_core::ClaimBlockerReason::Hold {
+                held_count = held_count.saturating_add(1);
+                if held_scope.is_none() {
+                    held_scope = blocker.blocking_ids.first().cloned();
+                }
+            }
             continue;
         }
         selected = Some(choice);
         break;
     }
     let Some(choice) = selected else {
+        if candidate_count > 0
+            && candidate_count == held_count
+            && let Some(scope) = held_scope
+        {
+            super::super::provider_holds::activate_task_route_hold_wait_tx(tx, &scope, now)?;
+        }
         return Ok(None);
     };
     let ttl = if role == AttemptRole::Reviewer {
@@ -885,7 +878,6 @@ fn admit_independent_attempt_tx(
         )),
         r#gen: scope.r#gen,
         authorized_rev: scope.rev,
-        budget_charge: BudgetCharge::Reserved,
         route_binding: choice.binding.clone(),
         deadline_ms,
         status: AttemptStatus::Starting,
@@ -2142,7 +2134,6 @@ pub(super) fn resolve_review_stop_tx(
                 && !has_children
                 && runtime.attempt.role == AttemptRole::Executor
                 && runtime.attempt.status == AttemptStatus::Parked
-                && runtime.attempt.budget_charge == BudgetCharge::Spent
                 && runtime
                     .workspace
                     .as_ref()
@@ -2192,17 +2183,6 @@ pub(super) fn resolve_review_stop_tx(
             ..review.author
         };
         events.extend(enter_task_analysis_tx(tx, &author, &event, now)?);
-    }
-    if state.attempts_left == 0
-        && (transition.state.status == TaskStatus::Ready
-            || transition.state.held_reason.as_deref() == Some("analysis"))
-    {
-        events.extend(super::hold_task_budget_tx(
-            tx,
-            &scope.task,
-            &scope.op_id,
-            now,
-        )?);
     }
     events.push(event);
     events.sort_unstable_by_key(|event| event.seq);
@@ -2343,32 +2323,25 @@ pub(crate) fn enter_task_analysis_tx(
             encode_json(&evidence)?,scope.attempt_id],
     ));
     let mut events = Vec::new();
-    let held_reason = if state.status == TaskStatus::Held
-        && matches!(state.held_reason.as_deref(), Some("analysis" | "budget"))
-    {
-        state.held_reason.clone()
-    } else {
-        let transition = reduce_task_execution(
-            &state,
-            &TaskExecutionEvent::EnterAnalysis {
-                scope: scope.clone(),
-                stop_op_id: format!("detector-park-{}", stop.seq),
-            },
-        )?;
-        events.extend(persist_task_execution_transition_tx(
-            tx,
-            &transition,
-            None,
-            now,
-        )?);
-        transition.state.held_reason
-    };
-    if held_reason.as_deref() == Some("budget") {
-        let mut underlying = state;
-        underlying.status = TaskStatus::Held;
-        underlying.held_reason = Some("analysis".to_owned());
-        events.push(open_budget_gate_tx(tx, &underlying, now)?);
-    }
+    let held_reason =
+        if state.status == TaskStatus::Held && state.held_reason.as_deref() == Some("analysis") {
+            state.held_reason.clone()
+        } else {
+            let transition = reduce_task_execution(
+                &state,
+                &TaskExecutionEvent::EnterAnalysis {
+                    scope: scope.clone(),
+                    stop_op_id: format!("detector-park-{}", stop.seq),
+                },
+            )?;
+            events.extend(persist_task_execution_transition_tx(
+                tx,
+                &transition,
+                None,
+                now,
+            )?);
+            transition.state.held_reason
+        };
     events.push(insert_daemon_event(
         tx,
         now,

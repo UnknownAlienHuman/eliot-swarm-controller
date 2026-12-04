@@ -1,5 +1,16 @@
 # Работа над Eliot Swarm
 
+## Working principles
+
+1. Think about what matters: the essence of the task, its goals and idea, the root of the problem, the first causes.
+2. Ask yourself why it is needed, what for, what comes next, what it gives, and whether it is needed at all. Whatever is not needed gets deleted.
+3. Reflect and think before writing. Run independent checks. Look for refutations and alternatives.
+4. Write economically, concisely and densely. Less ceremony, more substance.
+5. Use the most current information and the latest versions; verify that data is up to date.
+6. Synthesize scientific data, user experience, real tests and indirect inferences. Cross-check information across different sources and entities.
+7. Failed attempts are a signal to reflect and audit. You are probably doing something unnecessary.
+8. Actively use Haiku and Luna subagents, delegate tasks, and focus yourself on the essence, the main thing, the most important.
+
 Целевая архитектура — [docs/swarm/ARCHITECTURE.md](docs/swarm/ARCHITECTURE.md) (v2.6, 27.11.2026). Прочитай её в начале разговора (если в этой беседе уже читал — не перечитывай): суть, роли, двенадцать правил, единую модель состояния и определений.
 
 Дальше бери только нужное:

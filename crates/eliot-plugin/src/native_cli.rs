@@ -13,6 +13,7 @@ use std::{
     path::PathBuf,
     process::Stdio,
     sync::Arc,
+    time::Duration,
 };
 
 use eliot_core::{Error, Result, SecretPolicy, StderrSnapshot};
@@ -21,18 +22,134 @@ use eliot_core::{Error, Result, SecretPolicy, StderrSnapshot};
     reason = "The bounded native CLI adapter accepts an explicitly owned process command."
 )]
 use tokio::process::Command;
-use tokio::{io::AsyncReadExt, time::Instant};
+use tokio::{
+    io::AsyncReadExt,
+    time::{Instant, timeout},
+};
 
-use crate::{harness_diagnostic, native_lifecycle::kill_and_reap, spawn_stderr};
+use crate::{harness_diagnostic, spawn_stderr};
 
-/// Give a Windows console child an invisible console that its tools can inherit.
 #[cfg(windows)]
-#[expect(
-    clippy::disallowed_types,
-    reason = "This helper configures console creation for the caller's owned process."
+pub use crate::native_transport::hide_console;
+
+/// Kill-on-close Job owned by one CLI-context one-shot read on Windows.
+/// The guard is held until the read returns (or the future is cancelled);
+/// closing the last Job handle terminates any surviving family members.
+#[cfg(windows)]
+#[allow(
+    unsafe_code,
+    reason = "One-shot family custody requires this isolated Job Object FFI adapter."
 )]
-pub fn hide_console(command: &mut Command) {
-    command.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
+mod oneshot_job {
+    use std::io;
+    use std::os::windows::process::CommandExt;
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+        SetInformationJobObject,
+    };
+    use windows_sys::Win32::System::Threading::{CREATE_NO_WINDOW, CREATE_SUSPENDED};
+
+    #[link(name = "ntdll")]
+    unsafe extern "system" {
+        fn NtResumeProcess(process_handle: HANDLE) -> i32;
+    }
+
+    pub(super) struct OneShotJob {
+        handle: HANDLE,
+    }
+
+    // The Job handle is uniquely owned: it is never duplicated or shared
+    // between threads, and no handle operation runs concurrently (assign and
+    // resume complete before the guard is held across await; only CloseHandle
+    // runs on drop). Moving ownership between threads is therefore safe.
+    unsafe impl Send for OneShotJob {}
+
+    impl OneShotJob {
+        fn new() -> io::Result<Self> {
+            // SAFETY: null attributes request default security for an unnamed
+            // private Job; no name buffer is involved.
+            let handle = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+            if handle.is_null() {
+                return Err(io::Error::last_os_error());
+            }
+            let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+            limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            // SAFETY: `limits` has the exact structure and size required by
+            // this information class and outlives the call.
+            let configured = unsafe {
+                SetInformationJobObject(
+                    handle,
+                    JobObjectExtendedLimitInformation,
+                    (&raw const limits).cast(),
+                    std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+                )
+            };
+            if configured == 0 {
+                let error = io::Error::last_os_error();
+                // SAFETY: handle was created above and is not shared.
+                unsafe { CloseHandle(handle) };
+                return Err(error);
+            }
+            Ok(Self { handle })
+        }
+
+        fn assign(&self, process: HANDLE) -> io::Result<()> {
+            // SAFETY: both handles are live and owned by this spawn operation.
+            if unsafe { AssignProcessToJobObject(self.handle, process) } == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        }
+    }
+
+    impl Drop for OneShotJob {
+        fn drop(&mut self) {
+            // SAFETY: handle was created above and is uniquely owned here.
+            unsafe { CloseHandle(self.handle) };
+        }
+    }
+
+    /// Spawn `command` suspended into a fresh kill-on-close Job, then resume
+    /// it once Job membership is established, so no grandchild can be born
+    /// outside the Job. Fails closed: any Job failure terminates the
+    /// suspended child and reports a spawn error instead of running unbounded.
+    #[expect(
+        clippy::disallowed_types,
+        reason = "This helper owns the bounded one-shot child's Job custody."
+    )]
+    pub(super) fn spawn_local_job_child(
+        command: &mut tokio::process::Command,
+    ) -> io::Result<(tokio::process::Child, OneShotJob)> {
+        command
+            .as_std_mut()
+            .creation_flags(CREATE_SUSPENDED | CREATE_NO_WINDOW);
+        let job = OneShotJob::new()?;
+        let mut child = command.spawn()?;
+        let Some(process) = child.raw_handle() else {
+            let _ = child.start_kill();
+            return Err(io::Error::other(
+                "one-shot child process handle is unavailable",
+            ));
+        };
+        if let Err(error) = job.assign(process) {
+            let _ = child.start_kill();
+            return Err(error);
+        }
+        // Tokio exposes the process handle but not the primary thread handle
+        // required by ResumeThread. This narrow NT call resumes only after
+        // the exact Job membership has been established.
+        // SAFETY: process is the live handle of our suspended Job member.
+        let status = unsafe { NtResumeProcess(process) };
+        if status < 0 {
+            let _ = child.start_kill();
+            return Err(io::Error::other(format!(
+                "NtResumeProcess returned status {status:#x}"
+            )));
+        }
+        Ok((child, job))
+    }
 }
 
 /// Enable controller-owned HTTP only when the exact Agent credential is
@@ -153,6 +270,66 @@ pub async fn read_bounded_stdout(
         .0
 }
 
+/// Grace for reaping a metadata reader child after the kill signal.
+const KILL_GRACE: Duration = Duration::from_secs(2);
+
+/// Best-effort kill plus bounded reap, reporting positive exit proof: true
+/// only when the child's exit was actually reaped. `kill_on_drop` remains
+/// the backstop if this future is itself cancelled.
+///
+/// Unix: the child must lead its own process group (one-shot spawns set
+/// `process_group(0)`), so the group signal addresses only this family. The
+/// group is signalled while the child is still unreaped, which anchors the
+/// numeric PGID against reuse. Windows families are contained by the
+/// caller's kill-on-close Job instead; this helper only signals the child.
+pub async fn kill_and_reap(child: &mut tokio::process::Child) -> bool {
+    // `start_kill` signals only; `kill` would already wait unboundedly for
+    // exit (tokio `Child::kill` awaits `wait`), so the single bounded wait
+    // below is the only blocking call in cleanup.
+    kill_child_group(child);
+    let _ = child.start_kill();
+    let reaped = timeout(KILL_GRACE, child.wait())
+        .await
+        .is_ok_and(|wait| wait.is_ok());
+    if !reaped {
+        // The pid is still ours (unreaped), so signalling the group again
+        // remains addressed at our family and catches grandchildren born
+        // after the first signal.
+        kill_child_group(child);
+    }
+    reaped
+}
+
+/// Signal the one-shot child's own process group. Best effort: an
+/// already-exited child reports ESRCH, which needs no handling.
+#[cfg(unix)]
+#[allow(
+    unsafe_code,
+    reason = "One-shot group kill: pre-exec group leadership plus an unreaped pid anchors the target group."
+)]
+fn kill_child_group(child: &tokio::process::Child) {
+    let Some(pid) = child.id() else {
+        return;
+    };
+    let Ok(pgid) = libc::pid_t::try_from(pid) else {
+        return;
+    };
+    if pgid <= 1 {
+        // Never broadcast: a group id of 0 or 1 is not our one-shot family.
+        return;
+    }
+    // SAFETY: kill takes no pointers; the pgid names our unreaped one-shot
+    // child, which leads its own group, so no other family is signalled.
+    unsafe {
+        libc::kill(-pgid, libc::SIGKILL);
+    }
+}
+
+/// Windows one-shot families die with the caller's kill-on-close Job; there
+/// is no group signal to send here.
+#[cfg(not(unix))]
+fn kill_child_group(_child: &tokio::process::Child) {}
+
 #[expect(
     clippy::disallowed_types,
     reason = "This helper owns the bounded native query process and its pipes."
@@ -177,17 +354,31 @@ async fn read_bounded_output(
         .stdout(Stdio::piped())
         .stderr(stderr)
         .kill_on_drop(true);
+    #[cfg(unix)]
+    {
+        // The one-shot family gets its own group so kill_and_reap signals
+        // grandchildren too; the group id equals the child's pid.
+        command.process_group(0);
+    }
     #[cfg(windows)]
-    let runtime_child = {
+    let (_oneshot_job, launched) = {
         hide_console(&mut command);
-        crate::native_transport::spawn_runtime_child(&mut command)
+        match crate::native_transport::spawn_runtime_child(&mut command) {
+            // The Runtime Job owns this child and its family.
+            Some(result) => (
+                None,
+                result.map_err(|error| std::io::Error::other(error.to_string())),
+            ),
+            // CLI context: a private kill-on-close Job, held until the read
+            // returns, so grandchildren die with the one-shot family.
+            None => match oneshot_job::spawn_local_job_child(&mut command) {
+                Ok((child, job)) => (Some(job), Ok(child)),
+                Err(error) => (None, Err(error)),
+            },
+        }
     };
     #[cfg(not(windows))]
-    let runtime_child: Option<Result<tokio::process::Child>> = None;
-    let launched = match runtime_child {
-        Some(result) => result.map_err(|error| std::io::Error::other(error.to_string())),
-        None => command.spawn(),
-    };
+    let launched = command.spawn();
     let mut child = match launched {
         Ok(child) => child,
         Err(error) => return (Err(BoundedReadError::Spawn(error)), None),

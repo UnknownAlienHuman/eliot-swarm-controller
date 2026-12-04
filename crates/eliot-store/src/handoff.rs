@@ -1241,8 +1241,15 @@ pub(super) fn handoff_tx(
     refresh_parent_tx(tx, &brief_command, now)?;
     let parent = load_command(tx, &request.id)?
         .ok_or_else(|| Error::new(ErrorCode::Internal, "handoff parent disappeared"))?;
-    let value = serde_json::from_value(parent.outcome.unwrap())
-        .map_err(|_| Error::new(ErrorCode::Internal, "handoff result malformed"))?;
+    // A missing outcome must error like the replay siblings below, never
+    // panic: json_set on a NULL outcome keeps it NULL, and this store runs
+    // in the daemon process.
+    let value = serde_json::from_value(
+        parent
+            .outcome
+            .ok_or_else(|| Error::new(ErrorCode::SourceIntegrity, "handoff result missing"))?,
+    )
+    .map_err(|_| Error::new(ErrorCode::Internal, "handoff result malformed"))?;
     request.validate_response(&value)?;
     Ok(HandoffAdmission {
         value,
