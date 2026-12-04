@@ -21,6 +21,7 @@ regex.workspace = true
 # The same MIT-licensed CommonMark pull parser used by swarm-desktop.
 pulldown-cmark = { version = "=0.13.6", default-features = false }
 serde.workspace = true
+serde_ignored = "0.1.14"
 serde_json.workspace = true
 schemars.workspace = true
 serde_path_to_error.workspace = true

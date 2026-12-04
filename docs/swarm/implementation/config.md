@@ -44,6 +44,8 @@ routes.toml             харнессы, модели, аккаунты, при
 
 Настройки: один записываемый источник. У каждого параметра один владелец: запуск/локальное окружение в config.toml, конвейер в workflow.toml, ёмкость и маршруты в routes.toml. Старый записываемый источник удаляется одновременно с подключением нового.
 
+config.toml without config_version uses version 1. Additive settings keep that version and older releases warn when they ignore an unknown file field. A release must bump the version for changes that require it to understand a setting or change the meaning of an existing one. A release that cannot support the declared version reports the supported version and the upgrade or rollback action.
+
 ## Минимальные определения до первого запуска
 
 На этапе 2 нужны регистрация Project, один route/account, принятые workflow/routes revisions, разрешённые команды и замороженная ревизия определения Task; claim уже учитывает Hold и резерв attempts. Этап 3 добавляет полный учёт бюджета, детектор и жизненный цикл ролей. Этап 6 расширяет запуск ProcessProfile/SecretRef; отсутствие этого этапа не означает запуск с полным env демона. До него используется минимальный явный env из профиля платформы и выбранного native harness. Переходные границы — [backlog.md](../backlog.md).

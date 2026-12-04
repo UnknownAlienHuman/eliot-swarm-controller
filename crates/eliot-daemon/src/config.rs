@@ -9,6 +9,7 @@
 //! Snapshots retain admitted environment names and declared native-store execution inputs. Private
 //! route selectors are bound by digest and resolved only in the process environment.
 use crate::harness_capabilities::ProfileCapabilities;
+use crate::platform::data_dir::MAX_CONFIG_BYTES;
 use core::api::harness::NativeRoute;
 use core::api::native_profile::{NativeProfileInput, ProfileEffort};
 use eliot_core as core;
@@ -40,7 +41,6 @@ use eliot_core::api::{
     validate_absolute_setting_path,
 };
 
-const MAX_CONFIG_BYTES: usize = 128 * 1024;
 const MAX_PROFILE_NAME_LEN: usize = 128;
 const MAX_PROFILES: usize = 256;
 const MAX_MODEL_LEN: usize = 256;
@@ -615,8 +615,11 @@ pub(crate) fn capture_build_inputs(
     Ok(())
 }
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct FileConfig {
+    #[serde(default, rename = "config_version")]
+    _config_version: Option<i64>,
+    #[serde(skip)]
+    ignored_fields: Vec<String>,
     // The accepted definitions Store owns these sections after bootstrap.
     #[serde(default, rename = "extensions")]
     _extensions: Option<serde::de::IgnoredAny>,
@@ -649,7 +652,6 @@ struct FileConfig {
 }
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
 struct OwnerRulesConfig {
     #[serde(default)]
     text: String,
@@ -724,7 +726,6 @@ enum DesktopStartup {
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
 struct DesktopWindow {
     width: u32,
     height: u32,
@@ -740,7 +741,6 @@ struct DesktopWindow {
 /// `[desktop] panels`: the desktop's sidebar and context pane widths in
 /// DIPs, as their drag handles left them.
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
 struct DesktopPanels {
     sidebar: u32,
     pane: u32,
@@ -753,7 +753,6 @@ const DESKTOP_PANE_WIDTH: std::ops::RangeInclusive<u32> = 320..=720;
 
 /// One desktop model favorite or recent entry.
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
 struct DesktopModelRef {
     #[serde(default)]
     harness: String,
@@ -766,7 +765,6 @@ struct DesktopModelRef {
 /// One "Manage models" choice: a model (`model`) or a whole provider group
 /// of one harness (`provider`) shown or hidden in the desktop's picker.
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
 struct DesktopModelVisibility {
     #[serde(default)]
     harness: String,
@@ -780,7 +778,6 @@ struct DesktopModelVisibility {
 /// One desktop display name: a sidebar project (`project:<key>`) or an
 /// Agent (`agent:<id>`) and the name the owner gave it.
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
 struct DesktopDisplayName {
     key: String,
     name: String,
@@ -811,7 +808,6 @@ impl FileConfig {
 /// access level. Stored in the unified `[desktop]` section via the existing
 /// settings writer.
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
 struct DesktopSettings {
     #[serde(default)]
     theme: DesktopTheme,
@@ -1007,7 +1003,7 @@ impl DesktopSettings {
 }
 
 #[derive(Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 struct CloudMcpSettings {
     enabled: bool,
     cloudflared_executable: PathBuf,
@@ -1078,7 +1074,6 @@ pub struct CloudOriginConfig {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct AccessGrantSettings {
     issuer: String,
     subject: String,
@@ -1111,7 +1106,6 @@ impl From<AccessGrantSettings> for core::RemoteAccessGrant {
 }
 
 #[derive(Clone, Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct RemoteManagerGrantSettings {
     project: String,
     audience: String,
@@ -1127,7 +1121,6 @@ const MAX_RETENTION_INTERVAL_SECONDS: i64 = 24 * 60 * 60;
 
 /// Physical retention policy and SQLite space maintenance.
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
 pub(crate) struct RetentionConfig {
     #[serde(default)]
     pub(crate) events_days: Option<i64>,
@@ -1217,7 +1210,6 @@ impl RetentionConfig {
 /// docs/spec/configuration.md: mail. Unlike retention windows, these always
 /// apply: an unset value keeps its coordination-contract default.
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
 pub(crate) struct MailConfig {
     #[serde(default = "default_max_unread_bytes_per_agent")]
     pub(crate) max_unread_bytes_per_agent: i64,
@@ -1268,7 +1260,6 @@ fn default_max_unread_messages_per_agent() -> i64 {
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
 pub(crate) struct TimedAttentionConfig {
     #[serde(default = "default_attention_enabled")]
     pub(crate) enabled: bool,
@@ -1286,7 +1277,6 @@ impl Default for TimedAttentionConfig {
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
 pub(crate) struct NoProgressAttentionConfig {
     #[serde(default = "default_attention_enabled")]
     pub(crate) enabled: bool,
@@ -1308,7 +1298,6 @@ impl Default for NoProgressAttentionConfig {
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
 pub(crate) struct SwitchAttentionConfig {
     #[serde(default = "default_attention_enabled")]
     pub(crate) enabled: bool,
@@ -1340,7 +1329,6 @@ where
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
 pub(crate) struct AttentionConfig {
     #[serde(default)]
     pub(crate) no_progress: NoProgressAttentionConfig,
@@ -1396,7 +1384,6 @@ impl AttentionConfig {
     }
 }
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
 pub(crate) struct DaemonConfig {
     /// Whether to reopen eligible idle retained sessions after restart.
     #[serde(default)]
@@ -1645,7 +1632,6 @@ impl DaemonConfig {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct AccountEntry {
     // Import once into the accepted Account policy.
     #[serde(default, rename = "max_live")]
@@ -1658,7 +1644,6 @@ struct AccountEntry {
 /// snapshot, so lowering one blocks new admissions without stopping running
 /// work.
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
 pub(crate) struct CapacityConfig {
     #[serde(default)]
     pub(crate) global_max_live: Option<u64>,
@@ -1668,7 +1653,6 @@ pub(crate) struct CapacityConfig {
 
 /// Per-project Owner bounds: the project cap and the manager-assignment cap.
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
 pub(crate) struct CapacityProjectEntry {
     #[serde(default)]
     pub(crate) max_live: Option<u64>,
@@ -1727,7 +1711,6 @@ impl<'de> Deserialize<'de> for ProxyBaseUrls {
     }
 }
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct ProxyEntry {
     attach: String,
     health: String,
@@ -1738,7 +1721,6 @@ struct ProxyEntry {
     base_url_for: ProxyBaseUrls,
 }
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct ProfileEntry {
     harness: String,
     #[serde(default)]
@@ -2215,11 +2197,61 @@ fn read_config(data_root: &Path) -> core::Result<Option<(FileConfig, String)>> {
     Ok(Some((config, source)))
 }
 
-/// The one `config.toml` parser: strict (`deny_unknown_fields`) with
-/// located errors.
 fn parse_config(source: &str) -> core::Result<FileConfig> {
-    let config = toml::from_str(source).map_err(|error| map_toml_error(source, error))?;
+    let document =
+        toml::de::DeTable::parse(source).map_err(|error| map_toml_error(source, error))?;
+    let config = decode_config(source, document)?;
     validate_config_shape(&config)?;
+    Ok(config)
+}
+
+const CONFIG_VERSION: i64 = 1;
+
+fn check_config_version(document: &toml::de::DeTable<'_>) -> core::Result<()> {
+    let Some((_, value)) = document
+        .iter()
+        .find(|(key, _)| key.get_ref().as_ref() == "config_version")
+    else {
+        return Ok(());
+    };
+    let version =
+        i64::deserialize(toml::de::ValueDeserializer::from(value.clone())).map_err(|_| {
+            core::Error::new(
+                ErrorCode::ProfileError,
+                "config.toml: config_version must be a positive integer",
+            )
+        })?;
+    if version == CONFIG_VERSION {
+        return Ok(());
+    }
+    Err(core::Error::new(
+        ErrorCode::Unsupported,
+        format!(
+            "config.toml: unsupported config_version {version}. This release supports {CONFIG_VERSION}. Use a release that supports this config or restore its matching config.toml backup."
+        ),
+    ))
+}
+
+fn decode_config(
+    source: &str,
+    document: toml::Spanned<toml::de::DeTable<'_>>,
+) -> core::Result<FileConfig> {
+    check_config_version(document.get_ref())?;
+    let mut ignored = Vec::new();
+    let mut config: FileConfig =
+        serde_ignored::deserialize(toml::de::Deserializer::from(document), |path| {
+            let path = path.to_string();
+            if ignored.len() < 16
+                && !matches!(
+                    path.split('.').next(),
+                    Some("extensions" | "process_profiles")
+                )
+            {
+                ignored.push(path);
+            }
+        })
+        .map_err(|error| map_toml_error(source, error))?;
+    config.ignored_fields = ignored;
     Ok(config)
 }
 
@@ -2673,6 +2705,26 @@ pub(crate) fn load_daemon_config(data_root: &Path) -> core::Result<DaemonConfig>
     let Some((config, _)) = read_config(data_root)? else {
         return Ok(DaemonConfig::default());
     };
+    static LAST_IGNORED_FIELDS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    let mut last = LAST_IGNORED_FIELDS
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    if *last != config.ignored_fields {
+        for field in &config.ignored_fields {
+            let diagnostic: String = field
+                .chars()
+                .filter(|ch| !ch.is_control())
+                .take(128)
+                .collect();
+            crate::logging::record(
+                &core::SecretPolicy::default(),
+                "config.unknown_field_ignored",
+                &[("config_field", &diagnostic)],
+                None,
+            );
+        }
+        *last = config.ignored_fields;
+    }
     let daemon = config.daemon.validate()?;
     if daemon.legacy_growth_ratio
         || daemon.legacy_growth_file_size
@@ -3241,7 +3293,7 @@ pub(crate) fn profile_names_for_harness(data_root: &Path, harness: &str) -> Vec<
         Ok(Some(source)) => source,
         _ => return Vec::new(),
     };
-    let parsed: Option<FileConfig> = toml::from_str(&source).ok();
+    let parsed = parse_config(&source).ok();
     let Some(config) = parsed else {
         return Vec::new();
     };
