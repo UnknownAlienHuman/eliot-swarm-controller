@@ -9649,12 +9649,17 @@ fn blocker_owner_action(reason: ClaimBlockerReason) -> Option<String> {
 }
 
 impl Store {
-    /// Return the current plan's child outcomes and the exact prior review
-    /// findings as input to the next manager Attempt.
+    /// Return current child outcomes and any rejection of this Task revision
+    /// as input to the next manager Attempt.
     pub fn task_manager_plan_context(&self, scope: &CommandScope) -> Result<Value> {
         self.ensure_committed_reads()?;
-        let (children, rejected): (String, Option<String>) = db!(self.connection.query_row(
-            "SELECT (SELECT json_group_array(json_object(
+        let (definition, children, rejected_review, rejected_acceptance): (
+            String,
+            String,
+            Option<String>,
+            Option<String>,
+        ) = db!(self.connection.query_row(
+            "SELECT d.definition, (SELECT json_group_array(json_object(
                      'task_id', c.id, 'rev', c.rev, 'status', c.status,
                      'criteria', json_extract(member.value,'$.criteria')))
                  FROM json_each(t.children) member
@@ -9665,13 +9670,22 @@ impl Store {
                    AND json_extract(e.data,'$.scope.rev')=t.rev
                    AND json_extract(e.data,'$.verdict.request.kind')='review'
                    AND json_extract(e.data,'$.verdict.request.verdict')='reject'
+                 ORDER BY e.seq DESC LIMIT 1),
+               (SELECT json_object('gate_id',v.id,'reason',json_extract(e.data,'$.reason'))
+                 FROM events e JOIN task_admissions v ON v.id=json_extract(e.data,'$.gate_id')
+                 WHERE e.kind='task.gate_rejected' AND v.method='task.verdict' AND v.task_id=t.id
+                   AND json_extract(e.data,'$.task_id')=t.id
+                   AND json_extract(e.data,'$.held_reason')='children'
+                   AND json_extract(v.receipt,'$.verdict.request.subject.rev')=t.rev
+                   AND json_extract(v.receipt,'$.verdict.request.subject.gen')=t.gen
                  ORDER BY e.seq DESC LIMIT 1)
              FROM tasks t JOIN task_attempts a ON a.attempt_id=t.current_attempt_id
+             JOIN export_pending d ON d.task_id=t.id AND d.rev=t.rev
              WHERE t.id=?1 AND t.rev=?2 AND t.gen=?3 AND t.held_reason='children'
                AND a.task_id=t.id AND a.gen=t.gen AND a.authorized_rev=t.rev
                AND a.attempt_id=?4 AND a.role='manager' AND a.status='starting'",
             params![scope.task, scope.rev, scope.r#gen, scope.attempt_id],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         ));
         let decode = |raw: &str| {
             serde_json::from_str::<Value>(raw).map_err(|_| {
@@ -9682,8 +9696,10 @@ impl Store {
             })
         };
         Ok(json!({
+            "definition": decode(&definition)?,
             "children": decode(&children)?,
-            "rejected_review": rejected.as_deref().map(decode).transpose()?,
+            "rejected_review": rejected_review.as_deref().map(decode).transpose()?,
+            "rejected_acceptance": rejected_acceptance.as_deref().map(decode).transpose()?,
         }))
     }
 

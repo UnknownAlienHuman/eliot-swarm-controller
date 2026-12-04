@@ -1833,13 +1833,17 @@ impl Router {
                 ));
             }
             format!(
-                "Read .swarm/task.md and plan the goal without editing project files. \
+                "Read the Task definition below, including the original request and goal, and plan without editing project files. \
                  Use the managed Swarm MCP server to submit the full next set of children through task.plan. \
                  Use task_id {}, rev {}, gen {}, and attempt_id {}. \
-                 Include each child's allocation and the original criterion IDs it covers. \
+                 Include the original criterion IDs each child covers. \
                  After an accepted_pending receipt, your plan is queued for application after this Attempt stops. \
-                 Use the committed child and review evidence below when updating a plan.\n\n{context}",
-                scope.task, scope.rev, scope.r#gen, scope.attempt_id,
+                 Use the committed child outcomes and rejection findings below when updating a plan.\n\n{context}",
+                scope.task,
+                scope.rev,
+                scope.r#gen,
+                scope.attempt_id,
+                context = eliot_core::fence_untrusted_text(&context.to_string()),
             )
         } else if intent.attempt.role == AttemptRole::Analyst {
             let (subject, evidence) = self
