@@ -20,6 +20,7 @@ use serde_json::{Value, json};
 use crate::{
     events::FAMILIES,
     native::{InitializeResult, SessionResult},
+    profile_config::ANTIGRAVITY_EFFORTS,
     session::without_verbatim_prefix,
 };
 
@@ -272,11 +273,11 @@ impl Plan {
         let effort = optional_profile_text(profile, "effort", "Antigravity")?;
         if effort
             .as_deref()
-            .is_some_and(|effort| !crate::profile_config::ANTIGRAVITY_EFFORTS.contains(&effort))
+            .is_some_and(|effort| !ANTIGRAVITY_EFFORTS.contains(&effort))
         {
             return Err(Error::new(
                 ErrorCode::ProfileError,
-                "Antigravity effort must be low, medium, high, or xhigh",
+                "Antigravity effort must be low, medium, high, xhigh, or max",
             ));
         }
         let mcp_policy = eliot_core::McpPolicy::parse_snapshot(profile)?;
@@ -470,7 +471,7 @@ impl Plan {
                 .or_else(|| effort.clone());
             if level
                 .as_deref()
-                .is_some_and(|level| !matches!(level, "low" | "medium" | "high" | "xhigh"))
+                .is_some_and(|level| !ANTIGRAVITY_EFFORTS.contains(&level))
             {
                 return Err(Error::new(
                     ErrorCode::SourceIntegrity,
@@ -854,15 +855,13 @@ pub(crate) fn resolve_configure_target(
     };
     let requested_effort = match args.get("effort") {
         None | Some(Value::Null) => None,
-        Some(Value::String(effort))
-            if matches!(effort.as_str(), "low" | "medium" | "high" | "xhigh") =>
-        {
+        Some(Value::String(effort)) if ANTIGRAVITY_EFFORTS.contains(&effort.as_str()) => {
             Some(effort.clone())
         }
         Some(Value::String(_)) => {
             return Err(Error::new(
                 ErrorCode::Invalid,
-                "Antigravity configure effort must be low, medium, high, or xhigh",
+                "Antigravity configure effort must be low, medium, high, xhigh, or max",
             ));
         }
         _ => {
@@ -906,12 +905,10 @@ pub(crate) fn resolve_configure_target(
 /// Translate a requested CLI model id into the ACP session vocabulary.
 /// The ACP `model` selector carries base family ids only (observed:
 /// `gemini-3.8-flash`, `gemini-4-argon`, …); the effort suffix lives in
-/// the separate `thought_level` selector (`low|medium|high|xhigh`, the
-/// documented `agy models` suffixes of agy 1.5.9). Only those four suffixes
-/// translate; any other suffix stays part of the base id and will be
-/// rejected by the server instead of guessed at.
+/// the separate `thought_level` selector. The live model's capabilities
+/// govern which levels can actually be selected.
 pub(crate) fn translate_model(model: &str) -> (String, Option<String>) {
-    for level in ["low", "medium", "high", "xhigh"] {
+    for level in ANTIGRAVITY_EFFORTS {
         if let Some(base) = model.strip_suffix(&format!("-{level}"))
             && !base.is_empty()
         {

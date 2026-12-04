@@ -595,7 +595,9 @@ impl Session {
                     .advertised_models
                     .iter()
                     .any(|id| id == &self.current_base);
-                if model_is_advertised && !self.advertised_levels.iter().any(|id| id == &value) {
+                if (model_is_advertised || value == "max")
+                    && !self.advertised_levels.iter().any(|id| id == &value)
+                {
                     return Err(Error::new(
                         ErrorCode::ProfileError,
                         "Antigravity thought level is not advertised by the selected ACP model",
@@ -880,26 +882,22 @@ impl Session {
             return false;
         };
         self.refresh_advertised_options(&options);
-        if let Some(effort) = effort {
-            if current_option_value(&options, "thought_level").as_deref() != Some(effort) {
-                let selection = ModelSelection::new(
-                    model,
-                    self.advertised_models.iter().find(|id| *id == model),
-                );
-                if !selection
-                    .allows_effort(|_| self.advertised_levels.iter().any(|id| id == effort))
-                {
-                    return false;
-                }
-                let Ok(echoed) = self
-                    .write_config_option("thought_level", effort, deadline)
-                    .await
-                else {
-                    return false;
-                };
-                options = echoed;
-                self.refresh_advertised_options(&options);
+        if let Some(effort) = effort
+            && current_option_value(&options, "thought_level").as_deref() != Some(effort)
+        {
+            let selection =
+                ModelSelection::new(model, self.advertised_models.iter().find(|id| *id == model));
+            if !selection.allows_effort(|_| self.advertised_levels.iter().any(|id| id == effort)) {
+                return false;
             }
+            let Ok(echoed) = self
+                .write_config_option("thought_level", effort, deadline)
+                .await
+            else {
+                return false;
+            };
+            options = echoed;
+            self.refresh_advertised_options(&options);
         }
         let restored = current_option_value(&options, "model").as_deref() == Some(model)
             && current_option_value(&options, "thought_level").as_deref() == effort;
@@ -960,7 +958,8 @@ impl Session {
         let target_model_advertised = !catalogue_omits_model;
         if target.base == old_base
             && target.level.as_deref().is_some_and(|level| {
-                target_model_advertised && !self.advertised_levels.iter().any(|id| id == level)
+                (target_model_advertised || level == "max")
+                    && !self.advertised_levels.iter().any(|id| id == level)
             })
         {
             return Ok(json!({
@@ -1026,7 +1025,7 @@ impl Session {
             ));
         }
         if target.level.as_deref().is_some_and(|level| {
-            self.advertised_models.iter().any(|id| id == &target.base)
+            (level == "max" || self.advertised_models.iter().any(|id| id == &target.base))
                 && !self.advertised_levels.iter().any(|id| id == level)
         }) {
             if self

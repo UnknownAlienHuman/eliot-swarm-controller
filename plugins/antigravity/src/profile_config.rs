@@ -28,7 +28,7 @@ fn fields(
         "effort",
         entry.effort,
         &ANTIGRAVITY_EFFORTS,
-        "must be low, medium, high, or xhigh",
+        "must be low, medium, high, xhigh, or max",
         ErrorCode::ProfileError,
     )?;
     let mode = validated_native_choice(
@@ -76,4 +76,4 @@ pub const ANTIGRAVITY_MODES: [&str; 3] = ["plan", "auto", "accept-edits"];
 
 /// ACP thought levels supported by the adapter. The selected model must
 /// advertise the requested value before any live selector write proceeds.
-pub const ANTIGRAVITY_EFFORTS: [&str; 4] = ["low", "medium", "high", "xhigh"];
+pub const ANTIGRAVITY_EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
