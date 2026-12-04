@@ -879,6 +879,16 @@ async fn put_task_events(
             "Task events.put scope does not match the retained runtime",
         ));
     }
+    if !source
+        .journal
+        .proves_task_source(runtime.into(), digest)
+        .await?
+    {
+        return Err(Error::new(
+            ErrorCode::SourceIntegrity,
+            "Task events.put does not match a pending batch in the retained Runtime journal",
+        ));
+    }
 
     // Freeze F at the authenticated live boundary.  The Store lookup is
     // intentionally completed before Git I/O so the writer lock is never held
