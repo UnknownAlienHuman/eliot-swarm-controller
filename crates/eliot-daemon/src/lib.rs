@@ -42,12 +42,9 @@ mod work_truth_repo;
 mod workspace_git;
 mod workspaces;
 
-pub use config::load_cloud_access_config;
 pub use config::recovery::{read_settings_for_repair, save_settings_for_repair};
-pub use config::{
-    load_cloud_access_audiences, load_cloud_access_snapshot, load_remote_manager_grants,
-    review_pin_refusal,
-};
+pub use config::review_pin_refusal;
+pub use config::{CloudOriginConfig, check_cloud_access_grant, load_cloud_origin_config};
 pub use daemon::{
     StoreCompactionOutcome, StoreCompactionSpaceEstimate, compact_store_offline, run,
     run_for_update_with_agent_mcp_url, run_with_agent_mcp_url,

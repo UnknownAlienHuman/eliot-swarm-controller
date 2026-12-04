@@ -15,6 +15,31 @@ pub struct RemoteManagerGrant {
     pub revision: i64,
 }
 
+/// The owner's current Access Grant for one verified human identity.
+#[derive(Clone, PartialEq, Eq)]
+pub struct RemoteAccessGrant {
+    pub issuer: String,
+    pub subject: String,
+    pub projects: Vec<String>,
+    pub methods: Vec<String>,
+    pub revision: u64,
+    pub expires_utc_ms: i64,
+}
+
+impl RemoteAccessGrant {
+    pub fn matches_identity(&self, identity: &RemoteIdentity) -> bool {
+        self.issuer == identity.issuer && self.subject == identity.subject
+    }
+
+    pub fn allows(&self, method: &str, now_ms: i64) -> bool {
+        self.expires_utc_ms > now_ms && self.methods.iter().any(|id| id == method)
+    }
+
+    pub fn allows_project(&self, project: &str) -> bool {
+        self.projects.iter().any(|id| id == project)
+    }
+}
+
 #[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RemoteIdentity {

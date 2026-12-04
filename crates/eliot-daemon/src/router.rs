@@ -123,13 +123,13 @@ use std::{
     collections::{HashMap, HashSet, VecDeque},
     path::PathBuf,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicBool, AtomicU8, Ordering},
     },
     time::Duration,
 };
 use tokio::{
-    sync::{Mutex as AsyncMutex, RwLock, broadcast, watch},
+    sync::{Mutex as AsyncMutex, RwLock, Semaphore, broadcast, oneshot, watch},
     time::{Instant, timeout_at},
 };
 
@@ -239,6 +239,27 @@ struct EncodedFleetRow {
     facts: Option<Arc<ObservationFacts>>,
 }
 
+struct OwnerSubmissionQueue {
+    slots: Semaphore,
+    pending: Mutex<VecDeque<PendingOwnerSubmission>>,
+    flush: AsyncMutex<()>,
+}
+
+impl Default for OwnerSubmissionQueue {
+    fn default() -> Self {
+        Self {
+            slots: Semaphore::new(eliot_store::MAX_OWNER_SUBMISSION_GROUP * 2),
+            pending: Mutex::default(),
+            flush: AsyncMutex::default(),
+        }
+    }
+}
+
+struct PendingOwnerSubmission {
+    input: (String, Option<String>, OwnerProcess),
+    reply: oneshot::Sender<(Result<()>, std::time::Instant)>,
+}
+
 struct RouterInner {
     rpc_latencies: crate::rpc_latency::RpcLatencies,
     update_boot: Mutex<update_health::BootHealth>,
@@ -260,6 +281,7 @@ struct RouterInner {
     /// Automatic handoff covers only sessions lost since this daemon started.
     started_at_ms: i64,
     owner_token: String,
+    cloud_mcp_credential: OnceLock<String>,
     secrets: SecretSet,
     agent_credentials: AgentCredentials,
     unknown_commands: UnknownCommands,
@@ -270,6 +292,7 @@ struct RouterInner {
     profile_cache: Mutex<crate::config::ProfileCache>,
     catalog_refresh: tokio::sync::Notify,
     catalog_updates: tokio::sync::watch::Sender<catalog::AggregateUpdate>,
+    owner_submissions: OwnerSubmissionQueue,
     var_writes: Mutex<coordination::VarWriteQueue>,
     var_worker: AsyncMutex<Option<tokio::task::JoinHandle<()>>>,
     plugin_host: PluginHost,
@@ -432,7 +455,7 @@ struct PluginCrashStatus {
 #[derive(Clone)]
 enum Principal {
     Owner,
-    RemoteManager(eliot_core::RemoteManagerGrant),
+    RemoteAccess(eliot_core::RemoteAccessGrant),
     Swarm(&'static str),
     MemoryInference {
         client_id: String,
@@ -806,6 +829,7 @@ impl Router {
                 background_wake_max_wait_ms: config.background_wake_max_wait_secs * 1_000,
                 started_at_ms: now_ms(),
                 owner_token,
+                cloud_mcp_credential: OnceLock::new(),
                 secrets,
                 agent_credentials,
                 unknown_commands,
@@ -816,6 +840,7 @@ impl Router {
                 profile_cache: Mutex::new(crate::config::ProfileCache::default()),
                 catalog_refresh: tokio::sync::Notify::new(),
                 catalog_updates: tokio::sync::watch::channel(None).0,
+                owner_submissions: OwnerSubmissionQueue::default(),
                 var_writes: Mutex::new(coordination::VarWriteQueue::default()),
                 var_worker: AsyncMutex::new(None),
                 plugin_host,
@@ -1125,23 +1150,29 @@ impl Router {
                 .get("id")
                 .and_then(Value::as_str)
                 .filter(|id| ulid::Ulid::from_string(id).is_ok());
-            let mut store = self.inner.store.lock().await;
-            match store.record_owner_submission(method, mutation_id, process, now_ms()) {
-                Ok(event) => self.publish_locked(&[event]),
-                Err(error) => {
-                    let pid = process.pid.map(|pid| pid.to_string()).unwrap_or_default();
-                    crate::logging::record(
-                        &self.secret_policy_snapshot(),
-                        "owner.submission_record_failed",
-                        &[
-                            ("method", method),
-                            ("command_id", mutation_id.unwrap_or_default()),
-                            ("pid", &pid),
-                            ("path", process.image_path.as_deref().unwrap_or_default()),
-                        ],
-                        Some(&error),
-                    );
-                }
+            let batched = method == "var.set"
+                || (method == "command.submit"
+                    && params["verb"].as_str().is_some_and(is_user_event_verb));
+            let result = if batched {
+                self.record_ready_owner_submission(method, mutation_id, process)
+                    .await
+            } else {
+                self.record_owner_submission(method, mutation_id, process)
+                    .await
+            };
+            if let Err(error) = result {
+                let pid = process.pid.map(|pid| pid.to_string()).unwrap_or_default();
+                crate::logging::record(
+                    &self.secret_policy_snapshot(),
+                    "owner.submission_record_failed",
+                    &[
+                        ("method", method),
+                        ("command_id", mutation_id.unwrap_or_default()),
+                        ("pid", &pid),
+                        ("path", process.image_path.as_deref().unwrap_or_default()),
+                    ],
+                    Some(&error),
+                );
             }
         }
         // Debug mode times every RPC at this single choke point. Standard
@@ -1183,6 +1214,101 @@ impl Router {
             }
         }
         result
+    }
+
+    async fn record_owner_submission(
+        &self,
+        method: &str,
+        mutation_id: Option<&str>,
+        process: &OwnerProcess,
+    ) -> Result<()> {
+        let mut store = self.inner.store.lock().await;
+        self.commit_owner_submission_locked(&mut store, method, mutation_id, process)
+    }
+
+    fn commit_owner_submission_locked(
+        &self,
+        store: &mut eliot_store::Store,
+        method: &str,
+        mutation_id: Option<&str>,
+        process: &OwnerProcess,
+    ) -> Result<()> {
+        let event = store.record_owner_submission(method, mutation_id, process, now_ms())?;
+        self.publish_locked(&[event]);
+        Ok(())
+    }
+
+    async fn record_ready_owner_submission(
+        &self,
+        method: &str,
+        mutation_id: Option<&str>,
+        process: &OwnerProcess,
+    ) -> Result<()> {
+        use eliot_store::MAX_OWNER_SUBMISSION_GROUP;
+
+        let queue = &self.inner.owner_submissions;
+        let queued_at = std::time::Instant::now();
+        let prior_wait = crate::rpc_latency::store_wait();
+        let immediate = {
+            let pending = queue.pending.lock_recover();
+            // Reserve the writer before unlocking the queue. A ready record
+            // already in the FIFO always precedes this submission.
+            if pending.is_empty() {
+                self.inner.store.try_lock().ok()
+            } else {
+                None
+            }
+        };
+        if let Some(mut store) = immediate {
+            crate::rpc_latency::set_store_wait(prior_wait + queued_at.elapsed());
+            return self.commit_owner_submission_locked(&mut store, method, mutation_id, process);
+        }
+        let _slot = queue.slots.acquire().await.expect("audit slots stay open");
+        let (reply, mut received) = oneshot::channel();
+        {
+            let mut pending = queue.pending.lock_recover();
+            pending.retain(|write| !write.reply.is_closed());
+            pending.push_back(PendingOwnerSubmission {
+                input: (
+                    method.to_owned(),
+                    mutation_id.map(str::to_owned),
+                    process.clone(),
+                ),
+                reply,
+            });
+        }
+        loop {
+            // One live RPC leads. If it is cancelled while acquiring the writer,
+            // another waiter takes over with the same ready FIFO.
+            let _flush = tokio::select! {
+                biased;
+                receipt = &mut received => {
+                    let (result, acquired_at) = receipt.map_err(|_| {
+                        Error::new(ErrorCode::Unknown, "Owner audit result was not delivered")
+                    })?;
+                    crate::rpc_latency::set_store_wait(
+                        prior_wait + acquired_at.saturating_duration_since(queued_at),
+                    );
+                    return result;
+                }
+                guard = queue.flush.lock() => guard,
+            };
+            let mut store = self.inner.store.lock().await;
+            let acquired_at = std::time::Instant::now();
+            let (inputs, replies): (Vec<_>, Vec<_>) = {
+                let mut pending = queue.pending.lock_recover();
+                let count = pending.len().min(MAX_OWNER_SUBMISSION_GROUP);
+                pending
+                    .drain(..count)
+                    .map(|write| (write.input, write.reply))
+                    .unzip()
+            };
+            let results = store.record_owner_submission_group(&inputs, now_ms());
+            for (result, reply) in results.into_iter().zip(replies) {
+                let result = result.map(|event| self.publish_locked(&[event]));
+                let _ = reply.send((result, acquired_at));
+            }
+        }
     }
 
     pub(crate) async fn handle_rpc_with_log_context(
@@ -1239,6 +1365,29 @@ impl Router {
 
     pub(crate) fn set_git_base_notice_config(&self, config: crate::config::GitBaseNoticeConfig) {
         self.inner.monitoring.set_git_base_notice_config(config);
+    }
+
+    pub(crate) fn enable_cloud_mcp(
+        &self,
+        config: &crate::cloud_mcp::CloudMcpConfig,
+    ) -> Result<String> {
+        let credential = format!("{}{}", ulid::Ulid::generate(), ulid::Ulid::generate());
+        self.inner
+            .cloud_mcp_credential
+            .set(credential.clone())
+            .map_err(|_| {
+                Error::new(
+                    ErrorCode::CloudMcpAlreadyRunning,
+                    "cloud MCP credential already active",
+                )
+            })?;
+        self.inner.secrets.lock_recover().extend([
+            credential.clone(),
+            config.hostname.clone(),
+            format!("https://{}.cloudflareaccess.com", config.access_team_name),
+            config.access_audience_tag.clone(),
+        ]);
+        Ok(credential)
     }
 
     pub(crate) fn response_finished(&self, shutdown_requested: bool) {
@@ -2059,16 +2208,6 @@ impl Router {
                 change
             };
             return Ok(json!(change.value));
-        }
-        if matches!(principal, Principal::RemoteManager(_))
-            && (!matches!(request.verb.as_str(), "send" | "interrupt" | "stop")
-                || request.selector.is_some()
-                || request.probe)
-        {
-            return Err(Error::new(
-                ErrorCode::NotAllowed,
-                "remote managers may send, interrupt, or stop one Agent",
-            ));
         }
         if request.verb == "git.integrate" {
             return self.submit_git_integrate(request, principal, context).await;
@@ -2999,15 +3138,6 @@ impl Router {
         }
         let store = self.inner.store.lock().await;
         store.ensure_committed_reads()?;
-        if let Principal::RemoteManager(grant) = principal {
-            let target = request.target.as_deref().ok_or_else(|| {
-                Error::new(
-                    ErrorCode::Invalid,
-                    "remote command requires an Agent target",
-                )
-            })?;
-            return store.require_remote_manager_member(grant, target);
-        }
         hierarchy::authorize_agent_submit_scope(&store, principal, request)
     }
 
@@ -3839,7 +3969,6 @@ impl Router {
             if explicit_effort {
                 snapshot["effort_source"] = json!("launch");
             }
-            crate::config::stamp_cloud_mcp_hostname(&mut snapshot, &self.inner.data_root);
             crate::config::capture_native_store_inputs(
                 &mut snapshot,
                 self.inner.stand_store_root.as_deref(),
@@ -4482,7 +4611,7 @@ impl Router {
                     Some(vec![id.clone()])
                 }
             }
-            Principal::RemoteManager(_)
+            Principal::RemoteAccess(_)
             | Principal::MemoryInference { .. }
             | Principal::Attempt(..)
             | Principal::Swarm(_) => {
@@ -5372,7 +5501,7 @@ impl Router {
                     }
                     (pairs, agents.len())
                 }
-                Principal::RemoteManager(_)
+                Principal::RemoteAccess(_)
                 | Principal::MemoryInference { .. }
                 | Principal::Attempt(..)
                 | Principal::Swarm(_) => {
@@ -5462,7 +5591,7 @@ impl Router {
             Principal::Owner => None,
             Principal::Agent { id, .. } => Some(id.clone()),
             Principal::MemoryInference { .. }
-            | Principal::RemoteManager(_)
+            | Principal::RemoteAccess(_)
             | Principal::Attempt(..)
             | Principal::Swarm(_) => {
                 return Err(Error::new(
@@ -6007,7 +6136,7 @@ impl Router {
         match principal {
             Principal::Owner | Principal::Agent { .. } => {}
             Principal::MemoryInference { .. }
-            | Principal::RemoteManager(_)
+            | Principal::RemoteAccess(_)
             | Principal::Attempt(..)
             | Principal::Swarm(_) => {
                 return Err(Error::new(
@@ -8937,7 +9066,7 @@ fn require_owner(principal: &Principal) -> Result<()> {
 fn diagnostic_principal(principal: &Principal) -> String {
     match principal {
         Principal::Owner => "owner".to_owned(),
-        Principal::RemoteManager(grant) => format!("remote:{}:{}", grant.instance, grant.revision),
+        Principal::RemoteAccess(grant) => format!("remote_access:{}", grant.revision),
         Principal::Swarm(name) => (*name).to_owned(),
         Principal::MemoryInference { client_id, .. } => format!("memory_inference:{client_id}"),
         Principal::Agent { id, generation } => format!("{id}#{generation}"),
@@ -8947,7 +9076,7 @@ fn diagnostic_principal(principal: &Principal) -> String {
 fn principal_name(principal: &Principal) -> String {
     match principal {
         Principal::Owner => "owner".to_owned(),
-        Principal::RemoteManager(grant) => format!("remote:{}:{}", grant.instance, grant.revision),
+        Principal::RemoteAccess(grant) => format!("remote_access:{}", grant.revision),
         Principal::Swarm(name) => (*name).to_owned(),
         Principal::MemoryInference { client_id, .. } => format!("memory_inference:{client_id}"),
         Principal::Agent { id, generation } => format!("agent:{id}:{generation}"),

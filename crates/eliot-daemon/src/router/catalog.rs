@@ -796,7 +796,6 @@ impl Router {
             // Named launch routes bind their own integration.
             snapshot["auth_integration"] = Value::from(integration);
         }
-        crate::config::stamp_cloud_mcp_hostname(&mut snapshot, &self.inner.data_root);
         crate::config::capture_native_store_inputs(
             &mut snapshot,
             self.inner.stand_store_root.as_deref(),

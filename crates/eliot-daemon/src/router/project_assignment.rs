@@ -137,9 +137,6 @@ impl Router {
         let request: ProjectAssignmentGetRequest = params.decode()?;
         request.validate()?;
         let store = self.inner.store.lock().await;
-        if let Principal::RemoteManager(grant) = principal {
-            return encode_assignment(store.remote_project_assignment(grant, &request.project)?);
-        }
         encode_assignment(store.project_assignment(&principal_name(principal), &request.project)?)
     }
 
@@ -154,19 +151,8 @@ impl Router {
         let change = if matches!(
             request.manager.as_ref(),
             Some(ProjectManagerIdentity::Remote { .. })
-        ) || matches!(principal, Principal::RemoteManager(_))
-        {
-            let grant = match principal {
-                Principal::Owner => None,
-                Principal::RemoteManager(grant) => Some(grant),
-                _ => {
-                    return Err(Error::new(
-                        ErrorCode::NotAllowed,
-                        "remote claims require Owner or the verified grant",
-                    ));
-                }
-            };
-            store.claim_remote_project_manager(&name, grant, &request, now_ms())?
+        ) {
+            store.claim_remote_project_manager(&name, &request, now_ms())?
         } else {
             store.claim_project_manager(&name, &request, now_ms())?
         };

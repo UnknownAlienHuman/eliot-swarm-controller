@@ -169,40 +169,6 @@ impl Router {
             "owner" => {
                 if secure_eq(credential, &self.inner.owner_token) {
                     owner_peer = self.inner.plugin_host.authorize_local_owner(peer).await?;
-                    if let Some(remote) = auth.get("remote_call") {
-                        let remote: eliot_core::RemoteCallContext =
-                            serde_json::from_value(remote.clone()).map_err(|_| {
-                                Error::new(ErrorCode::NotAllowed, "invalid remote context")
-                            })?;
-                        remote.validate()?;
-                        let (issuer, audience) =
-                            crate::config::load_cloud_access_config(&self.inner.data_root)?;
-                        if remote.identity.issuer != issuer
-                            || remote.expires_at.saturating_mul(1_000)
-                                <= crate::common::now_ms().max(0) as u64
-                        {
-                            return Err(Error::new(
-                                ErrorCode::NotAllowed,
-                                "remote context is expired or has a different Access binding",
-                            ));
-                        }
-                        if remote.identity.audience != audience {
-                            let grant =
-                                crate::config::load_remote_manager_grants(&self.inner.data_root)?
-                                    .into_iter()
-                                    .find(|grant| {
-                                        grant.audience == remote.identity.audience
-                                            && secure_eq(&grant.subject, &remote.identity.subject)
-                                    })
-                                    .ok_or_else(|| {
-                                        Error::new(
-                                            ErrorCode::NotAllowed,
-                                            "Access identity has no matching remote manager grant",
-                                        )
-                                    })?;
-                            return Ok((Principal::RemoteManager(grant), payload, owner_peer));
-                        }
-                    }
                     Ok((Principal::Owner, payload))
                 } else {
                     Err(Error::new(
@@ -210,6 +176,38 @@ impl Router {
                         "owner credential is invalid",
                     ))
                 }
+            }
+            "remote_mcp" => {
+                let expected =
+                    self.inner.cloud_mcp_credential.get().ok_or_else(|| {
+                        Error::new(ErrorCode::NotAllowed, "remote MCP is disabled")
+                    })?;
+                if !secure_eq(credential, expected) {
+                    return Err(Error::new(
+                        ErrorCode::NotAllowed,
+                        "remote MCP credential is invalid",
+                    ));
+                }
+                let remote: eliot_core::RemoteCallContext =
+                    serde_json::from_value(auth.get("remote_call").cloned().ok_or_else(|| {
+                        Error::new(ErrorCode::NotAllowed, "remote MCP call context is missing")
+                    })?)
+                    .map_err(|_| {
+                        Error::new(ErrorCode::NotAllowed, "invalid remote call context")
+                    })?;
+                remote.validate()?;
+                let now = crate::common::now_ms();
+                if remote.expires_at.saturating_mul(1_000) <= now.max(0) as u64 {
+                    return Err(Error::new(
+                        ErrorCode::NotAllowed,
+                        "remote Access identity is expired",
+                    ));
+                }
+                let grant = crate::config::active_cloud_access_grant(
+                    &self.inner.data_root,
+                    &remote.identity,
+                )?;
+                Ok((Principal::RemoteAccess(grant), payload))
             }
             "agent" => {
                 let id = auth
@@ -296,14 +294,20 @@ pub(super) fn authorize_rpc_method(
 
     let role = match principal {
         Principal::Owner => Role::Owner,
-        Principal::RemoteManager(_) => Role::RemoteManager,
+        Principal::RemoteAccess(_) => Role::RemoteManager,
         Principal::Swarm(_) => Role::Swarm,
         Principal::MemoryInference { .. } => Role::MemoryInference,
         Principal::Agent { .. } => Role::Agent,
         Principal::Attempt(..) => Role::Attempt,
     };
     if operation.is_some_and(|op| {
-        op.principals.contains(&role) && (role != Role::RemoteManager || op.remote)
+        op.principals.contains(&role)
+            && match principal {
+                Principal::RemoteAccess(grant) => {
+                    op.remote && grant.allows(op.name, crate::common::now_ms())
+                }
+                _ => true,
+            }
     }) {
         return Ok(());
     }
@@ -340,11 +344,9 @@ pub(super) fn authorize_rpc_method(
 }
 
 fn auth_fields_are_exact(auth: &serde_json::Map<String, Value>, kind: &str) -> bool {
-    if kind == "owner" && auth.contains_key("remote_call") {
-        return auth.len() == 3 && auth.contains_key("credential");
-    }
     let fields: &[&str] = match kind {
         "owner" => &["kind", "credential"],
+        "remote_mcp" => &["kind", "credential", "remote_call"],
         "memory_inference" => &["kind", "client_id", "token_version", "credential"],
         "agent" => &["kind", "agent_id", "generation", "credential"],
         "attempt" => &["kind", "credential"],
@@ -399,14 +401,6 @@ pub(super) fn authorize_command(principal: &Principal, request: &mut SubmitComma
 }
 
 pub(super) fn authorize_command_read_self(principal: &Principal, command: &Command) -> Result<()> {
-    if matches!(principal, Principal::RemoteManager(_))
-        && super::principal_name(principal) != command.principal
-    {
-        return Err(Error::new(
-            ErrorCode::NotAllowed,
-            "command is outside the remote manager grant",
-        ));
-    }
     if matches!(principal, Principal::Swarm(_)) {
         return Err(Error::new(
             ErrorCode::NotAllowed,

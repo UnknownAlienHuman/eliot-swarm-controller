@@ -409,7 +409,7 @@ macro_rules! swarm_methods {
                 false, [Owner, Agent], false, 30, direct binding_get(request, principal),
                 "Read one retained Agent-generation binding's task text, coverage manifest or a numbered source in a pinned revision.", {"agent":"a1","generation":1,"task_command":$crate::api::discovery::EXAMPLE_ID,"section":"manifest"};
             TaskCreate: "task.create", $crate::api::TaskCreateRequest => $crate::api::TaskMutationResponse,
-                true, [Owner], false, 30, direct task_create(request, principal),
+                true, [Owner, RemoteManager], true, 30, direct task_create(request, principal, context),
                 "Commit a new Task definition under a registered Project. Retain the mutation ID for exact replay.", {"id":$crate::api::discovery::EXAMPLE_ID,"definition":{"project_id":"project-1","source_request":"Update the guide.","goal":"Document setup","criteria":["C1: Setup is documented"],"scope":["docs/**"],"kind":"change"}};
             TaskEdit: "task.edit", $crate::api::TaskEditRequest => $crate::api::TaskMutationResponse,
                 true, [Owner], false, 30, direct task_edit(request, principal),
@@ -445,10 +445,10 @@ macro_rules! swarm_methods {
                 true, [Owner], false, 30, direct task_gate_decide(request, principal),
                 "Approve or reject the specified current Task Gate by retained decision id.", {"task_id":"01ARZ3NDEKTSV4RRFFQ69G5FAV","expected_rev":1,"gate_id":"01ARZ3NDEKTSV4RRFFQ69G5FAW"};
             TaskList: "task.list", $crate::api::TaskListRequest => $crate::api::TaskListResponse,
-                false, [Owner], false, 30, direct task_list(request),
+                false, [Owner, RemoteManager], true, 30, direct task_list(request, principal),
                 "Page current durable Tasks and their Git export progress.", {"limit":10};
             TaskGet: "task.get", $crate::api::TaskGetRequest => $crate::api::TaskGetResponse,
-                false, [Owner], false, 30, direct task_get(request),
+                false, [Owner, RemoteManager], true, 30, direct task_get(request, principal),
                 "Read a current Store Task section with revision and digest-bound paging.", {"task_id":$crate::api::discovery::EXAMPLE_ID,"section":"task.md"};
             TaskManagerStart: "task.manager.start", $crate::api::TaskManagerStartRequest => $crate::api::TaskManagerStartResponse,
                 true, [Owner, Agent], false, 30, direct task_manager_start(request, principal),
@@ -580,7 +580,7 @@ macro_rules! swarm_methods {
                 false, [Owner, Agent, RemoteManager, Attempt], true, 30, direct method_help(request, principal),
                 "Read compact DTO fields and an example; full schemas are opt-in.", {"method":"mail.send"};
             ApiIdentity: "api.identity", $crate::api::discovery::IdentityRequest => $crate::api::discovery::IdentityResponse,
-                false, [Owner, Agent, RemoteManager, Attempt], true, 30, direct caller_identity(request, principal),
+                false, [Owner, Agent, Attempt], false, 30, direct caller_identity(request, principal),
                 "Read your authenticated identity and allowed scopes, without credentials.", {};
             DaemonStatus: "daemon.status", $crate::api::DaemonStatusRequest => $crate::api::DaemonStatusResponse,
                 false, [Owner], false, 30, direct rpc_status(request),
@@ -611,10 +611,10 @@ macro_rules! swarm_methods {
                 true, [Owner], false, 30, direct maintenance_purge_legacy_attention_advisories(request, principal),
                 "Preview the exact count of owner-sent legacy advisory-attention mail, or purge it after an exact-count confirmation.", {};
             CommandSubmit: "command.submit", $crate::api::CommandSubmitRequest => $crate::api::CommandSubmitResponse,
-                true, [Owner, Agent, RemoteManager], true, 30, direct rpc_command_submit(request, principal, context),
+                true, [Owner, Agent], false, 30, direct rpc_command_submit(request, principal, context),
                 "Submit a command with launch/send/wait child verbs.", {"id":$crate::api::discovery::EXAMPLE_ID,"verb":"send","target":"a1","args":{"text":"Report current progress."}};
             CommandGet: "command.get", $crate::api::CommandGetRequest => $crate::Command,
-                false, [Owner, Agent, RemoteManager], true, 30, direct command_get(request, principal),
+                false, [Owner, Agent], false, 30, direct command_get(request, principal),
                 "Read a retained command in your authorized scope.", {"id":$crate::api::discovery::EXAMPLE_ID};
             InjectWait: "inject.wait", $crate::ContextWaitRequest => $crate::Command,
                 false, [Owner, Agent], false, 30, direct inject_wait(request, principal),
@@ -632,7 +632,7 @@ macro_rules! swarm_methods {
                 true, [Owner], false, 30, direct failed_custody_resolve(request, principal),
                 "Record the Owner's assertion that the exact failed generation's process family exited.", {"id":$crate::api::discovery::EXAMPLE_ID,"agent":"a1","generation":2,"reason":"Verified that the process family exited."};
             AgentGet: "agent.get", $crate::api::AgentGetRequest => $crate::api::AgentGetResponse,
-                false, [Owner, Agent, RemoteManager], true, 30, direct agent_get(request, principal),
+                false, [Owner, Agent], false, 30, direct agent_get(request, principal),
                 "Read Agent state, native capabilities and source health.", {"id":"a1"};
             AgentDiscover: "agent.discover", $crate::api::AgentDiscoverRequest => $crate::api::DiscoverPage,
                 false, [Owner], false, 45, direct agent_discover(request, principal),
@@ -689,10 +689,10 @@ macro_rules! swarm_methods {
                 false, [Owner, Agent], false, 30, direct agent_edits(request, principal),
                 "Read a bounded page of observed workspace edits.", {"id":"a1","limit":20};
             TurnGet: "turn.get", $crate::api::TurnGetRequest => $crate::Turn,
-                false, [Owner, Agent, RemoteManager], true, 30, direct turn_get(request, principal),
+                false, [Owner, Agent], false, 30, direct turn_get(request, principal),
                 "Read one exact Agent/generation/turn binding.", {"agent":"a1","generation":1,"turn_id":"turn-1"};
             TurnPreviewWatch: "turn.preview.watch", $crate::api::TurnPreviewWatchRequest => $crate::api::TurnPreviewWatchResponse,
-                false, [Owner, Agent, RemoteManager], true, 30, direct turn_preview_watch(request, principal),
+                false, [Owner, Agent], false, 30, direct turn_preview_watch(request, principal),
                 "Long-poll an in-memory assistant preview for one exact live turn.", {"agent":"a1","generation":1,"turn_id":"turn-1"};
             TurnResolve: "turn.resolve", $crate::api::TurnResolveRequest => $crate::api::TurnResolveResponse,
                 true, [Owner], false, 30, direct turn_resolve(request, principal),
@@ -737,13 +737,13 @@ macro_rules! swarm_methods {
                 true, [Owner], false, 30, direct project_transfer(request, principal, owner_process),
                 "Drain, transfer or cancel a registered project manager assignment. Owner only.", {"id":$crate::api::discovery::EXAMPLE_ID,"project":"project-1","expected_revision":1,"action":{"kind":"begin"}};
             ProjectAssignmentGet: "project.assignment.get", $crate::api::ProjectAssignmentGetRequest => $crate::api::ProjectAssignment,
-                false, [Owner, Agent, RemoteManager], true, 30, direct project_assignment_get(request, principal),
+                false, [Owner, Agent], false, 30, direct project_assignment_get(request, principal),
                 "Read a registered project's current manager and epoch.", {"project":"project-1"};
             ProjectAssignmentUsage: "project.assignment.usage", $crate::api::ProjectAssignmentUsageRequest => $crate::api::ProjectAssignmentUsageResponse,
                 false, [Owner], false, 30, direct project_assignment_usage(request, principal),
                 "Read retained turn usage for an assignment epoch or the project's unattributed turns. Owner only.", {"project":"project-1","epoch":1};
             ProjectAssignmentClaim: "project.assignment.claim", $crate::api::ProjectAssignmentClaimRequest => $crate::api::ProjectAssignmentResult,
-                true, [Owner, Agent, RemoteManager], true, 30, direct project_assignment_claim(request, principal),
+                true, [Owner, Agent], false, 30, direct project_assignment_claim(request, principal),
                 "Bind an eligible local manager to a vacant project. Explicit Owner claims require the current assignment revision.", {"id":$crate::api::discovery::EXAMPLE_ID,"project":"project-1","manager":{"kind":"local","agent":"a1","generation":1},"expected_revision":0};
             ProjectAssignmentLaunch: "project.assignment.launch", $crate::api::ProjectAssignmentLaunchRequest => $crate::api::ProjectAssignmentResult,
                 true, [Owner], false, 30, direct project_assignment_launch(request, principal, owner_process),

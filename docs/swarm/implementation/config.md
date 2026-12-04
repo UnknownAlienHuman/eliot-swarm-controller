@@ -104,6 +104,8 @@ security_mode = "local"
 
 [cloud_mcp]                     # по умолчанию выключен; независим от local/hardened Project
  enabled = false
+ tunnel_config_source = "local"
+ origin_port = 3617
  jwks_cache_max_s = 3600
  jwks_refresh_min_s = 30
  body_limit_kib = 1024
@@ -114,12 +116,17 @@ security_mode = "local"
  grant_method_limit = 256
 
 [[cloud_mcp.grants]]             # нужен только включённому remote MCP
-issuer = "https://team.cloudflareaccess.com"
+issuer = "https://<Access team name>.cloudflareaccess.com"
 subject = "<стабильный sub пользователя>"
-projects = ["eliot"]
-methods = ["task.get", "task.list", "task.create", "message.send"]
+projects = ["<registered test project ID>"]
+methods = ["api.methods", "api.help", "task.get", "task.list", "task.create"]
+rev = 1
 expires_utc = "2027-01-01T00:00:00Z"
 ```
+
+По умолчанию `tunnel_config_source = "local"`. Swarm пишет локальный ingress для защищённого Access hostname на `127.0.0.1` и возвращает 404 для остальных hostname. Порт по умолчанию — 3617. Нулевой порт позволяет выбрать свободный порт и передать его в ingress после запуска origin. Супервизор передаёт cloudflared путь к файлу credentials и явно включает нормализацию ingress. Значения Access остаются в локальной конфигурации владельца.
+
+Смена или отзыв Grant требует новой ревизии. Для отзыва можно очистить `methods` и увеличить `rev`; полный отзыв также удаляет запись. Discovery использует явно разрешённые `api.methods` и `api.help`. Доступные методы Task ограничивает реестр METHODS. Включение и настройки ingress требуют перезапуска процесса; правки Grant действуют со следующего вызова.
 
 Проверки — просто команды в workflow.toml, без Rust-кода на каждый линтер. Там же гейты ручного режима, сроки и бюджет (значения стартовые, допущение). workflow.toml настраивает поддерживаемый конвейер (проверки, роли, gates); произвольно программировать любой граф работы он не умеет, и это отдельная функция со своей ценой.
 

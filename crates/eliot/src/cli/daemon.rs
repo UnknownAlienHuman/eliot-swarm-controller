@@ -207,7 +207,6 @@ pub(crate) async fn run_mcp(
         require_agent,
         require_attempt,
         port,
-        public_url,
         managed_child,
     }: McpArgs,
     data_dir: PathBuf,
@@ -232,21 +231,21 @@ pub(crate) async fn run_mcp(
         ));
     }
     if !http {
-        if port != 0 || managed_child || public_url.is_some() {
-            return Err(Failure::new(
-                2,
-                "--port, --public-url and --managed-child require --http",
-            ));
+        if port != 0 || managed_child {
+            return Err(Failure::new(2, "--port and --managed-child require --http"));
         }
         mcp::run_stdio(data_dir, require_agent, require_attempt)
             .await
             .map_err(Failure::new_from_message)?;
         return Ok(0);
     }
-    if managed_child && public_url.is_none() {
-        return Err(Failure::new(2, "--managed-child requires --public-url"));
+    if !managed_child {
+        return Err(Failure::new(
+            2,
+            "HTTP MCP is started by the cloud_mcp supervisor",
+        ));
     }
-    mcp::run_http(data_dir, port, managed_child, public_url)
+    mcp::run_http(data_dir, port, managed_child)
         .await
         .map_err(Failure::new_from_message)?;
     Ok(0)
