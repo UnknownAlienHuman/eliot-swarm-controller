@@ -573,7 +573,7 @@ impl OwnedServer {
                 context,
                 &login_database,
                 retained,
-                super::login::has_environment_references(launch.frozen_pass_env.as_ref()),
+                launch.frozen_pass_env.as_ref(),
                 envelope,
             )
             .await

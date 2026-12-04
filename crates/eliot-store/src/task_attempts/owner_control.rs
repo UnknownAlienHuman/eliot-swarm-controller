@@ -205,7 +205,8 @@ fn resume_tx(
             ));
         }
         let operation = format!("owner-resume-{}", request.id);
-        let text = "The Owner resumed this Task after signing in to its selected provider.";
+        let text =
+            "The Owner resumed this Task after restoring its selected provider authentication.";
         let definition = current_definition(tx, task, state.rev)?;
         let resume = task_held_resume_on(tx, &state, &definition, operation, text)?
             .filter(|(attempt, _)| {
