@@ -706,6 +706,47 @@ pub async fn client_call_typed<P: Serialize + ?Sized, R: DeserializeOwned>(
     decode_client_result(method, client_call(data_dir, method, params).await)
 }
 
+/// Resolve current extension authorization using the original caller's identity.
+pub async fn extension_launch_profile(
+    data_dir: &Path,
+    name: String,
+) -> Result<eliot_core::api::ProcessProfile> {
+    use eliot_core::api::{
+        ConfigExtensionRequest, ConfigExtensionResponse, ConfigGetRequest, ConfigGetResponse,
+    };
+    if !crate::client_is_owner(data_dir)? {
+        return Err(Error::new(
+            ErrorCode::NotAllowed,
+            "extension launch requires the local owner",
+        ));
+    }
+    let accepted: ConfigGetResponse =
+        client_call_typed(data_dir, "config.get", &ConfigGetRequest {}).await?;
+    let request = ConfigExtensionRequest {
+        name,
+        expected_rev: accepted.config_rev,
+    };
+    request.validate()?;
+    let projection: ConfigExtensionResponse =
+        client_call_typed(data_dir, "config.extension", &request).await?;
+    if projection.name != request.name
+        || projection.config_rev != request.expected_rev
+        || accepted.definition.extensions.get(&request.name) != Some(&projection.profile_id)
+        || accepted
+            .definition
+            .process_profiles
+            .get(&projection.profile_id)
+            != Some(&projection.profile)
+    {
+        return Err(Error::new(
+            ErrorCode::SourceIntegrity,
+            "extension projection does not match the accepted revision",
+        ));
+    }
+    projection.profile.validate_foreground()?;
+    Ok(projection.profile)
+}
+
 /// Wait server-side (`swarm.wait`, mode `all`) until every listed command and
 /// turn is terminal, in slices of at most the server limit. Returns false when
 /// `deadline` passes first. A command bound to a turn waits for that turn, as

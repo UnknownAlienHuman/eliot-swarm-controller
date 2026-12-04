@@ -11,6 +11,10 @@ use super::{PAGE_MAX, Principal, Router, require_owner, rule_principal};
 use super::{RpcParams, RpcReply};
 use crate::common::now_ms;
 use eliot_core::ErrorCode;
+use eliot_core::api::{
+    ConfigEditRequest, ConfigExtensionRequest, ConfigExtensionResponse, ConfigGetRequest,
+    ConfigGetResponse,
+};
 use eliot_core::{
     Error, Result, SecretPolicy,
     api::{
@@ -25,6 +29,99 @@ use eliot_core::{
 use serde_json::Value;
 
 impl Router {
+    pub(super) async fn config_get(
+        &self,
+        params: RpcParams<'_, ConfigGetRequest>,
+        principal: &Principal,
+    ) -> Result<RpcReply<ConfigGetResponse>> {
+        require_owner(principal)?;
+        params.decode()?;
+        let accepted = self.inner.store.lock().await.extension_config()?;
+        crate::config::require_definition_safe(
+            &accepted.definition,
+            &self.secret_policy_snapshot(),
+        )?;
+        encode(accepted, "accepted extension configuration")
+    }
+
+    pub(super) async fn config_edit(
+        &self,
+        params: RpcParams<'_, ConfigEditRequest>,
+        principal: &Principal,
+    ) -> Result<RpcReply<ConfigGetResponse>> {
+        require_owner(principal)?;
+        let request = params.decode()?;
+        crate::config::require_definition_safe(
+            &request.definition,
+            &self.secret_policy_snapshot(),
+        )?;
+        let mut store = self.inner.store.lock().await;
+        crate::config::validate_extension_environment(
+            &self.inner.data_root,
+            request.definition.process_profiles.values(),
+        )?;
+        let receipt = store.edit_extension_config(&request, now_ms())?;
+        let export = store.extension_config().and_then(|accepted| {
+            crate::config::settings::export_extension_config(
+                &self.inner.data_root,
+                &accepted.definition,
+            )
+        });
+        if let Err(error) = export {
+            return Err(Error::new(
+                ErrorCode::Unknown,
+                format!("extension configuration was accepted but export failed: {error}"),
+            ));
+        }
+        encode(receipt, "accepted extension configuration")
+    }
+
+    pub(super) async fn config_extension(
+        &self,
+        params: RpcParams<'_, ConfigExtensionRequest>,
+        principal: &Principal,
+    ) -> Result<RpcReply<ConfigExtensionResponse>> {
+        require_owner(principal)?;
+        let request = params.decode()?;
+        request.validate()?;
+        let store = self.inner.store.lock().await;
+        let accepted = store.extension_config()?;
+        if accepted.config_rev != request.expected_rev {
+            return Err(Error::new(
+                ErrorCode::Conflict,
+                "extension configuration changed before launch; rerun the command",
+            ));
+        }
+        let mut definition = accepted.definition;
+        let profile_id = definition.extensions.remove(&request.name).ok_or_else(|| {
+            Error::new(
+                ErrorCode::NotFound,
+                "extension is absent from the accepted configuration",
+            )
+        })?;
+        let profile = definition
+            .process_profiles
+            .remove(&profile_id)
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorCode::SourceIntegrity,
+                    "accepted extension process profile is missing",
+                )
+            })?;
+        profile.validate_foreground()?;
+        crate::config::require_definition_safe(&profile, &self.secret_policy_snapshot())?;
+        crate::config::validate_extension_environment(&self.inner.data_root, [&profile])?;
+        encode(
+            ConfigExtensionResponse {
+                config_rev: accepted.config_rev,
+                name: request.name,
+                profile_id,
+                profile,
+            },
+            "extension launch projection",
+        )
+    }
+
     pub(super) async fn routes_get(
         &self,
         params: RpcParams<'_, RoutesGetRequest>,

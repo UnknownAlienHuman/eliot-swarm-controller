@@ -1,7 +1,7 @@
 use super::*;
 use eliot_core::ErrorCode;
 
-pub(super) const CURRENT_SCHEMA_VERSION: i64 = TASK_STOP_WIP_VERSION;
+pub(super) const CURRENT_SCHEMA_VERSION: i64 = EXTENSION_CONFIG_VERSION;
 const HARNESS_CHECK_SCHEMA_VERSION: i64 = 112;
 const WORK_TRUTH_VERSION: i64 = 113;
 const WORK_TRUTH_INTENT_VERSION: i64 = 114;
@@ -74,6 +74,7 @@ const TASK_EXTERNAL_CI_RECEIPT_VERSION: i64 = 181;
 const SCOPED_CONFIG_VERSION: i64 = 182;
 const TRIGGERS_VERSION: i64 = 183;
 const TASK_STOP_WIP_VERSION: i64 = 184;
+const EXTENSION_CONFIG_VERSION: i64 = 185;
 
 fn has_restart_continuation_brief_column(connection: &Connection) -> Result<bool> {
     connection
@@ -3733,6 +3734,20 @@ impl Store {
             self.migrate_sql(
                 "ALTER TABLE task_runtime_intents ADD COLUMN wip_json TEXT;",
                 Some(TASK_STOP_WIP_VERSION),
+            )?;
+        }
+        if current < EXTENSION_CONFIG_VERSION {
+            self.migrate_sql(
+                "CREATE TABLE accepted_definitions_v185 (
+                     kind TEXT NOT NULL CHECK (kind IN ('routes', 'workflow', 'triggers', 'config')),
+                     revision INTEGER NOT NULL CHECK (revision > 0),
+                     definition TEXT NOT NULL CHECK (json_valid(definition)),
+                     PRIMARY KEY (kind, revision)
+                 ) WITHOUT ROWID;
+                 INSERT INTO accepted_definitions_v185 SELECT * FROM accepted_definitions;
+                 DROP TABLE accepted_definitions;
+                 ALTER TABLE accepted_definitions_v185 RENAME TO accepted_definitions;",
+                Some(EXTENSION_CONFIG_VERSION),
             )?;
         }
         Ok(())

@@ -322,10 +322,16 @@ fn normalize_run_env(
 }
 
 pub(super) fn forbidden_run_env_name(name: &str, route_credential_env_names: &[String]) -> bool {
+    env_names_equal(name, "PATH") || protected_process_env_name(name, route_credential_env_names)
+}
+
+pub(super) fn protected_process_env_name(
+    name: &str,
+    route_credential_env_names: &[String],
+) -> bool {
     let uppercase = name.to_ascii_uppercase();
     uppercase.starts_with("ELIOT_")
         || uppercase.starts_with("GIT_")
-        || env_names_equal(name, "PATH")
         || native_store_selector(name).is_some()
         || route_credential_env_names
             .iter()

@@ -6647,3 +6647,21 @@ target = "config.md"
 take = "Reconcile accepted triggers in the existing automation worker and dispatch them through ordinary Task or mail admission."
 why = "The automation worker handles scheduling. Task and mail admission retain their normal Store writers."
 src = "checked"
+
+[[entry]]
+path = "crates/eliot-core/src/api/extension.rs"
+fate = "keep"
+stage = 12
+target = "config.md"
+take = "Validate the accepted extension settings and define the revision-bound launch projection."
+why = "The owner config API and local client use the same typed settings and launch fields."
+src = "checked"
+
+[[entry]]
+path = "crates/eliot/src/cli/extension.rs"
+fate = "keep"
+stage = 12
+target = "cli-mcp.md"
+take = "Execute the authorized foreground profile with native arguments, inherited stdio and the platform exit status."
+why = "The explicit shell command owns the foreground process after the client exchange closes."
+src = "checked"
