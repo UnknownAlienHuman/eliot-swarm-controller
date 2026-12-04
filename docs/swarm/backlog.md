@@ -257,7 +257,7 @@ Open alongside earlier stages.
   Needs: Stage 6 — none. Stage 7 — items 1–6 and 9.
 - [ ] **Expose live Task steer and interrupt on Windows.** Deliver through the current Task Attempt's scoped Runtime journal. Read unknown by the original operation and exact turn. Unsupported native steer may queue for the next eligible turn only under the same scope. Interrupt targets the current turn and exposes the resulting receipt. Keep Task stop separate from interrupting a turn.
   Needs: Stage 6 item 5, detached Windows Runtime. Stage 7 — item 9 for the Fluent entry point.
-- [ ] **Retire native-session growth reactions.** Stop automatic growth-triggered compaction and switching, settle admitted actions by id, and retire the related thresholds, settings and projections. Read existing configurations through the cutover. Keep explicit chat compaction and handoff, process and version diagnostics, and the Task detector's own observations.
+- [x] **Retire native-session growth reactions.** Stop automatic growth-triggered compaction and switching, settle admitted actions by id, and retire the related thresholds, settings and projections. Read existing configurations through the cutover. Keep explicit chat compaction and handoff, process and version diagnostics, and the Task detector's own observations.
   Needs: Stage 6 — none.
 
 **Что удаляется.** Superseded Task wait and action paths, dirty-worktree publication after drain, and native-session growth reactions. See [code-map.toml](code-map.toml) for the source references and run `python -I docs/swarm/tools/codemap.py --stage 7` for the cutover inventory.
@@ -386,7 +386,7 @@ Open alongside earlier stages.
 
 ## Этап 12. Вторая волна и эксплуатация
 
-Context — [operations.md](implementation/operations.md), [config.md](implementation/config.md), [store.md](implementation/store.md), [runtime.md](implementation/runtime.md), [Muse Code](implementation/plugins/muse-code.md), [Antigravity](implementation/plugins/antigravity.md), [ACP](implementation/plugins/acp.md), [CLI extensions](implementation/cli-mcp.md#расширения-cli).
+Context — [operations.md](implementation/operations.md), [config.md](implementation/config.md), [store.md](implementation/store.md), [runtime.md](implementation/runtime.md), [Muse Code](implementation/plugins/muse-code.md), [Antigravity](implementation/plugins/antigravity.md), [ACP](implementation/plugins/acp.md), [CLI extensions](implementation/cli-mcp.md#расширения-cli), [Muse Gadget SDK и Home Link](implementation/plugins/muse-gadget.md).
 
 **Цель.** Run more qualified local harnesses and keep Swarm operating through scheduled work, storage limits, crashes and upgrades. The owner can see what happened, what will recover automatically and what requires action.
 
@@ -421,6 +421,9 @@ Open alongside earlier stages.
   Needs: Stage 6 item 3.
 - [x] **Run an explicit owner CLI extension.** Admit name-to-ProcessProfile configuration through the owner config API with id and expected revision. Check the original principal before cleaning the environment and pin the authorized revision through `eliot-client`. Only `swarm extension run NAME -- ARGS` starts the absolute executable. Pass native argv and inherited stdio, leave help and completion side-effect free and return the child's status. Verify Linux exec and Windows foreground wait, full exit status and single Ctrl-C delivery. A missing executable, stale or unauthorized projection, or unsupported Windows batch file refuses cleanly.
   Needs: none.
+
+- [ ] **Qualify optional Muse Gadget/Home Link intake.** Select exactly one path: stock Home Link through a local authenticated HTTP facade, or a separately paired Linux Gadget client. On the selected firmware/client, prove actual route reachability and persistent application authentication; never put Muse tokens or owner credentials in chat. Route only through `eliot-client` and existing `METHODS`, with one preselected Project and `task.create`/`task.get` admission/readback; do not expose Owner-only cancellation, gates or configuration writes. Reuse `TaskCreateRequest.id` as the retained Task id and reconcile unknown replies and disconnects by that same id before any retry; prove no duplicate Task. For Linux custom Service, verify `system.run`, `file.read` and `file.write` are not callable and record the OS account boundary. Confirm the personal non-commercial token terms apply; commercial use needs a separately permitted Muse service route. If any boundary cannot be proven, mark this optional path unsupported; keep it outside the required Task execution path.
+  Needs: Stage 1 `eliot-client`/`METHODS`, Remote MCP Grant or another explicitly authorized existing principal, and a real selected Muse device/client.
 
 **Что удаляется.** Replace only the legacy paths named by each slice after its callers and retained work have moved. The [code map](code-map.toml) records their current source paths. Audit with `python -I docs/swarm/tools/codemap.py --open-stage 12`.
 
