@@ -110,7 +110,7 @@ fn outboxes_on(
         Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
     }));
     rows.map(|row| {
-        let (id, reason) = row.map_err(sql_error)?;
+        let (id, reason) = row.map_err(sql_error!())?;
         Ok((id, TaskIntentReason::read(Some(reason))?))
     })
     .collect()
@@ -325,7 +325,7 @@ pub(super) fn supersede_revoked_corrections_tx(tx: &Transaction<'_>, task: &str)
         ));
         db!(statement.query_map([task], |row| Ok((row.get(0)?, row.get(1)?))))
             .collect::<rusqlite::Result<Vec<(i64, String)>>>()
-            .map_err(sql_error)?
+            .map_err(sql_error!())?
     };
     for (generation, attempt_id) in owners {
         supersede_stored_corrections_tx(

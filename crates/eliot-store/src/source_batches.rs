@@ -37,7 +37,7 @@ pub(super) fn stream_input_refusal(
             |row| row.get::<_, String>(0),
         )
         .optional()
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     Ok(reason.map(|reason| {
         Error::new(
             ErrorCode::NativeNotDispatched,
@@ -390,7 +390,7 @@ pub(super) fn provider_response_route_event_tx(
             |row| row.get(0),
         )
         .optional()
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     let Some(task_command) = task_command else {
         return Ok(None);
     };
@@ -462,7 +462,7 @@ fn task_start_intent(
             },
         )
         .optional()
-        .map_err(sql_error)?
+        .map_err(sql_error!())?
         .filter(|intent: &TaskSourceIntent| intent.scope_json == scope_json)
         .ok_or_else(|| {
             Error::new(
@@ -510,7 +510,7 @@ fn retained_task_event(
             },
         )
         .optional()
-        .map_err(sql_error)
+        .map_err(sql_error!())
 }
 
 fn replay_task_batch(
@@ -589,15 +589,17 @@ fn task_batch_ack(
     Ok(BatchAck {
         first_seq: intent.source_last_batch_first_seq.ok_or_else(|| {
             Error::new(
-                ErrorCode::Internal,
+                ErrorCode::Unknown,
                 "Task source batch receipt is missing its first sequence",
             )
+            .with_where("store.source_batch.receipt")
         })?,
         last_seq: intent.source_last_batch_last_seq.ok_or_else(|| {
             Error::new(
-                ErrorCode::Internal,
+                ErrorCode::Unknown,
                 "Task source batch receipt is missing its last sequence",
             )
+            .with_where("store.source_batch.receipt")
         })?,
         cursor,
         dropped_unclassified: 0,
@@ -678,7 +680,7 @@ impl Store {
                 "SELECT seq, payload_digest, cursor FROM events
              WHERE agent=?1 AND generation=?2 AND source=?3 AND native_id=?4",
             )
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         for (index, event) in batch.events.iter().enumerate() {
             if prepared.refused.binary_search(&index).is_ok() {
                 return Ok(None);
@@ -689,7 +691,7 @@ impl Store {
                     |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
                 )
                 .optional()
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             let Some((seq, digest, cursor)) = retained else {
                 return Ok(None);
             };
@@ -816,8 +818,9 @@ impl Store {
             ));
         }
         self.ensure_writer_healthy()?;
-        let result =
-            self.put_task_batch_inner(runtime, batch, exact_secrets, now, turn_capture.as_ref());
+        let result = self
+            .put_task_batch_inner(runtime, batch, exact_secrets, now, turn_capture.as_ref())
+            .map_err(source_batch_error);
         self.fault_on_persistence_error(&result);
         result
     }
@@ -893,7 +896,7 @@ impl Store {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let intent = task_start_intent(&tx, runtime)?;
         if intent.source_state != "open" {
             return Err(Error::new(
@@ -1156,7 +1159,7 @@ impl Store {
                 params![agent_num, generation],
                 |row| row.get(0),
             )
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         if !stream_owns_session {
             return Err(Error::new(
                 ErrorCode::SourceIntegrity,
@@ -1172,7 +1175,7 @@ impl Store {
             let tx = self
                 .connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             let (snapshot, _) = native_events::persist_session_usage_snapshot(
                 &tx, agent_num, generation, now, &usage,
             )?;
@@ -1196,7 +1199,7 @@ impl Store {
                 event_record_from_row,
             )
             .optional()
-            .map_err(sql_error)?
+            .map_err(sql_error!())?
             .map(event_from_record)
             .transpose()
     }
@@ -1225,16 +1228,16 @@ impl Store {
                 "SELECT source FROM source_state WHERE agent = ?1 AND generation = ?2
              AND (?3 = 0 OR source = 'workspace_process') ORDER BY source LIMIT ?4",
             )
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let rows = statement
             .query_map(
                 params![agent_num, generation, pending, MAX_PAGE_ENTRIES as i64 + 1],
                 |row| row.get::<_, String>(0),
             )
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let names = rows
             .collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         if names.len() > MAX_PAGE_ENTRIES {
             return Err(Error::new(
                 ErrorCode::FrameTooLarge,
@@ -1258,16 +1261,16 @@ impl Store {
                     "SELECT family, mechanism FROM source_owners
                  WHERE agent = ?1 AND generation = ?2 AND source = ?3 ORDER BY family LIMIT ?4",
                 )
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             let rows = owners
                 .query_map(
                     params![agent_num, generation, source, MAX_PAGE_ENTRIES as i64 + 1],
                     |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
                 )
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             let owners = rows
                 .collect::<rusqlite::Result<Vec<_>>>()
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             if owners.len() > MAX_PAGE_ENTRIES {
                 return Err(Error::new(
                     ErrorCode::FrameTooLarge,
@@ -1310,10 +1313,10 @@ impl Store {
         let current_generation: i64 = self
             .connection
             .prepare_cached("SELECT generation FROM agents WHERE id = ?1")
-            .map_err(sql_error)?
+            .map_err(sql_error!())?
             .query_row([agent_num], |row| row.get(0))
             .optional()
-            .map_err(sql_error)?
+            .map_err(sql_error!())?
             .ok_or_else(|| {
                 Error::new(ErrorCode::NotFound, format!("Agent {agent} was not found"))
             })?;
@@ -1344,11 +1347,11 @@ impl Store {
                             AND e.kind = 'agent.starting' AND e.source = 'daemon'
                             AND json_extract(e.data, '$.command_id') = c.id))",
             )
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         while generation > 1
             && refused
                 .query_row(params![agent_num, generation], |row| row.get::<_, bool>(0))
-                .map_err(sql_error)?
+                .map_err(sql_error!())?
         {
             generation -= 1;
         }
@@ -1382,16 +1385,16 @@ impl Store {
                  WHERE agent = ?1 AND generation = ?2 AND source = ?3
                  ORDER BY family LIMIT ?4",
             )
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let rows = statement
             .query_map(
                 params![agent_num, generation, source, MAX_NATIVE_FAMILIES],
                 |row| row.get::<_, String>(0),
             )
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let mut families = Vec::new();
         for row in rows {
-            families.push(row.map_err(sql_error)?);
+            families.push(row.map_err(sql_error!())?);
         }
         let state = json!({
             "agent_id": agent,
@@ -1556,7 +1559,7 @@ impl Store {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         if mark_stale {
             let owned: Vec<_> = source_handoff::owner_bindings(&tx, agent_num, gap.generation)?
                 .into_iter()
@@ -1637,7 +1640,7 @@ impl Store {
                     |row| row.get(0),
                 )
                 .optional()
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             if owner.as_deref() != Some(gap.source.as_str()) {
                 return Err(Error::new(
                     ErrorCode::SourceIntegrity,
@@ -1705,7 +1708,7 @@ impl Store {
                     gap.source,
                 ],
             )
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         if changed != 1 {
             return Err(Error::new(
                 ErrorCode::SourceIntegrity,
@@ -1789,27 +1792,29 @@ impl Store {
             let tx = self
                 .connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(sql_error)?;
+                .map_err(sql_error!(@ "BEGIN IMMEDIATE"))?;
             let mut outcomes = Vec::with_capacity(count);
             for batch in batches {
                 tx.execute_batch("SAVEPOINT ready_tool_batch")
-                    .map_err(sql_error)?;
+                    .map_err(sql_error!(@ "SAVEPOINT ready_tool_batch"))?;
                 let outcome =
-                    Self::put_batch_tx(&tx, batch.into_batch(), None, None, None, None, now);
+                    Self::put_batch_tx(&tx, batch.into_batch(), None, None, None, None, now)
+                        .map_err(source_batch_error);
                 if let Err(error) = &outcome {
-                    if matches!(error.code.as_str(), "internal" | "unknown") {
+                    if error.is_persistence_failure() {
                         return Err(error.clone());
                     }
                     tx.execute_batch("ROLLBACK TO ready_tool_batch")
-                        .map_err(sql_error)?;
+                        .map_err(sql_error!(@ "ROLLBACK TO ready_tool_batch"))?;
                 }
                 tx.execute_batch("RELEASE ready_tool_batch")
-                    .map_err(sql_error)?;
+                    .map_err(sql_error!(@ "RELEASE ready_tool_batch"))?;
                 outcomes.push(outcome);
             }
             commit_source_batch(tx, &self.write_faulted)?;
             Ok(outcomes)
-        })();
+        })()
+        .map_err(source_batch_error);
         self.fault_on_persistence_error(&result);
         match result {
             Ok(outcomes) => outcomes,
@@ -1874,7 +1879,7 @@ impl Store {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql_error)?;
+            .map_err(|error| source_batch_error(sql_error!(error, "BEGIN IMMEDIATE")))?;
         let result = Self::put_batch_tx(
             &tx,
             batch,
@@ -1889,7 +1894,7 @@ impl Store {
                 commit_source_batch(tx, &self.write_faulted)?;
                 Ok(commit)
             }
-            Err(error) => Err(error),
+            Err(error) => Err(source_batch_error(error)),
         }
     }
 
@@ -2125,7 +2130,7 @@ impl Store {
                     |row| row.get(0),
                 )
                 .optional()
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             if owner.as_deref() != Some(batch.source.as_str()) {
                 return Err(Error::new(
                     ErrorCode::SourceIntegrity,
@@ -2142,7 +2147,7 @@ impl Store {
                     |row| Ok((row.get(0)?, row.get(1)?)),
                 )
                 .optional()
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             // The increment is idempotent per submission: the producer mints
             // one batch nonce per notice, so an exact resend carries the batch
             // identity that already incremented the row while a later notice
@@ -2187,7 +2192,7 @@ impl Store {
                         "UPDATE events SET data=?1 WHERE seq=?2",
                         params![encode_json(&stored)?, seq],
                     )
-                    .map_err(sql_error)?;
+                    .map_err(sql_error!())?;
                 }
                 return Ok(warning_replay(seq, refused));
             }
@@ -2225,7 +2230,7 @@ impl Store {
                            AND json_extract(data, '$.turn_id') = ?3)",
                         params![agent_num, batch.generation, cancel.turn_id],
                         |row| row.get(0),
-                    ).map_err(sql_error)?;
+                    ).map_err(sql_error!())?;
                     if !already_recorded {
                         events.push(insert_daemon_event(
                             tx,
@@ -2242,15 +2247,17 @@ impl Store {
                 let ack = BatchAck {
                     first_seq: source.last_batch_first_seq.ok_or_else(|| {
                         Error::new(
-                            ErrorCode::Internal,
+                            ErrorCode::Unknown,
                             "source batch ack is missing its first sequence",
                         )
+                        .with_where("store.source_batch.receipt")
                     })?,
                     last_seq: source.last_batch_last_seq.ok_or_else(|| {
                         Error::new(
-                            ErrorCode::Internal,
+                            ErrorCode::Unknown,
                             "source batch ack is missing its last sequence",
                         )
+                        .with_where("store.source_batch.receipt")
                     })?,
                     cursor: source.cursor,
                     dropped_unclassified: source.last_batch_dropped,
@@ -2285,7 +2292,7 @@ impl Store {
                     "SELECT source FROM source_owners
                      WHERE agent = ?1 AND generation = ?2 AND family = ?3",
                 )
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             let mut native_id_exists = tx
                 .prepare_cached(
                     "SELECT EXISTS(
@@ -2293,7 +2300,7 @@ impl Store {
                          WHERE agent = ?1 AND generation = ?2 AND source = ?3 AND native_id = ?4
                      )",
                 )
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             for (index, event) in batch.events.iter().enumerate() {
                 if refused.binary_search(&index).is_ok() {
                     continue;
@@ -2310,7 +2317,7 @@ impl Store {
                         row.get(0)
                     })
                     .optional()
-                    .map_err(sql_error)?;
+                    .map_err(sql_error!())?;
                 if owner.as_deref() != Some(batch.source.as_str()) {
                     return Err(Error::new(
                         ErrorCode::SourceIntegrity,
@@ -2322,7 +2329,7 @@ impl Store {
                         params![agent_num, batch.generation, batch.source, event.native_id],
                         |row| row.get(0),
                     )
-                    .map_err(sql_error)?;
+                    .map_err(sql_error!())?;
                 if exists {
                     return Err(Error::new(
                         ErrorCode::SourceIntegrity,
@@ -2567,7 +2574,7 @@ impl Store {
                         params![agent_num, batch.generation, turn],
                         |row| row.get(0),
                     )
-                    .map_err(sql_error)?;
+                    .map_err(sql_error!())?;
                 next.set_admitted_model(selected_model);
             }
             command_events.extend(effects);
@@ -2678,7 +2685,7 @@ impl Store {
                 dropped_unclassified,
                 encode_json(&replay_payload)?,
             ],
-        ));
+        ), "UPDATE source_state batch receipt");
         let native_wake_cancel =
             read_native_wake_cancellation(tx, agent_num, batch.generation, first_seq, last_seq)?;
         Ok(BatchCommit {
@@ -2710,7 +2717,7 @@ fn replay_matches(
     let stored: Option<String> = tx.query_row(
         "SELECT last_batch_replay FROM source_state WHERE agent=?1 AND generation=?2 AND source=?3",
         params![agent, generation, source], |row| row.get(0),
-    ).map_err(sql_error)?;
+    ).map_err(sql_error!())?;
     let Some(stored) = stored else {
         // Earlier receipts still require the exact original digest.
         return Ok(false);
@@ -2747,7 +2754,7 @@ fn read_native_wake_cancellation(
         |row| row.get::<_, String>(0),
     )
     .optional()
-    .map_err(sql_error)?
+    .map_err(sql_error!())?
     .map(|raw| {
         serde_json::from_str(&raw).map_err(|_| {
             Error::new(
@@ -2772,14 +2779,14 @@ fn admit_native_diagnostic(tx: &Transaction<'_>, agent: &Agent) -> Result<bool> 
          ON CONFLICT(harness, native_scope, native_ref) DO UPDATE SET admitted = admitted + 1
          WHERE admitted < ?4",
         params![agent.harness, scope, native_ref, core::limits::MAX_UNCLASSIFIED_NATIVE_FACTS_PER_SESSION],
-    ).map_err(sql_error)?;
+    ).map_err(sql_error!())?;
     if admitted == 0 {
         tx.execute(
             "UPDATE native_session_unclassified SET dropped = dropped + 1
              WHERE harness = ?1 AND native_scope = ?2 AND native_ref = ?3 AND dropped < ?4",
             params![agent.harness, scope, native_ref, i64::MAX],
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     }
     Ok(admitted != 0)
 }
@@ -2798,7 +2805,7 @@ fn load_native_diagnostic_counts(
             "SELECT admitted, dropped FROM native_session_unclassified
          WHERE harness = ?1 AND native_scope = ?2 AND native_ref = ?3",
         )
-        .map_err(sql_error)?
+        .map_err(sql_error!())?
         .query_row(params![agent.harness, scope, native_ref], |row| {
             Ok(core::api::NativeDiagnosticCounts {
                 unclassified_admitted: row.get(0)?,
@@ -2806,21 +2813,33 @@ fn load_native_diagnostic_counts(
             })
         })
         .optional()
-        .map_err(sql_error)
+        .map_err(sql_error!())
 }
 
-// Statement errors return before COMMIT. If COMMIT itself fails, a
-// successful explicit rollback proves no write. Otherwise retain uncertainty.
+fn source_batch_error(error: Error) -> Error {
+    if error.is_persistence_failure() {
+        // Keep the original id pending for readback/retry after writer recovery.
+        error.with_code(ErrorCode::Unknown)
+    } else if error.failure_where.as_deref() == Some("store.sqlite.constraint") {
+        error.with_code(ErrorCode::SourceIntegrity)
+    } else {
+        error
+    }
+}
+
+// If COMMIT fails, an explicit rollback proves no write. Otherwise preserve
+// the SQLite detail and let the source recover by its original batch id.
 fn commit_source_batch(tx: Transaction<'_>, write_faulted: &Cell<bool>) -> Result<()> {
     let Err(error) = commit_sql(&tx) else {
         return Ok(());
     };
-    if !tx.is_autocommit() && tx.rollback().is_ok() {
-        return Err(sql_error(error));
+    let error = source_batch_error(sql_error!(error, "COMMIT"));
+    if error.is_persistence_failure() {
+        write_faulted.set(true);
+    }
+    if !tx.is_autocommit() && tx.rollback().map_err(sql_error!(@ "ROLLBACK")).is_ok() {
+        return Err(error);
     }
     write_faulted.set(true);
-    Err(Error::new(
-        ErrorCode::Unknown,
-        "native batch commit could not be settled",
-    ))
+    Err(error.with_code(ErrorCode::Unknown))
 }

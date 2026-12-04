@@ -53,7 +53,7 @@ pub(super) fn require_no_active_checkout_switch(connection: &Connection, agent: 
             [agent],
             |row| row.get(0),
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     if active {
         return Err(Error::new(
             ErrorCode::Busy,
@@ -79,14 +79,14 @@ pub(super) fn require_checkout_owner_tx(
             "SELECT checkout_key, agent FROM switch_checkout_owners
              WHERE switch_command IS NULL",
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     let rows = statement
         .query_map([], |row| {
             Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
         })
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     for row in rows {
-        let (checkout_key, owner) = row.map_err(sql_error)?;
+        let (checkout_key, owner) = row.map_err(sql_error!())?;
         if Some(owner) == agent || !checkout_contains_workspace(&checkout_key, &workspace_key) {
             continue;
         }
@@ -137,7 +137,7 @@ pub(super) fn require_checkout_launch_tx(
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     let parent = match switch_parent {
         Some((Some(parent), Some(state))) if state == "dispatched" => Some(parent),
         Some(_) => {
@@ -157,14 +157,14 @@ pub(super) fn require_checkout_launch_tx(
             "SELECT checkout_key, switch_command FROM switch_checkout_owners
          WHERE switch_command IS NOT NULL",
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     let rows = statement
         .query_map([], |row| {
             Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
         })
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     for row in rows {
-        let (checkout, switch) = row.map_err(sql_error)?;
+        let (checkout, switch) = row.map_err(sql_error!())?;
         if parent.as_deref() != Some(&switch) && checkout_contains_workspace(&checkout, &key) {
             return Err(Error::new(
                 ErrorCode::Busy,
@@ -610,7 +610,7 @@ fn switch_blocker(
             params![METHOD, request.id, request.from, request.from_generation],
             |row| row.get(0),
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     if open {
         return Ok(Some(Error::new(
             ErrorCode::Busy,
@@ -633,7 +633,7 @@ fn switch_blocker(
             |row| row.get(0),
         )
         .optional()
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     if let Some(successor) = successor {
         return Ok(Some(Error::new(
             ErrorCode::BadState,
@@ -675,7 +675,7 @@ fn checkout_fence(
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .optional()
-        .map_err(sql_error)
+        .map_err(sql_error!())
 }
 
 fn live_workspace_inputs(connection: &Connection) -> Result<Vec<(String, i64, String)>> {
@@ -689,7 +689,7 @@ fn live_workspace_inputs(connection: &Connection) -> Result<Vec<(String, i64, St
                      AND p.state IN ('running','unknown')
                ) ORDER BY a.id, a.generation",
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     let rows = statement
         .query_map([], |row| {
             Ok((
@@ -698,9 +698,9 @@ fn live_workspace_inputs(connection: &Connection) -> Result<Vec<(String, i64, St
                 row.get::<_, String>(2)?,
             ))
         })
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     rows.collect::<rusqlite::Result<Vec<_>>>()
-        .map_err(sql_error)
+        .map_err(sql_error!())
 }
 
 fn require_live_checkout_snapshot(
@@ -794,7 +794,7 @@ fn claim_source_checkout(
             now
         ],
     )
-    .map_err(sql_error)?;
+    .map_err(sql_error!())?;
     Ok(())
 }
 
@@ -821,7 +821,7 @@ fn transfer_switch_checkout_fences(
                 switch_id
             ],
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     if changed != 1 {
         return Err(Error::new(
             ErrorCode::SourceIntegrity,
@@ -833,7 +833,7 @@ fn transfer_switch_checkout_fences(
             "DELETE FROM switch_checkout_owners WHERE checkout_key=?1 AND switch_command=?2",
             params![source_key, switch_id],
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     }
     Ok(())
 }
@@ -857,14 +857,14 @@ fn retain_live_successor_checkout(
             switch_id
         ],
     )
-    .map_err(sql_error)?;
+    .map_err(sql_error!())?;
     if source_key.is_some_and(|source_key| source_key != target_key) {
         tx.execute(
             "UPDATE switch_checkout_owners SET switch_command=NULL, updated_at=?1
              WHERE checkout_key=?2 AND switch_command=?3",
             params![now, source_key, switch_id],
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     }
     Ok(())
 }
@@ -884,7 +884,7 @@ fn release_switch_checkout_fences(
             "DELETE FROM switch_checkout_owners WHERE checkout_key=?1 AND switch_command=?2",
             params![target_key, switch_id],
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     }
     if let Some(source_key) = source_key {
         tx.execute(
@@ -899,7 +899,7 @@ fn release_switch_checkout_fences(
                 switch_id
             ],
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     }
     Ok(())
 }
@@ -1112,7 +1112,7 @@ fn reserve_switch_tx(
                     [child_id],
                     |row| row.get::<_, bool>(0),
                 )
-                .map_err(sql_error)?
+                .map_err(sql_error!())?
         {
             return Err(Error::new(
                 ErrorCode::IdConflict,
@@ -1137,7 +1137,7 @@ fn reserve_switch_tx(
         "INSERT INTO switch_child_id_reservations(id,switch_command,kind) VALUES (?1,?2,'launch'),(?3,?2,'handoff')",
         params![value.launch_command, request.id, value.handoff_command],
     )
-    .map_err(sql_error)?;
+    .map_err(sql_error!())?;
     Ok(Change {
         value,
         events: vec![event],
@@ -1345,7 +1345,7 @@ fn provider_retry_allowed(
         params![task, num, agent.generation, encode_json(&core::PROVIDER_LAUNCH_OVERRIDE_FIELDS)?, stop, stop_boundary,
             format!("host-root-exit:{}:{}:stream", agent.id, agent.generation)],
         |row| row.get(0),
-    ).map_err(sql_error)
+    ).map_err(sql_error!())
 }
 
 impl Store {
@@ -1358,7 +1358,10 @@ impl Store {
         now: i64,
     ) -> Result<PreparedSwitchBrief> {
         self.ensure_committed_reads()?;
-        let tx = self.connection.unchecked_transaction().map_err(sql_error)?;
+        let tx = self
+            .connection
+            .unchecked_transaction()
+            .map_err(sql_error!())?;
         let parent = switch_parent(&tx, id)?;
         if parent.state != CommandState::Dispatched {
             return Err(Error::new(
@@ -1483,11 +1486,11 @@ impl Store {
                       OR json_extract(args,'$.continuation') IS NOT NULL) AND id > ?2
                  ORDER BY id LIMIT 64",
             )
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let rows = statement
             .query_map(params![METHOD, after], |row| row.get(0))
-            .map_err(sql_error)?;
-        rows.collect::<rusqlite::Result<_>>().map_err(sql_error)
+            .map_err(sql_error!())?;
+        rows.collect::<rusqlite::Result<_>>().map_err(sql_error!())
     }
 
     pub fn replay_switch(
@@ -1540,7 +1543,7 @@ impl Store {
             let tx = self
                 .connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             if let Some(value) = replay_on(&tx, "owner", request, &digest)? {
                 commit_transaction(tx, &self.write_faulted)?;
                 return Ok(Change {
@@ -1592,7 +1595,7 @@ impl Store {
             let tx = self
                 .connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             let command = switch_parent(&tx, id)?;
             if command.state != CommandState::Accepted {
                 return Ok(Change {
@@ -1679,7 +1682,7 @@ impl Store {
                         params![parse_agent_id(&request.from)?, request.from_generation, id],
                         |row| row.get::<_, bool>(0),
                     )
-                    .map_err(sql_error)?;
+                    .map_err(sql_error!())?;
             let source = load_agent_by_num(&tx, parse_agent_id(&request.from)?)?
                 .ok_or_else(|| Error::new(ErrorCode::NotFound, "source Agent missing"))?;
             if source.generation != request.from_generation {
@@ -1736,12 +1739,12 @@ impl Store {
                  WHERE id=?2",
                 params![source_stop_command, id],
             )
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
             tx.execute(
                 "UPDATE commands SET parent_command=?1,link_kind='switch',ordinal=3 WHERE id=?2",
                 params![id, source_stop_command],
             )
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
             events.extend(admitted.events);
             update_command_state(
                 &tx,
@@ -1845,7 +1848,7 @@ impl Store {
             let tx = self
                 .connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             let parent = switch_parent(&tx, id)?;
             let plan = stored_result(&parent.outcome)?;
             if parent.state != CommandState::Dispatched
@@ -2194,7 +2197,7 @@ impl Store {
                             id
                         ],
                     )
-                    .map_err(sql_error)?;
+                    .map_err(sql_error!())?;
                 }
             }
             let (actual_checkout_root, actual_checkout_key) = if generated_target {
@@ -2239,12 +2242,12 @@ impl Store {
                 "UPDATE commands SET args=?1 WHERE id=?2",
                 params![encode_json(&retained_args)?, id],
             )
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
             tx.execute(
                 "UPDATE commands SET parent_command=?1,link_kind='switch',ordinal=0 WHERE id=?2",
                 params![id, plan.launch_command],
             )
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
             commit_transaction(tx, &self.write_faulted)?;
             Ok(admission)
         })();
@@ -2266,7 +2269,7 @@ impl Store {
             let tx = self
                 .connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             let parent = switch_parent(&tx, id)?;
             if parent.state != CommandState::Dispatched {
                 let value = result_on(&tx, id)?;
@@ -2314,7 +2317,7 @@ impl Store {
                 == CommandState::Applied
             {
                 tx.execute_batch("SAVEPOINT switch_transfer")
-                    .map_err(sql_error)?;
+                    .map_err(sql_error!())?;
                 (|| {
                     let destination = ready_destination_tx(&tx, &launch)?;
                     let handoff = request.handoff(
@@ -2438,7 +2441,7 @@ impl Store {
                         &destination,
                         now,
                     )?;
-                    tx.execute("UPDATE commands SET parent_command=?1,link_kind='switch',ordinal=1 WHERE id=?2", params![id,plan.handoff_command]).map_err(sql_error)?;
+                    tx.execute("UPDATE commands SET parent_command=?1,link_kind='switch',ordinal=1 WHERE id=?2", params![id,plan.handoff_command]).map_err(sql_error!())?;
                     // The continuation rides the existing overlay: B's
                     // link records the source it continues. Plain text,
                     // never a foreign key, so deleting the source
@@ -2543,7 +2546,7 @@ impl Store {
             match transfer {
                 Ok(change) => {
                     tx.execute_batch("RELEASE switch_transfer")
-                        .map_err(sql_error)?;
+                        .map_err(sql_error!())?;
                     events.extend(change.events);
                     state = CommandState::Applied;
                     error = None;
@@ -2552,7 +2555,7 @@ impl Store {
                     if launch.state == CommandState::Applied {
                         // A successful rollback proves even an internal H2 failure had no transfer effect.
                         tx.execute_batch("ROLLBACK TO switch_transfer; RELEASE switch_transfer")
-                            .map_err(sql_error)?;
+                            .map_err(sql_error!())?;
                     }
                     if refusal.code == ErrorCode::Unknown {
                         state = CommandState::Unknown;
@@ -2582,7 +2585,7 @@ impl Store {
                             tx.execute(
                                 "UPDATE commands SET parent_command=?1,link_kind='switch',ordinal=2 WHERE id=?2",
                                 params![id, admitted.command.id],
-                            ).map_err(sql_error)?;
+                            ).map_err(sql_error!())?;
                             events.extend(admitted.events);
                             disposal = Some(admitted.command);
                         }
@@ -2729,7 +2732,7 @@ impl Store {
             let tx = self
                 .connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             let parent = switch_parent(&tx, id)?;
             if !matches!(
                 parent.state,
@@ -2837,7 +2840,7 @@ impl Store {
                 event_record_from_row,
             )
             .optional()
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         row.map(event_from_record).transpose()
     }
 }
@@ -2911,7 +2914,7 @@ fn component(
     id: &str,
     ordinal: i64,
 ) -> Result<Option<Command>> {
-    let linked: bool = connection.query_row("SELECT EXISTS(SELECT 1 FROM commands WHERE id=?1 AND parent_command=?2 AND link_kind='switch' AND ordinal=?3)",params![id,parent,ordinal],|row|row.get(0)).map_err(sql_error)?;
+    let linked: bool = connection.query_row("SELECT EXISTS(SELECT 1 FROM commands WHERE id=?1 AND parent_command=?2 AND link_kind='switch' AND ordinal=?3)",params![id,parent,ordinal],|row|row.get(0)).map_err(sql_error!())?;
     if linked {
         load_command(connection, id)
     } else {
@@ -2934,7 +2937,7 @@ pub(super) fn switch_child_id_reserved(
         params![id, kind, switch_id],
         |row| row.get(0),
     )
-    .map_err(sql_error)
+    .map_err(sql_error!())
 }
 
 fn consume_switch_child_id(
@@ -2949,7 +2952,7 @@ fn consume_switch_child_id(
          WHERE id=?1 AND switch_command=?2 AND kind=?3",
             params![child_id, switch_id, kind],
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     if changed != 1 {
         let ordinal = if kind == "launch" { 0 } else { 1 };
         if component(tx, switch_id, child_id, ordinal)?.is_none() {
@@ -2976,7 +2979,7 @@ pub(super) fn require_unused_switch_successor(
             |row| row.get(0),
         )
         .optional()
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     let Some(switch_id) = switch_id else {
         return Ok(());
     };
@@ -3022,7 +3025,7 @@ pub(super) fn refresh_disposal_parent_tx(
            AND method='swarm.switch' AND state='failed' AND json_extract(outcome,'$.disposal_command')=?1",
         params![command_id, command_state_name(state), now],
     )
-    .map_err(sql_error)?;
+    .map_err(sql_error!())?;
     if state == CommandState::Applied {
         let switch_id: Option<String> = tx
             .query_row(
@@ -3032,7 +3035,7 @@ pub(super) fn refresh_disposal_parent_tx(
                 |row| row.get(0),
             )
             .optional()
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         if let Some(switch_id) = switch_id {
             let parent = switch_parent(tx, &switch_id)?;
             let retained = decode_switch(parent.args)?;
@@ -3063,7 +3066,7 @@ pub(super) fn refresh_disposal_parent_tx(
                 |row| row.get(0),
             )
             .optional()
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         if let Some(switch_id) = switch_id {
             let parent = switch_parent(tx, &switch_id)?;
             if parent.state == CommandState::Rejected {
@@ -3119,7 +3122,7 @@ fn result_on(connection: &Connection, id: &str) -> Result<SwitchResponse> {
                     params![id, disposal_id],
                     |row| row.get(0),
                 )
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             return Err(if pruned {
                 Error::new(
                     ErrorCode::HistoryGap,
@@ -3329,7 +3332,7 @@ fn switch_successor_needs_stop(tx: &Connection, agent: &Agent) -> Result<bool> {
         [format!("agent:{}#{}", agent.id, agent.generation)],
         |row| row.get(0),
     )
-    .map_err(sql_error)
+    .map_err(sql_error!())
 }
 
 fn switch_successor_has_input(tx: &Connection, agent: &Agent) -> Result<bool> {
@@ -3339,7 +3342,7 @@ fn switch_successor_has_input(tx: &Connection, agent: &Agent) -> Result<bool> {
         params![parse_agent_id(&agent.id)?, agent.generation],
         |row| row.get(0),
     )
-    .map_err(sql_error)
+    .map_err(sql_error!())
 }
 
 pub(super) fn require_switch_successor_accepting_input(
@@ -3355,7 +3358,7 @@ pub(super) fn require_switch_successor_accepting_input(
             params![agent, generation],
             |row| row.get(0),
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     if disposing {
         return Err(Error::new(
             ErrorCode::Busy,
@@ -3379,7 +3382,7 @@ fn ready_destination_tx(tx: &Connection, launch: &Command) -> Result<Agent> {
     let ready: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM events WHERE agent=?1 AND generation=1 AND kind='session.ready' AND source='stream' AND json_extract(subject,'$.state')='idle'
         AND (json_extract(data,'$.command_id') IS NULL OR json_extract(data,'$.command_id')=?2)
         AND (json_extract(cause,'$.command_id') IS NULL OR json_extract(cause,'$.command_id')=?2))
-        AND NOT EXISTS(SELECT 1 FROM commands WHERE target=?1 AND generation=1 AND verb IN ('launch','resume') AND id<>?2)", params![parse_agent_id(agent)?,launch.id], |row|row.get(0)).map_err(sql_error)?;
+        AND NOT EXISTS(SELECT 1 FROM commands WHERE target=?1 AND generation=1 AND verb IN ('launch','resume') AND id<>?2)", params![parse_agent_id(agent)?,launch.id], |row|row.get(0)).map_err(sql_error!())?;
     if launch.verb != "launch"
         || destination.generation != 1
         || launch.generation != Some(destination.generation)

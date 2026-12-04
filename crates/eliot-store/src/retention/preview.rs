@@ -172,7 +172,8 @@ impl Store {
 }
 
 fn count(db: &Connection, sql: &str, args: impl rusqlite::Params) -> Result<i64> {
-    db.query_row(sql, args, |row| row.get(0)).map_err(sql_error)
+    db.query_row(sql, args, |row| row.get(0))
+        .map_err(sql_error!())
 }
 
 fn protect(row: &mut RetentionPreviewRow, reason: &str, count: i64) {
@@ -227,7 +228,7 @@ fn summary(
             ))
         },
     )
-    .map_err(sql_error)
+    .map_err(sql_error!())
 }
 
 // Row counts, projected replay floor, and the first replayable sequence and time.
@@ -248,14 +249,14 @@ fn events(db: &Connection, current: i64, cutoff: Option<i64>) -> Result<EventPre
             params![current, boundary.end],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     let (total, oldest): (i64, Option<i64>) = db
         .query_row(
             "SELECT count(*),min(CASE WHEN seq<=?1 OR seq>?2 THEN ts END) FROM events",
             params![current, projected],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     let first_kept = db
         .query_row(
             "SELECT seq,ts FROM events WHERE seq>?1 ORDER BY seq LIMIT 1",
@@ -263,7 +264,7 @@ fn events(db: &Connection, current: i64, cutoff: Option<i64>) -> Result<EventPre
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     let mut result = row(
         "events",
         "contiguous event prefix",
@@ -345,10 +346,12 @@ fn commands(
     let mut kept = BTreeMap::new();
     let mut select = db
         .prepare(PRUNE_COMMAND_CANDIDATES_FIRST)
-        .map_err(sql_error)?;
-    let mut roots = select.query(params![cutoff, ALL_ROWS]).map_err(sql_error)?;
-    while let Some(root) = roots.next().map_err(sql_error)? {
-        let root: String = root.get(0).map_err(sql_error)?;
+        .map_err(sql_error!())?;
+    let mut roots = select
+        .query(params![cutoff, ALL_ROWS])
+        .map_err(sql_error!())?;
+    while let Some(root) = roots.next().map_err(sql_error!())? {
+        let root: String = root.get(0).map_err(sql_error!())?;
         if let Some(members) = bounded_command_set(db, &root, has_first_owner_message)? {
             if let Some(reason) = command_set_protection(&members, cutoff) {
                 *kept.entry(reason.to_owned()).or_insert(0) += members.len() as i64;
@@ -374,13 +377,13 @@ fn commands(
     }
     let mut sql = db
         .prepare("SELECT id,created_at FROM commands ORDER BY created_at,id")
-        .map_err(sql_error)?;
-    let mut found = sql.query([]).map_err(sql_error)?;
+        .map_err(sql_error!())?;
+    let mut found = sql.query([]).map_err(sql_error!())?;
     let mut oldest = None;
-    while let Some(candidate) = found.next().map_err(sql_error)? {
-        let id: String = candidate.get(0).map_err(sql_error)?;
+    while let Some(candidate) = found.next().map_err(sql_error!())? {
+        let id: String = candidate.get(0).map_err(sql_error!())?;
         if !deleted.contains(&id) {
-            oldest = Some(candidate.get(1).map_err(sql_error)?);
+            oldest = Some(candidate.get(1).map_err(sql_error!())?);
             break;
         }
     }

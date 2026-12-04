@@ -177,7 +177,7 @@ impl Store {
         );
         let mut statement = db!(self.connection.prepare_cached(&sql));
         let rows = db!(statement.query_map([], |row| row.get(0)));
-        rows.collect::<rusqlite::Result<_>>().map_err(sql_error)
+        rows.collect::<rusqlite::Result<_>>().map_err(sql_error!())
     }
 
     pub fn has_task_result_work(&self, task: &str) -> Result<bool> {
@@ -1088,7 +1088,7 @@ fn required_result_checks(
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     if let Some((original_revision, check)) = intake_check {
         let required = required_task_checks(conn, original_revision)?;
         if !required

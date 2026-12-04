@@ -1013,7 +1013,7 @@ pub(super) fn task_source_runtime_on(
             |row| row.get(0),
         )
         .optional()
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     encoded
         .as_deref()
         .map(serde_json::from_str)
@@ -1442,7 +1442,7 @@ mod runtime {
             },
         )
         .optional()
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
         let Some((
             scope_json,
             kind,
@@ -1634,10 +1634,10 @@ mod runtime {
                  SELECT scope_json FROM dispatch WHERE deadline<=?1
                  ORDER BY priority,deadline,created_at,op_id LIMIT 1",
                 ))
-                .map_err(sql_error)?
+                .map_err(sql_error!())?
                 .query_row(params![now, "[]", task_id], |row| row.get(0))
                 .optional()
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             scope.as_deref().map(decode_runtime_json).transpose()
         }
 
@@ -1660,7 +1660,7 @@ mod runtime {
                         |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
                     )
                     .optional()
-                    .map_err(sql_error)?;
+                    .map_err(sql_error!())?;
                 let Some((kind, dispatch, reason)) = row else {
                     return Ok(false);
                 };
@@ -1711,7 +1711,7 @@ mod runtime {
                         |row| row.get(0),
                     )
                     .optional()
-                    .map_err(sql_error)?
+                    .map_err(sql_error!())?
                     .unwrap_or(false);
                 if !process_live {
                     return Ok(false);
@@ -1733,7 +1733,7 @@ mod runtime {
                         ],
                         |row| row.get(0),
                     )
-                    .map_err(sql_error)?;
+                    .map_err(sql_error!())?;
                 if old_unresolved {
                     return Ok(false);
                 }
@@ -1751,7 +1751,7 @@ mod runtime {
                             scope_json
                         ],
                     )
-                    .map_err(sql_error)?;
+                    .map_err(sql_error!())?;
                 Ok(changed == 1)
             })
         }
@@ -1796,7 +1796,7 @@ mod runtime {
                         |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
                     )
                     .optional()
-                    .map_err(sql_error)?;
+                    .map_err(sql_error!())?;
                 let Some((kind, dispatch, reason)) = row else {
                     return Err(Error::new(
                         ErrorCode::NotFound,
@@ -1846,7 +1846,7 @@ mod runtime {
                                AND state IN ('sending','unknown') AND scope_json=?3",
                             params![request.scope.op_id, now, scope_json],
                         )
-                        .map_err(sql_error)?;
+                        .map_err(sql_error!())?;
                     let events = if changed == 1 {
                         vec![insert_daemon_event(
                             tx,
@@ -1876,7 +1876,7 @@ mod runtime {
                            AND state IN ('sending','unknown') AND scope_json=?4",
                         params![request.scope.op_id, next_state, now, scope_json],
                     )
-                    .map_err(sql_error)?;
+                    .map_err(sql_error!())?;
                 Ok(Change {
                     value: false,
                     events: Vec::new(),
@@ -1904,7 +1904,7 @@ mod runtime {
                         |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
                     )
                     .optional()
-                    .map_err(sql_error)?;
+                    .map_err(sql_error!())?;
                 let Some((kind, state, reason, created_at)) = row else {
                     return Ok(Vec::new());
                 };
@@ -1976,7 +1976,7 @@ mod runtime {
                 tx.execute(
                     "UPDATE task_runtime_intents SET state=?2,reason=?3,updated_at=?4 WHERE op_id=?1",
                     params![scope.op_id, next_state, encode_runtime_json(&reason)?, now],
-                ).map_err(sql_error)?;
+                ).map_err(sql_error!())?;
                 if work == TaskIntentWork::WorkspaceBase {
                     super::super::coordination::sync_owner_wait_tx(
                         tx, &format!("task-workspace:{}", scope.task),
@@ -2124,7 +2124,7 @@ mod runtime {
                      WHERE op_id=?1 AND kind='start' AND state='planned'",
                         params![scope.op_id, now],
                     )
-                    .map_err(sql_error)?;
+                    .map_err(sql_error!())?;
                 if changed != 1 {
                     return Ok(false);
                 }
@@ -2141,7 +2141,7 @@ mod runtime {
                         encode_runtime_json(qualification)?,
                     ],
                 )
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
                 if tx.changes() != 1 {
                     return Err(Error::new(
                         ErrorCode::Conflict,
@@ -2182,7 +2182,7 @@ mod runtime {
                     |row| Ok((read_runtime_enum_from_row(row, 0)?, row.get(1)?, row.get(2)?)),
                 )
                 .optional()
-                .map_err(sql_error)?
+                .map_err(sql_error!())?
                 .unwrap_or((TaskStatus::Cancelled, None, None));
             if !intent
                 .attempt
@@ -2236,7 +2236,7 @@ mod runtime {
                         encode_runtime_json(scope)?
                     ],
                 )
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             if changed == 1 {
                 tx.execute(
                     "UPDATE task_attempts SET native_work=CASE
@@ -2250,7 +2250,7 @@ mod runtime {
                         now
                     ],
                 )
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
                 let event = super::super::insert_daemon_event(
                     tx,
                     now,
@@ -2295,7 +2295,7 @@ mod runtime {
                         |row| row.get(0),
                     )
                     .optional()
-                    .map_err(sql_error)?
+                    .map_err(sql_error!())?
                     .flatten();
                 if let Some(existing) = existing {
                     let prior: ProcessIdentity = decode_runtime_json(&existing)?;
@@ -2318,7 +2318,7 @@ mod runtime {
                         now,
                     ],
                 )
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
                 Ok(())
             })
         }
@@ -2342,7 +2342,7 @@ mod runtime {
                         params![scope.task, scope.r#gen, scope.attempt_id],
                         |row| Ok((row.get(0)?, row.get(1)?)),
                     )
-                    .map_err(sql_error)?;
+                    .map_err(sql_error!())?;
                 if existing
                     .0
                     .as_deref()
@@ -2371,7 +2371,7 @@ mod runtime {
                         now
                     ],
                 )
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
                 let state = load_task_execution_state_on(tx, &scope.task)?;
                 let mut events = Vec::new();
                 if let Some(attempt) = state.current_attempt.as_ref()
@@ -2472,7 +2472,7 @@ mod runtime {
                     params![scope.task, scope.r#gen, scope.attempt_id, turn_op_id, now,
                         intent.intent_kind == TaskIntentKind::RevisionChanged],
                 )
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
                 if changed != 1 {
                     return Ok(None);
                 }
@@ -2496,7 +2496,7 @@ mod runtime {
                      WHERE task_id=?1 AND gen=?2 AND attempt_id=?3 AND turn_start_state='sending'",
                         params![scope.task, scope.r#gen, scope.attempt_id, now],
                     )
-                    .map_err(sql_error)?;
+                    .map_err(sql_error!())?;
                 Ok(changed == 1)
             })
         }
@@ -2539,7 +2539,7 @@ mod runtime {
                         |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
                     )
                     .optional()
-                    .map_err(sql_error)?;
+                    .map_err(sql_error!())?;
                 let Some((prior, stored_op, turn_state)) = receipt else {
                     return Err(Error::new(
                         ErrorCode::NotFound,
@@ -2579,7 +2579,7 @@ mod runtime {
                              budget_charge=CASE WHEN budget_charge='reserved' THEN 'spent' ELSE budget_charge END,
                              updated_at=?4 WHERE task_id=?1 AND gen=?2 AND attempt_id=?3",
                         params![scope.task, scope.r#gen, scope.attempt_id, now],
-                    ).map_err(sql_error)?;
+                    ).map_err(sql_error!())?;
                     let mut events = vec![insert_daemon_event(tx, now, "task.turn_superseded", "task", None, None,
                         json!({"scope":scope,"turn_id":turn_id,"turn_op_id":turn_op_id}))?];
                     if !revision_turn && let Some(attempt) = state.current_attempt.as_ref()
@@ -2617,13 +2617,13 @@ mod runtime {
                  WHERE task_id=?1 AND gen=?2 AND attempt_id=?3
                    AND turn_start_op_id=?6 AND turn_id IS NULL",
                 params![scope.task, scope.r#gen, scope.attempt_id, turn_id, now, turn_op_id],
-            ).map_err(sql_error)?;
+            ).map_err(sql_error!())?;
                 tx.execute(
                     "UPDATE task_runtime_intents SET state='applied',updated_at=?2
                  WHERE op_id=?1 AND kind='start' AND state IN ('sending','unknown')",
                     params![scope.op_id, now],
                 )
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
                 if accepted && revision_turn && state.status == TaskStatus::Running {
                     events.push(insert_daemon_event(tx, now, "task.turn_started", "task", None, None,
                         json!({"scope":scope,"turn_id":turn_id}))?);
@@ -2703,7 +2703,7 @@ mod runtime {
                         now,
                         encoded_identity,
                     ],
-                ).map_err(sql_error)?;
+                ).map_err(sql_error!())?;
                 if changed != 1 {
                     return Err(Error::new(
                         ErrorCode::ProcessCustodyUnproven,
@@ -2728,11 +2728,11 @@ mod runtime {
                          WHERE task_id=?1 AND gen=?2 AND attempt_id=?3",
                         params![scope.task, scope.r#gen, scope.attempt_id,
                             encode_runtime_json(&TaskStopProof::ConfirmedAbsent { observed_at_ms: now })?, now],
-                    ).map_err(sql_error)?;
+                    ).map_err(sql_error!())?;
                     tx.execute(
                         "UPDATE task_runtime_intents SET state='refused',updated_at=?2 WHERE op_id=?1",
                         params![scope.op_id, now],
-                    ).map_err(sql_error)?;
+                    ).map_err(sql_error!())?;
                     events.push(provider_holds::settle_absent_task_probe_tx(tx, scope, now)?);
                     return Ok(Change { value: true, events });
                 }
@@ -2762,7 +2762,7 @@ mod runtime {
                         auth_required, intent.attempt.native_work == NativeWorkEvidence::Observed,
                         intent.native_ref, intent.native_scope],
                     |row| row.get(0),
-                ).optional().map_err(sql_error)?.ok_or_else(|| Error::new(
+                ).optional().map_err(sql_error!())?.ok_or_else(|| Error::new(
                     ErrorCode::SourceIntegrity, "Task Attempt custody is missing"))?;
                 if unresolved {
                     return Err(Error::new(ErrorCode::ProcessCustodyUnproven,
@@ -2847,7 +2847,7 @@ mod runtime {
                     current_start_absent,
                 ],
             )
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
             Ok(Change {
                 value: current_start_absent,
                 events,
@@ -2874,7 +2874,7 @@ mod runtime {
                  WHERE task_id=?1 AND gen=?2 AND attempt_id=?3",
                 params![scope.task, scope.r#gen, scope.attempt_id],
                 |row| Ok((row.get(0)?, row.get(1)?)),
-            ).map_err(sql_error)?;
+            ).map_err(sql_error!())?;
             let encoded = encode_runtime_json(proof)?;
             if let Some(existing) = &existing {
                 if *existing != encoded {
@@ -2885,7 +2885,7 @@ mod runtime {
                      AND attempt_id=?3 AND kind='start' AND state IN ('sending','unknown'))",
                     params![scope.task, scope.r#gen, scope.attempt_id],
                     |row| row.get(0),
-                ).map_err(sql_error)?;
+                ).map_err(sql_error!())?;
                 if start_open || (matches!(proof, TaskStopProof::ConfirmedAbsent { .. }) && process.is_some()) {
                     return Err(Error::new(ErrorCode::ProcessCustodyUnproven,
                         "Task stop proof cannot settle custody while a start is unresolved"));
@@ -2907,7 +2907,7 @@ mod runtime {
                      ORDER BY i.created_at DESC,i.op_id DESC LIMIT 1",
                     params![scope.task, scope.r#gen, scope.attempt_id],
                     |row| row.get(0),
-                ).map_err(sql_error)?;
+                ).map_err(sql_error!())?;
                 if !absent {
                     return Err(Error::new(
                         ErrorCode::ProcessCustodyUnproven,
@@ -2926,7 +2926,7 @@ mod runtime {
                     "UPDATE task_attempt_custody SET stop_proof_json=?4,updated_at=?5
                      WHERE task_id=?1 AND gen=?2 AND attempt_id=?3",
                     params![scope.task, scope.r#gen, scope.attempt_id, encoded, now],
-                ).map_err(sql_error)?;
+                ).map_err(sql_error!())?;
             }
             let state = load_task_execution_state_on(tx, &scope.task)?;
             let native_session: bool = tx.query_row(
@@ -2934,11 +2934,11 @@ mod runtime {
                  WHERE task_id=?1 AND gen=?2 AND attempt_id=?3",
                 params![scope.task, scope.r#gen, scope.attempt_id],
                 |row| row.get(0),
-            ).map_err(sql_error)?;
+            ).map_err(sql_error!())?;
             let stop_reason = TaskIntentReason::read(tx.query_row(
                 "SELECT reason FROM task_runtime_intents WHERE op_id=?1",
                 [&scope.op_id], |row| row.get(0),
-            ).map_err(sql_error)?)?.reason;
+            ).map_err(sql_error!())?)?.reason;
             let result_stop = matches!(stop_reason.as_deref(), Some("task_result" | "false_done"));
             let park = native_session && (state.held_reason.as_deref() == Some("budget")
                 || result_stop && !matches!(state.status, TaskStatus::Ready | TaskStatus::Cancelled | TaskStatus::Done))
@@ -2970,7 +2970,7 @@ mod runtime {
                 "UPDATE task_runtime_intents SET state='confirmed_absent',updated_at=?2,wip_json=?3
                  WHERE op_id=?1 AND kind='stop' AND state='sending'",
                 params![scope.op_id, now, stop_wip_json(tx, scope, proof, wip)?],
-            ).map_err(sql_error)?;
+            ).map_err(sql_error!())?;
             retire_unknown_task_starts(tx, scope, now)?;
             events.extend(settle_parked_executor_budget_tx(tx, &scope.task, now)?);
             super::super::coordination::sync_owner_wait_tx(tx, &task_custody_wait_thread(scope), None, now)?;
@@ -3081,7 +3081,7 @@ mod runtime {
                             encode_runtime_json(scope)?
                         ],
                     )
-                    .map_err(sql_error)?;
+                    .map_err(sql_error!())?;
                 Ok(changed == 1)
             })
         }
@@ -3112,7 +3112,7 @@ mod runtime {
                     "UPDATE task_runtime_intents SET state='unknown',updated_at=?2
                      WHERE op_id=?1 AND state='sending' AND kind=?3 AND scope_json=?4",
                     params![scope.op_id, now, kind, encode_runtime_json(scope)?],
-                ).map_err(sql_error)?;
+                ).map_err(sql_error!())?;
                 if changed == 0 {
                     return Ok(Vec::new());
                 }
@@ -3138,7 +3138,7 @@ mod runtime {
                  WHERE task_id=?1 AND gen=?2 AND attempt_id=?3",
                 params![start.task, start.r#gen, start.attempt_id],
                 |row| row.get(0),
-            ).optional().map_err(sql_error)?.flatten();
+            ).optional().map_err(sql_error!())?.flatten();
             if process.is_none() {
                 return Err(Error::new(ErrorCode::Conflict, "Task has no recorded process to read back"));
             }
@@ -3149,7 +3149,7 @@ mod runtime {
                  ORDER BY created_at DESC,op_id DESC LIMIT 1",
                 params![start.task, start.r#gen, start.attempt_id],
                 |row| row.get(0),
-            ).optional().map_err(sql_error)?;
+            ).optional().map_err(sql_error!())?;
             if let Some(retained) = retained {
                 let retained_scope: CommandScope = decode_runtime_json(&retained)?;
                 return load_task_runtime_intent_on(tx, &retained_scope)?
@@ -3161,7 +3161,7 @@ mod runtime {
                 "SELECT scope_json FROM task_runtime_intents WHERE op_id=?1",
                 [readback_op_id],
                 |row| row.get(0),
-            ).optional().map_err(sql_error)?;
+            ).optional().map_err(sql_error!())?;
             if let Some(existing) = existing {
                 if existing != raw { return Err(Error::new(ErrorCode::IdConflict, "Task readback ID is already bound")); }
             } else {
@@ -3169,7 +3169,7 @@ mod runtime {
                     "INSERT INTO task_runtime_intents(op_id,task_id,rev,gen,attempt_id,kind,reason,state,scope_json,created_at,updated_at)
                      VALUES(?1,?2,?3,?4,?5,'readback','custody_recovery','sending',?6,?7,?7)",
                     params![readback_op_id, start.task, start.rev, start.r#gen, start.attempt_id, raw, now],
-                ).map_err(sql_error)?;
+                ).map_err(sql_error!())?;
             }
             load_task_runtime_intent_on(tx, &scope)?.ok_or_else(|| Error::new(ErrorCode::SourceIntegrity, "Task readback was not persisted"))
         })
@@ -3243,7 +3243,7 @@ mod runtime {
                     "UPDATE task_runtime_intents SET state='applied',updated_at=?2 WHERE op_id=?1",
                     params![readback.op_id, now],
                 )
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
                 Ok(Change {
                     value: true,
                     events: vec![insert_daemon_event(
@@ -3304,7 +3304,7 @@ mod runtime {
                     "SELECT scope_json FROM task_runtime_intents WHERE task_id=?1 AND gen=?2 AND attempt_id=?3
                      AND kind='stop' AND state IN ('planned','sending','unknown') ORDER BY created_at DESC,op_id DESC LIMIT 1",
                     params![start.task, start.r#gen, start.attempt_id], |row| row.get(0),
-                ).map_err(sql_error)?;
+                ).map_err(sql_error!())?;
                 (state, decode_runtime_json(&raw)?, Vec::new())
             } else {
                 let event = if state.status == TaskStatus::Running && state.rev == start.rev
@@ -3390,12 +3390,12 @@ mod runtime {
                    process_identity_json=CASE WHEN ?6 THEN NULL ELSE process_identity_json END,updated_at=?5
                  WHERE task_id=?1 AND gen=?2 AND attempt_id=?3",
                 params![start.task, start.r#gen, start.attempt_id, encode_runtime_json(&proof)?, now, retry],
-            ).map_err(sql_error)?;
+            ).map_err(sql_error!())?;
             tx.execute(
                 "UPDATE task_runtime_intents SET state='confirmed_absent',updated_at=?2,wip_json=?3
                  WHERE op_id=?1 AND kind='stop' AND state IN ('planned','sending','unknown')",
                 params![stop_scope.op_id, now, stop_wip_json(tx, &stop_scope, &proof, wip)?],
-            ).map_err(sql_error)?;
+            ).map_err(sql_error!())?;
             settle_task_readback_on(tx, start, now)?;
             retire_unknown_task_starts(tx, start, now)?;
             super::super::coordination::sync_owner_wait_tx(tx, &task_custody_wait_thread(start), None, now)?;
@@ -3421,7 +3421,7 @@ mod runtime {
                            AND task_attempt_custody.turn_start_op_id='task-turn-' || i.op_id
                        )",
                     params![start.task, start.r#gen, start.attempt_id, start.rev < stopping.rev, now, stopping.rev],
-                ).map_err(sql_error)?;
+                ).map_err(sql_error!())?;
             }
             // Process exit closes outstanding delivery to the old endpoint.
             // The replacement start carries and acknowledges the current card.
@@ -3430,7 +3430,7 @@ mod runtime {
                  WHERE task_id=?1 AND gen=?2 AND attempt_id=?3 AND kind='revision_changed'
                    AND state IN ('planned','sending','unknown','applied')",
                 params![start.task, start.r#gen, start.attempt_id, now],
-            ).map_err(sql_error)?;
+            ).map_err(sql_error!())?;
             events.push(insert_daemon_event(tx, now, "task.custody_reaped", "task", None, None,
                 json!({"start":start,"stop":stop_scope,"proof":proof}))?);
             Ok(Change { value: retry, events })
@@ -3449,10 +3449,10 @@ mod runtime {
                     "SELECT scope_json FROM ({TASK_CLAIM_EXPIRATIONS})
                  WHERE deadline<=?1 AND task_id=?2"
                 ))
-                .map_err(sql_error)?
+                .map_err(sql_error!())?
                 .query_row(params![now, task_id], |row| row.get(0))
                 .optional()
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             scope.as_deref().map(decode_runtime_json).transpose()
         }
 
@@ -3539,7 +3539,7 @@ mod runtime {
                         scope.attempt_id
                     ],
                 )
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
                 Ok(Change {
                     value: true,
                     events,
@@ -3559,9 +3559,9 @@ mod runtime {
                    AND c.claim_deadline_rearmed=0
                    AND EXISTS(SELECT 1 FROM task_runtime_intents i WHERE i.attempt_id=a.attempt_id AND i.kind='start' AND i.state='planned')
                    AND NOT EXISTS(SELECT 1 FROM task_runtime_intents i WHERE i.attempt_id=a.attempt_id AND i.kind='start' AND i.state!='planned')"
-            ).map_err(sql_error)?.query_map([now], |row| {
+            ).map_err(sql_error!())?.query_map([now], |row| {
                 Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?, row.get::<_, String>(2)?, row.get::<_, String>(3)?))
-            }).map_err(sql_error)?.collect::<rusqlite::Result<Vec<_>>>().map_err(sql_error)?;
+            }).map_err(sql_error!())?.collect::<rusqlite::Result<Vec<_>>>().map_err(sql_error!())?;
             for (task, generation, attempt, workflow) in &attempts {
                 let workflow: core::api::WorkflowDefinition = decode_runtime_json(workflow)?;
                 let ttl = i64::try_from(workflow.limits.claim_ttl_min).map_err(|_| {
@@ -3570,11 +3570,11 @@ mod runtime {
                 tx.execute(
                     "UPDATE task_attempts SET deadline_ms=?4,updated_at=?5 WHERE task_id=?1 AND gen=?2 AND attempt_id=?3",
                     params![task, generation, attempt, now.saturating_add(ttl), now],
-                ).map_err(sql_error)?;
+                ).map_err(sql_error!())?;
                 tx.execute(
                     "UPDATE task_attempt_custody SET claim_deadline_rearmed=1,updated_at=?4 WHERE task_id=?1 AND gen=?2 AND attempt_id=?3",
                     params![task, generation, attempt, now],
-                ).map_err(sql_error)?;
+                ).map_err(sql_error!())?;
             }
             Ok(attempts.len())
         })
@@ -3621,16 +3621,16 @@ mod runtime {
                      ORDER BY task_id"
                 )
             };
-            let mut statement = self.connection.prepare_cached(&sql).map_err(sql_error)?;
+            let mut statement = self.connection.prepare_cached(&sql).map_err(sql_error!())?;
             let mut rows = if ready_only {
                 statement.query([])
             } else {
                 statement.query(params![now, "[]", Option::<&str>::None])
             }
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
             let mut keys = Vec::new();
-            while let Some(row) = rows.next().map_err(sql_error)? {
-                keys.push(row.get(0).map_err(sql_error)?);
+            while let Some(row) = rows.next().map_err(sql_error!())? {
+                keys.push(row.get(0).map_err(sql_error!())?);
             }
             Ok(keys)
         }
@@ -3679,11 +3679,11 @@ mod runtime {
                     SELECT task_id,deadline FROM deadlines
                     WHERE task_id NOT IN (SELECT value FROM json_each(?5))
                     ORDER BY deadline,task_id LIMIT 1")
-            ).map_err(sql_error)?.query_row(
+            ).map_err(sql_error!())?.query_row(
                 params![now, encode_runtime_json(in_flight)?, Option::<&str>::None,
                     dispatch_capacity, encode_runtime_json(queued_or_deferred)?],
                 |row| Ok((row.get(0)?, row.get(1)?)),
-            ).optional().map_err(sql_error)
+            ).optional().map_err(sql_error!())
         }
     }
 
@@ -3756,7 +3756,7 @@ mod runtime {
              WHERE op_id=?1 AND kind='start' AND state IN ('sending','unknown')",
                 params![start.op_id, now],
             )
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         if changed == 1 {
             events.push(insert_daemon_event(
                 tx,
@@ -3784,7 +3784,7 @@ mod runtime {
                 params![attempt.task, attempt.r#gen, attempt.id, state.rev],
                 |row| row.get(0),
             )
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         if !retained {
             let scope = CommandScope {
                 op_id: Ulid::generate().to_string(),
@@ -3847,12 +3847,12 @@ mod runtime {
         if limit == 0 || limit > MAX_PAGE_ENTRIES {
             return Err(Error::invalid_field("limit", "Task runtime page size"));
         }
-        let mut statement = conn.prepare_cached(sql).map_err(sql_error)?;
+        let mut statement = conn.prepare_cached(sql).map_err(sql_error!())?;
         let rows = statement
             .query_map(params![after, limit as i64], |row| row.get::<_, String>(0))
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         rows.map(|row| {
-            let raw = row.map_err(sql_error)?;
+            let raw = row.map_err(sql_error!())?;
             let scope: CommandScope = decode_runtime_json(&raw)?;
             scope.validate()?;
             Ok(scope)
@@ -3880,7 +3880,7 @@ mod runtime {
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         match row {
             Some((state, stored_scope))
                 if allowed.contains(&state.as_str())
@@ -3904,7 +3904,7 @@ mod runtime {
             "UPDATE task_runtime_intents SET state='confirmed_absent',updated_at=?4
              WHERE task_id=?1 AND gen=?2 AND attempt_id=?3 AND kind='readback' AND state IN ('sending','unknown')",
             params![scope.task, scope.r#gen, scope.attempt_id, now],
-        ).map_err(sql_error)?;
+        ).map_err(sql_error!())?;
         Ok(())
     }
 
@@ -3917,7 +3917,7 @@ mod runtime {
             "UPDATE task_runtime_intents SET state='superseded',updated_at=?4
              WHERE task_id=?1 AND gen=?2 AND attempt_id=?3 AND kind='start' AND state IN ('sending','unknown')",
             params![scope.task, scope.r#gen, scope.attempt_id, now],
-        ).map_err(sql_error)?;
+        ).map_err(sql_error!())?;
         Ok(())
     }
 
@@ -3940,7 +3940,7 @@ mod runtime {
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         match row {
             Some((state, stored_scope))
                 if allowed.contains(&state.as_str())
@@ -3991,7 +3991,7 @@ mod runtime {
                 |row| Ok((read_runtime_enum_from_row(row, 0)?, row.get(1)?, row.get(2)?)),
             )
             .optional()
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let Some((status, attempt_id, held_reason)) = current else {
             return Ok(false);
         };
@@ -4293,8 +4293,8 @@ mod workspaces {
          FROM task_attempt_custody c
          WHERE c.workspace_json IS NOT NULL AND (c.task_id,c.gen,c.attempt_id)>(?1,?2,?3)
          ORDER BY c.task_id,c.gen,c.attempt_id LIMIT ?4",
-    ).map_err(sql_error)?.query_map(params![task, generation, attempt, workspace_page_size(limit)?], |row| row.get::<_, String>(0))
-        .map_err(sql_error)?.collect::<rusqlite::Result<Vec<_>>>().map_err(sql_error)?;
+    ).map_err(sql_error!())?.query_map(params![task, generation, attempt, workspace_page_size(limit)?], |row| row.get::<_, String>(0))
+        .map_err(sql_error!())?.collect::<rusqlite::Result<Vec<_>>>().map_err(sql_error!())?;
         scopes
             .into_iter()
             .map(|encoded| {
@@ -4412,7 +4412,7 @@ mod workspaces {
                 |row| Ok((read_task_enum::<TaskStatus>(row, 0)?, row.get::<_, Option<String>>(1)?)),
         )
         .optional()
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
         if intent.intent_kind != TaskIntentKind::Start
             || intent.dispatch_state != TaskDispatchState::Planned
             || intent.attempt.status != AttemptStatus::Starting
@@ -4471,7 +4471,7 @@ mod workspaces {
     }
 
     fn require_workspace_change(result: rusqlite::Result<usize>) -> Result<()> {
-        if result.map_err(sql_error)? != 1 {
+        if result.map_err(sql_error!())? != 1 {
             return Err(stale_workspace());
         }
         Ok(())
@@ -4924,7 +4924,7 @@ pub(super) fn owner_inbox_task_waits(
                 AND json_extract(receipt.receipt,'$.task.status')='ready'
                 AND json_extract(receipt.receipt,'$.claim_blocker.reason') IS NOT NULL))
         ORDER BY t.id LIMIT ?3");
-    let mut statement = conn.prepare_cached(&sql).map_err(sql_error)?;
+    let mut statement = conn.prepare_cached(&sql).map_err(sql_error!())?;
     let rows = statement
         .query_map(params![after, task_id, limit as i64], |row| {
             Ok((
@@ -4953,10 +4953,10 @@ pub(super) fn owner_inbox_task_waits(
                     .transpose()?,
             ))
         })
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     let rows = rows
         .collect::<rusqlite::Result<Vec<_>>>()
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     rows.into_iter()
         .map(
             |(
@@ -5035,12 +5035,12 @@ pub(super) fn owner_inbox_task_waits(
                         .as_deref()
                         .map(read_task_enum_value)
                         .transpose()
-                        .map_err(sql_error)?,
+                        .map_err(sql_error!())?,
                     dispatch_state: dispatch_state
                         .as_deref()
                         .map(read_task_enum_value)
                         .transpose()
-                        .map_err(sql_error)?,
+                        .map_err(sql_error!())?,
                     state_wait,
                 })
             },
@@ -5079,7 +5079,7 @@ pub(crate) fn load_task_execution_state_on(
             },
         )
         .optional()
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     let Some((status, rev, generation, attempts_left, counters, held_reason, attempt_id)) = row
     else {
         return Err(Error::new(ErrorCode::NotFound, "Task not found"));
@@ -5107,20 +5107,20 @@ pub(crate) fn load_task_execution_state_on(
             params![task_id,attempt_id],
             |row| Ok((row.get::<_,i64>(0)?,row.get::<_,i64>(1)?,row.get::<_,String>(2)?,row.get::<_,i64>(3)?,
                 row.get::<_,String>(4)?,row.get::<_,String>(5)?,row.get::<_,String>(6)?,row.get::<_,i64>(7)?,row.get::<_,String>(8)?,row.get::<_,Option<String>>(9)?)),
-        ).optional().map_err(sql_error)?.map(|(attempt_gen,authorized_rev,role,n,status,charge,native_work,deadline_ms,route,independence)| {
+        ).optional().map_err(sql_error!())?.map(|(attempt_gen,authorized_rev,role,n,status,charge,native_work,deadline_ms,route,independence)| {
             Ok(TaskAttempt { id:attempt_id, task:task_id.to_owned(), r#gen:attempt_gen, authorized_rev,
-                role:read_task_enum_value(&role).map_err(sql_error)?, n,
-                status:read_task_enum_value(&status).map_err(sql_error)?,
-                budget_charge:read_task_enum_value(&charge).map_err(sql_error)?,
-                native_work:read_task_enum_value(&native_work).map_err(sql_error)?, deadline_ms,
-                independence:independence.as_deref().map(read_task_enum_value).transpose().map_err(sql_error)?,
+                role:read_task_enum_value(&role).map_err(sql_error!())?, n,
+                status:read_task_enum_value(&status).map_err(sql_error!())?,
+                budget_charge:read_task_enum_value(&charge).map_err(sql_error!())?,
+                native_work:read_task_enum_value(&native_work).map_err(sql_error!())?, deadline_ms,
+                independence:independence.as_deref().map(read_task_enum_value).transpose().map_err(sql_error!())?,
                 route_binding:serde_json::from_str(&route).map_err(|_| Error::new(ErrorCode::SourceIntegrity,
                     "stored Task route binding is invalid"))? })
         }).transpose()
     }).transpose()?.flatten();
     Ok(TaskExecutionState {
         task_id: task_id.to_owned(),
-        status: read_task_enum_value(&status).map_err(sql_error)?,
+        status: read_task_enum_value(&status).map_err(sql_error!())?,
         rev,
         r#gen: generation,
         attempts_left,
@@ -5860,7 +5860,7 @@ pub(super) fn require_current_task_scope_on(conn: &Connection, scope: &CommandSc
             },
         )
         .optional()
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     let Some((current_revision, task_status, attempt_status, held_reason, role)) = current else {
         return Err(Error::new(
             ErrorCode::StaleGeneration,
@@ -5912,15 +5912,15 @@ fn task_writer_scope_blockers_on(
                 AND NOT (a.budget_charge='released' AND a.native_work='confirmed_absent')
                 OR c.workspace_state IN ('reserved','unknown'))
          ORDER BY t.id",
-    ).map_err(sql_error)?;
+    ).map_err(sql_error!())?;
     let rows = statement
         .query_map(params![definition.project_id, task_id], |row| {
             Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
         })
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     let mut blockers = Vec::new();
     for row in rows {
-        let (other_id, raw) = row.map_err(sql_error)?;
+        let (other_id, raw) = row.map_err(sql_error!())?;
         let other: TaskDefinition = serde_json::from_str(&raw).map_err(|_| {
             Error::new(
                 ErrorCode::SourceIntegrity,
@@ -6006,7 +6006,7 @@ impl Store {
                 [],
                 |row| row.get(0),
             )
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         if turns.is_empty() && !waiting {
             return Ok(Vec::new());
         }
@@ -6068,14 +6068,14 @@ impl Store {
                          AND h.state='held' AND h.probe_outcome_unknown=0))
                      ORDER BY h.next_probe_at,t.updated_at,t.id LIMIT ?2",
                     )
-                    .map_err(sql_error)?;
+                    .map_err(sql_error!())?;
                 stmt.query_map(
                     params![now, crate::PROVIDER_PROBE_BATCH_LIMIT as i64],
                     |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?)),
                 )
-                .map_err(sql_error)?
+                .map_err(sql_error!())?
                 .collect::<rusqlite::Result<Vec<_>>>()
-                .map_err(sql_error)?
+                .map_err(sql_error!())?
             };
             let mut selected = std::collections::HashSet::new();
             for (task, hold) in tasks {
@@ -6498,7 +6498,7 @@ impl Store {
                     |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
                 )
                 .optional()
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             let Some((kind, state, retained_scope, retained_digest)) = intent else {
                 return Err(Error::new(
                     ErrorCode::StaleGeneration,
@@ -6590,7 +6590,7 @@ impl Store {
                 },
             )
             .optional()
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let Some((op_id, task, rev, r#gen, attempt_id)) = row else {
             return Err(Error::new(
                 ErrorCode::AuthenticationFailed,
@@ -7000,7 +7000,7 @@ impl Store {
                 "SELECT id,project_id,rev FROM tasks
                  WHERE id=?1 AND mode='direct' AND (status='ready' OR held_reason='gate:claim')",
             )
-            .map_err(sql_error)?
+            .map_err(sql_error!())?
             .query_row([task_id], |row| {
                 Ok(TaskClaimCandidate {
                     task_id: row.get(0)?,
@@ -7009,7 +7009,7 @@ impl Store {
                 })
             })
             .optional()
-            .map_err(sql_error)
+            .map_err(sql_error!())
     }
 
     pub fn ready_task_manager(
@@ -7042,7 +7042,7 @@ impl Store {
                    AND e.kind='turn.completed' AND e.source='runtime')
                  ORDER BY i.created_at DESC,i.op_id DESC LIMIT 1",
                 [task_id], |row| row.get(0),
-            ).optional().map_err(sql_error)?;
+            ).optional().map_err(sql_error!())?;
         let Some(start) = start else {
             return Ok(Vec::new());
         };
@@ -7210,7 +7210,7 @@ impl Store {
             let definition_json: String = tx.query_row(
                 "SELECT definition FROM export_pending WHERE task_id=?1 AND rev=?2",
                 params![input.task_id,input.expected_rev], |row| row.get(0),
-            ).optional().map_err(sql_error)?.ok_or_else(|| Error::new(
+            ).optional().map_err(sql_error!())?.ok_or_else(|| Error::new(
                 ErrorCode::SourceIntegrity,"Task definition revision is missing"))?;
             let definition: TaskDefinition = serde_json::from_str(&definition_json).map_err(|_| Error::new(
                 ErrorCode::SourceIntegrity,"stored Task definition is invalid"))?;
@@ -7244,7 +7244,7 @@ impl Store {
             }
             for dependency in &definition.depends {
                 let status: Option<String> = tx.query_row("SELECT status FROM tasks WHERE id=?1",[dependency],|row|row.get(0))
-                    .optional().map_err(sql_error)?;
+                    .optional().map_err(sql_error!())?;
                 if status.as_deref()!=Some("done") {
                     push_blocker(&mut blockers,ClaimBlockerReason::Dependencies,vec![dependency.clone()],
                         "Task dependency must finish before this Task can start",None);
@@ -7261,10 +7261,10 @@ impl Store {
                      ON c.agent=a.id AND c.generation=a.generation
                      JOIN project_registrations pr ON pr.id=?1 AND pr.checkout=a.project
                      WHERE c.expires_at>?2 AND a.archived=0 AND a.observe_only=0")
-                    .map_err(sql_error)?;
+                    .map_err(sql_error!())?;
                 statement.query_map(params![definition.project_id,now],|row|
                     Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?)))
-                    .map_err(sql_error)?.collect::<rusqlite::Result<Vec<_>>>().map_err(sql_error)?
+                    .map_err(sql_error!())?.collect::<rusqlite::Result<Vec<_>>>().map_err(sql_error!())?
             };
             let mut agent_scope_blockers=Vec::new();
             let mut next_scope_expiry: Option<i64> = None;
@@ -7280,10 +7280,10 @@ impl Store {
             }
             let queued_candidates:i64=tx.query_row(
                 "SELECT COUNT(*) FROM tasks WHERE status IN ('checking','review','queued')",[],|row|row.get(0))
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             let merged_last_hour:i64=tx.query_row(
                 "SELECT COUNT(*) FROM events WHERE kind IN ('task.step_merged','step_merged') AND ts>=?1",[now.saturating_sub(3_600_000)],
-                |row|row.get(0)).map_err(sql_error)?;
+                |row|row.get(0)).map_err(sql_error!())?;
             if queued_candidates>=2.max(merged_last_hour) {
                 push_blocker(&mut blockers,ClaimBlockerReason::QueuePressure,Vec::new(),
                     "Task queue pressure is above the current admission threshold",None);
@@ -7337,7 +7337,7 @@ impl Store {
             let workflow_row: Option<(i64,String)> = tx.query_row(
                 "SELECT revision,definition FROM accepted_definitions WHERE kind='workflow' ORDER BY revision DESC LIMIT 1",[],
                 |row|Ok((row.get(0)?,row.get(1)?))
-            ).optional().map_err(sql_error)?;
+            ).optional().map_err(sql_error!())?;
             let workflow_rev=workflow_row.as_ref().map(|(rev,_)|*rev);
             let workflow = workflow_row.as_ref().and_then(|(_,raw)|serde_json::from_str::<eliot_core::api::WorkflowDefinition>(raw).ok());
             if workflow.is_none() {
@@ -7447,7 +7447,7 @@ impl Store {
                  ORDER BY i.created_at DESC,i.op_id DESC LIMIT 1",
                 [task],
                 |row| Ok((row.get(0)?, read_task_enum(row, 1)?, row.get(2)?, row.get(3)?)),
-            ).optional().map_err(sql_error)?;
+            ).optional().map_err(sql_error!())?;
         choice
             .map(|(scope, status, reason, proof_at_ms)| {
                 let scope = serde_json::from_str(&scope).map_err(|_| {
@@ -7481,7 +7481,7 @@ impl Store {
                 |row| Ok((read_task_enum(row, 0)?, row.get(1)?, row.get(2)?)),
             )
             .optional()
-            .map_err(sql_error)?
+            .map_err(sql_error!())?
             .ok_or_else(|| Error::new(ErrorCode::NotFound, "Task not found"))?;
         let attempt = if let Some(attempt_id) = current_attempt {
             let row = self
@@ -7507,7 +7507,7 @@ impl Store {
                     },
                 )
                 .optional()
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             row.map(
                 |(
                     generation,
@@ -7524,11 +7524,11 @@ impl Store {
                     Ok(TaskAttempt {
                         id: attempt_id,
                         task: task_id.to_owned(),
-                        role: read_task_enum_value(&role).map_err(sql_error)?,
+                        role: read_task_enum_value(&role).map_err(sql_error!())?,
                         n,
                         r#gen: generation,
                         authorized_rev,
-                        budget_charge: read_task_enum_value(&charge).map_err(sql_error)?,
+                        budget_charge: read_task_enum_value(&charge).map_err(sql_error!())?,
                         route_binding: serde_json::from_str(&route).map_err(|_| {
                             Error::new(
                                 ErrorCode::SourceIntegrity,
@@ -7536,13 +7536,13 @@ impl Store {
                             )
                         })?,
                         deadline_ms,
-                        status: read_task_enum_value(&status).map_err(sql_error)?,
-                        native_work: read_task_enum_value(&native_work).map_err(sql_error)?,
+                        status: read_task_enum_value(&status).map_err(sql_error!())?,
+                        native_work: read_task_enum_value(&native_work).map_err(sql_error!())?,
                         independence: independence
                             .as_deref()
                             .map(read_task_enum_value)
                             .transpose()
-                            .map_err(sql_error)?,
+                            .map_err(sql_error!())?,
                     })
                 },
             )
@@ -7555,7 +7555,7 @@ impl Store {
                 let receipt: Option<String> = self.connection.query_row(
                 "SELECT receipt FROM task_admissions WHERE task_id=?1 AND method='task.claim'
                  ORDER BY created_at DESC,id DESC LIMIT 1", [task_id], |row| row.get(0)
-            ).optional().map_err(sql_error)?;
+            ).optional().map_err(sql_error!())?;
                 receipt
                     .and_then(|raw| serde_json::from_str::<TaskClaimOutcome>(&raw).ok())
                     .filter(|outcome| {
@@ -7603,7 +7603,7 @@ fn manager_candidate_on(
         },
     )
     .optional()
-    .map_err(sql_error)
+    .map_err(sql_error!())
 }
 
 #[derive(Deserialize, Serialize)]
@@ -7948,7 +7948,7 @@ fn task_plan_replay_scope_on(
            AND i.task_id=?4 AND i.rev=?5 AND i.gen=?6 AND i.attempt_id=?7",
         params![request.id, digest, credential_digest, request.task_id, request.rev, request.r#gen, request.attempt_id],
         |row| row.get(0),
-    ).optional().map_err(sql_error)?;
+    ).optional().map_err(sql_error!())?;
     Ok(op.map(|op_id| CommandScope {
         op_id,
         task: request.task_id.clone(),
@@ -8002,7 +8002,7 @@ pub(super) fn validate_task_plan_children(
                         |row| row.get(0),
                     )
                     .optional()
-                    .map_err(sql_error)?;
+                    .map_err(sql_error!())?;
                 let raw = retained.ok_or_else(|| Error::new(ErrorCode::StaleRevision,
                     "Retained child must belong to this goal at the stated revision and remain uncancelled"))?;
                 let definition: TaskDefinition = serde_json::from_str(&raw).map_err(|_| {
@@ -8120,7 +8120,7 @@ fn latest_claim_blocker(
             |row| row.get(0),
         )
         .optional()
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     let Some(receipt) = receipt else {
         return Ok(None);
     };
@@ -8137,7 +8137,7 @@ fn latest_claim_blocker(
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     if current.as_ref().is_none_or(|(rev, status)| {
         *rev != outcome.task.rev || *status != "ready" || outcome.task.status != TaskStatus::Ready
     }) {

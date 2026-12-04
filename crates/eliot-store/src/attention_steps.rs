@@ -49,7 +49,7 @@ impl Store {
             let tx = self
                 .connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             if !load_agent_by_num(&tx, agent)?.is_some_and(|current| {
                 current.generation == generation
                     && (reaction.step == "owner_notice"
@@ -77,7 +77,7 @@ impl Store {
                         after_question
                     ],
                 )
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             if claimed == 0 {
                 return Ok(None);
             }
@@ -109,7 +109,7 @@ impl Store {
             let tx = self
                 .connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             let current = load_agent_by_num(&tx, agent)?;
             if !current.is_some_and(|current| current.generation == generation) {
                 return Ok(None);
@@ -131,7 +131,7 @@ impl Store {
                     ],
                     |row| row.get(0),
                 )
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             if exists {
                 return Ok(None);
             }
@@ -158,7 +158,7 @@ impl Store {
                    AND (?3 IS NULL OR json_extract(data, '$.turn_id') = ?3)
                  ORDER BY seq DESC LIMIT ?4",
             )
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let mut rows = statement
             .query(params![
                 agent_num,
@@ -166,12 +166,12 @@ impl Store {
                 turn,
                 MAX_DIAGNOSE_ATTENTION_STEPS as i64
             ])
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let mut result = Vec::new();
-        while let Some(row) = rows.next().map_err(sql_error)? {
-            let generation = row.get(0).map_err(sql_error)?;
-            let at = row.get(1).map_err(sql_error)?;
-            let data: String = row.get(2).map_err(sql_error)?;
+        while let Some(row) = rows.next().map_err(sql_error!())? {
+            let generation = row.get(0).map_err(sql_error!())?;
+            let at = row.get(1).map_err(sql_error!())?;
+            let data: String = row.get(2).map_err(sql_error!())?;
             let Ok(mut reaction) = serde_json::from_str::<AttentionStep>(&data) else {
                 continue;
             };

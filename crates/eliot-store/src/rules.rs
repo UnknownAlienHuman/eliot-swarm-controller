@@ -399,7 +399,7 @@ impl Store {
                 [id],
                 |row| row.get(0),
             )
-            .map_err(sql_error)
+            .map_err(sql_error!())
     }
 
     /// Read the cursor state and its newest retained action/refusal facts in one
@@ -410,10 +410,13 @@ impl Store {
         id: &str,
     ) -> Result<Option<core::api::RuleShowView>> {
         require_nonempty(id, "rule id")?;
-        let tx = self.connection.unchecked_transaction().map_err(sql_error)?;
+        let tx = self
+            .connection
+            .unchecked_transaction()
+            .map_err(sql_error!())?;
         validate_rule_principal_read(&tx, principal)?;
         let Some(stored) = load_rule_state(&tx, principal, id)? else {
-            tx.commit().map_err(sql_error)?;
+            tx.commit().map_err(sql_error!(@ "COMMIT"))?;
             return Ok(None);
         };
         let last_outcome = load_last_rule_action_outcome(&tx, principal, id)?;
@@ -428,7 +431,7 @@ impl Store {
         };
         view.validate()
             .map_err(|_| Error::new(ErrorCode::SourceIntegrity, "stored rule status is invalid"))?;
-        tx.commit().map_err(sql_error)?;
+        tx.commit().map_err(sql_error!(@ "COMMIT"))?;
         Ok(Some(view))
     }
 
@@ -478,7 +481,7 @@ impl Store {
             let tx = self
                 .connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             let project = validate_rule_principal_tx(&tx, principal)?;
             for value in &values {
                 validate_project_rule_definition(project.as_ref(), value)?;
@@ -533,7 +536,7 @@ impl Store {
                         "DELETE FROM timers WHERE principal = ?1 AND rule = ?2",
                         params![principal, definition.id],
                     )
-                    .map_err(sql_error)?;
+                    .map_err(sql_error!())?;
                 }
             }
 
@@ -579,7 +582,7 @@ impl Store {
             let tx = self
                 .connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             validate_rule_principal_tx(&tx, principal)?;
             let mut stored = load_rule_state(&tx, principal, &state.id)?
                 .ok_or_else(|| Error::new(ErrorCode::NotFound, "rule state was not found"))?;
@@ -768,7 +771,7 @@ impl Store {
             let tx = self
                 .connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             validate_rule_principal_tx(&tx, principal)?;
             let stored = load_rule_state(&tx, principal, &state.id)?
                 .ok_or_else(|| Error::new(ErrorCode::NotFound, "rule state was not found"))?;
@@ -801,7 +804,7 @@ impl Store {
                     params![oldest, through],
                     |row| row.get(0),
                 )
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             let mut events = Vec::new();
             let view = if state.enabled && state.paused_reason.is_none() && retained > max_events {
                 tx.execute(
@@ -826,7 +829,7 @@ impl Store {
                         state.retire_through,
                     ],
                 )
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
                 if tx.changes() != 1 {
                     return Err(Error::new(
                         ErrorCode::BadState,
@@ -929,7 +932,7 @@ impl Store {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let stored = load_rule_state(&tx, principal, &state.id)?
             .ok_or_else(|| Error::new(ErrorCode::NotFound, "rule state was not found"))?;
         let retiring = rule_cursor_is_retiring(&stored.view, event_seq);
@@ -1242,13 +1245,13 @@ impl Store {
                    AND (?1 IS NULL OR id > ?1)
                  ORDER BY id LIMIT ?2",
             ))
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let rows = statement
             .query_map(params![after, limit as i64], command_record_from_row)
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let mut admissions = Vec::new();
         for row in rows {
-            let command = command_from_raw(row.map_err(sql_error)?)?.command;
+            let command = command_from_raw(row.map_err(sql_error!())?)?.command;
             admissions.push(retained_action_admission(&self.connection, command)?);
         }
         trim_recovery_admission_page(&mut admissions)?;
@@ -1276,7 +1279,7 @@ fn load_last_rule_action_outcome(
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .optional()
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     let Some((state, settled_at, encoded_outcome)) = retained else {
         return Ok(None);
     };
@@ -1346,7 +1349,7 @@ fn load_last_rule_refusal(
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .optional()
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     let Some((recorded_event_seq, at, encoded_data)) = retained else {
         return Ok(None);
     };
@@ -1388,7 +1391,7 @@ fn load_rate_limited_firings(tx: &Transaction<'_>, principal: &str, rule: &str) 
             params![principal, rule],
             |row| row.get(0),
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     u64::try_from(count).map_err(|_| {
         Error::new(
             ErrorCode::SourceIntegrity,
@@ -1626,7 +1629,7 @@ fn ensure_rule_state_tx(
                 "UPDATE rule_state SET source_present = ?1 WHERE principal = ?2 AND rule = ?3",
                 params![source_present, principal, input.id],
             )
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         }
         if existing.canonical_definition == input.canonical_definition
             && existing.definition_digest == input.definition_digest
@@ -1700,7 +1703,7 @@ fn ensure_rule_state_tx(
                     existing.view.current_cursor,
                 ],
             )
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         if changed != 1 {
             return Err(Error::new(
                 ErrorCode::BadState,
@@ -1729,7 +1732,7 @@ fn ensure_rule_state_tx(
             source_present,
         ],
     )
-    .map_err(sql_error)?;
+    .map_err(sql_error!())?;
     Ok(core::api::RuleStateView {
         id: input.id.clone(),
         project: rule_project_id(principal)?,
@@ -1799,7 +1802,7 @@ fn disable_deleted_rule_tx(
             existing.view.retire_through,
         ],
     )
-    .map_err(sql_error)?;
+    .map_err(sql_error!())?;
     if tx.changes() != 1 {
         return Err(Error::new(
             ErrorCode::BadState,
@@ -1812,12 +1815,12 @@ fn disable_deleted_rule_tx(
 fn rule_ids_tx(connection: &Connection, principal: &str) -> Result<Vec<String>> {
     let mut statement = connection
         .prepare("SELECT rule FROM rule_state WHERE principal = ?1 ORDER BY rule")
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     let rows = statement
         .query_map([principal], |row| row.get::<_, String>(0))
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     rows.collect::<rusqlite::Result<Vec<_>>>()
-        .map_err(sql_error)
+        .map_err(sql_error!())
 }
 
 impl From<StoredRuleState> for RuleProcessingState {
@@ -1851,15 +1854,15 @@ fn list_rule_processing_states_tx(
              WHERE principal = ?1 AND (?2 IS NULL OR rule > ?2)
              ORDER BY rule LIMIT ?3",
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     let rows = statement
         .query_map(params![principal, after_id, limit as i64], |row| {
             row.get::<_, String>(0)
         })
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     let ids = rows
         .collect::<rusqlite::Result<Vec<_>>>()
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     drop(statement);
     let mut states = Vec::with_capacity(ids.len());
     for id in ids {
@@ -1957,7 +1960,7 @@ fn validate_event_script_run_admitted_origin_tx(
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .optional()
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     let (Some(parent_id), Some(link_kind), Some(ordinal)) = link.ok_or_else(|| {
         Error::new(
             ErrorCode::SourceIntegrity,
@@ -2546,7 +2549,7 @@ fn has_open_rule_actions(connection: &Connection, principal: &str, rule: &str) -
             params![principal, rule],
             |row| row.get(0),
         )
-        .map_err(sql_error)
+        .map_err(sql_error!())
 }
 
 fn load_rule_state(
@@ -2580,7 +2583,7 @@ fn load_rule_state(
             },
         )
         .optional()
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     let Some((
         revision,
         canonical_definition,
@@ -2646,7 +2649,7 @@ fn has_non_rule_event_in_range(tx: &Transaction<'_>, after: i64, through: i64) -
         params![after, through],
         |row| row.get(0),
     )
-    .map_err(sql_error)
+    .map_err(sql_error!())
 }
 
 fn rule_cursor_is_retiring(state: &core::api::RuleStateView, through: i64) -> bool {
@@ -2675,7 +2678,7 @@ fn suppress_key_tx(
          WHERE principal = ?1 AND rule = ?2",
         params![principal, &state.id],
     )
-    .map_err(sql_error)?;
+    .map_err(sql_error!())?;
     if tx.changes() != 1 {
         return Err(Error::new(
             ErrorCode::BadState,
@@ -2745,7 +2748,7 @@ fn update_rule_cursor_tx(
                 state.retire_through,
             ],
         )
-        .map_err(sql_error)?
+        .map_err(sql_error!())?
     } else {
         tx.execute(
             "UPDATE rule_state
@@ -2766,7 +2769,7 @@ fn update_rule_cursor_tx(
                 state.retire_through,
             ],
         )
-        .map_err(sql_error)?
+        .map_err(sql_error!())?
     };
     if changed != 1 {
         return Err(Error::new(
@@ -2852,7 +2855,7 @@ fn load_rule_trigger(connection: &Connection, event_seq: i64) -> Result<StoredRu
             },
         )
         .optional()
-        .map_err(sql_error)?
+        .map_err(sql_error!())?
         .ok_or_else(|| Error::new(ErrorCode::NotFound, "rule trigger event was not found"))
         .map(|mut trigger| {
             trigger.cause = decode_event_cause(trigger.encoded_cause.as_deref(), None);
@@ -3112,7 +3115,7 @@ fn rule_event_originates_from_rule_tx(
         params![cause.command_id, principal, rule],
         |row| row.get(0),
     )
-    .map_err(sql_error)
+    .map_err(sql_error!())
 }
 
 fn recorded_rule_children(parent: &Command) -> Option<&[Value]> {
@@ -3189,7 +3192,7 @@ fn rule_action_counts(
                 params![since, now, principal, rule, rate_agent],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
-            .map_err(sql_error)?,
+            .map_err(sql_error!())?,
         core::api::RuleLimitScope::Key => {
             let rate_key = rate_key.ok_or_else(|| {
                 Error::new(
@@ -3205,7 +3208,7 @@ fn rule_action_counts(
                 params![principal, rule, rate_key.as_slice(), since, now],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
-            .map_err(sql_error)?
+            .map_err(sql_error!())?
         }
     };
     // The global guard spans owner and project principals and stays fixed at
@@ -3218,7 +3221,7 @@ fn rule_action_counts(
             params![now.saturating_sub(RULE_ACTION_WINDOW_MS), now],
             |row| row.get(0),
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     Ok((scoped, last_action_at, global))
 }
 
@@ -3479,7 +3482,7 @@ fn bind_new_rule_parent_cause_without_event_tx(
             "UPDATE commands SET cause = ?1 WHERE id = ?2 AND cause = ?3",
             params![encoded_cause, command_id, default_cause],
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     if updated != 1 && command_cause_tx(tx, command_id)?.as_ref() != Some(cause) {
         return Err(Error::new(
             ErrorCode::SourceIntegrity,
@@ -3524,7 +3527,7 @@ fn admit_rule_action_tx(
     // exact event turn resolves to its committed original SEND in this
     // transaction; no prompt is reconstructed or replayed here.
     tx.execute_batch("SAVEPOINT rule_child_admission")
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     let child_admission_result = if request.verb == "switch" {
         (|| {
             let secret_policy = secret_policy.ok_or_else(|| {
@@ -3560,7 +3563,7 @@ fn admit_rule_action_tx(
                     |row| row.get(0),
                 )
                 .optional()
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             let task_command = task_command.ok_or_else(|| {
                 Error::new(
                     ErrorCode::NotFound,
@@ -3613,12 +3616,12 @@ fn admit_rule_action_tx(
     let mut child_admission = match child_admission_result {
         Ok(admission) => {
             tx.execute_batch("RELEASE rule_child_admission")
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             admission
         }
         Err(error) => {
             tx.execute_batch("ROLLBACK TO rule_child_admission; RELEASE rule_child_admission")
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             return Err(error);
         }
     };
@@ -3659,7 +3662,7 @@ fn admit_rule_action_tx(
                AND link_kind IS NULL AND ordinal IS NULL",
             params![key.parent_id, child_id],
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     if linked != 1 {
         return Err(Error::new(
             ErrorCode::SourceIntegrity,
@@ -3703,7 +3706,7 @@ fn once_per_key_available_tx(
         params![principal, rule, key_digest.as_slice(), now],
         |row| row.get(0),
     )
-    .map_err(sql_error)
+    .map_err(sql_error!())
 }
 
 fn record_once_per_key_tx(
@@ -3717,7 +3720,7 @@ fn record_once_per_key_tx(
         "DELETE FROM rule_once_keys WHERE principal = ?1 AND rule = ?2 AND expires_at <= ?3",
         params![principal, rule, now],
     )
-    .map_err(sql_error)?;
+    .map_err(sql_error!())?;
     // Make room only after the new action is admitted in this transaction.
     tx.execute(
         "DELETE FROM rule_once_keys
@@ -3730,7 +3733,7 @@ fn record_once_per_key_tx(
          )",
         params![principal, rule, RULE_ONCE_KEYS_PER_RULE_MAX],
     )
-    .map_err(sql_error)?;
+    .map_err(sql_error!())?;
     tx.execute(
         "INSERT INTO rule_once_keys(principal, rule, key_digest, fired_at, expires_at)
          VALUES (?1, ?2, ?3, ?4, ?5)",
@@ -3742,7 +3745,7 @@ fn record_once_per_key_tx(
             now.saturating_add(RULE_ONCE_RETENTION_MS),
         ],
     )
-    .map_err(sql_error)?;
+    .map_err(sql_error!())?;
     Ok(())
 }
 
@@ -3759,7 +3762,7 @@ pub(super) fn record_rule_key_usage_tx(
          VALUES (?1, ?2, ?3, ?4, ?5)",
         params![action_id, principal, rule, key_digest.as_slice(), now],
     )
-    .map_err(sql_error)?;
+    .map_err(sql_error!())?;
     Ok(())
 }
 
@@ -3824,7 +3827,7 @@ fn reject_rate_limited_rule_event(
              WHERE principal = ?1 AND rule = ?2",
             params![key.principal, key.state.id],
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     if updated != 1 {
         return Err(Error::new(
             ErrorCode::SourceIntegrity,
@@ -3897,7 +3900,7 @@ fn load_rule_child(
             |row| row.get(0),
         )
         .optional()
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     let Some(child_id) = child_id else {
         return Ok(None);
     };

@@ -653,7 +653,7 @@ impl Store {
             )));
             let tasks = db!(statement.query_map([now], |row| row.get::<_, String>(0)))
                 .collect::<rusqlite::Result<Vec<_>>>()
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             tasks
                 .into_iter()
                 .map(|task| {
@@ -683,10 +683,10 @@ impl Store {
         );
         self.connection
             .prepare_cached(&sql)
-            .map_err(sql_error)?
+            .map_err(sql_error!())?
             .query_row([child_id], |row| row.get(0))
             .optional()
-            .map_err(sql_error)
+            .map_err(sql_error!())
     }
 
     pub fn task_aggregate_work_keys(&self) -> Result<Vec<String>> {
@@ -711,7 +711,7 @@ impl Store {
         );
         let mut statement = db!(self.connection.prepare_cached(&sql));
         let rows = db!(statement.query_map([], |row| row.get(0)));
-        rows.collect::<rusqlite::Result<_>>().map_err(sql_error)
+        rows.collect::<rusqlite::Result<_>>().map_err(sql_error!())
     }
 
     /// Recheck membership and the committed child outcome before changing the parent.
@@ -729,7 +729,7 @@ impl Store {
         let cancelled_child = |conn: &Connection| -> Result<Option<(String, String)>> {
             conn.query_row(&sql, [task_id], |row| Ok((row.get(0)?, row.get(1)?)))
                 .optional()
-                .map_err(sql_error)
+                .map_err(sql_error!())
         };
         if cancelled_child(&self.connection)?.is_none() {
             return Ok(Vec::new());
@@ -1059,7 +1059,7 @@ impl Store {
                 Ok((read_summary(row)?, row.get(14)?))
             })
             .optional()
-            .map_err(sql_error)?
+            .map_err(sql_error!())?
             .ok_or_else(|| Error::new(ErrorCode::NotFound, "Task not found"))?;
         Ok((summary, decode(&definition)?))
     }
@@ -1076,7 +1076,7 @@ impl Store {
                 AND (p.parent_rev IS NULL OR parent.exported_oid IS NOT NULL)
                 AND (?2 OR p.blocked_reason IS NULL) ORDER BY p.task_id,p.rev LIMIT 1",
             params![after,retry_blocked], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get::<_, String>(4)?)),
-        ).optional().map_err(sql_error)?;
+        ).optional().map_err(sql_error!())?;
         row.map(|(task_id, rev, parent_rev, parent_oid, definition)| {
             Ok(TaskExport {
                 task_id,
@@ -1139,7 +1139,7 @@ impl Store {
                 },
             )
             .optional()
-            .map_err(sql_error)
+            .map_err(sql_error!())
     }
 
     pub fn acknowledge_task_export_notice(&mut self, notice: &TaskExportNotice) -> Result<()> {
@@ -1159,7 +1159,7 @@ impl Store {
             let tx = self
                 .connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             let result = apply(&tx)?;
             commit_transaction(tx, &self.write_faulted)?;
             Ok(result)
@@ -1184,7 +1184,7 @@ impl Store {
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
             .optional()
-            .map_err(sql_error)
+            .map_err(sql_error!())
     }
 
     pub fn ensure_task_control_durable(&self) -> Result<()> {
@@ -1268,7 +1268,7 @@ impl Store {
                  SELECT RAISE(ABORT, '{CONTROL_REPLAY_MISMATCH}');
              END;"
             ))
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
         let applied = (|| {
             let policy = self.current_workflow_policy();
             match record.method.as_str() {
@@ -1373,7 +1373,7 @@ impl Store {
         let cleanup = self
             .connection
             .execute_batch("DROP TRIGGER temp.task_control_replay_guard;")
-            .map_err(sql_error);
+            .map_err(sql_error!());
         applied.and(cleanup)
     }
 
@@ -1778,7 +1778,7 @@ fn remove_task_plan_child_tx(
     }));
     let descendants = rows
         .collect::<rusqlite::Result<Vec<_>>>()
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     if descendants.is_empty() {
         return Err(Error::new(
             ErrorCode::SourceIntegrity,
@@ -1873,7 +1873,7 @@ pub(super) fn control_position(tx: &Connection, durable: bool) -> Result<(i64, S
     Ok(tx
         .query_row(sql, [], |row| Ok((row.get(0)?, row.get(1)?)))
         .optional()
-        .map_err(sql_error)?
+        .map_err(sql_error!())?
         .unwrap_or_default())
 }
 
@@ -2011,7 +2011,7 @@ pub(super) fn record_task_control_tx(
         rusqlite::Error::SqliteFailure(_, Some(message)) if message == CONTROL_REPLAY_MISMATCH => {
             control_error(CONTROL_REPLAY_MISMATCH)
         }
-        _ => sql_error(error),
+        _ => sql_error!(error),
     })?;
     if changed != 1 {
         return Err(control_error("owner control has no admission receipt"));
@@ -2626,7 +2626,7 @@ pub(super) fn task_owner_wait_on(
                     |row| row.get(0),
                 )
                 .optional()
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             if let Some(last) = last {
                 detail.push_str(&format!(" Last launch failure: {last}"));
                 wait.owner_action = Some(match wait.owner_action.take() {
@@ -2654,7 +2654,7 @@ pub(super) fn replay<T: serde::de::DeserializeOwned>(
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         )
         .optional()
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     let Some((bound_principal, bound_method, bound_digest, receipt)) = binding else {
         return Ok(None);
     };
@@ -3006,7 +3006,7 @@ pub(super) fn edit_task_definition_tx(
                     |row| row.get(0),
                 )
                 .optional()
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             if status.as_deref() != Some("done") {
                 unmet = Some(dependency.clone());
                 break;
@@ -3931,7 +3931,7 @@ fn task_check_references(
         }))
     }));
     rows.collect::<rusqlite::Result<Vec<_>>>()
-        .map_err(sql_error)
+        .map_err(sql_error!())
 }
 
 fn task_merge_evidence(conn: &Connection, task_id: &str) -> Result<Vec<Value>> {
@@ -3947,7 +3947,7 @@ fn task_merge_evidence(conn: &Connection, task_id: &str) -> Result<Vec<Value>> {
         }))
     }));
     rows.collect::<rusqlite::Result<Vec<_>>>()
-        .map_err(sql_error)
+        .map_err(sql_error!())
 }
 
 fn bound_aggregate_artifact(value: &mut Value) -> Result<String> {
@@ -4454,12 +4454,12 @@ pub(super) fn rebased_review_deadline(conn: &Connection, task: &str) -> Result<O
     conn.prepare_cached(&format!(
         "SELECT reserved_at,ttl FROM ({REBASED_REVIEW_RESERVATIONS}) WHERE id=?1"
     ))
-    .map_err(sql_error)?
+    .map_err(sql_error!())?
     .query_row([task], |row| {
         Ok(row.get::<_, i64>(0)?.saturating_add(row.get(1)?))
     })
     .optional()
-    .map_err(sql_error)
+    .map_err(sql_error!())
 }
 
 pub(super) fn record_review_decision_tx(
@@ -4586,7 +4586,7 @@ pub(super) fn record_aggregate_review_rejection_tx(
         |row| row.get(0),
     )
     .optional()
-    .map_err(sql_error)?
+    .map_err(sql_error!())?
     .ok_or_else(|| {
         Error::new(
             ErrorCode::StaleSubject,
@@ -4719,7 +4719,7 @@ pub(super) fn record_task_manager_failure_tx(
                       AND a.status<>'stopped' AND (a.status<>'lost' OR a.native_work<>'confirmed_absent'))
          RETURNING json_extract(counters,'$.aux_restarts')",
         params![task, attempt], |row| row.get(0),
-    ).optional().map_err(sql_error)
+    ).optional().map_err(sql_error!())
 }
 
 pub(super) fn pin_task_workflow_tx(
@@ -4744,7 +4744,7 @@ pub(super) fn task_summary(conn: &Connection, id: &str) -> Result<TaskSummary> {
     let sql = format!("SELECT {TASK_SUMMARY_COLUMNS} FROM tasks t WHERE t.id=?1");
     conn.query_row(&sql, [id], read_summary)
         .optional()
-        .map_err(sql_error)?
+        .map_err(sql_error!())?
         .ok_or_else(|| Error::new(ErrorCode::NotFound, "Task not found"))
 }
 
@@ -4829,7 +4829,7 @@ pub(super) fn check_dependencies(tx: &Transaction<'_>, id: &str, depends: &[Stri
     let missing: Option<String> = tx.query_row(
         "SELECT d.value FROM json_each(?1) d LEFT JOIN tasks t ON t.id=d.value WHERE t.id IS NULL LIMIT 1",
         [&depends], |row| row.get(0),
-    ).optional().map_err(sql_error)?;
+    ).optional().map_err(sql_error!())?;
     if let Some(missing) = missing {
         return Err(Error::new(
             ErrorCode::NotFound,

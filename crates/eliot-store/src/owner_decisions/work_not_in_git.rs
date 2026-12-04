@@ -80,7 +80,7 @@ pub(crate) fn recorded_missing_work(
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     let Some((seq, data)) = event else {
         return Ok(None);
     };
@@ -127,7 +127,7 @@ impl Store {
             let tx = self
                 .connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(sql_error)?;
+                .map_err(sql_error!())?;
             if let Some(receipt) = work_commit_receipt(&tx, request)? {
                 return Ok(receipt);
             }
@@ -156,7 +156,7 @@ impl Store {
                     result.to_string()
                 ],
             )
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
             insert_write_tx(
                 &tx,
                 &request.id,
@@ -166,7 +166,7 @@ impl Store {
                 &result.to_string(),
                 now,
             )
-            .map_err(sql_error)?;
+            .map_err(sql_error!())?;
             commit_transaction(tx, &self.write_faulted)?;
             Ok(result)
         })();
@@ -211,7 +211,7 @@ fn missing_work(
             params![agent, request.generation],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         )
-        .map_err(sql_error)?;
+        .map_err(sql_error!())?;
     let observed = recorded_missing_work(
         db,
         agent,
