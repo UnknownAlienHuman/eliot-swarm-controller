@@ -209,6 +209,11 @@ impl Router {
                 self.signal_progress();
                 self.signal_launch_arbitration();
             }
+            let recovery = store.prepare_provider_hold_recovery(now)?;
+            self.publish_locked(&recovery);
+            if !recovery.is_empty() {
+                self.signal_progress();
+            }
             let candidates = store
                 .due_provider_probes(now, available.min(eliot_store::PROVIDER_PROBE_BATCH_LIMIT))?;
             let scopes = candidates
@@ -221,30 +226,31 @@ impl Router {
 
         let mut started = Vec::with_capacity(candidates.len());
         for candidate in candidates {
-            if let Some(hold) = holds.get(&candidate.scope)
-                && hold.uses_passive_quota_readback()
-            {
+            let Some(hold) = holds.get(&candidate.scope) else {
+                continue;
+            };
+            if hold.uses_passive_quota_readback() {
                 // Match retained account evidence or the model that actually
                 // exhausted quota. Other Holds use the native SEND probe.
-                match self.recheck_quota_hold(hold).await {
-                    Ok(true) => continue,
-                    Ok(false) => {}
-                    Err(error) => crate::logging::record(
-                        &self.secret_policy_snapshot(),
-                        "provider.quota_hold_read_failed",
-                        &[("scope", &hold.scope)],
-                        Some(&error),
-                    ),
-                }
+                let reason = match self.recheck_quota_hold(hold).await {
+                    Ok(Some(true)) => continue,
+                    Ok(Some(false)) => "quota_unavailable",
+                    Ok(None) => "quota_target_unavailable",
+                    Err(error) => {
+                        crate::logging::record(
+                            &self.secret_policy_snapshot(),
+                            "provider.quota_hold_read_failed",
+                            &[("scope", &hold.scope)],
+                            Some(&error),
+                        );
+                        "quota_unavailable"
+                    }
+                };
                 let mut store = self.inner.store.lock().await;
-                if store
-                    .provider_holds_for_scopes(std::slice::from_ref(&hold.scope))?
-                    .get(&hold.scope)
-                    == Some(hold)
-                {
-                    let deferred =
-                        store.defer_provider_probe(&hold.scope, now_ms(), "quota_unavailable")?;
-                    self.publish_locked(&deferred);
+                let deferred = store.defer_provider_probe(hold, now_ms(), reason)?;
+                self.publish_locked(&deferred);
+                if !deferred.is_empty() {
+                    self.signal_progress();
                 }
                 continue;
             }
@@ -253,16 +259,17 @@ impl Router {
                 Err(error) => {
                     let reason = match error.code.as_str() {
                         "not_found" | "unavailable" => "profile_unavailable",
-                        "not_allowed" | "secret_in_payload" | "invalid" | "unsupported" => {
-                            "unsafe_profile"
-                        }
+                        "unsupported" => "probe_unsupported",
+                        "not_allowed" | "secret_in_payload" | "invalid" => "unsafe_profile",
                         _ => "probe_admission_failed",
                     };
                     {
                         let mut store = self.inner.store.lock().await;
-                        let deferred =
-                            store.defer_provider_probe(&candidate.scope, now_ms(), reason)?;
+                        let deferred = store.defer_provider_probe(hold, now_ms(), reason)?;
                         self.publish_locked(&deferred);
+                        if !deferred.is_empty() {
+                            self.signal_progress();
+                        }
                     }
                     crate::logging::record(
                         &self.secret_policy_snapshot(),
@@ -276,9 +283,10 @@ impl Router {
         Ok(started)
     }
 
-    async fn recheck_quota_hold(&self, hold: &eliot_core::ProviderHold) -> Result<bool> {
+    /// None means the retained source no longer identifies a quota target.
+    async fn recheck_quota_hold(&self, hold: &eliot_core::ProviderHold) -> Result<Option<bool>> {
         let Some(agent) = self.inner.store.lock().await.quota_hold_target(hold)? else {
-            return Ok(false);
+            return Ok(None);
         };
         let quota = self
             .quota_for_snapshot(
@@ -296,17 +304,17 @@ impl Router {
         let Some(projection) = super::catalog::projected_quota(&quota, model, now)
             .filter(|projection| projection.available)
         else {
-            return Ok(false);
+            return Ok(Some(false));
         };
         let mut store = self.inner.store.lock().await;
         let released = store.clear_observed_quota_hold(hold, projection.observed_at_ms, now)?;
         self.publish_locked(&released);
         if released.is_empty() {
-            return Ok(false);
+            return Ok(Some(false));
         }
         self.signal_progress();
         self.signal_launch_arbitration();
-        Ok(true)
+        Ok(Some(true))
     }
 
     async fn start_provider_probe(

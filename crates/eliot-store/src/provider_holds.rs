@@ -36,12 +36,14 @@ pub(super) fn hold_owner_wait(hold: &ProviderHold) -> core::api::OwnerWait {
     } else if hold.retry_after.is_some() {
         "Lift the Hold when the provider reset is due."
     } else if auth && hold.next_probe_at.is_none() {
-        "Probe the same route after login."
+        "Verify sign-in for this route before clearing the Hold."
     } else if matches!(
         hold.kind,
         ProviderRestrictionKind::ModelRemoved | ProviderRestrictionKind::ModelMismatch
     ) {
         "Wait for the Owner to correct the route configuration and clear the Hold."
+    } else if hold.next_probe_at.is_none() {
+        "No automatic probe is scheduled. Verify recovery before clearing this exact Hold."
     } else {
         "Probe the same route."
     };
@@ -55,7 +57,7 @@ pub(super) fn hold_owner_wait(hold: &ProviderHold) -> core::api::OwnerWait {
             {
                 Some(match harness {
                     Some(harness) => format!(
-                        "Sign in through {harness}, then retry the route or select another qualified route."
+                        "Sign in through {harness}, then verify and clear the Hold or select another qualified route."
                     ),
                     None => "Sign in to the harness for this Hold, or add another qualified route.".to_owned(),
                 })
@@ -395,22 +397,40 @@ fn record_task_hold_tx(
         .filter(|at| {
             matches!(
                 kind,
-                ProviderRestrictionKind::RateLimit | ProviderRestrictionKind::Quota
+                ProviderRestrictionKind::RateLimit
+                    | ProviderRestrictionKind::Quota
+                    | ProviderRestrictionKind::Outage
             ) && *at > now
                 && *at <= now.saturating_add(core::MAX_PROVIDER_RESET_HORIZON_MS)
         });
     let next = (until.is_none() && !is_permanent(kind)).then(|| task_probe_at(now, 0, policy));
+    let write_at: i64 = tx
+        .query_row(
+            "SELECT MAX(?2,COALESCE((SELECT updated_at+1 FROM provider_holds WHERE scope=?1),?2))",
+            params![scope, now],
+            |row| row.get(0),
+        )
+        .map_err(sql_error!())?;
     let changed = tx
         .execute(
             "INSERT INTO provider_holds(scope,kind,retry_after,state,updated_at,held_since,
              next_probe_at,source,task_only)
          VALUES (?1,?2,?3,'held',?4,?4,?5,?6,1)
-         ON CONFLICT(scope) DO NOTHING",
+         ON CONFLICT(scope) DO UPDATE SET
+             kind=excluded.kind,
+             retry_after=excluded.retry_after,
+             updated_at=excluded.updated_at,
+             next_probe_at=CASE WHEN provider_holds.task_probe_op IS NULL
+                                  AND provider_holds.probe_command IS NULL
+                                THEN excluded.next_probe_at ELSE NULL END,
+             source=excluded.source
+         WHERE excluded.kind IN ('auth','model_removed','model_mismatch')
+           AND provider_holds.kind NOT IN ('auth','model_removed','model_mismatch')",
             params![
                 scope,
                 kind.as_str(),
                 until,
-                now,
+                write_at,
                 next,
                 encode_json(&source)?,
             ],
@@ -419,12 +439,19 @@ fn record_task_hold_tx(
     if changed == 0 {
         return Ok(None);
     }
+    let (held_since, next_probe_at): (i64, Option<i64>) = tx
+        .query_row(
+            "SELECT held_since,next_probe_at FROM provider_holds WHERE scope=?1",
+            [scope],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .map_err(sql_error!())?;
     // Task Holds are staged before the replacement controller evaluates the
     // fallback chain. Publish the Owner wait only after every eligible route
     // has been exhausted, so an available route never creates a false stop.
     super::insert_daemon_event(tx, now, "provider.hold_updated", "provider", None, None, json!({
-        "scope":scope,"kind":kind.as_str(),"source":source,"retry_after":until,"next_probe_at":next,
-        "held_since":now,"task_route":true,
+        "scope":scope,"kind":kind.as_str(),"source":source,"retry_after":until,"next_probe_at":next_probe_at,
+        "held_since":held_since,"task_route":true,
     })).map(Some)
 }
 
@@ -434,7 +461,9 @@ pub(super) fn record_task_launch_hold_tx(
     kind: ProviderRestrictionKind,
     now: i64,
 ) -> Result<Change<String>> {
-    if let Some((scope, _)) = task_route_hold_on(tx, route, None)? {
+    if !is_permanent(kind)
+        && let Some((scope, _)) = task_route_hold_on(tx, route, None)?
+    {
         return Ok(Change {
             value: scope,
             events: Vec::new(),
@@ -467,7 +496,8 @@ fn settle_task_provider_probe_tx(
     if outcome.outcome == core::TurnOutcome::Unknown {
         tx.execute(
             "UPDATE provider_holds SET probe_outcome_unknown=1
-             WHERE scope=?1 AND task_probe_op=?2",
+             WHERE scope=?1 AND task_probe_op=?2
+               AND updated_at=(SELECT created_at FROM task_runtime_intents WHERE op_id=?2)",
             params![hold, binding],
         )
         .map_err(sql_error!())?;
@@ -538,7 +568,13 @@ pub(super) fn release_unsent_task_probe_tx(
 ) -> Result<()> {
     tx.execute(
         "UPDATE provider_holds SET task_probe_op=NULL,probe_outcome_unknown=0,
-                next_probe_at=CASE WHEN retry_after IS NULL THEN ?3 END,updated_at=?3
+                task_only=CASE WHEN probe_profile IS NOT NULL THEN 0 ELSE task_only END,
+                next_probe_at=CASE WHEN retry_after IS NULL AND
+                        (kind IN ('quota','rate_limit','outage','breaker')
+                         OR (kind='auth' AND updated_at=(SELECT created_at FROM task_runtime_intents WHERE op_id=?2)))
+                        THEN ?3 END,
+                updated_at=CASE WHEN updated_at=(SELECT created_at FROM task_runtime_intents WHERE op_id=?2)
+                                THEN ?3 ELSE updated_at END
          WHERE scope=?1 AND task_probe_op=?2",
         params![hold, scope.op_id, now],
     )
@@ -572,12 +608,51 @@ fn reschedule_task_probe_tx(
         .map_err(sql_error!())?;
     let attempts = attempts.saturating_add(1);
     let next = (!auth).then(|| task_probe_at(now, attempts, policy));
+    let claim_is_current: bool = tx
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM provider_holds
+         WHERE scope=?1 AND task_probe_op=?2
+           AND updated_at=(SELECT created_at FROM task_runtime_intents WHERE op_id=?2))",
+            params![hold, &scope.op_id],
+            |row| row.get(0),
+        )
+        .map_err(sql_error!())?;
+    if !claim_is_current {
+        // The receipt belongs to the old claim; release only that claim and
+        // leave newer restriction evidence untouched.
+        tx.execute(
+            "UPDATE provider_holds SET task_probe_op=NULL,probe_outcome_unknown=0,
+                    task_only=CASE WHEN probe_profile IS NOT NULL THEN 0 ELSE task_only END,
+                    next_probe_at=CASE WHEN retry_after IS NULL AND automatic_probes < ?4
+                                         AND kind IN ('quota','rate_limit','outage','breaker')
+                                       THEN ?3 ELSE next_probe_at END
+             WHERE scope=?1 AND task_probe_op=?2",
+            params![
+                hold,
+                &scope.op_id,
+                next_automatic_probe_at(now, 0),
+                core::MAX_AUTOMATIC_PROVIDER_PROBES
+            ],
+        )
+        .map_err(sql_error!())?;
+        return super::insert_daemon_event(
+            tx,
+            now,
+            "provider.hold_probe_finished",
+            "provider",
+            None,
+            None,
+            json!({"scope":hold,"reason":"superseded_evidence","probe":scope}),
+        );
+    }
     tx.execute(
         "UPDATE provider_holds SET task_probe_op=NULL,probe_outcome_unknown=0,
                 kind=CASE WHEN ?5 THEN 'auth' ELSE kind END,
                 next_probe_at=CASE WHEN retry_after IS NULL THEN ?3 END,
-                probe_attempts=?6,updated_at=?4
-             WHERE scope=?1 AND task_probe_op=?2",
+                probe_attempts=?6,updated_at=?4,
+                task_only=CASE WHEN probe_profile IS NOT NULL THEN 0 ELSE task_only END
+             WHERE scope=?1 AND task_probe_op=?2
+               AND updated_at=(SELECT created_at FROM task_runtime_intents WHERE op_id=?2)",
         params![hold, &scope.op_id, next, now, auth, attempts],
     )
     .map_err(sql_error!())?;
@@ -1589,7 +1664,7 @@ impl Store {
         result
     }
 
-    /// Clear known rate-limit/quota resets in one bounded writer transaction.
+    /// Clear known temporary restriction resets in one bounded writer transaction.
     /// Every released scope receives a durable provider event in that commit.
     pub fn release_expired_provider_holds(
         &mut self,
@@ -1607,8 +1682,8 @@ impl Store {
                     .connection
                     .prepare(
                         "SELECT scope, kind, retry_after FROM provider_holds
-                         WHERE state = 'held' AND kind IN ('rate_limit','quota')
-                           AND task_probe_op IS NULL
+                         WHERE state = 'held' AND kind IN ('rate_limit','quota','outage')
+                           AND task_probe_op IS NULL AND probe_outcome_unknown=0
                            AND (mapped_scope IS NOT NULL OR NOT (
                               scope LIKE 'account:%' AND instr(substr(scope, 9), '.') = 0
                            ))
@@ -1640,10 +1715,9 @@ impl Store {
                 let changed = tx
                     .execute(
                         "DELETE FROM provider_holds WHERE scope = ?1 AND state = 'held'
-                           AND task_probe_op IS NULL
-                           AND kind IN ('rate_limit','quota') AND retry_after = ?2
-                           AND retry_after <= ?3",
-                        params![scope, retry_after, now],
+                           AND task_probe_op IS NULL AND probe_outcome_unknown=0
+                           AND retry_after = ?2 AND retry_after <= ?3 AND kind=?4",
+                        params![scope, retry_after, now, kind],
                     )
                     .map_err(sql_error!())?;
                 if changed == 1 {
@@ -1671,6 +1745,83 @@ impl Store {
         result
     }
 
+    /// Recover older outage rows and surface orphaned Task Holds that have
+    /// no supported standalone probe. A later eligible Task can still trial
+    /// its Hold at the retained deadline.
+    pub fn prepare_provider_hold_recovery(&mut self, now: i64) -> Result<Vec<core::Event>> {
+        self.task_write(|tx| {
+            let restored = {
+                let mut statement = tx.prepare(
+                    "UPDATE provider_holds SET next_probe_at=MAX(?1,updated_at+1)
+                     WHERE scope IN (
+                        SELECT scope FROM provider_holds
+                        WHERE kind='outage' AND task_only=0 AND state='held'
+                          AND probe_profile IS NOT NULL AND task_probe_op IS NULL
+                          AND retry_after IS NULL AND next_probe_at IS NULL
+                          AND automatic_probes=0 AND probe_outcome_unknown=0
+                          AND attention_notified=0
+                        ORDER BY held_since,scope LIMIT 64
+                     ) RETURNING scope,next_probe_at",
+                ).map_err(sql_error!())?;
+                statement.query_map([now], |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)))
+                    .map_err(sql_error!())?
+                    .collect::<rusqlite::Result<Vec<_>>>()
+                    .map_err(sql_error!())?
+            };
+            let probe_harnesses = standalone_probe_harnesses();
+            let orphaned = {
+                let mut statement = tx.prepare(
+                    "SELECT h.scope FROM provider_holds h
+                     WHERE h.state='held' AND h.task_probe_op IS NULL
+                       AND NOT EXISTS (
+                         SELECT 1 FROM messages m WHERE m.recipient=0
+                           AND m.thread='hold:' || h.scope AND m.owner_wait_closed_at IS NULL
+                       )
+                       AND NOT EXISTS (
+                         SELECT 1 FROM tasks t JOIN task_attempts a ON a.task_id=t.id
+                           AND a.gen=t.gen AND a.authorized_rev=t.rev
+                           AND a.attempt_id=t.current_attempt_id
+                         WHERE t.provider_wait_scope=h.scope AND t.status='held'
+                           AND t.held_reason='provider' AND a.role='executor' AND a.status='parked'
+                           AND a.native_work='observed'
+                       )
+                       AND ((h.task_only=1 AND (
+                            h.kind IN ('auth','model_removed','model_mismatch')
+                            OR (h.retry_after IS NULL AND (
+                                h.next_probe_at IS NULL OR (h.next_probe_at<=?1
+                                  AND COALESCE(json_extract(h.source,'$.harness'),'')
+                                      NOT IN (SELECT value FROM json_each(?2)))))))
+                         OR (h.task_only=0 AND h.kind='outage' AND h.retry_after IS NULL
+                               AND h.next_probe_at IS NULL))
+                     ORDER BY h.held_since,h.scope LIMIT 64",
+                ).map_err(sql_error!())?;
+                statement.query_map(params![now, encode_json(&probe_harnesses)?], |row| {
+                    row.get::<_, String>(0)
+                })
+                .map_err(sql_error!())?
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .map_err(sql_error!())?
+            };
+            let mut events = Vec::new();
+            for (scope, next_probe_at) in restored {
+                events.push(super::insert_daemon_event(
+                    tx, now, "provider.hold_probe_scheduled", "provider", None, None,
+                    json!({"scope":scope,"kind":"outage","next_probe_at":next_probe_at,"reason":"retained_outage"}),
+                )?);
+            }
+            for scope in orphaned {
+                if let Some(hold) = get(tx, &scope)? {
+                    sync_hold_wait_tx(tx, &hold, None, now)?;
+                    events.push(super::insert_daemon_event(
+                        tx, now, "provider.hold_recovery_needs_owner", "provider", None, None,
+                        json!({"scope":scope,"kind":hold.kind,"reason":"no_eligible_task_or_isolated_probe"}),
+                    )?);
+                }
+            }
+            Ok(events)
+        })
+    }
+
     /// Return a bounded ordered page of unknown-reset holds due for an
     /// automatic native probe. The Store transaction that admits each
     /// linked probe SEND claims the scope before any process is spawned.
@@ -1684,10 +1835,7 @@ impl Store {
         if limit == 0 {
             return Ok(Vec::new());
         }
-        let probe_harnesses = core::api::HarnessCapabilities::declarations()
-            .iter()
-            .filter_map(|(name, capabilities)| capabilities.provider_probe.then_some(*name))
-            .collect::<Vec<_>>();
+        let probe_harnesses = standalone_probe_harnesses();
         let mut statement = self
             .connection
             .prepare(
@@ -1842,50 +1990,60 @@ impl Store {
         result
     }
 
-    /// Pace background preparation failures without moving the deadline for
-    /// a caller's launch or counting the failure as a provider attempt.
+    /// Pace temporary preparation failures, or leave a durable Owner path
+    /// when the retained scope has no supported automatic probe target.
     pub fn defer_provider_probe(
         &mut self,
-        scope: &str,
+        expected: &ProviderHold,
         now: i64,
         reason: &str,
     ) -> Result<Vec<core::Event>> {
         self.ensure_writer_healthy()?;
+        let scope = &expected.scope;
         let reason = match reason {
             "profile_unavailable"
             | "unsafe_profile"
             | "probe_admission_failed"
-            | "quota_unavailable" => reason,
+            | "quota_unavailable"
+            | "probe_unsupported"
+            | "quota_target_unavailable" => reason,
             _ => "probe_unavailable",
         };
+        let needs_owner = matches!(reason, "probe_unsupported" | "quota_target_unavailable");
+        let next_probe_at = (!needs_owner).then(|| now.saturating_add(BACKGROUND_PROBE_DEFER_MS));
         let result = (|| {
             let tx = self
                 .connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(sql_error!())?;
-            let next_probe_at: Option<i64> = tx
-                .query_row(
-                    "UPDATE provider_holds SET updated_at = ?1,next_probe_at = ?5
+            if get(&tx, scope)?.as_ref() != Some(expected) {
+                return Ok(Vec::new());
+            }
+            let changed = tx
+                .execute(
+                    "UPDATE provider_holds SET updated_at=?1,
+                         next_probe_at=CASE WHEN task_only=1 AND ?5 IS NULL THEN next_probe_at ELSE ?5 END,
+                         attention_notified=MAX(attention_notified, ?5 IS NULL)
                      WHERE scope = ?2 AND state = 'held' AND probe_command IS NULL
                        AND task_probe_op IS NULL
                        AND kind IN ('rate_limit','quota','outage','breaker') AND retry_after IS NULL
                        AND next_probe_at <= ?1
                        AND automatic_probes < ?3 AND probe_outcome_unknown = 0
-                       AND (updated_at < next_probe_at OR updated_at <= ?4)
-                     RETURNING next_probe_at",
+                       AND (updated_at < next_probe_at OR updated_at <= ?4)",
                     params![
                         now,
                         scope,
                         core::MAX_AUTOMATIC_PROVIDER_PROBES,
                         now.saturating_sub(BACKGROUND_PROBE_DEFER_MS),
-                        now.saturating_add(BACKGROUND_PROBE_DEFER_MS),
+                        next_probe_at,
                     ],
-                    |row| row.get(0),
                 )
-                .optional()
                 .map_err(sql_error!())?;
             let mut events = Vec::new();
-            if let Some(next_probe_at) = next_probe_at {
+            if changed != 0 {
+                if let Some(hold) = get(&tx, scope)? {
+                    sync_hold_wait_tx(&tx, &hold, None, now)?;
+                }
                 events.push(super::insert_daemon_event(
                     &tx,
                     now,
@@ -1896,8 +2054,9 @@ impl Store {
                     json!({
                         "scope": scope,
                         "next_probe_at": next_probe_at,
-                        "background_retry_at": now.saturating_add(BACKGROUND_PROBE_DEFER_MS),
+                        "background_retry_at": next_probe_at,
                         "reason": reason,
+                        "owner_attention": needs_owner,
                     }),
                 )?);
             }
@@ -2838,6 +2997,9 @@ fn record_restriction_tx(
     let (automatic_probes, probe_outcome_unknown) = current.as_ref().map_or((0, false), |hold| {
         (hold.automatic_probes, hold.probe_outcome_unknown)
     });
+    let write_at = current
+        .as_ref()
+        .map_or(now, |hold| now.max(hold.updated_at.saturating_add(1)));
     let (probe_command, state, attempts, held_since) = match current {
         Some(hold) => {
             let attempts: i64 = tx
@@ -2885,7 +3047,7 @@ fn record_restriction_tx(
         next_probe_at,
         probe_command: probe_command.clone(),
         state,
-        updated_at: now,
+        updated_at: write_at,
         held_since,
         automatic_probes,
         probe_outcome_unknown,
@@ -2897,10 +3059,16 @@ fn record_restriction_tx(
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
          ON CONFLICT(scope) DO UPDATE SET kind = excluded.kind,
              retry_after = excluded.retry_after, next_probe_at = excluded.next_probe_at,
-             probe_attempts = excluded.probe_attempts, probe_profile = excluded.probe_profile,
+             probe_attempts = excluded.probe_attempts,
+             probe_profile=CASE WHEN ?12 AND provider_holds.task_only=1
+                                THEN provider_holds.probe_profile ELSE excluded.probe_profile END,
              probe_command = excluded.probe_command, state = excluded.state,
              updated_at = excluded.updated_at, held_since = excluded.held_since,
-             source = excluded.source",
+             source = excluded.source,
+             task_only=CASE WHEN NOT ?12 AND provider_holds.task_probe_op IS NULL
+                            THEN 0 ELSE provider_holds.task_only END
+         WHERE provider_holds.kind NOT IN ('auth','model_removed','model_mismatch')
+            OR excluded.kind IN ('auth','model_removed','model_mismatch')",
         params![
             hold.scope,
             hold.kind.as_str(),
@@ -2913,13 +3081,14 @@ fn record_restriction_tx(
             hold.updated_at,
             hold.held_since,
             encode_json(&hold.source)?,
+            agent.is_automatic_provider_probe(),
         ],
     )
     .map_err(sql_error!())?;
-    sync_hold_wait_tx(tx, &hold, None, now)?;
+    sync_hold_wait_tx(tx, &hold, None, write_at)?;
     Ok(Some(super::insert_daemon_event(
         tx,
-        now,
+        write_at,
         "provider.hold_updated",
         "provider",
         Some(parse_agent_id(&agent.id)?),
@@ -3119,6 +3288,13 @@ fn supports_turn_probe(kind: ProviderRestrictionKind) -> bool {
             | ProviderRestrictionKind::Outage
             | ProviderRestrictionKind::Breaker
     )
+}
+
+fn standalone_probe_harnesses() -> Vec<&'static str> {
+    core::api::HarnessCapabilities::declarations()
+        .iter()
+        .filter_map(|(name, capabilities)| capabilities.provider_probe.then_some(*name))
+        .collect()
 }
 
 fn has_intervening_same_scope_restriction_tx(
