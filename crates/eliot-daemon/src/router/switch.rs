@@ -28,6 +28,18 @@ fn canonical_directory_or_input(path: &str) -> String {
         .unwrap_or_else(|_| path.to_owned())
 }
 
+async fn switch_source_clean(source: &eliot_core::Agent) -> Option<bool> {
+    let Some(workspace) = source.workspace.as_deref() else {
+        return Some(true);
+    };
+    let snapshot = crate::git_monitor::GitProbe::new()
+        .ok()?
+        .probe(workspace, None, source.base_oid.as_deref(), &[], now_ms())
+        .await
+        .ok()?;
+    snapshot.complete.then_some(snapshot.dirty.is_empty())
+}
+
 fn log_refusal(policy: &eliot_core::SecretPolicy, id: &str, code: &str, reason: &str) {
     let error = super::error_from_wire_code(code, reason)
         .with_origin(eliot_core::FailureOrigin::Swarm, reason);
@@ -110,8 +122,8 @@ impl Router {
         self.signal_launch_arbitration();
     }
 
-    async fn stop_switch_source(&self, brief: &PreparedSwitchBrief, stop: String) -> Result<()> {
-        self.clone().process_command(stop, None).await;
+    async fn stop_switch_source(&self, brief: &PreparedSwitchBrief, stop: &str) -> Result<()> {
+        self.clone().process_command(stop.to_owned(), None).await;
         self.inner
             .store
             .lock()
@@ -504,19 +516,7 @@ impl Router {
         // switch while the source still runs. A busy source may read dirty
         // mid-write; idle automatic sources are quiesced, so the probe only
         // fails closed and the loop retries when idle again.
-        let source_clean = match source.workspace.as_deref() {
-            None => Some(true),
-            Some(workspace) => match crate::git_monitor::GitProbe::new() {
-                Ok(git) => match git
-                    .probe(workspace, None, source.base_oid.as_deref(), &[], now_ms())
-                    .await
-                {
-                    Ok(snapshot) if snapshot.complete => Some(snapshot.dirty.is_empty()),
-                    _ => None,
-                },
-                Err(_) => None,
-            },
-        };
+        let source_clean = switch_source_clean(&source).await;
         let prepared = async {
             self.check_command_admission_mode("launch")?;
             // Continue-in-project resolves the target checkout before any
@@ -753,10 +753,8 @@ impl Router {
             }
         };
         let admit_before_stop = continuation.is_some() || provider_failure.is_some();
-        let mut source_stop_command = Some(source_stop_command);
         if !admit_before_stop
-            && let Some(stop) = source_stop_command.take()
-            && let Err(error) = self.stop_switch_source(&brief, stop).await
+            && let Err(error) = self.stop_switch_source(&brief, &source_stop_command).await
         {
             self.reject_switch_input(id, &error).await;
             return;
@@ -765,6 +763,13 @@ impl Router {
         // owns the checkout. A linked launch cannot prepare a worktree or
         // dispatch until the exact source Stop has drained.
         let admission = async {
+            let source_clean = if !admit_before_stop
+                && source_checkout_key.as_deref() != Some(&target_checkout_key)
+            {
+                switch_source_clean(&source).await
+            } else {
+                source_clean
+            };
             let policy = self.secret_policy_snapshot();
             if policy.contains_value(&prepared.request.args) {
                 return Err(Error::new(
@@ -799,8 +804,8 @@ impl Router {
                 return;
             }
         };
-        if let Some(stop) = source_stop_command
-            && let Err(error) = self.stop_switch_source(&brief, stop).await
+        if admit_before_stop
+            && let Err(error) = self.stop_switch_source(&brief, &source_stop_command).await
         {
             self.reject_switch_input(id, &error).await;
             return;
