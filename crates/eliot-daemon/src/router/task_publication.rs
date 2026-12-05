@@ -37,6 +37,7 @@ impl Router {
         let mut workers = JoinSet::new();
         let mut running = HashMap::new();
         let mut last_repository = None;
+        let mut last_recovery_repository = None;
         let mut next_check = Instant::now();
         self.note_worker_task_running(Self::TASK_PUBLICATION);
         let recovered = self
@@ -60,7 +61,10 @@ impl Router {
                     running.remove(&repository);
                 }
                 () = tokio::time::sleep_until(next_check) => {
-                    self.schedule_publication(&shutdown, &mut workers, &mut running, &mut last_repository).await?;
+                    self.schedule_publication(
+                        &shutdown, &mut workers, &mut running, &mut last_repository,
+                        &mut last_recovery_repository,
+                    ).await?;
                     next_check = Instant::now() + RECHECK_INTERVAL;
                 }
             }
@@ -79,6 +83,7 @@ impl Router {
         workers: &mut JoinSet<String>,
         running: &mut HashMap<String, bool>,
         last_repository: &mut Option<String>,
+        last_recovery_repository: &mut Option<String>,
     ) -> Result<()> {
         let (recovery, work) = {
             let mut store = self.inner.store.lock().await;
@@ -90,7 +95,7 @@ impl Router {
             let recovery = if running.values().any(|recovering| *recovering) {
                 None
             } else {
-                store.expired_origin_step(now)?
+                store.expired_origin_step(now, last_recovery_repository.as_deref())?
             };
             (
                 recovery,
@@ -109,6 +114,11 @@ impl Router {
                 } => (common_dir, *recovering),
                 TaskPublicationWork::Candidate { common_dir, .. } => (common_dir, false),
             };
+            // Rotation must advance even if this Step cannot be decoded or its
+            // repository already has a worker.
+            if recovering {
+                *last_recovery_repository = Some(repository.clone());
+            }
             if running.contains_key(repository) {
                 continue;
             }

@@ -294,14 +294,18 @@ impl Store {
         current_candidate(&self.connection, task)
     }
 
-    pub fn expired_origin_step(&self, now: i64) -> Result<Option<TaskPublicationWork>> {
+    pub fn expired_origin_step(
+        &self,
+        now: i64,
+        after: Option<&str>,
+    ) -> Result<Option<TaskPublicationWork>> {
         self.ensure_committed_reads()?;
         let due = now.saturating_sub(ORIGIN_RECOVERY_BACKOFF_MS);
         Ok(db!(self.connection.query_row(
             "SELECT id,common_dir FROM integration_steps WHERE kind<>'cleanup' AND state IN ('planned','sending')
                AND outcome='remote_unreadable' AND updated_at<=?1
-             ORDER BY updated_at,id LIMIT 1",
-            [due],
+             ORDER BY (?2 IS NOT NULL AND common_dir<=?2),common_dir,updated_at,id LIMIT 1",
+            params![due, after],
             |row| Ok(TaskPublicationWork::Step {
                 id: row.get(0)?,
                 common_dir: row.get(1)?,
