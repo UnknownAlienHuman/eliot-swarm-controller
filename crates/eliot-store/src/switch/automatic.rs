@@ -1174,12 +1174,15 @@ impl Store {
                 "SELECT a.id FROM agents a
                  WHERE a.state = 'idle' AND a.chat = 0 AND a.observe_only = 0
                    AND a.archived = 0 AND a.project <> ''
-                   AND EXISTS(SELECT 1 FROM provider_holds WHERE kind IN ('quota','rate_limit'))
+                   AND EXISTS(SELECT 1 FROM provider_holds
+                              WHERE kind IN (SELECT value FROM json_each(?1)))
                  ORDER BY a.id",
             )
             .map_err(sql_error!())?;
         let agent_ids = agent_ids
-            .query_map([], |row| row.get::<_, i64>(0))
+            .query_map([encode_json(&provider_holds::HANDOFF_HOLD_KINDS)?], |row| {
+                row.get::<_, i64>(0)
+            })
             .map_err(sql_error!())?;
         let mut held = Vec::new();
         for id in agent_ids {
@@ -1196,7 +1199,7 @@ impl Store {
             {
                 held.push((
                     id,
-                    Some(hold.kind.as_str().to_owned()),
+                    Some(hold.kind),
                     Some(hold.held_since),
                     HandoffReason::ProviderHold,
                 ));
@@ -1291,11 +1294,6 @@ impl Store {
             {
                 continue;
             }
-            let kind = match kind.as_deref() {
-                Some("quota") => Some(core::ProviderRestrictionKind::Quota),
-                Some("rate_limit") => Some(core::ProviderRestrictionKind::RateLimit),
-                _ => None,
-            };
             if agent.is_terminal()
                 && handoff::session_exit_blocker(&self.connection, &agent)?.is_some()
             {

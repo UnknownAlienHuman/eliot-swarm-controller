@@ -25,6 +25,10 @@ const INTERVENING_RESTRICTION_BATCH: i64 = 64;
 const AUTOMATIC_PROBE_BACKOFF_MS: [i64; 3] = [60_000, 300_000, 1_800_000];
 const BACKGROUND_PROBE_DEFER_MS: i64 = 300_000;
 const PROVIDER_HOLD_RELEASE_BATCH: usize = 64;
+pub(super) const HANDOFF_HOLD_KINDS: &[ProviderRestrictionKind] = &[
+    ProviderRestrictionKind::Quota,
+    ProviderRestrictionKind::RateLimit,
+];
 
 pub(super) fn hold_owner_wait(hold: &ProviderHold) -> core::api::OwnerWait {
     let harness = hold.source.as_ref().map(|source| source.harness.as_str());
@@ -1079,14 +1083,12 @@ pub(super) fn handoff_provider_holds(
     Ok(get_many(connection, &scopes)?
         .into_values()
         .filter(|hold| {
-            matches!(
-                hold.kind,
-                ProviderRestrictionKind::Quota | ProviderRestrictionKind::RateLimit
-            ) && (hold.scope.starts_with("account-id:")
-                || hold
-                    .source
-                    .as_ref()
-                    .is_none_or(|source| source.harness == agent.harness))
+            HANDOFF_HOLD_KINDS.contains(&hold.kind)
+                && (hold.scope.starts_with("account-id:")
+                    || hold
+                        .source
+                        .as_ref()
+                        .is_none_or(|source| source.harness == agent.harness))
         })
         .collect())
 }
