@@ -326,10 +326,11 @@ impl Router {
             }
             Ok(())
         };
+        // A Task or Agent outside the Grant is refused like a missing one.
         let task = |task: Option<&str>| {
             let task = task.ok_or_else(|| outside_remote_grant("Task"))?;
             match store.task_definition(task) {
-                Ok((task, _)) => project(Some(&task.project_id)),
+                Ok((task, _)) => project(Some(&task.project_id)).map_err(refused_as("Task")),
                 Err(error) if error.code == ErrorCode::NotFound => {
                     Err(outside_remote_grant("Task"))
                 }
@@ -339,7 +340,7 @@ impl Router {
         let agent = |agent: Option<&str>| {
             let agent = agent.ok_or_else(|| outside_remote_grant("Agent"))?;
             match store.get_agent(agent) {
-                Ok(Some(agent)) => project(Some(&agent.project)),
+                Ok(Some(agent)) => project(Some(&agent.project)).map_err(refused_as("Agent")),
                 Ok(None) => Err(outside_remote_grant("Agent")),
                 Err(error) if error.code == ErrorCode::Invalid => {
                     Err(outside_remote_grant("Agent"))
@@ -347,11 +348,10 @@ impl Router {
                 Err(error) => Err(error),
             }
         };
-        let definition = || {
-            let definition = &params["definition"];
-            project(definition["project_id"].as_str())?;
-            for dependency in definition["depends"].as_array().into_iter().flatten() {
-                task(dependency.as_str())?;
+        let definition = |definition: &eliot_core::api::TaskDefinition| {
+            project(Some(&definition.project_id))?;
+            for dependency in &definition.depends {
+                task(Some(dependency))?;
             }
             Ok(())
         };
@@ -372,10 +372,19 @@ impl Router {
                 }
                 Ok(())
             }
-            "task.create" => definition(),
+            // A malformed definition gets its field error, not a scope refusal.
+            "task.create" => {
+                let request: eliot_core::api::TaskCreateRequest =
+                    eliot_core::api::discovery::decode_params(params.clone())?;
+                request.validate()?;
+                definition(&request.definition)
+            }
             "task.edit" => {
-                task(text("task_id"))?;
-                definition()
+                let request: eliot_core::api::TaskEditRequest =
+                    eliot_core::api::discovery::decode_params(params.clone())?;
+                request.validate()?;
+                task(Some(&request.task_id))?;
+                definition(&request.definition)
             }
             "task.get"
             | "task.gate.get"
@@ -417,6 +426,17 @@ fn outside_remote_grant(what: &str) -> Error {
         ErrorCode::NotAllowed,
         format!("{what} is outside the remote project Grant"),
     )
+}
+
+/// Replace a Project refusal with the refusal for the referenced item.
+fn refused_as(what: &'static str) -> impl Fn(Error) -> Error {
+    move |error| {
+        if error.code == ErrorCode::NotAllowed {
+            outside_remote_grant(what)
+        } else {
+            error
+        }
+    }
 }
 
 /// Run one synchronous Store mutation as the caller. A remote manager's runs

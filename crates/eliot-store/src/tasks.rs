@@ -811,10 +811,7 @@ impl RemoteFence {
                 .optional()
                 .map_err(sql_error!())?;
             let Some((sender, recipient)) = source else {
-                return Err(Error::new(
-                    ErrorCode::NotAllowed,
-                    "reply is outside the remote project Grant",
-                ));
+                return Err(remote_scope_refusal());
             };
             participants.push(super::format_agent_id(recipient));
             if sender != "owner" && sender != core::api::SWARM_MAIL_SENDER {
