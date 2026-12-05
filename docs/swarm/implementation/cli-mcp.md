@@ -249,6 +249,8 @@ Fluent opens individual Task decisions in the same Task detail from the Project 
 
 `owner.decide.bulk` accepts an ordered batch of up to 100 explicit `decisions` with a distinct retained ID for each exact item reference, choice and input. The encoded decisions share the 16 KiB bound used by recommended item refs. Fluent reports each acceptance, refusal or missing proof, then refreshes the committed views. Reconnect readback uses the original batch and decision IDs with `readback: true` and only reads retained receipts. An absent receipt leaves the outcome unknown.
 
+For an interrupted ordinary Agent Project check, `owner.decide` with `mark_reviewed` dismisses the exact reviewed Inbox revision using the existing snooze receipt. The recorded check stays unknown. The decision authorizes neither a replay of the original check nor a later check of the same fingerprint in that Agent generation.
+
 Owner cancel/stop/resume/unblock используют резерв admission из [store.md](store.md). While the control journal is pending, a committed Owner cancel or pause can dispatch the scoped Stop of its exact known local Runtime. The RPC reports an unknown admission outcome until the journal records it, and resume and new work wait for durability. Доступ к локальному проекту не требует remote Grant, Cloudflare или GitHub App.
 
 ## Приёмка

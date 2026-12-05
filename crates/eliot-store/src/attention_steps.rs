@@ -22,6 +22,54 @@ pub(super) fn insert_attention_step(
 }
 
 impl Store {
+    /// Exact command-bound notify evidence; incident text alone is not a
+    /// delivery receipt because recovery and incident notices share an id.
+    pub fn owner_notify_committed(&self, command_id: &str) -> Result<bool> {
+        self.connection
+            .query_row(
+                "SELECT EXISTS(
+                    SELECT 1 FROM events
+                    WHERE kind = 'x.user.notify'
+                      AND json_extract(cause, '$.command_id') = ?1
+                )",
+                [command_id],
+                |row| row.get(0),
+            )
+            .map_err(sql_error!())
+    }
+
+    /// Read the retained timed step identity and its original incident key.
+    /// The LEFT JOIN deliberately keeps the durable claim visible after its
+    /// diagnostic event has aged out of event retention.
+    pub fn attention_step_binding_for_turn(
+        &self,
+        agent: &str,
+        generation: i64,
+        turn: &str,
+        step: &str,
+        reason: Option<&str>,
+    ) -> Result<Option<(Option<String>, Option<String>)>> {
+        self.connection
+            .query_row(
+                "SELECT s.command_id, json_extract(e.data, '$.incident_id')
+                 FROM turn_attention_steps s
+                 LEFT JOIN events e ON e.seq = s.event_seq
+                   AND e.kind = 'x.user.agent.attention_step'
+                 WHERE s.agent = ?1 AND s.generation = ?2 AND s.turn_id = ?3
+                   AND s.step = ?4 AND (s.incident_kind = ?5 OR s.step = 'question')",
+                params![
+                    parse_agent_id(agent)?,
+                    generation,
+                    turn,
+                    step,
+                    reason.unwrap_or_default()
+                ],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(sql_error!())
+    }
+
     pub fn claim_timed_attention_step(
         &mut self,
         agent: &str,
