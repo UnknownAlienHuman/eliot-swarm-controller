@@ -769,18 +769,37 @@ impl Router {
             })?;
             let agent = {
                 let store = self.inner.store.lock().await;
-                if store.get_agent_owner_rules_delivery(agent_id)?.is_some() {
-                    return Ok(());
-                }
                 store
                     .get_agent(agent_id)?
                     .ok_or_else(|| Error::new(ErrorCode::NotFound, "resume Agent was not found"))?
             };
-            if let Some(view) = self.read_owner_rules_receipt(&agent.harness)? {
-                let mut store = self.inner.store.lock().await;
-                if !store.record_resume_owner_rules_snapshot(agent_id, agent.generation, &view)?
-                    && store.get_agent_owner_rules_delivery(agent_id)?.is_none()
-                {
+            // A resume starts a new generation: freeze the CURRENT settings
+            // snapshot instead of reusing the retained digest, so a rules
+            // edit between stop and resume never strands the agent. An
+            // unchanged digest keeps its receipt (and delivery state) as is;
+            // an explicit opt-out clears the slot for the new generation.
+            let current = self.read_owner_rules_receipt(&agent.harness)?;
+            let retained = {
+                let store = self.inner.store.lock().await;
+                store.get_agent_owner_rules_delivery(agent_id)?
+            };
+            let unchanged = match (&retained, &current) {
+                (None, None) => true,
+                (Some(view), Some(want)) => view.digest == want.digest,
+                _ => false,
+            };
+            if unchanged {
+                return Ok::<_, Error>(());
+            }
+            let mut store = self.inner.store.lock().await;
+            if !store.record_resume_owner_rules(agent_id, agent.generation, current.as_ref())? {
+                let retained = store.get_agent_owner_rules_delivery(agent_id)?;
+                let matches = match (&retained, &current) {
+                    (None, None) => true,
+                    (Some(view), Some(want)) => view.digest == want.digest,
+                    _ => false,
+                };
+                if !matches {
                     return Err(Error::new(
                         ErrorCode::OwnerRulesUnavailable,
                         "resume could not retain owner rules delivery",
