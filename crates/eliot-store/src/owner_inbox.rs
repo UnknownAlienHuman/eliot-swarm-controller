@@ -3326,6 +3326,9 @@ fn project_task_owner_wait(
     {
         append_task_gate_choices(&mut choices, &gate);
     }
+    if wait.reason == "gate:replace_executor" {
+        inspect_args["section"] = json!("detail");
+    }
     choices.push(action("inspect", "task.get", inspect_args));
     let mut detail = row.detail;
     let mut executor_gate_id = None;
@@ -3361,6 +3364,9 @@ fn project_task_owner_wait(
         ));
         choices.push(action("reject_executor", "task.gate.decide", json!({"task_id":row.task_id,"expected_rev":gate.rev,"gate_id":gate.id,"reject":"Declined executor admission."})));
         executor_gate_id = Some(gate.id);
+    }
+    if executor_gate_id.is_none() && wait.reason == "gate:replace_executor" {
+        crate::Store::project_task_replacement_wait_on(db, &row.task_id, &mut wait)?;
     }
     if let Some(id) = &delivery
         && row.status == TaskStatus::Held

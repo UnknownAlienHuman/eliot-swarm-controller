@@ -13,6 +13,65 @@ use eliot_core::api::{
 };
 
 impl Store {
+    pub(crate) fn project_task_replacement_wait_on(
+        conn: &Connection,
+        task: &str,
+        wait: &mut core::api::OwnerWait,
+    ) -> Result<()> {
+        let summary = task_summary(conn, task)?;
+        wait.owner_action = None;
+        let inspect = format!("Read swarm task get --task-id {task} --section detail for custody.");
+        let Some(proposal) = replacement_context_on(conn, task)? else {
+            wait.next_step = format!(
+                "Swarm is waiting for a current replacement proposal and a drained analyst Attempt. {inspect}"
+            );
+            return Ok(());
+        };
+        let attempt = &proposal.prior_attempt_id;
+        if prior_executor_on(conn, task, attempt)?.is_none() {
+            let blocker = match prior_executor_row_on(conn, task, attempt)? {
+                Some(row) => match row.pending_operation {
+                    Some(operation) => format!(
+                        "Executor Attempt {attempt} has {operation}. Swarm will reconcile that operation."
+                    ),
+                    None => format!(
+                        "Executor Attempt {attempt} is {} and lacks settled stop proof or confirmed absence. Swarm will recheck its custody.",
+                        row.status
+                    ),
+                },
+                None => format!(
+                    "Executor Attempt {attempt} has no retained custody record for replacement."
+                ),
+            };
+            wait.next_step = format!("{blocker} {inspect}");
+            return Ok(());
+        }
+        let routes = selected_routes_for_task_on(conn, task, &summary.project_id)?;
+        let Some((_, route)) = routes.first() else {
+            wait.next_step = "Swarm is waiting for an eligible replacement route.".to_owned();
+            wait.owner_action = Some("Use swarm routes edit to configure an eligible executor route, then qualify it with swarm routes qualify.".to_owned());
+            return Ok(());
+        };
+        if task_route_on_hold(conn, route)? {
+            wait.next_step = format!(
+                "Replacement route {} has a provider hold. Swarm will recheck it when the hold clears.",
+                route.id
+            );
+        } else if !replacement_route_qualified_on(conn, route)? {
+            wait.next_step = format!(
+                "Replacement route {} needs a current Task qualification.",
+                route.id
+            );
+            wait.owner_action = Some(format!("Run swarm routes qualify {}.", route.id));
+        } else {
+            wait.next_step = format!(
+                "Swarm will reconcile the replacement on route {}. Read swarm task gate --task-id {task} once the gate opens.",
+                route.id
+            );
+        }
+        Ok(())
+    }
+
     pub fn task_gate(&self, request: &TaskGateGetRequest) -> Result<TaskGateGetResponse> {
         self.ensure_committed_reads()?;
         let task = &request.task_id;
@@ -209,7 +268,7 @@ struct PriorExecutorRow {
     native_work: String,
     workspace: String,
     stop: Option<String>,
-    unresolved: bool,
+    pending_operation: Option<String>,
     workspace_identity: Option<String>,
 }
 
@@ -614,6 +673,16 @@ fn task_route_on_hold(conn: &Connection, route: &RouteDefinition) -> Result<bool
     Ok(provider_holds::task_route_hold_on(conn, &binding, None)?.is_some())
 }
 
+fn replacement_route_qualified_on(conn: &Connection, route: &RouteDefinition) -> Result<bool> {
+    let Some(qualification) = definitions::latest_qualification(conn, &route.id)? else {
+        return Ok(false);
+    };
+    Ok(
+        definitions::check_task_route_qualification(conn, &qualification.binding)?
+            == RouteQualificationStatus::Qualified,
+    )
+}
+
 fn replacement_context_on(conn: &Connection, task: &str) -> Result<Option<ReplacementProposal>> {
     if let Some(gate) = read_executor_gate_on(conn, task)?
         && let Some(replacement) = gate.replacement
@@ -680,35 +749,45 @@ fn proposed_replacement_on(conn: &Connection, task: &str) -> Result<Option<Repla
     }
 }
 
-fn prior_executor_on(
+fn prior_executor_row_on(
     conn: &Connection,
     task: &str,
     attempt: &str,
-) -> Result<Option<PriorExecutor>> {
-    let row = db!(conn.query_row(
+) -> Result<Option<PriorExecutorRow>> {
+    Ok(db!(conn.query_row(
         "SELECT a.route_binding_json,a.status,a.native_work,c.workspace_state,c.stop_proof_json,
-                EXISTS(SELECT 1 FROM task_runtime_intents i WHERE i.attempt_id=a.attempt_id
-                  AND (i.state IN ('sending','unknown') OR (i.kind='stop' AND i.state='planned'))),
+                (SELECT i.kind || ' operation ' || i.op_id || ' in state ' || i.state
+                 FROM task_runtime_intents i WHERE i.attempt_id=a.attempt_id
+                   AND (i.state IN ('sending','unknown') OR (i.kind='stop' AND i.state='planned'))
+                 ORDER BY i.updated_at DESC,i.op_id LIMIT 1),
                 c.workspace_json
          FROM task_attempts a JOIN task_attempt_custody c USING(task_id,gen,attempt_id)
          WHERE a.task_id=?1 AND a.attempt_id=?2 AND a.role='executor'",
         params![task,attempt], |r| Ok(PriorExecutorRow {
             route:r.get(0)?,status:r.get(1)?,native_work:r.get(2)?,workspace:r.get(3)?,
-            stop:r.get(4)?,unresolved:r.get(5)?,workspace_identity:r.get(6)?,
+            stop:r.get(4)?,pending_operation:r.get(5)?,workspace_identity:r.get(6)?,
         }),
-    ).optional());
+    ).optional()))
+}
+
+fn prior_executor_on(
+    conn: &Connection,
+    task: &str,
+    attempt: &str,
+) -> Result<Option<PriorExecutor>> {
     let Some(PriorExecutorRow {
         route,
         status,
         native_work,
         workspace,
         stop,
-        unresolved,
+        pending_operation,
         workspace_identity,
-    }) = row
+    }) = prior_executor_row_on(conn, task, attempt)?
     else {
         return Ok(None);
     };
+    let unresolved = pending_operation.is_some();
     let settled = !unresolved
         && (matches!(status.as_str(), "stopped" | "parked") && stop.is_some()
             || status == "lost" && native_work == "confirmed_absent");
