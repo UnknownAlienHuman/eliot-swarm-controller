@@ -1902,7 +1902,7 @@ impl Store {
             .collect::<rusqlite::Result<Vec<_>>>()
             .map_err(sql_error!())?;
         let mut routes_by_scope = BTreeMap::new();
-        if rows.iter().any(|(_, _, task_only)| *task_only) {
+        if rows.iter().any(|(scope, _, _)| scope.starts_with("route:")) {
             let accepted = self.routes_definition()?;
             for route in accepted
                 .definition
@@ -1926,9 +1926,12 @@ impl Store {
         Ok(rows
             .into_iter()
             .map(|(scope, profile, task_only)| {
-                let route = task_only
-                    .then(|| routes_by_scope.get(&scope).cloned())
-                    .flatten();
+                let route = routes_by_scope
+                    .get(&scope)
+                    .filter(|binding| {
+                        task_only || profile.as_deref() == Some(binding.process_profile_id.as_str())
+                    })
+                    .cloned();
                 let profile = if task_only {
                     route
                         .as_ref()
