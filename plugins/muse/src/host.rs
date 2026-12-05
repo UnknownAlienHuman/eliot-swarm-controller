@@ -4121,7 +4121,7 @@ fn prove_cancelled_background_wake_tail<'a>(
         .filter(|status| matches!(*status, "completed" | "failed" | "cancelled"))
 }
 
-async fn read_owned_turn(
+pub(crate) async fn read_owned_turn(
     client: &NativeClient,
     session_id: &str,
     turn_id: &str,
