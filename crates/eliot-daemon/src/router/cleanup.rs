@@ -19,6 +19,7 @@ mod jobs;
 mod ownership;
 mod projects;
 mod reconciliation;
+mod worktree_cache;
 
 const CLEANUP_BACKFILL_BATCH: usize = 8;
 const CLEANUP_BACKFILL_LIMIT: usize = 1_024;
@@ -171,6 +172,8 @@ pub(super) struct AutomaticCleanupState {
     runtime_retention_after: Option<String>,
     terminal_scratch_after: Option<String>,
     terminal_scratch_done: HashSet<(String, i64)>,
+    cache_pass: worktree_cache::CachePass,
+    cache_plans: HashMap<String, worktree_cache::ParkedCachePass>,
     #[cfg(windows)]
     terminal_scratch_refusals: HashMap<(String, i64), TerminalScratchRefusal>,
 }
@@ -1691,6 +1694,7 @@ impl Router {
                 backfill_after: None,
                 owned_backfill_after: None,
                 owned_root_scan: None,
+                worktree_cache_scan: None,
                 inventory_rank: None,
                 inventory_seq_after: None,
                 request_binding: None,
@@ -1699,6 +1703,7 @@ impl Router {
             plan_id: ulid::Ulid::generate().to_string(),
             created_at: now_ms(),
             items: Vec::new(),
+            worktree_caches: Vec::new(),
             inventory_issues: Vec::new(),
             truncated: false,
             continuation: None,
@@ -1713,6 +1718,31 @@ impl Router {
                 ErrorCode::Invalid,
                 "cleanup continuation is stale",
             ));
+        }
+        if !auto_cleanup
+            && !bulk
+            && matches!(principal, Principal::Owner)
+            && matches!(request.scope, CleanupScope::All | CleanupScope::Project)
+            && request.older_than.is_none()
+            && page.snapshot_seq.is_none()
+            && page.worktree_cache_scan.as_deref() != Some("done")
+        {
+            let (caches, next) = self
+                .cache_plan_page(
+                    page.worktree_cache_scan.as_deref(),
+                    &binding,
+                    request.project.as_deref(),
+                )
+                .await?;
+            if let Some(next) = next {
+                page.worktree_cache_scan = Some(next);
+                page.request_binding = Some(binding);
+                plan.worktree_caches = caches;
+                plan.truncated = true;
+                plan.continuation = Some(page.encode()?);
+                return Ok(plan);
+            }
+            page.worktree_cache_scan = Some("done".to_owned());
         }
         if page.snapshot_seq.is_none()
             && (page.owned_backfill_after != Some(0) || page.owned_root_scan.is_some())
@@ -2098,6 +2128,7 @@ impl Router {
                     backfill_after: None,
                     owned_backfill_after: None,
                     owned_root_scan: None,
+                    worktree_cache_scan: page.worktree_cache_scan,
                     inventory_rank: keep_scan_cursor.then_some(next_rank),
                     inventory_seq_after: if keep_scan_cursor { next_seq } else { None },
                     request_binding: Some(binding),
@@ -2162,7 +2193,7 @@ impl Router {
                         &mut candidate,
                         false,
                         !matches!(principal, Principal::Owner),
-                        false,
+                        true,
                         false,
                         deadline,
                     )
@@ -2196,7 +2227,7 @@ impl Router {
                         "terminal_owned_artifact"
                     }
                     .to_owned();
-                    candidate.bytes = absent.then_some(bytes);
+                    candidate.bytes = Some(bytes);
                 }
             }
             Ok(())
@@ -2218,7 +2249,7 @@ impl Router {
         bulk: bool,
     ) -> Result<bool> {
         let store = self.inner.store.lock().await;
-        let eligible = (|| {
+        let eligible: Result<bool> = (|| {
             if candidate.artifact.kind == ArtifactKind::NativeSession
                 && (!store
                     .get_agent(&candidate.artifact.agent)?
@@ -2228,7 +2259,11 @@ impl Router {
                 candidate.reason = "no_native_archive".to_owned();
                 return Ok(false);
             }
-            store.cleanup_agent_quiescent(&candidate.artifact)
+            let quiescent = store.cleanup_agent_quiescent(&candidate.artifact)?;
+            if !quiescent && store.cleanup_has_retained_unknown_turn(&candidate.artifact)? {
+                candidate.reason = "retained_unknown_turn".to_owned();
+            }
+            Ok(quiescent)
         })();
         match eligible {
             Err(error) if bulk && !store.is_write_faulted() => {
@@ -2359,6 +2394,9 @@ impl Router {
                     "clean_worktree"
                 }
                 .to_owned();
+                if measure {
+                    candidate.bytes = self.cleanup_worktree_bytes(&candidate.artifact).await;
+                }
             }
             Err(error) => {
                 candidate.reason = if !measure
@@ -2641,6 +2679,14 @@ impl Router {
                 Some(&error),
             );
         }
+        if let Err(error) = self.sweep_worktree_caches().await {
+            crate::logging::record(
+                &self.secret_policy_snapshot(),
+                "daemon.worktree_cache_sweep_failed",
+                &[],
+                Some(&error),
+            );
+        }
     }
 
     async fn sweep_runtime_retention(&self) -> Result<()> {
@@ -2733,6 +2779,7 @@ impl Router {
             created_at: now_ms(),
             items: Vec::new(),
             truncated: inventory_issue.is_some(),
+            worktree_caches: Vec::new(),
             inventory_issues: inventory_issue.into_iter().collect(),
             continuation: None,
         };
@@ -4885,6 +4932,7 @@ impl Router {
             plan_id: ulid::Ulid::generate().to_string(),
             created_at: now_ms(),
             items: Vec::new(),
+            worktree_caches: Vec::new(),
             inventory_issues: Vec::new(),
             truncated: false,
             continuation: None,

@@ -4369,10 +4369,112 @@ pub(super) mod runtime {
 mod workspaces {
     //! Workspace custody attached to a Task Attempt's committed start.
 
-    use super::runtime::load_task_runtime_intent_on;
+    use super::runtime::{load_task_runtime_intent_on, scope_matches_attempt};
     use super::*;
 
     impl Store {
+        /// Page retained Task workspaces in stable Task/generation/Attempt order.
+        /// The cursor is a custody identity so callers can resume across Tasks.
+        pub fn task_cache_workspace_page(
+            &self,
+            after: Option<(&str, i64, &str)>,
+            project: Option<&str>,
+            limit: usize,
+        ) -> Result<Vec<TaskWorkspaceCustodyRow>> {
+            self.ensure_committed_reads()?;
+            task_workspace_custody_page_on(&self.connection, after, project, limit)
+        }
+
+        /// Revalidate current Store custody before a cache reclamation may act.
+        /// Git cleanliness, branch state and archived/gate state are deliberately
+        /// irrelevant: only exact stopped-process and workspace ownership matter.
+        pub fn task_cache_workspace_quiescent(
+            &self,
+            row: &TaskWorkspaceCustodyRow,
+        ) -> Result<bool> {
+            self.ensure_committed_reads()?;
+            let scope = &row.scope;
+            if scope.validate().is_err()
+                || row.custody.scope != *scope
+                || row.custody.project_id != row.project_id
+                || !scope_matches_attempt(scope, &row.custody.attempt)
+                || !matches!(
+                    row.attempt_status,
+                    AttemptStatus::Stopped | AttemptStatus::Parked
+                )
+            {
+                return Ok(false);
+            }
+
+            // Ready custody is committed after the workspace mutator has drained.
+            // Its retained process identity is part of creation readback.
+            let (custody, _, cleanup_quiescent) =
+                task_cleanup_workspace_on(&self.connection, scope)?;
+            if !cleanup_quiescent
+                || custody != row.custody
+                || !(matches!(
+                    (&custody.stop_proof, &row.process_identity),
+                    (Some(TaskStopProof::ProcessExited { identity, .. }), Some(recorded)) if identity == recorded
+                ) || matches!(
+                    (&custody.stop_proof, &row.process_identity),
+                    (Some(TaskStopProof::ConfirmedAbsent { .. }), None)
+                ))
+            {
+                return Ok(false);
+            }
+
+            let (project_id, ended): (String, bool) = db!(self.connection.query_row(
+                "SELECT project_id, status IN ('done','cancelled') OR EXISTS (
+                   SELECT 1 FROM task_attempts a WHERE a.task_id=tasks.id AND a.gen>?2)
+                 FROM tasks WHERE id=?1",
+                params![scope.task, scope.r#gen],
+                |record| Ok((record.get(0)?, record.get(1)?)),
+            ));
+            if project_id != row.project_id
+                || (!ended && row.attempt_status != AttemptStatus::Stopped)
+            {
+                return Ok(false);
+            }
+
+            let unresolved: bool = db!(self.connection.query_row(
+                "SELECT EXISTS(SELECT 1 FROM task_runtime_intents
+                 WHERE task_id=?1 AND gen=?2 AND attempt_id=?3
+                   AND kind IN ('start','resume','stop','readback','revision_changed')
+                   AND state IN ('planned','sending','unknown'))",
+                params![scope.task, scope.r#gen, scope.attempt_id],
+                |record| record.get(0),
+            ));
+            if unresolved {
+                return Ok(false);
+            }
+
+            let Some(preparation) = custody.preparation.as_ref() else {
+                return Ok(false);
+            };
+            let path = &preparation.worktree_path;
+            if workspace::assignment_overlaps_workspace(&self.connection, path)?
+                || workspace::workspace_has_borrowers(&self.connection, None, path)?
+            {
+                return Ok(false);
+            }
+            let mut statement = db!(self.connection.prepare(
+                "SELECT json_extract(workspace_json,'$.worktree_path') FROM task_attempt_custody
+                 WHERE workspace_json IS NOT NULL AND workspace_state<>'removed'
+                   AND (task_id,gen,attempt_id)<>(?1,?2,?3)"
+            ));
+            let paths = db!(statement.query_map(
+                params![scope.task, scope.r#gen, scope.attempt_id],
+                |record| record.get::<_, String>(0),
+            ));
+            let key = core::workspace_path_key(path);
+            for other in paths {
+                if core::workspace_path_key(&other.map_err(sql_error!())?) == key {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        }
+
         pub fn task_workspace_predecessor(
             &self,
             scope: &CommandScope,
@@ -4578,10 +4680,11 @@ mod workspaces {
         }
         let (archive, unresolved): (Option<String>, bool) = db!(conn.query_row(
             "SELECT c.workspace_archive_oid, EXISTS (
-                 SELECT 1 FROM task_runtime_intents i WHERE i.attempt_id=c.attempt_id
+                 SELECT 1 FROM task_runtime_intents i WHERE i.task_id=c.task_id
+                   AND i.gen=c.gen AND i.attempt_id=c.attempt_id
                    AND i.state IN ('sending','unknown') AND i.kind IN ('start','resume','stop','readback','revision_changed'))
-             FROM task_attempt_custody c WHERE c.attempt_id=?1",
-            [&scope.attempt_id], |row| Ok((row.get(0)?,row.get(1)?)),
+             FROM task_attempt_custody c WHERE c.task_id=?1 AND c.gen=?2 AND c.attempt_id=?3",
+            params![scope.task, scope.r#gen, scope.attempt_id], |row| Ok((row.get(0)?,row.get(1)?)),
         ));
         let quiescent = custody.ready
             && custody.state == "ready"
@@ -4614,6 +4717,7 @@ mod workspaces {
     pub(crate) fn task_workspace_custody_page_on(
         conn: &Connection,
         after: Option<(&str, i64, &str)>,
+        project: Option<&str>,
         limit: usize,
     ) -> Result<Vec<TaskWorkspaceCustodyRow>> {
         let (task, generation, attempt) = after.unwrap_or(("", 0, ""));
@@ -4621,10 +4725,13 @@ mod workspaces {
         "SELECT (SELECT i.scope_json FROM task_runtime_intents i
                  WHERE i.task_id=c.task_id AND i.gen=c.gen AND i.attempt_id=c.attempt_id AND i.kind='start'
                  ORDER BY i.created_at,i.op_id LIMIT 1)
-         FROM task_attempt_custody c
+         FROM task_attempt_custody c JOIN tasks t ON t.id=c.task_id
          WHERE c.workspace_json IS NOT NULL AND (c.task_id,c.gen,c.attempt_id)>(?1,?2,?3)
-         ORDER BY c.task_id,c.gen,c.attempt_id LIMIT ?4",
-    ).map_err(sql_error!())?.query_map(params![task, generation, attempt, workspace_page_size(limit)?], |row| row.get::<_, Option<String>>(0))
+           AND (?4 IS NULL OR t.project_id=?4)
+           AND EXISTS (SELECT 1 FROM task_runtime_intents i
+                 WHERE i.task_id=c.task_id AND i.gen=c.gen AND i.attempt_id=c.attempt_id AND i.kind='start')
+         ORDER BY c.task_id,c.gen,c.attempt_id LIMIT ?5",
+    ).map_err(sql_error!())?.query_map(params![task, generation, attempt, project, workspace_page_size(limit)?], |row| row.get::<_, Option<String>>(0))
         .map_err(sql_error!())?.collect::<rusqlite::Result<Vec<_>>>().map_err(sql_error!())?;
         scopes
             .into_iter()

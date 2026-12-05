@@ -293,6 +293,9 @@ pub struct PlanContinuation {
     /// Daemon-local cursor for an incomplete scan of the next owned root.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owned_root_scan: Option<String>,
+    /// Daemon-local cursor for the rebuildable worktree cache inventory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_cache_scan: Option<String>,
     /// Rank and ledger sequence reached by the bounded Store inventory scan.
     /// This advances through empty/filtered pages without changing the
     /// displayed-artifact cursor above.
@@ -382,6 +385,9 @@ impl PlanContinuation {
                 .is_some_and(|id| crate::parse_agent_id(id).is_err())
             || self.snapshot_seq.is_some_and(|seq| seq < 0)
             || self.owned_backfill_after.is_some_and(|seq| seq < 0)
+            || self.worktree_cache_scan.as_deref().is_some_and(|id| {
+                id != "done" && (cleanup_id(id).is_err() || self.request_binding.is_none())
+            })
             || self.owned_root_scan.as_deref().is_some_and(|id| {
                 cleanup_id(id).is_err()
                     || self.owned_backfill_after.is_none()
@@ -457,11 +463,22 @@ pub struct CleanupInventoryIssue {
     pub detail: String,
 }
 
+/// An automatically reclaimed cache, independent of whole-worktree removal.
+#[derive(schemars::JsonSchema, Clone, Debug, Serialize, Deserialize)]
+pub struct CleanupWorktreeCache {
+    pub owner: crate::ExecutionScope,
+    pub worktree: String,
+    pub path: String,
+    pub bytes: Option<u64>,
+}
+
 #[derive(schemars::JsonSchema, Clone, Debug, Serialize, Deserialize)]
 pub struct CleanupPlan {
     pub plan_id: String,
     pub created_at: i64,
     pub items: Vec<CleanupCandidate>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub worktree_caches: Vec<CleanupWorktreeCache>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub inventory_issues: Vec<CleanupInventoryIssue>,
     pub truncated: bool,
