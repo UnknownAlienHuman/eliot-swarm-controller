@@ -9044,15 +9044,69 @@ impl Store {
         Ok(Change { value, events })
     }
 
+    /// Retained adoption claim for a gate-waiting Task, if any.
+    fn pending_adoption_claim_on(
+        tx: &Transaction<'_>,
+        task: &str,
+    ) -> Result<Option<TaskClaimInput>> {
+        let raw: Option<String> = tx
+            .query_row(
+                "SELECT claim_input_json FROM task_adoption_pending WHERE task_id=?1",
+                [task],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(sql_error!())?;
+        raw.map(|raw| {
+            serde_json::from_str(&raw).map_err(|_| {
+                Error::new(
+                    ErrorCode::SourceIntegrity,
+                    "Stored Task adoption claim input is invalid",
+                )
+            })
+        })
+        .transpose()
+    }
+
+    /// True when a retained adoption claim names a different route scope
+    /// than the given binding. Missing bindings never match: binding a
+    /// session adopted for one route to another harness is refused.
+    fn adoption_route_mismatch(
+        claim: &TaskClaimInput,
+        binding: &AcceptedRouteBinding,
+    ) -> Result<bool> {
+        let Some(retained) = claim.route_binding.as_ref() else {
+            return Ok(true);
+        };
+        Ok(retained.scope()? != binding.scope()?)
+    }
+
     /// Bind a gate-waiting adoption when its approval-time claim admits an
     /// Attempt: move the pending row into the admitted receipts with the
     /// real Attempt and start ids. No pending row means no adoption waits.
+    /// A claim on a different route than the retained adoption is refused
+    /// instead of binding the session to the wrong harness.
     fn admit_pending_task_adoption_tx(
         tx: &Transaction<'_>,
         input: &TaskClaimInput,
         r#gen: i64,
         now: i64,
     ) -> Result<()> {
+        let mismatch = match (
+            Self::pending_adoption_claim_on(tx, &input.task_id)?,
+            input.route_binding.as_ref(),
+        ) {
+            (Some(retained), Some(binding)) => Self::adoption_route_mismatch(&retained, binding)?,
+            (Some(_), None) => true,
+            (None, _) => false,
+        };
+        if mismatch {
+            return Err(Error::new(
+                ErrorCode::Conflict,
+                "Pending Task adoption no longer matches the claiming route; \
+                 restore the adoption route or cancel the Task",
+            ));
+        }
         let moved = tx
             .execute(
                 "INSERT INTO task_adoption_receipts(
