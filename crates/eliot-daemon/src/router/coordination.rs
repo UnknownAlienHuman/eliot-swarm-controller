@@ -234,7 +234,14 @@ impl Router {
             _ => request.agent.clone(),
         };
         let mut poll = self.long_poll(request.wait_ms);
+        let mut woke = false;
         let response = loop {
+            // A remote Grant may change while the call waits.
+            if woke {
+                let scope = serde_json::json!({ "agent": mailbox });
+                self.reauthorize_remote(principal, "mail.inbox", &scope)
+                    .await?;
+            }
             let page = self
                 .inner
                 .store
@@ -252,6 +259,7 @@ impl Router {
             {
                 break page;
             }
+            woke = true;
         };
         request.validate_response(&response)?;
         RpcReply::encode(response)

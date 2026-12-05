@@ -305,6 +305,35 @@ impl Router {
         authenticated.map(|(principal, payload)| (principal, payload, owner_peer))
     }
 
+    /// Recheck a remote caller against its current Grant, as at admission,
+    /// before a long read returns data that arrived while it waited.
+    pub(super) async fn reauthorize_remote(
+        &self,
+        principal: &Principal,
+        method: &str,
+        params: &Value,
+    ) -> Result<()> {
+        let Principal::RemoteAccess(_, remote) = principal else {
+            return Ok(());
+        };
+        let now = crate::common::now_ms();
+        if remote.expires_at.saturating_mul(1_000) <= now.max(0) as u64 {
+            return Err(Error::new(
+                ErrorCode::NotAllowed,
+                "remote Access identity is expired",
+            ));
+        }
+        let grant =
+            crate::config::active_cloud_access_grant(&self.inner.data_root, &remote.identity)?;
+        if !grant.allows(method, now) {
+            return Err(Error::new(
+                ErrorCode::NotAllowed,
+                "method is outside the remote manager grant",
+            ));
+        }
+        self.authorize_remote_scope(&grant, method, params).await
+    }
+
     /// Check the Project scope of a remote manager call before its handler.
     /// Each remote method names where its Project comes from; a method
     /// without a rule is refused. Store admissions recheck mutations in

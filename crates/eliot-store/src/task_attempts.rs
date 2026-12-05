@@ -7743,11 +7743,34 @@ impl Store {
             if let Some(verified) = &remote_project {
                 verified.require_fresh_tx(tx)?;
             }
+            if super::command_binding(tx, &request.id)?.is_some()
+                || super::write_exists(tx, &request.id)?
+            {
+                return Err(Error::new(
+                    ErrorCode::IdConflict,
+                    "Task operation id is already bound to another mutation",
+                ));
+            }
+            super::ensure_no_digest_id(
+                tx,
+                &request.id,
+                "Task operation id is bound to a completion digest",
+            )?;
             validate_id_age(&request.id, now)?;
             let receipt_principal = remote
                 .as_ref()
                 .map_or_else(|| principal.to_owned(), |fence| fence.receipt_principal());
             let remote = remote.zip(remote_project.map(|verified| verified.primary_project));
+            // Like other Task operations, reserve the ID for every write path.
+            db!(super::insert_write_tx(
+                tx,
+                &request.id,
+                &receipt_principal,
+                "task.cancel",
+                &digest,
+                "null",
+                now
+            ));
             let control = match remote {
                 Some(_) => None,
                 None => {
@@ -8114,6 +8137,12 @@ impl Store {
             let response = TaskManagerStartResponse {
                 id: request.id.clone(), task_id: candidate.task_id, rev: state.rev, attempt, claim_blocker: blocker,
             };
+            if explicit {
+                // A caller's ID is reserved for every write path.
+                db!(super::insert_write_tx(
+                    tx, &request.id, &receipt_principal, "task.manager.start", &digest, "null", now
+                ));
+            }
             if explicit || response.attempt.is_some() {
                 super::tasks::insert_task_admission_tx(
                     tx, &request.id, &receipt_principal, "task.manager.start", &digest, &response.task_id,
