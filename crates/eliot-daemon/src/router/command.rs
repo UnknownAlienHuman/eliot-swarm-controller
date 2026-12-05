@@ -46,6 +46,17 @@ fn disk_reserve_gated(command: &Command) -> bool {
     )
 }
 
+/// Transient snapshot failures that prove nothing about the command: lock
+/// contention, read-pool I/O, blocking-pool loss, or a faulted writer that
+/// recovery will heal. Authoritative refusals are never transient.
+fn is_transient_dispatch_snapshot_error(error: &Error) -> bool {
+    error.is_persistence_failure()
+        || matches!(
+            error.code,
+            ErrorCode::Busy | ErrorCode::Unavailable | ErrorCode::Internal
+        )
+}
+
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ObserverCommandResult {
@@ -122,7 +133,7 @@ impl Router {
     }
 
     pub(super) async fn process_command_inner(self, id: String, linked_id: Option<String>) {
-        let command = self.read_command_snapshot(&id).await.ok().flatten();
+        let command = self.load_command_for_dispatch(&id).await.ok().flatten();
         if let Some(command) = command.as_ref()
             && command.verb == "switch"
         {
@@ -137,6 +148,13 @@ impl Router {
         let Some(prepared) = self.prepare_command_dispatch(&id).await else {
             return;
         };
+        // A switch missed above by a transient snapshot failure still takes
+        // the switch path: the dispatch verbs would reject it as Unsupported.
+        // Prepare already ran the disk reserve for this command.
+        if prepared.command.verb == "switch" {
+            self.process_switch(&id).await;
+            return;
+        }
         crate::logging::record_debug(
             &self.secret_policy_snapshot(),
             "command.prepared",
@@ -201,7 +219,14 @@ impl Router {
         let git_fetch_registration = self.load_git_fetch_registration(id, &command).await.ok()?;
         let assignment = self.check_assignment_snapshot(id).await;
         if let Err(error) = assignment {
-            self.reject_undispatched_error(id, &error).await;
+            // A persistent snapshot failure proves nothing about the
+            // command, so the worker abandons it like an unreadable load;
+            // only an authoritative refusal settles rejected.
+            if is_transient_dispatch_snapshot_error(&error) {
+                self.abandon_unreadable_command(id, &error).await;
+            } else {
+                self.reject_undispatched_error(id, &error).await;
+            }
             return None;
         }
         if command.verb == "send" && !self.capture_send_owner_rules_delivery(id, &command).await {
@@ -248,8 +273,21 @@ impl Router {
     }
 
     /// Check assignment dispatch against a committed snapshot. The dispatch
-    /// transaction repeats the same check authoritatively.
+    /// transaction repeats the same check authoritatively. Transient
+    /// snapshot failures retry like command loads; only an authoritative
+    /// refusal or a persistent failure reaches the caller.
     async fn check_assignment_snapshot(&self, id: &str) -> Result<()> {
+        for _ in 1..LOAD_COMMAND_READ_ATTEMPTS {
+            match self.check_assignment_snapshot_once(id).await {
+                Ok(()) => return Ok(()),
+                Err(error) if is_transient_dispatch_snapshot_error(&error) => continue,
+                Err(error) => return Err(error),
+            }
+        }
+        self.check_assignment_snapshot_once(id).await
+    }
+
+    async fn check_assignment_snapshot_once(&self, id: &str) -> Result<()> {
         let readers = Arc::clone(&self.inner.projection_readers);
         let id = id.to_owned();
         tokio::task::spawn_blocking(move || {
@@ -273,6 +311,22 @@ impl Router {
             Some(&error),
         );
         self.note_unknown_id(id, "store_command_read_unknown");
+        self.signal_progress();
+    }
+
+    /// A transient dispatch failure on a healthy writer: lock contention
+    /// rolled the transaction back cleanly, so nothing was decided. The
+    /// command stays accepted for redrive; recovery re-drives it once the
+    /// writer is free. Never rejects: a Busy refusal proves no outcome.
+    async fn abandon_transient_dispatch(&self, id: &str, error: &Error) {
+        let error = self.sanitized_failure(error, "router.dispatch.transient");
+        crate::logging::record(
+            &SecretPolicy::new(self.daemon_secrets()),
+            error.code.as_str(),
+            &[("command", id)],
+            Some(&error),
+        );
+        self.note_unknown_id(id, "store_dispatch_busy_unknown");
         self.signal_progress();
     }
 
@@ -1231,11 +1285,16 @@ impl Router {
         }
     }
 
-    /// True when no user-event dispatch group is forming: nothing queued and
-    /// no leader running. Either race just picks the other valid path.
+    /// True when no user-event dispatch group is forming and the writer is
+    /// idle: nothing queued, no leader running, and no writer contention.
+    /// Mirror admission: the writer probe is what lets the first contended
+    /// caller enter the queue; without it the grouped path is unreachable.
+    /// Either race just picks the other valid path.
     fn user_event_dispatch_idle(&self) -> bool {
         let pending = self.inner.dispatch_queue.pending.lock_recover();
-        pending.is_empty() && self.inner.dispatch_queue.flush.try_lock().is_ok()
+        pending.is_empty()
+            && self.inner.dispatch_queue.flush.try_lock().is_ok()
+            && self.inner.store.try_lock().is_ok()
     }
 
     /// Dispatch one user-event command through the ready group. Each item
@@ -1828,12 +1887,16 @@ impl Router {
         // This is only the local Store dispatch result, before any plugin I/O:
         // the dispatch transaction rolled back, so no generation, source, or
         // token changed and no plugin was invoked. A persistence fault is the
-        // only uncertain case; every other dispatch refusal proves no native
-        // effect and settles rejected instead of stranding the command.
+        // only uncertain case; a transient Busy on a healthy writer decided
+        // nothing and stays accepted for redrive; every other dispatch
+        // refusal proves no native effect and settles rejected instead of
+        // stranding the command.
         // A plugin error with the same code still follows post-I/O C1 handling.
         if write_faulted {
             self.note_unknown_if_uncertain(id, "store_dispatch_outcome_unknown")
                 .await;
+        } else if error.code == ErrorCode::Busy {
+            self.abandon_transient_dispatch(id, error).await;
         } else {
             self.reject_undispatched_error(id, error).await;
         }
