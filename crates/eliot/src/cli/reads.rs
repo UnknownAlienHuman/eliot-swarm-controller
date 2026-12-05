@@ -837,8 +837,9 @@ pub(crate) async fn run_doctor(
     Ok(0)
 }
 
-const ANTIGRAVITY_RUNTIME_LIMITS: [&str; 3] = [
+const ANTIGRAVITY_RUNTIME_LIMITS: [&str; 4] = [
     "ACP cannot read back a lost native prompt reply. Native completion remains unproven.",
+    "Interrupting a native scheduled run may leave its outcome unknown if the native Stop hook is missing.",
     "Task steering and Task Stop-hook continuation decisions are unsupported.",
     "ACP has no effective MCP server inventory. Verify Swarm MCP with a tool call.",
 ];
