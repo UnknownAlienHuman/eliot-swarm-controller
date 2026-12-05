@@ -93,16 +93,12 @@ impl Store {
 
     pub fn recoverable_workspace_start(&self, id: &str) -> Result<bool> {
         self.ensure_committed_reads()?;
-        self.connection
-            .query_row(
-                "SELECT NOT EXISTS(SELECT 1 FROM commands child
-             LEFT JOIN commands parent ON parent.id = child.parent_command
-             WHERE child.id = ?1 AND child.link_kind = 'switch' AND child.ordinal = 0
-               AND parent.state IS NOT 'dispatched')",
-                [id],
-                |row| row.get(0),
-            )
-            .map_err(sql_error!())
+        match switch_launch_parent(&self.connection, id) {
+            Ok(Some(parent)) => self.switch_source_exit_proven(&parent),
+            Ok(None) => Ok(true),
+            Err(error) if error.code == ErrorCode::BadState => Ok(false),
+            Err(error) => Err(error),
+        }
     }
 }
 
@@ -122,6 +118,14 @@ pub(crate) fn release_rejected_switch_fence_tx(
     )
     .map_err(sql_error!())?;
     let retained = decode_switch(parent.args.clone())?;
+    if let Some(stop_id) = retained.source_stop_command.as_deref()
+        && let Some(stop) = component(tx, &parent.id, stop_id, 3)?
+        && (!stop.state.is_terminal()
+            || stop.state == CommandState::Applied
+                && require_switch_source_exit(tx, &parent.id, stop_id, &retained.request).is_err())
+    {
+        return Ok(false);
+    }
     let Some(source_key) = retained.source_checkout_key.as_deref() else {
         return Ok(false);
     };

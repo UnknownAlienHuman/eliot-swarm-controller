@@ -196,6 +196,11 @@ pub fn declaration() -> HarnessCapabilities {
         manager_preference: Some(0),
         provider_probe: true,
         provider_response_withholding: true,
+        provider_account_restriction: Some(|restriction| {
+            restriction.kind == eliot_core::ProviderRestrictionKind::Auth
+                && restriction.code.as_deref() == Some("unauthorized")
+                && restriction.http_status.is_none()
+        }),
         turn_completed_reports_effective_model: true,
         provider_response_route_identity: Some(response_route_identity),
         route_client_key_env_selector: Some(is_route_selector_env_name),

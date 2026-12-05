@@ -457,6 +457,22 @@ impl Router {
     /// Prepare the managed workspace for a start verb before dispatch.
     /// Returns false after settling a preparation failure.
     async fn prepare_start_workspace(&self, id: &str, command: &Command) -> bool {
+        if command.verb == "launch" {
+            let allowed = self
+                .inner
+                .store
+                .lock()
+                .await
+                .recoverable_workspace_start(id);
+            match allowed {
+                Ok(true) => {}
+                Ok(false) => return false,
+                Err(error) => {
+                    self.abandon_unreadable_command(id, &error).await;
+                    return false;
+                }
+            }
+        }
         if command.verb == "launch" && command.args.get("chat") == Some(&Value::Bool(true)) {
             let prepared = self.prepare_chat_directory(command).await;
             if let Err(error) = prepared {

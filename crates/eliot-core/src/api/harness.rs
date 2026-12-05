@@ -571,6 +571,8 @@ pub struct HarnessCapabilities {
     /// Clears only retired text-only quota holds without a reset.
     /// Disable before introducing structured quota data.
     pub retired_text_quota_holds: bool,
+    /// Recognizes native restriction evidence that applies to the whole Account.
+    pub provider_account_restriction: Option<fn(&crate::ProviderRestriction) -> bool>,
     /// Preview each configured auth integration in its own native store.
     pub models_preview_auth_integrations: bool,
     /// The native model refusal permits cleanup before any initial turn work.

@@ -24,6 +24,8 @@ pub(super) struct LaunchRouting<'a> {
     pub(super) switch_allows_other_profiles: bool,
     // Applies only while settling a retained growth switch.
     pub(super) growth_switch: bool,
+    // Applies only while settling a listed provider-failover switch.
+    pub(super) provider_failover: bool,
     pub(super) preview: bool,
     pub(super) harness_check_candidate: Option<&'a eliot_core::api::HarnessCandidate>,
     pub(super) audit_source: Option<&'a Agent>,
@@ -1008,10 +1010,14 @@ impl Router {
                 return Ok(Err(RouteSkipReason::Unauthorized));
             }
         }
-        if let Some(authority) = preflight.provider_authority
-            && eliot_core::provider_switch_authority(&snapshot)? != authority
-        {
-            return Ok(Err(RouteSkipReason::Unauthorized));
+        if let Some(authority) = preflight.provider_authority {
+            let matches = match &preflight.provider_source {
+                Some(source) => eliot_core::provider_failover_authority_matches(source, &snapshot)?,
+                None => eliot_core::provider_switch_authority(&snapshot)? == authority,
+            };
+            if !matches {
+                return Ok(Err(RouteSkipReason::Unauthorized));
+            }
         }
         if preflight.withheld_fresh_session {
             if !preflight

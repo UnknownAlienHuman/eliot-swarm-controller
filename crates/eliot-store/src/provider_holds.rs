@@ -310,10 +310,11 @@ pub(super) enum TaskProviderTransition {
     AuxHeld {
         scope: core::CommandScope,
     },
-    /// A per-request cyber-policy refusal of the current executor turn. It
+    /// A per-request cyber-policy refusal of a current Task turn. It
     /// says nothing about the route's availability, so no Hold is written.
     CyberRefused {
         scope: core::CommandScope,
+        auxiliary_route: Option<String>,
     },
     ProbeSucceeded,
 }
@@ -440,6 +441,7 @@ pub(super) fn record_task_launch_hold_tx(
             events: Vec::new(),
         });
     }
+    // A launch refusal carries a class, with no account-wide native evidence.
     let scope = route.scope()?;
     let restriction = ProviderRestriction {
         kind,
@@ -473,6 +475,32 @@ fn settle_task_provider_probe_tx(
         .map_err(sql_error!())?;
         return Ok(Change {
             value: None,
+            events,
+        });
+    }
+    if outcome.provider_policy_refusal() {
+        // A policy check can reject before quota or model service is
+        // evaluated, so the refusal says nothing about the held restriction:
+        // release the exact probe claim without rescheduling and route this
+        // request to its cyber fallback. The remaining Hold stays paused
+        // (no probe scheduled); keep it actionable through its scoped Owner
+        // wait instead of leaving it silent with next_probe_at NULL.
+        tx.execute(
+            "UPDATE provider_holds SET task_probe_op=NULL,probe_outcome_unknown=0
+             WHERE scope=?1 AND task_probe_op=?2",
+            params![hold, binding],
+        )
+        .map_err(sql_error!())?;
+        if let Some(provider_hold) = get(tx, hold)? {
+            sync_hold_wait_tx(tx, &provider_hold, None, now)?;
+        }
+        return Ok(Change {
+            value: outcome
+                .cyber_policy_refusal()
+                .map(|_| TaskProviderTransition::CyberRefused {
+                    scope: outcome.scope.clone(),
+                    auxiliary_route: None,
+                }),
             events,
         });
     }
@@ -657,11 +685,34 @@ pub(super) fn apply_task_turn_outcome_tx(
         // stay unaffected. Auxiliary roles keep their ordinary failed-turn
         // path; only an executor cyber refusal continues on a fallback.
         return Ok(Change {
-            value: (current && outcome.cyber_policy_refusal().is_some()).then(|| {
-                TaskProviderTransition::CyberRefused {
+            value: outcome
+                .cyber_policy_refusal()
+                .map(|_| TaskProviderTransition::CyberRefused {
                     scope: scope.clone(),
-                }
-            }),
+                    auxiliary_route: auxiliary.then_some(route.route_id),
+                }),
+            events: Vec::new(),
+        });
+    }
+    if outcome.outcome == core::TurnOutcome::Failure
+        && (outcome.origin.as_deref() == Some("local")
+            || matches!(
+                outcome
+                    .origin
+                    .as_deref()
+                    .and_then(core::FailureOrigin::parse),
+                Some(
+                    core::FailureOrigin::Swarm
+                        | core::FailureOrigin::Harness
+                        | core::FailureOrigin::HarnessContractMismatch
+                        | core::FailureOrigin::Environment
+                )
+            ))
+    {
+        // Positively local failures are not route evidence: they neither
+        // accrue toward the breaker nor clear unattributed failures.
+        return Ok(Change {
+            value: None,
             events: Vec::new(),
         });
     }
@@ -714,7 +765,14 @@ pub(super) fn apply_task_turn_outcome_tx(
             events: Vec::new(),
         });
     };
-    let event = record_task_hold_tx(tx, &route_scope, &route, kind, restriction, policy, now)?;
+    let hold_scope = if restriction
+        .is_some_and(|restriction| account_restriction_applies(&route.harness, restriction, now))
+    {
+        core::AcceptedRouteBinding::account_scope(&route.account_id)
+    } else {
+        route_scope.clone()
+    };
+    let event = record_task_hold_tx(tx, &hold_scope, &route, kind, restriction, policy, now)?;
     let mut attempts = vec![scope.clone()];
     if kind == ProviderRestrictionKind::Breaker && event.is_some() {
         attempts.extend(failed_task_turns_on_route(
@@ -731,7 +789,7 @@ pub(super) fn apply_task_turn_outcome_tx(
         }
     } else {
         TaskProviderTransition::Held {
-            scope: route_scope,
+            scope: hold_scope,
             attempts,
         }
     };
@@ -854,6 +912,9 @@ fn failed_task_turns_on_route(
                AND c.turn_start_state='applied'
                AND json_extract(a.route_binding_json,'$.route_id')=?1
                AND json_extract(e.data,'$.outcome')='failure'
+               AND (json_extract(e.data,'$.origin') IS NULL
+                 OR json_extract(e.data,'$.origin') NOT IN
+                   ('swarm','harness','harness_contract_mismatch','environment','local','provider_policy'))
              ORDER BY t.id",
         )
         .map_err(sql_error!())?;
@@ -1001,6 +1062,33 @@ pub(super) fn applicable_holds(
     agent: &Agent,
 ) -> Result<BTreeMap<String, ProviderHold>> {
     get_many(connection, &applicable_scopes(connection, agent)?)
+}
+
+pub(super) fn handoff_provider_holds(
+    connection: &Connection,
+    agent: &Agent,
+) -> Result<Vec<ProviderHold>> {
+    let mut scopes = applicable_scopes(connection, agent)?;
+    if let Some(account) = agent
+        .profile_snapshot
+        .get("account")
+        .and_then(Value::as_str)
+    {
+        scopes.push(format!("account:{account}.{}", agent.harness));
+    }
+    Ok(get_many(connection, &scopes)?
+        .into_values()
+        .filter(|hold| {
+            matches!(
+                hold.kind,
+                ProviderRestrictionKind::Quota | ProviderRestrictionKind::RateLimit
+            ) && (hold.scope.starts_with("account-id:")
+                || hold
+                    .source
+                    .as_ref()
+                    .is_none_or(|source| source.harness == agent.harness))
+        })
+        .collect())
 }
 
 pub(super) fn applicable_scopes(connection: &Connection, agent: &Agent) -> Result<Vec<String>> {
@@ -2686,6 +2774,20 @@ enum RestrictionEvidence<'a> {
     QuotaModel(Option<&'a str>),
 }
 
+fn account_restriction_applies(harness: &str, restriction: &ProviderRestriction, now: i64) -> bool {
+    let has_recovery = match restriction.kind {
+        ProviderRestrictionKind::Auth => true,
+        ProviderRestrictionKind::Quota => restriction.retry_after.is_some_and(|at| {
+            at > now && at <= now.saturating_add(core::MAX_PROVIDER_RESET_HORIZON_MS)
+        }),
+        _ => false,
+    };
+    has_recovery
+        && core::api::HarnessCapabilities::of(harness)
+            .provider_account_restriction
+            .is_some_and(|classify| classify(restriction))
+}
+
 fn record_restriction_tx(
     tx: &Transaction<'_>,
     agent: &Agent,
@@ -2709,29 +2811,23 @@ fn record_restriction_tx(
                 .map(str::to_owned),
         ),
     };
-    let mut scope = if model_mismatch.is_some() {
+    let probe = probe_command
+        .map(|command| probe_hold(tx, command))
+        .transpose()?
+        .flatten();
+    let scope = if let Some(hold) = probe {
+        hold.scope
+    } else if model_mismatch.is_some() {
         model_scope(tx, agent)?
+    } else if let Some(binding) = super::definitions::frozen_binding(agent)?
+        && account_restriction_applies(&binding.harness, restriction, now)
+    {
+        core::AcceptedRouteBinding::account_scope(&binding.account_id)
     } else if let Some(binding) = route_binding(tx, agent)? {
         binding.scope()?
     } else {
         format!("profile:{}", agent.profile)
     };
-    if let Some(command) = probe_command {
-        // Update the same Hold if a migrated probe proves the selected
-        // route is still restricted. Its original scope fences settlement.
-        if let Some(original) = tx
-            .query_row(
-                "SELECT scope FROM provider_holds
-             WHERE mapped_scope = ?1 AND probe_command = ?2 AND state = 'probing'",
-                params![scope, command],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(sql_error!())?
-        {
-            scope = original;
-        }
-    }
     let current = get(tx, &scope)?;
     if model_mismatch.is_some() && current.is_some() {
         return Ok(None);

@@ -42,6 +42,15 @@ pub(crate) fn route_refusal(profile: &Value, environment: &Value) -> Option<&'st
 
 pub fn declaration() -> HarnessCapabilities {
     HarnessCapabilities {
+        provider_account_restriction: Some(|restriction| match restriction.kind {
+            eliot_core::ProviderRestrictionKind::Auth => {
+                restriction.code.is_none() && restriction.http_status.is_none()
+            }
+            eliot_core::ProviderRestrictionKind::Quota => {
+                restriction.code.as_deref() == Some("tierLimit")
+            }
+            _ => false,
+        }),
         task_route_minimum: Some([1, 4, 25]),
         task_external_adoption: cfg!(windows),
         task_route_requires_shell_identity: true,

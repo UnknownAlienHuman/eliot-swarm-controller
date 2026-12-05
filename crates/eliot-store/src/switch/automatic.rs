@@ -538,15 +538,9 @@ struct OwedWork {
 }
 
 pub(super) fn hold_is_current(tx: &Connection, agent: &Agent, held_since: i64) -> Result<bool> {
-    Ok(provider_holds::applicable_holds(tx, agent)?
-        .into_values()
-        .any(|hold| {
-            hold.held_since == held_since
-                && matches!(
-                    hold.kind,
-                    core::ProviderRestrictionKind::Quota | core::ProviderRestrictionKind::RateLimit
-                )
-        }))
+    Ok(provider_holds::handoff_provider_holds(tx, agent)?
+        .iter()
+        .any(|hold| hold.held_since == held_since))
 }
 
 /// The refused turn, while it is still the latest failed send of this generation.
@@ -926,8 +920,8 @@ impl Store {
                  JOIN turns t ON t.agent = a.id AND t.generation = a.generation
                    AND t.turn_id = json_extract(e.data, '$.turn_id')
                  WHERE e.kind = ?2 AND e.source = 'daemon'
-                   AND a.state IN ('idle','lost','failed') AND a.chat = 0
-                   AND a.observe_only = 0 AND a.archived = 0 AND a.project <> ''
+                   AND a.state IN ('idle','lost','failed')
+                   AND a.observe_only = 0 AND a.archived = 0
                    AND NOT EXISTS(SELECT 1 FROM agent_successors s
                                   WHERE s.agent = a.id AND s.generation = a.generation)
                    AND t.insertion_seq = (
@@ -1173,32 +1167,41 @@ impl Store {
             .map_err(sql_error!())?
             .collect::<rusqlite::Result<Vec<_>>>()
             .map_err(sql_error!())?;
-        let mut held = self
+        // Resolve frozen and legacy scopes before applying the match limit.
+        let mut agent_ids = self
             .connection
             .prepare_cached(
-                "SELECT a.id, h.kind, h.held_since
-                 FROM provider_holds h CROSS JOIN agents a
-                 WHERE h.kind IN ('quota','rate_limit')
-                   AND a.state = 'idle' AND a.chat = 0 AND a.observe_only = 0
+                "SELECT a.id FROM agents a
+                 WHERE a.state = 'idle' AND a.chat = 0 AND a.observe_only = 0
                    AND a.archived = 0 AND a.project <> ''
-                   AND h.scope = CASE WHEN json_type(a.profile_snapshot, '$.account') = 'text'
-                       THEN 'account:' || json_extract(a.profile_snapshot, '$.account') || '.' || a.harness
-                       ELSE 'profile:' || a.profile END
-                 ORDER BY a.id LIMIT ?1",
+                   AND EXISTS(SELECT 1 FROM provider_holds WHERE kind IN ('quota','rate_limit'))
+                 ORDER BY a.id",
             )
             .map_err(sql_error!())?;
-        let held = held
-            .query_map([HELD_SCAN_LIMIT], |row| {
-                Ok((
-                    row.get::<_, i64>(0)?,
-                    Some(row.get::<_, String>(1)?),
-                    Some(row.get::<_, i64>(2)?),
-                    HandoffReason::ProviderHold,
-                ))
-            })
-            .map_err(sql_error!())?
-            .collect::<rusqlite::Result<Vec<_>>>()
+        let agent_ids = agent_ids
+            .query_map([], |row| row.get::<_, i64>(0))
             .map_err(sql_error!())?;
+        let mut held = Vec::new();
+        for id in agent_ids {
+            if held.len() >= HELD_SCAN_LIMIT as usize {
+                break;
+            }
+            let id = id.map_err(sql_error!())?;
+            let Some(agent) = load_agent_by_num(&self.connection, id)? else {
+                continue;
+            };
+            if let Some(hold) = provider_holds::handoff_provider_holds(&self.connection, &agent)?
+                .into_iter()
+                .min_by_key(|hold| hold.held_since)
+            {
+                held.push((
+                    id,
+                    Some(hold.kind.as_str().to_owned()),
+                    Some(hold.held_since),
+                    HandoffReason::ProviderHold,
+                ));
+            }
+        }
         let mut lost = self
             .connection
             .prepare_cached(concat!(
@@ -1463,7 +1466,8 @@ impl Store {
                     commit_transaction(tx, &self.write_faulted)?;
                     return Ok(none());
                 }
-                let event = insert_daemon_event(
+                let message = core::bound_chars(&policy.redact_text(&error.message), 512);
+                let mut events = vec![insert_daemon_event(
                     &tx,
                     now,
                     HANDOFF_SETTLED,
@@ -1475,14 +1479,25 @@ impl Store {
                         "kind": candidate.kind,
                         "state": "refused",
                         "error": core::bound_chars(error.code.as_str(), 128),
-                        "message": core::bound_chars(&policy.redact_text(&error.message), 512),
+                        "message": message,
                     }),
-                )?;
+                )?];
+                if candidate.reason == HandoffReason::CyberPolicy {
+                    events.push(insert_daemon_event(
+                        &tx,
+                        now,
+                        HANDOFF_WAITING,
+                        "handoff",
+                        Some(num),
+                        Some(agent.generation),
+                        json!({"reason": candidate.reason, "message": message}),
+                    )?);
+                }
                 Self::record_automatic_handoff_refusal_tx(&tx, &agent, now)?;
                 commit_transaction(tx, &self.write_faulted)?;
                 return Ok(Change {
                     value: None,
-                    events: vec![event],
+                    events,
                 });
             }
             let mut args = serde_json::to_value(&request)
