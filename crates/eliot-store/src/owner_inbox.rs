@@ -732,6 +732,32 @@ fn project_supervisor_waits(
                     ],
                 )
             }
+            ["runtime-adoption", "agent", agent_id, generation] => {
+                let agent_num = crate::parse_agent_id(agent_id)?;
+                let generation = generation.parse::<i64>().map_err(|_| {
+                    crate::Error::new(ErrorCode::Corrupt, "Runtime adoption generation is invalid")
+                })?;
+                let retained_capacity = db
+                    .query_row(
+                        &format!(
+                            "SELECT EXISTS(SELECT 1 FROM agents a WHERE a.id=?1 AND a.generation=?2 AND {})",
+                            super::capacity::RESTART_RETAINED_RESERVATION,
+                        ),
+                        rusqlite::params![agent_num, generation],
+                        |row| row.get::<_, bool>(0),
+                    )
+                    .map_err(sql_error!())?;
+                if retained_capacity {
+                    // The retained-capacity projection is immediately reportable
+                    // and carries the adoption evidence as detail. Keep one
+                    // blocking Inbox row for this Agent generation.
+                    continue;
+                }
+                (
+                    false,
+                    vec![action("inspect", "agent.get", json!({"id": agent_id}))],
+                )
+            }
             [_, "agent", agent_id, _] => (
                 false,
                 vec![action("inspect", "agent.get", json!({"id": agent_id}))],
@@ -747,10 +773,31 @@ fn project_supervisor_waits(
                 (true, Vec::new())
             }
             ["disk-reserve", volume] if volume.parse::<u64>().is_ok() => (false, Vec::new()),
-            ["update-stop", id] if !id.is_empty() => (
-                false,
-                vec![action("inspect", "command.get", json!({"id": id}))],
-            ),
+            ["update-stop", id] if !id.is_empty() => {
+                let restored = db
+                    .query_row(
+                        "SELECT EXISTS(
+                           SELECT 1 FROM commands stopped
+                           JOIN agents a ON a.id=stopped.target
+                           JOIN commands resumed ON resumed.target=stopped.target
+                           WHERE stopped.id=?1 AND stopped.verb='stop'
+                             AND stopped.generation IS NOT NULL
+                             AND resumed.verb='resume' AND resumed.state='applied'
+                             AND resumed.generation>stopped.generation
+                             AND a.generation>=resumed.generation
+                         )",
+                        [id],
+                        |row| row.get::<_, bool>(0),
+                    )
+                    .map_err(sql_error!())?;
+                if restored {
+                    continue;
+                }
+                (
+                    false,
+                    vec![action("inspect", "command.get", json!({"id": id}))],
+                )
+            }
             _ => {
                 return Err(crate::Error::new(
                     ErrorCode::Corrupt,
@@ -795,6 +842,8 @@ fn apply_owner_wait(
     Ok(())
 }
 
+pub(super) const PROJECT_CHECK_MARK_REVIEWED: &str = "mark_reviewed";
+
 fn project_unknown_project_checks(
     db: &Connection,
     now: i64,
@@ -831,11 +880,14 @@ fn project_unknown_project_checks(
             settled_at,
             "project_check_outcome_unknown",
             None,
-            Vec::new(),
+            vec![
+                action("inspect", "agent.get", json!({"id":format!("a{agent}")})),
+                action(PROJECT_CHECK_MARK_REVIEWED, "owner.decide", json!({})),
+            ],
         );
         projected.outcome_unknown = true;
         projected.detail = Some(format!(
-            "Check for turn {turn} on Agent a{agent} generation {generation} ended without verified completion. Its captured worktree was {fingerprint}; do not replay it. Inspect event sequence {seq}."
+            "Check for turn {turn} on Agent a{agent} generation {generation} ended without verified completion. Its captured worktree was {fingerprint}. Review event {seq} and any retained evidence, then choose Mark reviewed to remove this Inbox item. The check receipt remains unknown and the original check will not be replayed."
         ));
         items.push(projected);
     }
@@ -1616,10 +1668,18 @@ fn project_restart_capacity(
         let since: i64 = row.get(2).map_err(sql_error!())?;
         let seq: i64 = row.get(3).map_err(sql_error!())?;
         let missing: Option<String> = row.get(4).map_err(sql_error!())?;
+        let adoption_thread = format!("runtime-adoption:agent:{agent}:{generation}");
+        let adoption_envelope = super::coordination::owner_wait_delivery_on(db, &adoption_thread)?
+            .map(|delivery| super::coordination::owner_wait_envelope_on(db, delivery))
+            .transpose()?;
+        let revision = adoption_envelope.as_ref().map_or_else(
+            || format!("event:{seq}"),
+            |envelope| format!("event:{seq}:adoption:{}", envelope.id),
+        );
         let mut entry = item(
             OwnerInboxKind::Stuck,
             format!("restart-capacity:{agent}:g{generation}"),
-            format!("event:{seq}"),
+            revision,
             now,
             since,
             RESTART_CAPACITY_NEEDS_OWNER,
@@ -1633,6 +1693,14 @@ fn project_restart_capacity(
             Some(missing) => format!("Inspect the Agent and its custody evidence. The last probe reported {}. Swarm will release capacity after proving process exit and source drain.", eliot_core::reason_words(&missing)),
             None => "Inspect the Agent and its custody evidence. Swarm will release capacity after proving process exit and source drain.".to_owned(),
         });
+        if let Some(envelope) = adoption_envelope {
+            entry.detail = Some(format!(
+                "{} Runtime adoption also remains unresolved: {}",
+                entry.detail.as_deref().unwrap_or_default(),
+                envelope.wait.reason
+            ));
+            entry.envelope = Some(envelope);
+        }
         entry.blocks_work = true;
         items.push(entry);
     }
@@ -3269,8 +3337,16 @@ fn project_task_owner_wait(
 
     let kind = row.intent_kind.as_ref().and_then(task_wait_label);
     let state = row.dispatch_state.as_ref().and_then(task_wait_label);
-    let outcome_unknown = state.as_deref() == Some("unknown");
-    let (mut wait, delivery, since) = if let Some(ref current) = row.state_wait {
+    let outcome_unknown =
+        state.as_deref() == Some("unknown") || row.cloud_orphan_delivery_id.is_some();
+    let (mut wait, delivery, since) = if let Some(id) = &row.cloud_orphan_delivery_id {
+        let wait = owner_wait_envelope_on(db, id.clone())?.wait;
+        (
+            wait,
+            Some(id.clone()),
+            row.cloud_orphan_admitted_at_ms.unwrap_or(row.changed_at_ms),
+        )
+    } else if let Some(ref current) = row.state_wait {
         let mut wait = if row.status == TaskStatus::Held || current.hold_probe_active {
             let mut wait = super::tasks::task_owner_wait_on(db, &row.task_id, &current.reason)?;
             wait.next_at_ms = current.hold_due_ms.or(wait.next_at_ms);
@@ -3657,8 +3733,11 @@ fn project_folder_timer_waits(
             admitted,
             &wait.reason,
             None,
-            vec![action("inspect", "timer.get", json!({"id":rule}))],
+            Vec::new(),
         );
+        entry.instructions = Some(format!(
+            "Review the configured folder timer rule {rule} and its recorded wait."
+        ));
         apply_owner_wait(db, &mut entry, Some(delivery), wait)?;
         items.push(entry);
     }
@@ -3709,12 +3788,7 @@ fn project_timers(
         tally(stats, &result);
         if let Mover::Stuck { reason } = result {
             let subject = format!("{principal}:{rule}");
-            let mut inspect_args = json!({"id":rule});
-            if let Some(project) = principal.strip_prefix("project:") {
-                inspect_args["project"] = json!(project);
-            }
-            let inspect = action("inspect", "timer.get", inspect_args);
-            items.push(item(
+            let mut overdue = item(
                 OwnerInboxKind::Stuck,
                 format!("timer:{subject}"),
                 format!("timer:{revision}:due:{due}:event:{event_seq}"),
@@ -3722,8 +3796,15 @@ fn project_timers(
                 due,
                 reason,
                 None,
-                vec![inspect],
+                Vec::new(),
+            );
+            overdue.detail = Some(format!(
+                "Timer rule {rule} for {principal} is overdue since {due}."
             ));
+            overdue.instructions = Some(format!(
+                "Review the configured timer rule {rule} and its firing history."
+            ));
+            items.push(overdue);
         }
     }
     Ok(())

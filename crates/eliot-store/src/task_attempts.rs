@@ -5196,6 +5196,8 @@ pub(super) struct TaskOwnerWaitRow {
     pub intent_kind: Option<TaskIntentKind>,
     pub dispatch_state: Option<TaskDispatchState>,
     pub state_wait: Option<TaskStateWait>,
+    pub cloud_orphan_delivery_id: Option<String>,
+    pub cloud_orphan_admitted_at_ms: Option<i64>,
 }
 
 // Runtime intents already retain their operation reason. Keep retry metadata
@@ -5293,7 +5295,8 @@ pub(super) fn owner_inbox_task_waits(
               THEN t.status END,
           COALESCE(manager.delivery_id,m.delivery_id),
           COALESCE(manager.admitted_at,m.admitted_at,t.updated_at),
-          COALESCE(h.next_probe_at,h.retry_after),h.task_probe_op IS NOT NULL
+          COALESCE(h.next_probe_at,h.retry_after),h.task_probe_op IS NOT NULL,
+          cloud_orphan.delivery_id,cloud_orphan.admitted_at
         FROM tasks t
         LEFT JOIN messages m ON m.thread='task:' || t.id
           AND m.recipient=0 AND m.owner_wait_closed_at IS NULL
@@ -5308,10 +5311,30 @@ pub(super) fn owner_inbox_task_waits(
           SELECT a2.id FROM task_admissions a2 WHERE a2.task_id=t.id AND a2.method='task.claim'
           ORDER BY a2.created_at DESC,a2.id DESC LIMIT 1)
         LEFT JOIN task_attempts a ON a.task_id=t.id AND a.gen=t.gen AND a.attempt_id=t.current_attempt_id
+        LEFT JOIN messages cloud_orphan ON cloud_orphan.recipient=0
+          AND cloud_orphan.thread='task-cloud:' || t.id
+          AND cloud_orphan.owner_wait_closed_at IS NULL
+          AND CASE WHEN json_valid(cloud_orphan.text)
+              THEN json_extract(cloud_orphan.text,'$.reason') END='cloud_orphaned'
+          AND EXISTS (
+            SELECT 1 FROM task_remote_runtimes rr
+            WHERE rr.swarm_task_id=t.id AND rr.gen=t.gen AND rr.attempt_id=a.attempt_id
+              AND rr.orphan=1 AND rr.terminal_id IS NULL
+          )
         LEFT JOIN task_runtime_intents i ON i.op_id=(
           SELECT ri.op_id FROM task_runtime_intents ri
           WHERE ri.task_id=t.id AND ri.gen=t.gen AND ri.attempt_id=a.attempt_id AND (
-            ri.state='unknown'
+            (ri.state='unknown' AND NOT (
+              ri.kind='stop' AND a.status='stopped'
+              AND EXISTS (
+                SELECT 1 FROM task_remote_runtimes rr
+                WHERE rr.swarm_task_id=ri.task_id AND rr.gen=ri.gen
+                  AND rr.attempt_id=ri.attempt_id
+                  AND rr.task_id IS NOT NULL AND rr.session_id IS NOT NULL
+                  AND rr.terminal_id IS NOT NULL
+                  AND rr.state_class IN ('terminal_ok','terminal_fail','terminal_cancel')
+              )
+            ))
             OR (CASE WHEN json_valid(ri.reason)
                     THEN json_extract(ri.reason,'$.wait.retry_at_ms') END > ri.updated_at
                 AND (ri.state IN ('planned','sending')
@@ -5322,7 +5345,7 @@ pub(super) fn owner_inbox_task_waits(
           )
           ORDER BY ri.updated_at DESC,ri.op_id LIMIT 1)
         WHERE {filter}
-          AND (i.op_id IS NOT NULL OR t.status='held'
+          AND (i.op_id IS NOT NULL OR cloud_orphan.delivery_id IS NOT NULL OR t.status='held'
                OR (t.status='running' AND h.task_probe_op IS NOT NULL)
                OR (t.status IN ('queued','review','integrating','checking') AND m.delivery_id IS NOT NULL) OR
                (t.status='ready' AND json_extract(receipt.receipt,'$.task.rev')=t.rev
@@ -5356,6 +5379,8 @@ pub(super) fn owner_inbox_task_waits(
                         })
                     })
                     .transpose()?,
+                row.get::<_, Option<String>>(17)?,
+                row.get::<_, Option<i64>>(18)?,
             ))
         })
         .map_err(sql_error!())?;
@@ -5378,6 +5403,8 @@ pub(super) fn owner_inbox_task_waits(
                 changed_at_ms,
                 intent_reason,
                 state_wait,
+                cloud_orphan_delivery_id,
+                cloud_orphan_admitted_at_ms,
             )| {
                 let outcome = receipt
                     .as_deref()
@@ -5447,6 +5474,8 @@ pub(super) fn owner_inbox_task_waits(
                         .transpose()
                         .map_err(sql_error!())?,
                     state_wait,
+                    cloud_orphan_delivery_id,
+                    cloud_orphan_admitted_at_ms,
                 })
             },
         )
