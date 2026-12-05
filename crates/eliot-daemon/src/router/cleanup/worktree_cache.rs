@@ -1,8 +1,10 @@
 //! Cache-only retention for managed worktrees.
 use super::discovery::{TaggedWorktreeCache, WorktreeCacheWalk, prepare_tagged_cache};
 use super::*;
+use crate::workspace_git::{CacheGitCheck, WorkspaceGit};
 use eliot_core::{ExecutionScope, WorkspacePreparation};
 use eliot_store::{Store, TaskWorkspaceCustodyRow};
+use std::collections::BTreeSet;
 
 const WORKSPACES_PER_SLICE: usize = 8;
 const MAX_PLAN_SCANS: usize = 16;
@@ -33,6 +35,17 @@ impl Workspace {
                 generation: workspace.target_generation,
             },
             Self::Task(row) => row.scope.execution_scope(),
+        }
+    }
+
+    fn common_dir(&self) -> Option<&str> {
+        match self {
+            Self::Agent(workspace) => Some(&workspace.repo_common_dir),
+            Self::Task(row) => row
+                .custody
+                .preparation
+                .as_ref()
+                .map(|workspace| workspace.repo_common_dir.as_str()),
         }
     }
 
@@ -260,6 +273,9 @@ impl Router {
         caches: Vec<TaggedWorktreeCache>,
         reclaim: bool,
     ) -> Result<Vec<CleanupWorktreeCache>> {
+        if caches.is_empty() {
+            return Ok(Vec::new());
+        }
         let deadline = Instant::now()
             + if reclaim {
                 RETENTION_BUDGET
@@ -267,14 +283,44 @@ impl Router {
                 SCAN_BUDGET
             };
         let policy = self.secret_policy_snapshot();
+        let mut eligible = caches
+            .iter()
+            .map(|cache| cache.path.clone())
+            .collect::<BTreeSet<_>>();
+        let Some(common_dir) = scan.workspace.common_dir() else {
+            return Ok(Vec::new());
+        };
+        let git_check = async {
+            WorkspaceGit::new()?
+                .screen_cache_directories(&scan.root, common_dir, &mut eligible, deadline)
+                .await
+        };
+        let git_check = match git_check.await {
+            Ok(check) => Arc::new(check),
+            Err(error) => {
+                crate::logging::record(
+                    &policy,
+                    "daemon.worktree_cache_git_unverified",
+                    &[],
+                    Some(&error),
+                );
+                return Ok(Vec::new());
+            }
+        };
         let mut items = Vec::new();
-        for cache in caches {
+        for cache in caches
+            .into_iter()
+            .filter(|cache| eligible.contains(&cache.path))
+        {
             let path = cache.path.to_string_lossy().into_owned();
             let bytes = if reclaim {
                 if Instant::now() >= deadline {
                     break;
                 }
-                match self.reclaim_cache(scan, cache, deadline).await {
+                match self
+                    .reclaim_cache(scan, cache, Arc::clone(&git_check), deadline)
+                    .await
+                {
                     Ok(Some(bytes)) => Some(bytes),
                     Ok(None) => continue,
                     Err(error) => {
@@ -307,6 +353,9 @@ impl Router {
                 bytes,
             });
         }
+        if !reclaim && git_check.confirm().is_err() {
+            return Ok(Vec::new());
+        }
         Ok(items)
     }
 
@@ -314,6 +363,7 @@ impl Router {
         &self,
         scan: &CacheScan,
         cache: TaggedWorktreeCache,
+        git_check: Arc<CacheGitCheck>,
         deadline: Instant,
     ) -> Result<Option<u64>> {
         let root = scan.root.clone();
@@ -338,11 +388,12 @@ impl Router {
         // Keep admission fenced through removal. The expensive walk and
         // filesystem preflight have already run outside the Store guard.
         let bytes = prepared.bytes();
-        tokio::task::spawn_blocking(move || prepared.remove())
-            .await
-            .map_err(|_| {
-                Error::new(ErrorCode::Internal, "worktree cache removal did not settle")
-            })??;
+        tokio::task::spawn_blocking(move || {
+            git_check.confirm()?;
+            prepared.remove()
+        })
+        .await
+        .map_err(|_| Error::new(ErrorCode::Internal, "worktree cache removal did not settle"))??;
         drop(store);
         Ok(Some(bytes))
     }

@@ -71,8 +71,11 @@ A child directory with a regular `CACHEDIR.TAG` bearing the
 signature is eligible after its
 Agent becomes terminal or its Task Attempt ends, is superseded, or belongs to
 a done or cancelled Task. Committed workspace and writer custody must still
-permit removal. The bounded maintenance pass rechecks custody and directory
-identity before removing only the cache. It skips links and reparse points
+permit removal. Cache previews and removal exclude any directory that overlaps
+a tracked path in the worktree's Git index or HEAD. If that check is unavailable
+or its evidence changes, removal is refused. The bounded maintenance pass
+rechecks custody, Git evidence, and directory identity before removing only the
+cache. It skips links and reparse points
 and preserves the checkout, its branch, and files outside the cache, including
 dirty source. An unresolved historical turn can keep a whole worktree while
 its cache remains eligible once writer custody is closed.

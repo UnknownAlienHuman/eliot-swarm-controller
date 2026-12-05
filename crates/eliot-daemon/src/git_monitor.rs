@@ -1576,8 +1576,45 @@ impl GitProbe {
                 "workspace path listing requires git ls-files -z",
             ));
         }
+        self.read_path_listing(root, args, None, deadline).await
+    }
+
+    pub(crate) async fn tracked_workspace_paths(
+        &self,
+        root: &Path,
+        binding: GitBinding<'_>,
+        head: &str,
+        deadline: Instant,
+    ) -> Result<BTreeSet<String>> {
+        let mut tracked = self
+            .read_path_listing(
+                root,
+                &["ls-files", "--cached", "-z"],
+                Some(binding),
+                deadline,
+            )
+            .await?;
+        tracked.extend(
+            self.read_path_listing(
+                root,
+                &["ls-tree", "-r", "--name-only", "-z", head],
+                Some(binding),
+                deadline,
+            )
+            .await?,
+        );
+        Ok(tracked)
+    }
+
+    async fn read_path_listing(
+        &self,
+        root: &Path,
+        args: &[&str],
+        binding: Option<GitBinding<'_>>,
+        deadline: Instant,
+    ) -> Result<BTreeSet<String>> {
         let overrides = self.safe_overrides(root, deadline).await?;
-        let command = self.build_command(root, args, &overrides, None)?;
+        let command = self.build_command(root, args, &overrides, binding)?;
         let (code, paths) = Self::capture_git(command, &[], deadline, read_path_listing).await?;
         if code != 0 {
             return Err(unavailable("Git path listing failed"));

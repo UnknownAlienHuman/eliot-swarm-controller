@@ -249,6 +249,27 @@ pub(crate) struct ScratchReclaimScan {
     pub(crate) directories: Vec<PathBuf>,
 }
 
+pub(crate) struct CacheGitCheck {
+    checkout: DiffCheckout,
+    stamp: CheckoutReadStamp,
+}
+
+impl CacheGitCheck {
+    pub(crate) fn confirm(&self) -> Result<()> {
+        let checkout = DiffCheckout::open(
+            &path_text(&self.checkout.root.path)?,
+            Some(&path_text(self.checkout.binding().common_dir)?),
+        )?;
+        if checkout.read_stamp()? != self.stamp {
+            return Err(problem(
+                ErrorCode::IdentityChanged,
+                "Git checkout changed before cache reclaim",
+            ));
+        }
+        Ok(())
+    }
+}
+
 impl WorkspaceGit {
     pub(crate) fn new() -> Result<Self> {
         Ok(Self {
@@ -1504,6 +1525,26 @@ impl WorkspaceGit {
         Ok(())
     }
 
+    /// Exclude cache directories that overlap paths in the exact index or HEAD.
+    pub(crate) async fn screen_cache_directories(
+        &self,
+        root: &Path,
+        common_dir: &str,
+        directories: &mut BTreeSet<PathBuf>,
+        deadline: Instant,
+    ) -> Result<CacheGitCheck> {
+        let checkout = DiffCheckout::open(&path_text(root)?, Some(common_dir))?;
+        let stamp = checkout.read_stamp()?;
+        let tracked = self
+            .git
+            .tracked_workspace_paths(root, checkout.binding(), &stamp.head, deadline)
+            .await?;
+        exclude_tracked_directories(root, directories, &tracked, deadline)?;
+        let check = CacheGitCheck { checkout, stamp };
+        check.confirm()?;
+        Ok(check)
+    }
+
     /// Admit only frozen scratch directories outside the tracked Git paths.
     #[cfg(windows)]
     pub(crate) async fn scratch_reclaim_scan(
@@ -1550,33 +1591,7 @@ impl WorkspaceGit {
         }
         let index = self.git.cached_index_paths(root, deadline).await?;
         let head = self.git.head_tree_paths(root, deadline).await?;
-        for tracked in index.union(&head) {
-            if Instant::now() >= deadline {
-                return Err(problem(
-                    ErrorCode::Unavailable,
-                    "scratch preflight deadline elapsed",
-                ));
-            }
-            let path = root.join(scratch_relative(tracked)?);
-            let key = workspace_path_key(&path_text(&path)?).into_owned();
-            // Resolve Windows aliases when the tracked path exists.
-            let resolved = fs::canonicalize(&path)
-                .ok()
-                .and_then(|path| path_text(&path).ok())
-                .map(|path| workspace_path_key(&path).into_owned());
-            directories.retain(|directory| {
-                let directory = directory.to_string_lossy();
-                let directory = workspace_path_key(&directory);
-                let directory = Path::new(directory.as_ref());
-                [Some(key.as_str()), resolved.as_deref()]
-                    .into_iter()
-                    .flatten()
-                    .all(|tracked| {
-                        let tracked = Path::new(tracked);
-                        !tracked.starts_with(directory) && !directory.starts_with(tracked)
-                    })
-            });
-        }
+        exclude_tracked_directories(root, &mut directories, index.union(&head), deadline)?;
         let mut selected: Vec<PathBuf> = Vec::new();
         for directory in directories {
             if !selected
@@ -2661,6 +2676,45 @@ fn branch_ref(branch: &str) -> String {
 
 fn creation_committer(preparation: &WorkspacePreparation) -> String {
     format!("Eliot workspace {}", preparation.start_command_id)
+}
+
+fn exclude_tracked_directories<'a>(
+    root: &Path,
+    directories: &mut BTreeSet<PathBuf>,
+    tracked: impl IntoIterator<Item = &'a String>,
+    deadline: Instant,
+) -> Result<()> {
+    for tracked in tracked {
+        if directories.is_empty() {
+            break;
+        }
+        if Instant::now() >= deadline {
+            return Err(problem(
+                ErrorCode::Unavailable,
+                "scratch preflight deadline elapsed",
+            ));
+        }
+        let path = root.join(scratch_relative(tracked)?);
+        let key = workspace_path_key(&path_text(&path)?).into_owned();
+        // Resolve Windows aliases when the tracked path exists.
+        let resolved = fs::canonicalize(&path)
+            .ok()
+            .and_then(|path| path_text(&path).ok())
+            .map(|path| workspace_path_key(&path).into_owned());
+        directories.retain(|directory| {
+            let directory = directory.to_string_lossy();
+            let directory = workspace_path_key(&directory);
+            let directory = Path::new(directory.as_ref());
+            [Some(key.as_str()), resolved.as_deref()]
+                .into_iter()
+                .flatten()
+                .all(|tracked| {
+                    let tracked = Path::new(tracked);
+                    !tracked.starts_with(directory) && !directory.starts_with(tracked)
+                })
+        });
+    }
+    Ok(())
 }
 
 fn scratch_relative(path: &str) -> Result<PathBuf> {
