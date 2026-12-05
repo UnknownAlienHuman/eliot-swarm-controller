@@ -1094,10 +1094,10 @@ impl EventProcessor {
         if matches!(method, "item/started" | "item/completed")
             && self.status.ready
             && params.get("threadId").and_then(Value::as_str) == self.status.thread_id.as_deref()
-            && self.status.last_turn.as_ref().is_some_and(|last| {
-                last.terminal
-                    && params.get("turnId").and_then(Value::as_str) == Some(last.turn_id.as_str())
-            })
+            && params
+                .get("turnId")
+                .and_then(Value::as_str)
+                .is_some_and(|turn| self.is_last_terminal_turn(turn))
         {
             return false;
         }
@@ -2018,6 +2018,17 @@ impl EventProcessor {
         .await
     }
 
+    fn is_last_terminal_turn(&self, turn_id: &str) -> bool {
+        self.status.last_turn.as_ref().is_some_and(|last| {
+            last.turn_id == turn_id
+                && last.terminal
+                && matches!(
+                    last.status.as_deref(),
+                    Some("completed" | "interrupted" | "failed")
+                )
+        })
+    }
+
     async fn record_out_of_turn_item(&mut self, site: &'static str, item: &Value) -> Result<()> {
         let malformed = || {
             Error::new(
@@ -2130,6 +2141,11 @@ impl EventProcessor {
                     &notification.turn_id,
                 )?;
                 if self.status.active_turn_id.as_deref() != Some(notification.turn_id.as_str()) {
+                    if !self.is_last_terminal_turn(&notification.turn_id) {
+                        return self
+                            .record_gap("Codex item/started was outside the exact active turn")
+                            .await;
+                    }
                     // The start DTO carries a raw item for the ordinary
                     // projection. Validate known item shapes before treating
                     // an out-of-turn start as diagnostic evidence.
@@ -2228,6 +2244,11 @@ impl EventProcessor {
                     &notification.turn_id,
                 )?;
                 if self.status.active_turn_id.as_deref() != Some(notification.turn_id.as_str()) {
+                    if !self.is_last_terminal_turn(&notification.turn_id) {
+                        return self
+                            .record_gap("Codex item/completed was outside the exact active turn")
+                            .await;
+                    }
                     return self
                         .record_out_of_turn_item(
                             "codex.native_rpc.item_completed.out_of_turn",
