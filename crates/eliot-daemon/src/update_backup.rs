@@ -7,7 +7,11 @@ use crate::platform::data_dir::{
 use eliot_core::ErrorCode;
 use eliot_core::{Error, Result};
 use eliot_plugin::peer::journal::{self, Batch, Binding, Journal, RestoreRecord};
-use eliot_store::{RuntimeSourceWatermark, Store};
+use eliot_store::{
+    RollbackControlFrame, RuntimeSourceWatermark, Store, decode_rollback_control_frame,
+    read_rollback_control_coords, renumber_rollback_control_frame, retarget_rollback_control_chain,
+};
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
@@ -24,6 +28,16 @@ const CONTROL_LOG: &str = "control.log";
 const CONTROL_HEAD: &str = "control.head";
 const STORE_REPLACEMENT: &str = "store-replacement";
 pub const STORE_REPLACEMENT_PROTOCOL: u8 = 1;
+/// Control-journal reader version this release speaks: 0 reads only the
+/// frozen previous-release frame shape, 1 also reads adoption frames. The
+/// next new frame kind bumps this and gates its own surgery.
+pub const CONTROL_READER_VERSION: u8 = 1;
+/// Store schema version from which every release reads adoption frames,
+/// for previous releases that predate the reader-version advertisement
+/// (their release info reports 0). Kept conservative: under-calling a
+/// capable release only drops journal frames auditably, while over-calling
+/// an incapable one bricks its boot.
+pub const ADOPT_CONTROL_SCHEMA_VERSION: i64 = 201;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum StoreReplacementReplay {
@@ -1409,14 +1423,550 @@ pub fn lock_update_publication(root: &Path, id: &str) -> Result<File> {
     Ok(file)
 }
 
+/// Control methods a reader-version-0 release replays, frozen at 06efd273a.
+/// Any other method fails old boot with "unsupported owner control".
+const ROLLBACK_LEGACY_METHODS: &[&str] = &[
+    "task.budget.approve",
+    "task.cancel",
+    "task.create",
+    "task.create_from_launch",
+    "task.edit",
+    "task.gate.decide",
+    "task.infra_fixed",
+    "task.interrupt",
+    "task.resume",
+    "task.steer",
+    "task.stop",
+];
+
+/// Control frame shape the previous release decodes, frozen at 06efd273a
+/// (`deny_unknown_fields`, no `adoption_claim`). Every sanitized frame must
+/// decode here: that is the proof the old binary reads the journal.
+#[allow(
+    dead_code,
+    reason = "frozen old frame shape: only the decode path is exercised"
+)]
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LegacyControlRecord {
+    version: u8,
+    seq: i64,
+    previous: String,
+    id: String,
+    principal: String,
+    method: String,
+    digest: Vec<u8>,
+    payload: serde_json::Value,
+    at: i64,
+    before: i64,
+    after: i64,
+    context: String,
+    outcome: String,
+    #[serde(default)]
+    dependency_gate: bool,
+    #[serde(default)]
+    submission: Option<LegacyControlSubmission>,
+}
+
+/// Submission shape the previous release decodes, frozen at 06efd273a.
+#[allow(
+    dead_code,
+    reason = "frozen old frame shape: only the decode path is exercised"
+)]
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LegacyControlSubmission {
+    at: i64,
+    data: serde_json::Value,
+}
+
+/// One control frame dropped from the rollback journal: the previous
+/// release cannot decode or replay it, so its mutation does not survive
+/// the rollback. Below-watermark drops keep their committed Store effects;
+/// above-watermark drops lose the mutation and need Owner follow-up.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct RollbackDroppedControl {
+    pub seq: i64,
+    pub id: String,
+    pub method: String,
+    pub reason: String,
+}
+
+/// Outcome of rollback journal surgery: kept frames renumbered into a
+/// chain the previous release reads, dropped frames listed for the Owner.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct RollbackJournalReport {
+    pub kept: usize,
+    pub dropped: Vec<RollbackDroppedControl>,
+    pub head_seq: i64,
+    pub head_hash: String,
+}
+
+struct PlannedFrame {
+    id: String,
+    raw: String,
+    frame: RollbackControlFrame,
+    drop_reason: Option<String>,
+}
+
+/// True when any string in the frame equals a dropped task id: the frame
+/// references a mutation that will not exist after rollback and must go
+/// too. Frame ids, digests and hashes cannot collide with task ids.
+fn frame_references_dropped(value: &serde_json::Value, dropped: &BTreeSet<String>) -> bool {
+    match value {
+        serde_json::Value::String(text) => dropped.contains(text),
+        serde_json::Value::Array(items) => items
+            .iter()
+            .any(|item| frame_references_dropped(item, dropped)),
+        serde_json::Value::Object(map) => map
+            .values()
+            .any(|item| frame_references_dropped(item, dropped)),
+        _ => false,
+    }
+}
+
+/// Task ids a dropped frame owns: its `task_id`/`id` payload keys. Adoption
+/// ids are task ids; operation ids never appear as task references.
+fn dropped_task_ids(frame: &RollbackControlFrame) -> Vec<String> {
+    ["task_id", "id"]
+        .into_iter()
+        .filter_map(|key| frame.payload.get(key).and_then(Value::as_str))
+        .map(str::to_owned)
+        .collect()
+}
+
+fn plan_rollback_journal(
+    raws: Vec<String>,
+) -> Result<(Vec<PlannedFrame>, Vec<RollbackDroppedControl>)> {
+    let mut planned: Vec<PlannedFrame> = Vec::with_capacity(raws.len());
+    let mut previous = String::new();
+    for (index, raw) in raws.into_iter().enumerate() {
+        let frame = decode_rollback_control_frame(&raw)?;
+        let expected = i64::try_from(index + 1)
+            .map_err(|_| control_gap("control journal sequence exhausted"))?;
+        if frame.seq != expected || frame.previous != previous {
+            return Err(control_gap(format!(
+                "record {} breaks the control journal chain",
+                frame.seq
+            )));
+        }
+        previous = eliot_core::task_revision_digest(raw.as_bytes());
+        let drop_reason = if !ROLLBACK_LEGACY_METHODS.contains(&frame.method.as_str()) {
+            Some(format!(
+                "method {} is newer than the previous release",
+                frame.method
+            ))
+        } else if frame.has_adoption_claim {
+            Some("frame carries evidence the previous release cannot decode".to_owned())
+        } else {
+            None
+        };
+        planned.push(PlannedFrame {
+            id: frame.id.clone(),
+            raw,
+            frame,
+            drop_reason,
+        });
+    }
+    // Drop anything referencing a dropped task, to a fixpoint: a gate
+    // decision or edit on an adopted task cannot replay once the adoption
+    // frame is gone.
+    let mut dropped_tasks: BTreeSet<String> = planned
+        .iter()
+        .filter(|planned| planned.drop_reason.is_some())
+        .flat_map(|planned| dropped_task_ids(&planned.frame))
+        .collect();
+    loop {
+        let mut added = false;
+        for planned in planned.iter_mut().filter(|p| p.drop_reason.is_none()) {
+            if frame_references_dropped(&planned.frame.value, &dropped_tasks) {
+                for task in dropped_task_ids(&planned.frame) {
+                    dropped_tasks.insert(task);
+                }
+                planned.drop_reason = Some("references a dropped Task control".to_owned());
+                added = true;
+            }
+        }
+        if !added {
+            break;
+        }
+    }
+    let mut dropped = Vec::new();
+    for planned in &planned {
+        if let Some(reason) = &planned.drop_reason {
+            dropped.push(RollbackDroppedControl {
+                seq: planned.frame.seq,
+                id: planned.id.clone(),
+                method: planned.frame.method.clone(),
+                reason: reason.clone(),
+            });
+        }
+    }
+    Ok((planned, dropped))
+}
+
+/// Read the witnessed journal prefix as raw frames. Bytes past the head are
+/// a torn drain and read as nothing: backup obligations supply any frame
+/// the head does not witness. A head newer than the file means a torn head
+/// write after a completed log rewrite: re-derive it from the chained log.
+fn read_rollback_journal_frames(dir: &Path) -> Result<(Vec<String>, ControlHead)> {
+    let path = dir.join(CONTROL_LOG);
+    let file_exists = existing_store_file(&path)?;
+    let head = match read_control_head(dir)? {
+        Some(head) => head,
+        None if !file_exists => ControlHead::empty(),
+        None => {
+            return Err(control_gap(
+                "control.head is missing, so the tail endpoint is unknown",
+            ));
+        }
+    };
+    if !file_exists {
+        if head.end > 0 {
+            return Err(control_gap("control.head witnesses a missing control.log"));
+        }
+        return Ok((Vec::new(), head));
+    }
+    let bytes = fs::read(&path).map_err(journal_io)?;
+    let end = usize::try_from(head.end)
+        .unwrap_or(usize::MAX)
+        .min(bytes.len());
+    let mut raws = Vec::new();
+    let mut start = 0;
+    while start < end {
+        let Some(relative) = bytes[start..end].iter().position(|byte| *byte == b'\n') else {
+            break;
+        };
+        let line = std::str::from_utf8(&bytes[start..start + relative])
+            .map_err(|_| control_gap("control.log contains a non-UTF-8 frame"))?;
+        raws.push(line.to_owned());
+        start += relative + 1;
+    }
+    if (bytes.len() as u64) < head.end {
+        // The log is shorter than the witnessed endpoint: either a torn
+        // log or a stale head after a completed rewrite. A self-consistent
+        // chain proves the latter; anything else is corruption.
+        let mut previous = String::new();
+        for (index, raw) in raws.iter().enumerate() {
+            let frame = decode_rollback_control_frame(raw)?;
+            let expected = i64::try_from(index + 1)
+                .map_err(|_| control_gap("control journal sequence exhausted"))?;
+            if frame.seq != expected || frame.previous != previous {
+                return Err(control_gap(format!(
+                    "record {} breaks the control journal chain",
+                    frame.seq
+                )));
+            }
+            previous = eliot_core::task_revision_digest(raw.as_bytes());
+        }
+        let derived = ControlHead {
+            version: 1,
+            seq: raws.len() as i64,
+            hash: previous,
+            end: bytes.len() as u64,
+        };
+        return Ok((raws, derived));
+    }
+    if start != end {
+        return Err(control_gap(
+            "control.log ends before the witnessed frame boundary",
+        ));
+    }
+    Ok((raws, head))
+}
+
+/// Verify a rollback journal triple the way the previous release boots:
+/// every frame decodes under the frozen old shape with an old method, the
+/// chain and head match, and every Store obligation names its journal
+/// frame. Read-only; this is the rollback proof.
+fn verify_rollback_triple(dir: &Path) -> Result<RollbackJournalReport> {
+    let (raws, head) = read_rollback_journal_frames(dir)?;
+    let mut previous = String::new();
+    for (index, raw) in raws.iter().enumerate() {
+        let record: LegacyControlRecord = serde_json::from_str(raw).map_err(|_| {
+            control_gap("rollback journal frame is newer than the previous release")
+        })?;
+        let expected = i64::try_from(index + 1)
+            .map_err(|_| control_gap("control journal sequence exhausted"))?;
+        if record.version != 1
+            || record.seq != expected
+            || record.previous != previous
+            || record.principal != "owner"
+            || record.before < 0
+            || record.after < record.before
+            || record.payload.get("id").and_then(Value::as_str) != Some(&record.id)
+            || !ROLLBACK_LEGACY_METHODS.contains(&record.method.as_str())
+        {
+            return Err(control_gap(format!(
+                "record {} breaks the rollback journal chain",
+                record.seq
+            )));
+        }
+        previous = eliot_core::task_revision_digest(raw.as_bytes());
+    }
+    if head.seq != raws.len() as i64 || head.hash != previous {
+        return Err(control_gap(
+            "control.head does not match the rollback journal",
+        ));
+    }
+    let coords = read_rollback_control_coords(&dir.join("eliot.db"))?;
+    let mut watermark = 0;
+    let mut pending = Vec::new();
+    for coord in &coords {
+        let (Some(seq), Some(hash)) = (coord.seq, coord.hash.as_deref()) else {
+            continue;
+        };
+        let position = usize::try_from(seq - 1).map_err(|_| {
+            control_gap("Store obligation names a record outside the rollback journal")
+        })?;
+        let raw = raws.get(position).ok_or_else(|| {
+            control_gap("Store obligation names a record outside the rollback journal")
+        })?;
+        if eliot_core::task_revision_digest(raw.as_bytes()) != hash {
+            return Err(control_gap(
+                "Store obligation differs from its rollback journal frame",
+            ));
+        }
+        if coord.has_record {
+            if let Some(raw) = coord.record.as_deref()
+                && raw != raws[position]
+            {
+                return Err(control_gap(
+                    "Store obligation differs from its rollback journal frame",
+                ));
+            }
+            pending.push(seq);
+        } else if seq > watermark {
+            watermark = seq;
+        }
+    }
+    pending.sort_unstable();
+    for seq in pending {
+        if seq != watermark + 1 {
+            return Err(control_gap(
+                "Store obligations past the watermark are not contiguous",
+            ));
+        }
+        watermark = seq;
+    }
+    Ok(RollbackJournalReport {
+        kept: raws.len(),
+        dropped: Vec::new(),
+        head_seq: head.seq,
+        head_hash: head.hash,
+    })
+}
+
+/// Rewrite the control journal and the Store obligations of `dir` (holding
+/// `eliot.db`, `control.log` and `control.head`) into a chain the previous
+/// release boots: frames it cannot decode or replay are dropped with their
+/// dependents, kept frames are renumbered, and obligations are retargeted.
+/// Idempotent: a completed pass plans no changes, so a crash anywhere
+/// resumes by re-running. Returns the dropped controls for the Owner.
+pub fn sanitize_rollback_journal(dir: &Path) -> Result<RollbackJournalReport> {
+    let store_path = dir.join("eliot.db");
+    let (mut raws, head) = read_rollback_journal_frames(dir)?;
+    let coords = read_rollback_control_coords(&store_path)?;
+    // Pending obligations at or below the head must name their journal
+    // frame; obligations past the head supply frames the log never saw.
+    let mut beyond: Vec<(i64, String)> = Vec::new();
+    for coord in &coords {
+        let (Some(seq), Some(hash)) = (coord.seq, coord.hash.as_deref()) else {
+            continue;
+        };
+        if !coord.has_record {
+            continue;
+        }
+        if seq <= head.seq {
+            let position = usize::try_from(seq - 1)
+                .map_err(|_| control_gap("Store obligation names a record outside the journal"))?;
+            let raw = raws.get(position).ok_or_else(|| {
+                control_gap("Store obligation names a record outside the journal")
+            })?;
+            if eliot_core::task_revision_digest(raw.as_bytes()) != hash {
+                return Err(control_gap(
+                    "Store obligation differs from its journal frame",
+                ));
+            }
+        } else if let Some(raw) = coord.record.clone() {
+            beyond.push((seq, raw));
+        } else {
+            return Err(control_gap(
+                "Store obligation past the head has no frame bytes",
+            ));
+        }
+    }
+    beyond.sort_by_key(|(seq, _)| *seq);
+    for (index, (seq, raw)) in beyond.iter().enumerate() {
+        let expected = head.seq + 1 + index as i64;
+        if *seq != expected {
+            return Err(control_gap(
+                "Store obligations past the head are not contiguous",
+            ));
+        }
+        raws.push(raw.clone());
+    }
+    let (planned, dropped) = plan_rollback_journal(raws)?;
+    let kept: Vec<&PlannedFrame> = planned
+        .iter()
+        .filter(|planned| planned.drop_reason.is_none())
+        .collect();
+    // Renumber kept frames into a fresh chain.
+    let mut previous = String::new();
+    let mut raws = Vec::with_capacity(kept.len());
+    let mut hashes = Vec::with_capacity(kept.len());
+    for (index, planned) in kept.iter().enumerate() {
+        let seq = i64::try_from(index + 1)
+            .map_err(|_| control_gap("control journal sequence exhausted"))?;
+        let raw = renumber_rollback_control_frame(&planned.raw, seq, &previous)?;
+        previous = eliot_core::task_revision_digest(raw.as_bytes());
+        hashes.push(previous.clone());
+        raws.push(raw);
+    }
+    // Retarget obligations: kept rows follow their frame, dropped rows read
+    // as committed but never journaled.
+    let mut set = Vec::new();
+    let mut clear = Vec::new();
+    let kept_by_id: BTreeMap<&str, (i64, &str, &str)> = kept
+        .iter()
+        .enumerate()
+        .map(|(index, planned)| {
+            (
+                planned.id.as_str(),
+                (
+                    index as i64 + 1,
+                    hashes[index].as_str(),
+                    raws[index].as_str(),
+                ),
+            )
+        })
+        .collect();
+    let dropped_ids: BTreeSet<&str> = planned
+        .iter()
+        .filter(|planned| planned.drop_reason.is_some())
+        .map(|planned| planned.id.as_str())
+        .collect();
+    for coord in &coords {
+        if coord.seq.is_none() {
+            continue;
+        }
+        if let Some((seq, hash, raw)) = kept_by_id.get(coord.id.as_str()) {
+            let raw = if coord.has_record {
+                Some((*raw).to_owned())
+            } else {
+                None
+            };
+            set.push((coord.id.clone(), *seq, (*hash).to_owned(), raw));
+        } else if dropped_ids.contains(coord.id.as_str()) {
+            clear.push(coord.id.clone());
+        } else {
+            return Err(control_gap(
+                "Store obligation names a control outside the rollback journal",
+            ));
+        }
+    }
+    // Write the journal first, then the obligations: a crash between them
+    // re-runs this same function, which plans no journal change and only
+    // retargets. Skip phases whose postcondition already holds.
+    let mut journal = Vec::new();
+    for raw in &raws {
+        journal.extend_from_slice(raw.as_bytes());
+        journal.push(b'\n');
+    }
+    let current = fs::read(dir.join(CONTROL_LOG)).unwrap_or_default();
+    if current != journal {
+        let tmp = dir.join(format!("{CONTROL_LOG}.rollback-tmp"));
+        fs::write(&tmp, &journal).map_err(journal_io)?;
+        File::open(&tmp)
+            .and_then(|file| file.sync_all())
+            .map_err(journal_io)?;
+        fs::rename(&tmp, dir.join(CONTROL_LOG)).map_err(journal_io)?;
+        sync_directory(dir)?;
+    }
+    write_control_head(
+        dir,
+        &ControlHead {
+            version: 1,
+            seq: raws.len() as i64,
+            hash: previous.clone(),
+            end: journal.len() as u64,
+        },
+    )?;
+    retarget_rollback_control_chain(&store_path, &set, &clear)?;
+    let verified = verify_rollback_triple(dir)?;
+    Ok(RollbackJournalReport {
+        kept: verified.kept,
+        dropped,
+        head_seq: verified.head_seq,
+        head_hash: verified.head_hash,
+    })
+}
+
+/// Prove on copies that rollback leaves a triple the previous release
+/// boots: sanitize a snapshot of the backup Store plus the live journal,
+/// then verify it under the frozen old frame shape. Nothing here touches
+/// live state; the snapshot directory stays behind on failure for forensics.
+/// Remove a rollback preflight snapshot file by file: the layout is fixed,
+/// so no recursive removal is needed.
+fn remove_preflight_snapshot(snap: &Path) -> Result<()> {
+    for name in [
+        "eliot.db",
+        "eliot.db-wal",
+        "eliot.db-shm",
+        "eliot.db-journal",
+        CONTROL_LOG,
+        CONTROL_HEAD,
+        &format!("{CONTROL_LOG}.rollback-tmp"),
+    ] {
+        let _ = fs::remove_file(snap.join(name));
+    }
+    fs::remove_dir(snap).map_err(|error| io_error("clear rollback preflight copy", error))?;
+    Ok(())
+}
+
+pub fn preflight_rollback_controls(root: &Path, backup_id: &str) -> Result<RollbackJournalReport> {
+    let snap = root.join(format!(".rollback-preflight-{backup_id}"));
+    if snap.exists() {
+        remove_preflight_snapshot(&snap)?;
+    }
+    fs::create_dir(&snap).map_err(|error| io_error("stage rollback preflight copy", error))?;
+    let cleanup = |result: Result<RollbackJournalReport>| {
+        if result.is_ok() {
+            let _ = remove_preflight_snapshot(&snap);
+        }
+        result
+    };
+    let copy = |name: &str| -> Result<()> {
+        let source = root.join(name);
+        if existing_store_file(&source)? {
+            fs::copy(&source, snap.join(name)).map_err(journal_io)?;
+        }
+        Ok(())
+    };
+    let backup = update_backup_path(root, backup_id)?;
+    if !existing_store_file(&backup)? {
+        return cleanup(Err(restore_gap("rollback backup is missing for preflight")));
+    }
+    if let Err(error) = (|| -> Result<()> {
+        fs::copy(&backup, snap.join("eliot.db")).map_err(journal_io)?;
+        copy(CONTROL_LOG)?;
+        copy(CONTROL_HEAD)?;
+        Ok(())
+    })() {
+        return cleanup(Err(error));
+    }
+    cleanup(sanitize_rollback_journal(&snap))
+}
+
 pub fn restore_update_backup(
     root: &Path,
     id: &str,
     previous: &DaemonInfo,
     previous_release_sha256: &str,
     replay: StoreReplacementReplay,
+    previous_control_reader: u8,
     lock: &DaemonLock,
-) -> Result<()> {
+) -> Result<RollbackJournalReport> {
     verify_update_unpublished(root, previous, lock)?;
     if !eliot_core::is_lowercase_hex(previous_release_sha256, 64) {
         return Err(restore_gap("previous release identity cannot be verified"));
@@ -1446,11 +1996,12 @@ pub fn restore_update_backup(
         previous_release_sha256: previous_release_sha256.to_owned(),
         config_backup_hash,
         backup_hash,
+        previous_control_reader: (previous_control_reader > 0).then_some(previous_control_reader),
     };
     let bytes = serde_json::to_vec(&intent)
         .map_err(|_| restore_gap("could not encode Store replacement intent"))?;
     replace_file_atomically(root, STORE_REPLACEMENT, &bytes, true)?;
-    finish_store_replacement(root, &intent)
+    finish_store_replacement(root, &intent, previous_control_reader)
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -1463,6 +2014,10 @@ struct StoreReplacement {
     // Backups created by legacy releases retain the legacy intent shape.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     config_backup_hash: Option<String>,
+    // Omitted for reader-version-0 targets so legacy intent bytes stay
+    // identical; those readers cannot decode this field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    previous_control_reader: Option<u8>,
 }
 
 fn read_runtime_restore_id(path: &Path) -> Result<String> {
@@ -1498,7 +2053,8 @@ pub(crate) fn resume_store_replacement(
                 "start the previously verified release to finish the pending Store replacement",
             ));
         }
-        return finish_store_replacement(root, &intent);
+        finish_store_replacement(root, &intent, intent.previous_control_reader.unwrap_or(0))?;
+        return Ok(());
     }
     let marker = root.join(RUNTIME_RESTORE);
     if existing_store_file(&marker)? {
@@ -1528,7 +2084,11 @@ fn require_unpublished_candidate(root: &Path, previous: &DaemonInfo) -> Result<(
     Ok(())
 }
 
-fn finish_store_replacement(root: &Path, intent: &StoreReplacement) -> Result<()> {
+fn finish_store_replacement(
+    root: &Path,
+    intent: &StoreReplacement,
+    previous_control_reader: u8,
+) -> Result<RollbackJournalReport> {
     require_unpublished_candidate(root, &intent.previous)?;
     let backup = update_backup_path(root, &intent.id)?;
     let manifest = BackupControlManifest::read(&root.join(backup_manifest_name(&intent.id)))?;
@@ -1618,9 +2178,24 @@ fn finish_store_replacement(root: &Path, intent: &StoreReplacement) -> Result<()
         }
     }
     sync_directory(root)?;
+    // A previous release that reads adoption frames replays the journal
+    // as-is, exactly like crash recovery; surgery would drop work it
+    // understands. Reader 0 needs the frozen-shape chain.
+    let report = if previous_control_reader > 0 {
+        let (raws, head) = read_rollback_journal_frames(root)?;
+        RollbackJournalReport {
+            kept: raws.len(),
+            dropped: Vec::new(),
+            head_seq: head.seq,
+            head_hash: head.hash,
+        }
+    } else {
+        sanitize_rollback_journal(root)?
+    };
     fs::remove_file(root.join(STORE_REPLACEMENT))
         .map_err(|error| io_error("finish Store replacement", error))?;
-    sync_directory(root)
+    sync_directory(root)?;
+    Ok(report)
 }
 
 fn require_detached_backup(backup: &Path) -> Result<()> {

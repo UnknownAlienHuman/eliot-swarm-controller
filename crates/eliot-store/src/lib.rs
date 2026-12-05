@@ -474,8 +474,9 @@ pub use task_integration::{
     TaskPublicationText, TaskPublicationWork, TaskPushAdmission, TaskPushTarget,
 };
 pub use tasks::{
-    TASK_CYBER_POLICY_REFUSED, TaskAggregateReview, TaskCyberPolicyRefusal, TaskExport,
-    TaskExportNotice,
+    RollbackControlCoords, RollbackControlFrame, TASK_CYBER_POLICY_REFUSED, TaskAggregateReview,
+    TaskCyberPolicyRefusal, TaskExport, TaskExportNotice, decode_rollback_control_frame,
+    read_rollback_control_coords, renumber_rollback_control_frame, retarget_rollback_control_chain,
 };
 mod work_truth;
 pub use work_truth::{CheckpointRestoreIntent, GIT_CHECKPOINT, HandoffTaskBinding, JournalTurn};

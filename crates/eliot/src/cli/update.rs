@@ -24,12 +24,12 @@ use eliot_core::{
     Agent, Command, CommandState, UPDATE_STOP_PREPARATION_ARG, UPDATE_STOP_RESUME_ARG,
 };
 use eliot_daemon::operator::{
-    RESTART_CONTINUATION_BRIEF_SCHEMA, STORE_REPLACEMENT_PROTOCOL, StoreReplacementReplay,
-    binary_sha256, complete_legacy_update_backup, continue_after_restart,
+    ADOPT_CONTROL_SCHEMA_VERSION, RESTART_CONTINUATION_BRIEF_SCHEMA, STORE_REPLACEMENT_PROTOCOL,
+    StoreReplacementReplay, binary_sha256, complete_legacy_update_backup, continue_after_restart,
     copy_rollback_store_for_update_check, copy_store_for_update_check, discard_update_backup,
-    lock_offline, lock_transition, record_update_health_decision, replacement_data_dir,
-    restore_update_backup, running_binary, update_backup_path, verify_update_backup,
-    verify_update_unpublished,
+    lock_offline, lock_transition, preflight_rollback_controls, record_update_health_decision,
+    replacement_data_dir, restore_update_backup, running_binary, update_backup_path,
+    verify_update_backup, verify_update_unpublished,
 };
 use futures_util::{StreamExt, stream};
 use serde_json::{Value, json};
@@ -354,6 +354,12 @@ async fn run_update(
     .map_err(Failure::for_read)?;
     #[cfg(not(target_os = "linux"))]
     let supervised = false;
+    // Releases that predate the reader-version advertisement but ship a
+    // schema from which every release reads adoption frames count as
+    // readers; anything older gets journal surgery plus its proof.
+    let control_reader = previous.control_reader_version.max(u8::from(
+        previous.store_schema >= ADOPT_CONTROL_SCHEMA_VERSION,
+    ));
     let previous = PreviousRelease {
         binary: &previous_binary,
         working_directory: previous_working_directory,
@@ -362,6 +368,7 @@ async fn run_update(
         store_schema: previous_schema,
         schema_advancing,
         replay,
+        control_reader,
         #[cfg(target_os = "linux")]
         supervised,
     };
@@ -723,6 +730,7 @@ struct PreviousRelease<'a> {
     store_schema: i64,
     schema_advancing: bool,
     replay: Option<StoreReplacementReplay>,
+    control_reader: u8,
     #[cfg(target_os = "linux")]
     supervised: bool,
 }
@@ -1713,13 +1721,38 @@ async fn rollback(
                 ));
             }
             if restore_needed {
-                restore_update_backup(
+                // A previous release that reads adoption frames replays the
+                // journal as-is; only reader 0 needs surgery plus its proof.
+                if previous.control_reader == 0 {
+                    // Prove on copies that the previous release boots after
+                    // journal surgery before touching the live Store.
+                    let preflight =
+                        preflight_rollback_controls(path, backup.id).map_err(|error| {
+                            rollback_preflight_failure(
+                                error.code,
+                                format!(
+                                    "previous release cannot boot after rollback journal surgery: {}",
+                                    error.message
+                                ),
+                            )
+                        })?;
+                    pending["preflight_dropped_controls"] = json!(preflight.dropped);
+                }
+                let report = restore_update_backup(
                     path, backup.id, previous.daemon, previous.sha256,
-                    replay, &offline,
+                    replay, previous.control_reader, &offline,
                 )
-                    .map_err(|error| {
-                        Failure::for_read(error.with_where("update.rollback.store_replacement"))
-                    })?;
+                .map_err(|error| {
+                    Failure::for_read(error.with_where("update.rollback.store_replacement"))
+                })?;
+                pending["dropped_controls"] = json!(report.dropped);
+                if !report.dropped.is_empty() {
+                    pending["dropped_controls_notice"] = json!(
+                        "Rollback dropped Task controls the previous release cannot replay; \
+                         re-create them (re-adopt sessions) if still needed."
+                    );
+                }
+                persist_health_decision(path, backup.restart_id, &mut pending);
                 store_restored = true;
             }
         }
@@ -1995,6 +2028,8 @@ struct ReleaseInfo {
     backup_update: bool,
     #[serde(default)]
     store_replacement_protocol: u8,
+    #[serde(default)]
+    control_reader_version: u8,
     #[serde(default)]
     update_readiness_v1: bool,
     #[cfg(target_os = "linux")]
