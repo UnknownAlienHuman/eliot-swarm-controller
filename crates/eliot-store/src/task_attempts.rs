@@ -7805,6 +7805,7 @@ impl Store {
                     &value,
                     std::slice::from_ref(&event),
                     now,
+                    None,
                 )?;
                 let events = std::iter::once(event)
                     .chain(audit(&value, true)?)
@@ -7862,6 +7863,7 @@ impl Store {
                 &value,
                 &events,
                 now,
+                None,
             )?;
             events.extend(audit(&value, false)?);
             Ok(Change { value, events })
@@ -8159,6 +8161,7 @@ impl Store {
             secrets,
             now,
             false,
+            None,
         )
     }
 
@@ -8176,6 +8179,7 @@ impl Store {
         secrets: &core::SecretPolicy,
         now: i64,
         restoring: bool,
+        replay_adopt: Option<super::tasks::AdoptReplayExpectation>,
     ) -> Result<Change<TaskAdoptResponse>> {
         if principal != "owner" {
             return Err(Error::new(
@@ -8203,6 +8207,10 @@ impl Store {
         self.ensure_committed_reads()?;
         let admission =
             TaskAdmission::prepare(principal, &request.id, "task.adopt", request, secrets, now)?;
+        let admission = match replay_adopt {
+            Some(expected) => admission.with_replay_adopt(expected),
+            None => admission,
+        };
         let request_digest = canonical::digest_serializable(request)?;
         let claim_digest = canonical::digest_serializable(claim)?;
         self.task_write(|tx| {
@@ -8404,6 +8412,7 @@ impl Store {
         claim: &TaskClaimInput,
         secrets: &core::SecretPolicy,
         now: i64,
+        replay_adopt: super::tasks::AdoptReplayExpectation,
     ) -> Result<()> {
         request.validate()?;
         self.ensure_committed_reads()?;
@@ -8421,6 +8430,7 @@ impl Store {
             secrets,
             now,
             true,
+            Some(replay_adopt),
         )?;
         Ok(())
     }
@@ -9091,17 +9101,18 @@ impl Store {
         .transpose()
     }
 
-    /// True when a retained adoption claim names a different route scope
-    /// than the given binding. Missing bindings never match: binding a
-    /// session adopted for one route to another harness is refused.
-    fn adoption_route_mismatch(
-        claim: &TaskClaimInput,
-        binding: &AcceptedRouteBinding,
-    ) -> Result<bool> {
+    /// True when a retained adoption claim names a session owned by a
+    /// different harness or account than the given binding. Routine route
+    /// drift (model, verified version, profile revision, route id) keeps the
+    /// same session owner and still binds. Missing bindings never match:
+    /// binding a session adopted for one harness to another is refused, and
+    /// cancel plus re-adopt is the only way out of a true cross-harness
+    /// mismatch. No re-bind exists because the session itself cannot move.
+    fn adoption_route_mismatch(claim: &TaskClaimInput, binding: &AcceptedRouteBinding) -> bool {
         let Some(retained) = claim.route_binding.as_ref() else {
-            return Ok(true);
+            return true;
         };
-        Ok(retained.scope()? != binding.scope()?)
+        !retained.same_session_owner(binding)
     }
 
     /// Bind a gate-waiting adoption when its approval-time claim admits an
@@ -9119,7 +9130,7 @@ impl Store {
             Self::pending_adoption_claim_on(tx, &input.task_id)?,
             input.route_binding.as_ref(),
         ) {
-            (Some(retained), Some(binding)) => Self::adoption_route_mismatch(&retained, binding)?,
+            (Some(retained), Some(binding)) => Self::adoption_route_mismatch(&retained, binding),
             (Some(_), None) => true,
             (None, _) => false,
         };

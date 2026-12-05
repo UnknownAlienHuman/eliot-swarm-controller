@@ -394,6 +394,29 @@ pub(super) struct TaskAdmission<'a> {
     digest: Vec<u8>,
     trigger: Option<crate::TriggerAdmission<'a>>,
     remote: Option<RemoteFence>,
+    replay_adopt: Option<AdoptReplayExpectation>,
+}
+
+/// Original control frame a `task.adopt` replay must reproduce. Response and
+/// event encodings changed across releases (the adoption `state` field did
+/// not exist before the claim gate), so replay compares by decoded outcome
+/// instead of raw bytes and keeps the original frame verbatim on a match.
+pub(super) struct AdoptReplayExpectation {
+    raw: String,
+    hash: String,
+    outcome: String,
+    seq: i64,
+}
+
+impl AdoptReplayExpectation {
+    pub(super) fn new(raw: &str, hash: &str, outcome: &str, seq: i64) -> Self {
+        Self {
+            raw: raw.to_owned(),
+            hash: hash.to_owned(),
+            outcome: outcome.to_owned(),
+            seq,
+        }
+    }
 }
 
 pub(super) struct TaskAdmissionOutcome<T> {
@@ -429,7 +452,13 @@ impl<'a> TaskAdmission<'a> {
             digest,
             trigger: None,
             remote: None,
+            replay_adopt: None,
         })
+    }
+
+    pub(super) fn with_replay_adopt(mut self, expected: AdoptReplayExpectation) -> Self {
+        self.replay_adopt = Some(expected);
+        self
     }
 
     fn commit(
@@ -477,6 +506,7 @@ impl<'a> TaskAdmission<'a> {
             digest,
             trigger,
             remote,
+            replay_adopt,
         } = self;
         if let Some(value) = replay(tx, id, principal, method, &digest)? {
             return Ok(Change {
@@ -551,7 +581,17 @@ impl<'a> TaskAdmission<'a> {
             events.push(fence.audit_tx(tx, now, id, method, &project, outcome)?);
         }
         record_task_control_tx(
-            tx, control, principal, method, &digest, payload, secrets, &value, &events, now,
+            tx,
+            control,
+            principal,
+            method,
+            &digest,
+            payload,
+            secrets,
+            &value,
+            &events,
+            now,
+            replay_adopt,
         )?;
         if let Some(trigger) = trigger {
             trigger.complete_tx(tx)?;
@@ -1551,6 +1591,7 @@ impl Store {
                     })?,
                     secrets,
                     record.at,
+                    AdoptReplayExpectation::new(raw, &hash, &record.outcome, record.seq),
                 ),
                 "task.edit" => self
                     .edit_task_with_dependency_gate(
@@ -2123,6 +2164,39 @@ fn control_submission_method(method: &str) -> &str {
     }
 }
 
+/// Outcome digest of a `task.adopt` result as a binary predating the adoption
+/// `state` field encoded it: `state` removed from the response and from the
+/// adopted/pending event data, then re-encoded through the same structs so
+/// field order matches the original bytes. Claim-event bytes are untouched:
+/// the claim flow did not change across the releases that wrote adopt frames.
+fn adopt_compat_outcome(response: &impl serde::Serialize, events: &[Event]) -> Result<String> {
+    let mut response_value = serde_json::to_value(response)
+        .map_err(|_| control_error("Task adoption replay response is not JSON"))?;
+    if let Some(object) = response_value.as_object_mut() {
+        let _removed = object.remove("state");
+    }
+    let mut events_value = serde_json::to_value(events)
+        .map_err(|_| control_error("Task adoption replay events are not JSON"))?;
+    if let Some(items) = events_value.as_array_mut() {
+        for item in items {
+            let is_adopt = item
+                .get("kind")
+                .and_then(Value::as_str)
+                .is_some_and(|kind| kind == "task.adopted" || kind == "task.adoption_pending");
+            if is_adopt && let Some(data) = item.get_mut("data").and_then(Value::as_object_mut) {
+                let _removed = data.remove("state");
+            }
+        }
+    }
+    let response: core::api::TaskAdoptResponse = serde_json::from_value(response_value)
+        .map_err(|_| control_error("Task adoption replay response changed shape"))?;
+    let events: Vec<Event> = serde_json::from_value(events_value)
+        .map_err(|_| control_error("Task adoption replay events changed shape"))?;
+    Ok(core::task_revision_digest(
+        encode_json(&(&response, &events))?.as_bytes(),
+    ))
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "The journal frame binds the original command to its transaction and outcome"
@@ -2138,6 +2212,7 @@ pub(super) fn record_task_control_tx(
     response: &impl serde::Serialize,
     events: &[Event],
     at: i64,
+    replay_adopt: Option<AdoptReplayExpectation>,
 ) -> Result<()> {
     let Some((before, context)) = context else {
         return Ok(());
@@ -2175,6 +2250,30 @@ pub(super) fn record_task_control_tx(
             "Task adoption claim contains a credential",
         ));
     }
+    let outcome = core::task_revision_digest(encode_json(&(response, events))?.as_bytes());
+    if method == "task.adopt"
+        && let Some(expected) = replay_adopt
+        && outcome != expected.outcome
+    {
+        let compat = adopt_compat_outcome(response, events)?;
+        if compat != expected.outcome {
+            return Err(control_error(CONTROL_REPLAY_MISMATCH));
+        }
+        // Decoded-equivalent pre-upgrade frame: keep the original
+        // bytes verbatim so the journal, the watermark chain and any
+        // older reader see exactly what was admitted.
+        let changed = tx
+            .execute(
+                "UPDATE task_admissions
+                 SET control_seq=?2,control_hash=?3,control_record=?4 WHERE id=?1",
+                params![id.clone(), expected.seq, expected.hash, expected.raw],
+            )
+            .map_err(sql_error!())?;
+        if changed != 1 {
+            return Err(control_error("owner control has no admission receipt"));
+        }
+        return Ok(());
+    }
     let record = ControlRecord {
         version: 1,
         seq: previous_seq
@@ -2190,7 +2289,7 @@ pub(super) fn record_task_control_tx(
         before,
         after: event_high_water(tx)?,
         context,
-        outcome: core::task_revision_digest(encode_json(&(response, events))?.as_bytes()),
+        outcome,
         dependency_gate: method == "task.edit"
             && events
                 .iter()

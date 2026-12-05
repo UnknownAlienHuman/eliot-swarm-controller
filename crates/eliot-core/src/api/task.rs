@@ -182,14 +182,6 @@ pub enum TaskAdoptionState {
     Refused,
 }
 
-impl TaskAdoptionState {
-    /// Admitted responses predate the state field: omitting it keeps
-    /// control-log replay byte-identical for pre-upgrade records.
-    fn is_admitted(&self) -> bool {
-        matches!(self, TaskAdoptionState::Admitted)
-    }
-}
-
 #[derive(Clone, Debug, JsonSchema, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct TaskAdoptResponse {
@@ -199,7 +191,11 @@ pub struct TaskAdoptResponse {
     pub attempt_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub start_id: Option<String>,
-    #[serde(default, skip_serializing_if = "TaskAdoptionState::is_admitted")]
+    /// Always serialized: the admitted encoding must stay identical to the
+    /// one current main writes, so control-log replay matches in both
+    /// directions. Pre-upgrade records without the field still decode via
+    /// the default; replay compares those by decoded outcome.
+    #[serde(default)]
     pub state: TaskAdoptionState,
 }
 
