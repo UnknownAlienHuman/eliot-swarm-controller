@@ -256,58 +256,82 @@ impl Directory {
 
     /// POSIX cannot unlink a directory by inode. Move the public name into
     /// private staging, then verify the captured directory before removal.
-    /// The stage name is stable so offline cleanup can resume after a crash.
+    /// The caller persists the rollback fence before the move can take effect.
     #[cfg(target_os = "linux")]
     pub(crate) fn cleanup_staged_directory(
         &self,
         name: &std::ffi::OsStr,
         expected: &str,
+        mut journal: impl FnMut(&Self, &std::ffi::OsStr, Option<&Self>) -> Result<()>,
         remove: impl FnOnce(&Self, &Path) -> std::io::Result<bool>,
     ) -> Result<()> {
+        if !self.cleanup_child_matches(name, expected)? {
+            return Ok(());
+        }
         let stage_name = cleanup_stage_name(name);
-        let stage = match self.open_cleanup_stage(&stage_name, false)? {
-            Some(stage) => stage,
-            None if !self.cleanup_child_matches(name, expected)? => return Ok(()),
-            None => self
-                .open_cleanup_stage(&stage_name, true)?
-                .ok_or_else(refused)?,
-        };
+        let stage = self
+            .open_cleanup_stage(&stage_name, true)?
+            .ok_or_else(refused)?;
         let entry = std::ffi::OsStr::new(STAGED_CLEANUP_DIRECTORY);
         let path = stage.path.join(entry);
         match std::fs::symlink_metadata(stage.direct_child_path(&path).map_err(io)?) {
-            Ok(_) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                match native::move_cleanup_entry(self.handle(), name, stage.handle(), entry) {
-                    Ok(()) => {}
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                        native::remove_stage_dir(self.handle(), stage.handle(), &stage_name);
-                        return Ok(());
-                    }
-                    Err(error) => return Err(io(error)),
-                }
-            }
+            Ok(_) => return Err(refused()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => return Err(io(error)),
         }
-        if !stage.cleanup_child_matches(entry, expected)? || !remove(&stage, &path).map_err(io)? {
-            native::move_cleanup_entry(stage.handle(), entry, self.handle(), name).map_err(io)?;
+        native::sync(self.handle()).map_err(io)?;
+        journal(self, name, Some(&stage))?;
+        match native::move_cleanup_entry(self.handle(), name, stage.handle(), entry) {
+            Ok(()) => {
+                if !stage.cleanup_child_matches(entry, expected)?
+                    || !remove(&stage, &path).map_err(io)?
+                {
+                    native::move_cleanup_entry(stage.handle(), entry, self.handle(), name)
+                        .map_err(io)?;
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(io(error)),
         }
+        native::sync(stage.handle()).map_err(io)?;
+        native::sync(self.handle()).map_err(io)?;
+        journal(self, name, None)?;
         native::remove_stage_dir(self.handle(), stage.handle(), &stage_name);
         Ok(())
     }
 
-    /// Restore an interrupted empty-root removal before reading chat records.
+    /// Restore the public entry captured by the journal, without overwriting a
+    /// replacement. Persist the restored name before the fence can be cleared.
     #[cfg(target_os = "linux")]
-    pub(crate) fn restore_staged_cleanup(&self, name: &std::ffi::OsStr) -> Result<()> {
+    pub(crate) fn restore_staged_cleanup(
+        &self,
+        name: &std::ffi::OsStr,
+        expected_stage: &str,
+        settle: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
         let stage_name = cleanup_stage_name(name);
-        if let Some(stage) = self.open_cleanup_stage(&stage_name, false)? {
-            let entry = std::ffi::OsStr::new(STAGED_CLEANUP_DIRECTORY);
-            match native::move_cleanup_entry(stage.handle(), entry, self.handle(), name) {
-                Ok(()) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => return Err(io(error)),
-            }
-            native::remove_stage_dir(self.handle(), stage.handle(), &stage_name);
+        let changed = || {
+            Error::new(
+                ErrorCode::IdentityChanged,
+                "stand chat staging directory changed",
+            )
+        };
+        let stage = self
+            .open_cleanup_stage(&stage_name, false)?
+            .ok_or_else(changed)?;
+        if stage.identity()? != expected_stage {
+            return Err(changed());
         }
+        let entry = std::ffi::OsStr::new(STAGED_CLEANUP_DIRECTORY);
+        match native::move_cleanup_entry(stage.handle(), entry, self.handle(), name) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(io(error)),
+        }
+        native::sync(stage.handle()).map_err(io)?;
+        native::sync(self.handle()).map_err(io)?;
+        settle()?;
+        native::remove_stage_dir(self.handle(), stage.handle(), &stage_name);
         Ok(())
     }
 

@@ -196,6 +196,7 @@ pub(crate) async fn up(
         owner_token_sha256: None,
         root_identity: Some(root_identity),
         pending_write_guard: None,
+        pending_chat_cleanup: None,
         settled_external_worktrees: Vec::new(),
         settled_external_branches: Vec::new(),
     };
@@ -436,6 +437,9 @@ async fn down_inner(path: &Path, pruner: Option<&StandPruneAgent>) -> Result<Dow
     let mut record = located.record.clone();
     require_prune_registrant(pruner, &record)?;
     let finish_removed = |record: &StandRegistration| -> Result<DownOutcome, Failure> {
+        record
+            .require_chat_cleanup_settled()
+            .map_err(Failure::for_read)?;
         remove_stand_registration(&located.registry, &reg_name).map_err(Failure::for_read)?;
         Ok(DownOutcome {
             state: "removed",
@@ -536,7 +540,8 @@ async fn down_inner(path: &Path, pruner: Option<&StandPruneAgent>) -> Result<Dow
         record.removing_pid = Some(daemon_pid.unwrap_or_default());
         write_stand_registration(&registry, &reg_name, &record).map_err(Failure::for_read)?;
         if !read_only_copy && !unpublished {
-            cleanup_stand_chats(&root).map_err(Failure::for_mutation)?;
+            cleanup_stand_chats(&root, &registry, &reg_name, &mut record)
+                .map_err(Failure::for_mutation)?;
         }
         remove_offline_stand_root(&root, offline).map_err(Failure::for_read)?;
         remove_stand_registration(&registry, &reg_name).map_err(Failure::for_read)?;
@@ -891,6 +896,10 @@ pub(crate) async fn prune(json_output: bool) -> Result<u8, Failure> {
             match (|| {
                 let _removal = lock_stand_removal(&root).map_err(Failure::for_read)?;
                 let located = locate_stand_registration(&root).map_err(Failure::for_read)?;
+                located
+                    .record
+                    .require_chat_cleanup_settled()
+                    .map_err(Failure::for_read)?;
                 if !fs::symlink_metadata(&root)
                     .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
                 {

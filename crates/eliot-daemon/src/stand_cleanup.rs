@@ -61,6 +61,14 @@ pub struct StandWriteGuardJournal {
     pub journal: serde_json::Value,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StandChatCleanupJournal {
+    path: PathBuf,
+    parent_identity: String,
+    stage_identity: String,
+}
+
 /// One stand-created managed worktree, recorded in the external registration
 /// by the stand daemon before Git creates it. Cleanup trusts repository,
 /// branch and creation OID only when the stand Store agrees with this record.
@@ -109,10 +117,25 @@ pub struct StandRegistration {
     pub root_identity: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_write_guard: Option<StandWriteGuardJournal>,
+    /// Older teardown binaries refuse this registration while a chat may be staged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_chat_cleanup: Option<StandChatCleanupJournal>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub settled_external_worktrees: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub settled_external_branches: Vec<String>,
+}
+
+impl StandRegistration {
+    pub fn require_chat_cleanup_settled(&self) -> Result<()> {
+        if self.pending_chat_cleanup.is_some() {
+            return Err(Error::new(
+                ErrorCode::Busy,
+                "stand has interrupted chat cleanup; finish recovery before removing its records",
+            ));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -468,6 +491,12 @@ pub fn write_stand_registration(
 ) -> Result<()> {
     let bytes = serde_json::to_vec(registration)
         .map_err(|_| Error::new(ErrorCode::Internal, "encode stand registration"))?;
+    if bytes.len() as u64 > MAX_RECORD_BYTES {
+        return Err(Error::new(
+            ErrorCode::Unavailable,
+            "stand registration exceeds its read limit",
+        ));
+    }
     write_stand_record(registry, name, &bytes)
 }
 
@@ -1502,6 +1531,7 @@ pub fn check_nested_roots(root: &Path) -> Result<()> {
 
 pub fn remove_offline_stand_root(root: &Path, offline: DaemonLock) -> Result<()> {
     let registration = locate_stand_registration(root)?.record;
+    registration.require_chat_cleanup_settled()?;
     remove_pinned_offline_stand_root(pinned_stand_root(root, &registration)?, offline, None)
 }
 
@@ -2135,8 +2165,75 @@ pub(crate) async fn plan_external_git(
 
 /// Remove recorded chat workspaces only after external worktree cleanup permits
 /// stand removal. An explicit chats root belongs to the operator.
+pub fn cleanup_stand_chats(
+    stand_root: &Path,
+    registry: &Path,
+    reg_name: &str,
+    registration: &mut StandRegistration,
+) -> Result<()> {
+    if let Some(pending) = registration.pending_chat_cleanup.clone() {
+        restore_pending_chat_cleanup(&pending, || {
+            registration.pending_chat_cleanup = None;
+            write_stand_registration(registry, reg_name, registration)
+        })?;
+    }
+    cleanup_derived_stand_chats(stand_root, &mut |parent, name, stage| {
+        registration.pending_chat_cleanup = match stage {
+            Some(stage) => Some(StandChatCleanupJournal {
+                path: parent.path.join(name),
+                parent_identity: parent.identity()?,
+                stage_identity: stage.identity()?,
+            }),
+            None => None,
+        };
+        write_stand_registration(registry, reg_name, registration)
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn restore_pending_chat_cleanup(
+    pending: &StandChatCleanupJournal,
+    settle: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    let (parent, name) = pending
+        .path
+        .parent()
+        .zip(pending.path.file_name())
+        .ok_or_else(|| {
+            Error::new(
+                ErrorCode::SourceIntegrity,
+                "stand chat cleanup path is invalid",
+            )
+        })?;
+    let parent = Directory::open(parent)?;
+    if parent.identity()? != pending.parent_identity {
+        return Err(Error::new(
+            ErrorCode::IdentityChanged,
+            "stand chat cleanup parent changed",
+        ));
+    }
+    // The public name may have been replaced just before it was captured.
+    // Recovery restores whatever was moved, even when its identity means
+    // cleanup would have refused to delete it.
+    parent.restore_staged_cleanup(name, &pending.stage_identity, settle)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn restore_pending_chat_cleanup(
+    _pending: &StandChatCleanupJournal,
+    _settle: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    Err(Error::new(
+        ErrorCode::Unsupported,
+        "stand chat recovery requires Linux",
+    ))
+}
+
 #[cfg(any(windows, target_os = "linux"))]
-pub fn cleanup_stand_chats(stand_root: &Path) -> Result<()> {
+fn cleanup_derived_stand_chats(
+    stand_root: &Path,
+    journal: &mut impl FnMut(&Directory, &std::ffi::OsStr, Option<&Directory>) -> Result<()>,
+) -> Result<()> {
     if !matches!(crate::config::load_daemon_config(stand_root), Ok(config) if config.chats_root.is_none())
     {
         return Ok(());
@@ -2157,12 +2254,6 @@ pub fn cleanup_stand_chats(stand_root: &Path) -> Result<()> {
         let key = path_comparison_key(&resolved);
         if owner.as_ref() == Some(&key) {
             continue;
-        }
-        #[cfg(target_os = "linux")]
-        if let Some((parent, name)) = resolved.parent().zip(resolved.file_name())
-            && let Ok(parent) = Directory::open(parent)
-        {
-            parent.restore_staged_cleanup(name)?;
         }
         if let Ok(directory) = Directory::open(&resolved) {
             roots.push((std::sync::Arc::new(directory), key));
@@ -2187,20 +2278,23 @@ pub fn cleanup_stand_chats(stand_root: &Path) -> Result<()> {
             };
             let parent_key = path_comparison_key(parent);
             if let Some((root, _)) = roots.iter().find(|(_, key)| *key == parent_key) {
-                remove_recorded_stand_chat(root, name, identity)?;
+                remove_recorded_stand_chat(root, name, identity, journal)?;
             }
         }
     }
     for (root, _) in roots {
         if let Some(root) = std::sync::Arc::into_inner(root) {
-            remove_empty_chats_root(root)?;
+            remove_empty_chats_root(root, journal)?;
         }
     }
     Ok(())
 }
 
 #[cfg(not(any(windows, target_os = "linux")))]
-pub fn cleanup_stand_chats(_stand_root: &Path) -> Result<()> {
+fn cleanup_derived_stand_chats(
+    _stand_root: &Path,
+    _journal: &mut impl FnMut(&Directory, &std::ffi::OsStr, Option<&Directory>) -> Result<()>,
+) -> Result<()> {
     Ok(())
 }
 
@@ -2209,6 +2303,7 @@ fn remove_recorded_stand_chat(
     root: &std::sync::Arc<Directory>,
     name: &std::ffi::OsStr,
     identity: &str,
+    _journal: &mut impl FnMut(&Directory, &std::ffi::OsStr, Option<&Directory>) -> Result<()>,
 ) -> Result<()> {
     let deadline = std::time::Instant::now() + Duration::from_secs(30);
     let path = root.path.join(name);
@@ -2235,15 +2330,19 @@ fn remove_recorded_stand_chat(
     root: &Directory,
     name: &std::ffi::OsStr,
     identity: &str,
+    journal: &mut impl FnMut(&Directory, &std::ffi::OsStr, Option<&Directory>) -> Result<()>,
 ) -> Result<()> {
-    root.cleanup_staged_directory(name, identity, |stage, path| {
+    root.cleanup_staged_directory(name, identity, journal, |stage, path| {
         crate::router::remove_dir_all(stage, path)?;
         Ok(true)
     })
 }
 
 #[cfg(windows)]
-fn remove_empty_chats_root(root: Directory) -> Result<()> {
+fn remove_empty_chats_root(
+    root: Directory,
+    _journal: &mut impl FnMut(&Directory, &std::ffi::OsStr, Option<&Directory>) -> Result<()>,
+) -> Result<()> {
     match root.try_remove_empty() {
         Ok(_) => Ok(()),
         Err(error)
@@ -2259,7 +2358,10 @@ fn remove_empty_chats_root(root: Directory) -> Result<()> {
 }
 
 #[cfg(target_os = "linux")]
-fn remove_empty_chats_root(root: Directory) -> Result<()> {
+fn remove_empty_chats_root(
+    root: Directory,
+    journal: &mut impl FnMut(&Directory, &std::ffi::OsStr, Option<&Directory>) -> Result<()>,
+) -> Result<()> {
     if root.entries().map_err(chat_cleanup_io)?.next().is_some() {
         return Ok(());
     }
@@ -2267,12 +2369,12 @@ fn remove_empty_chats_root(root: Directory) -> Result<()> {
         return Ok(());
     };
     let parent = Directory::open(parent)?;
-    parent.cleanup_staged_directory(name, &root.identity()?, |stage, path| match fs::remove_dir(
-        stage.direct_child_path(path)?,
-    ) {
-        Ok(()) => Ok(true),
-        Err(error) if error.kind() == std::io::ErrorKind::DirectoryNotEmpty => Ok(false),
-        Err(error) => Err(error),
+    parent.cleanup_staged_directory(name, &root.identity()?, journal, |stage, path| {
+        match fs::remove_dir(stage.direct_child_path(path)?) {
+            Ok(()) => Ok(true),
+            Err(error) if error.kind() == std::io::ErrorKind::DirectoryNotEmpty => Ok(false),
+            Err(error) => Err(error),
+        }
     })
 }
 
@@ -3331,7 +3433,7 @@ pub(crate) async fn apply_stand_artifact(
     tokio::task::spawn_blocking(move || {
         let _transition = transition;
         let _removal = removal;
-        cleanup_stand_chats(&pinned.root)?;
+        cleanup_stand_chats(&pinned.root, &registry, &reg_name, &mut registration)?;
         remove_pinned_offline_stand_root(pinned, offline, scratch_identity.as_deref())?;
         remove_stand_registration(&registry, &reg_name)
     })
