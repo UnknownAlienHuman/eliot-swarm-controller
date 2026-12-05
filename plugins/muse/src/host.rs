@@ -1588,6 +1588,7 @@ impl MusePlugin {
             || !status.ready
             || status.active_command_id.is_some()
             || status.active_turn_id.is_some()
+            || status.send_queued
             || status.source_unknown
             || status.needs_idle_proof
         {
@@ -1767,6 +1768,12 @@ impl MusePlugin {
             return Ok(json!({
                 "state": "rejected",
                 "reason": "Muse already has an active turn; configure the model between turns",
+            }));
+        }
+        if event_status.send_queued {
+            return Ok(json!({
+                "state": "rejected",
+                "reason": "Muse has a send queued for its next turn; configure the model between turns",
             }));
         }
         let deadline = Instant::now() + RPC_TIMEOUT;
@@ -2635,6 +2642,7 @@ impl MusePlugin {
                     && !event_status.stopped
                     && event_status.active_turn_id.is_none()
                     && event_status.active_command_id.is_none()
+                    && !event_status.send_queued
                     && !event_status.source_unknown
                     && !event_status.batch_unknown
                     && !event_status.needs_idle_proof

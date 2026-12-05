@@ -596,6 +596,19 @@ pub struct NativeTurnStartedNotification {
     pub view_cursor: String,
 }
 
+/// `turn/unqueued` params (SS3.6, SS4.5.1): a queued submit's reclaim
+/// durably won; its pre-minted turn never runs. Carries the reclaimed
+/// `turnId` and the `commandId` of the `turn/start` that queued it, so the
+/// parked send unblocks instead of stranding dispatched forever.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NativeTurnUnqueuedNotification {
+    pub command_id: String,
+    pub session_id: String,
+    pub turn_id: String,
+    pub view_cursor: String,
+}
+
 /// Durable MSP model task opening for an exact running turn.
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]

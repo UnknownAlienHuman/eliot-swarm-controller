@@ -55,9 +55,9 @@ use crate::native::{
         NativeSessionStartedNotification, NativeSessionTokenUsageNotification,
         NativeSessionViewHealthChangedNotification, NativeTurnCompletedNotification,
         NativeTurnModelAttemptStartedNotification, NativeTurnStartedNotification,
-        NativeTurnTerminal, NativeUserInputAnswerResult, NativeUserInputCancelResult,
-        NativeUserInputSettledNotification, NativeViewHealth, NativeWorkflowChild,
-        NativeWorkflowItemNotification, session_usage_from_context_usage,
+        NativeTurnTerminal, NativeTurnUnqueuedNotification, NativeUserInputAnswerResult,
+        NativeUserInputCancelResult, NativeUserInputSettledNotification, NativeViewHealth,
+        NativeWorkflowChild, NativeWorkflowItemNotification, session_usage_from_context_usage,
         session_usage_from_token_usage, turn_usage, turn_usage_from_native,
     },
 };
@@ -144,6 +144,10 @@ pub(crate) struct EventStatus {
     pub session_id: Option<String>,
     pub active_command_id: Option<String>,
     pub active_turn_id: Option<String>,
+    /// A send sits parked in `queued_send`: native owns the input but its
+    /// turn has not started. Idle gates (compact, configure, interrupt)
+    /// must treat this as non-idle even though no turn is active.
+    pub send_queued: bool,
     /// The retained generation's `unknown` turn id, when a resume continues
     /// it. Its late native facts name expected history: they are gapped,
     /// never replayed or associated, and never fail readiness. The turn
@@ -1732,6 +1736,7 @@ impl EventProcessor {
                 ));
             }
             self.queued_send = Some(send);
+            self.status.send_queued = true;
             return self.associate_queued_turn().await;
         }
         self.associate_turn(send).await?;
@@ -1761,6 +1766,7 @@ impl EventProcessor {
                 "Muse queued send association disappeared",
             )
         })?;
+        self.status.send_queued = false;
         self.associate_turn(send).await?;
         Ok(true)
     }
@@ -3151,6 +3157,48 @@ impl EventProcessor {
                         .await?
                     }
                 }
+            }
+            "turn/unqueued" => {
+                let notification: NativeTurnUnqueuedNotification = serde_json::from_value(params)
+                    .map_err(|_| {
+                    Error::new(
+                        ErrorCode::NativeProtocol,
+                        "Muse turn/unqueued did not match the 1.4 schema",
+                    )
+                })?;
+                if self.status.session_id.as_deref() != Some(notification.session_id.as_str()) {
+                    return Ok(());
+                }
+                let parked = self.queued_send.as_ref().is_some_and(|send| {
+                    send.native_command_id == notification.command_id
+                        && send.turn_id == notification.turn_id
+                });
+                if !parked {
+                    // Replay, duplicate, or a reclaim for a submit this
+                    // session never parked: idempotent no-op, never a gap.
+                    return Ok(());
+                }
+                let send = self.queued_send.take().ok_or_else(|| {
+                    Error::new(
+                        ErrorCode::Internal,
+                        "Muse queued send association disappeared",
+                    )
+                })?;
+                self.status.send_queued = false;
+                self.pending_native_starts.remove(&send.native_command_id);
+                // The pre-minted turn never runs and no turn/started or
+                // turn/completed will follow for it: settle the stranded
+                // send through the daemon instead of leaving it
+                // dispatched forever.
+                let session_id = self.status.session_id.as_deref().unwrap_or_default();
+                let native_id =
+                    event_id(session_id, &send.turn_id, &send.turn_id, "turn.unqueued")?;
+                self.commit_event(
+                    "turn.unqueued",
+                    native_id,
+                    json!({"command_id": send.command_id, "turn_id": send.turn_id}),
+                )
+                .await?;
             }
             "turn/modelAttemptStarted" => {
                 let notification: NativeTurnModelAttemptStartedNotification =
