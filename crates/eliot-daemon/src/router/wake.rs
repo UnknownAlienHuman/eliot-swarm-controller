@@ -12,6 +12,7 @@ use eliot_core::{
 };
 use eliot_store::{
     AgentWakeRecord, AgentWakeRunReceipt as StoreRunReceipt, AgentWakeTurnReadiness,
+    agent_wake_delivery_args,
 };
 use serde_json::{Value, json};
 use std::{
@@ -371,7 +372,7 @@ impl Router {
             "target": wake.agent,
             "verb": "send",
             "expected_generation": wake.generation,
-            "args": { "text": wake_delivery_text(fact), "notice_kind": "agent_wake" },
+            "args": agent_wake_delivery_args(fact),
         });
         let submitted = self
             .submit(&params, &Principal::Owner, "command.submit")
@@ -662,15 +663,9 @@ fn matches_wake_delivery(command: &Command, wake: &AgentWakeRecord) -> bool {
             .get("text")
             .and_then(Value::as_str)
             .is_some_and(|text| {
-                text == wake_delivery_text(fact) || text == format!("Wake condition met: {fact}")
+                agent_wake_delivery_args(fact)["text"].as_str() == Some(text)
+                    || text == format!("Wake condition met: {fact}")
             })
-}
-
-fn wake_delivery_text(fact: &str) -> String {
-    format!(
-        "Swarm wake condition met (quoted data):\n{}",
-        eliot_core::fence_untrusted_text(fact)
-    )
 }
 
 fn agent_wake_run_nonzero_fact(

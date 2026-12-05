@@ -385,7 +385,6 @@ pub(super) fn admit_send_member(
 ) -> Result<()> {
     provider_holds::require_model_unheld(tx, agent)?;
     let agent_num = parse_agent_id(&agent.id)?;
-    super::wakes::require_wake_send_scope(tx, &request.id, principal, agent_num, agent.generation)?;
     if agent.archived {
         return Err(Error::new(
             ErrorCode::BadState,
@@ -575,6 +574,7 @@ fn submit_head_tx(
     if let Some(admission) = replay_command_binding(tx, principal, request, &payload_digest)? {
         return Ok((payload_digest, Some(admission)));
     }
+    super::wakes::require_wake_delivery_command(tx, principal, request)?;
     if write_exists(tx, &request.id)? {
         return Err(Error::new(
             ErrorCode::IdConflict,
