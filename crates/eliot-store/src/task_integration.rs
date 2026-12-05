@@ -228,7 +228,11 @@ pub enum TaskPushAdmission {
 }
 
 pub enum TaskPublicationWork {
-    Step(Box<TaskIntegrationStep>),
+    Step {
+        id: String,
+        common_dir: String,
+        recovering: bool,
+    },
     Candidate {
         task_id: String,
         project_id: String,
@@ -275,8 +279,11 @@ impl Store {
                     project_id,
                     common_dir,
                 }),
-                None => read_step(&self.connection, &id)
-                    .map(|step| TaskPublicationWork::Step(Box::new(step))),
+                None => Ok(TaskPublicationWork::Step {
+                    id,
+                    common_dir,
+                    recovering: false,
+                }),
             }
         })
         .collect()
@@ -287,19 +294,20 @@ impl Store {
         current_candidate(&self.connection, task)
     }
 
-    pub fn expired_origin_step(&self, now: i64) -> Result<Option<TaskIntegrationStep>> {
+    pub fn expired_origin_step(&self, now: i64) -> Result<Option<TaskPublicationWork>> {
         self.ensure_committed_reads()?;
         let due = now.saturating_sub(ORIGIN_RECOVERY_BACKOFF_MS);
-        let id: Option<String> = db!(self.connection.query_row(
-            "SELECT id FROM integration_steps WHERE kind<>'cleanup' AND state IN ('planned','sending')
+        Ok(db!(self.connection.query_row(
+            "SELECT id,common_dir FROM integration_steps WHERE kind<>'cleanup' AND state IN ('planned','sending')
                AND outcome='remote_unreadable' AND updated_at<=?1
              ORDER BY updated_at,id LIMIT 1",
             [due],
-            |row| row.get(0),
-        ).optional());
-        id.as_deref()
-            .map(|id| read_step(&self.connection, id))
-            .transpose()
+            |row| Ok(TaskPublicationWork::Step {
+                id: row.get(0)?,
+                common_dir: row.get(1)?,
+                recovering: true,
+            }),
+        ).optional()))
     }
 
     pub fn integration_step(&self, id: &str) -> Result<TaskIntegrationStep> {
@@ -1999,6 +2007,111 @@ const PUBLICATION_QUEUE_HEADS: &str = "WITH heads AS (
            AND NOT EXISTS(SELECT 1 FROM integration_steps s WHERE s.common_dir=p.repo_common_dir AND s.kind<>'cleanup'
                           AND s.state IN ('planned','sending','unknown'))
          )";
+
+/// Name what currently keeps a queued change Task out of `queued_publications`,
+/// then check whether its frozen Candidate is readable. None means this
+/// repository is eligible for publication work.
+pub(crate) fn queued_publication_blocker_on(
+    conn: &Connection,
+    task: &str,
+) -> Result<Option<String>> {
+    let Some((ticket, kind, attempt, attempt_status, repository)) = db!(conn
+        .query_row(
+            "SELECT t.queue_ticket,json_extract(t.result,'$.kind'),a.attempt_id,a.status,p.repo_common_dir
+             FROM tasks t JOIN project_registrations p ON p.id=t.project_id
+             LEFT JOIN task_attempts a ON a.task_id=t.id AND a.attempt_id=t.current_attempt_id
+             WHERE t.id=?1 AND t.status='queued'",
+            [task],
+            |row| Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, Option<String>>(1)?,
+                row.get::<_, Option<String>>(2)?,
+                row.get::<_, Option<String>>(3)?,
+                row.get::<_, String>(4)?,
+            )),
+        )
+        .optional())
+    else {
+        return Ok(None);
+    };
+    if kind.as_deref() != Some("change") {
+        return Ok(None);
+    }
+    if ticket <= 0 {
+        return Ok(Some(
+            "The Task has no publication ticket, so the integrator cannot select it.".to_owned(),
+        ));
+    }
+    let step = db!(conn
+        .query_row(
+            "SELECT s.id,s.task_id,s.kind,s.state,s.outcome,t.status,t.held_reason
+             FROM integration_steps s JOIN tasks t ON t.id=s.task_id
+             WHERE s.common_dir=?1 AND s.kind<>'cleanup' AND s.state IN ('planned','sending','unknown')
+             ORDER BY s.updated_at,s.id LIMIT 1",
+            [&repository],
+            |row| {
+                let (step, owner, kind, state) = (
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                );
+                let outcome = row
+                    .get::<_, Option<String>>(4)?
+                    .map(|outcome| format!(", {outcome}"))
+                    .unwrap_or_default();
+                let holder = if owner == task {
+                    "This Task".to_owned()
+                } else {
+                    let held = row
+                        .get::<_, Option<String>>(6)?
+                        .map(|held| format!(" at {held}"))
+                        .unwrap_or_default();
+                    format!("Task {owner} ({}{held})", row.get::<_, String>(5)?)
+                };
+                Ok(format!(
+                    "{holder} holds this repository's open {kind} step {step} ({state}{outcome}). \
+                     Publication resumes after that step settles."
+                ))
+            },
+        )
+        .optional());
+    if step.is_some() {
+        return Ok(step);
+    }
+    let head: Option<(String, String)> = db!(conn
+        .query_row(
+            "SELECT t.id,t.status FROM tasks t JOIN project_registrations p ON p.id=t.project_id
+             WHERE p.repo_common_dir=?1 AND t.status IN ('queued','review') AND t.queue_ticket>0
+               AND json_extract(t.result,'$.kind')='change'
+             ORDER BY t.queue_ticket,t.id LIMIT 1",
+            [&repository],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional());
+    if let Some((head, status)) = head
+        && head != task
+    {
+        return Ok(Some(format!(
+            "Waiting behind Task {head} ({status}) at the head of this repository's publication queue."
+        )));
+    }
+    match (attempt, attempt_status) {
+        (Some(_), Some(status)) if matches!(status.as_str(), "parked" | "stopped") => {
+            match current_candidate(conn, task) {
+                Ok(_) => Ok(None),
+                Err(error) if error.code == ErrorCode::StaleSubject => Ok(Some(*error.message)),
+                Err(error) => Err(error),
+            }
+        }
+        (Some(attempt), Some(status)) => Ok(Some(format!(
+            "Publication waits for Attempt {attempt} to park or stop; it is {status}."
+        ))),
+        _ => Ok(Some(
+            "The Task has no current Attempt, so the integrator cannot select it.".to_owned(),
+        )),
+    }
+}
 
 fn queued_publication_head_on(conn: &Connection, task: &str) -> Result<bool> {
     let mut statement = db!(conn.prepare_cached(&format!(
