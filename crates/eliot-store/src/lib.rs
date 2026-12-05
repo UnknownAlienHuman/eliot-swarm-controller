@@ -756,7 +756,8 @@ pub struct Admission {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProviderProbeCandidate {
     pub scope: String,
-    pub profile: String,
+    pub profile: Option<String>,
+    pub route: Option<core::AcceptedRouteBinding>,
 }
 
 /// Maximum due probes admitted by one daemon maintenance pass.

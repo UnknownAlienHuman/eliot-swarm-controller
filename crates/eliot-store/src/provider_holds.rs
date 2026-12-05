@@ -936,7 +936,12 @@ pub(super) fn migrate_route_holds_tx(
         let original = if model_hold {
             core::model_hold_scope(&agent.profile)
         } else {
-            core::frozen_provider_scope(&agent)?
+            let Ok(attributed) = core::frozen_provider_scope(&agent) else {
+                // Legacy snapshots can contain an unusable account key. Keep
+                // the original Hold available for exact Owner correction.
+                continue;
+            };
+            attributed
         };
         if scope != original
             && !original
@@ -1000,7 +1005,18 @@ pub(super) fn applicable_holds(
     connection: &Connection,
     agent: &Agent,
 ) -> Result<BTreeMap<String, ProviderHold>> {
-    get_many(connection, &applicable_scopes(connection, agent)?)
+    let mut holds = get_many(connection, &applicable_scopes(connection, agent)?)?;
+    holds.retain(|_, hold| hold_applies_to_harness(hold, &agent.harness));
+    Ok(holds)
+}
+
+fn hold_applies_to_harness(hold: &ProviderHold, harness: &str) -> bool {
+    // Only an explicitly shared Account carries authority across harnesses.
+    hold.scope.starts_with("account-id:")
+        || hold
+            .source
+            .as_ref()
+            .is_none_or(|source| source.harness == harness)
 }
 
 pub(super) fn applicable_scopes(connection: &Connection, agent: &Agent) -> Result<Vec<String>> {
@@ -1668,14 +1684,20 @@ impl Store {
         if limit == 0 {
             return Ok(Vec::new());
         }
+        let probe_harnesses = core::api::HarnessCapabilities::declarations()
+            .iter()
+            .filter_map(|(name, capabilities)| capabilities.provider_probe.then_some(*name))
+            .collect::<Vec<_>>();
         let mut statement = self
             .connection
             .prepare(
-                "SELECT scope, probe_profile FROM provider_holds
-                 WHERE state = 'held' AND probe_command IS NULL
-                   AND kind IN ('rate_limit','quota') AND retry_after IS NULL
+                "SELECT scope, probe_profile, task_only FROM provider_holds
+                 WHERE state = 'held' AND probe_command IS NULL AND task_probe_op IS NULL
+                   AND kind IN ('rate_limit','quota','outage','breaker') AND retry_after IS NULL
                    AND next_probe_at IS NOT NULL AND next_probe_at <= ?1
-                   AND probe_profile IS NOT NULL
+                   AND ((task_only=0 AND probe_profile IS NOT NULL)
+                     OR (task_only=1 AND json_extract(source,'$.harness')
+                         IN (SELECT value FROM json_each(?5))))
                    AND automatic_probes < ?3 AND probe_outcome_unknown = 0
                    AND (updated_at < next_probe_at OR updated_at <= ?4)
                  ORDER BY next_probe_at, scope LIMIT ?2",
@@ -1687,18 +1709,62 @@ impl Store {
                     now,
                     limit as i64,
                     core::MAX_AUTOMATIC_PROVIDER_PROBES,
-                    now.saturating_sub(BACKGROUND_PROBE_DEFER_MS)
+                    now.saturating_sub(BACKGROUND_PROBE_DEFER_MS),
+                    encode_json(&probe_harnesses)?,
                 ],
                 |row| {
-                    Ok(ProviderProbeCandidate {
-                        scope: row.get(0)?,
-                        profile: row.get(1)?,
-                    })
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, Option<String>>(1)?,
+                        row.get::<_, bool>(2)?,
+                    ))
                 },
             )
+            .map_err(sql_error!())?
+            .collect::<rusqlite::Result<Vec<_>>>()
             .map_err(sql_error!())?;
-        rows.collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(sql_error!())
+        let mut routes_by_scope = BTreeMap::new();
+        if rows.iter().any(|(_, _, task_only)| *task_only) {
+            let accepted = self.routes_definition()?;
+            for route in accepted
+                .definition
+                .into_iter()
+                .flat_map(|routes| routes.route)
+            {
+                if !probe_harnesses.contains(&route.harness.as_str())
+                    || route.legacy_profile.is_some()
+                {
+                    continue;
+                }
+                if let Some(qualification) = self.route_qualification(&route.id)?
+                    && qualification.refusal.is_none()
+                    && qualification.binding.target.matches_route(&route)
+                    && let Some(binding) = qualification.binding.accepted_route(accepted.routes_rev)
+                {
+                    routes_by_scope.insert(binding.scope()?, binding);
+                }
+            }
+        }
+        Ok(rows
+            .into_iter()
+            .map(|(scope, profile, task_only)| {
+                let route = task_only
+                    .then(|| routes_by_scope.get(&scope).cloned())
+                    .flatten();
+                let profile = if task_only {
+                    route
+                        .as_ref()
+                        .map(|binding| binding.process_profile_id.clone())
+                } else {
+                    profile
+                };
+                ProviderProbeCandidate {
+                    scope,
+                    profile,
+                    route,
+                }
+            })
+            .collect())
     }
 
     /// Read the last refusal's exact generation for a passive quota check.
@@ -1799,9 +1865,10 @@ impl Store {
                 .map_err(sql_error!())?;
             let next_probe_at: Option<i64> = tx
                 .query_row(
-                    "UPDATE provider_holds SET updated_at = ?1
+                    "UPDATE provider_holds SET updated_at = ?1,next_probe_at = ?5
                      WHERE scope = ?2 AND state = 'held' AND probe_command IS NULL
-                       AND kind IN ('rate_limit','quota') AND retry_after IS NULL
+                       AND task_probe_op IS NULL
+                       AND kind IN ('rate_limit','quota','outage','breaker') AND retry_after IS NULL
                        AND next_probe_at <= ?1
                        AND automatic_probes < ?3 AND probe_outcome_unknown = 0
                        AND (updated_at < next_probe_at OR updated_at <= ?4)
@@ -1810,7 +1877,8 @@ impl Store {
                         now,
                         scope,
                         core::MAX_AUTOMATIC_PROVIDER_PROBES,
-                        now.saturating_sub(BACKGROUND_PROBE_DEFER_MS)
+                        now.saturating_sub(BACKGROUND_PROBE_DEFER_MS),
+                        now.saturating_add(BACKGROUND_PROBE_DEFER_MS),
                     ],
                     |row| row.get(0),
                 )
@@ -2021,7 +2089,10 @@ fn model_hold(connection: &Connection, agent: &Agent) -> Result<Option<ProviderH
     let scopes = model_hold_scopes(&applicable_scopes(connection, agent)?, &agent.profile);
     Ok(admin::projected_scopes(connection, &scopes)?
         .into_values()
-        .find(|hold| hold.kind == ProviderRestrictionKind::ModelMismatch))
+        .find(|hold| {
+            hold.kind == ProviderRestrictionKind::ModelMismatch
+                && hold_applies_to_harness(hold, &agent.harness)
+        }))
 }
 
 pub(super) fn model_hold_scopes(provider_scopes: &[String], profile: &str) -> Vec<String> {
@@ -2061,16 +2132,20 @@ pub(super) fn require_automatic_probe_due_tx(
     {
         return Err(provider_held());
     }
-    let probe_profile: Option<String> = tx
+    let (probe_profile, task_only): (Option<String>, bool) = tx
         .query_row(
-            "SELECT probe_profile FROM provider_holds WHERE scope = ?1",
+            "SELECT probe_profile,task_only FROM provider_holds WHERE scope = ?1",
             [scope],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )
-        .optional()
-        .map_err(sql_error!())?
-        .flatten();
-    if probe_profile.as_deref() != Some(agent.profile.as_str()) {
+        .map_err(sql_error!())?;
+    if task_only {
+        if !agent.is_automatic_provider_probe()
+            || super::definitions::resolve_current_route(tx, agent)?.scope()? != scope
+        {
+            return Err(provider_held());
+        }
+    } else if probe_profile.as_deref() != Some(agent.profile.as_str()) {
         return Err(provider_held());
     }
     Ok(())
@@ -2090,7 +2165,14 @@ pub(super) fn launch_probe(
     }
     match holds.into_values().next() {
         None => Ok(false),
-        Some(hold) if at.is_some_and(|now| automatic_probe_due(&hold, now)) => Ok(true),
+        Some(hold)
+            if matches!(
+                hold.kind,
+                ProviderRestrictionKind::RateLimit | ProviderRestrictionKind::Quota
+            ) && at.is_some_and(|now| automatic_probe_due(&hold, now)) =>
+        {
+            Ok(true)
+        }
         Some(_) => Err(Error::new(
             ErrorCode::ProviderHeld,
             "provider route is held pending owner correction or an eligible probe",
@@ -2099,10 +2181,8 @@ pub(super) fn launch_probe(
 }
 
 fn automatic_probe_due(hold: &ProviderHold, now: i64) -> bool {
-    matches!(
-        hold.kind,
-        ProviderRestrictionKind::RateLimit | ProviderRestrictionKind::Quota
-    ) && !hold.uses_passive_quota_readback()
+    supports_turn_probe(hold.kind)
+        && !hold.uses_passive_quota_readback()
         && hold.state == ProviderHoldState::Held
         && hold.probe_command.is_none()
         && hold.retry_after.is_none()
@@ -2148,7 +2228,7 @@ pub(super) fn admit_send_tx(
         return if probe {
             Err(Error::new(
                 ErrorCode::BadState,
-                "a provider probe requires an eligible rate-limit or quota hold",
+                "a provider probe requires an eligible hold on the selected scope",
             ))
         } else {
             Ok(Vec::new())
@@ -2159,10 +2239,7 @@ pub(super) fn admit_send_tx(
         return Err(provider_held());
     }
     let scope = &hold.scope;
-    if !matches!(
-        hold.kind,
-        ProviderRestrictionKind::RateLimit | ProviderRestrictionKind::Quota
-    ) {
+    if !supports_turn_probe(hold.kind) {
         return Err(provider_held());
     }
     if hold.state != ProviderHoldState::Held || hold.probe_command.is_some() {
@@ -2224,8 +2301,9 @@ pub(super) fn admit_send_tx(
              SET state = 'probing', probe_command = ?1, updated_at = ?2,
                  automatic_probes = automatic_probes + ?4,
                  next_probe_at = CASE WHEN ?5 THEN NULL ELSE next_probe_at END
-             WHERE scope = ?3 AND kind IN ('rate_limit','quota')
+             WHERE scope = ?3 AND kind IN ('rate_limit','quota','outage','breaker')
                AND state = 'held' AND probe_command IS NULL
+               AND task_probe_op IS NULL
                AND (retry_after IS NULL OR retry_after <= ?2)
                AND (?4 = 0 OR (automatic_probes < ?6 AND probe_outcome_unknown = 0))",
             params![
@@ -2333,12 +2411,7 @@ pub(super) fn require_dispatch_tx(
         return Err(provider_held());
     }
 
-    if hold.state == ProviderHoldState::Probing
-        && matches!(
-            hold.kind,
-            ProviderRestrictionKind::RateLimit | ProviderRestrictionKind::Quota
-        )
-    {
+    if hold.state == ProviderHoldState::Probing && supports_turn_probe(hold.kind) {
         if command.probe && hold.probe_command.as_deref() == Some(command.id.as_str()) {
             return Ok(());
         }
@@ -2483,10 +2556,7 @@ pub(super) fn terminal_tx(
         let successful = *state == TurnState::Completed
             && status.as_deref() == Some("completed")
             && restriction_value.is_none()
-            && matches!(
-                hold.kind,
-                ProviderRestrictionKind::RateLimit | ProviderRestrictionKind::Quota
-            )
+            && supports_turn_probe(hold.kind)
             && !has_intervening_same_scope_restriction_tx(
                 tx,
                 &scope,
@@ -2500,7 +2570,7 @@ pub(super) fn terminal_tx(
                 .execute(
                     "DELETE FROM provider_holds
                      WHERE scope = ?1 AND state = 'probing' AND probe_command = ?2
-                       AND kind IN ('rate_limit','quota')",
+                       AND kind IN ('rate_limit','quota','outage','breaker')",
                     params![scope, command_id],
                 )
                 .map_err(sql_error!())?;
@@ -2790,10 +2860,8 @@ fn record_restriction_tx(
         "SELECT EXISTS(SELECT 1 FROM provider_holds WHERE scope=?1 AND task_probe_op IS NOT NULL)",
         [&scope], |row| row.get(0),
     ).map_err(sql_error!())?;
-    let next_probe_at = if matches!(
-        restriction.kind,
-        ProviderRestrictionKind::RateLimit | ProviderRestrictionKind::Quota
-    ) && retry_after.is_none()
+    let next_probe_at = if supports_turn_probe(restriction.kind)
+        && retry_after.is_none()
         && state == ProviderHoldState::Held
         && !probe_outcome_unknown
         && !active_task_probe
@@ -3011,11 +3079,7 @@ fn reschedule_failed_probe_tx(tx: &Transaction<'_>, scope: &str, now: i64) -> Re
     let Some(hold) = get(tx, scope)? else {
         return Ok(None);
     };
-    if !matches!(
-        hold.kind,
-        ProviderRestrictionKind::RateLimit | ProviderRestrictionKind::Quota
-    ) || hold.retry_after.is_some()
-    {
+    if !supports_turn_probe(hold.kind) || hold.retry_after.is_some() {
         tx.execute(
             "UPDATE provider_holds SET next_probe_at = NULL, probe_attempts = 0,
                  updated_at = ?1 WHERE scope = ?2 AND state = 'held'",
@@ -3045,6 +3109,16 @@ fn reschedule_failed_probe_tx(tx: &Transaction<'_>, scope: &str, now: i64) -> Re
 
 fn automatic_probe_paused(hold: &ProviderHold) -> bool {
     hold.probe_outcome_unknown || hold.automatic_probes >= core::MAX_AUTOMATIC_PROVIDER_PROBES
+}
+
+fn supports_turn_probe(kind: ProviderRestrictionKind) -> bool {
+    matches!(
+        kind,
+        ProviderRestrictionKind::RateLimit
+            | ProviderRestrictionKind::Quota
+            | ProviderRestrictionKind::Outage
+            | ProviderRestrictionKind::Breaker
+    )
 }
 
 fn has_intervening_same_scope_restriction_tx(
