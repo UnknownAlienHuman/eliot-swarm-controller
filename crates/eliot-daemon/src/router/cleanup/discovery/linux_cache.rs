@@ -4,7 +4,7 @@ use eliot_core::{Error, ErrorCode};
 use std::ffi::CString;
 use std::fs::File;
 use std::io;
-use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Component, Path};
@@ -216,8 +216,9 @@ fn inspect_directory(
             .checked_sub(1)
             .ok_or_else(|| refused("tagged cache entry limit exceeded"))?;
         let entry = entry.map_err(io_error)?;
-        let name = c_name(entry.file_name().as_bytes())?;
-        let name_bytes = entry.file_name().as_bytes();
+        let file_name = entry.file_name();
+        let name = c_name(file_name.as_bytes())?;
+        let name_bytes = file_name.as_bytes();
         if depth == 0 && name_bytes == TAG.as_bytes() {
             // Keep the marker in place until every other entry is gone.
             continue;
@@ -332,10 +333,7 @@ impl Node {
                 .parent
                 .as_ref()
                 .ok_or_else(|| refused("cache directory parent handle missing"))?;
-            if !same_identity(
-                self.file.as_ref(),
-                &stat_at(parent.as_raw_fd(), &self.name)?,
-            )? {
+            if !same_identity(&self.file, &stat_at(parent.as_raw_fd(), &self.name)?)? {
                 return Err(refused("tagged cache directory changed before traversal"));
             }
         }
@@ -389,10 +387,7 @@ impl Node {
                 .tag
                 .as_ref()
                 .ok_or_else(|| refused("prepared cache marker handle missing"))?;
-            let mut current_tag =
-                open_file_at(self.file.as_raw_fd(), &tag_name).map_err(|error| {
-                    unavailable("tagged cache marker changed before removal", error)
-                })?;
+            let mut current_tag = open_file_at(self.file.as_raw_fd(), &tag_name)?;
             if !same_identity(tag, &stat_at(self.file.as_raw_fd(), &tag_name)?)?
                 || eliot_plugin::file_identity(&current_tag).map_err(io_error)?
                     != eliot_plugin::file_identity(tag).map_err(io_error)?
@@ -420,31 +415,11 @@ fn open_absolute(path: &Path) -> Result<File, Error> {
 }
 
 fn open_dir_at(parent: i32, name: &CString) -> Result<File, Error> {
-    let fd = unsafe {
-        libc::openat(
-            parent,
-            name.as_ptr(),
-            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC | libc::O_NOFOLLOW,
-        )
-    };
-    if fd < 0 {
-        return Err(io_error(io::Error::last_os_error()));
-    }
-    Ok(unsafe { File::from_raw_fd(fd) })
+    crate::platform::script_file::linux_open_dir_at(parent, name).map_err(io_error)
 }
 
 fn open_file_at(parent: i32, name: &CString) -> Result<File, Error> {
-    let fd = unsafe {
-        libc::openat(
-            parent,
-            name.as_ptr(),
-            libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK,
-        )
-    };
-    if fd < 0 {
-        return Err(io_error(io::Error::last_os_error()));
-    }
-    let file = unsafe { File::from_raw_fd(fd) };
+    let file = crate::platform::script_file::linux_open_file_at(parent, name).map_err(io_error)?;
     if !file.metadata().map_err(io_error)?.is_file() {
         return Err(refused("tagged cache entry is not a regular file"));
     }
@@ -456,11 +431,7 @@ fn stat_at(parent: i32, name: &CString) -> Result<libc::stat, Error> {
 }
 
 fn stat_at_raw(parent: i32, name: &CString) -> io::Result<libc::stat> {
-    let mut stat = unsafe { std::mem::zeroed() };
-    if unsafe { libc::fstatat(parent, name.as_ptr(), &mut stat, libc::AT_SYMLINK_NOFOLLOW) } < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(stat)
+    crate::platform::script_file::linux_stat_at(parent, name)
 }
 
 fn same_identity(file: &File, stat: &libc::stat) -> Result<bool, Error> {
@@ -475,10 +446,7 @@ fn checked_unlink(parent: i32, name: &CString, file: &File, directory: bool) -> 
             "cache entry identity changed before unlink",
         ));
     }
-    let flags = if directory { libc::AT_REMOVEDIR } else { 0 };
-    if unsafe { libc::unlinkat(parent, name.as_ptr(), flags) } < 0 {
-        return Err(io::Error::last_os_error());
-    }
+    crate::platform::script_file::linux_unlink_at(parent, name, directory)?;
     if directory {
         return Ok(0);
     }
@@ -514,27 +482,7 @@ fn present(directory: &File, name: &str) -> Result<bool, Error> {
 }
 
 fn mount_id(file: &File) -> io::Result<u64> {
-    let mut stat = unsafe { std::mem::zeroed::<libc::statx>() };
-    let empty = b"\0";
-    let result = unsafe {
-        libc::statx(
-            file.as_raw_fd(),
-            empty.as_ptr().cast(),
-            libc::AT_EMPTY_PATH | libc::AT_SYMLINK_NOFOLLOW,
-            libc::STATX_MNT_ID,
-            &mut stat,
-        )
-    };
-    if result < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    if stat.stx_mask & libc::STATX_MNT_ID == 0 {
-        return Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "kernel did not report mount identity",
-        ));
-    }
-    Ok(stat.stx_mnt_id)
+    crate::platform::script_file::linux_mount_id(file)
 }
 
 fn ensure_same_mount(file: &File, device: u64, mount: u64) -> Result<(), Error> {

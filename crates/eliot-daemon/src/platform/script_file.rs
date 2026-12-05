@@ -9,9 +9,13 @@
 use eliot_core::ErrorCode;
 use std::fs::File;
 use std::io::{Read, Seek, Write};
+#[cfg(target_os = "linux")]
+use std::os::fd::{AsRawFd, FromRawFd, RawFd};
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
+#[cfg(target_os = "linux")]
+use std::{ffi::CStr, io};
 
 use eliot_core::{Error, Result};
 
@@ -27,6 +31,81 @@ fn refused() -> Error {
 
 fn io(error: std::io::Error) -> Error {
     Error::new(ErrorCode::Unavailable, format!("script file I/O: {error}"))
+}
+
+/// Linux handle-relative primitives for tagged-cache cleanup. Keep raw syscalls
+/// inside this platform boundary; callers own traversal and policy.
+#[cfg(target_os = "linux")]
+pub(crate) fn linux_open_dir_at(parent: RawFd, name: &CStr) -> io::Result<File> {
+    let fd = unsafe {
+        libc::openat(
+            parent,
+            name.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC | libc::O_NOFOLLOW,
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(unsafe { File::from_raw_fd(fd) })
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn linux_open_file_at(parent: RawFd, name: &CStr) -> io::Result<File> {
+    let fd = unsafe {
+        libc::openat(
+            parent,
+            name.as_ptr(),
+            libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK,
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(unsafe { File::from_raw_fd(fd) })
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn linux_stat_at(parent: RawFd, name: &CStr) -> io::Result<libc::stat> {
+    let mut stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstatat(parent, name.as_ptr(), &mut stat, libc::AT_SYMLINK_NOFOLLOW) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(stat)
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn linux_unlink_at(parent: RawFd, name: &CStr, directory: bool) -> io::Result<()> {
+    let flags = if directory { libc::AT_REMOVEDIR } else { 0 };
+    if unsafe { libc::unlinkat(parent, name.as_ptr(), flags) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn linux_mount_id(file: &File) -> io::Result<u64> {
+    let mut stat = unsafe { std::mem::zeroed::<libc::statx>() };
+    let empty = b"\0";
+    let result = unsafe {
+        libc::statx(
+            file.as_raw_fd(),
+            empty.as_ptr().cast(),
+            libc::AT_EMPTY_PATH | libc::AT_SYMLINK_NOFOLLOW,
+            libc::STATX_MNT_ID,
+            &mut stat,
+        )
+    };
+    if result < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if stat.stx_mask & libc::STATX_MNT_ID == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "kernel did not report mount identity",
+        ));
+    }
+    Ok(stat.stx_mnt_id)
 }
 
 pub(crate) struct Directory {
