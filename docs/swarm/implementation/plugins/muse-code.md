@@ -25,7 +25,7 @@
 
 ## Инварианты и отказы
 
-- A mismatched ordinary `item/started` or `item/completed` becomes an unclassified observation only after an exact terminal receipt for its owned session and turn. Muse uses the last settled turn or bounded `view/page` readback. An unexplained turn mismatch gaps the source.
+- A mismatched ordinary `item/started` or `item/completed` becomes an unclassified observation only after an exact terminal receipt for its owned session and turn. Muse uses the last settled turn or bounded `view/page` readback that stops once it finds the receipt. An unexplained turn mismatch gaps the source.
 - Неизвестный terminal status не закрывает Attempt и не подтверждает остановку; остаётся unknown, пока view stream или status не даст однозначное состояние.
 - Повтор commandId допустим только для MSP write, который гарантирует дедупликацию по тому же id и тому же смыслу. Потерянный ответ иначе даёт Delivery unknown, не новую команду.
 - При resume проверяются retained session identity, workspace scope, active turn и состояние view. Несовпадение/неполный readback прекращает запуск до любого нового turn.

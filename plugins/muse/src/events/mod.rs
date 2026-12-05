@@ -3476,12 +3476,10 @@ impl EventProcessor {
         if self.status.view_unavailable {
             return false;
         }
-        let readback = crate::host::read_owned_turn(
+        let readback = crate::host::prove_owned_terminal_turn(
             &self.native,
             session_id,
             turn_id,
-            None,
-            None,
             &self.secrets,
         );
         self.inbox
@@ -3490,10 +3488,7 @@ impl EventProcessor {
                 readback,
             ))
             .await
-            .ok()
-            .and_then(Result::ok)
-            .flatten()
-            .is_some_and(|turn| turn.terminal)
+            .is_ok_and(|result| result.unwrap_or(false))
     }
 
     /// A compaction item can finish after the run it summarizes has settled.
