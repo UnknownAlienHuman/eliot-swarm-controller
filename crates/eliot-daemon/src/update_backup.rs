@@ -1480,6 +1480,94 @@ struct LegacyControlSubmission {
     data: serde_json::Value,
 }
 
+/// Control methods a reader-version-1 release replays: the reader-0 set
+/// without `task.budget.approve`, plus `task.adopt`.
+const READER_ONE_METHODS: &[&str] = &[
+    "task.adopt",
+    "task.cancel",
+    "task.create",
+    "task.create_from_launch",
+    "task.edit",
+    "task.gate.decide",
+    "task.infra_fixed",
+    "task.interrupt",
+    "task.resume",
+    "task.steer",
+    "task.stop",
+];
+
+/// Control frame shape a reader-version-1 release decodes: the reader-0
+/// shape plus `adoption_claim`. Nested evidence stays opaque, as in reader 0.
+#[allow(
+    dead_code,
+    reason = "frozen old frame shape: only the decode path is exercised"
+)]
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReaderOneControlRecord {
+    version: u8,
+    seq: i64,
+    previous: String,
+    id: String,
+    principal: String,
+    method: String,
+    digest: Vec<u8>,
+    payload: serde_json::Value,
+    at: i64,
+    before: i64,
+    after: i64,
+    context: String,
+    outcome: String,
+    #[serde(default)]
+    dependency_gate: bool,
+    #[serde(default)]
+    submission: Option<LegacyControlSubmission>,
+    #[serde(default)]
+    adoption_claim: Option<serde_json::Value>,
+}
+
+/// True when a release speaking control reader `reader` decodes `raw` under
+/// its frozen shape and replays its method.
+fn control_reader_reads(reader: u8, raw: &str) -> bool {
+    match reader {
+        0 => serde_json::from_str::<LegacyControlRecord>(raw)
+            .is_ok_and(|record| ROLLBACK_LEGACY_METHODS.contains(&record.method.as_str())),
+        1 => serde_json::from_str::<ReaderOneControlRecord>(raw)
+            .is_ok_and(|record| READER_ONE_METHODS.contains(&record.method.as_str())),
+        _ => reader >= CONTROL_READER_VERSION,
+    }
+}
+
+/// Read-only proof that a release speaking control reader `reader` reads
+/// the live journal: every witnessed frame and every pending Store
+/// obligation decodes under its frozen shape. Rollback of a published
+/// candidate keeps the live Store and journal, so a frame the previous
+/// release cannot read holds the rollback: dropping it would lose a
+/// mutation the Store already reflects, keeping it would stop old boot.
+pub fn check_control_reader(root: &Path, reader: u8) -> Result<()> {
+    if reader >= CONTROL_READER_VERSION {
+        return Ok(());
+    }
+    let (mut raws, _) = read_rollback_journal_frames(root)?;
+    raws.extend(
+        read_rollback_control_coords(&root.join("eliot.db"))?
+            .into_iter()
+            .filter_map(|coord| coord.record),
+    );
+    if let Some(raw) = raws.iter().find(|raw| !control_reader_reads(reader, raw)) {
+        let frame = serde_json::from_str::<Value>(raw).unwrap_or_default();
+        return Err(Error::new(
+            ErrorCode::RollbackHeld,
+            format!(
+                "the previous release (control reader {reader}) cannot read control record {} ({}); rollback would stop its boot",
+                frame["seq"],
+                frame["method"].as_str().unwrap_or("undecodable"),
+            ),
+        ));
+    }
+    Ok(())
+}
+
 /// One control frame dropped from the rollback journal: the previous
 /// release cannot decode or replay it, so its mutation does not survive
 /// the rollback. Below-watermark drops keep their committed Store effects;

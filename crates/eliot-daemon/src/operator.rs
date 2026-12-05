@@ -26,8 +26,8 @@ pub use crate::stand_cleanup::{
 };
 pub use crate::update_backup::{
     ADOPT_CONTROL_SCHEMA_VERSION, CONTROL_READER_VERSION, RollbackJournalReport,
-    STORE_REPLACEMENT_PROTOCOL, StoreReplacementReplay, check_update_store_copy,
-    complete_legacy_update_backup, copy_rollback_store_for_update_check,
+    STORE_REPLACEMENT_PROTOCOL, StoreReplacementReplay, check_control_reader,
+    check_update_store_copy, complete_legacy_update_backup, copy_rollback_store_for_update_check,
     copy_store_for_update_check, discard_update_backup, lock_update_publication,
     preflight_rollback_controls, restore_update_backup, update_backup_path, verify_update_backup,
     verify_update_unpublished,

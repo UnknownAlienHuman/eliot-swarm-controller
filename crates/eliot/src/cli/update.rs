@@ -25,11 +25,11 @@ use eliot_core::{
 };
 use eliot_daemon::operator::{
     ADOPT_CONTROL_SCHEMA_VERSION, RESTART_CONTINUATION_BRIEF_SCHEMA, STORE_REPLACEMENT_PROTOCOL,
-    StoreReplacementReplay, binary_sha256, complete_legacy_update_backup, continue_after_restart,
-    copy_rollback_store_for_update_check, copy_store_for_update_check, discard_update_backup,
-    lock_offline, lock_transition, preflight_rollback_controls, record_update_health_decision,
-    replacement_data_dir, restore_update_backup, running_binary, update_backup_path,
-    verify_update_backup, verify_update_unpublished,
+    StoreReplacementReplay, binary_sha256, check_control_reader, complete_legacy_update_backup,
+    continue_after_restart, copy_rollback_store_for_update_check, copy_store_for_update_check,
+    discard_update_backup, lock_offline, lock_transition, preflight_rollback_controls,
+    record_update_health_decision, replacement_data_dir, restore_update_backup, running_binary,
+    update_backup_path, verify_update_backup, verify_update_unpublished,
 };
 use futures_util::{StreamExt, stream};
 use serde_json::{Value, json};
@@ -1673,6 +1673,9 @@ async fn rollback(
             // Keep the published candidate running if the previous release
             // cannot use the current Store. The backup predates admitted writes.
             preflight_store(path, previous.binary, None).await?;
+            // Nor if it cannot read the live control journal: keep the candidate.
+            check_control_reader(path, previous.control_reader)
+                .map_err(|error| Failure::from_core(error, false))?;
             if binary_sha256(previous.binary).map_err(Failure::for_read)? != previous.sha256 {
                 return Err(Failure::new(
                     4,
@@ -1683,6 +1686,13 @@ async fn rollback(
         }
         // Do not race a surviving candidate or open a second writer.
         let offline = lock_offline(path).map_err(Failure::for_read)?;
+        if matches!(store, RollbackStore::Published(_)) {
+            // The candidate may have admitted frames after the first check;
+            // with it gone and the lock held, this read of the tail is final.
+            check_control_reader(path, previous.control_reader).map_err(|error| {
+                Failure::from_core(error.with_where("update.rollback.journal_unreadable"), false)
+            })?;
+        }
         if matches!(store, RollbackStore::Unpublished) {
             verify_update_unpublished(path, previous.daemon, &offline)
                 .map_err(Failure::for_read)?;
@@ -1786,6 +1796,7 @@ async fn rollback(
     });
     let restore_pending = restore_location == Some("update.rollback.store_replacement");
     let rollback_preflight_failed = restore_location == Some("update.rollback.preflight");
+    let journal_unreadable = restore_location == Some("update.rollback.journal_unreadable");
     let (state, pid, rollback_error) = match restored {
         Ok(pid) => ("rolled_back", Some(pid), None),
         Err(error) => (
@@ -1832,6 +1843,8 @@ async fn rollback(
             "preserve the restore evidence and restart the previously verified release to reconcile a pending Store replacement"
         } else if rollback_preflight_failed {
             "preserve the retained Store backup and inspect the previous release preflight failure"
+        } else if journal_unreadable {
+            "start the candidate release again on the retained Store; the previous release cannot read its control journal"
         } else if state == "rollback_held" {
             "unconfirmed candidate is held for settlement"
         } else if retained_candidate.is_some() && pid.is_none() {
