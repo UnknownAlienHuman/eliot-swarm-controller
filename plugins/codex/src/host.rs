@@ -3688,11 +3688,10 @@ impl CodexPlugin {
                 "Task detector steer was dispatched without a native turn receipt",
             )
         };
-        let corrections = receipt.corrections.as_ref().ok_or_else(unknown)?;
-        let turn_id = find_task_correction_turn(
+        let turn_id = find_task_detector_turn(
             &session.client,
             &session.native_ref,
-            &corrections.operation_id,
+            &receipt.op_id,
             &receipt.previous_turn_id,
         )
         .await?
@@ -3711,7 +3710,7 @@ impl CodexPlugin {
         }
         session
             .fact_sink
-            .retain_correction_receipt(&receipt.scope, Some(corrections), &turn_id)
+            .retain_correction_receipt(&receipt.scope, receipt.corrections.as_ref(), &turn_id)
             .await?;
         receipt.turn_id = Some(turn_id.clone());
         Ok(json!({"turn_id": turn_id}))
@@ -4160,7 +4159,7 @@ impl CodexPlugin {
             })?;
         session.last_detector_steer = Some(TaskDetectorSteer {
             scope: params.scope.clone(),
-            op_id,
+            op_id: op_id.clone(),
             previous_turn_id,
             input_digest,
             corrections: params.corrections.clone(),
@@ -4183,10 +4182,7 @@ impl CodexPlugin {
                         .or_else(|| session.selected_effort.clone()),
                     collaboration_mode: None,
                     sandbox_policy: None,
-                    client_user_message_id: params
-                        .corrections
-                        .as_ref()
-                        .map(|input| input.operation_id.clone()),
+                    client_user_message_id: Some(op_id),
                 })
                 .map_err(|_| {
                     Error::new(
@@ -7141,7 +7137,7 @@ pub(super) async fn read_owned_thread(client: &NativeClient, thread_id: &str) ->
     Ok(response.thread)
 }
 
-async fn find_task_correction_turn(
+async fn find_task_detector_turn(
     client: &NativeClient,
     thread_id: &str,
     operation_id: &str,
@@ -7171,7 +7167,7 @@ async fn find_task_correction_turn(
                 .ok_or_else(|| {
                     Error::new(
                         ErrorCode::NativeReadback,
-                        "Codex correction marker did not identify one new native turn",
+                        "Codex detector marker did not identify one new native turn",
                     )
                 })?;
             proven = Some(turn_id.to_owned());
