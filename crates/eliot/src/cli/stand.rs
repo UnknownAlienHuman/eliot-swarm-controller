@@ -461,13 +461,13 @@ async fn down_inner(path: &Path, pruner: Option<&StandPruneAgent>) -> Result<Dow
     }
     check_directory_chain(&root).map_err(Failure::for_read)?;
     verify_stand_marker(&root, &record).map_err(Failure::for_read)?;
-    verify_stand_cleanup_target(&root, &record)?;
+    verify_stand_cleanup_target(&root, &record, pruner.is_none())?;
     let _transition = lock_transition(&root).map_err(Failure::for_read)?;
     record =
         read_stand_registration(&located.registry, &reg_name, &root).map_err(Failure::for_read)?;
     require_prune_registrant(pruner, &record)?;
     verify_stand_marker(&root, &record).map_err(Failure::for_read)?;
-    let unpublished = verify_stand_cleanup_target(&root, &record)?;
+    let unpublished = verify_stand_cleanup_target(&root, &record, pruner.is_none())?;
     #[cfg(windows)]
     if eliot_daemon::operator::resume_empty_stand_removal(&root, &record)
         .map_err(Failure::for_read)?
@@ -493,7 +493,7 @@ async fn down_inner(path: &Path, pruner: Option<&StandPruneAgent>) -> Result<Dow
     };
     let offline = removal.lock_offline().map_err(Failure::for_read)?;
     verify_stand_marker(&root, &record).map_err(Failure::for_read)?;
-    verify_stand_cleanup_target(&root, &record)?;
+    verify_stand_cleanup_target(&root, &record, pruner.is_none())?;
     let current_daemon = daemon_info(&root).map_err(Failure::for_read)?;
     if read_only_copy || unpublished {
         if current_daemon.is_some() {
@@ -548,17 +548,200 @@ async fn down_inner(path: &Path, pruner: Option<&StandPruneAgent>) -> Result<Dow
     })
 }
 
-fn verify_stand_cleanup_target(root: &Path, record: &StandRegistration) -> Result<bool, Failure> {
+fn verify_stand_cleanup_target(
+    root: &Path,
+    record: &StandRegistration,
+    owner: bool,
+) -> Result<bool, Failure> {
     match verify_stand_target(root, record) {
         Ok(_) => Ok(false),
         Err(error) => {
             if verify_unpublished_stand(root, record).map_err(Failure::for_read)? {
                 Ok(true)
+            } else if owner && verify_dead_unbound_stand(root, record).map_err(Failure::for_read)? {
+                // Stands registered before owner bindings carry no secret to
+                // compare. The Owner may still tear one down once it is
+                // provably dead and file-free; downstream custody checks and
+                // removal errors apply unchanged.
+                Ok(false)
             } else {
                 Err(Failure::for_read(error))
             }
         }
     }
+}
+
+/// Prove an unbound stand is dead with no process holding its live files, so
+/// Owner teardown can proceed down the normal published path. Returns false
+/// for bound stands (the original binding error stands) and fails precisely
+/// when the stand is alive or a file is held.
+fn verify_dead_unbound_stand(root: &Path, record: &StandRegistration) -> eliot_core::Result<bool> {
+    if record.owner_token_sha256.is_some() {
+        return Ok(false);
+    }
+    let Some(info) = eliot_client::daemon_info(root)? else {
+        // No daemon record at all is the unpublished case, handled before this.
+        return Ok(false);
+    };
+    if eliot_client::daemon_alive(&info).unwrap_or(true) {
+        return Err(eliot_core::Error::new(
+            eliot_core::ErrorCode::NotAllowed,
+            format!(
+                "stand daemon PID {} is still alive; stop it before tearing down this unbound stand",
+                info.pid
+            ),
+        ));
+    }
+    if eliot_client::daemon_info(root)? != Some(info) {
+        return Err(eliot_core::Error::new(
+            eliot_core::ErrorCode::NotAllowed,
+            "stand daemon record changed during teardown; retry stand down",
+        ));
+    }
+    stand_live_files_free(root)?;
+    Ok(true)
+}
+
+/// Fail precisely when any process holds one of the stand's live files.
+/// Windows sharing enforcement makes this exact; on unix an unreadable
+/// /proc entry is skipped and removal errors remain the backstop.
+fn stand_live_files_free(root: &Path) -> eliot_core::Result<()> {
+    for name in [
+        "eliot.db",
+        "eliot.db-wal",
+        "eliot.db-shm",
+        "daemon.log",
+        "control.log",
+    ] {
+        let path = root.join(name);
+        if fs::symlink_metadata(&path).is_err() {
+            continue;
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            if let Err(error) = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .share_mode(0)
+                .open(&path)
+            {
+                return Err(eliot_core::Error::new(
+                    eliot_core::ErrorCode::PlatformIo,
+                    format!(
+                        "stand file {} is held by another process ({}); stop it and retry stand down",
+                        path.display(),
+                        error
+                    ),
+                ));
+            }
+        }
+        #[cfg(unix)]
+        {
+            match stand_file_holder(&path) {
+                HolderScan::NoneFound => {}
+                HolderScan::Holder(pid) => {
+                    return Err(eliot_core::Error::new(
+                        eliot_core::ErrorCode::PlatformIo,
+                        format!(
+                            "stand file {} is held by PID {pid}; stop it and retry stand down",
+                            path.display()
+                        ),
+                    ));
+                }
+                HolderScan::Unknown => {
+                    return Err(eliot_core::Error::new(
+                        eliot_core::ErrorCode::PlatformIo,
+                        format!(
+                            "stand file {} cannot be proven free (unreadable process); stop holders and retry stand down",
+                            path.display()
+                        ),
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Outcome of the holder scan: a definite holder, a definite absence, or an
+/// unscannable process that keeps the fence up.
+#[cfg(unix)]
+enum HolderScan {
+    Holder(u32),
+    NoneFound,
+    Unknown,
+}
+
+#[cfg(unix)]
+fn stand_file_holder(path: &Path) -> HolderScan {
+    use std::io::ErrorKind;
+    use std::os::unix::fs::MetadataExt;
+    // Stand writers run as the stand owner, so only same-user processes are
+    // in scope: other users' file descriptors are unreadable by design and
+    // their owners never write stand files.
+    let owner = match fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|status| {
+            status.lines().find_map(|line| {
+                line.strip_prefix("Uid:")
+                    .and_then(|ids| ids.split_whitespace().next()?.parse::<u32>().ok())
+            })
+        }) {
+        Some(owner) => owner,
+        None => return HolderScan::Unknown,
+    };
+    let target = path.to_string_lossy().into_owned();
+    let Ok(proc) = fs::read_dir("/proc") else {
+        return HolderScan::Unknown;
+    };
+    for entry in proc.flatten() {
+        // Non-PID entries (sys, net, self, ...) are not processes: skip.
+        let Ok(pid): Result<u32, _> = entry.file_name().to_string_lossy().parse() else {
+            continue;
+        };
+        match entry.metadata() {
+            Ok(meta) if meta.uid() != owner => continue,
+            Err(error) if error.kind() == ErrorKind::NotFound => continue,
+            Err(_) => return HolderScan::Unknown,
+            Ok(_) => {}
+        }
+        let fds = match fs::read_dir(entry.path().join("fd")) {
+            Ok(fds) => fds,
+            // Vanished mid-walk: the process exited, nothing to check.
+            Err(error) if error.kind() == ErrorKind::NotFound => continue,
+            Err(_) => {
+                // Zombies and dead processes keep an unreadable fd dir but
+                // hold no files; anything else keeps the fence up.
+                if process_reaped(&entry.path()) {
+                    continue;
+                }
+                return HolderScan::Unknown;
+            }
+        };
+        for fd in fds.flatten() {
+            if fs::read_link(fd.path())
+                .is_ok_and(|link| link.to_string_lossy().starts_with(target.as_str()))
+            {
+                return HolderScan::Holder(pid);
+            }
+        }
+    }
+    HolderScan::NoneFound
+}
+
+/// True only when the kernel reports the process reaped (zombie or dead).
+/// Any unreadable state fails closed to false.
+#[cfg(unix)]
+fn process_reaped(proc_pid: &Path) -> bool {
+    fs::read_to_string(proc_pid.join("stat"))
+        .ok()
+        .and_then(|stat| {
+            stat.rsplit_once(')')
+                .and_then(|(_, rest)| rest.split_whitespace().next())
+                .map(|state| state == "Z" || state == "X" || state == "x")
+        })
+        .unwrap_or(false)
 }
 
 fn scan_registry() -> Result<StandRegistryScan, Failure> {
@@ -691,32 +874,19 @@ pub(crate) async fn prune(json_output: bool) -> Result<u8, Failure> {
     for entry in entries {
         let root = entry.registration.marker.root.clone();
         let data_dir = display(&root);
-        if let Err(error) = require_prune_registrant(pruner.as_ref(), &entry.registration) {
-            let skipped = matches!(
-                error.code.as_deref(),
-                Some("stand_owner_unknown" | "stand_not_owned")
-            );
-            any_blocked |= !skipped;
-            results.push(json!({
-                "data_dir": data_dir,
-                "outcome": if skipped { "skipped" } else { "error" },
-                "reason": error.code,
-                "message": error.message,
-                "former_registry": entry.former_path,
-            }));
-            continue;
-        }
         if fs::symlink_metadata(&root)
             .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
         {
             // The stand directory is already gone, so there is nothing to
             // drain and no expiry to wait for: drop the registration instead
-            // of lingering until the TTL (or erroring past it).
+            // of lingering until the TTL (or erroring past it). No registrant
+            // proof is needed: nothing exists to steal or break, and older
+            // registrations carry no ownership record at all. Absence is
+            // re-verified under the removal lock below.
             let reg_name = registry_name(&root);
             match (|| {
                 let _removal = lock_stand_removal(&root).map_err(Failure::for_read)?;
                 let located = locate_stand_registration(&root).map_err(Failure::for_read)?;
-                require_prune_registrant(pruner.as_ref(), &located.record)?;
                 if !fs::symlink_metadata(&root)
                     .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
                 {
@@ -751,6 +921,21 @@ pub(crate) async fn prune(json_output: bool) -> Result<u8, Failure> {
                     }));
                 }
             }
+            continue;
+        }
+        if let Err(error) = require_prune_registrant(pruner.as_ref(), &entry.registration) {
+            let skipped = matches!(
+                error.code.as_deref(),
+                Some("stand_owner_unknown" | "stand_not_owned")
+            );
+            any_blocked |= !skipped;
+            results.push(json!({
+                "data_dir": data_dir,
+                "outcome": if skipped { "skipped" } else { "error" },
+                "reason": error.code,
+                "message": error.message,
+                "former_registry": entry.former_path,
+            }));
             continue;
         }
         let expired = entry

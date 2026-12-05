@@ -2809,10 +2809,14 @@ fn offline_custody_process_free(workspace: &StandWorkspaceRecord) -> Result<bool
     {
         return Ok(false);
     }
+    // Missing process records are not proof that no writer exists: settle
+    // only on positively dead recorded processes.
+    let mut seen_identity = false;
     for identity in [&custody.workspace_process, &workspace.task_process_identity]
         .into_iter()
         .flatten()
     {
+        seen_identity = true;
         match recorded_process_live(identity) {
             Ok(false) => {}
             // A live or unreadable process record keeps the fence; the error
@@ -2820,7 +2824,7 @@ fn offline_custody_process_free(workspace: &StandWorkspaceRecord) -> Result<bool
             Ok(true) | Err(_) => return Ok(false),
         }
     }
-    Ok(true)
+    Ok(seen_identity)
 }
 
 fn recorded_process_live(identity: &eliot_core::ProcessIdentity) -> Result<bool> {
@@ -2852,10 +2856,12 @@ fn unsettled_custody_error(stand_root: &Path, workspace: &StandWorkspaceRecord) 
             ("ready", true) | ("removed", _) => {}
             (state, _) => reasons.push(format!("workspace state {state} is not settled")),
         }
+        let mut seen_identity = false;
         for identity in [&custody.workspace_process, &workspace.task_process_identity]
             .into_iter()
             .flatten()
         {
+            seen_identity = true;
             match recorded_process_live(identity) {
                 Ok(true) => {
                     live_pid = Some(identity.pid);
@@ -2869,7 +2875,12 @@ fn unsettled_custody_error(stand_root: &Path, workspace: &StandWorkspaceRecord) 
             }
         }
         if reasons.is_empty() {
-            reasons.push("stop receipt missing while a writer may still be recorded".to_owned());
+            if seen_identity {
+                reasons
+                    .push("stop receipt missing while a writer may still be recorded".to_owned());
+            } else {
+                reasons.push("no recorded process identity proves the writer exited".to_owned());
+            }
         }
     }
     let root = eliot_core::display_path(&stand_root.display().to_string());
