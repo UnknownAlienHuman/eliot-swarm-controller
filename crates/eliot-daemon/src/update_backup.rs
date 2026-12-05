@@ -1275,7 +1275,19 @@ fn prove_runtime_command(
             "threadId": thread_id,
             "turnId": turn_id,
         }))?;
-        return Ok(expected == *command.digest());
+        if expected == *command.digest() {
+            return Ok(true);
+        }
+        // Pre-#1728 Muse journals spelled the same values
+        // {native_ref, turn_id}. Accept the legacy digest so backups taken
+        // before the rename still restore; the two spellings hash
+        // differently, so each record matches exactly one shape while the
+        // bound values stay exact either way.
+        let legacy = journal::digest(&serde_json::json!({
+            "native_ref": thread_id,
+            "turn_id": turn_id,
+        }))?;
+        return Ok(legacy == *command.digest());
     }
     let Some(rev) = command.rev else {
         return Ok(false);
