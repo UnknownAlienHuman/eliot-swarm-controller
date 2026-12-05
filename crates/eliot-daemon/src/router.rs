@@ -115,8 +115,8 @@ use eliot_core::{
 };
 use eliot_plugin::{MAX_EVENT_BYTES, sync::LockExt};
 use eliot_store::{
-    Admission, AgentListFilter, CommandSubmission, OwnerProcess, ProjectRegistrationInput,
-    RestartResumeCandidate, SubmissionContext,
+    Admission, AgentListFilter, CommandSubmission, OwnerProcess, PendingOwnerAudit,
+    ProjectRegistrationInput, RestartResumeCandidate, SubmissionContext,
 };
 use serde_json::{Value, json};
 use std::{
@@ -1208,22 +1208,31 @@ impl Router {
         // var.set carries its audit in the var worker's group commit, so it
         // crosses one queue instead of two. Attempts refused before the
         // worker audit through the FIFO from the var.set handler.
+        // New command submissions can carry the audit in their admission
+        // COMMIT. Retained, refused and deferred submissions use the FIFO.
+        let pending_audit =
+            (method == "command.submit" && context.owner_process.is_some()).then(|| {
+                Arc::new(PendingOwnerAudit::new(
+                    params
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .filter(|id| ulid::Ulid::from_string(id).is_ok())
+                        .map(str::to_owned),
+                ))
+            });
+        let mut context = context;
+        context.pending_audit = pending_audit.as_ref();
         if method != "var.set"
+            && method != "command.submit"
             && let Some(process) = context.owner_process
         {
             let mutation_id = params
                 .get("id")
                 .and_then(Value::as_str)
                 .filter(|id| ulid::Ulid::from_string(id).is_ok());
-            let batched = method == "command.submit"
-                && params["verb"].as_str().is_some_and(is_user_event_verb);
-            let result = if batched {
-                self.record_ready_owner_submission(method, mutation_id, process)
-                    .await
-            } else {
-                self.record_owner_submission(method, mutation_id, process)
-                    .await
-            };
+            let result = self
+                .record_owner_submission(method, mutation_id, process)
+                .await;
             if let Err(error) = result {
                 let pid = process.pid.map(|pid| pid.to_string()).unwrap_or_default();
                 crate::logging::record(
@@ -1275,6 +1284,27 @@ impl Router {
                 Err(error) => {
                     crate::logging::record_debug_error(&policy, "rpc.failed", &ids, &fields, error)
                 }
+            }
+        }
+        if let (Some(pending), Some(process)) = (pending_audit.as_ref(), context.owner_process)
+            && pending.needs_fallback()
+        {
+            let audit = self
+                .record_ready_owner_submission(method, pending.mutation_id(), process)
+                .await;
+            if let Err(error) = audit {
+                let pid = process.pid.map(|pid| pid.to_string()).unwrap_or_default();
+                crate::logging::record(
+                    &self.secret_policy_snapshot(),
+                    "owner.submission_record_failed",
+                    &[
+                        ("method", method),
+                        ("command_id", pending.mutation_id().unwrap_or_default()),
+                        ("pid", &pid),
+                        ("path", process.image_path.as_deref().unwrap_or_default()),
+                    ],
+                    Some(&error),
+                );
             }
         }
         result
@@ -2614,6 +2644,7 @@ impl Router {
                     owner_automation: context.owner_automation,
                     direct_command_rpc: context.direct_command_rpc,
                     restart_send: None,
+                    pending_audit: context.pending_audit.cloned(),
                 },
                 queued_at: crate::rpc_latency::observes_admission().then_some(queued_at),
                 reply,
@@ -2683,6 +2714,7 @@ impl Router {
                 direct_launch: None,
                 direct_command_rpc: pending.item.direct_command_rpc,
                 restart_send: None,
+                pending_audit: None,
             };
             let writer_wait = pending
                 .queued_at

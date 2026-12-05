@@ -169,7 +169,10 @@ use std::{
     cell::{Cell, RefCell},
     collections::{BTreeMap, HashSet},
     path::Path,
-    sync::{Arc, OnceLock},
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 use ulid::Ulid;
@@ -1235,6 +1238,7 @@ impl Store {
             owner_process,
             direct_launch,
             restart_send,
+            pending_audit,
             ..
         } = context;
         if remote.is_some() || owner_process.is_some() {
@@ -1242,15 +1246,19 @@ impl Store {
         }
         self.ensure_writer_healthy()?;
         let mut submission = request.into();
+        // A deferred launch re-admission never audits: its RPC records
+        // its own fact at the choke point exit.
+        let owner_audit = pending_audit.filter(|_| direct_launch.is_none());
         if direct_launch.is_some() {
             submission.request.args["admission_mode"] = json!("arbitrated_direct");
         }
+        let mut audit_seq = None;
         let result = (|| {
             let tx = self
                 .connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(sql_error!())?;
-            let admission = Self::submit_one_command_tx(
+            let (admission, recorded_audit_seq) = Self::submit_one_command_tx(
                 &tx,
                 self.hierarchy_limits,
                 self.capacity_policy.as_deref(),
@@ -1262,11 +1270,16 @@ impl Store {
                 owner_process,
                 direct_launch,
                 restart_send,
+                owner_audit.map(Arc::as_ref),
                 now,
             )?;
+            audit_seq = recorded_audit_seq;
             commit_transaction(tx, &self.write_faulted)?;
             Ok(admission)
         })();
+        if let Some((audit, seq)) = owner_audit.zip(audit_seq) {
+            self.resolve_command_owner_audit(audit, seq, &result);
+        }
         self.fault_on_persistence_error(&result);
         result
     }
@@ -1301,6 +1314,7 @@ impl Store {
                 direct_launch: None,
                 direct_command_rpc: item.direct_command_rpc,
                 restart_send: item.restart_send.as_deref(),
+                pending_audit: None,
             };
             validation.push(if item.remote.is_some() || item.owner_process.is_some() {
                 context.validate(&item.principal).err()
@@ -1314,6 +1328,7 @@ impl Store {
                 .map(|error| Err(error.expect("a refused grouped submission has an error")))
                 .collect();
         }
+        let mut audits = Vec::new();
         let result = (|| {
             self.ensure_writer_healthy()?;
             let tx = self
@@ -1339,6 +1354,7 @@ impl Store {
                     item.owner_process.as_ref(),
                     None,
                     item.restart_send.as_deref(),
+                    item.pending_audit.as_deref(),
                     now,
                 );
                 if let Err(error) = &outcome {
@@ -1353,11 +1369,20 @@ impl Store {
                 }
                 tx.execute_batch("RELEASE command_submit")
                     .map_err(sql_error!())?;
-                changes.push((index, outcome));
+                changes.push((
+                    index,
+                    outcome.map(|(admission, audit_seq)| {
+                        audits.extend(item.pending_audit.zip(audit_seq));
+                        admission
+                    }),
+                ));
             }
             commit_transaction(tx, &self.write_faulted)?;
             Ok(changes)
         })();
+        for (audit, seq) in audits {
+            self.resolve_command_owner_audit(&audit, seq, &result);
+        }
         self.fault_on_persistence_error(&result);
         match result {
             Ok(changes) => {
@@ -1396,8 +1421,9 @@ impl Store {
         owner_process: Option<&OwnerProcess>,
         direct_launch: Option<DirectLaunchArbitration<'_>>,
         restart_send: Option<&str>,
+        owner_audit: Option<&PendingOwnerAudit>,
         now: i64,
-    ) -> Result<Admission> {
+    ) -> Result<(Admission, Option<i64>)> {
         if let Some(pass) = direct_launch {
             launch_queue::check_arbitrated_project(tx, pass.project)?;
         }
@@ -1431,6 +1457,7 @@ impl Store {
             hierarchy_limits,
             capacity_policy,
         )?;
+        let mut audit_seq = None;
         if admission.is_new {
             if let Some(restart_id) = restart_send {
                 restart_queue::park_new(tx, restart_id, &admission.command.id)?;
@@ -1464,8 +1491,49 @@ impl Store {
                 annotate_remote_submission(tx, &mut admission, remote, rowid)?;
             }
             annotate_owner_events(tx, &mut admission.events, owner_process)?;
+            if let Some((process, audit)) = owner_process.zip(owner_audit) {
+                let event = owner_submission_event_tx(
+                    tx,
+                    "command.submit",
+                    audit.mutation_id(),
+                    process,
+                    now,
+                )?;
+                audit_seq = Some(event.seq);
+                admission.events.push(event);
+            }
         }
-        Ok(admission)
+        Ok((admission, audit_seq))
+    }
+
+    fn resolve_command_owner_audit<T>(
+        &self,
+        audit: &PendingOwnerAudit,
+        seq: i64,
+        result: &Result<T>,
+    ) {
+        let needs_fallback = match result {
+            Ok(_) => false,
+            Err(error) if error.code == ErrorCode::Unknown => {
+                // The writer is still held, so a rolled-back event sequence cannot
+                // have been reused. An unresolved read cannot authorize a second audit.
+                self.ensure_committed_reads()
+                    .and_then(|()| {
+                        self.connection
+                            .query_row(
+                                "SELECT EXISTS(SELECT 1 FROM events WHERE seq = ?1)",
+                                [seq],
+                                |row| row.get(0),
+                            )
+                            .map_err(sql_error!())
+                    })
+                    .is_ok_and(|exists: bool| !exists)
+            }
+            Err(_) => true,
+        };
+        audit
+            .needs_fallback
+            .store(needs_fallback, Ordering::Relaxed);
     }
 
     /// Read a retained command binding without entering the writer path.
@@ -6497,6 +6565,30 @@ pub struct CommandSubmitGroupItem {
     pub owner_automation: bool,
     pub direct_command_rpc: bool,
     pub restart_send: Option<String>,
+    pub pending_audit: Option<Arc<PendingOwnerAudit>>,
+}
+
+/// One Owner `command.submit` attempt, shared with its admission writer.
+pub struct PendingOwnerAudit {
+    mutation_id: Option<String>,
+    needs_fallback: AtomicBool,
+}
+
+impl PendingOwnerAudit {
+    pub fn new(mutation_id: Option<String>) -> Self {
+        Self {
+            mutation_id,
+            needs_fallback: AtomicBool::new(true),
+        }
+    }
+
+    pub fn mutation_id(&self) -> Option<&str> {
+        self.mutation_id.as_deref()
+    }
+
+    pub fn needs_fallback(&self) -> bool {
+        self.needs_fallback.load(Ordering::Relaxed)
+    }
 }
 
 #[derive(Clone, Copy, Default)]
@@ -6510,6 +6602,8 @@ pub struct SubmissionContext<'a> {
     pub direct_command_rpc: bool,
     /// The Router's live lossless preparation, selected under the Store lock.
     pub restart_send: Option<&'a str>,
+    /// The choke point's pending audit, consumed by the committing call.
+    pub pending_audit: Option<&'a Arc<PendingOwnerAudit>>,
 }
 
 #[derive(Clone, Copy)]
