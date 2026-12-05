@@ -169,11 +169,11 @@ pub(super) struct AutomaticCleanupState {
     active_sweep: Option<AutomaticCleanupProgress>,
     last_sweep: Option<eliot_core::api::AutomaticCleanupSweep>,
     owned_scans: HashMap<String, discovery::OwnedRootResume>,
+    cache_pass: worktree_cache::CachePass,
+    cache_plans: HashMap<String, worktree_cache::ParkedCachePass>,
     runtime_retention_after: Option<String>,
     terminal_scratch_after: Option<String>,
     terminal_scratch_done: HashSet<(String, i64)>,
-    cache_pass: worktree_cache::CachePass,
-    cache_plans: HashMap<String, worktree_cache::ParkedCachePass>,
     #[cfg(windows)]
     terminal_scratch_refusals: HashMap<(String, i64), TerminalScratchRefusal>,
 }
