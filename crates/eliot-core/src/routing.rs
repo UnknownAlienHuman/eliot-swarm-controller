@@ -648,6 +648,12 @@ impl ProviderHold {
 
     pub fn validate(&self) -> Result<()> {
         super::validate_provider_scope(&self.scope, crate::api::is_supported_harness)?;
+        self.validate_retained()
+    }
+
+    /// Validate a committed Hold whose original scope may predate current routing rules.
+    pub fn validate_retained(&self) -> Result<()> {
+        super::validate_retained_provider_scope(&self.scope)?;
         let mismatch = self
             .source
             .as_ref()

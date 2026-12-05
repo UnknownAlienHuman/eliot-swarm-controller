@@ -313,13 +313,65 @@ impl Router {
         &self,
         candidate: &ProviderProbeCandidate,
     ) -> Result<ProviderProbeWork> {
-        let profile = self.resolve_profile_cached(&candidate.profile)?;
-        let harness = profile
-            .get("harness")
-            .and_then(Value::as_str)
-            .ok_or_else(|| {
-                Error::new(ErrorCode::Invalid, "provider probe profile has no harness")
+        let profile_id = candidate.profile.as_deref().ok_or_else(|| {
+            Error::new(
+                ErrorCode::Unavailable,
+                "provider probe has no exact profile target",
+            )
+        })?;
+        let profile = self.resolve_profile_cached(profile_id)?;
+        let mut route_profile_snapshot = None;
+        let harness = if let Some(binding) = candidate.route.as_ref() {
+            if binding.process_profile_id != profile_id {
+                return Err(Error::new(
+                    ErrorCode::ProfileError,
+                    "provider probe profile does not match its accepted route",
+                ));
+            }
+            let route = self
+                .inner
+                .store
+                .lock()
+                .await
+                .selected_route(&binding.route_id)?;
+            if route.harness != binding.harness {
+                return Err(Error::new(
+                    ErrorCode::ProfileError,
+                    "provider probe route harness changed after acceptance",
+                ));
+            }
+            let qualification = self.task_route_qualification(&route, false).await?;
+            let accepted = qualification.accepted_route(binding.routes_rev);
+            if accepted.as_ref() != Some(binding)
+                || self
+                    .inner
+                    .store
+                    .lock()
+                    .await
+                    .check_route_qualification(&qualification)?
+                    != eliot_core::api::RouteQualificationStatus::Qualified
+            {
+                return Err(Error::new(
+                    ErrorCode::ProfileError,
+                    "provider probe route qualification no longer matches its accepted binding",
+                ));
+            }
+            let executable = qualification.target.executable.as_ref().ok_or_else(|| {
+                Error::new(
+                    ErrorCode::Unavailable,
+                    "provider probe route qualification has no executable evidence",
+                )
             })?;
+            route_profile_snapshot = Some(self.task_process_profile(binding, executable)?);
+            binding.harness.as_str()
+        } else {
+            profile
+                .get("harness")
+                .and_then(Value::as_str)
+                .ok_or_else(|| {
+                    Error::new(ErrorCode::Invalid, "provider probe profile has no harness")
+                })?
+        };
         if !HarnessCapabilities::of(harness).provider_probe {
             return Err(Error::new(
                 ErrorCode::Unsupported,
@@ -330,7 +382,8 @@ impl Router {
         // omitted model during launch preparation. A probe is one minimal
         // inference request, so defer profiles without an already frozen
         // model instead of doing extra provider work.
-        if profile.get("route_binding").is_none_or(Value::is_null)
+        if candidate.route.is_none()
+            && profile.get("route_binding").is_none_or(Value::is_null)
             && profile
                 .get("model")
                 .and_then(Value::as_str)
@@ -348,7 +401,7 @@ impl Router {
 
         let mut request = SubmitCommand::new(ulid::Ulid::generate().to_string(), "launch");
         request.args = json!({
-            "profile": candidate.profile,
+            "profile": profile_id,
             "chat": true,
             "text": eliot_core::PROVIDER_PROBE_PROMPT,
         });
@@ -372,6 +425,20 @@ impl Router {
                 ErrorCode::Unsupported,
                 "provider probe harness changed during preparation",
             ));
+        }
+        if let Some(route_snapshot) = route_profile_snapshot {
+            if route_snapshot.get("harness").and_then(Value::as_str) != Some(harness) {
+                return Err(Error::new(
+                    ErrorCode::ProfileError,
+                    "provider probe route process profile has a different harness",
+                ));
+            }
+            *snapshot = route_snapshot.as_object().cloned().ok_or_else(|| {
+                Error::new(
+                    ErrorCode::ProfileError,
+                    "provider probe route process profile is not an object",
+                )
+            })?;
         }
         snapshot.insert(
             eliot_core::PROVIDER_PROBE_LAUNCH_ARG.to_owned(),
