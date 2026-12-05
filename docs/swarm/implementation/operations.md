@@ -84,7 +84,11 @@ source. An unresolved historical turn can keep a whole worktree while its cache
 remains eligible once writer custody is closed.
 
 Owner `cleanup plan` lists eligible cache paths and measured bytes in
-`worktree_caches`. An unmeasured present item has unknown bytes. Hard-linked
+`worktree_caches`. The CLI checks the daemon's `api.help` schema and the
+process identity in `daemon.json` before opting in. Legacy requests retain
+their existing page format. A daemon restart starts an enhanced preview again
+from its first page. An unmeasured
+present item has unknown bytes. Hard-linked
 files contribute once when the last link is reclaimed. The automatic cleanup
 event includes bytes already reclaimed if removal stops partway. Qualification
 builds a Cargo target in a stopped Agent's worktree and in a superseded Attempt's

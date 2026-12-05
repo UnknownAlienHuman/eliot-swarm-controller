@@ -3,6 +3,7 @@ use super::{
     support::{Failure, mutation_id, print_value},
 };
 use eliot_core::ErrorCode;
+use eliot_core::api::discovery::MethodHelpRequest;
 use eliot_core::api::*;
 use std::path::PathBuf;
 
@@ -63,9 +64,14 @@ pub(crate) async fn run_cleanup(
             retire_native_store,
             after,
         } => {
-            let continuation = after
+            let page = after
                 .as_deref()
-                .map(|token| PlanContinuation::decode(token).and_then(|page| page.encode()))
+                .map(PlanContinuation::decode)
+                .transpose()
+                .map_err(Failure::for_read)?;
+            let continuation = page
+                .as_ref()
+                .map(PlanContinuation::encode)
                 .transpose()
                 .map_err(Failure::for_read)?;
             let request = CleanupPlanRequest {
@@ -78,10 +84,11 @@ pub(crate) async fn run_cleanup(
                 project,
                 older_than,
                 retire_native_store,
+                worktree_cache_boot: None,
                 continuation,
             };
             request.validate().map_err(Failure::for_read)?;
-            crate::cli::support::call_typed::<_, CleanupPlan>(&data, "cleanup.plan", &request)
+            read_cleanup_plan(&data, request, page)
                 .await
                 .and_then(|r| {
                     serde_json::to_value(r)
@@ -167,6 +174,63 @@ pub(crate) async fn run_cleanup(
     };
     print_value(&value, json);
     Ok(0)
+}
+
+async fn read_cleanup_plan(
+    data: &std::path::Path,
+    mut request: CleanupPlanRequest,
+    page: Option<PlanContinuation>,
+) -> eliot_core::Result<CleanupPlan> {
+    let saved_boot = page
+        .as_ref()
+        .and_then(|page| page.worktree_cache_boot.as_ref());
+    if saved_boot.is_some()
+        || (page.is_none()
+            && request.scope != CleanupScope::SelfTree
+            && request.older_than.is_none()
+            && request.retire_native_store.is_none())
+    {
+        request.worktree_cache_boot = advertised_cache_boot(data).await;
+        if saved_boot.is_some() && saved_boot != request.worktree_cache_boot.as_ref() {
+            request.continuation = None;
+        }
+    }
+    let result = crate::cli::support::call_typed(data, "cleanup.plan", &request).await;
+    if result.is_err()
+        && let Some(boot) = &request.worktree_cache_boot
+        && eliot_client::daemon_info(data)
+            .ok()
+            .flatten()
+            .as_ref()
+            .map(eliot_client::DaemonInfo::instance_id)
+            .as_ref()
+            != Some(boot)
+    {
+        request.worktree_cache_boot = advertised_cache_boot(data).await;
+        request.continuation = None;
+        return crate::cli::support::call_typed(data, "cleanup.plan", &request).await;
+    }
+    result
+}
+
+async fn advertised_cache_boot(data: &std::path::Path) -> Option<String> {
+    let before = eliot_client::daemon_info(data).ok()??;
+    let request = MethodHelpRequest {
+        method: "cleanup.plan".to_owned(),
+        full: Some(true),
+    };
+    let help: serde_json::Value = crate::cli::support::call_typed(data, "api.help", &request)
+        .await
+        .ok()?;
+    if help["method"] != "cleanup.plan"
+        || help["request_schema"]["properties"]
+            .get("worktree_cache_boot")
+            .is_none()
+        || eliot_client::daemon_info(data).ok()?? != before
+    {
+        return None;
+    }
+    Some(before.instance_id())
 }
 
 fn print_cleanup_job(value: &serde_json::Value, id: &str, state: &CleanupJobState, json: bool) {

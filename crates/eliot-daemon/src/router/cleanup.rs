@@ -1677,6 +1677,14 @@ impl Router {
                 CleanupScope::SelfTree
             };
         }
+        if auto_cleanup
+            || bulk
+            || !matches!(principal, Principal::Owner)
+            || !matches!(request.scope, CleanupScope::All | CleanupScope::Project)
+            || request.older_than.is_some()
+        {
+            request.worktree_cache_boot = None;
+        }
         let name = principal_name(principal);
         let mut page = request
             .continuation
@@ -1695,6 +1703,7 @@ impl Router {
                 owned_backfill_after: None,
                 owned_root_scan: None,
                 worktree_cache_scan: None,
+                worktree_cache_boot: None,
                 inventory_rank: None,
                 inventory_seq_after: None,
                 request_binding: None,
@@ -1709,21 +1718,33 @@ impl Router {
             continuation: None,
         };
         let binding = cleanup_plan_request_binding(&name, &request, bulk)?;
-        if page
-            .request_binding
-            .as_deref()
-            .is_some_and(|saved| saved != binding.as_str())
+        if let Some(boot) = &request.worktree_cache_boot {
+            let current = eliot_client::daemon_info(&self.inner.data_root)?;
+            if current
+                .as_ref()
+                .map(eliot_client::DaemonInfo::instance_id)
+                .as_ref()
+                != Some(boot)
+            {
+                return Err(Error::new(
+                    ErrorCode::Invalid,
+                    "cleanup preview daemon changed",
+                ));
+            }
+        }
+        if (request.continuation.is_some()
+            && page.worktree_cache_boot != request.worktree_cache_boot)
+            || page
+                .request_binding
+                .as_deref()
+                .is_some_and(|saved| saved != binding.as_str())
         {
             return Err(Error::new(
                 ErrorCode::Invalid,
                 "cleanup continuation is stale",
             ));
         }
-        if !auto_cleanup
-            && !bulk
-            && matches!(principal, Principal::Owner)
-            && matches!(request.scope, CleanupScope::All | CleanupScope::Project)
-            && request.older_than.is_none()
+        if request.worktree_cache_boot.is_some()
             && page.snapshot_seq.is_none()
             && page.worktree_cache_scan.as_deref() != Some("done")
         {
@@ -1736,6 +1757,8 @@ impl Router {
                 .await?;
             if let Some(next) = next {
                 page.worktree_cache_scan = Some(next);
+                page.worktree_cache_boot
+                    .clone_from(&request.worktree_cache_boot);
                 page.request_binding = Some(binding);
                 plan.worktree_caches = caches;
                 plan.truncated = true;
@@ -1743,6 +1766,8 @@ impl Router {
                 return Ok(plan);
             }
             page.worktree_cache_scan = Some("done".to_owned());
+            page.worktree_cache_boot
+                .clone_from(&request.worktree_cache_boot);
         }
         if page.snapshot_seq.is_none()
             && (page.owned_backfill_after != Some(0) || page.owned_root_scan.is_some())
@@ -2129,6 +2154,7 @@ impl Router {
                     owned_backfill_after: None,
                     owned_root_scan: None,
                     worktree_cache_scan: page.worktree_cache_scan,
+                    worktree_cache_boot: page.worktree_cache_boot,
                     inventory_rank: keep_scan_cursor.then_some(next_rank),
                     inventory_seq_after: if keep_scan_cursor { next_seq } else { None },
                     request_binding: Some(binding),
@@ -4591,6 +4617,8 @@ fn cleanup_plan_request_binding(
         older_than: Option<i64>,
         #[serde(skip_serializing_if = "std::ops::Not::not")]
         bulk: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        worktree_cache_boot: Option<&'a str>,
     }
     let value = serde_json::to_value(PlanBinding {
         principal,
@@ -4598,6 +4626,7 @@ fn cleanup_plan_request_binding(
         project: request.project.as_deref(),
         older_than: request.older_than,
         bulk,
+        worktree_cache_boot: request.worktree_cache_boot.as_deref(),
     })
     .map_err(|_| {
         Error::new(

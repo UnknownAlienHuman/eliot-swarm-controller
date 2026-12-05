@@ -153,6 +153,14 @@ pub struct DaemonInfo {
     pub rpc_protocol: Option<u64>,
 }
 
+impl DaemonInfo {
+    /// Identifies the daemon process within the host boot.
+    pub fn instance_id(&self) -> String {
+        let identity = format!("{}:{}:{}", self.pid, self.process_birth, self.boot_id);
+        eliot_core::api::inference::sha256_hex(identity.as_bytes())
+    }
+}
+
 pub const READ_ONLY_STAND_STORE: &str = ".eliot-stand-read-only.db";
 
 pub fn read_only_stand_exists(root: &Path) -> Result<bool> {
