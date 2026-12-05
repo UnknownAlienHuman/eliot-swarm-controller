@@ -200,8 +200,18 @@ fn settle_task_detector_turn_tx(
 ) -> Result<()> {
     if let Some(turn_id) = turn_id {
         db!(tx.execute(
-            "UPDATE task_attempt_custody SET turn_id=?2,updated_at=?3 WHERE attempt_id=?1 AND turn_id=?4",
-            params![steer.scope.attempt_id,turn_id,now,steer.previous_turn_id],
+            "UPDATE task_attempt_custody SET turn_id=?2,updated_at=?3
+             WHERE attempt_id=?1 AND turn_id=?4 AND EXISTS (
+                SELECT 1 FROM tasks WHERE id=?5 AND rev=?6 AND gen=?7 AND current_attempt_id=?1)",
+            params![
+                steer.scope.attempt_id,
+                turn_id,
+                now,
+                steer.previous_turn_id,
+                steer.scope.task,
+                steer.scope.rev,
+                steer.scope.r#gen
+            ],
         ));
     }
     Ok(())
@@ -2570,10 +2580,11 @@ pub(super) mod runtime {
             })
         }
 
-        pub fn mark_task_turn_unknown(
+        pub fn note_task_turn_send_failure(
             &mut self,
             scope: &CommandScope,
             turn_op_id: &str,
+            not_dispatched: bool,
             now: i64,
         ) -> Result<bool> {
             scope.validate()?;
@@ -2587,6 +2598,9 @@ pub(super) mod runtime {
                         params![scope.task, scope.r#gen, scope.attempt_id, now, turn_op_id],
                     )
                     .map_err(sql_error!())?;
+                if changed == 1 && not_dispatched {
+                    corrections::release_unsent_task_corrections_tx(tx, scope, turn_op_id)?;
+                }
                 Ok(changed == 1)
             })
         }

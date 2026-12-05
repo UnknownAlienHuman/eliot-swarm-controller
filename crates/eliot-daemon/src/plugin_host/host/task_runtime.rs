@@ -585,6 +585,15 @@ impl PluginHost {
                 "Task detector steer readback key is invalid",
             ));
         }
+        if let Some(turn) = self
+            .state
+            .store
+            .lock()
+            .await
+            .applied_task_correction_turn(scope, op_id)?
+        {
+            return Ok(Some(turn));
+        }
         let client = self.retained_task_plugin(scope)?;
         let value = client
             .call(
@@ -1173,6 +1182,15 @@ impl PluginHost {
                 return Err(error);
             }
             Err(error) => {
+                let not_dispatched = error.code == ErrorCode::NativeNotDispatched;
+                if not_dispatched {
+                    self.state.store.lock().await.note_task_turn_send_failure(
+                        &request.scope,
+                        &request.initial_turn_op_id,
+                        true,
+                        now_ms(),
+                    )?;
+                }
                 if let Some(native_session) = receipt.native_session.as_ref()
                     && self
                         .record_native_session(&request.scope, native_session)
@@ -1183,11 +1201,14 @@ impl PluginHost {
                     // the Store already owns the replacement revision.
                     return Ok(());
                 }
-                let _ = self.state.store.lock().await.mark_task_turn_unknown(
-                    &request.scope,
-                    &request.initial_turn_op_id,
-                    now_ms(),
-                );
+                if !not_dispatched {
+                    let _ = self.state.store.lock().await.note_task_turn_send_failure(
+                        &request.scope,
+                        &request.initial_turn_op_id,
+                        false,
+                        now_ms(),
+                    );
+                }
                 return Err(error.with_code(ErrorCode::Unknown));
             }
         };

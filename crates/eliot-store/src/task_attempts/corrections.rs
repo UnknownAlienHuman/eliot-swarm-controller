@@ -213,6 +213,41 @@ pub(super) fn pick_task_corrections_tx(
     Ok(request)
 }
 
+pub(super) fn release_unsent_task_corrections_tx(
+    tx: &Transaction<'_>,
+    scope: &CommandScope,
+    operation_id: &str,
+) -> Result<()> {
+    let still_authorized: bool = db!(tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM tasks t
+         JOIN task_attempts a ON a.attempt_id=t.current_attempt_id
+         WHERE t.id=?1 AND t.gen=?2 AND a.attempt_id=?3 AND t.rev=?4
+           AND a.authorized_rev=t.rev AND t.status NOT IN ('done','cancelled'))",
+        params![scope.task, scope.r#gen, scope.attempt_id, scope.rev],
+        |row| row.get(0),
+    ));
+    for (id, mut reason) in outboxes_on(tx, &scope.execution_scope())? {
+        let mut changed = false;
+        for delivery in &mut reason.corrections {
+            if let DeliveryState::Sending { input } = &delivery.state
+                && input.scope == *scope
+                && input.operation_id == operation_id
+            {
+                delivery.state = if still_authorized {
+                    DeliveryState::Stored
+                } else {
+                    DeliveryState::Superseded
+                };
+                changed = true;
+            }
+        }
+        if changed {
+            write_task_intent_reason_tx(tx, &id, &reason)?;
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn settle_task_input_corrections(
     tx: &Transaction<'_>,
     runtime: &CommandScope,
@@ -336,6 +371,30 @@ pub(super) fn supersede_revoked_corrections_tx(tx: &Transaction<'_>, task: &str)
 }
 
 impl Store {
+    /// Read the native turn from a committed receipt even after its Runtime exits.
+    pub fn applied_task_correction_turn(
+        &self,
+        scope: &CommandScope,
+        operation_id: &str,
+    ) -> Result<Option<String>> {
+        self.ensure_committed_reads()?;
+        let mut proven = None;
+        for (_, reason) in outboxes_on(&self.connection, &scope.execution_scope())? {
+            for delivery in reason.corrections {
+                if let DeliveryState::Applied { input, turn_id } = delivery.state
+                    && input.scope == *scope
+                    && input.operation_id == operation_id
+                {
+                    if proven.as_ref().is_some_and(|previous| previous != &turn_id) {
+                        return Err(invalid_receipt());
+                    }
+                    proven = Some(turn_id);
+                }
+            }
+        }
+        Ok(proven)
+    }
+
     pub fn task_correction_readback(
         &self,
         admission: &super::TaskTurnAdmission,

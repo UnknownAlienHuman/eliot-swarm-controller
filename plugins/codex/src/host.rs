@@ -294,6 +294,8 @@ struct TaskDetectorSteer {
     op_id: String,
     previous_turn_id: String,
     input_digest: String,
+    corrections: Option<eliot_core::TaskInputCorrections>,
+    started_at: events::TaskClock,
     turn_id: Option<String>,
 }
 
@@ -2249,7 +2251,7 @@ impl CodexPlugin {
             "task.revision_readback" => self.task_revision_readback(&request.params),
             "task.initial_send" => self.task_initial_send(&request.params, client).await,
             "task.check_effort" => self.task_check_effort(&request.params).await,
-            "task.initial_readback" => self.task_detector_readback(&request.params),
+            "task.initial_readback" => self.task_detector_readback(&request.params).await,
             "task.turn_control" => self.task_turn_control(&request.params).await,
             "agent.start.continue" => Box::pin(self.continue_start(&request.params)).await,
             "agent.command" => self.command(&request.params, client).await,
@@ -3654,7 +3656,7 @@ impl CodexPlugin {
         })
     }
 
-    fn task_detector_readback(&self, raw: &Value) -> Result<Value> {
+    async fn task_detector_readback(&mut self, raw: &Value) -> Result<Value> {
         let params: TaskDetectorReadbackParams =
             decode(raw, "Codex Task detector readback params are invalid")?;
         params.scope.validate()?;
@@ -3664,11 +3666,11 @@ impl CodexPlugin {
                 "Task detector readback key is invalid",
             ));
         };
-        let Some(session) = self.task_session.as_ref() else {
+        let Some(session) = self.task_session.as_mut() else {
             return Ok(Value::Null);
         };
         validate_task_owner_scope(&session.start_scope, &params.scope)?;
-        let Some(receipt) = session.last_detector_steer.as_ref() else {
+        let Some(receipt) = session.last_detector_steer.as_mut() else {
             return Ok(Value::Null);
         };
         if receipt.scope != params.scope
@@ -3678,13 +3680,41 @@ impl CodexPlugin {
             return Ok(Value::Null);
         }
         if let Some(turn_id) = &receipt.turn_id {
-            Ok(json!({"turn_id": turn_id}))
-        } else {
-            Err(Error::new(
+            return Ok(json!({"turn_id": turn_id}));
+        }
+        let unknown = || {
+            Error::new(
                 ErrorCode::Unknown,
                 "Task detector steer was dispatched without a native turn receipt",
-            ))
+            )
+        };
+        let corrections = receipt.corrections.as_ref().ok_or_else(unknown)?;
+        let turn_id = find_task_correction_turn(
+            &session.client,
+            &session.native_ref,
+            &corrections.operation_id,
+            &receipt.previous_turn_id,
+        )
+        .await?
+        .ok_or_else(unknown)?;
+        if session.authorized_scope == receipt.scope
+            && matches!(&*session.event_turn.borrow(), TaskEventTurn::Pending)
+        {
+            session
+                .event_turn
+                .send(TaskEventTurn::Bound {
+                    scope: receipt.scope.clone(),
+                    turn_id: turn_id.clone(),
+                    started_at: receipt.started_at,
+                })
+                .map_err(|_| unknown())?;
         }
+        session
+            .fact_sink
+            .retain_correction_receipt(&receipt.scope, Some(corrections), &turn_id)
+            .await?;
+        receipt.turn_id = Some(turn_id.clone());
+        Ok(json!({"turn_id": turn_id}))
     }
 
     async fn task_turn_control(&self, raw: &Value) -> Result<Value> {
@@ -4133,6 +4163,8 @@ impl CodexPlugin {
             op_id,
             previous_turn_id,
             input_digest,
+            corrections: params.corrections.clone(),
+            started_at,
             turn_id: None,
         });
         let turn = session
@@ -4178,11 +4210,6 @@ impl CodexPlugin {
             ));
         }
         let turn_id = turn.turn.id;
-        session
-            .last_detector_steer
-            .as_mut()
-            .expect("detector receipt inserted above")
-            .turn_id = Some(turn_id.clone());
         let bound = session
             .event_turn
             .send(TaskEventTurn::Bound {
@@ -4200,6 +4227,11 @@ impl CodexPlugin {
             .fact_sink
             .retain_correction_receipt(&params.scope, params.corrections.as_ref(), &turn_id)
             .await?;
+        session
+            .last_detector_steer
+            .as_mut()
+            .expect("detector receipt inserted above")
+            .turn_id = Some(turn_id.clone());
         bound?;
         Ok(json!({"turn_id": turn_id}))
     }
@@ -7107,6 +7139,45 @@ pub(super) async fn read_owned_thread(client: &NativeClient, thread_id: &str) ->
         ));
     }
     Ok(response.thread)
+}
+
+async fn find_task_correction_turn(
+    client: &NativeClient,
+    thread_id: &str,
+    operation_id: &str,
+    previous_turn_id: &str,
+) -> Result<Option<String>> {
+    let response = client
+        .call(
+            "thread/turns/list",
+            json!({"threadId": thread_id, "limit": 8, "sortDirection": "desc", "itemsView": "full"}),
+            Instant::now() + RPC_TIMEOUT,
+        )
+        .await?;
+    let turns = response["data"]
+        .as_array()
+        .ok_or_else(|| Error::new(ErrorCode::NativeReadback, "Codex turn page omitted data"))?;
+    let mut proven = None;
+    for turn in turns {
+        if turn["items"].as_array().is_some_and(|items| {
+            items.iter().any(|item| {
+                item["type"] == "userMessage" && item["clientId"].as_str() == Some(operation_id)
+            })
+        }) {
+            let turn_id = turn["id"]
+                .as_str()
+                .filter(|id| !id.trim().is_empty() && *id != previous_turn_id)
+                .filter(|_| proven.is_none())
+                .ok_or_else(|| {
+                    Error::new(
+                        ErrorCode::NativeReadback,
+                        "Codex correction marker did not identify one new native turn",
+                    )
+                })?;
+            proven = Some(turn_id.to_owned());
+        }
+    }
+    Ok(proven)
 }
 
 pub(super) async fn find_owned_turn(

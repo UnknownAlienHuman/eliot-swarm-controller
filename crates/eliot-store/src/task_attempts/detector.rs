@@ -295,6 +295,9 @@ impl Store {
             if changed != 1 {
                 return Ok(Vec::new());
             }
+            if outcome == TaskDispatchState::Refused {
+                corrections::release_unsent_task_corrections_tx(tx, &steer.scope, &steer.op_id)?;
+            }
             settle_task_detector_turn_tx(tx,steer,turn_id,now)?;
             let wait = matches!(outcome, TaskDispatchState::Unknown | TaskDispatchState::Refused).then(|| core::api::OwnerWait {
                 reason: "detector_steer".into(),
