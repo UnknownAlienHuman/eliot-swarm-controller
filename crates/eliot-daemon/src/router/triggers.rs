@@ -6,7 +6,7 @@ use eliot_core::api::{
 };
 use eliot_core::{Error, ErrorCode, Event, Result};
 use eliot_plugin::sync::LockExt;
-use eliot_store::{CompactionGap, TriggerAdmission, TriggerSettlement};
+use eliot_store::{CompactionGap, TriggerAdmission, TriggerSettlement, TriggerSlotSource};
 use std::time::Duration;
 use tokio::sync::watch;
 
@@ -113,11 +113,12 @@ impl Router {
             else {
                 return Ok(());
             };
-            self.inner
-                .store
-                .lock()
-                .await
-                .select_trigger_slot(checkpoint, slot, false, true)
+            self.inner.store.lock().await.select_trigger_slot(
+                checkpoint,
+                slot,
+                TriggerSlotSource::Cron,
+                true,
+            )
         } else if let Some(subscription) = &trigger.on_event {
             let mut store = self.inner.store.lock().await;
             let bounds = store.event_bounds()?;
@@ -139,9 +140,12 @@ impl Router {
                     subscription.filter.is_empty(),
                 )? {
                     CompactionGap::Skip => return Ok(()),
-                    CompactionGap::FireAt(seq) => {
-                        store.select_trigger_slot(checkpoint, seq, false, true)
-                    }
+                    CompactionGap::FireAt(seq) => store.select_trigger_slot(
+                        checkpoint,
+                        seq,
+                        TriggerSlotSource::CompactedEvent,
+                        true,
+                    ),
                     CompactionGap::Hold => {
                         return store.hold_trigger_event_gap(checkpoint, now_ms());
                     }
@@ -185,9 +189,19 @@ impl Router {
                 }
                 match tombstone_fire {
                     // The compacted row is gone, so no presence proof can pass
-                    // for it: reserve the slot without a source row instead.
-                    Some(seq) => store.select_trigger_slot(checkpoint, seq, false, true),
-                    None => store.select_trigger_slot(checkpoint, through, true, matched),
+                    // for it, but the firing keeps the event's admission ID.
+                    Some(seq) => store.select_trigger_slot(
+                        checkpoint,
+                        seq,
+                        TriggerSlotSource::CompactedEvent,
+                        true,
+                    ),
+                    None => store.select_trigger_slot(
+                        checkpoint,
+                        through,
+                        TriggerSlotSource::Event,
+                        matched,
+                    ),
                 }
             }
         } else {

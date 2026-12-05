@@ -59,7 +59,7 @@ mod trigger_checkpoints;
 pub use definitions::{AcceptedWorkflowPolicy, is_definition_decode_failure};
 pub use event_coverage::CompactionGap;
 pub use folder_intake::FolderTaskInput;
-pub use trigger_checkpoints::{TriggerAdmission, TriggerSettlement};
+pub use trigger_checkpoints::{TriggerAdmission, TriggerSettlement, TriggerSlotSource};
 mod failed_custody;
 mod launch_queue;
 mod launch_refusal;
