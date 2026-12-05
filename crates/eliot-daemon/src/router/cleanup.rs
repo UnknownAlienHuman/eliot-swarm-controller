@@ -2227,7 +2227,7 @@ impl Router {
                         "terminal_owned_artifact"
                     }
                     .to_owned();
-                    candidate.bytes = Some(bytes);
+                    candidate.bytes = absent.then_some(bytes);
                 }
             }
             Ok(())

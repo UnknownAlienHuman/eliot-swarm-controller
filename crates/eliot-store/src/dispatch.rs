@@ -303,6 +303,9 @@ fn dispatch_resume_tx(
     let old_generation = command_generation;
     let restart_resume = super::result_page::is_restart_resume_intent_tx(tx, id)?;
     cleanup::require_no_cleanup_attempt(tx, agent)?;
+    if let Some(path) = agent.workspace.as_deref() {
+        cleanup::require_cache_workspace_unreserved(tx, path)?;
+    }
     if !matches!(command.state, CommandState::Accepted | CommandState::Queued)
         || command_generation != agent.generation
         || command

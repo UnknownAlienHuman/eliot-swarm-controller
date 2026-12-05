@@ -4,6 +4,7 @@ use super::*;
 use eliot_core::ErrorCode;
 use eliot_core::api::*;
 use rusqlite::named_params;
+use std::sync::{Mutex, Weak};
 
 /// Retained cleanup plans. A full ledger self-heals on retain (see
 /// `prune_reclaimable_cleanup_plans_tx`) before it refuses admission.
@@ -21,6 +22,52 @@ const ACTIVE_ARTIFACT_LIMIT: i64 = 4_096;
 const DAEMON_CUSTODY_LIMIT_PER_GENERATION: i64 = 512;
 const ARTIFACT_TOMBSTONE_BATCH: i64 = 128;
 const CLEANUP_SWEEP_DECISIONS: &str = "cleanup.sweep.decisions";
+
+// This slot belongs to the sole writer. The blocking worker owns its token
+// through the last file handle, including if the awaiting task is cancelled.
+pub(super) type CacheWorkspaceSlot = Arc<Mutex<Weak<String>>>;
+
+pub(super) fn cache_workspace_slot(connection: &Connection) -> Result<CacheWorkspaceSlot> {
+    let slot: CacheWorkspaceSlot = Arc::default();
+    let read_slot = Arc::clone(&slot);
+    connection
+        .create_scalar_function(
+            "swarm_cache_workspace_busy",
+            1,
+            rusqlite::functions::FunctionFlags::SQLITE_DIRECTONLY,
+            move |args| {
+                let path = args.get::<String>(0)?;
+                if !Path::new(&path).is_absolute() {
+                    return Ok(false);
+                }
+                let live = read_slot
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .upgrade();
+                Ok(live.is_some_and(|root| workspace::workspace_paths_overlap(&root, &path)))
+            },
+        )
+        .map_err(sql_error!())?;
+    Ok(slot)
+}
+
+pub(super) fn require_cache_workspace_unreserved(
+    connection: &Connection,
+    path: &str,
+) -> Result<()> {
+    let busy: bool = connection
+        .query_row("SELECT swarm_cache_workspace_busy(?1)", [path], |row| {
+            row.get(0)
+        })
+        .map_err(sql_error!())?;
+    if busy {
+        return Err(Error::new(
+            ErrorCode::Busy,
+            "worktree cache cleanup is in progress",
+        ));
+    }
+    Ok(())
+}
 
 pub(super) fn latest_cleanup_sweep_decisions(db: &Connection) -> Result<Option<(i64, i64, Value)>> {
     let latest = db
@@ -126,6 +173,26 @@ pub fn cleanup_worktree_command_id(apply_id: &str, artifact_id: &str) -> Result<
 }
 
 impl Store {
+    /// Called under the Store lock after rechecking the exact workspace custody.
+    pub fn reserve_worktree_cache(&self, path: &str) -> Result<Option<Arc<String>>> {
+        self.ensure_writer_healthy()?;
+        if Arc::strong_count(&self.cleanup_attempts) > 1
+            || work_truth::checkpoint_restore_overlaps(&self.connection, path)?
+        {
+            return Ok(None);
+        }
+        let mut slot = self
+            .cache_workspace
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if slot.strong_count() != 0 {
+            return Ok(None);
+        }
+        let token = Arc::new(path.to_owned());
+        *slot = Arc::downgrade(&token);
+        Ok(Some(token))
+    }
+
     /// Exact managed-worktree custody gate for scratch-only reclamation. This
     /// keeps the source worktree and applies the same process/source, borrower,
     /// project-assignment, and generation checks as artifact retirement.
@@ -223,10 +290,11 @@ impl Store {
                 &self.connection,
                 &workspace.worktree_path,
             )?
-            && !workspace::workspace_has_borrowers(
+            && !workspace::workspace_has_writers(
                 &self.connection,
                 Some(&agent.id),
                 &workspace.worktree_path,
+                workspace::workspace_paths_overlap,
             )?)
     }
 
@@ -2068,6 +2136,9 @@ impl Store {
             ));
         }
         for (index, item) in plan.items.iter().enumerate() {
+            if attempted(item) {
+                require_cache_workspace_unreserved(&tx, &item.artifact.path)?;
+            }
             // A project registration belongs to settings, not to an Agent, so
             // Agent deletion never supersedes it.
             if item.artifact.kind == ArtifactKind::ProjectRegistration {

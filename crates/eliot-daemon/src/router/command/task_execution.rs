@@ -1231,6 +1231,7 @@ impl Router {
         match sending {
             Ok(true) => {}
             Ok(false) => return Ok(()),
+            Err(error) if error.code == ErrorCode::Busy => return Ok(()),
             Err(error) if matches!(error.code, ErrorCode::NotAllowed | ErrorCode::ProfileError) => {
                 return self
                     .refuse_task_start(&scope, TaskLaunchRefusal::Other, None, &error)

@@ -12,6 +12,9 @@ const MAX_CARGO_DEPTH: usize = 3;
 const MAX_TAGGED_CACHE_ENTRIES: usize = 1024;
 const MAX_TAGGED_CACHES_PER_SLICE: usize = 8;
 
+#[cfg(target_os = "linux")]
+mod linux_cache;
+
 pub(super) struct TaggedWorktreeCache {
     pub(super) path: PathBuf,
     pub(super) identity: String,
@@ -22,6 +25,8 @@ pub(super) struct WorktreeCacheWalk {
     path: PathBuf,
     cursors: Vec<ReadDir>,
     paused_identities: Vec<FileIdentity>,
+    #[cfg(target_os = "linux")]
+    mount: Option<(u64, u64)>,
 }
 
 impl WorktreeCacheWalk {
@@ -30,6 +35,8 @@ impl WorktreeCacheWalk {
             path,
             cursors: Vec::new(),
             paused_identities: Vec::new(),
+            #[cfg(target_os = "linux")]
+            mount: None,
         }
     }
 
@@ -40,7 +47,16 @@ impl WorktreeCacheWalk {
     ) -> Result<(Vec<TaggedWorktreeCache>, bool)> {
         let mut found = Vec::new();
         let resumed = !self.cursors.is_empty();
-        let mut directory = Directory::open(&self.path)?;
+        let mut directory = Directory::open_shared(&self.path)?;
+        #[cfg(target_os = "linux")]
+        let mount = {
+            let current = linux_cache::mount_boundary(directory.handle())?;
+            if resumed && self.mount != Some(current) {
+                return Err(stale_scan());
+            }
+            self.mount = Some(current);
+            current
+        };
         if resumed {
             if directory
                 .directory_identities(self.cursors.len())
@@ -95,7 +111,12 @@ impl WorktreeCacheWalk {
                 continue;
             }
             let path = directory.path.join(entry.file_name());
-            if directory.push_entry_directory(&entry).is_err() {
+            if directory.push_entry_directory_shared(&entry).is_err() {
+                continue;
+            }
+            #[cfg(target_os = "linux")]
+            if linux_cache::mount_boundary(directory.handle()).ok() != Some(mount) {
+                directory.pop_entry_directory();
                 continue;
             }
             // Never enter nested repositories or private stand directories.
@@ -126,47 +147,38 @@ impl WorktreeCacheWalk {
 }
 
 pub(super) struct PreparedTaggedCache {
-    #[cfg(not(windows))]
-    parent: Directory,
-    #[cfg(not(windows))]
-    path: PathBuf,
-    #[cfg(not(windows))]
-    identity: String,
-    bytes: u64,
+    #[cfg(windows)]
     deadline: std::time::Instant,
     #[cfg(windows)]
     tree: CleanupTree,
+    #[cfg(target_os = "linux")]
+    linux: linux_cache::PreparedCache,
+    #[cfg(all(not(windows), not(target_os = "linux")))]
+    unsupported: (),
 }
 
 impl PreparedTaggedCache {
-    pub(super) fn bytes(&self) -> u64 {
-        self.bytes
-    }
-
     #[cfg(windows)]
-    pub(super) fn remove(self) -> Result<()> {
+    pub(super) fn remove(self) -> std::result::Result<u64, (Box<Error>, u64)> {
         self.tree
-            .remove(|| std::time::Instant::now() >= self.deadline)
-            .map(|_| ())
+            .remove_cache(|| std::time::Instant::now() >= self.deadline)
     }
 
-    #[cfg(not(windows))]
-    pub(super) fn remove(self) -> Result<()> {
-        if directory_identity(&self.path)? != self.identity {
-            return Err(Error::new(
-                ErrorCode::IdentityChanged,
-                "tagged cache changed before removal",
-            ));
-        }
-        if std::time::Instant::now() >= self.deadline {
-            return Err(Error::new(
+    #[cfg(target_os = "linux")]
+    pub(super) fn remove(self) -> std::result::Result<u64, (Box<Error>, u64)> {
+        self.linux.remove()
+    }
+
+    #[cfg(all(not(windows), not(target_os = "linux")))]
+    pub(super) fn remove(self) -> std::result::Result<u64, (Box<Error>, u64)> {
+        let _ = self.unsupported;
+        Err((
+            Box::new(Error::new(
                 ErrorCode::Unavailable,
-                "tagged cache removal deadline elapsed",
-            ));
-        }
-        remove_dir_all(&self.parent, &self.path)
-            .map_err(|_| Error::new(ErrorCode::Unavailable, "tagged cache could not be removed"))?;
-        Ok(())
+                "tagged cache cleanup is unsupported on this platform",
+            )),
+            0,
+        ))
     }
 }
 
@@ -176,53 +188,110 @@ pub(super) fn prepare_tagged_cache(
     candidate: &TaggedWorktreeCache,
     deadline: Instant,
 ) -> Result<PreparedTaggedCache> {
-    let root_dir = Directory::open(root)?;
-    if root_dir.identity()? != root_identity {
-        return Err(Error::new(
-            ErrorCode::IdentityChanged,
-            "worktree cache root changed",
-        ));
+    #[cfg(target_os = "linux")]
+    {
+        let linux = linux_cache::prepare(root, root_identity, candidate, deadline.into())?;
+        Ok(PreparedTaggedCache { linux })
     }
-    let root = root_dir.path.clone();
+
+    #[cfg(windows)]
+    {
+        let directory = open_tagged_windows_cache(root, root_identity, candidate, Directory::open)?;
+        let (parent, path) = directory.into_parent()?;
+        let deadline = deadline.into();
+        let tree = CleanupTree::open_cache(Arc::new(parent), &path, deadline)?;
+        if tree.identity != candidate.identity || tree.contains_daemon_lock {
+            return Err(Error::new(
+                ErrorCode::IdentityChanged,
+                "tagged cache changed before removal",
+            ));
+        }
+        Ok(PreparedTaggedCache { deadline, tree })
+    }
+
+    #[cfg(all(not(windows), not(target_os = "linux")))]
+    {
+        let _ = (root, root_identity, candidate, deadline);
+        Err(Error::new(
+            ErrorCode::Unavailable,
+            "tagged cache cleanup is unsupported on this platform",
+        ))
+    }
+}
+
+/// Measure a tagged cache for preview without acquiring exclusive Windows handles.
+pub(super) fn measure_tagged_cache(
+    root: &Path,
+    root_identity: &str,
+    candidate: &TaggedWorktreeCache,
+    deadline: Instant,
+) -> Result<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        Ok(linux_cache::prepare(root, root_identity, candidate, deadline.into())?.bytes())
+    }
+    #[cfg(windows)]
+    {
+        let directory =
+            open_tagged_windows_cache(root, root_identity, candidate, Directory::open_shared)?;
+        let (parent, path) = directory.into_parent()?;
+        CleanupTree::measure_cache(
+            Arc::new(parent),
+            &path,
+            &candidate.identity,
+            deadline.into(),
+        )
+    }
+
+    #[cfg(all(not(windows), not(target_os = "linux")))]
+    {
+        let _ = (root, root_identity, candidate, deadline);
+        Err(Error::new(
+            ErrorCode::Unavailable,
+            "tagged cache cleanup is unsupported on this platform",
+        ))
+    }
+}
+
+#[cfg(windows)]
+fn open_tagged_windows_cache(
+    root: &Path,
+    root_identity: &str,
+    candidate: &TaggedWorktreeCache,
+    open: fn(&Path) -> Result<Directory>,
+) -> Result<Directory> {
+    let mut current = open(root)?;
+    if current.identity()? != root_identity {
+        return Err(stale_scan());
+    }
+    let root = current.path.clone();
     if ["daemon.lock", crate::stand_cleanup::STAND_MARKER]
         .iter()
         .any(|name| !matches!(std::fs::symlink_metadata(root.join(name)), Err(error) if error.kind() == std::io::ErrorKind::NotFound))
     {
-        return Err(Error::new(
-            ErrorCode::NotAllowed,
-            "tagged cache root is a protected stand directory",
-        ));
+        return Err(Error::new(ErrorCode::NotAllowed, "worktree cache root is a protected stand directory"));
     }
-    let path = candidate.path.clone();
-    if path == root || !path.starts_with(&root) {
-        return Err(Error::new(
-            ErrorCode::NotAllowed,
-            "tagged cache is outside its worktree root",
-        ));
-    }
-    let mut current = root_dir;
-    let relative = path.strip_prefix(&root).map_err(|_| {
+    let relative = candidate.path.strip_prefix(&root).map_err(|_| {
         Error::new(
             ErrorCode::NotAllowed,
             "tagged cache is outside its worktree root",
         )
     })?;
-    let components: Vec<_> = relative.components().collect();
-    for (index, component) in components.iter().enumerate() {
-        let name = match component {
-            std::path::Component::Normal(name) => name,
-            _ => {
-                return Err(Error::new(
-                    ErrorCode::NotAllowed,
-                    "invalid tagged cache path",
-                ));
-            }
+    if relative.as_os_str().is_empty() {
+        return Err(Error::new(
+            ErrorCode::NotAllowed,
+            "tagged cache cannot be the worktree root",
+        ));
+    }
+    for component in relative.components() {
+        let std::path::Component::Normal(name) = component else {
+            return Err(Error::new(
+                ErrorCode::NotAllowed,
+                "invalid tagged cache path",
+            ));
         };
-        let child_path = current.path.join(name);
-        let child = Directory::open(&child_path)?;
-        if protected_cargo_parent(&child_path)
-            || (index + 1 < components.len() && child.file(".git").is_ok())
-        {
+        let child = open(&current.path.join(name))?;
+        if protected_cargo_parent(&child.path) {
             return Err(Error::new(
                 ErrorCode::NotAllowed,
                 "tagged cache crosses a protected directory",
@@ -230,57 +299,15 @@ pub(super) fn prepare_tagged_cache(
         }
         current = child;
     }
-    let identity = current.identity()?;
-    if identity != candidate.identity || !valid_cache_tag(&current) {
-        return Err(Error::new(
-            ErrorCode::IdentityChanged,
-            "tagged cache evidence changed",
-        ));
+    if current.identity()? != candidate.identity || !valid_cache_tag(&current) {
+        return Err(stale_scan());
     }
-    let std_deadline = deadline.into();
-    #[cfg(not(windows))]
-    let bytes = super::disk_usage::disk_directory_bytes(&path, &identity, std_deadline).map_err(
-        |reason| {
-            Error::new(
-                ErrorCode::Unavailable,
-                format!("tagged cache size unavailable: {reason}"),
-            )
-        },
-    )?;
-    let parent_path = path
-        .parent()
-        .ok_or_else(|| Error::new(ErrorCode::NotAllowed, "tagged cache has no parent"))?;
-    let parent = Directory::open(parent_path)?;
-    drop(current);
-    #[cfg(windows)]
-    let tree = CleanupTree::open_cache(Arc::new(parent), &path, std_deadline)?;
-    #[cfg(windows)]
-    if tree.identity != identity || tree.contains_daemon_lock {
-        return Err(Error::new(
-            ErrorCode::IdentityChanged,
-            "tagged cache changed before removal",
-        ));
-    }
-    Ok(PreparedTaggedCache {
-        #[cfg(not(windows))]
-        parent,
-        #[cfg(not(windows))]
-        path,
-        #[cfg(not(windows))]
-        identity,
-        #[cfg(not(windows))]
-        bytes,
-        #[cfg(windows)]
-        bytes: tree.bytes,
-        deadline: std_deadline,
-        #[cfg(windows)]
-        tree,
-    })
+    Ok(current)
 }
 
 fn valid_cache_tag(directory: &Directory) -> bool {
     directory
-        .file(crate::platform::script_file::CACHE_TAG_NAME)
+        .shared_file(crate::platform::script_file::CACHE_TAG_NAME)
         .is_ok_and(|mut file| crate::platform::script_file::valid_cache_tag(&mut file))
 }
 

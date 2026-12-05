@@ -74,15 +74,19 @@ a done or cancelled Task. Committed workspace and writer custody must still
 permit removal. Cache previews and removal exclude any directory that overlaps
 a tracked path in the worktree's Git index or HEAD. If that check is unavailable
 or its evidence changes, removal is refused. The bounded maintenance pass
-rechecks custody, Git evidence, and directory identity before removing only the
-cache. It skips links and reparse points
-and preserves the checkout, its branch, and files outside the cache, including
-dirty source. An unresolved historical turn can keep a whole worktree while
-its cache remains eligible once writer custody is closed.
+rechecks custody and reserves the worktree before opening exclusive handles.
+The worker holds that reservation through cleanup while the Store remains available.
+An overlapping writer can retry after the reservation clears. Previews use
+read-only handles. The remover checks Git evidence and directory identity,
+refuses links, mount crossings, nested Git repositories and stand markers, and
+preserves the checkout, its branch, and files outside the cache, including dirty
+source. An unresolved historical turn can keep a whole worktree while its cache
+remains eligible once writer custody is closed.
 
 Owner `cleanup plan` lists eligible cache paths and measured bytes in
-`worktree_caches`. A measurement that exceeds the scan budget is unknown.
-The automatic cleanup event records the bytes of removed caches. Qualification
+`worktree_caches`. An unmeasured present item has unknown bytes. Hard-linked
+files contribute once when the last link is reclaimed. The automatic cleanup
+event includes bytes already reclaimed if removal stops partway. Qualification
 builds a Cargo target in a stopped Agent's worktree and in a superseded Attempt's
 worktree, reads the measured bytes, and checks that source and refs survive.
 

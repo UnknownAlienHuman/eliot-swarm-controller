@@ -157,7 +157,7 @@ struct StagedFile {
 
 impl Directory {
     #[cfg(windows)]
-    fn into_parent(mut self) -> Result<(Self, PathBuf)> {
+    pub(crate) fn into_parent(mut self) -> Result<(Self, PathBuf)> {
         if self.chain.len() < 2 {
             return Err(refused());
         }
@@ -242,6 +242,18 @@ impl Directory {
     }
 
     pub(crate) fn open(path: &Path) -> Result<Self> {
+        Self::open_with_sharing(path, false)
+    }
+
+    /// Open a read-only discovery chain that allows concurrent reads, writes,
+    /// and deletion. Used by cache previews that must not suspend live builds.
+    pub(crate) fn open_shared(path: &Path) -> Result<Self> {
+        Self::open_with_sharing(path, true)
+    }
+
+    fn open_with_sharing(path: &Path, shared: bool) -> Result<Self> {
+        #[cfg(not(windows))]
+        let _ = shared;
         if !path.is_absolute() {
             return Err(refused());
         }
@@ -265,8 +277,25 @@ impl Directory {
                 _ => return Err(refused()),
             }
         }
-        let mut chain = vec![native::anchor(&anchor).map_err(|_| refused())?];
+        #[cfg(windows)]
+        let root = if shared {
+            native::anchor_shared(&anchor)
+        } else {
+            native::anchor(&anchor)
+        }
+        .map_err(|_| refused())?;
+        #[cfg(not(windows))]
+        let root = native::anchor(&anchor).map_err(|_| refused())?;
+        let mut chain = vec![root];
         for name in names {
+            #[cfg(windows)]
+            let file = if shared {
+                native::open_measure(chain.last().unwrap(), &name, true)
+            } else {
+                native::open(chain.last().unwrap(), &name, true, false)
+            }
+            .map_err(|_| refused())?;
+            #[cfg(not(windows))]
             let file =
                 native::open(chain.last().unwrap(), &name, true, false).map_err(|_| refused())?;
             check(&file, true)?;
@@ -294,7 +323,7 @@ impl Directory {
         Ok((self, name.to_owned()))
     }
 
-    fn handle(&self) -> &File {
+    pub(crate) fn handle(&self) -> &File {
         self.chain.last().unwrap()
     }
 
@@ -368,6 +397,18 @@ impl Directory {
         Ok(())
     }
 
+    pub(crate) fn push_entry_directory_shared(&mut self, entry: &std::fs::DirEntry) -> Result<()> {
+        let name = entry.file_name();
+        #[cfg(windows)]
+        let file = native::open_measure(self.handle(), &name, true).map_err(io)?;
+        #[cfg(not(windows))]
+        let file = native::open(self.handle(), &name, true, false).map_err(io)?;
+        check(&file, true)?;
+        self.chain.push(file);
+        self.path.push(name);
+        Ok(())
+    }
+
     pub(crate) fn pop_entry_directory(&mut self) {
         self.chain.pop();
         self.path.pop();
@@ -375,6 +416,18 @@ impl Directory {
 
     pub(crate) fn file(&self, name: &str) -> Result<File> {
         plain(name)?;
+        let file =
+            native::open(self.handle(), name.as_ref(), false, false).map_err(|_| refused())?;
+        check(&file, false)?;
+        Ok(file)
+    }
+
+    pub(crate) fn shared_file(&self, name: &str) -> Result<File> {
+        plain(name)?;
+        #[cfg(windows)]
+        let file =
+            native::open_measure_file(self.handle(), name.as_ref()).map_err(|_| refused())?;
+        #[cfg(not(windows))]
         let file =
             native::open(self.handle(), name.as_ref(), false, false).map_err(|_| refused())?;
         check(&file, false)?;
@@ -780,9 +833,13 @@ const MAX_CLEANUP_TREE_ENTRIES: usize = 262_144;
 
 #[cfg(windows)]
 enum CleanupEntry {
-    Plain(File),
-    CargoLinks(hard_links::Group),
-    CacheRoot { tag: File, directory: File },
+    Plain(File, u64),
+    CargoLinks(hard_links::Group, u64),
+    CacheRoot {
+        tag: File,
+        tag_bytes: u64,
+        directory: File,
+    },
 }
 
 #[cfg(windows)]
@@ -803,7 +860,7 @@ impl CleanupTree {
         deadline: std::time::Instant,
         cargo_links: bool,
     ) -> Result<Self> {
-        Self::open_tree(parent, path, deadline, cargo_links, None, false)
+        Self::open_tree(parent, path, deadline, cargo_links, None, false, false)
     }
 
     pub(crate) fn open_cache(
@@ -811,7 +868,7 @@ impl CleanupTree {
         path: &Path,
         deadline: std::time::Instant,
     ) -> Result<Self> {
-        Self::open_tree(parent, path, deadline, true, None, true)
+        Self::open_tree(parent, path, deadline, true, None, true, false)
     }
 
     pub(crate) fn open_stand(
@@ -838,7 +895,30 @@ impl CleanupTree {
             false,
             Some(&mut stand),
             false,
+            false,
         )
+    }
+
+    pub(crate) fn measure_cache(
+        parent: std::sync::Arc<Directory>,
+        path: &Path,
+        expected_identity: &str,
+        deadline: std::time::Instant,
+    ) -> Result<u64> {
+        let tree = Self::open_tree(parent, path, deadline, true, None, true, true)?;
+        if tree.identity != expected_identity {
+            return Err(Error::new(
+                ErrorCode::IdentityChanged,
+                "cache directory changed during measurement",
+            ));
+        }
+        if tree.contains_daemon_lock {
+            return Err(Error::new(
+                ErrorCode::NestedDaemonLock,
+                "cache contains a daemon lock or stand marker",
+            ));
+        }
+        Ok(tree.bytes)
     }
 
     fn open_tree(
@@ -848,6 +928,7 @@ impl CleanupTree {
         cargo_links: bool,
         mut stand: Option<&mut StandTreeScan<'_>>,
         cache: bool,
+        measure: bool,
     ) -> Result<Self> {
         if stand.is_none()
             && let Some(name) = path.file_name().and_then(|name| name.to_str())
@@ -858,7 +939,7 @@ impl CleanupTree {
             return Err(refused());
         }
         let name = path.file_name().ok_or_else(refused)?;
-        let root = native::open_cleanup(parent.handle(), name, true).map_err(|error| {
+        let root = open_tree_entry(parent.handle(), name, true, measure).map_err(|error| {
             if stand.is_some() && error.kind() == std::io::ErrorKind::NotFound {
                 return stand_identity_changed();
             }
@@ -874,8 +955,12 @@ impl CleanupTree {
             return Err(stand_identity_changed());
         }
         let cache_tag = if cache {
-            let mut tag = native::open_cleanup(&root, std::ffi::OsStr::new(CACHE_TAG_NAME), false)
-                .map_err(cleanup_open_error)?;
+            let mut tag = if measure {
+                native::open_measure_file(&root, std::ffi::OsStr::new(CACHE_TAG_NAME))
+            } else {
+                native::open_cleanup(&root, std::ffi::OsStr::new(CACHE_TAG_NAME), false)
+            }
+            .map_err(cleanup_open_error)?;
             if !valid_cache_tag(&mut tag) {
                 return Err(Error::new(ErrorCode::IdentityChanged, "cache tag changed"));
             }
@@ -893,7 +978,7 @@ impl CleanupTree {
             contains_daemon_lock: false,
         };
         let mut links = cargo_links
-            .then(|| hard_links::Scan::new(&root, path))
+            .then(|| hard_links::Scan::new(&root, path, measure))
             .transpose()?;
         tree.visit(
             &root,
@@ -902,6 +987,7 @@ impl CleanupTree {
             deadline,
             links.as_mut(),
             stand.as_deref_mut(),
+            measure,
         )?;
         if let Some(links) = links {
             links.finish()?;
@@ -915,17 +1001,22 @@ impl CleanupTree {
             }
             // Keep startup fenced during disposition and leave the recovery
             // marker until the rest of the contents have been removed.
+            tree.entries.extend(
+                stand
+                    .daemon_lock
+                    .take()
+                    .map(|file| CleanupEntry::Plain(file, 0)),
+            );
             tree.entries
-                .extend(stand.daemon_lock.take().map(CleanupEntry::Plain));
-            tree.entries
-                .extend(stand.marker.take().map(CleanupEntry::Plain));
+                .extend(stand.marker.take().map(|file| CleanupEntry::Plain(file, 0)));
         }
         tree.entries.push(match cache_tag {
-            Some((_, tag)) => CleanupEntry::CacheRoot {
+            Some((tag_bytes, tag)) => CleanupEntry::CacheRoot {
                 tag,
+                tag_bytes,
                 directory: root,
             },
-            None => CleanupEntry::Plain(root),
+            None => CleanupEntry::Plain(root, 0),
         });
         Ok(tree)
     }
@@ -938,6 +1029,7 @@ impl CleanupTree {
         deadline: std::time::Instant,
         mut links: Option<&mut hard_links::Scan<'_>>,
         mut stand: Option<&mut StandTreeScan<'_>>,
+        measure: bool,
     ) -> Result<()> {
         if depth >= 64 {
             return Err(Error::new(ErrorCode::Unavailable, "cleanup depth bound"));
@@ -1007,7 +1099,7 @@ impl CleanupTree {
                 None
             };
             let child =
-                native::open_cleanup(directory, &name, is_dir).map_err(cleanup_open_error)?;
+                open_tree_entry(directory, &name, is_dir, measure).map_err(cleanup_open_error)?;
             if let Some(stand) = stand.as_deref_mut() {
                 if child_relative.as_deref() == Some(Path::new("repo/.git"))
                     && let Some(expected) = stand.scratch_git.take()
@@ -1047,23 +1139,21 @@ impl CleanupTree {
                     deadline,
                     links.as_deref_mut(),
                     stand.as_deref_mut(),
+                    measure,
                 )?;
-                self.entries.push(CleanupEntry::Plain(child));
+                self.entries.push(CleanupEntry::Plain(child, 0));
             } else {
                 let len = cleanup_file_size(&child)?;
                 let count = native::links(&child).map_err(cleanup_open_error)?;
                 let entry = if count == 1 {
-                    CleanupEntry::Plain(child)
+                    CleanupEntry::Plain(child, len)
                 } else if let Some((links, relative)) =
                     links.as_deref_mut().zip(child_relative.as_deref())
                 {
-                    CleanupEntry::CargoLinks(links.pin(
-                        child,
-                        relative,
-                        count,
-                        self.scanned,
-                        deadline,
-                    )?)
+                    CleanupEntry::CargoLinks(
+                        links.pin(child, relative, count, self.scanned, deadline)?,
+                        len,
+                    )
                 } else {
                     return Err(hard_links::refuse_multiple_links());
                 };
@@ -1075,60 +1165,168 @@ impl CleanupTree {
     }
 
     /// Every error after the first attempted disposition is unknown. No retry.
-    pub(crate) fn remove(mut self, cancelled: impl Fn() -> bool) -> Result<u64> {
+    pub(crate) fn remove(self, cancelled: impl Fn() -> bool) -> Result<u64> {
+        let expected_bytes = self.bytes;
+        self.remove_inner(cancelled, Some(expected_bytes))
+            .map_err(|(error, _)| *error)
+    }
+
+    /// Cache reclamation can stop partway through its bounded removal window.
+    /// Report only bytes whose names were successfully disposed.
+    pub(crate) fn remove_cache(
+        self,
+        exhausted: impl Fn() -> bool,
+    ) -> std::result::Result<u64, (Box<Error>, u64)> {
+        if !self.cache {
+            return Err((Box::new(refused()), 0));
+        }
+        self.remove_inner(exhausted, None)
+    }
+
+    fn remove_inner(
+        mut self,
+        exhausted: impl Fn() -> bool,
+        success_bytes: Option<u64>,
+    ) -> std::result::Result<u64, (Box<Error>, u64)> {
+        let mut removed = 0u64;
         for entry in &self.entries {
-            if let CleanupEntry::CargoLinks(group) = entry {
-                group.validate()?;
+            if let CleanupEntry::CargoLinks(group, _) = entry
+                && let Err(error) = group.validate()
+            {
+                return Err((Box::new(error), removed));
             }
         }
         for (index, entry) in self.entries.drain(..).enumerate() {
-            if cancelled() {
-                return Err(if index == 0 {
-                    Error::new(
-                        ErrorCode::Interrupted,
-                        "forced shutdown interrupted cleanup before deletion",
-                    )
-                } else {
-                    Error::new(
-                        ErrorCode::Unknown,
-                        "forced shutdown interrupted a partial cleanup",
-                    )
-                });
-            }
-            let file = match entry {
-                CleanupEntry::Plain(file) => file,
-                CleanupEntry::CargoLinks(group) => {
-                    group.remove(&cancelled)?;
-                    continue;
-                }
-                CleanupEntry::CacheRoot { tag, directory } => {
-                    // Keep the tag discoverable until all cache contents are gone.
-                    native::delete_cleanup_entry(&tag).map_err(|_| {
-                        Error::new(ErrorCode::Unknown, "cache tag could not be removed")
-                    })?;
-                    drop(tag);
-                    directory
-                }
-            };
-            let unknown = |_| {
-                Error::new(
-                    ErrorCode::Unknown,
-                    "cleanup validation failed after reservation; no replay",
-                )
-            };
-            if file.metadata().map_err(unknown)?.is_file()
-                && native::links(&file).map_err(unknown)? != 1
-            {
-                return Err(Error::new(
-                    ErrorCode::Unknown,
-                    "link count changed after preflight; no replay",
+            if exhausted() {
+                return Err((
+                    Box::new(if index == 0 {
+                        Error::new(
+                            ErrorCode::Interrupted,
+                            "forced shutdown interrupted cleanup before deletion",
+                        )
+                    } else {
+                        Error::new(
+                            ErrorCode::Unknown,
+                            "forced shutdown interrupted a partial cleanup",
+                        )
+                    }),
+                    removed,
                 ));
             }
-            native::delete_cleanup_entry(&file)
-                .map_err(|_| Error::new(ErrorCode::Unknown, "partial cleanup; no replay"))?;
-            drop(file);
+            match entry {
+                CleanupEntry::CargoLinks(group, bytes) => {
+                    if let Err(error) = group.remove(&exhausted) {
+                        return Err((Box::new(error), removed));
+                    }
+                    removed = match removed.checked_add(bytes) {
+                        Some(total) => total,
+                        None => return Err((Box::new(refused()), removed)),
+                    };
+                }
+                CleanupEntry::CacheRoot {
+                    tag,
+                    tag_bytes,
+                    directory,
+                } => {
+                    if native::delete_cleanup_entry(&tag).is_err() {
+                        return Err((
+                            Box::new(Error::new(
+                                ErrorCode::Unknown,
+                                "cache tag could not be removed",
+                            )),
+                            removed,
+                        ));
+                    }
+                    drop(tag);
+                    removed = match removed.checked_add(tag_bytes) {
+                        Some(total) => total,
+                        None => return Err((Box::new(refused()), removed)),
+                    };
+                    if directory.metadata().is_err() {
+                        return Err((
+                            Box::new(Error::new(ErrorCode::Unknown, "partial cleanup; no replay")),
+                            removed,
+                        ));
+                    }
+                    if let Err(error) = native::delete_cleanup_entry(&directory) {
+                        return Err((
+                            Box::new(Error::new(
+                                ErrorCode::Unknown,
+                                format!("cache root could not be removed: {error}"),
+                            )),
+                            removed,
+                        ));
+                    }
+                    drop(directory);
+                }
+                CleanupEntry::Plain(file, bytes) => {
+                    let metadata = match file.metadata() {
+                        Ok(metadata) => metadata,
+                        Err(_) => {
+                            return Err((
+                                Box::new(Error::new(
+                                    ErrorCode::Unknown,
+                                    "cleanup validation failed after reservation; no replay",
+                                )),
+                                removed,
+                            ));
+                        }
+                    };
+                    if metadata.is_file() {
+                        let links = match native::links(&file) {
+                            Ok(links) => links,
+                            Err(_) => {
+                                return Err((
+                                    Box::new(Error::new(
+                                        ErrorCode::Unknown,
+                                        "cleanup validation failed after reservation; no replay",
+                                    )),
+                                    removed,
+                                ));
+                            }
+                        };
+                        if links != 1 {
+                            return Err((
+                                Box::new(Error::new(
+                                    ErrorCode::Unknown,
+                                    "link count changed after preflight; no replay",
+                                )),
+                                removed,
+                            ));
+                        }
+                    }
+                    if let Err(error) = native::delete_cleanup_entry(&file) {
+                        return Err((
+                            Box::new(Error::new(
+                                ErrorCode::Unknown,
+                                format!("partial cleanup; no replay: {error}"),
+                            )),
+                            removed,
+                        ));
+                    }
+                    drop(file);
+                    removed = match removed.checked_add(bytes) {
+                        Some(total) => total,
+                        None => return Err((Box::new(refused()), removed)),
+                    };
+                }
+            }
         }
-        Ok(self.bytes)
+        Ok(success_bytes.unwrap_or(removed))
+    }
+}
+
+#[cfg(windows)]
+fn open_tree_entry(
+    parent: &File,
+    name: &std::ffi::OsStr,
+    directory: bool,
+    measure: bool,
+) -> std::io::Result<File> {
+    if measure {
+        native::open_measure(parent, name, directory)
+    } else {
+        native::open_cleanup(parent, name, directory)
     }
 }
 
@@ -1278,7 +1476,16 @@ const MAX_VERIFIED_FILE_BYTES: usize = 256 * 1024;
 pub(crate) const CACHE_TAG_NAME: &str = "CACHEDIR.TAG";
 
 pub(crate) fn valid_cache_tag(file: &mut File) -> bool {
-    read(file).is_ok_and(|bytes| bytes.starts_with(b"Signature: 8a477f597d28d172789f06886806bc55"))
+    const SIGNATURE: &[u8] = b"Signature: 8a477f597d28d172789f06886806bc55";
+    let Ok(bytes) = read(file) else {
+        return false;
+    };
+    let newline = bytes.iter().position(|byte| *byte == b'\n');
+    let mut first_line = &bytes[..newline.unwrap_or(bytes.len())];
+    if newline.is_some() {
+        first_line = first_line.strip_suffix(b"\r").unwrap_or(first_line);
+    }
+    first_line == SIGNATURE
 }
 
 /// Bound the read to the verified file handle.
@@ -1349,17 +1556,48 @@ mod native {
             .open(path)
     }
 
+    pub(super) fn anchor_shared(path: &Path) -> io::Result<File> {
+        const DRIVE_REMOTE: u32 = 4;
+        let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+        if unsafe { GetDriveTypeW(wide.as_ptr()) } == DRIVE_REMOTE {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "remote script roots are unsupported",
+            ));
+        }
+        OpenOptions::new()
+            .access_mode(FILE_READ_ATTRIBUTES | FILE_TRAVERSE | SYNCHRONIZE)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)
+    }
+
     pub(super) fn open(
         parent: &File,
         name: &OsStr,
         directory: bool,
         create: bool,
     ) -> io::Result<File> {
-        open_mode(parent, name, directory, create, false)
+        open_mode(parent, name, directory, create, false, false)
     }
 
     pub(super) fn open_cleanup(parent: &File, name: &OsStr, directory: bool) -> io::Result<File> {
-        open_mode(parent, name, directory, false, true)
+        open_mode(parent, name, directory, false, true, false)
+    }
+
+    pub(super) fn open_measure(parent: &File, name: &OsStr, directory: bool) -> io::Result<File> {
+        open_mode(parent, name, directory, false, false, true)
+    }
+
+    pub(super) fn open_measure_file(parent: &File, name: &OsStr) -> io::Result<File> {
+        open_relative(
+            parent,
+            name,
+            GENERIC_READ | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            FILE_OPEN,
+            FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT,
+        )
     }
 
     pub(super) fn open_cleanup_alias(parent: &File, name: &OsStr) -> io::Result<File> {
@@ -1371,6 +1609,17 @@ mod native {
             name,
             DELETE | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
             FILE_SHARE_READ,
+            FILE_OPEN,
+            FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT,
+        )
+    }
+
+    pub(super) fn open_measure_alias(parent: &File, name: &OsStr) -> io::Result<File> {
+        open_relative(
+            parent,
+            name,
+            FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
             FILE_OPEN,
             FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT,
         )
@@ -1395,9 +1644,16 @@ mod native {
         directory: bool,
         create: bool,
         cleanup: bool,
+        measure: bool,
     ) -> io::Result<File> {
         let access = if cleanup {
             GENERIC_READ | DELETE | SYNCHRONIZE
+        } else if measure {
+            if directory {
+                FILE_READ_ATTRIBUTES | FILE_LIST_DIRECTORY | FILE_TRAVERSE | SYNCHRONIZE
+            } else {
+                FILE_READ_ATTRIBUTES | SYNCHRONIZE
+            }
         } else if directory {
             FILE_READ_ATTRIBUTES | FILE_TRAVERSE | SYNCHRONIZE
         } else if create {
@@ -1410,6 +1666,8 @@ mod native {
         // Cleanup excludes rename/delete and writes until disposition/close.
         let share = if cleanup {
             CLEANUP_SHARE_MODE
+        } else if measure {
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE
         } else if directory {
             FILE_SHARE_READ | FILE_SHARE_WRITE
         } else {

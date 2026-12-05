@@ -2519,6 +2519,15 @@ src = "checked"
 edits = [{ stage = 9, what = "Read committed cleanup inventory and submit discovered custody records through the writer.", refs = ["crates/eliot-daemon/src/router/cleanup/discovery.rs:61-62", "crates/eliot-daemon/src/router/cleanup/discovery.rs:91-92", "crates/eliot-daemon/src/router/cleanup/discovery.rs:300", "crates/eliot-daemon/src/router/cleanup/discovery.rs:350-351"], symbols = ["backfill_owned_cleanup_children", "discover_owned_cleanup_children", "checked_owned_cleanup_child"] }]
 
 [[entry]]
+path = "crates/eliot-daemon/src/router/cleanup/discovery/linux_cache.rs"
+fate = "keep"
+stage = 12
+target = "operations.md"
+take = "безопасное Linux-удаление помеченного кэша через дескрипторы каталогов"
+why = "дескрипторная проверка границ монтирования и удаление tagged cache принадлежат очистке диска"
+src = "checked"
+
+[[entry]]
 path = "crates/eliot-daemon/src/router/cleanup/jobs.rs"
 fate = "rewrite"
 stage = 12

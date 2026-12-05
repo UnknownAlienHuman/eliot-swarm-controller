@@ -996,6 +996,7 @@ pub(super) fn workspace_paths_overlap(first: &str, second: &str) -> bool {
 }
 
 pub(super) fn require_managed_path_ready(connection: &Connection, path: &str) -> Result<()> {
+    cleanup::require_cache_workspace_unreserved(connection, path)?;
     // Check every containing root, including a non-ready parent of a nested checkout.
     // Stream only path/status candidates; never load frozen setup payloads here.
     let mut statement = connection
@@ -1119,6 +1120,15 @@ pub(super) fn workspace_has_borrowers(
     owner: Option<&str>,
     path: &str,
 ) -> Result<bool> {
+    workspace_has_writers(connection, owner, path, managed_path_contains)
+}
+
+pub(super) fn workspace_has_writers(
+    connection: &Connection,
+    owner: Option<&str>,
+    path: &str,
+    conflicts: fn(&str, &str) -> bool,
+) -> Result<bool> {
     let mut statement = connection
         .prepare(
             "SELECT workspace FROM agents WHERE (?1 IS NULL OR id <> ?1) AND workspace IS NOT NULL
@@ -1131,7 +1141,7 @@ pub(super) fn workspace_has_borrowers(
         })
         .map_err(sql_error!())?;
     for borrower in borrowers {
-        if managed_path_contains(path, &borrower.map_err(sql_error!())?) {
+        if conflicts(path, &borrower.map_err(sql_error!())?) {
             return Ok(true);
         }
     }
@@ -1145,6 +1155,7 @@ pub(super) fn require_workspace_removable(
     now: i64,
     fresh_refusal: bool,
 ) -> Result<()> {
+    cleanup::require_cache_workspace_unreserved(connection, &workspace.worktree_path)?;
     work_truth::require_no_checkpoint_restore(connection, &workspace.worktree_path)?;
     // A worktree bound to a current project assignment is never removed,
     // borrowed or not: release the assignment first.
@@ -2694,6 +2705,7 @@ impl Store {
                 "workspace preparation changed before native Git reservation",
             ));
         }
+        cleanup::require_cache_workspace_unreserved(&tx, &workspace.worktree_path)?;
         let command = load_command_record(&tx, command_id)?.ok_or_else(|| {
             Error::new(ErrorCode::NotFound, "workspace Git command was not found")
         })?;

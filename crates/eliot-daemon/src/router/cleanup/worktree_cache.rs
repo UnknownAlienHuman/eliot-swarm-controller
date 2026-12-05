@@ -1,5 +1,7 @@
 //! Cache-only retention for managed worktrees.
-use super::discovery::{TaggedWorktreeCache, WorktreeCacheWalk, prepare_tagged_cache};
+use super::discovery::{
+    TaggedWorktreeCache, WorktreeCacheWalk, measure_tagged_cache, prepare_tagged_cache,
+};
 use super::*;
 use crate::workspace_git::{CacheGitCheck, WorkspaceGit};
 use eliot_core::{ExecutionScope, WorkspacePreparation};
@@ -317,29 +319,31 @@ impl Router {
                 if Instant::now() >= deadline {
                     break;
                 }
-                match self
+                let (bytes, error) = match self
                     .reclaim_cache(scan, cache, Arc::clone(&git_check), deadline)
                     .await
                 {
-                    Ok(Some(bytes)) => Some(bytes),
+                    Ok(Some(result)) => result,
                     Ok(None) => continue,
-                    Err(error) => {
-                        crate::logging::record(
-                            &policy,
-                            "daemon.worktree_cache_cleanup_failed",
-                            &[("cache", &path)],
-                            Some(&error),
-                        );
+                    Err(error) => (0, Some(error)),
+                };
+                if let Some(error) = error {
+                    crate::logging::record(
+                        &policy,
+                        "daemon.worktree_cache_cleanup_failed",
+                        &[("cache", &path)],
+                        Some(&error),
+                    );
+                    if bytes == 0 {
                         continue;
                     }
                 }
+                Some(bytes)
             } else {
                 let root = scan.root.clone();
                 let identity = scan.identity.clone();
                 tokio::task::spawn_blocking(move || {
-                    prepare_tagged_cache(&root, &identity, &cache, deadline)
-                        .ok()
-                        .map(|prepared| prepared.bytes())
+                    measure_tagged_cache(&root, &identity, &cache, deadline).ok()
                 })
                 .await
                 .map_err(|_| {
@@ -365,36 +369,38 @@ impl Router {
         cache: TaggedWorktreeCache,
         git_check: Arc<CacheGitCheck>,
         deadline: Instant,
-    ) -> Result<Option<u64>> {
+    ) -> Result<Option<(u64, Option<Error>)>> {
+        let Some(path) = scan.workspace.path() else {
+            return Ok(None);
+        };
+        let reservation = {
+            let store = self.inner.store.lock().await;
+            self.check_cleanup_worker_shutdown()?;
+            if self.inner.mode.load(Ordering::SeqCst) != MODE_OPEN
+                || !scan.workspace.quiescent(&store)?
+            {
+                return Ok(None);
+            }
+            let Some(reservation) = store.reserve_worktree_cache(path)? else {
+                return Ok(None);
+            };
+            reservation
+        };
         let root = scan.root.clone();
         let identity = scan.identity.clone();
-        let prepared = tokio::task::spawn_blocking(move || {
-            prepare_tagged_cache(&root, &identity, &cache, deadline)
-        })
-        .await
-        .map_err(|_| {
-            Error::new(
-                ErrorCode::Internal,
-                "worktree cache preparation did not settle",
-            )
-        })??;
-        let store = self.inner.store.lock().await;
-        self.check_cleanup_worker_shutdown()?;
-        if self.inner.mode.load(Ordering::SeqCst) != MODE_OPEN
-            || !scan.workspace.quiescent(&store)?
-        {
-            return Ok(None);
-        }
-        // Keep admission fenced through removal. The expensive walk and
-        // filesystem preflight have already run outside the Store guard.
-        let bytes = prepared.bytes();
+        let router = self.clone();
         tokio::task::spawn_blocking(move || {
+            let _reservation = reservation;
+            router.check_cleanup_worker_shutdown()?;
+            let prepared = prepare_tagged_cache(&root, &identity, &cache, deadline)?;
             git_check.confirm()?;
-            prepared.remove()
+            router.check_cleanup_worker_shutdown()?;
+            Ok(Some(match prepared.remove() {
+                Ok(bytes) => (bytes, None),
+                Err((error, bytes)) => (bytes, Some(*error)),
+            }))
         })
         .await
-        .map_err(|_| Error::new(ErrorCode::Internal, "worktree cache removal did not settle"))??;
-        drop(store);
-        Ok(Some(bytes))
+        .map_err(|_| Error::new(ErrorCode::Internal, "worktree cache removal did not settle"))?
     }
 }

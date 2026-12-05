@@ -801,6 +801,7 @@ pub struct Store {
     // Each admitted apply holds a clone until its effects and settlement end.
     // Reconciliation can only replace a fence with no live apply holder.
     cleanup_attempts: Arc<()>,
+    cache_workspace: cleanup::CacheWorkspaceSlot,
     /// One exact autonomy response for this pooled connection. SQLite's
     /// connection-local data_version invalidates it; no TTL is involved.
     autonomy_cache: RefCell<Option<autonomy::AutonomyCache>>,
@@ -963,6 +964,7 @@ impl Store {
             .execute_batch("PRAGMA query_only = ON; BEGIN DEFERRED;")
             .map_err(sql_error!())?;
         schema::validate_read_only_schema(&connection)?;
+        let cache_workspace = cleanup::cache_workspace_slot(&connection)?;
         // A read-only stand can contain an older Store, which it cannot migrate.
         let has_first_owner_message = connection
             .query_row(
@@ -985,6 +987,7 @@ impl Store {
             has_event_prune_coverage,
             write_faulted: WriterFault::default(),
             cleanup_attempts: Arc::new(()),
+            cache_workspace,
             autonomy_cache: RefCell::new(None),
             fleet_summaries: RefCell::new(None),
             snapshot_agent: RefCell::new(None),
@@ -1072,6 +1075,7 @@ impl Store {
             )
             .map_err(sql_error!())?;
         on_phase(StoreOpenPhase::PragmasApplied);
+        let cache_workspace = cleanup::cache_workspace_slot(&connection)?;
 
         let mut store = Self {
             connection,
@@ -1079,6 +1083,7 @@ impl Store {
             has_event_prune_coverage: true,
             write_faulted: WriterFault::default(),
             cleanup_attempts: Arc::new(()),
+            cache_workspace,
             autonomy_cache: RefCell::new(None),
             fleet_summaries: RefCell::new(None),
             snapshot_agent: RefCell::new(None),

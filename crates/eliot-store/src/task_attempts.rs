@@ -4312,6 +4312,13 @@ pub(super) mod runtime {
                 "Task route qualification does not match the retained Attempt",
             ));
         }
+        if let Some(preparation) = intent
+            .workspace
+            .as_ref()
+            .and_then(|workspace| workspace.preparation.as_ref())
+        {
+            crate::cleanup::require_cache_workspace_unreserved(tx, &preparation.worktree_path)?;
+        }
         let current: Option<(TaskStatus, Option<String>, Option<String>)> = tx
             .query_row(
                 "SELECT status,current_attempt_id,held_reason FROM tasks WHERE id=?1 AND rev=?2 AND gen=?3",
@@ -4440,7 +4447,9 @@ mod workspaces {
                 "SELECT EXISTS(SELECT 1 FROM task_runtime_intents
                  WHERE task_id=?1 AND gen=?2 AND attempt_id=?3
                    AND kind IN ('start','resume','stop','readback','revision_changed')
-                   AND state IN ('planned','sending','unknown'))",
+                   AND state IN ('planned','sending','unknown'))
+                 OR EXISTS(SELECT 1 FROM integration_steps WHERE task_id=?1 AND gen=?2
+                   AND kind='cleanup' AND state IN ('sending','unknown'))",
                 params![scope.task, scope.r#gen, scope.attempt_id],
                 |record| record.get(0),
             ));
@@ -4453,7 +4462,12 @@ mod workspaces {
             };
             let path = &preparation.worktree_path;
             if workspace::assignment_overlaps_workspace(&self.connection, path)?
-                || workspace::workspace_has_borrowers(&self.connection, None, path)?
+                || workspace::workspace_has_writers(
+                    &self.connection,
+                    None,
+                    path,
+                    workspace::workspace_paths_overlap,
+                )?
             {
                 return Ok(false);
             }
@@ -4466,9 +4480,8 @@ mod workspaces {
                 params![scope.task, scope.r#gen, scope.attempt_id],
                 |record| record.get::<_, String>(0),
             ));
-            let key = core::workspace_path_key(path);
             for other in paths {
-                if core::workspace_path_key(&other.map_err(sql_error!())?) == key {
+                if workspace::workspace_paths_overlap(path, &other.map_err(sql_error!())?) {
                     return Ok(false);
                 }
             }
@@ -4502,6 +4515,7 @@ mod workspaces {
         ) -> Result<TaskWorkspaceCustody> {
             self.task_write(|tx| {
             let intent = planned_workspace_intent(tx, scope, now)?;
+            crate::cleanup::require_cache_workspace_unreserved(tx, &input.worktree_path)?;
             if input.project != intent.project_id
                 || input.requested_branch != scope.workspace_branch(intent.attempt.role)
                 || !core::api::is_git_oid(&input.base_oid)
@@ -4849,6 +4863,13 @@ mod workspaces {
     ) -> Result<TaskRuntimeIntent> {
         scope.validate()?;
         let intent = load_task_runtime_intent_on(conn, scope)?.ok_or_else(stale_workspace)?;
+        if let Some(preparation) = intent
+            .workspace
+            .as_ref()
+            .and_then(|workspace| workspace.preparation.as_ref())
+        {
+            crate::cleanup::require_cache_workspace_unreserved(conn, &preparation.worktree_path)?;
+        }
         let state = conn
         .query_row(
                 "SELECT status,held_reason FROM tasks WHERE id=?1 AND rev=?2 AND gen=?3 AND current_attempt_id=?4",
