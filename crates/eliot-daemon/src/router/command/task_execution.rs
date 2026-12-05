@@ -1649,9 +1649,10 @@ impl Router {
             Ok(turn_id) => turn_id,
             Err(error) if eliot_core::api::harness::is_codex_account_fence(&error) => return Ok(()),
             Err(error) => {
-                self.inner.store.lock().await.mark_task_turn_unknown(
+                self.inner.store.lock().await.note_task_turn_send_failure(
                     scope,
                     &turn_op_id,
+                    error.code == ErrorCode::NativeNotDispatched,
                     now_ms(),
                 )?;
                 crate::logging::record(
