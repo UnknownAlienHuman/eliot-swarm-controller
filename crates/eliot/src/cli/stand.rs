@@ -638,36 +638,110 @@ fn stand_live_files_free(root: &Path) -> eliot_core::Result<()> {
         }
         #[cfg(unix)]
         {
-            if let Some(pid) = stand_file_holder(&path) {
-                return Err(eliot_core::Error::new(
-                    eliot_core::ErrorCode::PlatformIo,
-                    format!(
-                        "stand file {} is held by PID {pid}; stop it and retry stand down",
-                        path.display()
-                    ),
-                ));
+            match stand_file_holder(&path) {
+                HolderScan::NoneFound => {}
+                HolderScan::Holder(pid) => {
+                    return Err(eliot_core::Error::new(
+                        eliot_core::ErrorCode::PlatformIo,
+                        format!(
+                            "stand file {} is held by PID {pid}; stop it and retry stand down",
+                            path.display()
+                        ),
+                    ));
+                }
+                HolderScan::Unknown => {
+                    return Err(eliot_core::Error::new(
+                        eliot_core::ErrorCode::PlatformIo,
+                        format!(
+                            "stand file {} cannot be proven free (unreadable process); stop holders and retry stand down",
+                            path.display()
+                        ),
+                    ));
+                }
             }
         }
     }
     Ok(())
 }
 
+/// Outcome of the holder scan: a definite holder, a definite absence, or an
+/// unscannable process that keeps the fence up.
 #[cfg(unix)]
-fn stand_file_holder(path: &Path) -> Option<u32> {
+enum HolderScan {
+    Holder(u32),
+    NoneFound,
+    Unknown,
+}
+
+#[cfg(unix)]
+fn stand_file_holder(path: &Path) -> HolderScan {
+    use std::io::ErrorKind;
+    use std::os::unix::fs::MetadataExt;
+    // Stand writers run as the stand owner, so only same-user processes are
+    // in scope: other users' file descriptors are unreadable by design and
+    // their owners never write stand files.
+    let owner = match fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|status| {
+            status.lines().find_map(|line| {
+                line.strip_prefix("Uid:")
+                    .and_then(|ids| ids.split_whitespace().next()?.parse::<u32>().ok())
+            })
+        }) {
+        Some(owner) => owner,
+        None => return HolderScan::Unknown,
+    };
     let target = path.to_string_lossy().into_owned();
-    let proc = fs::read_dir("/proc").ok()?;
+    let Ok(proc) = fs::read_dir("/proc") else {
+        return HolderScan::Unknown;
+    };
     for entry in proc.flatten() {
-        let pid: u32 = entry.file_name().to_string_lossy().parse().ok()?;
-        let fds = fs::read_dir(entry.path().join("fd")).ok()?;
+        // Non-PID entries (sys, net, self, ...) are not processes: skip.
+        let Ok(pid): Result<u32, _> = entry.file_name().to_string_lossy().parse() else {
+            continue;
+        };
+        match entry.metadata() {
+            Ok(meta) if meta.uid() != owner => continue,
+            Err(error) if error.kind() == ErrorKind::NotFound => continue,
+            Err(_) => return HolderScan::Unknown,
+            Ok(_) => {}
+        }
+        let fds = match fs::read_dir(entry.path().join("fd")) {
+            Ok(fds) => fds,
+            // Vanished mid-walk: the process exited, nothing to check.
+            Err(error) if error.kind() == ErrorKind::NotFound => continue,
+            Err(_) => {
+                // Zombies and dead processes keep an unreadable fd dir but
+                // hold no files; anything else keeps the fence up.
+                if process_reaped(&entry.path()) {
+                    continue;
+                }
+                return HolderScan::Unknown;
+            }
+        };
         for fd in fds.flatten() {
             if fs::read_link(fd.path())
                 .is_ok_and(|link| link.to_string_lossy().starts_with(target.as_str()))
             {
-                return Some(pid);
+                return HolderScan::Holder(pid);
             }
         }
     }
-    None
+    HolderScan::NoneFound
+}
+
+/// True only when the kernel reports the process reaped (zombie or dead).
+/// Any unreadable state fails closed to false.
+#[cfg(unix)]
+fn process_reaped(proc_pid: &Path) -> bool {
+    fs::read_to_string(proc_pid.join("stat"))
+        .ok()
+        .and_then(|stat| {
+            stat.rsplit_once(')')
+                .and_then(|(_, rest)| rest.split_whitespace().next())
+                .map(|state| state == "Z" || state == "X" || state == "x")
+        })
+        .unwrap_or(false)
 }
 
 fn scan_registry() -> Result<StandRegistryScan, Failure> {
