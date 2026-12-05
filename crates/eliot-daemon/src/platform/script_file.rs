@@ -902,6 +902,7 @@ pub(crate) struct CleanupTree {
     entries: Vec<CleanupEntry>,
     scanned: usize,
     cache: bool,
+    measure: bool,
     pub(crate) identity: String,
     pub(crate) bytes: u64,
     pub(crate) contains_daemon_lock: bool,
@@ -1052,6 +1053,7 @@ impl CleanupTree {
             entries: Vec::new(),
             scanned: 1,
             cache,
+            measure,
             identity,
             bytes: cache_tag.as_ref().map_or(0, |(bytes, _)| *bytes),
             contains_daemon_lock: false,
@@ -1066,7 +1068,6 @@ impl CleanupTree {
             deadline,
             links.as_mut(),
             stand.as_deref_mut(),
-            measure,
         )?;
         if let Some(links) = links {
             links.finish()?;
@@ -1108,7 +1109,6 @@ impl CleanupTree {
         deadline: std::time::Instant,
         mut links: Option<&mut hard_links::Scan<'_>>,
         mut stand: Option<&mut StandTreeScan<'_>>,
-        measure: bool,
     ) -> Result<()> {
         if depth >= 64 {
             return Err(Error::new(ErrorCode::Unavailable, "cleanup depth bound"));
@@ -1177,8 +1177,8 @@ impl CleanupTree {
             } else {
                 None
             };
-            let child =
-                open_tree_entry(directory, &name, is_dir, measure).map_err(cleanup_open_error)?;
+            let child = open_tree_entry(directory, &name, is_dir, self.measure)
+                .map_err(cleanup_open_error)?;
             if let Some(stand) = stand.as_deref_mut() {
                 if child_relative.as_deref() == Some(Path::new("repo/.git"))
                     && let Some(expected) = stand.scratch_git.take()
@@ -1218,7 +1218,6 @@ impl CleanupTree {
                     deadline,
                     links.as_deref_mut(),
                     stand.as_deref_mut(),
-                    measure,
                 )?;
                 self.entries.push(CleanupEntry::Plain(child, 0));
             } else {
