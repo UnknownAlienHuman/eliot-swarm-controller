@@ -431,6 +431,12 @@ pub(crate) struct CheckoutReadStamp {
     index: Option<[u8; 32]>,
 }
 
+impl CheckoutReadStamp {
+    pub(super) fn has_index(&self) -> bool {
+        self.index.is_some()
+    }
+}
+
 impl DiffCheckout {
     pub(crate) fn open(workspace: &str, expected_common: Option<&str>) -> Result<Self> {
         let rejected = || {

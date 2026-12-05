@@ -1535,6 +1535,14 @@ impl WorkspaceGit {
     ) -> Result<CacheGitCheck> {
         let checkout = DiffCheckout::open(&path_text(root)?, Some(common_dir))?;
         let stamp = checkout.read_stamp()?;
+        // Git treats an absent index as empty. Cleanup cannot distinguish
+        // that from a temporarily missing index with staged paths.
+        if !stamp.has_index() {
+            return Err(problem(
+                ErrorCode::Unavailable,
+                "Git index is missing before cache reclaim",
+            ));
+        }
         let tracked = self
             .git
             .tracked_workspace_paths(root, checkout.binding(), &stamp.head, deadline)
