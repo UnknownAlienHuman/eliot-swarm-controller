@@ -424,7 +424,7 @@ fn record_task_hold_tx(
                                   AND provider_holds.probe_command IS NULL
                                 THEN excluded.next_probe_at ELSE NULL END,
              source=excluded.source
-         WHERE excluded.kind IN ('auth','model_removed','model_mismatch')
+         WHERE excluded.kind IN ('auth','model_removed')
            AND provider_holds.kind NOT IN ('auth','model_removed','model_mismatch')",
             params![
                 scope,
@@ -461,8 +461,10 @@ pub(super) fn record_task_launch_hold_tx(
     kind: ProviderRestrictionKind,
     now: i64,
 ) -> Result<Change<String>> {
-    if !is_permanent(kind)
-        && let Some((scope, _)) = task_route_hold_on(tx, route, None)?
+    if !matches!(
+        kind,
+        ProviderRestrictionKind::Auth | ProviderRestrictionKind::ModelRemoved
+    ) && let Some((scope, _)) = task_route_hold_on(tx, route, None)?
     {
         return Ok(Change {
             value: scope,
