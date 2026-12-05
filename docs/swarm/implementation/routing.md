@@ -81,6 +81,8 @@ Claim, start, resume и fallback учитывают все применимые 
 
 An unsupported automatic probe or a passive quota Hold that has lost its exact readback target leaves a scoped Owner Envelope. These outcomes do not count as provider attempts. An orphaned Task Hold without an isolated probe target keeps its Task trial deadline and surfaces the same Owner correction path. A new restriction cannot clear or reuse an in-flight claim, and a temporary reset cannot replace a retained auth or model restriction.
 
+A standalone probe can use a qualified built-in process profile. Its success clears the exact Hold and resets that route's breaker streak only when no newer applicable refusal was committed between probe admission and completion. The fence includes authenticated Task terminals before their Holds are projected.
+
 Когда ни один квалифицированный route не доступен, Task остаётся в held(provider) с одним Owner Envelope на эпизод ожидания. В нём названы провайдер, причина, следующая проба и действие: войти, восстановить квоту или добавить route. После восстановления причины действует прежний протокол hold_lifted. Hold version снимает успешная переквалификация, которая повторяется с тем же растущим интервалом; о провале владелец уведомлён сразу с причиной и версией, остальные харнессы продолжают.
 
 При отказе запуска или завершении процесса пробного хода область Hold сохраняется в транзакции, переводящей Attempt в `parked`. При запуске демон восстанавливает пропущенную область по сохранённой пробе или подходящему Hold маршрута либо Account. Если Hold снят, обычный запуск того же Attempt проходит проверки владения и допуска.

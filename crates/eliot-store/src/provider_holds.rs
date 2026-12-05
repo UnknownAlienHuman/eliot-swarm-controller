@@ -302,6 +302,12 @@ impl TaskTurnOutcome {
             && (self.origin.as_deref() == Some(core::FailureOrigin::ProviderPolicy.as_str())
                 || self.cyber_policy_refusal().is_some())
     }
+
+    fn provider_restriction(&self) -> Option<&ProviderRestriction> {
+        self.provider_restriction.as_ref().filter(|restriction| {
+            self.origin.as_deref() == Some("provider") && restriction.validate().is_ok()
+        })
+    }
 }
 
 pub(super) enum TaskProviderTransition {
@@ -376,23 +382,33 @@ pub(super) fn task_turn_start_receipt_pending(
     .map_err(sql_error!())
 }
 
+struct TaskHoldEvidence<'a> {
+    kind: ProviderRestrictionKind,
+    restriction: Option<&'a ProviderRestriction>,
+    terminal_seq: Option<i64>,
+}
+
 fn record_task_hold_tx(
     tx: &Transaction<'_>,
     scope: &str,
     route: &core::AcceptedRouteBinding,
-    kind: ProviderRestrictionKind,
-    auth: Option<&ProviderRestriction>,
+    evidence: TaskHoldEvidence<'_>,
     policy: &core::api::ProbeDefinition,
     now: i64,
 ) -> Result<Option<core::Event>> {
+    let TaskHoldEvidence {
+        kind,
+        restriction,
+        terminal_seq,
+    } = evidence;
     let source = ProviderHoldSource {
         harness: route.harness.clone(),
-        code: auth.and_then(|restriction| restriction.code.clone()),
-        http_status: auth.and_then(|restriction| restriction.http_status),
+        code: restriction.and_then(|restriction| restriction.code.clone()),
+        http_status: restriction.and_then(|restriction| restriction.http_status),
         model_mismatch: None,
         quota_model: None,
     };
-    let until = auth
+    let until = restriction
         .and_then(|restriction| restriction.retry_after)
         .filter(|at| {
             matches!(
@@ -411,21 +427,28 @@ fn record_task_hold_tx(
             |row| row.get(0),
         )
         .map_err(sql_error!())?;
-    let changed = tx
-        .execute(
+    let retained: Option<(String, Option<i64>, Option<i64>, i64)> = tx
+        .query_row(
             "INSERT INTO provider_holds(scope,kind,retry_after,state,updated_at,held_since,
              next_probe_at,source,task_only)
          VALUES (?1,?2,?3,'held',?4,?4,?5,?6,1)
          ON CONFLICT(scope) DO UPDATE SET
-             kind=excluded.kind,
-             retry_after=excluded.retry_after,
+             kind=CASE WHEN excluded.kind IN ('auth','model_removed') THEN excluded.kind
+                       ELSE provider_holds.kind END,
+             retry_after=CASE WHEN excluded.kind IN ('auth','model_removed') THEN NULL
+                ELSE COALESCE(MAX(provider_holds.retry_after,excluded.retry_after),
+                              provider_holds.retry_after,excluded.retry_after) END,
              updated_at=excluded.updated_at,
              next_probe_at=CASE WHEN provider_holds.task_probe_op IS NULL
                                   AND provider_holds.probe_command IS NULL
                                 THEN excluded.next_probe_at ELSE NULL END,
-             source=excluded.source
-         WHERE excluded.kind IN ('auth','model_removed')
-           AND provider_holds.kind NOT IN ('auth','model_removed','model_mismatch')",
+             source=CASE WHEN excluded.kind IN ('auth','model_removed') THEN excluded.source
+                         ELSE provider_holds.source END
+         WHERE provider_holds.kind NOT IN ('auth','model_removed','model_mismatch')
+           AND (excluded.kind IN ('auth','model_removed')
+                OR (provider_holds.probe_command IS NOT NULL
+                    AND excluded.kind IN ('rate_limit','quota','outage','breaker')))
+         RETURNING kind,retry_after,next_probe_at,held_since",
             params![
                 scope,
                 kind.as_str(),
@@ -434,24 +457,19 @@ fn record_task_hold_tx(
                 next,
                 encode_json(&source)?,
             ],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         )
+        .optional()
         .map_err(sql_error!())?;
-    if changed == 0 {
+    let Some((retained_kind, retry_after, next_probe_at, held_since)) = retained else {
         return Ok(None);
-    }
-    let (held_since, next_probe_at): (i64, Option<i64>) = tx
-        .query_row(
-            "SELECT held_since,next_probe_at FROM provider_holds WHERE scope=?1",
-            [scope],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .map_err(sql_error!())?;
+    };
     // Task Holds are staged before the replacement controller evaluates the
     // fallback chain. Publish the Owner wait only after every eligible route
     // has been exhausted, so an available route never creates a false stop.
     super::insert_daemon_event(tx, now, "provider.hold_updated", "provider", None, None, json!({
-        "scope":scope,"kind":kind.as_str(),"source":source,"retry_after":until,"next_probe_at":next_probe_at,
-        "held_since":held_since,"task_route":true,
+        "scope":scope,"kind":retained_kind,"source":source,"retry_after":retry_after,"next_probe_at":next_probe_at,
+        "held_since":held_since,"task_route":true,"task_terminal_seq":terminal_seq,
     })).map(Some)
 }
 
@@ -461,17 +479,29 @@ pub(super) fn record_task_launch_hold_tx(
     kind: ProviderRestrictionKind,
     now: i64,
 ) -> Result<Change<String>> {
+    let mut scope = route.scope()?;
     if !matches!(
         kind,
         ProviderRestrictionKind::Auth | ProviderRestrictionKind::ModelRemoved
-    ) && let Some((scope, _)) = task_route_hold_on(tx, route, None)?
+    ) && let Some((blocking, _)) = task_route_hold_on(tx, route, None)?
+        && blocking != scope
     {
-        return Ok(Change {
-            value: scope,
-            events: Vec::new(),
-        });
+        let probing_exact_route: bool = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM provider_holds
+                           WHERE scope=?1 AND mapped_scope=?2 AND probe_command IS NOT NULL)",
+                params![blocking, scope],
+                |row| row.get(0),
+            )
+            .map_err(sql_error!())?;
+        if !probing_exact_route {
+            return Ok(Change {
+                value: blocking,
+                events: Vec::new(),
+            });
+        }
+        scope = blocking;
     }
-    let scope = route.scope()?;
     let restriction = ProviderRestriction {
         kind,
         retry_after: None,
@@ -479,7 +509,12 @@ pub(super) fn record_task_launch_hold_tx(
         http_status: None,
     };
     let policy = task_probe_policy(tx)?;
-    let event = record_task_hold_tx(tx, &scope, route, kind, Some(&restriction), &policy, now)?;
+    let evidence = TaskHoldEvidence {
+        kind,
+        restriction: Some(&restriction),
+        terminal_seq: None,
+    };
+    let event = record_task_hold_tx(tx, &scope, route, evidence, &policy, now)?;
     Ok(Change {
         value: scope,
         events: event.into_iter().collect(),
@@ -742,19 +777,7 @@ pub(super) fn apply_task_turn_outcome_tx(
             events: Vec::new(),
         });
     }
-    let restriction = outcome.provider_restriction.as_ref().filter(|restriction| {
-        outcome.origin.as_deref() == Some("provider")
-            && matches!(
-                restriction.kind,
-                ProviderRestrictionKind::Auth
-                    | ProviderRestrictionKind::Quota
-                    | ProviderRestrictionKind::RateLimit
-                    | ProviderRestrictionKind::ModelRemoved
-                    | ProviderRestrictionKind::ModelMismatch
-                    | ProviderRestrictionKind::Outage
-            )
-            && restriction.validate().is_ok()
-    });
+    let restriction = outcome.provider_restriction();
     let provider_outage = outcome.outcome == core::TurnOutcome::Failure
         && outcome.origin.as_deref() == Some("provider")
         && restriction.is_none();
@@ -791,7 +814,12 @@ pub(super) fn apply_task_turn_outcome_tx(
             events: Vec::new(),
         });
     };
-    let event = record_task_hold_tx(tx, &route_scope, &route, kind, restriction, policy, now)?;
+    let evidence = TaskHoldEvidence {
+        kind,
+        restriction,
+        terminal_seq: Some(seq),
+    };
+    let event = record_task_hold_tx(tx, &route_scope, &route, evidence, policy, now)?;
     let mut attempts = vec![scope.clone()];
     if kind == ProviderRestrictionKind::Breaker && event.is_some() {
         attempts.extend(failed_task_turns_on_route(
@@ -2742,6 +2770,11 @@ pub(super) fn terminal_tx(
                 ));
             }
             close_hold_wait_tx(tx, &scope, now)?;
+            tx.execute(
+                "DELETE FROM provider_route_streaks WHERE scope=?1",
+                [&scope],
+            )
+            .map_err(sql_error!())?;
             events.push(super::insert_daemon_event(
                 tx,
                 now,
@@ -3352,6 +3385,9 @@ fn has_intervening_same_scope_restriction_tx(
             "provider probe terminal event was not stored before settlement",
         )
     })?;
+    if has_intervening_task_refusal_tx(tx, scope, accepted_seq, terminal_seq)? {
+        return Ok(true);
+    }
     let mut after = accepted_seq;
     loop {
         let candidates = {
@@ -3414,6 +3450,78 @@ fn has_intervening_same_scope_restriction_tx(
             }
         }
     }
+}
+
+fn has_intervening_task_refusal_tx(
+    tx: &Transaction<'_>,
+    scope: &str,
+    accepted_seq: i64,
+    terminal_seq: i64,
+) -> Result<bool> {
+    let route_scope: String = tx
+        .query_row(
+            "SELECT COALESCE(mapped_scope,scope) FROM provider_holds WHERE scope=?1",
+            [scope],
+            |row| row.get(0),
+        )
+        .map_err(sql_error!())?;
+    if !route_scope.starts_with("route:") && !scope.starts_with("route:") {
+        return Ok(false);
+    }
+    // Task maintenance may already have projected a refusal or tripped a
+    // breaker. Use the original terminal sequence when the fact came from a
+    // turn so delayed projection cannot turn older evidence into a new refusal.
+    let projected: bool = tx
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM events
+         WHERE kind='provider.hold_updated' AND source='daemon'
+           AND seq>?1 AND seq<?2 AND json_extract(data,'$.task_route')=1
+           AND json_extract(data,'$.scope') IN (?3,?4)
+           AND COALESCE(json_extract(data,'$.task_terminal_seq'),seq)>?1)",
+            params![accepted_seq, terminal_seq, scope, route_scope],
+            |row| row.get(0),
+        )
+        .map_err(sql_error!())?;
+    if projected {
+        return Ok(true);
+    }
+    // A native Task terminal can be committed before the Hold projector
+    // sees it. The authenticated event and frozen Attempt bind the refusal
+    // to the exact route even in that window.
+    let mut statement = tx
+        .prepare(
+            "SELECT e.data,a.route_binding_json
+         FROM events e JOIN task_attempts a
+           ON a.task_id=e.task_id AND a.gen=e.task_gen AND a.attempt_id=e.attempt_id
+         WHERE e.seq>?1 AND e.seq<?2 AND e.kind='turn.completed'
+           AND e.source='runtime' AND e.native_id IS NOT NULL AND e.current=1
+           AND json_extract(e.data,'$.origin')='provider'",
+        )
+        .map_err(sql_error!())?;
+    let mut rows = statement
+        .query(params![accepted_seq, terminal_seq])
+        .map_err(sql_error!())?;
+    while let Some(row) = rows.next().map_err(sql_error!())? {
+        let raw_route: String = row.get(1).map_err(sql_error!())?;
+        let observed_scope = decode_task_route(&raw_route)?.scope()?;
+        if observed_scope != scope && observed_scope != route_scope {
+            continue;
+        }
+        let raw: String = row.get(0).map_err(sql_error!())?;
+        let outcome: TaskTurnOutcome = serde_json::from_str(&raw).map_err(|_| {
+            Error::new(
+                ErrorCode::SourceIntegrity,
+                "Committed Task turn outcome is invalid",
+            )
+        })?;
+        if !outcome.provider_policy_refusal()
+            && (outcome.outcome == core::TurnOutcome::Failure
+                || outcome.provider_restriction().is_some())
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn is_permanent(kind: ProviderRestrictionKind) -> bool {

@@ -340,9 +340,7 @@ impl Router {
                 "provider probe has no exact profile target",
             )
         })?;
-        let profile = self.resolve_profile_cached(profile_id)?;
-        let mut route_profile_snapshot = None;
-        let harness = if let Some(binding) = candidate.route.as_ref() {
+        let profile = if let Some(binding) = candidate.route.as_ref() {
             if binding.process_profile_id != profile_id {
                 return Err(Error::new(
                     ErrorCode::ProfileError,
@@ -383,16 +381,13 @@ impl Router {
                     "provider probe route qualification has no executable evidence",
                 )
             })?;
-            route_profile_snapshot = Some(self.task_process_profile(binding, executable)?);
-            binding.harness.as_str()
+            self.task_process_profile(binding, executable)?
         } else {
-            profile
-                .get("harness")
-                .and_then(Value::as_str)
-                .ok_or_else(|| {
-                    Error::new(ErrorCode::Invalid, "provider probe profile has no harness")
-                })?
+            self.resolve_profile_cached(profile_id)?
         };
+        let harness = profile["harness"].as_str().ok_or_else(|| {
+            Error::new(ErrorCode::Invalid, "provider probe profile has no harness")
+        })?;
         if !HarnessCapabilities::of(harness).provider_probe {
             return Err(Error::new(
                 ErrorCode::Unsupported,
@@ -421,11 +416,18 @@ impl Router {
         }
 
         let mut request = SubmitCommand::new(ulid::Ulid::generate().to_string(), "launch");
-        request.args = json!({
-            "profile": profile_id,
-            "chat": true,
-            "text": eliot_core::PROVIDER_PROBE_PROMPT,
-        });
+        request.args = json!({"chat":true, "text":eliot_core::PROVIDER_PROBE_PROMPT});
+        if let Some(binding) = candidate.route.as_ref()
+            && profile_id == crate::adhoc::adhoc_profile_name(harness)
+        {
+            // The built-in profile is selected through qualified ad-hoc
+            // intake. Its route-bound snapshot is installed below.
+            request.args["harness"] = json!(harness);
+            request.args["cmd"] = profile["cmd"].clone();
+            request.args["model"] = json!(binding.model);
+        } else {
+            request.args["profile"] = json!(profile_id);
+        }
         // This is a daemon-owned root chat with no project, registered
         // workspace, sources, or user task. The model can only affect its
         // private scratch context.
@@ -447,14 +449,8 @@ impl Router {
                 "provider probe harness changed during preparation",
             ));
         }
-        if let Some(route_snapshot) = route_profile_snapshot {
-            if route_snapshot.get("harness").and_then(Value::as_str) != Some(harness) {
-                return Err(Error::new(
-                    ErrorCode::ProfileError,
-                    "provider probe route process profile has a different harness",
-                ));
-            }
-            *snapshot = route_snapshot.as_object().cloned().ok_or_else(|| {
+        if candidate.route.is_some() {
+            *snapshot = profile.as_object().cloned().ok_or_else(|| {
                 Error::new(
                     ErrorCode::ProfileError,
                     "provider probe route process profile is not an object",
