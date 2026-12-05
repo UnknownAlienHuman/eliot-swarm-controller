@@ -1286,12 +1286,15 @@ impl Router {
                 }
             }
         }
-        if let (Some(pending), Some(process)) = (pending_audit.as_ref(), context.owner_process)
-            && pending.needs_fallback()
-        {
-            let audit = self
-                .record_ready_owner_submission(method, pending.mutation_id(), process)
-                .await;
+        if let (Some(pending), Some(process)) = (pending_audit.as_ref(), context.owner_process) {
+            let audit = match pending.needs_fallback() {
+                Ok(true) => {
+                    self.record_ready_owner_submission(method, pending.mutation_id(), process)
+                        .await
+                }
+                Ok(false) => Ok(()),
+                Err(error) => Err(error),
+            };
             if let Err(error) = audit {
                 let pid = process.pid.map(|pid| pid.to_string()).unwrap_or_default();
                 crate::logging::record(

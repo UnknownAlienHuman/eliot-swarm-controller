@@ -169,10 +169,7 @@ use std::{
     cell::{Cell, RefCell},
     collections::{BTreeMap, HashSet},
     path::Path,
-    sync::{
-        Arc, OnceLock,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Arc, OnceLock},
     time::{Duration, Instant},
 };
 use ulid::Ulid;
@@ -1513,7 +1510,7 @@ impl Store {
         result: &Result<T>,
     ) {
         let needs_fallback = match result {
-            Ok(_) => false,
+            Ok(_) => Ok(false),
             Err(error) if error.code == ErrorCode::Unknown => {
                 // The writer is still held, so a rolled-back event sequence cannot
                 // have been reused. An unresolved read cannot authorize a second audit.
@@ -1527,13 +1524,11 @@ impl Store {
                             )
                             .map_err(sql_error!())
                     })
-                    .is_ok_and(|exists: bool| !exists)
+                    .map(|exists: bool| !exists)
             }
-            Err(_) => true,
+            Err(_) => return,
         };
-        audit
-            .needs_fallback
-            .store(needs_fallback, Ordering::Relaxed);
+        let _ = audit.needs_fallback.set(needs_fallback);
     }
 
     /// Read a retained command binding without entering the writer path.
@@ -6571,14 +6566,14 @@ pub struct CommandSubmitGroupItem {
 /// One Owner `command.submit` attempt, shared with its admission writer.
 pub struct PendingOwnerAudit {
     mutation_id: Option<String>,
-    needs_fallback: AtomicBool,
+    needs_fallback: OnceLock<Result<bool>>,
 }
 
 impl PendingOwnerAudit {
     pub fn new(mutation_id: Option<String>) -> Self {
         Self {
             mutation_id,
-            needs_fallback: AtomicBool::new(true),
+            needs_fallback: OnceLock::new(),
         }
     }
 
@@ -6586,8 +6581,8 @@ impl PendingOwnerAudit {
         self.mutation_id.as_deref()
     }
 
-    pub fn needs_fallback(&self) -> bool {
-        self.needs_fallback.load(Ordering::Relaxed)
+    pub fn needs_fallback(&self) -> Result<bool> {
+        self.needs_fallback.get().cloned().unwrap_or(Ok(true))
     }
 }
 
