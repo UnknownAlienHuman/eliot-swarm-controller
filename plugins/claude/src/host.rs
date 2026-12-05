@@ -806,7 +806,7 @@ impl ClaudePlugin {
         };
         secrets.push(initialized.credential.clone());
         if let Some(subject) = resume_subject.as_ref()
-            && subject.native_scope != claude_scope(config_dir.as_deref())
+            && subject.native_scope != crate::history::claude_scope(config_dir.as_deref())
         {
             return Err(Error::new(
                 ErrorCode::ProfileError,
@@ -2297,7 +2297,7 @@ async fn launch_session(
         start_command_id: params.command_id.clone(),
         phase: SessionPhase::Unknown,
         session_id: None,
-        native_scope: claude_scope(plan.config_dir.as_deref()),
+        native_scope: crate::history::claude_scope(plan.config_dir.as_deref()),
         native,
         mcp_config: Some(mcp_config),
         native_client,
@@ -2576,32 +2576,6 @@ fn new_uuid() -> String {
         &hex[16..20],
         &hex[20..32]
     )
-}
-
-/// Native scope names the CLI config identity: the hashed canonical
-/// `CLAUDE_CONFIG_DIR` when the target environment sets one, else the CLI
-/// default resolution, which the plugin must not guess at. The raw directory
-/// is also a pass_env secret value on the daemon, and committed scope
-/// metadata must never collide with it: the daemon rejects secret-bearing
-/// immutable metadata, which used to wedge the launch unknown on its very
-/// first batch. Same FNV-1a shape as the Codex home scope.
-pub(crate) fn claude_scope(config_dir: Option<&str>) -> String {
-    match config_dir.filter(|dir| !dir.trim().is_empty()) {
-        Some(dir) => {
-            let canonical = std::fs::canonicalize(dir).unwrap_or_else(|_| PathBuf::from(dir));
-            let mut canonical = canonical.to_string_lossy().into_owned();
-            if cfg!(windows) {
-                canonical = canonical.to_lowercase();
-            }
-            let mut hash = 0xcbf29ce484222325u64;
-            for byte in canonical.bytes() {
-                hash ^= u64::from(byte);
-                hash = hash.wrapping_mul(0x100000001b3);
-            }
-            format!("claude-config:{hash:016x}")
-        }
-        None => "claude-config:default".to_owned(),
-    }
 }
 
 fn check_effort_override(
