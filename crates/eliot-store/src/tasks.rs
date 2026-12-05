@@ -19,6 +19,7 @@ pub struct TaskExport {
 
 pub(super) const TASK_INFRA_FIXED_METHOD: &str = "task.infra_fixed";
 pub(super) const TASK_GATE_DECIDE: &str = "task.gate.decide";
+pub(super) const TASK_REPLACEMENT_DISK_WAIT: &str = "replacement_disk_reserve";
 pub(super) const LAUNCH_TASK_CREATE_METHOD: &str = "task.create_from_launch";
 
 #[derive(serde::Deserialize, serde::Serialize)]

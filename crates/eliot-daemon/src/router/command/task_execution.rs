@@ -150,6 +150,9 @@ impl Router {
                             deferred.clear();
                         }
                         self.queue_due_cloud_tasks(&mut queue).await?;
+                        for task in self.inner.store.lock().await.task_replacement_disk_wait_keys()? {
+                            queue.push(task);
+                        }
                         recovery_at = Instant::now() + WAKE_RECOVERY_INTERVAL;
                     }
                     if let Some((key, at)) = deadline && at <= now_ms() {

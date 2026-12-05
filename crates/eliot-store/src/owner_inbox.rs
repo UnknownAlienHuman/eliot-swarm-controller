@@ -3332,6 +3332,7 @@ fn project_task_owner_wait(
     choices.push(action("inspect", "task.get", inspect_args));
     let mut detail = row.detail;
     let mut executor_gate_id = None;
+    let mut executor_can_approve = false;
     if row.status == TaskStatus::Held
         && matches!(wait.reason.as_str(), "gate:claim" | "gate:replace_executor")
         && let Some(gate) = crate::Store::claim_task_gate_on(db, &row.task_id)?
@@ -3357,22 +3358,26 @@ fn project_task_owner_wait(
             }
         };
         detail = Some(format!("{evidence} on route {route}."));
-        choices.push(action(
-            "approve_executor",
-            "task.gate.decide",
-            json!({"task_id":row.task_id,"expected_rev":gate.rev,"gate_id":gate.id}),
-        ));
+        executor_can_approve = crate::Store::replacement_gate_can_approve_on(db, &gate)?;
+        if executor_can_approve {
+            choices.push(action(
+                "approve_executor",
+                "task.gate.decide",
+                json!({"task_id":row.task_id,"expected_rev":gate.rev,"gate_id":gate.id}),
+            ));
+        }
         choices.push(action("reject_executor", "task.gate.decide", json!({"task_id":row.task_id,"expected_rev":gate.rev,"gate_id":gate.id,"reject":"Declined executor admission."})));
         executor_gate_id = Some(gate.id);
-    }
-    if executor_gate_id.is_none() && wait.reason == "gate:replace_executor" {
-        crate::Store::project_task_replacement_wait_on(db, &row.task_id, &mut wait)?;
     }
     if let Some(id) = &delivery
         && row.status == TaskStatus::Held
     {
         let recorded = owner_wait_envelope_on(db, id.clone())?.wait;
-        if recorded.reason == wait.reason && wait.next_at_ms.is_none() {
+        if wait.reason == "gate:replace_executor"
+            && recorded.reason == super::tasks::TASK_REPLACEMENT_DISK_WAIT
+        {
+            wait = recorded;
+        } else if recorded.reason == wait.reason && wait.next_at_ms.is_none() {
             wait.next_at_ms = recorded.next_at_ms;
         } else if recorded.reason != wait.reason {
             detail = Some(match detail {
@@ -3380,6 +3385,9 @@ fn project_task_owner_wait(
                 None => recorded.reason,
             });
         }
+    }
+    if !executor_can_approve && wait.reason == "gate:replace_executor" {
+        crate::Store::project_task_replacement_wait_on(db, &row.task_id, &mut wait)?;
     }
     if !row.blocking_ids.is_empty() {
         let evidence = format!("Blocking IDs: {}.", row.blocking_ids.join(", "));
@@ -3406,6 +3414,9 @@ fn project_task_owner_wait(
         && let Some(values) = binding.as_array_mut()
     {
         values.push(json!(gate_id));
+        if !executor_can_approve {
+            values.push(json!(false));
+        }
     }
     let mut projected = item(
         OwnerInboxKind::TaskWait,
