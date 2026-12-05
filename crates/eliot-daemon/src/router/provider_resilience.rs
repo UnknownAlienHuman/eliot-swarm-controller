@@ -254,6 +254,19 @@ impl Router {
                 }
                 continue;
             }
+            if hold
+                .source
+                .as_ref()
+                .is_some_and(|source| !HarnessCapabilities::of(&source.harness).provider_probe)
+            {
+                let mut store = self.inner.store.lock().await;
+                let deferred = store.defer_provider_probe(hold, now_ms(), "probe_unsupported")?;
+                self.publish_locked(&deferred);
+                if !deferred.is_empty() {
+                    self.signal_progress();
+                }
+                continue;
+            }
             match self.start_provider_probe(&candidate).await {
                 Ok(work) => started.push(work),
                 Err(error) => {
