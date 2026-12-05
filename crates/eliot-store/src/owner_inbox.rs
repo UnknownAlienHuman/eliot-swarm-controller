@@ -945,7 +945,7 @@ fn project_requests(
         let result = liveness::mover(&LivenessObject::HarnessRequest { since }, now);
         tally(stats, &result);
         let choices = request_choices(agent, generation, &request, &turn, &kind, &details);
-        items.push(item(
+        let mut projected = item(
             OwnerInboxKind::HarnessRequest,
             subject,
             format!("event:{event_seq}"),
@@ -954,9 +954,53 @@ fn project_requests(
             "harness_request_needs_owner_reply",
             None,
             choices,
-        ));
+        );
+        if matches!(kind.as_str(), "approval" | "permission") {
+            projected.detail = offered_scopes_detail(&details);
+        }
+        items.push(projected);
     }
     Ok(())
+}
+
+/// Owner-facing offered choices with scopes for an approval request, so a
+/// bare-verb refusal ("name choice_id") is actionable: the owner sees each
+/// choice id with its scope. Bounded to a short list with truncated fields.
+fn offered_scopes_detail(details: &Value) -> Option<String> {
+    const LISTED: usize = 8;
+    let choices = details.get("choices")?.as_array()?;
+    if choices.is_empty() {
+        return None;
+    }
+    let mut parts = Vec::new();
+    for choice in choices.iter().take(LISTED) {
+        let decision = choice
+            .get("decision")
+            .and_then(Value::as_str)
+            .unwrap_or("?");
+        let label = choice.get("label").and_then(Value::as_str).unwrap_or("?");
+        let id = choice.get("id").and_then(Value::as_str).unwrap_or("?");
+        let scope = choice
+            .get("scope")
+            .and_then(Value::as_str)
+            .unwrap_or("unspecified");
+        parts.push(format!(
+            "{} {} [{}] ({})",
+            truncate_chars(decision, 12),
+            truncate_chars(label, 60),
+            truncate_chars(id, 64),
+            truncate_chars(scope, 16)
+        ));
+    }
+    let mut detail = format!("Offered: {}", parts.join("; "));
+    if choices.len() > LISTED {
+        detail.push_str(&format!("; and {} more", choices.len() - LISTED));
+    }
+    Some(detail)
+}
+
+fn truncate_chars(text: &str, max: usize) -> String {
+    text.chars().take(max).collect()
 }
 
 fn request_choices(
