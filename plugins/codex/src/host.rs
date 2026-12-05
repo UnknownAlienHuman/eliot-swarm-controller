@@ -6422,7 +6422,7 @@ impl CodexPlugin {
                 .await;
         };
         let interrupt_params = NativeTurnInterruptParams {
-            thread_id,
+            thread_id: thread_id.clone(),
             turn_id: turn_id.to_owned(),
         };
         let encoded = serde_json::to_value(interrupt_params).map_err(|_| {
@@ -6431,9 +6431,10 @@ impl CodexPlugin {
                 "Codex turn/interrupt params could not be encoded",
             )
         })?;
+        let call_deadline = Instant::now() + RPC_TIMEOUT;
         match session
             .native_client
-            .call("turn/interrupt", encoded, Instant::now() + RPC_TIMEOUT)
+            .call("turn/interrupt", encoded, call_deadline)
             .await
         {
             Err(error)
@@ -6453,13 +6454,63 @@ impl CodexPlugin {
                 Ok(result)
             }
             Ok(_) => {
-                let result = json!({
-                    "state": "applied",
-                    "command_id": params.command_id,
-                    "turn_id": params.turn_id,
-                });
-                Ok(result)
+                // An acknowledgment does not prove the turn ended: confirm
+                // the terminal readback before reporting applied. The wait
+                // shares the call budget and mirrors the owner 8s convention
+                // so stop preludes still fit their interrupt phase.
+                let wait_until = (Instant::now() + Duration::from_secs(8)).min(call_deadline);
+                let terminal = Self::await_owned_turn_terminal(
+                    &session.native_client,
+                    &thread_id,
+                    turn_id,
+                    wait_until,
+                )
+                .await;
+                if terminal {
+                    let result = json!({
+                        "state": "applied",
+                        "command_id": params.command_id,
+                        "turn_id": params.turn_id,
+                        "interrupt_confirmed": true,
+                    });
+                    Ok(result)
+                } else {
+                    Ok(unknown_control(
+                        "Codex interrupt was acknowledged but the turn end is unconfirmed",
+                    ))
+                }
             }
+        }
+    }
+
+    /// Poll native turn state until terminal or deadline. Readback errors
+    /// retry until the budget expires; only an observed terminal status
+    /// proves the interrupted turn ended.
+    async fn await_owned_turn_terminal(
+        client: &NativeClient,
+        thread_id: &str,
+        turn_id: &str,
+        deadline: Instant,
+    ) -> bool {
+        loop {
+            let terminal = find_owned_turn(client, thread_id, turn_id, deadline)
+                .await
+                .ok()
+                .flatten()
+                .is_some_and(|turn| {
+                    matches!(
+                        turn["status"].as_str(),
+                        Some("completed" | "interrupted" | "failed")
+                    )
+                });
+            if terminal {
+                return true;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            eliot_plugin::retry::wait_until(Some(now + Duration::from_millis(250))).await;
         }
     }
 
