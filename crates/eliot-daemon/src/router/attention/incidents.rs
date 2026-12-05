@@ -3,7 +3,7 @@
 use super::{
     ActiveIncident, AgentKey, AttentionReport, AttentionState, CapturedAgent, FrozenReport,
     IncidentKey, IncidentKind, NativeStatus, ReportContext, ReportPhase, Router,
-    delivery::{attention_thread, persist_and_notify, persist_loss_delivery},
+    delivery::{NoticeDelivery, attention_thread, persist_and_notify, persist_loss_delivery},
     observe::{build_report, child_capture_is_current, process_observation, source_is_unhealthy},
 };
 use crate::common::now_ms;
@@ -103,7 +103,7 @@ async fn retire_obsolete_incident(
     let mut incident_settled = incident.incident_delivery.is_none();
     if let Some(delivery) = &incident.incident_delivery {
         match persist_and_notify(router, delivery).await {
-            Ok(()) => incident_settled = true,
+            Ok(_) => incident_settled = true,
             Err(error) => record_obsolete_delivery(&key, "incident", &error),
         }
     }
@@ -558,9 +558,9 @@ pub(super) async fn deliver_active_incident(
         // Stale evidence (Agent gone or generation moved between capture
         // and commit) is classified, not retried: drop the frozen delivery
         // so an unchanged superseded incident cannot produce further wakes.
-        let result = persist_and_notify(router, &delivery).await;
-        if let Err(error) = result {
-            if matches!(error.code.as_str(), "stale_generation" | "not_found") {
+        let outcome = match persist_and_notify(router, &delivery).await {
+            Ok(outcome) => outcome,
+            Err(error) if matches!(error.code.as_str(), "stale_generation" | "not_found") => {
                 let mut state = state.lock().unwrap_or_else(|error| error.into_inner());
                 if state
                     .active
@@ -575,8 +575,8 @@ pub(super) async fn deliver_active_incident(
                 });
                 return Ok(true);
             }
-            return Err(error);
-        }
+            Err(error) => return Err(error),
+        };
         let mut state = state.lock().unwrap_or_else(|error| error.into_inner());
         if let Some(incident) = state.active.get_mut(key)
             && incident.incident_id == incident_id
@@ -585,7 +585,12 @@ pub(super) async fn deliver_active_incident(
                 .as_ref()
                 .is_some_and(|current| current.emit_command_id == delivery.emit_command_id)
         {
-            incident.incident_delivery = None;
+            match outcome {
+                NoticeDelivery::Settled => incident.incident_delivery = None,
+                NoticeDelivery::Skipped => {
+                    state.active.remove(key);
+                }
+            }
         }
     }
     Ok(true)
@@ -705,7 +710,7 @@ pub(super) fn child_attention_activity(
     captured: &CapturedAgent,
     suspicion_window: Duration,
 ) -> Option<&'static str> {
-    if captured.children.unfinished == 0 {
+    if captured.children.lost == 0 && captured.children.stalled == 0 {
         return None;
     }
     let threshold = i64::try_from(suspicion_window.as_millis()).unwrap_or(i64::MAX);
@@ -715,9 +720,7 @@ pub(super) fn child_attention_activity(
         .is_some_and(|age| age >= threshold);
     if matches!(captured.agent.state, AgentState::Idle | AgentState::Stopped) || manager_silent {
         Some("manager_inactive_with_unfinished_children")
-    } else if captured.agent.state == AgentState::Busy
-        && (captured.children.lost > 0 || captured.children.stalled > 0)
-    {
+    } else if matches!(captured.agent.state, AgentState::Busy | AgentState::Waiting) {
         Some("child_progress_needs_manager")
     } else {
         None

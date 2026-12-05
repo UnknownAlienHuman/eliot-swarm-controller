@@ -3,10 +3,10 @@
 use super::*;
 use eliot_core::AcceptedRouteBinding;
 use eliot_core::api::{
-    TaskBudgetView, TaskCreateRequest, TaskDefinition, TaskEditRequest, TaskGateDecisionRequest,
-    TaskGateState, TaskGateSubject, TaskGateView, TaskListRequest, TaskListResponse, TaskMode,
-    TaskMutationResponse, TaskPlanAllocation, TaskPlanChild, TaskPlanRequest, TaskPlanResponse,
-    TaskReportScope, TaskResult, TaskStatus, TaskSummary, WorkflowDefinition, is_git_oid,
+    TaskCreateRequest, TaskDefinition, TaskEditRequest, TaskGateDecisionRequest, TaskGateState,
+    TaskGateSubject, TaskGateView, TaskListRequest, TaskListResponse, TaskMode,
+    TaskMutationResponse, TaskPlanChild, TaskPlanRequest, TaskPlanResponse, TaskReportScope,
+    TaskResult, TaskStatus, TaskSummary, WorkflowDefinition, is_git_oid,
 };
 
 pub struct TaskExport {
@@ -135,7 +135,7 @@ pub(super) const TASK_LOCAL_INFRA_RETRIES: &str = "SELECT t.id AS task_id,
       AND CASE json_extract(t.counters,'$.infra_retry.kind')
         WHEN 'launch' THEN t.held_reason='infra'
         WHEN 'checking' THEN t.held_reason='infra'
-        WHEN 'analysis' THEN t.held_reason='analysis' AND t.attempts_left>0
+        WHEN 'analysis' THEN t.held_reason='analysis'
         WHEN 'children' THEN t.held_reason='children' AND t.plan_ready=0 AND t.plan_pending_id IS NULL
         WHEN 'integration' THEN t.held_reason GLOB 'integration_*'
         ELSE 0 END";
@@ -150,7 +150,7 @@ pub(super) const LEGACY_LOCAL_INFRA_KIND: &str = "CASE
     WHEN t.held_reason='infra' AND t.prev_status='checking' AND t.result IS NOT NULL THEN 'checking'
     WHEN t.held_reason='infra' AND json_extract(t.counters,'$.launch_failures')>=3
       AND COALESCE(t.prev_status,'ready') IN ('claimed','ready','running') THEN 'launch'
-    WHEN t.held_reason='analysis' AND t.attempts_left>0 AND json_extract(t.counters,'$.aux_restarts')>=3 THEN 'analysis'
+    WHEN t.held_reason='analysis' AND json_extract(t.counters,'$.aux_restarts')>=3 THEN 'analysis'
     WHEN t.held_reason='children' AND t.plan_ready=0 AND t.plan_pending_id IS NULL
       AND json_extract(t.counters,'$.aux_restarts')>=3 THEN 'children'
     WHEN t.held_reason GLOB 'integration_*' AND json_extract(t.counters,'$.aux_restarts')>=3 THEN 'integration'
@@ -323,6 +323,8 @@ struct ControlRecord {
     dependency_gate: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     submission: Option<ControlSubmission>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    adoption_claim: Option<crate::TaskClaimInput>,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -365,7 +367,7 @@ const REBASED_REVIEW_RESERVATIONS: &str = "
       AND s.kind='merge_test' AND s.state='done' AND s.outcome='rebased'";
 
 const TASK_SUMMARY_COLUMNS: &str = "
-    t.id,t.rev,t.gen,t.status,t.held_reason,t.kind,t.mode,t.review,t.budget_root_id,
+    t.id,t.rev,t.gen,t.status,t.held_reason,t.kind,t.mode,t.review,
     t.creation_workflow_rev,t.plan_ready,
     (SELECT p.rev FROM export_pending p WHERE p.task_id=t.id AND p.exported_oid IS NOT NULL
        ORDER BY p.rev DESC LIMIT 1),
@@ -391,6 +393,7 @@ pub(super) struct TaskAdmission<'a> {
     payload: Value,
     digest: Vec<u8>,
     trigger: Option<crate::TriggerAdmission<'a>>,
+    remote: Option<RemoteFence>,
 }
 
 pub(super) struct TaskAdmissionOutcome<T> {
@@ -425,6 +428,7 @@ impl<'a> TaskAdmission<'a> {
             payload,
             digest,
             trigger: None,
+            remote: None,
         })
     }
 
@@ -472,6 +476,7 @@ impl<'a> TaskAdmission<'a> {
             payload,
             digest,
             trigger,
+            remote,
         } = self;
         if let Some(value) = replay(tx, id, principal, method, &digest)? {
             return Ok(Change {
@@ -497,7 +502,17 @@ impl<'a> TaskAdmission<'a> {
                 "Task definition contains a credential",
             ));
         }
-        let mut control = task_control_context(tx, principal, method, &payload)?;
+        RemoteFence::refuse_unfenced(principal)?;
+        let remote = remote
+            .map(|fence| {
+                let project = fence.admit_tx(tx, method, RemoteScope::Task(&payload))?;
+                Ok::<_, Error>((fence, project))
+            })
+            .transpose()?;
+        let mut control = match remote {
+            Some(_) => None,
+            None => task_control_context(tx, principal, method, &payload)?,
+        };
         let TaskAdmissionOutcome {
             response: value,
             task_id,
@@ -530,6 +545,11 @@ impl<'a> TaskAdmission<'a> {
             record_task_queue_ticket_tx(tx, &task_id, event.seq)?;
         }
         events.push(event);
+        if let Some((fence, project)) = remote {
+            let outcome =
+                json!({"task_id": &task_id, "event": event_kind, "status": receipt.get("status")});
+            events.push(fence.audit_tx(tx, now, id, method, &project, outcome)?);
+        }
         record_task_control_tx(
             tx, control, principal, method, &digest, payload, secrets, &value, &events, now,
         )?;
@@ -556,18 +576,6 @@ pub(super) fn create_task_definition_tx(
     require_registered_task_project(tx, &request.definition.project_id)?;
     scope_admission?;
     let policy = policy?;
-    let budget_error = || {
-        Error::new(
-            ErrorCode::SourceIntegrity,
-            "Accepted workflow Task budget exceeds Store bounds",
-        )
-    };
-    let attempts_left = i64::try_from(policy.budget.attempts).map_err(|_| budget_error())?;
-    let wall_left_ms = i64::try_from(policy.budget.wall_hours)
-        .ok()
-        .and_then(|hours| hours.checked_mul(3_600_000))
-        .ok_or_else(budget_error)?;
-    let usd_left = policy.budget.usd.as_f64();
     check_dependencies(tx, &request.id, &request.definition.depends)?;
     let mut definition = request.definition.clone();
     let review = *definition.review.get_or_insert(policy.review.enabled);
@@ -579,12 +587,11 @@ pub(super) fn create_task_definition_tx(
     "INSERT INTO tasks(id,rev,status,request,scope,kind,mode,review,depends,held_reason,project_id,
        budget_root_id,creation_workflow_rev,attempts_left,wall_left_ms,usd_left,
        counters,created_at,updated_at)
-     VALUES (?1,1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?1,?11,?12,?13,?14,?15,?16,?16)",
+     VALUES (?1,1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?1,?11,0,0,NULL,?12,?13,?13)",
     params![request.id, enum_text(status)?, definition.source_request,
         encode_json(&definition.scope)?, enum_text(definition.kind)?,
         enum_text(definition.mode)?, review, encode_json(&definition.depends)?,
-        held_reason, definition.project_id, policy.workflow_rev, attempts_left,
-        wall_left_ms, usd_left, initial_task_counters()?, now],
+        held_reason, definition.project_id, policy.workflow_rev, initial_task_counters()?, now],
 ));
     insert_revision(tx, &request.id, 1, None, &definition)?;
     sync_task_wait_tx(tx, &request.id, held_reason, now)?;
@@ -593,7 +600,6 @@ pub(super) fn create_task_definition_tx(
         task_id: request.id.clone(),
         rev: 1,
         status,
-        budget_root_id: request.id.clone(),
         held_reason: held_reason.map(str::to_owned),
         plan_ready: false,
         edit_disposition: None,
@@ -611,7 +617,7 @@ pub(super) fn create_folder_task_tx(
     let admission =
         TaskAdmission::prepare("folder", &request.id, "task.create", request, secrets, now)?;
     admission.commit(tx, |tx| {
-        let (workflow_rev, workflow) = budget_workflow(tx)?;
+        let (workflow_rev, workflow) = accepted_task_workflow(tx)?;
         if workflow_rev != workflow_revision {
             return Err(Error::new(
                 ErrorCode::BadState,
@@ -620,7 +626,6 @@ pub(super) fn create_folder_task_tx(
         }
         let policy = AcceptedWorkflowPolicy {
             workflow_rev,
-            budget: workflow.budget,
             review: workflow.review,
         };
         create_task_definition_tx(tx, request, Ok(policy), Ok(()), now)
@@ -630,6 +635,178 @@ pub(super) fn create_folder_task_tx(
 pub(super) type RemoteAccessGrantLoader =
     dyn Fn(&core::RemoteIdentity) -> Result<core::RemoteAccessGrant> + Send + Sync;
 
+/// One remote manager mutation: the verified Access identity and the Grant
+/// revision the daemon authorized. A remote manager acts with delegated Owner
+/// authority narrowed by its Grant: the admitting transaction rechecks the
+/// current Grant, resolves every Project the request touches and commits a
+/// redacted `remote.mutation` Event with the outcome.
+#[derive(Clone)]
+pub(super) struct RemoteFence {
+    identity: core::RemoteIdentity,
+    expires_at: u64,
+    grant_revision: u64,
+    load: std::sync::Arc<RemoteAccessGrantLoader>,
+}
+
+/// The Projects one remote mutation touches; all must be in the Grant.
+pub(super) enum RemoteScope<'a> {
+    /// Task id, definition Project and dependencies named in the payload.
+    Task(&'a Value),
+    /// Mail recipients by their registered Agent Project.
+    Agents(&'a [String]),
+}
+
+impl RemoteFence {
+    /// A remote principal acts only through [`Store::as_remote_manager`].
+    pub(super) fn refuse_unfenced(principal: &str) -> Result<()> {
+        if principal.starts_with(core::REMOTE_ACCESS_PRINCIPAL_PREFIX) {
+            return Err(Error::new(
+                ErrorCode::NotAllowed,
+                "remote mutation requires its Access Grant",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Admit mail whose recipients must all belong to granted Projects.
+    pub(super) fn admit_recipients_tx(
+        &self,
+        tx: &Transaction<'_>,
+        method: &str,
+        agents: &[String],
+    ) -> Result<String> {
+        self.admit_tx(tx, method, RemoteScope::Agents(agents))
+    }
+
+    /// Recheck the current Grant inside the admitting transaction and return
+    /// the primary Project for the audit Event.
+    pub(super) fn admit_tx(
+        &self,
+        tx: &Transaction<'_>,
+        method: &str,
+        scope: RemoteScope<'_>,
+    ) -> Result<String> {
+        let grant = (self.load)(&self.identity)?;
+        let admitted_at: i64 = db!(tx.query_row(
+            "SELECT CAST(unixepoch('subsec') * 1000 AS INTEGER)",
+            [],
+            |row| row.get(0),
+        ));
+        if !grant.matches_identity(&self.identity)
+            || grant.revision != self.grant_revision
+            || self.expires_at.saturating_mul(1_000) <= admitted_at.max(0) as u64
+            || !grant.allows(method, admitted_at)
+        {
+            return Err(Error::new(
+                ErrorCode::NotAllowed,
+                "remote access grant does not authorize this mutation",
+            ));
+        }
+        let mut projects = Vec::new();
+        match scope {
+            RemoteScope::Task(payload) => {
+                if let Some(task) = payload.get("task_id").and_then(Value::as_str) {
+                    projects.push(remote_task_project_tx(tx, task)?);
+                }
+                let definition = &payload["definition"];
+                if let Some(project) = definition.get("project_id").and_then(Value::as_str) {
+                    require_registered_task_project(tx, project)?;
+                    projects.push(project.to_owned());
+                }
+                for task in definition["depends"].as_array().into_iter().flatten() {
+                    projects.push(remote_task_project_tx(
+                        tx,
+                        task.as_str().unwrap_or_default(),
+                    )?);
+                }
+                if definition["review"] == Value::Bool(false)
+                    && accepted_task_workflow(tx)?.1.review.enabled
+                {
+                    return Err(Error::new(
+                        ErrorCode::NotAllowed,
+                        "A remote manager must preserve the workflow review requirement",
+                    ));
+                }
+            }
+            RemoteScope::Agents(agents) => {
+                for agent in agents {
+                    let project: Option<String> = db!(tx
+                        .query_row(
+                            "SELECT project FROM agents WHERE num=?1",
+                            [core::parse_agent_id(agent)?],
+                            |row| row.get(0),
+                        )
+                        .optional());
+                    projects.push(project.ok_or_else(remote_scope_refusal)?);
+                }
+            }
+        }
+        if projects.is_empty()
+            || projects
+                .iter()
+                .any(|project| !grant.allows_project(project))
+        {
+            return Err(remote_scope_refusal());
+        }
+        projects.sort();
+        projects.dedup();
+        for project in &projects {
+            project_transfer::require_no_intent(tx, project)?;
+        }
+        Ok(projects.swap_remove(0))
+    }
+
+    pub(super) fn identity_sha256(&self) -> String {
+        self.identity.digest()
+    }
+
+    pub(super) fn grant_revision(&self) -> u64 {
+        self.grant_revision
+    }
+
+    /// Commit the redacted audit Event in the admitting transaction. Access
+    /// values, tokens and call arguments are not retained.
+    pub(super) fn audit_tx(
+        &self,
+        tx: &Transaction<'_>,
+        now: i64,
+        request_id: &str,
+        method: &str,
+        project: &str,
+        outcome: Value,
+    ) -> Result<Event> {
+        insert_daemon_event(
+            tx,
+            now,
+            "remote.mutation",
+            "task",
+            None,
+            None,
+            json!({
+                "request_id": request_id,
+                "principal_type": "remote_manager",
+                "identity_sha256": self.identity.digest(),
+                "method": method,
+                "project_id": project,
+                "outcome": outcome,
+            }),
+        )
+    }
+}
+
+fn remote_task_project_tx(tx: &Transaction<'_>, task: &str) -> Result<String> {
+    let project: Option<String> = db!(tx
+        .query_row("SELECT project_id FROM tasks WHERE id=?1", [task], |row| {
+            row.get(0)
+        })
+        .optional());
+    project.ok_or_else(remote_scope_refusal)
+}
+
+fn remote_scope_refusal() -> Error {
+    Error::new(ErrorCode::NotAllowed, "outside the remote project Grant")
+}
+
 impl Store {
     pub fn set_remote_access_grant_policy(
         &mut self,
@@ -638,113 +815,52 @@ impl Store {
         self.remote_access_grant_policy = Some(std::sync::Arc::new(load));
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "Remote Task admission carries the verified Access identity and current Grant fence"
-    )]
-    pub fn create_remote_task(
+    /// Run one synchronous Store mutation as a remote manager. `mutate`
+    /// receives the delegated Owner principal; its admitting transaction
+    /// applies the fence for the verified Access identity and the Grant
+    /// revision the daemon authorized. The Owner control journal does not
+    /// record fenced mutations.
+    pub fn as_remote_manager<T>(
         &mut self,
         remote: &core::RemoteCallContext,
         grant_revision: u64,
-        request: &TaskCreateRequest,
-        policy: Result<AcceptedWorkflowPolicy>,
-        scope_admission: Result<()>,
-        secrets: &core::SecretPolicy,
+        mutate: impl FnOnce(&mut Self, &str) -> Result<T>,
+    ) -> Result<T> {
+        let load = self.remote_access_grant_policy.clone().ok_or_else(|| {
+            Error::new(
+                ErrorCode::NotAllowed,
+                "remote access grants are unavailable",
+            )
+        })?;
+        self.remote_fence = Some(RemoteFence {
+            identity: remote.identity.clone(),
+            expires_at: remote.expires_at,
+            grant_revision,
+            load,
+        });
+        let result = mutate(self, "owner");
+        self.remote_fence = None;
+        result
+    }
+
+    /// The fence of the remote manager mutation in progress, if any.
+    pub(super) fn remote_fence(&self) -> Option<RemoteFence> {
+        self.remote_fence.clone()
+    }
+
+    /// Prepare a Task admission; a remote manager's carries its fence.
+    pub(super) fn task_admission<'a>(
+        &self,
+        principal: &'a str,
+        id: &'a str,
+        method: &'a str,
+        request: &impl serde::Serialize,
+        secrets: &'a core::SecretPolicy,
         now: i64,
-    ) -> Result<Change<TaskMutationResponse>> {
-        let identity = &remote.identity;
-        let identity_key = encode_json(&(&identity.issuer, &identity.subject))?;
-        let identity_digest = core::api::inference::sha256_hex(identity_key.as_bytes());
-        let principal = format!("remote_access:{identity_digest}");
-        let admission = TaskAdmission::prepare(
-            &principal,
-            &request.id,
-            "task.create",
-            request,
-            secrets,
-            now,
-        )?;
-        let policy_loader = self.remote_access_grant_policy.clone();
-        self.task_write(|tx| {
-            let load = policy_loader.as_ref().ok_or_else(|| {
-                Error::new(
-                    ErrorCode::NotAllowed,
-                    "remote access grants are unavailable",
-                )
-            })?;
-            let grant = load(identity)?;
-            let admitted_at: i64 = db!(tx.query_row(
-                "SELECT CAST(unixepoch('subsec') * 1000 AS INTEGER)",
-                [],
-                |row| row.get(0),
-            ));
-            let project = &request.definition.project_id;
-            if !grant.matches_identity(identity)
-                || grant.revision != grant_revision
-                || remote.expires_at.saturating_mul(1_000) <= admitted_at.max(0) as u64
-                || !grant.allows("task.create", admitted_at)
-                || !grant.allows_project(project)
-            {
-                return Err(Error::new(
-                    ErrorCode::NotAllowed,
-                    "remote access grant does not authorize this Task",
-                ));
-            }
-            require_registered_task_project(tx, project)?;
-            admission.commit_with(tx, |tx, _| {
-                project_transfer::require_no_intent(tx, project)?;
-                let dependencies = encode_json(&request.definition.depends)?;
-                let allowed_projects = encode_json(&grant.projects)?;
-                let outside_grant: bool = db!(tx.query_row(
-                    "SELECT EXISTS (
-                        SELECT 1 FROM json_each(?1) d LEFT JOIN tasks t ON t.id = d.value
-                        WHERE t.project_id IS NULL OR t.project_id NOT IN (SELECT value FROM json_each(?2))
-                    )",
-                    params![dependencies, allowed_projects],
-                    |row| row.get(0),
-                ));
-                if outside_grant {
-                    return Err(Error::new(
-                        ErrorCode::NotAllowed,
-                        "Task dependency is outside the remote project Grant",
-                    ));
-                }
-                if request.definition.review == Some(false)
-                    && policy.as_ref().is_ok_and(|policy| policy.review.enabled)
-                {
-                    return Err(Error::new(
-                        ErrorCode::NotAllowed,
-                        "Remote Task creation must preserve the workflow review requirement",
-                    ));
-                }
-                let response =
-                    create_task_definition_tx(tx, request, policy, scope_admission, now)?;
-                let audit = insert_daemon_event(
-                    tx,
-                    now,
-                    "remote.mutation",
-                    "task",
-                    None,
-                    None,
-                    json!({
-                        "request_id": &request.id,
-                        "principal_type": "remote_manager",
-                        "identity_sha256": identity_digest,
-                        "method": "task.create",
-                        "project_id": &request.definition.project_id,
-                        "outcome": {"task_id": &response.task_id, "status": response.status}
-                    }),
-                )?;
-                Ok(TaskAdmissionOutcome {
-                    task_id: response.task_id.clone(),
-                    receipt: admission_response(&response)?,
-                    response,
-                    event_kind: "task.created",
-                    events: vec![audit],
-                    requeue: false,
-                })
-            })
-        })
+    ) -> Result<TaskAdmission<'a>> {
+        let mut admission = TaskAdmission::prepare(principal, id, method, request, secrets, now)?;
+        admission.remote = self.remote_fence();
+        Ok(admission)
     }
 
     /// Commit a manual or trigger-backed folder intake through the shared Task
@@ -793,6 +909,25 @@ pub(super) fn folder_task_create_receipt_on(
 }
 
 impl Store {
+    /// Clear display/control pointers left by completed Tasks with settled reviewers.
+    /// Verdict receipts and exact Attempt and custody records retain their identities.
+    pub fn retire_completed_review_assignments(&mut self) -> Result<()> {
+        self.task_write(|tx| {
+            db!(tx.execute(
+                "UPDATE tasks AS t SET current_attempt_id=NULL
+                 WHERE t.status='done' AND t.current_attempt_id IS NOT NULL
+                   AND EXISTS (SELECT 1 FROM task_attempts a
+                     JOIN task_attempt_custody c ON c.task_id=a.task_id AND c.gen=a.gen AND c.attempt_id=a.attempt_id
+                     WHERE a.task_id=t.id AND a.gen=t.gen AND a.attempt_id=t.current_attempt_id
+                       AND a.role='reviewer' AND a.status='stopped' AND c.stop_proof_json IS NOT NULL)
+                   AND NOT EXISTS (SELECT 1 FROM task_runtime_intents i
+                     WHERE i.attempt_id=t.current_attempt_id AND i.state IN ('planned','sending','unknown'))",
+                [],
+            ));
+            Ok(())
+        })
+    }
+
     pub fn release_expired_integration_review_reservations(
         &mut self,
         now: i64,
@@ -890,6 +1025,9 @@ impl Store {
             let Some((reason, child)) = cancelled_child(tx)? else {
                 return Ok(Vec::new());
             };
+            if settled_plan_child_subtree_on(tx, task_id, &child)?.is_none() {
+                return Ok(Vec::new());
+            }
             db!(tx.execute(
                 "UPDATE tasks SET plan_ready=0,updated_at=?2 WHERE id=?1",
                 params![task_id, now],
@@ -931,77 +1069,6 @@ impl Store {
     ) -> Result<Option<TaskAggregateReview>> {
         self.ensure_committed_reads()?;
         Ok(task_aggregate_review_on(&self.connection, task_id)?.map(|(candidate, _)| candidate))
-    }
-
-    /// Called by the accepted manager-plan transaction after it inserts the
-    /// new child Tasks and before it publishes the plan receipt.
-    pub fn allocate_task_plan_budget_tx(
-        tx: &Transaction<'_>,
-        parent: &str,
-        new_children: &[String],
-        plan_id: &str,
-        now: i64,
-    ) -> Result<Vec<Event>> {
-        let root: String = db!(tx.query_row(
-            "SELECT budget_root_id FROM tasks WHERE id=?1",
-            [parent],
-            |row| row.get(0)
-        ));
-        let (_, workflow) = budget_workflow(tx)?;
-        let attempts =
-            i64::try_from(workflow.budget.child_attempts).map_err(|_| budget_integrity())?;
-        let wall = i64::try_from(workflow.budget.child_wall_hours)
-            .ok()
-            .and_then(|hours| hours.checked_mul(3_600_000))
-            .ok_or_else(budget_integrity)?;
-        let raw: String = db!(tx.query_row(
-            "SELECT COALESCE(json_extract(counters,'$.child_portions'),'[]')
-            FROM tasks WHERE id=?1",
-            [&root],
-            |row| row.get(0)
-        ));
-        let mut granted: Vec<String> = decode(&raw)?;
-        let mut events = Vec::new();
-        for child in new_children {
-            let belongs: bool = db!(tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM tasks WHERE id=?1
-                AND parent=?2 AND budget_root_id=?3 AND gen=0)",
-                params![child, parent, root],
-                |row| row.get(0)
-            ));
-            if !belongs {
-                return Err(budget_integrity());
-            }
-            if granted.len() >= 10 || granted.contains(child) {
-                continue;
-            }
-            granted.push(child.clone());
-            // The external portion enters at the root, then the same credit
-            // is allocated to the child in this transaction.
-            change_budget_tx(tx, &root, attempts, wall)?;
-            change_budget_tx(tx, &root, -attempts, -wall)?;
-            change_budget_tx(tx, child, attempts, wall)?;
-            events.push(insert_daemon_event(
-                tx,
-                now,
-                "task.child_budget_allocated",
-                "task",
-                None,
-                None,
-                json!({"task_id":child,"parent_id":parent,"budget_root_id":root,"plan_id":plan_id,
-                    "attempts":attempts,"wall_ms":wall}),
-            )?);
-        }
-        if !events.is_empty() {
-            db!(tx.execute("UPDATE tasks SET counters=json_set(counters,'$.child_portions',json(?2)) WHERE id=?1",
-                params![root,encode_json(&granted)?]));
-        }
-        Ok(events)
-    }
-
-    pub fn task_budget(&self, task_id: &str) -> Result<TaskBudgetView> {
-        self.ensure_committed_reads()?;
-        read_task_budget(&self.connection, task_id)
     }
 
     pub fn create_task(
@@ -1057,7 +1124,7 @@ impl Store {
         now: i64,
         apply: impl FnOnce(&Transaction<'_>) -> Result<TaskMutationResponse>,
     ) -> Result<Change<TaskMutationResponse>> {
-        let admission = TaskAdmission::prepare(principal, id, method, request, secrets, now)?;
+        let admission = self.task_admission(principal, id, method, request, secrets, now)?;
         self.ensure_committed_reads()?;
         if let Some(value) = replay(&self.connection, id, principal, method, &admission.digest)? {
             return Ok(Change {
@@ -1225,7 +1292,7 @@ impl Store {
                 return Ok(TaskListResponse { tasks, next_after });
             }
             let mut task = db!(read_summary(row));
-            if let Some(goal) = db!(row.get::<_, Option<String>>(14)) {
+            if let Some(goal) = db!(row.get::<_, Option<String>>(13)) {
                 task.set_title(&goal, secrets);
             }
             tasks.push(task);
@@ -1245,7 +1312,7 @@ impl Store {
         let (summary, definition): (_, String) = self
             .connection
             .query_row(&sql, [task_id], |row| {
-                Ok((read_summary(row)?, row.get(14)?))
+                Ok((read_summary(row)?, row.get(13)?))
             })
             .optional()
             .map_err(sql_error!())?
@@ -1422,6 +1489,9 @@ impl Store {
     /// exact regenerated frame before committing any restored mutation.
     pub fn replay_task_control(&mut self, raw: &str, secrets: &core::SecretPolicy) -> Result<()> {
         let record = decode_control(raw)?;
+        if record.method == "task.budget.approve" {
+            return self.retire_task_budget_control(&record, raw, secrets);
+        }
         if let Some(submission) = &record.submission
             && self.high_water()? == record.before - 1
         {
@@ -1474,6 +1544,14 @@ impl Store {
                 LAUNCH_TASK_CREATE_METHOD => self
                     .admit_launch_task(decode_control_payload(&record)?, policy, secrets, record.at)
                     .map(|_| ()),
+                "task.adopt" => self.restore_external_task_adoption(
+                    &decode_control_payload(&record)?,
+                    record.adoption_claim.as_ref().ok_or_else(|| {
+                        control_error("Task adoption frame has no original claim evidence")
+                    })?,
+                    secrets,
+                    record.at,
+                ),
                 "task.edit" => self
                     .edit_task_with_dependency_gate(
                         "owner",
@@ -1523,14 +1601,6 @@ impl Store {
                         record.at,
                     )
                     .map(|_| ()),
-                "task.budget.approve" => self
-                    .approve_task_budget(
-                        "owner",
-                        &decode_control_payload(&record)?,
-                        secrets,
-                        record.at,
-                    )
-                    .map(|_| ()),
                 TASK_GATE_DECIDE => self
                     .decide_task_gate(
                         "owner",
@@ -1564,6 +1634,60 @@ impl Store {
             .execute_batch("DROP TRIGGER temp.task_control_replay_guard;")
             .map_err(sql_error!());
         applied.and(cleanup)
+    }
+
+    fn retire_task_budget_control(
+        &mut self,
+        record: &ControlRecord,
+        raw: &str,
+        secrets: &core::SecretPolicy,
+    ) -> Result<()> {
+        let task = record.payload["task_id"]
+            .as_str()
+            .ok_or_else(|| control_error("retired Task control has no Task id"))?;
+        self.task_write(|tx| {
+            let (seq, previous) = control_position(tx, false)?;
+            let summary = task_summary(tx, task)?;
+            if seq.checked_add(1) != Some(record.seq)
+                || previous != record.previous
+                || record.payload["expected_rev"].as_i64() != Some(summary.rev)
+                || secrets.contains_native_value(&record.payload)
+            {
+                return Err(control_error("retired Task control has a different admission basis"));
+            }
+            if let Some(submission) = &record.submission
+                && event_high_water(tx)? == record.before - 1
+            {
+                if secrets.contains_native_value(&submission.data) {
+                    return Err(control_error("owner submission contains a credential"));
+                }
+                let event = insert_daemon_event(
+                    tx, submission.at, "owner.submitted", "owner", None, None,
+                    submission.data.clone(),
+                )?;
+                if event.seq != record.before {
+                    return Err(control_error("retired owner submission has a different Event sequence"));
+                }
+            }
+            if event_high_water(tx)? != record.before {
+                return Err(control_error("retired Task control has a different Store Event boundary"));
+            }
+            // Retire the former allowance effects and preserve the witnessed sequence boundary.
+            if record.after > record.before {
+                super::record_retired_task_control_boundary_tx(
+                    tx, record.after, record.at, task, &record.id,
+                )?;
+            }
+            insert_task_admission_tx(
+                tx, &record.id, &record.principal, &record.method, &record.digest, task,
+                &json!({"retired":true,"task_id":task,"rev":summary.rev}), record.at,
+            )?;
+            db!(tx.execute(
+                "UPDATE task_admissions SET control_seq=?2,control_hash=?3,control_record=?4 WHERE id=?1",
+                params![record.id, record.seq, core::task_revision_digest(raw.as_bytes()), raw],
+            ));
+            Ok(())
+        })
     }
 
     pub fn record_task_control_notice(&mut self, message: &str, now: i64) -> Result<()> {
@@ -1681,8 +1805,6 @@ pub(super) fn commit_task_plan_tx(
                 tx,
                 &parent.task_id,
                 &member.task_id,
-                &request.id,
-                now,
                 &cancel_child,
             )?);
         }
@@ -1690,7 +1812,6 @@ pub(super) fn commit_task_plan_tx(
     validate_children(tx, request)?;
 
     let mut members = Vec::with_capacity(request.full_next_child_set.0.len());
-    let mut new_children = Vec::new();
     for child in &request.full_next_child_set.0 {
         match child {
             TaskPlanChild::Retained {
@@ -1714,39 +1835,12 @@ pub(super) fn commit_task_plan_tx(
                 events.push(insert_task_plan_child_tx(
                     tx, parent, &child_id, definition, now,
                 )?);
-                new_children.push(child_id.clone());
                 members.push(TaskPlanMember {
                     task_id: child_id,
                     rev: 1,
                     criteria: criteria.clone(),
                 });
             }
-        }
-    }
-    if !analyst_split {
-        events.extend(Store::allocate_task_plan_budget_tx(
-            tx,
-            &parent.task_id,
-            &new_children,
-            &request.id,
-            now,
-        )?);
-    }
-    for (child, member) in request.full_next_child_set.0.iter().zip(&members) {
-        let (allocation, is_new) = match child {
-            TaskPlanChild::New { allocation, .. } => (Some(allocation), true),
-            TaskPlanChild::Retained { allocation, .. } => (allocation.as_ref(), false),
-        };
-        if let Some(allocation) = allocation {
-            events.extend(allocate_task_plan_child_tx(
-                tx,
-                &parent.task_id,
-                &member.task_id,
-                allocation,
-                is_new,
-                &request.id,
-                now,
-            )?);
         }
     }
     let rows = db!(tx.execute(
@@ -1786,7 +1880,7 @@ fn initial_task_counters() -> Result<String> {
     encode_json(&json!({
         "false_done":0, "review_rejects":0, "launch_failures":0, "aux_restarts":0,
         "stop_blocks":0, "replacements":0, "no_progress_turns":0, "no_progress":0,
-        "restarts_10min":0, "cant":0, "auto_extends":0,
+        "restarts_10min":0, "cant":0,
     }))
 }
 
@@ -1799,7 +1893,7 @@ fn insert_task_plan_child_tx(
 ) -> Result<Event> {
     check_dependencies(tx, child_id, &definition.depends)?;
     let mut definition = definition.clone();
-    let (workflow_rev, workflow) = budget_workflow(tx)?;
+    let (workflow_rev, workflow) = accepted_task_workflow(tx)?;
     let review = *definition.review.get_or_insert(workflow.review.enabled);
     let kind = enum_text(definition.kind)?;
     let mode = enum_text(definition.mode)?;
@@ -1807,12 +1901,11 @@ fn insert_task_plan_child_tx(
         TaskMode::Direct => (TaskStatus::Ready, None),
         TaskMode::Aggregate => (TaskStatus::Held, Some("children")),
     };
-    let (_, _, parent_usd, _) = budget_balance(tx, &parent.task_id)?;
     db!(tx.execute(
         "INSERT INTO tasks(id,rev,status,request,scope,kind,mode,review,depends,held_reason,
            project_id,parent,budget_root_id,creation_workflow_rev,attempts_left,
            wall_left_ms,usd_left,counters,created_at,updated_at)
-         VALUES (?1,1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,0,0,?14,?15,?16,?16)",
+         VALUES (?1,1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?1,?12,0,0,NULL,?13,?14,?14)",
         params![
             child_id,
             enum_text(status)?,
@@ -1825,9 +1918,7 @@ fn insert_task_plan_child_tx(
             held_reason,
             definition.project_id,
             parent.task_id,
-            parent.budget_root_id,
             workflow_rev,
-            parent_usd.map(|_| 0.0),
             initial_task_counters()?,
             now
         ],
@@ -1845,113 +1936,12 @@ fn insert_task_plan_child_tx(
     )
 }
 
-struct TaskPlanBudget {
-    attempts: i64,
-    wall_ms: i64,
-    usd: f64,
-}
-
-fn allocate_task_plan_child_tx(
-    tx: &Transaction<'_>,
+fn settled_plan_child_subtree_on(
+    conn: &Connection,
     parent: &str,
     child: &str,
-    allocation: &TaskPlanAllocation,
-    is_new: bool,
-    plan_id: &str,
-    now: i64,
-) -> Result<Option<Event>> {
-    let mut allocation = TaskPlanBudget {
-        attempts: i64::from(allocation.attempts),
-        wall_ms: i64::try_from(allocation.wall_ms)
-            .map_err(|_| Error::invalid_field("allocation.wall_ms", "bounded wall budget"))?,
-        usd: allocation.usd.unwrap_or_default(),
-    };
-    // A manager plan may have credited a default portion. An analyst split
-    // starts at zero. New children request totals and retained children request additions.
-    if is_new {
-        let attempts: i64 = db!(tx.query_row(
-            "SELECT attempts_left FROM tasks WHERE id=?1",
-            [child],
-            |row| row.get(0),
-        ));
-        let (wall_ms, _, _, _) = budget_balance(tx, child)?;
-        allocation.attempts -= attempts;
-        allocation.wall_ms -= wall_ms;
-    }
-    transfer_task_plan_budget_tx(tx, parent, child, allocation, plan_id, now)
-}
-
-fn transfer_task_plan_budget_tx(
-    tx: &Transaction<'_>,
-    parent: &str,
-    child: &str,
-    transfer: TaskPlanBudget,
-    plan_id: &str,
-    now: i64,
-) -> Result<Option<Event>> {
-    if transfer.attempts == 0 && transfer.wall_ms == 0 && transfer.usd == 0.0 {
-        return Ok(None);
-    }
-    let insufficient = || Error::new(ErrorCode::Conflict, "The plan exceeds free Task budget");
-    let read_attempts = |id| -> Result<i64> {
-        Ok(db!(tx.query_row(
-            "SELECT attempts_left FROM tasks WHERE id=?1",
-            [id],
-            |row| row.get(0)
-        )))
-    };
-    let (parent_wall, parent_reserved, parent_usd, parent_unknown) = budget_balance(tx, parent)?;
-    let (child_wall, child_reserved, child_usd, child_unknown) = budget_balance(tx, child)?;
-    let parent_attempts = read_attempts(parent)?;
-    let child_attempts = read_attempts(child)?;
-    if (parent_unknown && (transfer.attempts > 0 || transfer.wall_ms > 0 || transfer.usd > 0.0))
-        || (child_unknown && (transfer.attempts < 0 || transfer.wall_ms < 0 || transfer.usd < 0.0))
-        || transfer.attempts > parent_attempts
-        || -transfer.attempts > child_attempts
-        || transfer.wall_ms > parent_wall.saturating_sub(parent_reserved).max(0)
-        || -transfer.wall_ms > child_wall.saturating_sub(child_reserved).max(0)
-    {
-        return Err(insufficient());
-    }
-    change_budget_tx(tx, parent, -transfer.attempts, -transfer.wall_ms)?;
-    change_budget_tx(tx, child, transfer.attempts, transfer.wall_ms)?;
-    if transfer.usd != 0.0 {
-        let parent_after = parent_usd.ok_or_else(insufficient)? - transfer.usd;
-        let child_after = child_usd.ok_or_else(insufficient)? + transfer.usd;
-        if !parent_after.is_finite()
-            || !child_after.is_finite()
-            || (transfer.usd > 0.0 && parent_after < 0.0)
-            || (transfer.usd < 0.0 && child_after < 0.0)
-        {
-            return Err(insufficient());
-        }
-        db!(tx.execute(
-            "UPDATE tasks SET usd_left=CASE id WHEN ?1 THEN ?3 ELSE ?4 END WHERE id IN (?1,?2)",
-            params![parent, child, parent_after, child_after],
-        ));
-    }
-    insert_daemon_event(
-        tx,
-        now,
-        "task.child_budget_transferred",
-        "task",
-        None,
-        None,
-        json!({"task_id":child,"parent_id":parent,"plan_id":plan_id,
-            "attempts":transfer.attempts,"wall_ms":transfer.wall_ms,"usd":transfer.usd}),
-    )
-    .map(Some)
-}
-
-fn remove_task_plan_child_tx(
-    tx: &Transaction<'_>,
-    parent: &str,
-    child: &str,
-    plan_id: &str,
-    now: i64,
-    cancel_child: &impl Fn(&Transaction<'_>, &str) -> Result<Vec<Event>>,
-) -> Result<Vec<Event>> {
-    let mut descendants = db!(tx.prepare_cached(
+) -> Result<Option<Vec<String>>> {
+    let mut descendants = db!(conn.prepare_cached(
         "WITH RECURSIVE subtree(id,parent,depth) AS (
             SELECT id,parent,0 FROM tasks WHERE id=?1 AND parent=?2
             UNION ALL
@@ -1959,11 +1949,9 @@ fn remove_task_plan_child_tx(
             JOIN tasks t ON t.id=p.id JOIN json_each(t.children) member
             JOIN tasks child ON child.parent=t.id AND child.id=json_extract(member.value,'$.task_id')
             WHERE p.depth<3
-        ) SELECT id,parent FROM subtree ORDER BY depth DESC,id"
+        ) SELECT id FROM subtree ORDER BY depth DESC,id"
     ));
-    let rows = db!(descendants.query_map(params![child, parent], |row| {
-        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-    }));
+    let rows = db!(descendants.query_map(params![child, parent], |row| row.get::<_, String>(0)));
     let descendants = rows
         .collect::<rusqlite::Result<Vec<_>>>()
         .map_err(sql_error!())?;
@@ -1973,43 +1961,47 @@ fn remove_task_plan_child_tx(
             "Plan child membership changed",
         ));
     }
-    let mut events = Vec::new();
-    for (id, parent) in descendants {
-        let busy: bool = db!(tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM task_attempts WHERE task_id=?1
-              AND NOT (status='stopped' OR (status='lost' AND native_work='confirmed_absent')))
+    for id in &descendants {
+        // Old cancelled Tasks may still have planned business dispatches.
+        // Their cancellation already revoked sender authority.
+        let busy: bool = db!(conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM task_attempts a WHERE a.task_id=?1
+              AND NOT (a.status='stopped' OR (a.status='lost' AND a.native_work='confirmed_absent')
+                OR (a.status='parked' AND EXISTS(SELECT 1 FROM tasks WHERE id=?1 AND status='done')
+                  AND EXISTS(SELECT 1 FROM task_attempt_custody c
+                    WHERE c.task_id=a.task_id AND c.gen=a.gen AND c.attempt_id=a.attempt_id
+                      AND c.stop_proof_json IS NOT NULL))))
               OR EXISTS(SELECT 1 FROM task_runtime_intents WHERE task_id=?1
-                AND (state IN ('planned','sending','unknown') OR budget_wall_ms IS NOT NULL OR budget_unknown_usd<>0))
+                AND state IN ('planned','sending','unknown')
+                AND NOT (state='planned' AND kind IN ('start','revision_changed')
+                    AND EXISTS(SELECT 1 FROM tasks WHERE id=?1 AND status='cancelled')))
               OR EXISTS(SELECT 1 FROM check_runs WHERE task_id=?1 AND status IN ('queued','running'))
               OR EXISTS(SELECT 1 FROM tasks WHERE id=?1 AND (plan_pending_id IS NOT NULL OR status='integrating'))",
-            [&id],
+            [id],
             |row| row.get(0),
         ));
         if busy {
-            return Err(Error::new(
-                ErrorCode::Conflict,
-                format!("Child Task {id} has unsettled work."),
-            ));
+            return Ok(None);
         }
-        events.extend(cancel_child(tx, &id)?);
-        let (wall_ms, _, usd, _) = budget_balance(tx, &id)?;
-        let attempts: i64 = db!(tx.query_row(
-            "SELECT attempts_left FROM tasks WHERE id=?1",
-            [&id],
-            |row| row.get(0),
+    }
+    Ok(Some(descendants))
+}
+
+fn remove_task_plan_child_tx(
+    tx: &Transaction<'_>,
+    parent: &str,
+    child: &str,
+    cancel_child: &impl Fn(&Transaction<'_>, &str) -> Result<Vec<Event>>,
+) -> Result<Vec<Event>> {
+    let Some(descendants) = settled_plan_child_subtree_on(tx, parent, child)? else {
+        return Err(Error::new(
+            ErrorCode::Conflict,
+            format!("Child Task {child} has unsettled work."),
         ));
-        events.extend(transfer_task_plan_budget_tx(
-            tx,
-            &parent,
-            &id,
-            TaskPlanBudget {
-                attempts: -attempts,
-                wall_ms: -wall_ms,
-                usd: -usd.unwrap_or_default().max(0.0),
-            },
-            plan_id,
-            now,
-        )?);
+    };
+    let mut events = Vec::new();
+    for id in descendants {
+        events.extend(cancel_child(tx, &id)?);
     }
     Ok(events)
 }
@@ -2031,6 +2023,7 @@ fn decode_control(raw: &str) -> Result<ControlRecord> {
         || record.after < record.before
         || record.payload.get("id").and_then(Value::as_str) != Some(&record.id)
         || canonical::digest(&record.payload)? != record.digest
+        || (record.method == "task.adopt") != record.adoption_claim.is_some()
         || record.submission.as_ref().is_some_and(|submission| {
             record.before == 0
                 || submission.data.get("method").and_then(Value::as_str)
@@ -2074,7 +2067,20 @@ pub(super) fn task_control_context(
     if principal != "owner" {
         return Ok(None);
     }
-    let context: Option<String> = if matches!(method, "task.create" | LAUNCH_TASK_CREATE_METHOD) {
+    let context: Option<String> = if method == "task.adopt" {
+        let project_id = payload["definition"]["project_id"]
+            .as_str()
+            .ok_or_else(|| control_error("Task adoption has no Project id"))?;
+        let project = super::projects::project_registration_tx(tx, project_id)?
+            .ok_or_else(|| Error::new(ErrorCode::NotFound, "Task Project is not registered"))?;
+        Some(encode_json(&(
+            accepted_task_workflow(tx)?,
+            project.id,
+            project.revision,
+            project.checkout,
+            project.repo_common_dir,
+        ))?)
+    } else if matches!(method, "task.create" | LAUNCH_TASK_CREATE_METHOD) {
         db!(tx
             .query_row(
                 "SELECT json_array(revision,definition) FROM accepted_definitions
@@ -2158,6 +2164,17 @@ pub(super) fn record_task_control_tx(
         })
         .transpose()?
         .filter(|entry| !secrets.contains_native_value(&entry.data));
+    let adoption_claim = (method == "task.adopt")
+        .then(|| Store::adoption_control_claim_on(tx, &id))
+        .transpose()?;
+    if let Some(claim) = &adoption_claim
+        && secrets.contains_native_value(&admission_response(claim)?)
+    {
+        return Err(Error::new(
+            ErrorCode::SecretInPayload,
+            "Task adoption claim contains a credential",
+        ));
+    }
     let record = ControlRecord {
         version: 1,
         seq: previous_seq
@@ -2179,6 +2196,7 @@ pub(super) fn record_task_control_tx(
                 .iter()
                 .any(|event| event.kind == "task.dependency_proposed"),
         submission,
+        adoption_claim,
     };
     let raw = encode_json(&record)?;
     if raw.len() > MAX_CONTROL_RECORD {
@@ -2205,6 +2223,82 @@ pub(super) fn record_task_control_tx(
         return Err(control_error("owner control has no admission receipt"));
     }
     Ok(())
+}
+
+/// `tasks.provider_wait_scope` marker for a Task held by a cyber-policy
+/// refusal. It names no Hold; route Holds use `route:`/`account-id:` scopes.
+pub(super) const CYBER_POLICY_WAIT: &str = "cyber_policy";
+/// Owner wait while the one allowed reroute has no eligible fallback route.
+pub(super) const CYBER_POLICY_ROUTE_WAIT: &str = "cyber_policy_route";
+/// Durable record of each executor cyber-policy refusal and its decision.
+pub const TASK_CYBER_POLICY_REFUSED: &str = "task.cyber_policy_refused";
+
+/// The retained executor refusal behind a Task's cyber-policy provider wait.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TaskCyberPolicyRefusal {
+    pub seq: i64,
+    pub ts: i64,
+    pub task_id: String,
+    pub attempt_id: String,
+    pub turn_id: String,
+    pub route_id: String,
+    pub message: Option<String>,
+    /// A refusal after the one allowed reroute at this revision ends final.
+    pub r#final: bool,
+}
+
+/// Latest refusal recorded for the Task's current revision, regardless of
+/// its current status. Replacement authority stays bound to this exact record.
+pub(super) fn latest_task_cyber_policy_refusal_on(
+    conn: &Connection,
+    task: &str,
+) -> Result<Option<TaskCyberPolicyRefusal>> {
+    Ok(db!(conn
+        .query_row(
+            "SELECT e.seq,json_extract(e.data,'$.attempt_id'),json_extract(e.data,'$.turn_id'),
+                json_extract(e.data,'$.route_id'),json_extract(e.data,'$.message'),
+                json_extract(e.data,'$.final'),e.ts
+             FROM tasks t JOIN events e INDEXED BY events_kind ON e.kind=?2
+               AND json_extract(e.data,'$.task_id')=t.id AND json_extract(e.data,'$.rev')=t.rev
+             WHERE t.id=?1 ORDER BY e.seq DESC LIMIT 1",
+            params![task, TASK_CYBER_POLICY_REFUSED],
+            |row| Ok(TaskCyberPolicyRefusal {
+                seq: row.get(0)?,
+                task_id: task.to_owned(),
+                attempt_id: row.get(1)?,
+                turn_id: row.get(2)?,
+                route_id: row.get(3)?,
+                message: row.get(4)?,
+                r#final: row.get(5)?,
+                ts: row.get(6)?,
+            }),
+        )
+        .optional()))
+}
+
+/// The refusal a Task is currently held on, if its provider wait is a cyber-policy refusal.
+pub(super) fn task_cyber_policy_wait_on(
+    conn: &Connection,
+    task: &str,
+) -> Result<Option<TaskCyberPolicyRefusal>> {
+    let waiting: bool = db!(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM tasks WHERE id=?1 AND status='held'
+           AND held_reason='provider' AND provider_wait_scope=?2)",
+        params![task, CYBER_POLICY_WAIT],
+        |row| row.get(0),
+    ));
+    if !waiting {
+        return Ok(None);
+    }
+    latest_task_cyber_policy_refusal_on(conn, task)
+}
+
+impl Store {
+    /// The cyber-policy refusal behind a Task's current provider wait.
+    pub fn task_cyber_policy_refusal(&self, task: &str) -> Result<Option<TaskCyberPolicyRefusal>> {
+        self.ensure_committed_reads()?;
+        task_cyber_policy_wait_on(&self.connection, task)
+    }
 }
 
 pub(super) fn sync_task_wait_tx(
@@ -2424,9 +2518,9 @@ fn task_owner_wait(reason: &str) -> eliot_core::api::OwnerWait {
         ),
         "integration_unexpected" => (
             "integration_unexpected",
-            "Publication preparation stopped.",
+            "Publication preparation could not verify the required evidence for the journaled step.",
             Some(
-                "Check the Task integration events and restore any missing admission or Git inputs.",
+                "Inspect the Task integration events and restore the recorded Git inputs or required CheckRun evidence before readmitting publication.",
             ),
         ),
         "integration_failed" => (
@@ -2479,20 +2573,42 @@ fn task_owner_wait(reason: &str) -> eliot_core::api::OwnerWait {
             "Park the executor, then assign an analyst when custody and route capacity permit.",
             None,
         ),
+        "gate:manager_claim" => (
+            reason,
+            "Wait for the Owner to assign a manager.",
+            Some("Call task.manager.start with the Task ID and current expected_rev."),
+        ),
         "gate:claim" => (
             reason,
             "Wait for the claim decision before assigning the executor.",
             Some("Review the proposed Task claim."),
         ),
+        "claim_gate_approval" => (
+            reason,
+            "The edited Task waits for approval of its exact revision before the retained Attempt can start.",
+            Some("Read the current Task Gate and approve or reject it."),
+        ),
         "claim_gate_approved" => (
             reason,
-            "Swarm will recheck the approved route, dependencies, writer scope, budget and capacity before claiming.",
+            "Swarm will recheck the approved route, dependencies, writer scope and capacity before claiming.",
             None,
         ),
         "claim_gate_rejected" => (
             reason,
             "Swarm will wait for a changed claim basis or a Task edit.",
             None,
+        ),
+        "retained_claim_gate_approved" => (
+            reason,
+            "The exact edited revision is approved; Swarm will dispatch the retained Attempt.",
+            None,
+        ),
+        "retained_claim_gate_rejected" => (
+            reason,
+            "The retained Attempt will not start; edit the Task to request a new Gate or wait for its original claim deadline.",
+            Some(
+                "Edit the Task to reopen approval, or let the original claim deadline expire safely.",
+            ),
         ),
         "replacement_gate_rejected" => (
             reason,
@@ -2503,6 +2619,18 @@ fn task_owner_wait(reason: &str) -> eliot_core::api::OwnerWait {
             reason,
             "Swarm will recheck the configured replacement route and prior writer custody.",
             None,
+        ),
+        "cyber_policy" => (
+            reason,
+            "OpenAI refused the executor turn under its cyber policy after the one reroute allowed for this Task revision. Swarm will not reroute it again.",
+            Some("Edit or cancel the Task."),
+        ),
+        "cyber_policy_route" => (
+            reason,
+            "Swarm will continue on the first route in the refused route's fallback list whose qualified profile has a model/list-verified cyber access program.",
+            Some(
+                "Add a qualified route with an approved cyber access program to the refused route's fallback list, or edit or cancel the Task.",
+            ),
         ),
         "review_custody" => (
             "review_custody",
@@ -2529,18 +2657,6 @@ fn task_owner_wait(reason: &str) -> eliot_core::api::OwnerWait {
             "Swarm will retry reviewer admission when a different qualified model has capacity.",
             None,
         ),
-        "review_budget_reserved" => (
-            "review_budget_reserved",
-            "Swarm will retry reviewer admission when the previous wall time reservation is released.",
-            None,
-        ),
-        "review_budget_receipt_missing" => (
-            "review_budget_receipt_missing",
-            "The executor is parked. Reviewer admission will retry after the wall reservation is settled.",
-            Some(
-                "Preserve the original Runtime journal and native session for elapsed-time readback.",
-            ),
-        ),
         "review_scan_pending" => (
             "review_scan_pending",
             "Swarm will admit a reviewer after the frozen Candidate has an exact clean secret scan.",
@@ -2560,11 +2676,6 @@ fn task_owner_wait(reason: &str) -> eliot_core::api::OwnerWait {
             reason,
             "Drain the assigned role and retain the verdict for a gate decision.",
             Some("Review the proposed verdict."),
-        ),
-        "budget" | "gate:budget_extend" => (
-            "budget",
-            "Recheck the Task budget.",
-            Some("Review the budget extension if automatic extensions are exhausted."),
         ),
         "blocked:unclear" => (
             reason,
@@ -2711,12 +2822,51 @@ pub(super) fn task_owner_wait_on(
         if let Some(plan_id) = split {
             let mut wait = task_owner_wait("analysis_split_draining");
             wait.next_step = format!(
-                "Swarm will verify Runtime drain and final accounting before applying approved child plan {plan_id}."
+                "Swarm will verify Runtime drain and the terminal receipts before applying approved child plan {plan_id}."
             );
             return Ok(wait);
         }
     }
     let mut wait = task_owner_wait(reason);
+    if let Some(route_wait) = core::TaskRouteWait::from_reason(reason) {
+        let route: String = db!(conn.query_row(
+            "SELECT json_extract(a.route_binding_json,'$.route_id')
+             FROM tasks t JOIN task_attempts a ON a.attempt_id=t.current_attempt_id WHERE t.id=?1",
+            [task],
+            |row| row.get(0),
+        ));
+        let (detail, action) = match route_wait {
+            core::TaskRouteWait::Missing => (
+                format!(
+                    "Retained route {route} is absent from the accepted routes. Swarm will recheck the route when the definition or qualification changes."
+                ),
+                format!(
+                    "Restore the compatible route {route} with swarm routes edit, then run swarm routes qualify {route}."
+                ),
+            ),
+            core::TaskRouteWait::Qualification => (
+                format!(
+                    "Retained route {route} needs a current qualification. Swarm will recheck the route when the qualification changes."
+                ),
+                format!("Run swarm routes qualify {route}."),
+            ),
+        };
+        wait.next_step = detail;
+        wait.owner_action = Some(action);
+        return Ok(wait);
+    }
+    if matches!(reason, "cyber_policy" | "cyber_policy_route")
+        && let Some(refusal) = latest_task_cyber_policy_refusal_on(conn, task)?
+    {
+        wait.next_step = format!(
+            "Evidence: Attempt {} on route {} received the structured cyber_policy refusal: {}\n\n{}",
+            refusal.attempt_id,
+            refusal.route_id,
+            refusal.message.as_deref().unwrap_or("no message"),
+            wait.next_step
+        );
+        return Ok(wait);
+    }
     if reason == "auth_required" {
         let has_resume = db!(conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM tasks WHERE id=?1 AND status='held' AND held_reason='auth_required')",
@@ -2761,9 +2911,15 @@ pub(super) fn task_owner_wait_on(
     }
     let result_evidence = match reason {
         "infra" => task_result_wait_on(conn, task, "task.result_unavailable", "task.check_infra")?,
-        "analysis" | "budget" => {
-            task_result_wait_on(conn, task, "task.checks_red", "task.false_done")?
-        }
+        "analysis" => task_result_wait_on(conn, task, "task.checks_red", "task.false_done")?,
+        "integration_unexpected" => db!(conn.query_row(
+            "SELECT t.rev,json_extract(e.data,'$.detail') FROM tasks t
+             JOIN integration_steps s ON s.task_id=t.id AND s.rev=t.rev AND s.gen=t.gen
+             JOIN events e ON e.kind='task.step_unexpected' AND json_extract(e.data,'$.step_id')=s.id
+             WHERE t.id=?1 AND s.state='failed' AND s.outcome='unexpected' AND s.updated_at=t.updated_at
+               AND json_type(e.data,'$.detail')='text' ORDER BY e.seq DESC LIMIT 1",
+            [task], |row| Ok((row.get(0)?,row.get(1)?)),
+        ).optional()),
         _ => None,
     };
     if let Some((rev, mut detail)) = result_evidence {
@@ -2788,7 +2944,6 @@ pub(super) fn task_owner_wait_on(
                     ELSE 'An infrastructure receipt requires attention.' END
                 WHEN 'provider' THEN COALESCE('Provider hold ' || t.provider_wait_scope || '.',
                     'The selected route could not start or continue.')
-                WHEN 'budget' THEN printf('Attempts left: %d. Wall time left: %d ms.',t.attempts_left,t.wall_left_ms)
                 WHEN 'dependency' THEN COALESCE('Waiting for ' || (
                     SELECT GROUP_CONCAT(dep.value, ', ') FROM json_each(t.depends) dep
                     WHERE NOT EXISTS(SELECT 1 FROM tasks d WHERE d.id=dep.value AND d.status='done')
@@ -2835,6 +2990,17 @@ pub(super) fn replay<T: serde::de::DeserializeOwned>(
     method: &str,
     digest: &[u8],
 ) -> Result<Option<T>> {
+    replay_with(conn, id, principal, method, digest, serde_json::from_value)
+}
+
+pub(super) fn replay_with<T>(
+    conn: &Connection,
+    id: &str,
+    principal: &str,
+    method: &str,
+    digest: &[u8],
+    decode_response: impl FnOnce(Value) -> std::result::Result<T, serde_json::Error>,
+) -> Result<Option<T>> {
     let binding: Option<(String, String, Vec<u8>, String)> = conn
         .query_row(
             "SELECT principal,method,digest,receipt FROM task_admissions WHERE id=?1",
@@ -2861,7 +3027,7 @@ pub(super) fn replay<T: serde::de::DeserializeOwned>(
     } else {
         value
     };
-    Ok(Some(serde_json::from_value(value).map_err(|_| {
+    Ok(Some(decode_response(value).map_err(|_| {
         Error::new(
             ErrorCode::SourceIntegrity,
             "Task admission receipt is invalid",
@@ -3153,7 +3319,6 @@ fn retire_dependency_gate_tx(
             task_id: summary.task_id,
             rev: gate.rev,
             status,
-            budget_root_id: summary.budget_root_id,
             held_reason: (status == TaskStatus::Held)
                 .then_some(summary.held_reason)
                 .flatten(),
@@ -3204,24 +3369,15 @@ pub(super) fn edit_task_definition_tx(
     } else {
         None
     };
-    let budget_gate = current_budget_gate(tx, &task.task_id)?.map(|(_, gate, _)| gate);
     let execution = apply_execution(&definition, unmet_dependency)?;
     let rev = execution.state.rev;
     let reset_plan = task.mode == TaskMode::Aggregate && task.status == TaskStatus::Held;
     db!(tx.execute(
         "UPDATE tasks SET rev=?2,request=?3,scope=?4,kind=?5,review=?6,depends=?7,
           gate_wait=NULL,result=NULL,queue_ticket=0,updated_at=?8,project_id=?9,
-          prev_status=CASE WHEN ?10 THEN NULL
-              WHEN held_reason='budget' AND NOT ?11
-                AND (prev_status IN ('checking','review','queued') OR held_reason_before='analysis')
-              THEN CASE WHEN EXISTS (
-                  SELECT 1 FROM task_attempts a WHERE a.attempt_id=tasks.current_attempt_id
-                    AND a.role='executor' AND a.status IN ('parked','stopping') AND a.budget_charge='spent'
-              ) THEN 'running' ELSE 'ready' END
-              ELSE prev_status END,
+          prev_status=CASE WHEN ?10 THEN NULL ELSE prev_status END,
           held_reason_before=CASE WHEN ?10 THEN NULL
-              WHEN ?11 AND held_reason IN ('budget','blocked:owner_stop') THEN 'children'
-              WHEN held_reason='budget' AND held_reason_before='analysis' THEN NULL
+              WHEN ?11 AND held_reason='blocked:owner_stop' THEN 'children'
               ELSE held_reason_before END,
           plan_ready=CASE WHEN ?11 THEN 0 ELSE plan_ready END
          WHERE id=?1",
@@ -3240,10 +3396,6 @@ pub(super) fn edit_task_definition_tx(
         ],
     ));
     insert_revision(tx, &task.task_id, rev, Some(task.rev), &definition)?;
-    if let Some(mut gate) = budget_gate {
-        gate.id = request.id.clone();
-        write_budget_gate_tx(tx, &task.task_id, &gate, now)?;
-    }
     super::coordination::sync_owner_wait_tx(
         tx,
         &format!("task-claim:{}", task.task_id),
@@ -3255,7 +3407,6 @@ pub(super) fn edit_task_definition_tx(
         task_id: task.task_id,
         rev,
         status: execution.state.status,
-        budget_root_id: task.budget_root_id,
         held_reason: execution.state.held_reason.clone(),
         plan_ready: task.plan_ready && !reset_plan,
         edit_disposition: None,
@@ -3330,246 +3481,14 @@ pub(super) fn append_task_pending_tx(
     Ok(())
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-struct BudgetAncestor {
-    id: String,
-    rev: i64,
-    policy_rev: Option<i64>,
-    hard: bool,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub(super) struct BudgetGate {
-    pub(super) id: String,
-    generation: i64,
-    workflow_rev: i64,
-    chain: Vec<BudgetAncestor>,
-    attempts: i64,
-    wall_hours: i64,
-    source: Option<String>,
-}
-
-impl BudgetGate {
-    pub(super) fn hard(&self) -> bool {
-        self.chain.iter().any(|entry| entry.hard)
-    }
-
-    pub(super) fn has_parent_funding(&self) -> bool {
-        self.source.is_some()
-    }
-
-    pub(super) fn root(&self) -> Result<&str> {
-        self.chain
-            .last()
-            .map(|ancestor| ancestor.id.as_str())
-            .ok_or_else(budget_integrity)
-    }
-
-    fn wall_ms(&self) -> Result<i64> {
-        self.wall_hours
-            .checked_mul(3_600_000)
-            .ok_or_else(budget_integrity)
-    }
-}
-
-fn budget_integrity() -> Error {
-    Error::new(
-        ErrorCode::SourceIntegrity,
-        "Task budget exceeds Store bounds or has an invalid ancestry",
-    )
-}
-
-pub(super) fn budget_workflow(conn: &Connection) -> Result<(i64, WorkflowDefinition)> {
-    let (rev, raw): (i64, String) = db!(conn.query_row(
-        "SELECT revision,definition FROM accepted_definitions WHERE kind='workflow' ORDER BY revision DESC LIMIT 1",
-        [], |row| Ok((row.get(0)?, row.get(1)?)),
-    ));
-    Ok((rev, decode(&raw)?))
-}
-
-pub(super) fn budget_balance(
-    conn: &Connection,
-    task_id: &str,
-) -> Result<(i64, i64, Option<f64>, bool)> {
-    Ok(db!(conn.query_row(
-        "SELECT t.wall_left_ms, COALESCE(SUM(i.budget_wall_ms),0), t.usd_left,
-                COALESCE(MAX(i.budget_unknown_usd=1),0)
-         FROM tasks t LEFT JOIN task_runtime_intents i ON i.task_id=t.id
-           AND (i.budget_wall_ms IS NOT NULL OR i.budget_unknown_usd=1)
-         WHERE t.id=?1 GROUP BY t.id",
-        [task_id],
-        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-    )))
-}
-
-pub(super) fn read_task_budget(conn: &Connection, task_id: &str) -> Result<TaskBudgetView> {
-    let task = task_summary(conn, task_id)?;
-    let (attempts_left, auto_extends): (i64, i64) = db!(conn.query_row(
-        "SELECT local.attempts_left, COALESCE(json_extract(root.counters,'$.auto_extends'),0)
-         FROM tasks local JOIN tasks root ON root.id=local.budget_root_id WHERE local.id=?1",
-        [task_id],
-        |row| Ok((row.get(0)?, row.get(1)?)),
-    ));
-    let (wall_left_ms, wall_reserved_ms, usd_left, _) = budget_balance(conn, task_id)?;
-    let unknown_charge: bool = db!(conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM task_runtime_intents WHERE task_id=?1
-         AND (budget_unknown_usd<>0 OR (budget_wall_ms IS NOT NULL AND budget_terminal_seq IS NOT NULL)))",
-        [task_id], |row| row.get(0),
-    ));
-    let gate = current_budget_gate(conn, task_id)?;
-    let (gate_id, extend_attempts, extend_wall_hours) = gate
-        .filter(|(old, proposed, _)| old == proposed)
-        .map_or((None, 0, 0), |(gate, _, _)| {
-            (Some(gate.id), gate.attempts, gate.wall_hours)
-        });
-    Ok(TaskBudgetView {
-        task_id: task_id.to_owned(),
-        rev: task.rev,
-        status: task.status,
-        attempts_left,
-        wall_left_ms,
-        wall_reserved_ms,
-        usd_left,
-        unknown_charge,
-        auto_extends,
-        gate_id,
-        extend_attempts,
-        extend_wall_hours,
-    })
-}
-
-pub(super) fn propose_budget_gate(
-    conn: &Connection,
-    task_id: &str,
-    id: String,
-) -> Result<(BudgetGate, WorkflowDefinition)> {
-    let (root, generation): (String, i64) = db!(conn.query_row(
-        "SELECT budget_root_id,gen FROM tasks WHERE id=?1",
-        [task_id],
-        |row| Ok((row.get(0)?, row.get(1)?)),
-    ));
-    let (workflow_rev, workflow) = budget_workflow(conn)?;
-    let mut gate = BudgetGate {
-        id,
-        generation,
-        workflow_rev,
-        chain: Vec::new(),
-        attempts: i64::try_from(workflow.budget.extend_attempts).map_err(|_| budget_integrity())?,
-        wall_hours: i64::try_from(workflow.budget.extend_wall_hours)
-            .map_err(|_| budget_integrity())?,
-        source: None,
-    };
-    let wall = gate.wall_ms()?;
-    let mut cursor = task_id.to_owned();
-    loop {
-        let (rev, policy_rev, hard, parent, task_root, attempts) = db!(conn.query_row(
-            "SELECT rev,policy_rev,hard,parent,budget_root_id,attempts_left FROM tasks WHERE id=?1",
-            [&cursor],
-            |row| Ok((
-                row.get::<_, i64>(0)?,
-                row.get::<_, Option<i64>>(1)?,
-                row.get::<_, bool>(2)?,
-                row.get::<_, Option<String>>(3)?,
-                row.get::<_, String>(4)?,
-                row.get::<_, i64>(5)?,
-            )),
-        ));
-        if task_root != root || gate.chain.iter().any(|entry| entry.id == cursor) {
-            return Err(budget_integrity());
-        }
-        if cursor != task_id && gate.source.is_none() && attempts >= gate.attempts {
-            let (left, reserved, _, _) = budget_balance(conn, &cursor)?;
-            if left.saturating_sub(reserved) >= wall {
-                gate.source = Some(cursor.clone());
-            }
-        }
-        gate.chain.push(BudgetAncestor {
-            id: cursor.clone(),
-            rev,
-            policy_rev,
-            hard,
-        });
-        if cursor == root {
-            break;
-        }
-        cursor = parent.ok_or_else(budget_integrity)?;
-    }
-    Ok((gate, workflow))
-}
-
-pub(super) fn current_budget_gate(
-    conn: &Connection,
-    task_id: &str,
-) -> Result<Option<(BudgetGate, BudgetGate, WorkflowDefinition)>> {
-    let raw: Option<String> = db!(conn
-        .query_row(
-            "SELECT gate_wait FROM tasks WHERE id=?1 AND held_reason='budget'",
-            [task_id],
-            |row| row.get(0),
+pub(super) fn accepted_task_workflow(conn: &Connection) -> Result<(i64, WorkflowDefinition)> {
+    let (rev, workflow) = super::definitions::workflow_head(conn)?;
+    workflow.map(|workflow| (rev, workflow)).ok_or_else(|| {
+        Error::new(
+            ErrorCode::BadState,
+            "no accepted workflow; Owner can use workflow.edit",
         )
-        .optional())
-    .flatten();
-    raw.map(|raw| {
-        let old: BudgetGate = decode(&raw)?;
-        let (proposed, workflow) = propose_budget_gate(conn, task_id, old.id.clone())?;
-        Ok((old, proposed, workflow))
     })
-    .transpose()
-}
-
-pub(super) fn write_budget_gate_tx(
-    tx: &Transaction<'_>,
-    task_id: &str,
-    gate: &BudgetGate,
-    now: i64,
-) -> Result<Event> {
-    db!(tx.execute(
-        "UPDATE tasks SET gate_wait=?2 WHERE id=?1",
-        params![task_id, encode_json(gate)?]
-    ));
-    insert_daemon_event(
-        tx,
-        now,
-        "task.budget_gate_opened",
-        "task",
-        None,
-        None,
-        json!({"task_id":task_id,"gate_id":gate.id,"kind":"budget_extend","attempts":gate.attempts,
-            "wall_hours":gate.wall_hours,"budget_root_id":gate.root()?,"source_task_id":gate.source,
-            "owner_action":"Read the current Gate with swarm task budget and approve with swarm task budget-approve if eligible."}),
-    )
-}
-
-pub(super) fn refresh_budget_gate_tx(
-    tx: &Transaction<'_>,
-    task_id: &str,
-    now: i64,
-) -> Result<Option<(BudgetGate, WorkflowDefinition, Vec<Event>)>> {
-    let Some((old, mut proposed, workflow)) = current_budget_gate(tx, task_id)? else {
-        return Ok(None);
-    };
-    let mut events = Vec::new();
-    if old != proposed {
-        proposed.id = ulid::Ulid::generate().to_string();
-        events.push(write_budget_gate_tx(tx, task_id, &proposed, now)?);
-    }
-    Ok(Some((proposed, workflow, events)))
-}
-
-pub(super) fn open_budget_gate_tx(
-    tx: &Transaction<'_>,
-    state: &eliot_core::TaskExecutionState,
-    now: i64,
-) -> Result<Event> {
-    let task_id = &state.task_id;
-    let (gate, _) = propose_budget_gate(tx, task_id, ulid::Ulid::generate().to_string())?;
-    write_previous_hold_tx(
-        tx,
-        task_id,
-        Some(state.status),
-        state.held_reason.as_deref(),
-    )?;
-    write_budget_gate_tx(tx, task_id, &gate, now)
 }
 
 pub(super) fn write_previous_hold_tx(
@@ -3585,103 +3504,6 @@ pub(super) fn write_previous_hold_tx(
     Ok(())
 }
 
-pub(super) fn task_budget_previous(
-    tx: &Transaction<'_>,
-    task_id: &str,
-) -> Result<(TaskStatus, Option<String>)> {
-    let (previous, previous_hold): (String, Option<String>) = db!(tx.query_row(
-        "SELECT prev_status,held_reason_before FROM tasks WHERE id=?1",
-        [task_id],
-        |row| Ok((row.get(0)?, row.get(1)?)),
-    ));
-    let previous = decode(&format!("\"{previous}\""))?;
-    Ok((previous, previous_hold))
-}
-
-pub(super) fn apply_budget_credit_tx(
-    tx: &Transaction<'_>,
-    task_id: &str,
-    gate: &BudgetGate,
-    operation: &str,
-    auto: bool,
-    now: i64,
-) -> Result<Event> {
-    let root = gate.root()?;
-    let wall = gate.wall_ms()?;
-    if let Some(source) = &gate.source {
-        change_budget_tx(tx, source, -gate.attempts, -wall)?;
-    } else {
-        change_budget_tx(tx, root, gate.attempts, wall)?;
-        if auto {
-            db!(tx.execute(
-                "UPDATE tasks SET counters=json_set(counters,'$.auto_extends',
-                COALESCE(json_extract(counters,'$.auto_extends'),0)+1) WHERE id=?1",
-                [root]
-            ));
-        }
-        if task_id != root {
-            change_budget_tx(tx, root, -gate.attempts, -wall)?;
-        }
-    }
-    if task_id != root || gate.source.is_some() {
-        change_budget_tx(tx, task_id, gate.attempts, wall)?;
-    }
-    db!(tx.execute(
-        "UPDATE tasks SET gate_wait=NULL,prev_status=NULL,held_reason_before=NULL WHERE id=?1",
-        [task_id]
-    ));
-    insert_daemon_event(
-        tx,
-        now,
-        "task.budget_gate_approved",
-        "task",
-        None,
-        None,
-        json!({"task_id":task_id,"gate_id":gate.id,"kind":"budget_extend","decided_by":if auto {"auto"} else {"owner"},
-            "operation_id":operation,"budget_root_id":root,"attempts":gate.attempts,"wall_ms":wall,"source_task_id":gate.source}),
-    )
-}
-
-fn change_budget_tx(
-    tx: &Transaction<'_>,
-    task_id: &str,
-    attempts_delta: i64,
-    wall_delta: i64,
-) -> Result<()> {
-    let (attempts, wall): (i64, i64) = db!(tx.query_row(
-        "SELECT attempts_left,wall_left_ms FROM tasks WHERE id=?1",
-        [task_id],
-        |row| Ok((row.get(0)?, row.get(1)?)),
-    ));
-    let attempts = attempts
-        .checked_add(attempts_delta)
-        .filter(|left| *left >= 0)
-        .ok_or_else(budget_integrity)?;
-    let wall = wall
-        .checked_add(wall_delta)
-        .filter(|left| *left >= 0)
-        .ok_or_else(budget_integrity)?;
-    db!(tx.execute(
-        "UPDATE tasks SET attempts_left=?2,wall_left_ms=?3 WHERE id=?1",
-        params![task_id, attempts, wall]
-    ));
-    Ok(())
-}
-
-pub(super) fn debit_task_turn_tx(
-    tx: &Transaction<'_>,
-    task_id: &str,
-    elapsed: Option<i64>,
-    cost: Option<f64>,
-) -> Result<()> {
-    db!(tx.execute(
-        "UPDATE tasks SET wall_left_ms=MAX(0,wall_left_ms-COALESCE(?2,0)),
-        usd_left=CASE WHEN ?3 IS NULL THEN usd_left ELSE usd_left-?3 END WHERE id=?1",
-        params![task_id, elapsed, cost]
-    ));
-    Ok(())
-}
-
 pub(super) fn apply_task_execution_state_tx(
     tx: &Transaction<'_>,
     state: &eliot_core::TaskExecutionState,
@@ -3691,21 +3513,25 @@ pub(super) fn apply_task_execution_state_tx(
     let current_attempt = state
         .current_attempt
         .as_ref()
+        .filter(|attempt| {
+            !(state.status == TaskStatus::Done
+                && attempt.role == eliot_core::AttemptRole::Reviewer
+                && attempt.status == eliot_core::AttemptStatus::Stopped)
+        })
         .map(|attempt| attempt.id.as_str());
     let changed = db!(tx.execute(
-        "UPDATE tasks SET status=?2,gen=?3,attempts_left=?4,
+        "UPDATE tasks SET status=?2,gen=?3,
              queue_ticket=CASE WHEN ?2 IN ('held','done','cancelled') THEN 0 ELSE queue_ticket END,
              counters=json_set(CASE WHEN gen<>?3 THEN json_set(counters,
                  '$.no_progress_turns',0,'$.no_progress',0,'$.review_rejects',0)
-                 ELSE counters END,'$.launch_failures',?5,'$.false_done',?10),held_reason=?6,
-             prev_status=CASE WHEN ?6='infra' AND status<>'held'
+                 ELSE counters END,'$.launch_failures',?4,'$.false_done',?9),held_reason=?5,
+             prev_status=CASE WHEN ?5='infra' AND status<>'held'
                         THEN CASE status WHEN 'claimed' THEN 'ready' ELSE status END ELSE prev_status END,
-             current_attempt_id=?7,updated_at=?8 WHERE id=?1 AND rev=?9",
+             current_attempt_id=?6,updated_at=?7 WHERE id=?1 AND rev=?8",
         params![
             state.task_id,
             enum_text(state.status)?,
             state.r#gen,
-            state.attempts_left,
             launch_failures,
             state.held_reason,
             current_attempt,
@@ -3757,6 +3583,11 @@ pub(super) fn apply_task_execution_state_tx(
         }
     }
     let wait = match state.status {
+        TaskStatus::Held if state.held_reason.as_deref() == Some("provider") => {
+            task_cyber_policy_wait_on(tx, &state.task_id)?
+                .filter(|refusal| refusal.r#final)
+                .map(|_| CYBER_POLICY_WAIT)
+        }
         TaskStatus::Held => state.held_reason.as_deref(),
         TaskStatus::Queued => Some("queued"),
         TaskStatus::Review => Some(match state.current_attempt.as_ref() {
@@ -3891,16 +3722,8 @@ pub(super) fn task_aggregate_review_on(
                 "Aggregate plan author route binding is invalid",
             )
         })?;
-    let author_family: Option<String> = db!(conn
-        .query_row(
-            "SELECT json_extract(r.value,'$.family')
-             FROM accepted_definitions d,json_each(d.definition,'$.route') r
-             WHERE d.kind='routes' AND d.revision=?1 AND json_extract(r.value,'$.id')=?2",
-            params![author_route.routes_rev, author_route.route_id],
-            |row| row.get(0),
-        )
-        .optional())
-    .flatten();
+    let author_family =
+        super::definitions::route_at_binding(conn, &author_route)?.map(|route| route.family);
     let candidate = TaskAggregateReview {
         task_id: task_id.to_owned(),
         rev,
@@ -4026,6 +3849,56 @@ fn task_result_scope(result: &TaskResult) -> (&str, i64, i64) {
         }
         TaskResult::Report { scope, .. } => (scope.task(), scope.rev(), scope.r#gen()),
     }
+}
+
+/// Keep the exact admission evidence even when a later plan replaces the
+/// Task's current result. A reviewer retry shares this immutable receipt.
+pub(super) fn retain_task_aggregate_report_tx(
+    tx: &Transaction<'_>,
+    result: &TaskResult,
+    now: i64,
+) -> Result<String> {
+    const METHOD: &str = "task.aggregate.report";
+    let TaskResult::Report {
+        scope: TaskReportScope::Aggregate { task, rev, r#gen },
+        payload_digest,
+        ..
+    } = result
+    else {
+        return Err(Error::new(
+            ErrorCode::SourceIntegrity,
+            "Aggregate report snapshot has the wrong result scope",
+        ));
+    };
+    let id = format!("{task}/aggregate-report/{rev}/{gen}/{payload_digest}");
+    let digest = canonical::digest_serializable(result)?;
+    let retained = db!(tx
+        .query_row(
+            "SELECT digest FROM task_admissions WHERE id=?1 AND task_id=?2 AND method=?3",
+            params![id, task, METHOD],
+            |row| row.get::<_, Vec<u8>>(0),
+        )
+        .optional());
+    match retained {
+        Some(retained) if retained == digest => {}
+        Some(_) => {
+            return Err(Error::new(
+                ErrorCode::SourceIntegrity,
+                "Aggregate report snapshot changed",
+            ));
+        }
+        None => insert_task_admission_tx(
+            tx,
+            &id,
+            "task-scheduler",
+            METHOD,
+            &digest,
+            task,
+            result,
+            now,
+        )?,
+    }
+    Ok(id)
 }
 
 /// Persist only the immutable report result. The caller owns the state
@@ -4434,50 +4307,13 @@ pub(super) fn settle_deferred_integration_controls_tx(
         let parent = task_summary(tx, task)?;
         let child_id = ulid::Ulid::generate().to_string();
         insert_task_plan_child_tx(tx, &parent, &child_id, &request.definition, now)?;
-        let (wall, reserved, usd, charge_unknown) = budget_balance(tx, task)?;
-        if charge_unknown {
-            let reason = if stop { "blocked:owner_stop" } else { "budget" };
-            db!(tx.execute(
-                "UPDATE tasks SET prev_status=status,
-                   held_reason_before=CASE WHEN ?3 THEN 'budget' ELSE held_reason END,
-                   status='held',held_reason=?2 WHERE id=?1",
-                params![child_id, reason, stop],
-            ));
-            let mut wait = task_owner_wait(reason);
-            if !stop {
-                wait.next_step =
-                    "The follow-up remains held for an Owner budget decision.".to_owned();
-            }
-            wait.owner_action = Some(format!(
-                "Inspect the unresolved charge on published Task {task}. The follow-up inherited no budget. Cancel it or admit the work with an explicitly approved budget."
-            ));
-            super::coordination::sync_owner_wait_tx(
-                tx,
-                &format!("task:{child_id}"),
-                Some(&wait),
-                now,
-            )?;
-        } else {
-            let attempts: i64 = db!(tx.query_row(
-                "SELECT attempts_left FROM tasks WHERE id=?1",
-                [task],
-                |row| row.get(0),
-            ));
-            transfer_task_plan_budget_tx(
-                tx,
-                task,
-                &child_id,
-                TaskPlanBudget {
-                    attempts,
-                    wall_ms: wall.saturating_sub(reserved).max(0),
-                    usd: usd.unwrap_or_default(),
-                },
-                &edit_id,
-                now,
-            )?;
-            if stop {
-                apply_deferred_owner_stop_tx(tx, &child_id, "ready", now)?;
-            }
+        if stop {
+            let stage = if request.definition.mode == TaskMode::Aggregate {
+                "held"
+            } else {
+                "ready"
+            };
+            apply_deferred_owner_stop_tx(tx, &child_id, stage, now)?;
         }
         receipt.rev = parent.rev;
         receipt.status = TaskStatus::Done;
@@ -4587,6 +4423,7 @@ fn apply_deferred_owner_stop_tx(
 ) -> Result<()> {
     db!(tx.execute(
         "UPDATE tasks SET status='held',held_reason='blocked:owner_stop',prev_status=?2,
+                 held_reason_before=CASE WHEN ?2='held' THEN held_reason ELSE NULL END,
                  queue_ticket=0,pending='[]',updated_at=?3 WHERE id=?1",
         params![task, previous, now],
     ));
@@ -4741,7 +4578,6 @@ pub(super) fn record_report_gate_tx(
     tx: &Transaction<'_>,
     scope: &eliot_core::CommandScope,
     digest: &str,
-    workflow_rev: i64,
 ) -> Result<()> {
     let gate = json!({
         "id": ulid::Ulid::generate().to_string(),
@@ -4750,10 +4586,10 @@ pub(super) fn record_report_gate_tx(
         "rev": scope.rev,
         "gen": scope.r#gen,
         "subject": {"kind":"report","task_id":scope.task,"rev":scope.rev,"gen":scope.r#gen,"payload_digest":digest},
-        "workflow_rev": workflow_rev,
     });
     db!(tx.execute(
-        "UPDATE tasks SET gate_wait=json_set(?4,'$.policy_rev',policy_rev),prev_status='running'
+        "UPDATE tasks SET gate_wait=json_set(?4,'$.policy_rev',policy_rev,
+            '$.workflow_rev',COALESCE(workflow_rev,creation_workflow_rev)),prev_status='running'
          WHERE id=?1 AND rev=?2 AND gen=?3",
         params![scope.task, scope.rev, scope.r#gen, encode_json(&gate)?],
     ));
@@ -4842,7 +4678,10 @@ pub(super) fn review_task_gate_on(conn: &Connection, task: &str) -> Result<Optio
     let raw: Option<String> = db!(conn
         .query_row(
             "SELECT gate_wait FROM tasks WHERE id=?1 AND status='held'
-           AND held_reason='gate:accept_review' AND json_extract(gate_wait,'$.kind')='accept_review'
+           AND (held_reason='gate:accept_review' OR (held_reason='gate'
+                AND json_extract(gate_wait,'$.subject.kind')='report'
+                AND json_extract(gate_wait,'$.author_attempt_id') IS NULL))
+           AND json_extract(gate_wait,'$.kind')='accept_review'
            AND json_extract(gate_wait,'$.rev')=rev AND json_extract(gate_wait,'$.gen')=gen
            AND json_extract(gate_wait,'$.workflow_rev')=COALESCE(workflow_rev,creation_workflow_rev)
            AND COALESCE(json_extract(gate_wait,'$.policy_rev'),0)=COALESCE(policy_rev,0)",
@@ -4946,12 +4785,11 @@ fn read_summary(row: &rusqlite::Row<'_>) -> rusqlite::Result<TaskSummary> {
         kind: read_enum(row, 5)?,
         mode: read_enum(row, 6)?,
         review: row.get(7)?,
-        budget_root_id: row.get(8)?,
-        creation_workflow_rev: row.get(9)?,
-        plan_ready: row.get(10)?,
-        exported_rev: row.get(11)?,
-        export_blocked_reason: row.get(12)?,
-        project_id: row.get(13)?,
+        creation_workflow_rev: row.get(8)?,
+        plan_ready: row.get(9)?,
+        exported_rev: row.get(10)?,
+        export_blocked_reason: row.get(11)?,
+        project_id: row.get(12)?,
         title: None,
     })
 }

@@ -23,10 +23,7 @@ use eliot_store::{HistoricalTurn, HistoricalTurnCursor, TurnInactiveProof};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
-/// Stand login refusal that stays unsupported for the whole agent
-/// generation: a copied store has no adopted proxy, so every retained
-/// history read for the generation fails the same stand verification
-/// (Codex `direct_login_refusal`).
+/// Historical refusal preserved for retained observations from older stands.
 const STAND_LOGIN_UNSUPPORTED: &str = "stand_codex_login_unsupported";
 
 /// Authorize, secret-scan, parse, and validate one resolution request: the
@@ -291,13 +288,27 @@ impl Router {
                 SettleStoppedRequest::validate,
             )
         })?;
-        let change = {
+        let (change, restart_ids) = {
             let mut store = self.inner.store.lock().await;
             super::owner_inbox::check_binding(&store)?;
             let change = store.settle_stopped(&request, now_ms())?;
             self.publish_locked(&change.events);
-            change
+            let mut restart_ids = std::collections::BTreeSet::new();
+            if !change.events.is_empty() {
+                for stop in &change.value.stops {
+                    if let Some(command) = store.get_command(&stop.command_id)?
+                        && let Some(restart_id) =
+                            command.args[eliot_core::UPDATE_STOP_PREPARATION_ARG].as_str()
+                    {
+                        restart_ids.insert(restart_id.to_owned());
+                    }
+                }
+            }
+            (change, restart_ids)
         };
+        for restart_id in restart_ids {
+            self.spawn_update_stop_recovery(Some(restart_id));
+        }
         if change.value.applied {
             self.signal_progress();
         }

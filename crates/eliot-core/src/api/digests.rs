@@ -10,9 +10,7 @@
 //! incident.
 
 use crate::ErrorCode;
-use crate::{
-    Error, Result, fence_untrusted_prefix, parse_agent_id, presentation::fenced_untrusted_len,
-};
+use crate::{Error, Result, fence_untrusted_prefix, fenced_untrusted_len, parse_agent_id};
 use serde::{Deserialize, Serialize};
 
 use super::coordination::MAX_MAIL_TEXT_BYTES;

@@ -7,9 +7,9 @@ use super::task_attempts::{
     persist_task_result_transition_tx, task_check_continuation_on, task_integration_rework_on,
 };
 use super::tasks::{
-    PENDING_TASK_DONE, bind_task_secret_scan_tx, budget_workflow, open_budget_gate_tx,
-    record_report_gate_tx, record_task_queue_ticket_tx, replace_task_check_result_tx,
-    settle_task_submission_tx, task_result_on, task_summary,
+    PENDING_TASK_DONE, bind_task_secret_scan_tx, record_report_gate_tx,
+    record_task_queue_ticket_tx, replace_task_check_result_tx, settle_task_submission_tx,
+    task_result_on, task_summary,
 };
 use super::*;
 use eliot_core::api::{
@@ -23,6 +23,7 @@ use eliot_core::{
 use std::num::NonZeroU64;
 
 const CURRENT_DONE: &str = "AND t.status='running' AND a.status='running'";
+pub(super) const MISSING_REPORT_DETAIL: &str = "Swarm found no report content in this submission. Submit the complete report that addresses the Task criteria in task.done text. Include the findings themselves so Swarm can retain them as the report artifact.";
 
 const READY_CHECK: &str = "
     FROM tasks t JOIN task_attempts a ON a.attempt_id=t.current_attempt_id
@@ -86,6 +87,7 @@ pub enum TaskDoneObservation {
         verification_rejection: Option<String>,
     },
     MissingChange(String),
+    MissingReport,
     Report,
     Unavailable(String),
 }
@@ -148,6 +150,15 @@ pub enum TaskCheckOutcome {
     },
     Rejected(String),
     Error(String),
+}
+
+pub(super) const CHECK_INTERRUPTED: &str =
+    "The check process family stopped without a complete result receipt.";
+
+impl TaskCheckOutcome {
+    pub fn interrupted_without_receipt() -> Self {
+        Self::Error(CHECK_INTERRUPTED.to_owned())
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -235,7 +246,7 @@ impl Store {
                 || !state.current_attempt.as_ref().is_some_and(|attempt| {
                     attempt.role == eliot_core::AttemptRole::Executor
                         && attempt.status == AttemptStatus::Stopped
-                        && attempt.budget_charge == eliot_core::BudgetCharge::Spent
+                        && attempt.native_work == core::NativeWorkEvidence::Observed
                 })
             {
                 if let Some(existing) = task_result_on(tx, &scope.task)?
@@ -552,16 +563,18 @@ impl Store {
                 TaskDoneObservation::MissingChange(detail) if task.kind == TaskKind::Change => {
                     (TaskResultTransition::MissingChange, "task.false_done", Some(detail))
                 }
+                TaskDoneObservation::MissingReport if task.kind == TaskKind::Report => {
+                    (TaskResultTransition::MissingReport, "task.false_done", Some(MISSING_REPORT_DETAIL.to_owned()))
+                }
                 TaskDoneObservation::Report if task.kind == TaskKind::Report => {
                     let artifact = submission.request.text.as_ref().filter(|text| !text.trim().is_empty())
                         .ok_or_else(|| Error::new(ErrorCode::SourceIntegrity, "Task report has no stored artifact"))?;
                     let payload_digest = core::task_revision_digest(artifact.as_bytes());
-                    let (workflow_rev, workflow) = budget_workflow(tx)?;
-                    let disposition = if !task.review && workflow.gate.accept_review == "owner" {
-                        record_report_gate_tx(tx, scope, &payload_digest, workflow_rev)?;
-                        TaskResultTransition::ReportOwnerGate
+                    let disposition = if task.review {
+                        TaskResultTransition::Report
                     } else {
-                        TaskResultTransition::Report { review: task.review }
+                        record_report_gate_tx(tx, scope, &payload_digest)?;
+                        TaskResultTransition::ReportOwnerGate
                     };
                     result = Some(TaskResult::Report { scope: TaskReportScope::Attempt(scope.clone()), artifact: artifact.clone(), payload_digest });
                     (disposition, "task.result_report", None)
@@ -585,11 +598,6 @@ impl Store {
                 events.extend(enter_task_analysis_tx(tx, scope, &event, now)?);
             }
             events.push(event);
-            if transition.state.status == TaskStatus::Done {
-                events.push(insert_daemon_event(tx, now, "task.done", "task", None, None, json!({
-                    "scope":scope,"submission_seq":submission.seq,"kind":"report",
-                }))?);
-            }
             events.sort_unstable_by_key(|event| event.seq);
             Ok(events)
         })
@@ -879,6 +887,16 @@ impl Store {
                 if changed != 1 {
                     return Ok(Vec::new());
                 }
+                if status == "error"
+                    && reason.as_deref() == Some(CHECK_INTERRUPTED)
+                    && state.status == TaskStatus::Checking
+                    && let Some(retry_id) = rearm_interrupted_initial_check_tx(tx, task, &work.result, run)?
+                {
+                    let event = insert_daemon_event(tx, now, "task.check_rearmed", "task", None, None, json!({
+                        "scope":scope, "interrupted_check_run_id":run.id, "check_run_id":retry_id,
+                    }))?;
+                    return Ok(vec![event]);
+                }
                 if status == "passed" && !run.last {
                     return Ok(Vec::new());
                 }
@@ -913,15 +931,8 @@ impl Store {
             if transition.state.status == TaskStatus::Queued {
                 record_task_queue_ticket_tx(tx, task, event.seq)?;
             }
-            if event_kind == "task.checks_red" {
-                if transition.state.false_done >= 2 {
-                    events.extend(enter_task_analysis_tx(tx,scope,&event,now)?);
-                } else if transition.state.held_reason.as_deref() == Some("budget") {
-                    let mut underlying = transition.state.clone();
-                    underlying.status = TaskStatus::Ready;
-                    underlying.held_reason = None;
-                    events.push(open_budget_gate_tx(tx, &underlying, now)?);
-                }
+            if event_kind == "task.checks_red" && transition.state.false_done >= 2 {
+                events.extend(enter_task_analysis_tx(tx, scope, &event, now)?);
             }
             events.push(event);
             events.sort_unstable_by_key(|event| event.seq);
@@ -973,7 +984,7 @@ impl Store {
         self.ensure_task_control_durable()?;
         self.task_write(|tx| {
             let state = load_task_execution_state_on(tx, &scope.task)?;
-            if !scope_is_current(&state, scope) || !scan_scope_is_ready(&state) {
+            if !scan_scope_is_ready_on(tx, &state, scope, key)? {
                 return Ok(None);
             }
             if clean_secret_scan_receipt_on(tx, key)?.is_some() {
@@ -1016,7 +1027,7 @@ impl Store {
     ) -> Result<bool> {
         self.task_write(|tx| {
             let state = load_task_execution_state_on(tx, &scope.task)?;
-            if !scope_is_current(&state, scope) || !scan_scope_is_ready(&state) {
+            if !scan_scope_is_ready_on(tx, &state, scope, key)? {
                 return Ok(false);
             }
             let (status, exit, reason) = match outcome {
@@ -1101,6 +1112,56 @@ impl Store {
     }
 }
 
+fn scan_scope_is_ready_on(
+    conn: &Connection,
+    state: &core::TaskExecutionState,
+    scope: &CommandScope,
+    key: &SecretScanKey,
+) -> Result<bool> {
+    if !scope_is_current(state, scope) {
+        return Ok(false);
+    }
+    if scan_scope_is_ready(state) {
+        return Ok(true);
+    }
+    if state.status != TaskStatus::Held
+        || state.held_reason.as_deref() != Some("gate:merge")
+        || !state.current_attempt.as_ref().is_some_and(|attempt| {
+            matches!(
+                attempt.status,
+                AttemptStatus::Parked | AttemptStatus::Stopped
+            )
+        })
+    {
+        return Ok(false);
+    }
+    // The current Attempt was fenced above and can be the parked Reviewer.
+    // The held Gate binds the scan to the frozen Candidate and outgoing Step.
+    Ok(db!(conn.query_row(
+        "SELECT EXISTS(
+            SELECT 1 FROM integration_steps s JOIN tasks t ON t.id=s.task_id
+             WHERE s.id=?1 AND s.task_id=?2 AND s.rev=?3 AND s.gen=?4
+               AND s.kind='push_main' AND s.state='planned'
+               AND json_extract(t.gate_wait,'$.subject.kind')='merge'
+               AND json_extract(t.gate_wait,'$.subject.step_id')=s.id
+               AND json_extract(t.gate_wait,'$.subject.candidate')=json_extract(s.input,'$.commit')
+               AND json_extract(t.gate_wait,'$.subject.outgoing')=s.new_oid
+               AND json_extract(s.input,'$.base')=?5 AND json_extract(s.input,'$.tree')=?6
+               AND s.new_oid=?7
+        )",
+        params![
+            scope.op_id,
+            scope.task,
+            scope.rev,
+            scope.r#gen,
+            key.base,
+            key.tree,
+            key.tip
+        ],
+        |row| row.get(0),
+    )))
+}
+
 fn scan_scope_is_ready(state: &core::TaskExecutionState) -> bool {
     (matches!(
         state.status,
@@ -1116,7 +1177,7 @@ fn scan_scope_is_ready(state: &core::TaskExecutionState) -> bool {
             && state.current_attempt.as_ref().is_some_and(|attempt| {
                 attempt.role == eliot_core::AttemptRole::Executor
                     && attempt.status == AttemptStatus::Stopped
-                    && attempt.budget_charge == eliot_core::BudgetCharge::Spent
+                    && attempt.native_work == core::NativeWorkEvidence::Observed
             })
 }
 
@@ -1379,6 +1440,7 @@ fn result_check_id_matches(id: &str, scope: &CommandScope, check: &str) -> bool 
     suffix == check
         || suffix
             .strip_prefix("infra-")
+            .or_else(|| suffix.strip_prefix("restart-"))
             .and_then(|rest| rest.split_once('-'))
             .is_some_and(|(operation, name)| name == check && validate_ulid(operation).is_ok())
 }
@@ -1499,6 +1561,183 @@ pub(super) fn enqueue_integration_checks(
             insert_check_run(tx, scope, subject, &check_id, &command, "integration")
         })
         .collect()
+}
+
+fn rearm_interrupted_initial_check_tx(
+    tx: &Transaction<'_>,
+    task: &str,
+    result: &TaskResult,
+    run: &TaskCheckRun,
+) -> Result<Option<String>> {
+    let mut replacement = result.clone();
+    let (scope, ids) = match &mut replacement {
+        TaskResult::Change {
+            scope,
+            check_run_ids: Some(ids),
+            ..
+        }
+        | TaskResult::NoChange {
+            scope,
+            check_run_ids: Some(ids),
+            ..
+        } => (scope, ids),
+        _ => return Ok(None),
+    };
+    // Only the original run can be re-armed automatically. A replacement has
+    // its own ID even when the environment binding changes the subject key.
+    if run.id != format!("{}-{}", scope.op_id, run.check_id) {
+        return Ok(None);
+    }
+    let Some(index) = ids.iter().position(|id| id == &run.id) else {
+        return Ok(None);
+    };
+    let Some(receipt) = run.local_receipt.as_deref() else {
+        return Ok(None);
+    };
+    if receipt.cleanup_pending
+        || !matches!(receipt.completed, Some(TaskCheckOutcome::Error(ref reason)) if reason == CHECK_INTERRUPTED)
+    {
+        return Ok(None);
+    }
+    validate_ulid(&receipt.job_id)?;
+    let detector: String = db!(tx.query_row(
+        "SELECT detector_fingerprint FROM check_runs WHERE id=?1",
+        [&run.id],
+        |row| row.get(0),
+    ));
+    let retry_scope = CommandScope {
+        op_id: format!("{}-restart-{}", scope.op_id, receipt.job_id),
+        ..scope.clone()
+    };
+    let retry_id = insert_check_run(
+        tx,
+        &retry_scope,
+        &check_result_subject(result),
+        &run.check_id,
+        &run.command,
+        &detector,
+    )?;
+    db!(tx.execute("UPDATE check_runs SET attempt_n=2 WHERE id=?1", [&retry_id],));
+    ids[index] = retry_id.clone();
+    replace_task_check_result_tx(tx, task, &replacement)?;
+    Ok(Some(retry_id))
+}
+
+fn check_result_subject(result: &TaskResult) -> serde_json::Value {
+    match result {
+        TaskResult::Change {
+            scope,
+            workflow_rev,
+            base,
+            tree,
+            commit,
+            ..
+        } => json!({
+            "task":scope.task,"rev":scope.rev,"gen":scope.r#gen,"attempt_id":scope.attempt_id,
+            "kind":"change","base":base,"tree":tree,"commit":commit,"payload_digest":null,"workflow_rev":workflow_rev,
+        }),
+        TaskResult::NoChange {
+            scope,
+            workflow_rev,
+            base_oid,
+            tree,
+            payload_digest,
+            ..
+        } => json!({
+            "task":scope.task,"rev":scope.rev,"gen":scope.r#gen,"attempt_id":scope.attempt_id,
+            "kind":"no_change","base":base_oid,"tree":tree,"commit":base_oid,
+            "payload_digest":payload_digest,"workflow_rev":workflow_rev,
+        }),
+        TaskResult::Report { .. } => Value::Null,
+    }
+}
+
+pub(super) fn retry_interrupted_integration_check_tx(
+    tx: &Transaction<'_>,
+    scope: &CommandScope,
+    subject: &Value,
+    id: &str,
+) -> Result<Option<String>> {
+    let original = db!(tx
+        .query_row(
+            "SELECT check_id,command,local_receipt FROM check_runs
+         WHERE id=?1 AND task_id=?2 AND rev=?3 AND gen=?4 AND attempt_id=?5
+           AND detector_fingerprint='integration' AND status='error' AND reason=?6",
+            params![
+                id,
+                scope.task,
+                scope.rev,
+                scope.r#gen,
+                scope.attempt_id,
+                CHECK_INTERRUPTED
+            ],
+            |row| Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, Option<String>>(2)?
+            )),
+        )
+        .optional());
+    let Some((check, command, Some(raw))) = original else {
+        return Ok(None);
+    };
+    let receipt: TaskCheckReceipt = decode(&raw)?;
+    if receipt.cleanup_pending
+        || !matches!(receipt.completed, Some(TaskCheckOutcome::Error(ref reason)) if reason == CHECK_INTERRUPTED)
+    {
+        return Ok(None);
+    }
+    validate_ulid(&receipt.job_id)?;
+    let retry = CommandScope {
+        op_id: format!("{}-restart-{}", scope.op_id, receipt.job_id),
+        ..scope.clone()
+    };
+    insert_check_run(
+        tx,
+        &retry,
+        subject,
+        &check,
+        &decode(&command)?,
+        "integration",
+    )
+    .map(Some)
+}
+
+pub(super) fn restore_unsent_rebuild_checks_tx(
+    tx: &Transaction<'_>,
+    scope: &CommandScope,
+    ids: &[String],
+    interrupted: &str,
+) -> Result<()> {
+    let keys = encode_json(&ids)?;
+    let pending = db!(tx.execute(
+        "UPDATE check_runs SET status='queued',finished_at=NULL
+         WHERE id IN (SELECT value FROM json_each(?1)) AND id<>?2
+           AND task_id=?3 AND rev=?4 AND gen=?5 AND attempt_id=?6
+           AND status='superseded' AND started_at IS NULL AND local_receipt IS NULL",
+        params![
+            keys,
+            interrupted,
+            scope.task,
+            scope.rev,
+            scope.r#gen,
+            scope.attempt_id
+        ],
+    ));
+    let passed = db!(tx.query_row(
+        "SELECT COUNT(*) FROM check_runs WHERE status='passed'
+           AND id IN (SELECT value FROM json_each(?1))
+           AND task_id=?2 AND rev=?3 AND gen=?4 AND attempt_id=?5",
+        params![keys, scope.task, scope.rev, scope.r#gen, scope.attempt_id],
+        |row| row.get::<_, i64>(0),
+    ));
+    if pending as i64 + passed + 1 != ids.len() as i64 {
+        return Err(Error::new(
+            ErrorCode::StaleSubject,
+            "Rebuild has other unsettled check runs",
+        ));
+    }
+    Ok(())
 }
 
 pub(super) fn integration_check_work_on(
@@ -1699,7 +1938,7 @@ fn read_required_run(
     integration: bool,
 ) -> Result<TaskCheckStep> {
     let mut statement = db!(conn.prepare_cached(
-        "SELECT check_id,subject_key,command,status,output_digest,local_receipt FROM check_runs
+        "SELECT check_id,subject_key,command,status,output_digest,local_receipt,reason FROM check_runs
          WHERE id=?1 AND task_id=?2 AND rev=?3 AND gen=?4 AND attempt_id=?5"
     ));
     let mut next = None;
@@ -1714,11 +1953,13 @@ fn read_required_run(
                     row.get::<_, String>(2)?,
                     row.get::<_, String>(3)?,
                     row.get::<_, Option<String>>(4)?,
-                    row.get::<_, Option<String>>(5)?
+                    row.get::<_, Option<String>>(5)?,
+                    row.get::<_, Option<String>>(6)?
                 )),
             )
             .optional());
-        let Some((check_id, subject_key, command, status, output_digest, local_receipt)) = row
+        let Some((check_id, subject_key, command, status, output_digest, local_receipt, reason)) =
+            row
         else {
             return Ok(TaskCheckStep::Missing(format!(
                 "Required CheckRun {id} is missing."
@@ -1755,6 +1996,14 @@ fn read_required_run(
                 return Ok(TaskCheckStep::Rejected(format!(
                     "Required CheckRun {id} failed."
                 )));
+            }
+            "error" if integration => {
+                return Ok(TaskCheckStep::Missing(match reason {
+                    Some(reason) if !reason.is_empty() => {
+                        format!("Required CheckRun {id} ended without passing evidence. {reason}")
+                    }
+                    _ => format!("Required CheckRun {id} ended without passing evidence."),
+                }));
             }
             _ => {
                 return Ok(TaskCheckStep::Missing(format!(

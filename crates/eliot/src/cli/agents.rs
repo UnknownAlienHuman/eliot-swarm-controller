@@ -3,9 +3,8 @@ use super::args::{
     AnswerArgs, ApproveArgs, AttachArgs, CompactArgs, ConfigureArgs, DenyArgs, DetachArgs,
     DigestArgs, DiscoverArgs, GenerationArgs, InjectCliArgs, InterruptArgs, LaunchArgs,
     LaunchQueueArgs, ModelsArgs, PageArgs, QuotaArgs, ReadGenerationArgs, ResumeArgs, SendArgs,
-    SteerArgs, StopArgs, WaitArgs, WorktreeArgs, WorktreeCommand, WorktreeRemoveArgs,
+    SteerArgs, StopArgs, WaitArgs, WakeArgs, WorktreeArgs, WorktreeCommand, WorktreeRemoveArgs,
 };
-use super::support::read_and_print;
 use super::support::{
     DEFAULT_WAIT_SECONDS, Failure, INTERRUPTED_EXIT_CODE, MAX_ANSWERS_FILE_BYTES, command_value,
     mutation_id, parse_goal_json, print_value, response_exit_code, submit_and_print,
@@ -13,11 +12,13 @@ use super::support::{
     validate_limit, validate_no_policy, wait_deadline, wait_for_command, wait_for_linked_turn,
     wait_for_turn,
 };
+use super::support::{mutate_and_print, read_and_print};
 use super::waits::{WaitClient, unsettled};
 use eliot_core::ErrorCode;
 use eliot_core::api::harness::{QuotaUsageOrigin, RECOMMENDED_QUOTA_RESERVE_PERCENT};
 use eliot_core::api::{
-    AgentDiscoverRequest, AgentGetRequest, AgentGetResponse, CommandGetRequest, DiscoverPage,
+    AgentDiscoverRequest, AgentGetRequest, AgentGetResponse, AgentWakeCondition, AgentWakeRequest,
+    AgentWakeResponse, CommandGetRequest, DiscoverPage, ExternalSessionAdoptionPreflight,
     HarnessListRequest, HarnessListResponse, HarnessModelsRequest, HarnessModelsResponse,
     HarnessQuotaRequest, HarnessQuotaResponse, MAX_SWARM_WAIT_TARGETS, SwarmDigestRequest,
     SwarmDigestResponse, SwarmWaitRequest, SwarmWaitResponse, WaitTurnRef,
@@ -41,12 +42,31 @@ pub(crate) async fn run_discover(
         scope,
         after,
         archived,
+        check_adoption,
+        project,
+        route,
         page: PageArgs { limit },
     }: DiscoverArgs,
     data_dir: PathBuf,
     json_output: bool,
 ) -> Result<u8, Failure> {
     validate_limit(limit)?;
+    let adoption_preflight = match (check_adoption, project, route) {
+        (Some(native_ref), Some(project_id), Some(route_id)) => {
+            Some(ExternalSessionAdoptionPreflight {
+                native_ref,
+                project_id,
+                route_id,
+            })
+        }
+        (None, None, None) => None,
+        _ => {
+            return Err(Failure::new(
+                2,
+                "adoption preflight requires --check-adoption, --project and --route",
+            ));
+        }
+    };
     let params = AgentDiscoverRequest {
         profile,
         harness,
@@ -54,6 +74,7 @@ pub(crate) async fn run_discover(
         cursor: after,
         archived,
         limit,
+        adoption_preflight,
     };
     read_and_print!(
         &data_dir,
@@ -422,7 +443,7 @@ pub(crate) async fn run_launch(
         owner_override: owner_override.then_some(true),
         ..Default::default()
     });
-    if !queue && !chat && args.get("parent").is_none() {
+    if !chat && args.get("parent").is_none() {
         args["task_intake"] = json!(true);
     }
     if queue {
@@ -941,6 +962,26 @@ pub(crate) async fn run_worktree(
     }
 }
 
+pub(crate) async fn run_wake(
+    args: WakeArgs,
+    data_dir: PathBuf,
+    json_output: bool,
+    id: Option<String>,
+) -> Result<u8, Failure> {
+    let request = AgentWakeRequest {
+        id: mutation_id(id)?,
+        condition: AgentWakeCondition::FileAppears { path: args.file },
+        timeout_secs: args.timeout_seconds,
+    };
+    mutate_and_print!(
+        &data_dir,
+        json_output,
+        "agent.wake",
+        request,
+        AgentWakeResponse
+    )
+}
+
 pub(crate) async fn run_wait(
     WaitArgs {
         all,
@@ -1443,7 +1484,7 @@ pub(crate) async fn swarm_digest(
     if to.trim().is_empty() {
         return Err(Failure::new(2, "swarm digest requires --to AGENT"));
     }
-    if ids.is_empty() || ids.len() > MAX_SWARM_WAIT_TARGETS {
+    if ids.len() > MAX_SWARM_WAIT_TARGETS {
         return Err(Failure::new(
             2,
             "swarm digest requires 1..=256 captured ids",

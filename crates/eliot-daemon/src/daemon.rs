@@ -214,6 +214,10 @@ async fn run_with_update(
     agent_mcp_url: Option<String>,
 ) -> Result<()> {
     eliot_core::api::HarnessCapabilities::require_registered()?;
+    #[cfg(windows)]
+    if eliot_client::platform::windows::current_process_in_job()? {
+        return Err(Error::windows_nested_job());
+    }
     // Refuse before any state is created: process birth identity, custody
     // signals and the socket length limit exist only for Linux and Windows.
     if cfg!(not(any(windows, target_os = "linux"))) {
@@ -236,10 +240,8 @@ async fn run_with_update(
     let daemon_lock = data_dir.acquire_daemon_lock()?;
     #[cfg(windows)]
     drop(startup);
-    data_dir.initialize_retention_config(&daemon_lock)?;
     if let Some(attempt) = attempt {
-        let backup = crate::update_backup::update_backup_path(data_dir.path(), attempt)?;
-        crate::platform::data_dir::validate_private_file(&backup)?;
+        crate::update_backup::verify_update_backup(data_dir.path(), attempt)?;
     }
     removed.extend(crate::skill::materialize(data_dir.path())?);
     // The log must be initialized before the periodic checks can report.
@@ -250,6 +252,49 @@ async fn run_with_update(
     let _log = logging::init(&data_dir, &daemon_lock)?;
     let policy = Arc::new(SecretPolicy::new([data_dir.owner_token()]));
     let build_identity = crate::build_identity::current();
+    crate::update_backup::resume_store_replacement(
+        &data_dir,
+        &daemon_lock,
+        build_identity.executable_sha256.as_deref(),
+    )
+    .map_err(|error| {
+        Error::new(
+            error.code,
+            format!("{}. Dispatch is closed. Preserve the Store restore marker, backup and parked sidecars.", error.message),
+        )
+        .with_where("update.rollback.store_replacement")
+    })?;
+    // Reclaim sealed update backups no pending restore or retained rollback
+    // can consume. A leftover backup must never gate startup, so sweep
+    // failures are only logged.
+    match crate::update_backup::discard_stale_update_backups(data_dir.path()) {
+        Ok(sweep) => {
+            for discard in &sweep.discarded {
+                let bytes = discard.bytes.to_string();
+                logging::record(
+                    &policy,
+                    "daemon.stale_update_backup_discarded",
+                    &[("update", discard.id.as_str()), ("bytes", bytes.as_str())],
+                    None,
+                );
+            }
+            for (id, reason) in &sweep.failed {
+                logging::record(
+                    &policy,
+                    "daemon.stale_update_backup_retained",
+                    &[("update", id.as_str()), ("reason", reason.as_str())],
+                    None,
+                );
+            }
+        }
+        Err(error) => logging::record(
+            &policy,
+            "daemon.stale_update_backup_sweep_failed",
+            &[("producer", "daemon.process"), ("method", "daemon.run")],
+            Some(&error),
+        ),
+    }
+    data_dir.initialize_retention_config(&daemon_lock)?;
     let unavailable = "unavailable";
     logging::record(
         &policy,
@@ -354,18 +399,6 @@ async fn run_owned(
     removed: Vec<crate::platform::ForeignDataDirAce>,
     agent_mcp_url: Option<String>,
 ) -> Result<()> {
-    crate::update_backup::resume_store_replacement(
-        data_dir,
-        daemon_lock,
-        crate::build_identity::current().executable_sha256.as_deref(),
-    )
-    .map_err(|error| {
-        Error::new(
-            error.code,
-            format!("{}. Dispatch is closed. Preserve the Store restore marker, backup and parked sidecars.", error.message),
-        )
-        .with_where("update.rollback.store_replacement")
-    })?;
     let runtime = initialize_runtime(data_dir, policy, daemon_config, agent_mcp_url).await?;
     runtime
         .router
@@ -478,6 +511,7 @@ async fn initialize_runtime(
         return Err(Error::new(error.code, message));
     }
     store.require_legacy_publication_drained()?;
+    store.retire_completed_review_assignments()?;
     crate::automation::check_legacy_automation_cutover(data_dir.path(), &store).await?;
     store.interrupt_bulk_cleanup_jobs(now_ms())?;
     crate::config::bootstrap_definitions(data_dir.path(), &mut store, &policy)
@@ -585,7 +619,12 @@ async fn initialize_runtime(
                 Some(&error),
             );
         }
-        match crate::crash::import_daemon_panics(data_dir.path(), &mut writer, &policy) {
+        if let Err(error) =
+            crate::crash::import_daemon_panics(data_dir.path(), &mut writer, &policy)
+        {
+            crate::logging::record(&policy, "daemon.panic_evidence_pending", &[], Some(&error));
+        }
+        match writer.latest_daemon_panic() {
             Ok(previous) => previous,
             Err(error) => {
                 crate::logging::record(&policy, "daemon.panic_evidence_pending", &[], Some(&error));
@@ -594,28 +633,7 @@ async fn initialize_runtime(
         }
     };
 
-    if let Some(previous) = previous_crash {
-        let when = previous.timestamp;
-        let summary = previous.summary();
-        crate::logging::record(
-            &policy,
-            "daemon.panicked",
-            &[
-                ("when", &when.to_string()),
-                ("location", previous.location.as_str()),
-                ("thread", previous.thread.as_str()),
-            ],
-            Some(
-                &eliot_core::Error::new(ErrorCode::DaemonPanicked, summary)
-                    .with_where("daemon.runtime.panic")
-                    .with_origin(
-                        eliot_core::FailureOrigin::Swarm,
-                        "previous daemon run panicked before shutdown",
-                    ),
-            ),
-        );
-        router.set_previous_crash(Some(previous));
-    }
+    router.set_previous_crash(previous_crash);
     let recovered = router.recover_agent_runtime_sources().await?;
     {
         let mut store = store.lock().await;
@@ -640,6 +658,10 @@ async fn initialize_runtime(
         .reconcile_switch_checkout_fences(now_ms())?;
     bus.publish(&switch_events);
     router.note_events(&switch_events);
+    store
+        .lock()
+        .await
+        .bind_startup_recovery(daemon_config.on_restart != crate::config::OnRestart::Hold)?;
     logging::record(&policy, "daemon.capacity_reconciled", &[], None);
     logging::record_debug(
         &policy,
@@ -941,8 +963,13 @@ async fn spawn_workers(
     let mut capacity_recheck = JoinSet::new();
     // Serialize the initial resume pass and later custody passes so their
     // batches cannot add to each other's concurrency limit.
+    let update_attempt = attempt.map(str::to_owned);
     capacity_recheck.spawn(async move {
-        if let Err(error) = capacity.router.recover_accepted_commands().await {
+        if let Err(error) = capacity
+            .router
+            .recover_accepted_commands(update_attempt.as_deref())
+            .await
+        {
             logging::record(
                 &capacity.policy,
                 "daemon.command_recovery_failed",
@@ -958,6 +985,7 @@ async fn spawn_workers(
             .recover_restart_agents(capacity.on_restart)
             .await;
         capacity.router.finish_update_boot(boot.is_ok());
+        let retry_resume = boot.is_err();
         if let Err(error) = boot {
             logging::record(
                 &capacity.policy,
@@ -970,8 +998,8 @@ async fn spawn_workers(
             );
         }
         restart_ready.send_replace(true);
-        if capacity_retained > 0 {
-            restart_capacity::recheck(capacity).await;
+        if capacity_retained > 0 || retry_resume {
+            restart_capacity::recheck(capacity, retry_resume).await;
         }
     });
     let operations_router = router.clone();

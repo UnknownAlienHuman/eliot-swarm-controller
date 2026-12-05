@@ -2,9 +2,9 @@
 
 > Целевые форматы v2.6, уточнены 02.12.2026. [Store](store.md) хранит принятую ревизию, Git — её экспорт. Числа ниже — стартовая политика, не замер.
 
-**Зачем.** Весь конвейер описан файлами work-truth.git: роли, этапы, проверки, гейты, бюджет, сроки. Чтобы развернуть другое производство, меняются файлы, а не код. Один записываемый источник настроек.
+**Зачем.** Весь конвейер описан файлами work-truth.git: роли, этапы, проверки, гейты, сроки. Чтобы развернуть другое производство, меняются файлы, а не код. Один записываемый источник настроек.
 
-**Владеет.** Версионированные определения Project/ProjectPolicy и локального запуска в config.toml; workflow.toml (checks, review, merge, gate, budget, limits); routes.toml (харнессы, модели, аккаунты, fallback, проверенные версии); triggers.toml (cron, on_event); instructions/<роль>.md. Правка определения проходит owner API с ожидаемой ревизией и id.
+**Владеет.** Версионированные определения Project/ProjectPolicy и локального запуска в config.toml; workflow.toml (checks, review, merge, gate, limits); routes.toml (харнессы, модели, аккаунты, fallback, проверенные версии); triggers.toml (cron, on_event); instructions/<роль>.md. Правка определения проходит owner API с ожидаемой ревизией и id.
 
 **Вход.** swarm config/routes/workflow edit владельца (демон пишет принятую ревизию).
 
@@ -22,11 +22,9 @@
 
 **Статус.** Значения стартовые, допущение.
 
-### Переход настроек квоты на этапе 0
+### Вывод настроек квоты из употребления
 
-До введения Account на этапе 2 действуют прежние `quota_unknown` и `quota_reserve_percent`. Для харнесса без capability чтения квоты загрузка конфигурации отклоняет `quota_unknown = "hold"` и явно заданный `quota_reserve_percent`: «этот харнесс не предоставляет чтение квоты; quota_unknown=hold и quota_reserve_percent недоступны, уберите эти поля». Проверка применяется к исходному файлу и owner API/overlay до принятия изменения. Пустая квота у поддерживающего readback харнесса — другой случай: его настроенная политика сохраняется.
-
-Неявные defaults (`admit` и резерв по умолчанию) допустимы и не обещают действующего резерва подписки там, где квота не читается. Присутствие поля сохраняется отдельно от его effective value: явное значение, совпавшее с default, всё равно явное; сохранение прочих настроек не превращает отсутствующий параметр в явный. На этапе 2 обе настройки заменяются явным резервом Account по общему контракту маршрутизации: это число свободных слотов владельца, не процент подписки. Этап 2 не обещает появление readback у каждого харнесса и не возвращает чтение credential-файлов.
+Ключи `quota_unknown` и `quota_reserve_percent` выведены из употребления: парсер принимает и игнорирует их как legacy, settings API вычищает их из профилей. Резерв задаётся полем `reserve` аккаунта в routes — числом свободных слотов владельца, не процентом подписки. Этап 2 не обещал появление readback у каждого харнесса и не возвращал чтение credential-файлов.
 
 ---
 
@@ -44,9 +42,11 @@ routes.toml             харнессы, модели, аккаунты, при
 
 Настройки: один записываемый источник. У каждого параметра один владелец: запуск/локальное окружение в config.toml, конвейер в workflow.toml, ёмкость и маршруты в routes.toml. Старый записываемый источник удаляется одновременно с подключением нового.
 
+config.toml without config_version uses version 1. Additive settings keep that version and older releases warn when they ignore an unknown file field. A release must bump the version for changes that require it to understand a setting or change the meaning of an existing one. A release that cannot support the declared version reports the supported version and the upgrade or rollback action.
+
 ## Минимальные определения до первого запуска
 
-На этапе 2 нужны регистрация Project, один route/account, принятые workflow/routes revisions, разрешённые команды и замороженная ревизия определения Task; claim уже учитывает Hold и резерв attempts. Этап 3 добавляет полный учёт бюджета, детектор и жизненный цикл ролей. Этап 6 расширяет запуск ProcessProfile/SecretRef; отсутствие этого этапа не означает запуск с полным env демона. До него используется минимальный явный env из профиля платформы и выбранного native harness. Переходные границы — [backlog.md](../backlog.md).
+На этапе 2 нужны регистрация Project, один route/account, принятые workflow/routes revisions, разрешённые команды и замороженная ревизия определения Task; claim уже учитывает Hold и резерв ёмкости. Этап 3 добавляет учёт расхода Attempt, детектор и жизненный цикл ролей. Этап 6 расширяет запуск ProcessProfile/SecretRef; отсутствие этого этапа не означает запуск с полным env демона. До него используется минимальный явный env из профиля платформы и выбранного native harness. Переходные границы — [backlog.md](../backlog.md).
 
 | Определение | Минимальные поля и семантика |
 | --- | --- |
@@ -57,21 +57,23 @@ routes.toml             харнессы, модели, аккаунты, при
 | ProcessProfile | id, executable, args, cwd policy, явные имена разрешённого env, требуемые возможности custody; id и принятая ревизия закрепляются при запуске. Разрешённые значения native login остаются у харнесса |
 | SecretRef | id и ссылка на источник, доступный нужному процессу; значение не экспортируется в work-truth.git. Provider key разрешён выбранному harness, forge credential — только forge-процессу Swarm. В local это разделение наследования, не ОС-изоляция same-user |
 
-The harness launch profile uses the existing named profile, executable selection and explicit environment allowlist. The adopted proxy or local provider names its selected environment SecretRef. Qualification records the reference and approved names. At launch, an unavailable selected reference refuses the effect. Configured credential references belonging to other profiles are removed from the launch allowlist.
+The named launch profile selects an executable, model and environment allowlist. Ordinary local launches use the Owner's native harness configuration and login. Profile resolution can bind an inherited native home for exact session readback. The harness handles provider availability and sign-in. Private stands can bind their own home for test sessions.
+
+An explicitly adopted proxy or typed local provider uses its selected route and approved environment names. Its qualification covers the configured endpoint and process policy. Configured references belonging to other routes are excluded from the launch environment.
 
 Use the optional `profiles.<id>.process_requirements` table to require OS isolation, network isolation or detached custody. The flags are `require_os_isolation`, `require_network_isolation` and `require_detached_custody`. An unverified requirement is visible in selected-route qualification and refuses managed launch. Omit the table for the ordinary owner session.
 
 For an explicit Claude shell environment requirement, set `require_shell_credential_protection = true` in the same table. See the [Claude Code adapter](plugins/claude-code.md#инварианты-безопасности) for the qualified version, OS and scope.
 
 **Донор:** Stage 6 qualification and launch sources are `crates/eliot-daemon/src/router/catalog.rs:143`, `crates/eliot-daemon/src/config.rs:1833` and `crates/eliot-daemon/src/plugin_host/host.rs:3932`.
-Stage 12 trigger format and acceptance are in `crates/eliot-core/src/api/definitions.rs:1426` and `crates/eliot-store/src/definitions.rs:302`. Admission and checkpoint settlement use `crates/eliot-store/src/trigger_checkpoints.rs:95`. Extension configuration uses `crates/eliot-store/src/definitions.rs` and `crates/eliot-daemon/src/config/settings.rs`.
+Stage 12 trigger format and acceptance are in `crates/eliot-core/src/api/definitions.rs:1426` and `crates/eliot-store/src/definitions.rs:302`. Admission and checkpoint settlement use `crates/eliot-store/src/trigger_checkpoints.rs:95`. Extension configuration uses `crates/eliot-store/src/definitions.rs` and `crates/eliot-daemon/src/config/settings.rs`. Project registrations live under `[projects.<id>]` (`FileConfig.projects`, `crates/eliot-daemon/src/config.rs:590`); entry fields are `ProjectEntry` (`crates/eliot-daemon/src/config/projects.rs:232-263`). Retired quota keys are ignored legacy fields (`crates/eliot-daemon/src/config.rs:1693-1696`) stripped by settings (`crates/eliot-daemon/src/config/settings.rs:948`); the live reserve is `AccountDefinition.reserve` (`crates/eliot-core/src/api/definitions.rs:676-680`).
 | Grant | rev, principal=(iss, sub), projects, methods, expires_utc. Только owner изменяет; default deny для remote, local owner не требует Grant |
 
 Конкретная регистрация локального Project не требует App, ruleset, отдельного пользователя ОС, JWKS или сетевого фильтра. Doctor сообщает состояние каждой выбранной возможности; необязательная возможность со статусом unsupported не блокирует работу остальных. Hardened выбирается явно, с проверенной реализацией его ограничений на данной ОС ([security.md](security.md)).
 
 В первой версии публикация change использует один Git remote/ref. Remote может указывать на локальный bare-репозиторий: сеть, GitHub и App для этого не нужны. Без publish target доступны регистрация, report и обычный чат; admission change до claim возвращает `invalid` с причиной `missing_publish_target` и способом настройки. Такой результат нельзя выдавать за завершённое изменение main. Обновление checked-out main напрямую без remote отложено: оно требует отдельного восстановления ref/index/рабочего дерева и не подменяется небезопасным update-ref. `origin/main` в контрактах — сокращение выбранного remote/main ref, а не жёстко заданное имя.
 
-`projects.<project>.git.publication.task_publication` defaults to `main`. Choose `branch` to publish the prepared OID to the Task-owned branch on the approved origin before the main step, or `pull_request` to also create or update the PR through the approved `github_cli` repository and base. Both use separate journal admissions. The main step still requires its own Gate and evidence. The hardened route requires `main`.
+`projects.<project>.git.publication.task_publication` defaults to `main`. Choose `branch` to publish the prepared OID to the Task-owned branch on the approved origin before the main step, or `pull_request` to also create or update the PR through the approved `github_cli` repository and base. Both use separate journal admissions. The main step still requires its own Gate and evidence. Hardened publication supports `main` and `pull_request` with the approved GitHub CLI user login. The owned branch and PR use the hardened policy for PR publication. The main step qualifies separately for an exact expected-old update.
 
 An accepted workflow can require external CI only for named projects. Under `[external_ci.<project>.<check>]`, set `kind` to `check_run` or `commit_status` and `name` to the GitHub check name or status context. An optional positive `producer_id` selects the GitHub App for a check run or the creator for a commit status. The project must publish an owned branch and select an approved GitHub repository. `integrate_ttl_min` bounds the initial wait and sets the recovery interval after expiry.
 
@@ -95,12 +97,10 @@ pass_env = ["LANG"]            # необязательно, только име
 `config.edit` сохраняет снимок и квитанцию в Store. После COMMIT демон обновляет эти разделы config.toml. При неопределённом исходе экспорта повтор с тем же id возвращает исходную принятую ревизию и экспортирует текущую. После рестарта демон также экспортирует текущую ревизию. Прямые изменения экспортированных разделов не меняют авторизацию запуска.
 
 ```toml
-[project.eliot]
+[projects.eliot]
 path = "C:/work/eliot"          # пример; canonical common-dir проверяется на машине владельца
-main = "refs/heads/main"
-remote = "origin"              # имя remote; его URL может быть локальным bare-путём
-workflow = "default"
-security_mode = "local"
+profiles = ["sol", "muse"]      # пример; имена из раздела profiles
+actions = ["launch", "send"]
 
 [cloud_mcp]                     # по умолчанию выключен; независим от local/hardened Project
  enabled = false
@@ -119,16 +119,16 @@ security_mode = "local"
 issuer = "https://<Access team name>.cloudflareaccess.com"
 subject = "<стабильный sub пользователя>"
 projects = ["<registered test project ID>"]
-methods = ["api.methods", "api.help", "task.get", "task.list", "task.create"]
+methods = ["api.methods", "api.help", "task.list", "task.get", "task.create"]  # любое подмножество набора менеджера
 rev = 1
 expires_utc = "2027-01-01T00:00:00Z"
 ```
 
 По умолчанию `tunnel_config_source = "local"`. Swarm пишет локальный ingress для защищённого Access hostname на `127.0.0.1` и возвращает 404 для остальных hostname. Порт по умолчанию — 3617. Нулевой порт позволяет выбрать свободный порт и передать его в ingress после запуска origin. Супервизор передаёт cloudflared путь к файлу credentials и явно включает нормализацию ingress. Значения Access остаются в локальной конфигурации владельца.
 
-Смена или отзыв Grant требует новой ревизии. Для отзыва можно очистить `methods` и увеличить `rev`; полный отзыв также удаляет запись. Discovery использует явно разрешённые `api.methods` и `api.help`. Доступные методы Task ограничивает реестр METHODS. Включение и настройки ingress требуют перезапуска процесса; правки Grant действуют со следующего вызова.
+Смена или отзыв Grant требует новой ревизии. Для отзыва можно очистить `methods` и увеличить `rev`; полный отзыв также удаляет запись. Discovery использует явно разрешённые `api.methods` и `api.help`. Grant may list any subset of the [manager set](remote-mcp.md#набор-менеджера); the registry refuses other methods. Включение и настройки ingress требуют перезапуска процесса; правки Grant действуют со следующего вызова.
 
-Проверки — просто команды в workflow.toml, без Rust-кода на каждый линтер. Там же гейты ручного режима, сроки и бюджет (значения стартовые, допущение). workflow.toml настраивает поддерживаемый конвейер (проверки, роли, gates); произвольно программировать любой граф работы он не умеет, и это отдельная функция со своей ценой.
+Проверки — просто команды в workflow.toml, без Rust-кода на каждый линтер. Там же гейты ручного режима и сроки (значения стартовые). workflow.toml настраивает поддерживаемый конвейер (проверки, роли, gates); произвольно программировать любой граф работы он не умеет, и это отдельная функция со своей ценой.
 
 ```toml
 [checks.rust]
@@ -155,18 +155,7 @@ merge = "auto"                 # push main
 cleanup = "auto"               # удаление веток и worktree
 deploy = "owner"
 analysis_verdict = "auto"      # вердикт разбора
-budget_extend = "auto"         # свободные средства родителя либо внешняя порция корню; детали ниже
 dependency = "auto"            # отказ зависимости: auto — задача ждёт dep_resolved без запроса владельца; owner — Gate владельцу
-
-[budget]                       # общий начальный лимит budget_root для всех потомков/ролей; учёт: task-controller.md
-attempts = 6
-wall_hours = 8
-usd = "unknown"                # число или "unknown" (подписка): тогда предел задают попытки и время
-extend_attempts = 3            # порция авто-продления
-extend_wall_hours = 4
-max_auto_extends = 2           # после стольких авто-продлений решает владелец
-child_attempts = 4             # детская порция корню за каждого ребёнка принятого плана менеджера, не больше 10 порций
-child_wall_hours = 2
 
 [limits]
 daemon_lost_min = 10      # runtime останавливает харнесс, если демон недоступен дольше (в протоколе — секунды)
@@ -175,13 +164,12 @@ check_ttl_min = 30
 check_output_max_mib = 64 # суммарный очищенный stdout+stderr одной проверки; превышение — error
 review_ttl_min = 120
 integrate_ttl_min = 30
-held_ttl_min = 240
 disk_reserve_mb = 256     # минимальный резерв тома; 5% — только предупреждение
 ```
 
-`attempts` задаёт число новых Attempt во всём immutable `budget_root_id`, а не отдельный кошелёк каждой Task и не число resume того же Attempt. Начальный лимит workflow закрепляется за budget_root и расходуется всеми ролями и потомками; allocations дочерних Task резервируют средства у родителя. Только root может получить новую внешнюю порцию; его `auto_extends` расходуют общий `max_auto_extends` для всего дерева. `budget_extend` дочерней Task берёт только незарезервированные средства родителя и не создаёт новый лимит/counter. Per-Attempt reservation, момент списания/освобождения при launch failure и допуск resume уже оплаченной сессии определяет [task-controller.md](task-controller.md#цель-не-бросается-но-платные-попытки-конечны). Нулевой остаток блокирует новое назначение роли; расход wall/USD и продолжение уже назначенного Attempt проверяются по этому же контракту.
+Учёт расхода Attempt описан в [task-controller.md](task-controller.md#учёт-расхода-attempt). Доступность провайдера и смену маршрута определяет [routing.md](routing.md#hold-и-квота).
 
-Task definition имеет `mode = "direct"` по умолчанию или `mode = "aggregate"`. Aggregate root — `kind = "report"`, начинается в `held(children)` с `plan_ready = false`; bounded manager Attempt планирует на том же goal budget, без отдельного analyst split. Принятый полный child plan применяется атомарно только после остановки и drain менеджера; retained child ids/revisions, новые определения, budget allocations и criteria mapping проходят валидацию вместе. Детали переходов и полей — [automata.md](automata.md) и [task-controller.md](task-controller.md).
+Task definition имеет `mode = "direct"` по умолчанию или `mode = "aggregate"`. Aggregate root — `kind = "report"`, начинается в `held(children)` с `plan_ready = false`; bounded manager Attempt планирует цель по обычным правилам назначения. Принятый полный child plan применяется атомарно только после остановки и drain менеджера; retained child ids/revisions, новые определения и criteria mapping проходят валидацию вместе. Детали переходов и полей — [automata.md](automata.md) и [task-controller.md](task-controller.md).
 
 Пороги качества завершённых ходов и отказы ревью в этот файл не входят: их место — [task-controller.md](task-controller.md). Единое внутреннее 30-минутное окно застоя открытого хода определено в [runtime.md](runtime.md), а не настраивается в workflow.
 
@@ -221,9 +209,15 @@ unreachable_polls = 3          # N неудачных опросов подря�
 
 ## Проверка и смена конфигурации
 
+Accepted Store rows carry a definition codec version independently of their revision. The legacy decoder handles stringified JSON and retired timer fields. A head with an unsupported codec or unreadable policy is unavailable at its recorded revision. The daemon still starts and serves Owner RPC. It keeps the accepted revision and skips bootstrap replacement or export for that definition. Unknown policy fields require a compatible release.
+
+The Store upgrade repairs route arrays encoded as JSON text by the original migration 185. It preserves revision IDs and route order. Rows with other unreadable route shapes still use the Owner repair path.
+
+The applicable `routes.get`, `workflow.get`, `triggers.get` or `config.get` error names the blocked revision. The Owner can submit a compatible full definition through the corresponding `*.edit` with that revision as `expected_rev`. Existing Tasks retain their pinned revisions. Reading an incompatible pinned definition requires a release that supports its codec.
+
 Неизвестный account/route, циклический fallback, отрицательные или неограниченные обязательные пределы, reserve > max_live, неверный gate, незаданная обязательная проверка и неподтверждённый формат команды отклоняются целиком. Единицы явные: конфигурация — минуты/часы, runtime — секунды. Цена неизвестна отдельно от нуля; usd-лимит с неизвестной ценой требует правил [routing.md](routing.md).
 
-Правка workflow проходит admission и проверку схемы, сохраняет полную ревизию в Store и export_pending, затем экспортируется. Gate и gate_wait закрепляют task rev/gen, subject, workflow_rev и policy_rev; Gate claim/replace_executor дополнительно закрепляет route_binding. Task принимает новую политику при следующем переходе; устаревшее одобрение становится superseded, новый Gate создаётся по текущему режиму. Изменение auto → owner не наследует auto-approval. При route edit маршрутный Gate пересчитывается только если текущая route binding перестала совпадать с закреплённой или явный fallback больше не разрешён; несвязанная правка не сбрасывает решение. Финальный допуск эффекта и запись IntegrationStep.sending выполняются одной транзакцией Store: config/workflow edit, записанный раньше неё, требует новых допусков; записанный позже не отменяет уже разрешённый эффект и действует на следующие шаги. Перед sending повторно проверяются условия конкретного IntegrationStep из automata.md: его scope, входное основание и необходимые ресурсы. LLM-бюджет не является условием публикации уже принятого результата. Невалидная правка оставляет прежнюю ревизию целиком; правка сама не снимает запрет владельца.
+Правка workflow проходит admission и проверку схемы, сохраняет полную ревизию в Store и export_pending, затем экспортируется. Gate и gate_wait закрепляют task rev/gen, subject, workflow_rev и policy_rev; Gate claim/replace_executor дополнительно закрепляет route_binding. Task принимает новую политику при следующем переходе; устаревшее одобрение становится superseded, новый Gate создаётся по текущему режиму. Изменение auto → owner не наследует auto-approval. При route edit маршрутный Gate пересчитывается только если текущая route binding перестала совпадать с закреплённой или явный fallback больше не разрешён; несвязанная правка не сбрасывает решение. Финальный допуск эффекта и запись IntegrationStep.sending выполняются одной транзакцией Store: config/workflow edit, записанный раньше неё, требует новых допусков; записанный позже не отменяет уже разрешённый эффект и действует на следующие шаги. Перед sending повторно проверяются условия конкретного IntegrationStep из automata.md: его scope, входное основание и необходимые ресурсы. Невалидная правка оставляет прежнюю ревизию целиком; правка сама не снимает запрет владельца.
 
 ## Триггеры (раздел 11а)
 
@@ -250,14 +244,23 @@ new daemon refuses cutover while it finds unresolved effects or active legacy
 automation configuration. Keep the legacy data and the previous executable
 available until the new configuration is accepted.
 
-Express scheduled Task creation as cron. Express event-driven Task creation and
-delivery to a fixed Agent as `on_event`, using supported equality filters.
+Use cron to schedule Task creation or delivery to a fixed Agent. Use `on_event`
+to admit either action on committed matching Events, with supported equality
+filters. Both use ordinary Task or mail admission.
 Move required check and review behavior to the accepted workflow and Project
 policy. Enter a folder's new cron schedule explicitly and keep its assignment
 key and required checks. Interval or one-shot timers, dynamic Rule actions
 and arbitrary executable actions require an explicit replacement or retirement
 decision before switching. The trigger API accepts complete definitions with
 an expected revision and a mutation ID.
+
+The config revision guards replacement of the full definition. A trigger
+keeps its definition revision, cursor and pending ID when an edit leaves that
+trigger unchanged. Before preparing a pending action again, the scheduler
+reads the firing's ordinary admission receipt by ID. Sequences removed by a
+recorded non-destructive compaction are proven-removed history rather than a
+source gap: the scheduler skips them while scanning and holds the revision
+only on an unproven hole.
 
 Идентичность срабатывания — (trigger id, ревизия, плановое время UTC) для cron или (trigger id, ревизия, Event.seq) для события; из неё получается устойчивый admission id. Scheduler хранит в Store курсор и не больше одного pending firing на trigger id. Правка сохраняет прежний pending с исходной ревизией и источником. До отправки pending сохраняется. Обычный Task или Envelope, его admission receipt и продвижение курсора фиксируются одной транзакцией Store. Окончательный отказ продвигает курсор при закрытии pending. После принятия действие принадлежит обычной Task/Delivery. Её последующая предметная неудача не отключает trigger.
 

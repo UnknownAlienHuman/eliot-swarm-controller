@@ -162,14 +162,93 @@ impl WorkspaceManager {
                 store.require_task_cleanup_effect(&step.id)?;
                 parent.remove_file("task.md", &bytes)?;
             }
-            let command = git
+            let covered = step
                 .workspace
-                .prepare_remove(&git.preparation, branch_tip, deadline)
-                .await?;
-            git.require_archive(&git.refs(deadline).await?, &tip, deadline)
-                .await?;
-            self.run_cleanup_git(&step.id, command, Vec::new(), shutdown)
-                .await;
+                .wip
+                .as_ref()
+                .filter(|wip| branch_tip == wip.parent);
+            if let Some(wip) = covered {
+                // Covered dirt: move aside first so racing writers lose the
+                // path, then verify and delete only the staged copy. Anything
+                // changed after the live proof travels with the move and fails
+                // the staged re-proof instead of being force-deleted.
+                let staged =
+                    covered_staging_path(&git.preparation.worktree_path, &step.id).ok_or_else(
+                        || {
+                            problem(
+                                ErrorCode::Dirty,
+                                "covered worktree staging path is unavailable; refusing to force-delete",
+                            )
+                        },
+                    )?;
+                require_managed_cleanup_path(&self.inner.data_root, &staged)?;
+                if std::fs::symlink_metadata(&staged).is_ok()
+                    || git.discover_staged_sibling(deadline).await?.is_some()
+                {
+                    return Err(problem(
+                        ErrorCode::Dirty,
+                        "staged covered worktree already present; refusing to overwrite",
+                    ));
+                }
+                let staged_text = staged.to_str().ok_or_else(|| {
+                    problem(
+                        ErrorCode::Dirty,
+                        "staged covered worktree path is not text; refusing to force-delete",
+                    )
+                })?;
+                // The move is a filesystem and Git administrative write, so it
+                // runs under the journaled cleanup sender like every other
+                // effect: after a daemon loss, reconcile proves this sender
+                // settled before trusting any readback.
+                let move_command = git
+                    .probe
+                    .prepare_workspace_command(
+                        Path::new(&git.preparation.repo_path),
+                        &[
+                            "worktree",
+                            "move",
+                            &git.preparation.worktree_path,
+                            staged_text,
+                        ],
+                        git.binding(),
+                        deadline,
+                    )
+                    .await
+                    .map_err(|_| {
+                        problem(
+                            ErrorCode::Dirty,
+                            "covered worktree move aside failed; refusing to force-delete",
+                        )
+                    })?;
+                self.run_cleanup_git(&step.id, move_command, Vec::new(), shutdown.clone())
+                    .await;
+                git.verify_staged_move(&git.preparation.worktree_path, &staged, deadline)
+                    .await?;
+                let mut staged_preparation = git.preparation.clone();
+                staged_preparation.worktree_path = staged.to_string_lossy().into_owned();
+                staged_preparation.phase = WorkspacePhase::Removing;
+                let staged_git = TaskCleanupGit::new(staged_preparation, &step.archive_ref)?;
+                let command = staged_git
+                    .prepare_staged_covered_removal(
+                        &step.id,
+                        &tip,
+                        branch_tip,
+                        wip.commit.as_str(),
+                        deadline,
+                    )
+                    .await?;
+                self.run_cleanup_git(&step.id, command, Vec::new(), shutdown)
+                    .await;
+            } else {
+                let command = git
+                    .workspace
+                    .prepare_remove(&git.preparation, branch_tip, deadline)
+                    .await?;
+                git.require_archive(&git.refs(deadline).await?, &tip, deadline)
+                    .await?;
+                self.run_cleanup_git(&step.id, command, Vec::new(), shutdown)
+                    .await;
+            }
         } else if let Some(transaction) = mutation {
             if step.effect == Effect::RemoveBranch {
                 git.require_unused_branch(
@@ -182,6 +261,40 @@ impl WorkspaceManager {
             let command = git.prepare_ref_transaction(deadline).await?;
             self.run_cleanup_git(&step.id, command, transaction.into_bytes(), shutdown)
                 .await;
+        } else if step.effect == Effect::RemoveWorktree
+            && let Some(wip) = step
+                .workspace
+                .wip
+                .as_ref()
+                .filter(|wip| branch_tip == wip.parent)
+        {
+            // Resume: an earlier drive, possibly under a crashed step id,
+            // moved the checkout aside; discover the staged copy from Git
+            // registration and re-verify it before deleting only that copy.
+            // Without a staged copy there is nothing to resume here. The
+            // discovered path is untrusted Git data: fence it to the exact
+            // managed sibling boundary before any deletion proof.
+            if let Some(staged) = git.discover_staged_sibling(deadline).await? {
+                require_managed_cleanup_path(&self.inner.data_root, &staged)?;
+                require_staged_sibling_parent(&git.preparation.worktree_path, &staged)?;
+                git.verify_staged_move(&git.preparation.worktree_path, &staged, deadline)
+                    .await?;
+                let mut staged_preparation = git.preparation.clone();
+                staged_preparation.worktree_path = staged.to_string_lossy().into_owned();
+                staged_preparation.phase = WorkspacePhase::Removing;
+                let staged_git = TaskCleanupGit::new(staged_preparation, &step.archive_ref)?;
+                let command = staged_git
+                    .prepare_staged_covered_removal(
+                        &step.id,
+                        &tip,
+                        branch_tip,
+                        wip.commit.as_str(),
+                        deadline,
+                    )
+                    .await?;
+                self.run_cleanup_git(&step.id, command, Vec::new(), shutdown)
+                    .await;
+            }
         }
 
         let sent = self.inner.store.lock().await.task_cleanup_step(&step.id)?;
@@ -302,6 +415,105 @@ impl TaskCleanupGit {
         }
     }
 
+    /// Read back a staged move: the live path must be gone, the staged path
+    /// must be a directory, and Git registration must name the staged copy
+    /// and not the live one. Anything else defers instead of deleting.
+    async fn verify_staged_move(
+        &self,
+        live: &str,
+        staged: &std::path::Path,
+        deadline: Instant,
+    ) -> Result<()> {
+        if std::fs::symlink_metadata(live).is_ok() {
+            return Err(problem(
+                ErrorCode::Dirty,
+                "staged covered worktree unverified (live checkout still present); refusing to force-delete",
+            ));
+        }
+        if !std::fs::symlink_metadata(staged)
+            .map(|metadata| metadata.is_dir())
+            .unwrap_or(false)
+        {
+            return Err(problem(
+                ErrorCode::Dirty,
+                "staged covered worktree unverified (staged copy missing); refusing to force-delete",
+            ));
+        }
+        let list = self
+            .read_git(&["worktree", "list", "--porcelain", "-z"], deadline)
+            .await
+            .map_err(|_| {
+                problem(
+                    ErrorCode::Dirty,
+                    "staged covered worktree unverified (registration unreadable); refusing to force-delete",
+                )
+            })?;
+        let mut registered = std::collections::HashSet::new();
+        for record in list.split(|byte| *byte == 0) {
+            if let Some(path) = str::from_utf8(record)
+                .unwrap_or("")
+                .strip_prefix("worktree ")
+            {
+                registered.insert(workspace_path_key(path));
+            }
+        }
+        let staged_text = staged.to_string_lossy();
+        let staged_key = workspace_path_key(&staged_text);
+        if !registered.contains(&staged_key) || registered.contains(&workspace_path_key(live)) {
+            return Err(problem(
+                ErrorCode::Dirty,
+                "staged covered worktree unverified (registration mismatch); refusing to force-delete",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Find a staged sibling for this branch from Git registration: the
+    /// single non-live worktree on this branch whose basename matches the
+    /// staging intent (`.swarm-staged-<step>`), whatever step created it. A
+    /// crashed step is never re-driven (its successor plans a fresh step
+    /// id), so the staged copy cannot be derived from the current step id.
+    /// Discovery only — callers must fence the copy to the managed sibling
+    /// boundary and re-prove it with verify_staged_move before deleting.
+    /// Multiple plausible registrations refuse instead of guessing.
+    async fn discover_staged_sibling(
+        &self,
+        deadline: Instant,
+    ) -> Result<Option<std::path::PathBuf>> {
+        let list = self
+            .read_git(&["worktree", "list", "--porcelain", "-z"], deadline)
+            .await?;
+        let live_key = workspace_path_key(&self.preparation.worktree_path);
+        let branch_line = format!("branch {}", self.branch);
+        let mut current: Option<&str> = None;
+        let mut found: Option<std::path::PathBuf> = None;
+        for record in list.split(|byte| *byte == 0) {
+            let Ok(text) = str::from_utf8(record) else {
+                current = None;
+                continue;
+            };
+            if let Some(path) = text.strip_prefix("worktree ") {
+                current = Some(path);
+            } else if text == branch_line {
+                if let Some(path) = current
+                    && workspace_path_key(path) != live_key
+                    && staged_sibling_name_valid(std::path::Path::new(path))
+                {
+                    if found.is_some() {
+                        return Err(problem(
+                            ErrorCode::Dirty,
+                            "multiple staged covered worktrees registered; refusing to guess",
+                        ));
+                    }
+                    found = Some(std::path::PathBuf::from(path));
+                }
+            } else if text.is_empty() {
+                current = None;
+            }
+        }
+        Ok(found)
+    }
+
     #[expect(
         clippy::disallowed_types,
         reason = "This prepares a CAS transaction for the owned Workspace refs."
@@ -315,6 +527,53 @@ impl TaskCleanupGit {
                 deadline,
             )
             .await
+    }
+
+    /// Re-prove coverage on a staged covered worktree and build its forced
+    /// removal. `self` carries the staged preparation. A mismatch holds the
+    /// staged copy for inspection instead of deleting.
+    #[expect(
+        clippy::disallowed_types,
+        reason = "Task Workspace hands each prepared Git effect to its journaled process lease."
+    )]
+    async fn prepare_staged_covered_removal(
+        &self,
+        step_id: &str,
+        tip: &str,
+        branch_tip: &str,
+        wip_commit: &str,
+        deadline: Instant,
+    ) -> Result<Command> {
+        let command = match self
+            .workspace
+            .prepare_remove_covered_by_wip(
+                &self.preparation,
+                branch_tip,
+                &crate::workspace_git::WipCoverage {
+                    commit: wip_commit,
+                    parent: branch_tip,
+                },
+                deadline,
+            )
+            .await
+        {
+            Ok(command) => command,
+            Err(error) => {
+                crate::logging::record(
+                    &eliot_core::SecretPolicy::default(),
+                    "task.staged_cleanup_held",
+                    &[
+                        ("step", step_id),
+                        ("staged", self.preparation.worktree_path.as_str()),
+                    ],
+                    Some(&error),
+                );
+                return Err(error);
+            }
+        };
+        self.require_archive(&self.refs(deadline).await?, tip, deadline)
+            .await?;
+        Ok(command)
     }
 
     async fn retained_tip(&self) -> Result<String> {
@@ -386,25 +645,50 @@ impl TaskCleanupGit {
         tip: &str,
         deadline: Instant,
     ) -> Result<Option<(Directory, Vec<u8>)>> {
-        let (_, files) = self
+        // The branch tip is the WIP parent exactly when the frozen archive tip
+        // is the WIP commit: the checkout keeps archived dirt by design.
+        let covered = step
             .workspace
-            .removal_candidates(
-                &self.preparation,
-                &[".swarm/task.md".to_owned()],
-                Some(tip),
-                deadline,
-            )
-            .await
-            .map_err(|error| {
-                if error.code == ErrorCode::NotAllowed {
-                    problem(
-                        ErrorCode::Dirty,
-                        "Task Workspace contains uncommitted files outside the generated task card",
+            .wip
+            .as_ref()
+            .filter(|wip| tip == wip.parent)
+            .map(|wip| crate::workspace_git::WipCoverage {
+                commit: wip.commit.as_str(),
+                parent: tip,
+            });
+        let preflight = match &covered {
+            None => {
+                self.workspace
+                    .removal_candidates(
+                        &self.preparation,
+                        &[".swarm/task.md".to_owned()],
+                        Some(tip),
+                        deadline,
                     )
-                } else {
-                    error
-                }
-            })?;
+                    .await
+            }
+            Some(coverage) => {
+                self.workspace
+                    .removal_candidates_covered_by_wip(
+                        &self.preparation,
+                        &[".swarm/task.md".to_owned()],
+                        Some(tip),
+                        coverage,
+                        deadline,
+                    )
+                    .await
+            }
+        };
+        let (_, files) = preflight.map_err(|error| {
+            if error.code == ErrorCode::NotAllowed {
+                problem(
+                    ErrorCode::Dirty,
+                    "Task Workspace contains uncommitted files outside the generated task card",
+                )
+            } else {
+                error
+            }
+        })?;
         let Some(candidate) = files.first() else {
             return Ok(None);
         };
@@ -473,6 +757,10 @@ impl TaskCleanupGit {
             }
             Effect::RemoveWorktree => {
                 self.require_archive(&refs, tip, deadline).await?;
+                if self.discover_staged_sibling(deadline).await?.is_some() {
+                    // A staged covered copy still needs verified deletion.
+                    return Ok(false);
+                }
                 if self
                     .checkout_absent(refs.branch.as_deref(), branch_tip)
                     .await
@@ -502,6 +790,66 @@ fn cleanup_branch_tip<'a>(step: &'a TaskCleanupStep, archive_tip: &'a str) -> &'
         .as_ref()
         .filter(|wip| wip.commit == archive_tip)
         .map_or(archive_tip, |wip| wip.parent.as_str())
+}
+
+/// Staged sibling for covered worktree removal, named from the step id so
+/// concurrent steps never collide. Resume never derives this name: a
+/// crashed step is not re-driven, so its successor discovers the staged
+/// copy from Git registration instead (see discover_staged_sibling). The
+/// sibling shares the worktree's volume, so moving aside is atomic; racing
+/// writers addressed the old path and fail loudly instead of landing
+/// silently.
+fn covered_staging_path(worktree_path: &str, step_id: &str) -> Option<std::path::PathBuf> {
+    let safe: String = step_id
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    std::path::Path::new(worktree_path)
+        .parent()
+        .map(|parent| parent.join(format!(".swarm-staged-{safe}")))
+}
+
+/// Basename proof for the original staging intent: `covered_staging_path`
+/// writes `.swarm-staged-<safe step>` with the same safe alphabet.
+fn staged_sibling_name_valid(path: &std::path::Path) -> bool {
+    const PREFIX: &str = ".swarm-staged-";
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| {
+            name.len() > PREFIX.len()
+                && name.starts_with(PREFIX)
+                && name[PREFIX.len()..]
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        })
+}
+
+/// The staged copy must be the exact managed sibling: its canonical parent
+/// is the original worktree's parent. Anything else keeps its bytes and
+/// refuses instead of guessing.
+fn require_staged_sibling_parent(live: &str, staged: &std::path::Path) -> Result<()> {
+    let refusal = || {
+        problem(
+            ErrorCode::Dirty,
+            "staged covered worktree is outside the managed worktree boundary; refusing to force-delete",
+        )
+    };
+    let live_parent = Path::new(live).parent().ok_or_else(refusal)?;
+    let staged_parent = staged.parent().ok_or_else(refusal)?;
+    let live_id =
+        crate::platform::script_file::directory_identity(live_parent).map_err(|_| refusal())?;
+    let staged_id =
+        crate::platform::script_file::directory_identity(staged_parent).map_err(|_| refusal())?;
+    if live_id != staged_id {
+        return Err(refusal());
+    }
+    Ok(())
 }
 
 fn identity_changed() -> Error {

@@ -320,10 +320,15 @@ pub(super) fn provider_response_route_event_tx(
     terminal_seq: i64,
     now: i64,
 ) -> Result<Option<Event>> {
-    if !core::api::HarnessCapabilities::of(&agent.harness).provider_response_withholding
-        || agent.observe_only
-        || terminal.kind != "turn.completed"
+    if agent.observe_only || terminal.kind != "turn.completed" {
+        return Ok(None);
+    }
+    if terminal.data["outcome"] == "failure"
+        && terminal.data["native_error"]["code"] == core::CYBER_POLICY_REFUSAL
     {
+        return cyber_policy_refusal_event_tx(tx, agent, terminal, terminal_source, now);
+    }
+    if !core::api::HarnessCapabilities::of(&agent.harness).provider_response_withholding {
         return Ok(None);
     }
     match terminal.data["outcome"].as_str() {
@@ -413,6 +418,86 @@ pub(super) fn provider_response_route_event_tx(
         Some(agent_num),
         Some(agent.generation),
         data,
+    )
+    .map(Some)
+}
+
+/// Record the adapter's structured cyber-policy refusal of the exact latest
+/// applied send, with its route, so automatic handoff can answer it once.
+fn cyber_policy_refusal_event_tx(
+    tx: &Transaction<'_>,
+    agent: &Agent,
+    terminal: &core::NativeEvent,
+    terminal_source: &str,
+    now: i64,
+) -> Result<Option<Event>> {
+    let Some(turn_id) = terminal.data["turn_id"]
+        .as_str()
+        .filter(|id| !id.is_empty())
+    else {
+        return Ok(None);
+    };
+    let agent_num = parse_agent_id(&agent.id)?;
+    let task_command: Option<String> = tx
+        .query_row(
+            "SELECT c.id FROM turns t JOIN commands c ON c.id = t.start_command_id
+                 WHERE t.agent = ?1 AND t.generation = ?2 AND t.turn_id = ?3
+                   AND (?4 IS NULL OR c.id = ?4) AND t.state = 'completed'
+                   AND t.outcome = 'failure' AND t.resolution_source IS NULL
+                   AND t.insertion_seq = (
+                       SELECT MAX(latest.insertion_seq) FROM turns latest
+                       WHERE latest.agent = t.agent AND latest.generation = t.generation
+                   )
+                   AND c.target = ?1 AND c.generation = ?2 AND c.verb = 'send'
+                   AND c.turn_id = ?3 AND c.state = 'applied'
+                   AND (SELECT COUNT(*) FROM turns bound
+                        WHERE bound.agent = ?1 AND bound.generation = ?2
+                          AND bound.start_command_id = c.id) = 1
+                   AND NOT EXISTS(
+                       SELECT 1 FROM events refused INDEXED BY events_kind
+                       WHERE refused.kind = ?5 AND refused.agent = ?1
+                         AND refused.generation = ?2
+                         AND json_extract(refused.data, '$.turn_id') = ?3
+                   )",
+            params![
+                agent_num,
+                agent.generation,
+                turn_id,
+                terminal.data["command_id"].as_str(),
+                super::switch::PROVIDER_CYBER_POLICY_REFUSED,
+            ],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(sql_error!())?;
+    let Some(task_command) = task_command else {
+        return Ok(None);
+    };
+    let route_id = agent
+        .profile_snapshot
+        .pointer(&format!(
+            "/{}/route_id",
+            core::AcceptedRouteBinding::SNAPSHOT_FIELD
+        ))
+        .and_then(Value::as_str);
+    insert_daemon_event(
+        tx,
+        now,
+        super::switch::PROVIDER_CYBER_POLICY_REFUSED,
+        "provider",
+        Some(agent_num),
+        Some(agent.generation),
+        json!({
+            "turn_id": turn_id,
+            "task_command": task_command,
+            "profile": agent.profile,
+            "route_id": route_id,
+            "code": core::CYBER_POLICY_REFUSAL,
+            "message": terminal.data["native_error"]["message"]
+                .as_str()
+                .map(|message| core::bound_chars(message, 1024)),
+            "terminal_source": terminal_source,
+        }),
     )
     .map(Some)
 }
@@ -573,8 +658,7 @@ fn is_late_task_fact(event: &NativeEvent) -> bool {
         && matches!(
             event.data["code"].as_str(),
             Some(
-                "task_budget_wall_exhausted"
-                    | "runtime_deadline"
+                "runtime_deadline"
                     | "task_shutdown_interrupt"
                     | "task_turn_control_receipt"
                     | "task_correction_receipt"
@@ -641,18 +725,16 @@ impl Store {
             native_children::require_retained_grant(&self.connection, producer, batch)?;
         }
         let agent = parse_agent_id(&batch.agent_id)?;
-        let Some(source) =
+        if let Some(source) =
             load_source_state(&self.connection, agent, batch.generation, &batch.source)?
-        else {
-            return Ok(None);
-        };
-        let digest = batch.semantic_digest().map_err(|_| {
-            Error::new(
-                ErrorCode::SourceIntegrity,
-                "invalid Agent journal batch digest",
-            )
-        })?;
-        if source.last_batch_id.as_deref() == Some(&batch.batch_id) {
+            && source.last_batch_id.as_deref() == Some(&batch.batch_id)
+        {
+            let digest = batch.semantic_digest().map_err(|_| {
+                Error::new(
+                    ErrorCode::SourceIntegrity,
+                    "invalid Agent journal batch digest",
+                )
+            })?;
             let (Some(first_seq), Some(last_seq)) =
                 (source.last_batch_first_seq, source.last_batch_last_seq)
             else {
@@ -1022,6 +1104,13 @@ impl Store {
             let cursor = (index + 1 == events.len())
                 .then_some(safe_batch.cursor.as_deref())
                 .flatten();
+            let mut data = event.data.clone();
+            if stale
+                && event.kind == "turn.completed"
+                && let Some(fields) = data.as_object_mut()
+            {
+                fields.remove("task_hook_diagnostics");
+            }
             let stored = insert_task_native_event(
                 &tx,
                 EventInsert {
@@ -1036,7 +1125,7 @@ impl Store {
                     payload_digest: Some(&event_payload_digests[index]),
                     subject: None,
                     cause: None,
-                    data: event.data.clone(),
+                    data,
                 },
                 &scope,
                 &runtime.op_id,
@@ -1687,9 +1776,13 @@ impl Store {
             return Err(Error::new(ErrorCode::SourceIntegrity, "source is closed"));
         }
 
-        let stream_gate = gap.source == "stream"
-            && core::api::HarnessCapabilities::of(&agent.harness).stream_failure_closes_input;
-        let closes_input = block_input && stream_gate;
+        let capabilities = core::api::HarnessCapabilities::of(&agent.harness);
+        let stream_gate = gap.source == "stream" && capabilities.stream_failure_closes_input;
+        // The host can re-prove an unavailable view on the same generation.
+        let recoverable_view_gap = capabilities
+            .view_projection_recovery
+            .is_some_and(|recovery| gap.reason.starts_with(recovery.unavailable_prefix));
+        let closes_input = block_input && stream_gate && !recoverable_view_gap;
         let event = insert_daemon_event(
             &tx,
             now,

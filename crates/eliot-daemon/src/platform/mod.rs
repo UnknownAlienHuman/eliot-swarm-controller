@@ -33,6 +33,42 @@ fn io_error(action: &str, error: std::io::Error) -> Error {
     Error::new(ErrorCode::PlatformIo, format!("{action}: {error}"))
 }
 
+pub fn binary_sha256(path: &Path) -> Result<String> {
+    let file = std::fs::File::open(path).map_err(|error| {
+        Error::new(
+            ErrorCode::PlatformIo,
+            format!("open release binary: {error}"),
+        )
+    })?;
+    binary_reader_sha256(file)
+}
+
+pub(crate) fn binary_reader_sha256(file: impl std::io::Read) -> Result<String> {
+    use sha2::{Digest, Sha256};
+    use std::io::{BufRead, BufReader};
+    let mut reader = BufReader::new(file);
+    let mut hash = Sha256::new();
+    loop {
+        let bytes = reader.fill_buf().map_err(|error| {
+            Error::new(
+                ErrorCode::PlatformIo,
+                format!("hash release binary: {error}"),
+            )
+        })?;
+        if bytes.is_empty() {
+            break;
+        }
+        hash.update(bytes);
+        let len = bytes.len();
+        reader.consume(len);
+    }
+    Ok(hash
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect())
+}
+
 /// Return free bytes available to the current owner on the filesystem that
 /// contains `path`.
 pub(crate) fn available_disk_space(path: &Path) -> Result<u64> {

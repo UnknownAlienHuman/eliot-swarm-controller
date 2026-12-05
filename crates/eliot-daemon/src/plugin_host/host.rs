@@ -15,6 +15,8 @@ mod mcp_sources;
 mod native_children;
 mod observation;
 mod reader;
+#[cfg(any(windows, target_os = "linux"))]
+mod runtime_retirement;
 mod source_handoff;
 mod source_intake;
 mod task_runtime;
@@ -42,7 +44,7 @@ use eliot_store::{AgentLossEvidence, OwnedExitProof};
 use serde_json::{Map, Value, json};
 use source_intake::serve_plugin_requests;
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{HashMap, HashSet},
     ffi::OsString,
     future::Future,
     path::{Path, PathBuf},
@@ -172,6 +174,21 @@ async fn wait_for_stop_exit_proof(
         if proof.is_complete() {
             return Ok(proof);
         }
+        #[cfg(windows)]
+        {
+            let key = AgentKey {
+                id: agent.id.clone(),
+                generation: agent.generation,
+            };
+            let actor_present = state.running.lock_recover().contains_key(&key);
+            if proof.process_custody_exited
+                && !proof.native_source_drained
+                && !actor_present
+                && settle_completed_orphan_source_reader(&state, agent, until).await
+            {
+                continue;
+            }
+        }
         if Instant::now() >= until {
             break proof;
         }
@@ -199,6 +216,45 @@ async fn wait_for_stop_exit_proof(
                 .unwrap_or("process/source proof is incomplete"),
         ),
     ))
+}
+
+#[cfg(windows)]
+async fn settle_completed_orphan_source_reader(
+    state: &Arc<HostState>,
+    agent: &Agent,
+    until: Instant,
+) -> bool {
+    let key = AgentKey {
+        id: agent.id.clone(),
+        generation: agent.generation,
+    };
+    let Some(reader) = state.source_readers.lock_recover().get(&key).cloned() else {
+        return false;
+    };
+    if Instant::now() > until {
+        return false;
+    }
+    if !reader.is_finished() {
+        // Process custody is already proven empty and the actor is no longer
+        // registered. Abort only this generation's orphaned reader; the
+        // caller retries until Tokio confirms its future has been dropped.
+        reader.abort();
+        return false;
+    }
+    matches!(
+        timeout_at(
+            until,
+            settle_drained_source_exit(
+                &Arc::downgrade(state),
+                &key,
+                true,
+                true,
+                "owned_source_reader_completed_after_process_exit",
+            ),
+        )
+        .await,
+        Ok(Ok(()))
+    )
 }
 
 pub(crate) type SecretSet = Arc<Mutex<HashSet<String>>>;
@@ -693,6 +749,7 @@ struct HostState {
     late_batch_causes: Mutex<HashMap<AgentKey, String>>,
     planned_restart_cutoff: Mutex<Option<String>>,
     running: Mutex<RunningPlugins>,
+    source_readers: Mutex<HashMap<AgentKey, tokio::task::AbortHandle>>,
     planned_stops: Mutex<HashMap<AgentKey, Arc<Mutex<Option<DeferredLoss>>>>>,
     startup_gate: AsyncMutex<()>,
     startup_closed: AtomicBool,
@@ -701,6 +758,20 @@ struct HostState {
     discovery_closed: AtomicBool,
     reader_slots: Arc<Semaphore>,
     launch_reader_slots: Arc<Semaphore>,
+}
+
+fn spawn_tracked_source_reader(
+    state: &Arc<HostState>,
+    key: &AgentKey,
+    connection: PluginConnection,
+    source: EventSource,
+) -> tokio::task::JoinHandle<()> {
+    let reader = tokio::spawn(serve_plugin_requests(connection, source));
+    state
+        .source_readers
+        .lock_recover()
+        .insert(key.clone(), reader.abort_handle());
+    reader
 }
 
 struct AgentActorConfig {
@@ -969,48 +1040,58 @@ impl PluginHost {
         generation: i64,
         identity: &ProcessIdentity,
     ) -> Result<()> {
-        let local_namespace = self.state.store.lock().await.custody_namespace()?;
-        let result = if namespace != local_namespace {
-            Err(Error::new(
-                ErrorCode::ProcessCustodyForeign,
-                "Retained Runtime custody belongs to another data-directory binding",
-            ))
-        } else {
-            #[cfg(windows)]
-            {
-                let job = crate::platform::custody::agent_custody_name(namespace, key, generation);
-                runtime_platform::terminate_retained(
-                    identity,
-                    &job,
-                    Instant::now() + STOP_GRACE + STOP_GRACE,
-                )
-                .await
-            }
-            #[cfg(target_os = "linux")]
-            {
-                let _ = (key, generation);
-                (|| {
-                    if runtime_platform::namespace_ended(identity)? {
-                        return Ok(());
-                    }
-                    // A live sibling can be signalled by pinned birth. Its
-                    // escaped descendants cannot be ruled out in this image.
-                    match runtime_platform::DetachedProcess::open(identity.clone()) {
-                        Ok(process) => process.terminate()?,
-                        Err(error) if error.code == ErrorCode::ProcessGone => {}
-                        Err(error) => return Err(error),
-                    }
-                    Err(Error::new(
-                        ErrorCode::ProcessCustodyUnproven,
-                        "Runtime custody stays reserved until its old PID namespace exits",
-                    ))
-                })()
-            }
-        };
+        let result = self
+            .stop_retained_runtime(namespace, key, generation, identity)
+            .await;
         if let Err(error) = &result {
             self.report_runtime_custody(scope, identity, error).await?;
         }
         result
+    }
+
+    #[cfg(any(windows, target_os = "linux"))]
+    async fn stop_retained_runtime(
+        &self,
+        namespace: &str,
+        key: &str,
+        generation: i64,
+        identity: &ProcessIdentity,
+    ) -> Result<()> {
+        let local_namespace = self.state.store.lock().await.custody_namespace()?;
+        if namespace != local_namespace {
+            return Err(Error::new(
+                ErrorCode::ProcessCustodyForeign,
+                "Retained Runtime custody belongs to another data-directory binding",
+            ));
+        }
+        #[cfg(windows)]
+        {
+            let job = crate::platform::custody::agent_custody_name(namespace, key, generation);
+            runtime_platform::terminate_retained(
+                identity,
+                &job,
+                Instant::now() + STOP_GRACE + STOP_GRACE,
+            )
+            .await
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let _ = (key, generation);
+            if runtime_platform::namespace_ended(identity)? {
+                return Ok(());
+            }
+            // A live sibling can be signalled by pinned birth. Its
+            // escaped descendants cannot be ruled out in this image.
+            match runtime_platform::DetachedProcess::open(identity.clone()) {
+                Ok(process) => process.terminate()?,
+                Err(error) if error.code == ErrorCode::ProcessGone => {}
+                Err(error) => return Err(error),
+            }
+            Err(Error::new(
+                ErrorCode::ProcessCustodyUnproven,
+                "Runtime custody stays reserved until its old PID namespace exits",
+            ))
+        }
     }
 
     #[expect(
@@ -1110,6 +1191,17 @@ impl PluginHost {
                 if agent.observe_only || agent.generation == 0 {
                     continue;
                 }
+                #[cfg(any(windows, target_os = "linux"))]
+                if self.has_refused_runtime_retirement(&agent)? {
+                    readbacks.push(eliot_store::AgentRuntimeReadback {
+                        agent: agent.id,
+                        generation: agent.generation,
+                        outcome: eliot_store::RuntimeReadback::Refused(
+                            "The retained Runtime is pending retirement",
+                        ),
+                    });
+                    continue;
+                }
                 let source =
                     replay_agent_source(&self.state, &agent.id, agent.generation, false).await;
                 #[cfg(any(windows, target_os = "linux"))]
@@ -1202,36 +1294,7 @@ impl PluginHost {
         Ok(events)
     }
 
-    #[cfg(any(windows, target_os = "linux"))]
-    async fn retire_refused_agent(&self, agent: &Agent) -> Result<()> {
-        let identity = match self.stop_recorded_agent_runtime(agent).await {
-            Ok(Some(identity)) => identity,
-            Ok(None) => return Ok(()),
-            Err(error) => {
-                crate::logging::record(
-                    &SecretPolicy::default(),
-                    "daemon.refused_runtime_stop_unconfirmed",
-                    &[("agent", &agent.id)],
-                    Some(&error),
-                );
-                return Ok(());
-            }
-        };
-        if let Err(error) =
-            replay_agent_source(&self.state, &agent.id, agent.generation, true).await
-        {
-            let scope = ExecutionScope::AgentGeneration {
-                agent_id: agent.id.clone(),
-                generation: agent.generation,
-            };
-            self.report_runtime_custody(&scope, &identity, &error)
-                .await?;
-            return Err(error);
-        }
-        Ok(())
-    }
-
-    #[cfg(any(windows, target_os = "linux"))]
+    #[cfg(windows)]
     async fn stop_recorded_agent_runtime(&self, agent: &Agent) -> Result<Option<ProcessIdentity>> {
         let Some(identity) = self.agent_plugin_identity(agent).await? else {
             return Ok(None);
@@ -1385,14 +1448,7 @@ impl PluginHost {
                 "Authenticated Agent Runtime differs from the retained start or native session",
             ));
         }
-        let manifest: PluginManifest = serde_json::from_value(readback["manifest"].clone())
-            .map_err(|_| {
-                Error::new(
-                    ErrorCode::Unsupported,
-                    "Retained Codex Runtime has no compatible manifest",
-                )
-            })?;
-        manifest_source_plan(&manifest, &agent.harness)?;
+        let manifest = compatible_manifest(readback["manifest"].clone(), &agent.harness)?;
         let verbs = manifest.verbs.into_iter().collect();
         let credential = bootstrap.source_credential();
         let (target_environment, _) = build_target_environment(
@@ -1485,7 +1541,9 @@ impl PluginHost {
                 },
             }),
         );
-        let event_task = tokio::spawn(serve_plugin_requests(
+        let event_task = spawn_tracked_source_reader(
+            &self.state,
+            &key,
             connection,
             EventSource {
                 store: Arc::clone(&self.state.store),
@@ -1501,7 +1559,7 @@ impl PluginHost {
                 command_guard_policy,
                 journal: Some(journal.clone()),
             },
-        ));
+        );
         let actor = actor::ReadyAgentActor {
             state: Arc::downgrade(&self.state),
             monitoring: self.state.monitoring.clone(),
@@ -1559,6 +1617,7 @@ impl PluginHost {
                 late_batch_causes: Mutex::new(HashMap::new()),
                 planned_restart_cutoff: Mutex::new(None),
                 running: Mutex::new(RunningPlugins::default()),
+                source_readers: Mutex::new(HashMap::new()),
                 planned_stops: Mutex::new(HashMap::new()),
                 startup_gate: AsyncMutex::new(()),
                 startup_closed: AtomicBool::new(false),
@@ -1750,13 +1809,13 @@ impl PluginHost {
                         "Store did not commit the generation credential before plugin start",
                     )
                 })?;
-            let receipt = if HarnessCapabilities::of(&agent.harness).owner_rules_delivery
-                != eliot_core::api::OwnerRulesDeliveryMethod::FirstInput
-            {
-                store.get_agent_owner_rules_delivery(&agent.id)?
-            } else {
-                None
-            };
+            let delivery = HarnessCapabilities::of(&agent.harness).owner_rules_delivery;
+            let receipt = store
+                .get_agent_owner_rules_delivery(&agent.id)?
+                .filter(|receipt| {
+                    delivery != eliot_core::api::OwnerRulesDeliveryMethod::FirstInput
+                        && receipt.method == delivery
+                });
             (token, receipt)
         };
         let owner_rules = owner_rules_receipt
@@ -1775,6 +1834,20 @@ impl PluginHost {
             &agent,
             &agent_token,
         )?;
+        if self
+            .state
+            .store
+            .lock()
+            .await
+            .get_workspace(&agent.id)?
+            .is_some_and(|workspace| {
+                workspace.start_command_id == command.id
+                    && workspace.target_generation == agent.generation
+            })
+            && let Some(environment) = target_environment.as_object_mut()
+        {
+            add_checkout_evidence_environment(environment, workspace, &command.id);
+        }
         // A harness self-check Agent runs real tool turns, so unlike a
         // provider probe it keeps the ordinary MCP identity environment.
         let mcp_environment = if agent.is_automatic_provider_probe()
@@ -2016,7 +2089,9 @@ impl PluginHost {
         let stderr_view = stderr_capture.view();
 
         let client = connection.client();
-        let event_task = tokio::spawn(serve_plugin_requests(
+        let event_task = spawn_tracked_source_reader(
+            &self.state,
+            &key,
             connection,
             EventSource {
                 store: Arc::clone(&self.state.store),
@@ -2032,7 +2107,7 @@ impl PluginHost {
                 command_guard_policy: CommandGuardPolicy::from_profile(&agent.profile_snapshot)?,
                 journal: Some(journal.clone()),
             },
-        ));
+        );
         let (message_tx, message_rx) = mpsc::channel(16);
         let (started_tx, started_rx) = oneshot::channel();
         let actor_key = key.clone();
@@ -3823,7 +3898,8 @@ async fn initialize_agent(actor: &AgentActorConfig, client: &PluginClient) -> Re
         .call(
             "initialize",
             json!({
-                "protocol": "eliot-plugin/1",
+                "protocol": eliot_plugin::protocol::PLUGIN_PROTOCOL,
+                "protocol_range": eliot_plugin::protocol::PLUGIN_PROTOCOL_RANGE,
                 "credential": actor.plugin_credential,
                 "instance_dir": actor.instance_dir,
                 "store_root": actor.store_root,
@@ -3833,14 +3909,12 @@ async fn initialize_agent(actor: &AgentActorConfig, client: &PluginClient) -> Re
         )
         .await
         .map_err(|error| redact_native_error(error, &actor.source_credentials))?;
-    let manifest: PluginManifest = serde_json::from_value(init).map_err(|_| {
-        Error::new(
-            ErrorCode::Unsupported,
-            "Agent plugin returned a malformed manifest",
-        )
-    })?;
+    let mut manifest = compatible_manifest(init, &actor.agent.harness)?;
     require_proxy_capability(&actor.agent.profile_snapshot, &manifest)?;
-    let source_plan = manifest_source_plan(&manifest, &actor.agent.harness)?;
+    let plan = manifest
+        .sources
+        .remove("controlled")
+        .ok_or_else(unsupported_manifest)?;
     if !manifest
         .verbs
         .iter()
@@ -3859,13 +3933,6 @@ async fn initialize_agent(actor: &AgentActorConfig, client: &PluginClient) -> Re
         &actor.key,
         manifest.verbs.into_iter().collect(),
     )?;
-    let plan: BTreeMap<String, String> =
-        serde_json::from_value(source_plan.clone()).map_err(|_| {
-            Error::new(
-                ErrorCode::Internal,
-                "validated source plan could not be decoded",
-            )
-        })?;
     let state = actor.state.upgrade().ok_or_else(|| {
         Error::new(
             ErrorCode::Unknown,
@@ -3882,7 +3949,7 @@ async fn initialize_agent(actor: &AgentActorConfig, client: &PluginClient) -> Re
             now_ms(),
         )?;
     }
-    Ok(source_plan)
+    Ok(json!(plan))
 }
 
 fn require_proxy_capability(profile: &Value, manifest: &PluginManifest) -> Result<()> {
@@ -4626,6 +4693,23 @@ fn validate_agent_command_result(value: Value, harness: &str, command: &Command)
     let verb = command.verb.as_str();
     match value.get("state").and_then(Value::as_str) {
         Some("applied") if verb == "send" => validate_send_result(value),
+        // A natively queued send stays dispatched until its exact
+        // turn.started associates it (see execute_send_command): dropping it
+        // here strands a delivered input as unknown.
+        Some("queued") if verb == "send" => {
+            if value
+                .get("turn_id")
+                .and_then(Value::as_str)
+                .is_some_and(|id| !id.trim().is_empty())
+            {
+                Ok(value)
+            } else {
+                Err(Error::new(
+                    ErrorCode::Unknown,
+                    "plugin send response did not include its exact turn association",
+                ))
+            }
+        }
         Some("applied")
             if verb == "configure"
                 && HarnessCapabilities::of(harness).configure_reports_accepted_model =>
@@ -4800,17 +4884,22 @@ fn validate_shutdown(value: Value) -> Result<Value> {
     }
 }
 
-fn manifest_source_plan(manifest: &PluginManifest, harness: &str) -> Result<Value> {
+/// Only the capabilities understood by this host can reach an effect or a
+/// Store ownership grant. Optional future entries do not affect the rest.
+fn compatible_manifest(value: Value, harness: &str) -> Result<PluginManifest> {
+    let mut manifest: PluginManifest =
+        serde_json::from_value(value).map_err(|_| unsupported_manifest())?;
+    manifest.validate_version()?;
+    let capabilities =
+        HarnessCapabilities::for_harness(harness).ok_or_else(unsupported_manifest)?;
     if manifest.name != harness
-        || manifest.protocol != "eliot-plugin/1"
         || !manifest.available
         || manifest.mode != "per_agent"
-        || manifest.version.trim().is_empty()
+        || manifest.features.start_requires_input
     {
         return Err(unsupported_manifest());
     }
 
-    let verbs: HashSet<_> = manifest.verbs.iter().map(String::as_str).collect();
     let implemented_verbs = [
         "launch",
         "send",
@@ -4827,71 +4916,47 @@ fn manifest_source_plan(manifest: &PluginManifest, harness: &str) -> Result<Valu
         "configure",
         "compact",
     ];
+    manifest.verbs.retain(|verb| {
+        (implemented_verbs.contains(&verb.as_str())
+            || capabilities.manifest_extra_verbs.contains(&verb.as_str()))
+            && (verb != "compact" || capabilities.compact)
+    });
+    let verbs: HashSet<_> = manifest.verbs.iter().map(String::as_str).collect();
     if verbs.len() != manifest.verbs.len()
-        || verbs.len() < 3
         || !["launch", "send", "stop"]
             .iter()
             .all(|required| verbs.contains(required))
-        || verbs.iter().any(|verb| {
-            !implemented_verbs.contains(verb)
-                && !HarnessCapabilities::of(harness)
-                    .manifest_extra_verbs
-                    .contains(verb)
-        })
-        || !manifest.child_verbs.is_empty()
-        || manifest.features.start_requires_input
-        || (manifest.features.native_children
-            && eliot_core::native_child_families_for_harness(harness).is_none())
     {
         return Err(unsupported_manifest());
     }
-
-    if HarnessCapabilities::for_harness(harness).is_none() {
-        return Err(unsupported_manifest());
-    }
-    if verbs.contains("compact") && !HarnessCapabilities::of(harness).compact {
-        return Err(unsupported_manifest());
-    }
+    manifest.child_verbs.clear();
+    manifest.features.native_children &=
+        eliot_core::native_child_families_for_harness(harness).is_some();
     let mandatory_families = ["message", "session", "turn"];
     let allowed_families = ["message", "request", "session", "tool", "turn"];
-    if manifest
-        .sources
-        .keys()
-        .any(|mode| !matches!(mode.as_str(), "controlled" | "observed"))
-    {
-        return Err(unsupported_manifest());
-    }
-    match manifest.sources.get("observed") {
-        Some(observed)
-            if manifest.features.observe
-                && !observed.is_empty()
-                && observed.iter().all(|(family, mechanism)| {
-                    allowed_families.contains(&family.as_str()) && mechanism == "native_read"
-                }) => {}
-        None if !manifest.features.observe => {}
-        _ => return Err(unsupported_manifest()),
-    }
+    manifest.sources.retain(|mode, families| {
+        let mechanism = match mode.as_str() {
+            "controlled" => "stream",
+            "observed" if manifest.features.observe => "native_read",
+            _ => return false,
+        };
+        families.retain(|family, declared| {
+            allowed_families.contains(&family.as_str()) && declared == mechanism
+        });
+        !families.is_empty()
+    });
+    manifest.features.observe = manifest.sources.contains_key("observed");
     let controlled = manifest
         .sources
         .get("controlled")
         .ok_or_else(unsupported_manifest)?;
-    if controlled
-        .keys()
-        .any(|family| !allowed_families.contains(&family.as_str()))
-        || mandatory_families
-            .iter()
-            .any(|family| controlled.get(*family).map(String::as_str) != Some("stream"))
-        || controlled.values().any(|mechanism| mechanism != "stream")
+    if !mandatory_families
+        .iter()
+        .all(|family| controlled.contains_key(*family))
     {
         return Err(unsupported_manifest());
     }
-
-    Ok(Value::Object(
-        controlled
-            .iter()
-            .map(|(family, mechanism)| (family.clone(), Value::String(mechanism.clone())))
-            .collect(),
-    ))
+    Ok(manifest)
 }
 
 fn unsupported_manifest() -> Error {
@@ -5296,6 +5361,72 @@ fn validate_managed_start_profile(agent: &Agent) -> Result<Map<String, Value>> {
             error
         }
     })
+}
+
+fn add_checkout_evidence_environment(
+    environment: &mut Map<String, Value>,
+    workspace: &str,
+    start: &str,
+) {
+    // Named hooks extend Git's existing hooks. Git invokes this callback only
+    // inside the harness process tree and supplies the exact committed new ref.
+    const HOOK: &str = r#"sh -c '
+[ "$1" = committed ] || exit 0
+while read -r old new ref; do
+    [ "$ref" = HEAD ] || continue
+    case "$new" in ref:refs/heads/*) ;; *) continue ;; esac
+    dir=$(git rev-parse --absolute-git-dir 2>/dev/null) || exit 0
+    expected=$(unset $(git rev-parse --local-env-vars); git -C "$ELIOT_CHECKOUT_WORKTREE" rev-parse --absolute-git-dir 2>/dev/null) || exit 0
+    [ "$dir" = "$expected" ] || exit 0
+    row=$(git reflog show -1 --date=unix --format="%gs%x09%gD%x09%H" HEAD 2>/dev/null) || exit 0
+    [ -n "$row" ] || exit 0
+    path="$dir/swarm-checkouts-$ELIOT_CHECKOUT_START"
+    [ ! -L "$path" ] || exit 0
+    if [ -f "$path" ] && [ "$(wc -c < "$path")" -ge 65536 ]; then exit 0; fi
+    printf "%s\t%s\n" "${new#ref:refs/heads/}" "$row" >> "$path"
+done
+exit 0' --"#;
+    let count = environment
+        .iter()
+        .find(|(key, _)| key.eq_ignore_ascii_case("GIT_CONFIG_COUNT"));
+    let index = match count {
+        Some((_, value)) => match value.as_str().and_then(|count| count.parse::<u16>().ok()) {
+            Some(index) if index <= u16::MAX - 2 => index,
+            _ => return,
+        },
+        None => 0,
+    };
+    insert_environment(
+        environment,
+        "ELIOT_CHECKOUT_WORKTREE",
+        eliot_core::display_path(workspace),
+    );
+    insert_environment(
+        environment,
+        "ELIOT_CHECKOUT_START",
+        eliot_core::api::inference::sha256_hex(start.as_bytes()),
+    );
+    insert_environment(environment, "GIT_CONFIG_COUNT", (index + 2).to_string());
+    for (offset, key, value) in [
+        (
+            0,
+            "hook.swarm-checkout-evidence.event",
+            "reference-transaction",
+        ),
+        (1, "hook.swarm-checkout-evidence.command", HOOK),
+    ] {
+        let entry = index + offset;
+        insert_environment(
+            environment,
+            &format!("GIT_CONFIG_KEY_{entry}"),
+            key.to_owned(),
+        );
+        insert_environment(
+            environment,
+            &format!("GIT_CONFIG_VALUE_{entry}"),
+            value.to_owned(),
+        );
+    }
 }
 
 fn build_target_environment(
@@ -5801,6 +5932,7 @@ async fn settle_drained_source_exit(
             let events = store.record_owned_reader_drained(&key.id, key.generation, now_ms())?;
             host.bus.publish(&events);
             drop(store);
+            host.source_readers.lock_recover().remove(key);
             if native_children::has_native_child_grant(&host.store, &key.id).await? {
                 native_children::mark_children_unavailable(
                     &host.store,

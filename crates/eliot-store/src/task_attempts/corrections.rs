@@ -160,28 +160,22 @@ pub(super) fn pick_task_corrections_tx(
     for (row, (_, reason)) in outboxes.iter().enumerate() {
         for (index, delivery) in reason.corrections.iter().enumerate() {
             if delivery.rev == scope.rev && matches!(delivery.state, DeliveryState::Stored) {
-                let (text, admitted_at) =
+                let (text, control_seq) =
                     super::turn_control::retained_correction_on(tx, scope, &delivery.envelope)?;
-                pending.push((
-                    admitted_at,
-                    delivery.envelope.envelope_id.clone(),
-                    row,
-                    index,
-                    text,
-                ));
+                pending.push((control_seq, row, index, text));
             }
         }
     }
     if pending.is_empty() {
         return Ok(request);
     }
-    pending.sort_unstable_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
+    pending.sort_unstable_by_key(|(control_seq, ..)| *control_seq);
     let runtime = task_source_runtime_on(tx, scope)?.ok_or_else(invalid_receipt)?;
     let mut selected = Vec::new();
     let mut changed = std::collections::BTreeSet::new();
     let mut bindings = Vec::new();
     let mut bytes = 0;
-    for (_, _, row, index, text) in pending.into_iter().take(32) {
+    for (_, row, index, text) in pending.into_iter().take(32) {
         bytes += text.len();
         if bytes > core::limits::MAX_TEXT_BYTES {
             break;

@@ -3,7 +3,7 @@
 use super::*;
 use eliot_core::api::{
     TaskCreateRequest, TaskMutationResponse, TriggerAction, TriggerFolderIntakeRequest,
-    TriggerFolderSource, TriggersDefinition,
+    TriggerFolderSource,
 };
 use serde::{Deserialize, Serialize};
 
@@ -61,7 +61,7 @@ impl Store {
             Some(trigger),
             |tx, _| {
                 let (folder, template) =
-                    accepted_folder_trigger_on(tx, trigger.trigger_id, firing.revision)?;
+                    accepted_folder_trigger_on(tx, trigger.trigger_id, Some(firing.revision))?;
                 validate_folder_input(&input, &folder, &template)?;
                 admit_folder_task_tx(tx, &input, None, &firing.id, secrets, now)
             },
@@ -83,8 +83,13 @@ impl Store {
         }
         let payload = request.clone();
         self.folder_task_admission_tx(&request.id, &payload, secrets, now, None, |tx, _| {
-            let (folder, template) =
-                accepted_folder_trigger_on(tx, &request.trigger_id, request.expected_rev)?;
+            if definitions::triggers_revision(tx)? != request.expected_rev {
+                return Err(Error::new(
+                    ErrorCode::StaleRevision,
+                    "trigger definition changed before folder intake",
+                ));
+            }
+            let (folder, template) = accepted_folder_trigger_on(tx, &request.trigger_id, None)?;
             validate_folder_input(&input, &folder, &template)?;
             admit_folder_task_tx(
                 tx,
@@ -149,7 +154,7 @@ fn admit_folder_task_tx(
             "folder Task project changed before admission",
         ));
     }
-    let (workflow_revision, _) = tasks::budget_workflow(tx)?;
+    let (workflow_revision, _) = tasks::accepted_task_workflow(tx)?;
     if workflow_revision != input.workflow_revision {
         return Err(Error::new(
             ErrorCode::BadState,
@@ -186,19 +191,19 @@ fn admission_outcome(
 fn accepted_folder_trigger_on(
     tx: &Transaction<'_>,
     trigger_id: &str,
-    revision: i64,
+    firing_revision: Option<i64>,
 ) -> Result<(TriggerFolderSource, Box<core::api::TaskDefinition>)> {
-    let pending_revision: Option<Option<i64>> = tx
+    let checkpoint: Option<(i64, Option<i64>)> = tx
         .query_row(
-            "SELECT pending_revision FROM trigger_checkpoints
-             WHERE trigger_id=?1 AND revision=?2 AND enabled=1 AND retired=0
-               AND disabled_reason IS NULL",
-            params![trigger_id, revision],
-            |row| row.get(0),
+            "SELECT revision, pending_revision FROM trigger_checkpoints
+             WHERE trigger_id=?1 AND enabled=1 AND retired=0 AND disabled_reason IS NULL
+               AND (?2 IS NULL OR revision=?2)",
+            params![trigger_id, firing_revision],
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()
         .map_err(sql_error!())?;
-    let Some(pending_revision) = pending_revision else {
+    let Some((revision, pending_revision)) = checkpoint else {
         return Err(Error::new(
             ErrorCode::StaleRevision,
             "folder trigger is disabled or its revision changed",
@@ -210,22 +215,8 @@ fn accepted_folder_trigger_on(
             "folder trigger is waiting for an earlier revision's firing",
         ));
     }
-    let encoded: String = tx
-        .query_row(
-            "SELECT definition FROM accepted_definitions
-             WHERE kind='triggers' AND revision=?1",
-            [revision],
-            |row| row.get(0),
-        )
-        .optional()
-        .map_err(sql_error!())?
+    let definition = definitions::triggers_at_revision(tx, revision)?
         .ok_or_else(|| Error::new(ErrorCode::StaleRevision, "folder trigger revision expired"))?;
-    let definition: TriggersDefinition = serde_json::from_str(&encoded).map_err(|_| {
-        Error::new(
-            ErrorCode::SourceIntegrity,
-            "accepted triggers are unreadable",
-        )
-    })?;
     let trigger = definition
         .triggers
         .into_iter()

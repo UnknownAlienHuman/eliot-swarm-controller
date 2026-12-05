@@ -10,6 +10,74 @@ pub use eliot_core::rpc::{RpcError, RpcRequest, RpcResponse};
 pub use eliot_core::{AgentStartParams, NativeStoreBinding, ProfileStoreResult};
 use eliot_core::{ContextItem, Error, SessionUsage};
 
+/// Version 1 of the local adapter connection. The unqualified legacy name
+/// denotes minor 0 and is also the family name in a range offer.
+pub const PLUGIN_PROTOCOL: &str = "eliot-plugin/1";
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct PluginProtocolRange {
+    pub min: u16,
+    pub max: u16,
+}
+
+impl PluginProtocolRange {
+    fn select(self, offered: Self) -> eliot_core::Result<PluginProtocolVersion> {
+        let min = offered.min.max(self.min);
+        let max = offered.max.min(self.max);
+        if min > max {
+            return Err(unsupported_plugin_protocol());
+        }
+        Ok(PluginProtocolVersion(max))
+    }
+}
+
+pub const PLUGIN_PROTOCOL_RANGE: PluginProtocolRange = PluginProtocolRange { min: 0, max: 0 };
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PluginProtocolVersion(u16);
+
+impl PluginProtocolVersion {
+    fn parse(wire: &str) -> eliot_core::Result<Self> {
+        if wire == PLUGIN_PROTOCOL {
+            return Ok(Self(0));
+        }
+        let minor = wire
+            .strip_prefix(PLUGIN_PROTOCOL)
+            .and_then(|suffix| suffix.strip_prefix('.'))
+            .ok_or_else(unsupported_plugin_protocol)?;
+        let version = minor
+            .parse::<u16>()
+            .ok()
+            .filter(|version| version.to_string() == minor)
+            .ok_or_else(unsupported_plugin_protocol)?;
+        Ok(Self(version))
+    }
+
+    fn wire_name(self) -> String {
+        if self.0 == 0 {
+            PLUGIN_PROTOCOL.to_owned()
+        } else {
+            format!("{PLUGIN_PROTOCOL}.{}", self.0)
+        }
+    }
+}
+
+fn unsupported_plugin_protocol() -> Error {
+    Error::new(
+        ErrorCode::UnsupportedProtocolVersion,
+        "No compatible local plugin protocol revision",
+    )
+}
+
+pub fn validate_plugin_protocol(wire: &str) -> eliot_core::Result<()> {
+    let selected = PluginProtocolVersion::parse(wire)?;
+    if !(PLUGIN_PROTOCOL_RANGE.min..=PLUGIN_PROTOCOL_RANGE.max).contains(&selected.0) {
+        return Err(unsupported_plugin_protocol());
+    }
+    Ok(())
+}
+
 /// Live session usage sample sent to the bound daemon source without adding a
 /// native event row. `turn_id` is an optional source authority check only;
 /// the usage snapshot remains session scoped.
@@ -153,7 +221,7 @@ impl PluginManifest {
         Self {
             name: name.to_owned(),
             version: version.to_owned(),
-            protocol: "eliot-plugin/1".to_owned(),
+            protocol: PLUGIN_PROTOCOL.to_owned(),
             available: true,
             mode: "per_agent".to_owned(),
             verbs: verbs.iter().map(|verb| (*verb).to_owned()).collect(),
@@ -162,6 +230,24 @@ impl PluginManifest {
             sources,
             proxy: proxy.to_owned(),
         }
+    }
+
+    pub fn with_protocol(mut self, selected: PluginProtocolVersion) -> Self {
+        self.protocol = selected.wire_name();
+        self
+    }
+
+    /// Validate the selected wire revision independently of the adapter's
+    /// package release version. Prereleases and build metadata are allowed.
+    pub fn validate_version(&self) -> eliot_core::Result<()> {
+        validate_plugin_protocol(&self.protocol)?;
+        semver::Version::parse(&self.version).map_err(|_| {
+            Error::new(
+                ErrorCode::Unsupported,
+                "Plugin manifest version must be a semantic package version",
+            )
+        })?;
+        Ok(())
     }
 }
 
@@ -191,7 +277,11 @@ pub struct ProfileStoreParams {
 pub struct NativeArchiveParams {
     pub profile: Value,
     pub native_ref: String,
-    /// Retained store selectors for a store-bound metadata reader.
+    /// Read-only verification of an already retired, empty legacy store.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub verify_retired_store: bool,
+    /// Prepared environment for a workspace-bound reader or retained store
+    /// selectors for a store-bound reader.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_environment: Option<Value>,
     /// The Agent whose frozen store the reader must prove it serves before
@@ -207,6 +297,13 @@ pub struct NativeArchiveParams {
     /// to (OpenCode). Absent for harnesses without a directory-bound server.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RetiredNativeStore {
+    pub path: std::path::PathBuf,
+    pub shared: bool,
 }
 
 /// Bind an archived-session fact and the subsequent native operations to the
@@ -255,6 +352,9 @@ pub struct ModelListParams {
     pub workspace: Option<String>,
     #[serde(default)]
     pub part: ModelListPart,
+    /// Check the frozen profile's selected program against the exact model.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub qualify_cyber_access_program: bool,
 }
 
 /// Host-owned scratch subtree for OpenCode's short-lived reader credentials.
@@ -407,12 +507,31 @@ pub struct DiscoverParams {
 #[derive(Deserialize)]
 pub struct InitializeParams {
     pub protocol: String,
+    #[serde(default)]
+    pub protocol_range: Option<PluginProtocolRange>,
     pub credential: String,
     pub instance_dir: String,
     #[serde(default)]
     pub store_root: Option<String>,
     #[serde(default = "empty_object")]
     pub config: Value,
+}
+
+impl InitializeParams {
+    /// Select the highest shared minor before accepting initialization. A
+    /// peer without a range offers only the revision named in `protocol`.
+    pub fn select_protocol(&self) -> eliot_core::Result<PluginProtocolVersion> {
+        let requested = PluginProtocolVersion::parse(&self.protocol)?;
+        let offered = match self.protocol_range {
+            Some(range) if self.protocol == PLUGIN_PROTOCOL => range,
+            Some(_) => return Err(unsupported_plugin_protocol()),
+            None => PluginProtocolRange {
+                min: requested.0,
+                max: requested.0,
+            },
+        };
+        PLUGIN_PROTOCOL_RANGE.select(offered)
+    }
 }
 
 pub use eliot_core::CommandVerb as AgentCommandVerb;

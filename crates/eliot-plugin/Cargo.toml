@@ -9,6 +9,8 @@ workspace = true
 
 [dependencies]
 eliot-core.workspace = true
+# Reuse the workspace's existing MIT OR Apache-2.0 SemVer parser.
+semver = "1.0.28"
 futures-util.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -24,6 +26,7 @@ windows-sys = { workspace = true, features = [
     "Win32_Security_Cryptography_Sip",
     "Win32_Security_WinTrust",
     "Win32_Storage_FileSystem",
+    "Win32_System_JobObjects",
     "Win32_System_SystemInformation",
     "Win32_System_Threading",
 ] }

@@ -48,13 +48,22 @@ impl Router {
     ) -> Result<OwnerProjection> {
         let readers = Arc::clone(&self.inner.projection_readers);
         let confirmed = self.confirmed_stuck();
-        tokio::task::spawn_blocking(move || {
+        let mut projection = tokio::task::spawn_blocking(move || {
             readers.read(|store| {
                 store.owner_projection_from_snapshot(super::now_ms(), &confirmed, page)
             })
         })
         .await
-        .map_err(|_| Error::new(ErrorCode::Internal, "owner projection reader failed"))?
+        .map_err(|_| Error::new(ErrorCode::Internal, "owner projection reader failed"))??;
+        for item in &mut projection.items {
+            if item.kind == OwnerInboxKind::HarnessAuth
+                && !super::auth_login::supports_login(&item.subject)
+            {
+                item.choices.retain(|choice| choice.method != "auth.login");
+                item.detail = Some("Use the harness's own sign-in to restore access.".to_owned());
+            }
+        }
+        Ok(projection)
     }
 
     pub(super) async fn read_owner_inbox_counts(
@@ -234,10 +243,6 @@ impl Router {
                             .turn_resolve(RpcParams::new(&action.args), principal)
                             .await
                             .map(RpcReply::into_value),
-                        "task.budget.approve" => self
-                            .task_budget_approve(RpcParams::new(&action.args), principal)
-                            .await
-                            .map(RpcReply::into_value),
                         "task.gate.decide" => self
                             .task_gate_decide(RpcParams::new(&action.args), principal)
                             .await
@@ -299,8 +304,12 @@ impl Router {
             }
             store.missing_work(&request, &item, super::now_ms())?
         };
+        crate::git_monitor::GitProbe::check_work_commit_request(&request)?;
+        let (_, common) = crate::workspace_git::WorkspaceGit::new()?
+            .repository_identity(&work.repo)
+            .await?;
         let ref_tip = crate::git_monitor::GitProbe::new()?
-            .verify_work_commit(&work, &request)
+            .verify_work_commit(&work, &request, &common)
             .await?;
         let proof = WorkCommitProof {
             observation_seq: request.observation_seq,

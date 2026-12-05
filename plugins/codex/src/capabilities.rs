@@ -2,9 +2,8 @@
 
 use eliot_core::api::harness::{
     AdhocEffort, LaunchDefaultPolicy, LegacyPreWriteRefusal, NativeAccessBounds,
-    NativeAuthCapability, NativeAuthCheck, NativeAuthCommand, NativeAuthInvocation,
-    NativeAuthState, NativeQuotaReadback, NativeRoute, ProfileCapabilities,
-    ProfileFieldDeclaration, QuotaResetUnit, QuotaWindowProjection, QuotaWindowSlot,
+    NativeQuotaReadback, NativeRoute, ProfileCapabilities, ProfileFieldDeclaration, QuotaResetUnit,
+    QuotaWindowProjection, QuotaWindowSlot,
 };
 use eliot_core::api::native_profile::{COMMON_EFFORTS, NativeSubagentsPolicy};
 use eliot_core::api::{
@@ -95,6 +94,7 @@ pub fn declaration() -> HarnessCapabilities {
             &[
                 ("0.172.0", TaskHookSurface::CodexAppServer0172),
                 ("0.173.0", TaskHookSurface::CodexAppServer0173),
+                ("0.174.0", TaskHookSurface::CodexAppServer0174),
             ]
         } else {
             &[]
@@ -118,22 +118,6 @@ pub fn declaration() -> HarnessCapabilities {
         }],
         catalogue_provider: eliot_core::api::harness::CatalogueProvider::Fixed("openai"),
         instruction_inventory: crate::instructions::INSTRUCTION_INVENTORY,
-        model_login_source: Some(eliot_core::api::harness::ModelLoginSource::Files {
-            root_env: "CODEX_HOME",
-            default_root: ".codex",
-            files: &["auth.json"],
-        }),
-        native_auth: Some(NativeAuthCapability {
-            login: Some(NativeAuthCommand {
-                resolve: || auth_command(&["login"]),
-            }),
-            signed_in_check: Some(NativeAuthCheck {
-                command: NativeAuthCommand {
-                    resolve: || auth_command(&["login", "status"]),
-                },
-                classify: classify_auth_status,
-            }),
-        }),
         native_route: NativeRoute::ResponsesProxy {
             endpoint_keys: &["codex"],
             reserved_providers: &[
@@ -179,6 +163,7 @@ pub fn declaration() -> HarnessCapabilities {
             },
             script_wrapper_cmd: true,
             project_doc_max_bytes: true,
+            cyber_access_program: true,
             native_subagents_policy: Some(NativeSubagentsPolicy::deny_by_default()),
             ..ProfileCapabilities::default()
         },
@@ -221,17 +206,14 @@ pub fn declaration() -> HarnessCapabilities {
         frozen_store_environment: Some(eliot_core::api::harness::FrozenStoreEnvironment {
             display_name: "Codex",
             selectors: CODEX_PROXY_SELECTOR_ENV_NAMES,
+            state_selector: "CODEX_SQLITE_HOME",
             account_identity_keys: &[
                 ("codex_home", "CODEX_HOME"),
                 ("codex_sqlite_home", "CODEX_SQLITE_HOME"),
             ],
             private_directory: "codex-home",
             guard_file: "config.toml",
-            direct_login_refusal: (
-                &eliot_core::ErrorCode::StandCodexLoginUnsupported,
-                "Codex ChatGPT/OAuth login is unavailable in a private stand; select a named Codex profile with an adopted Responses proxy",
-            ),
-            binding_refusal: "Codex on a private stand requires its stand-owned home and SQLite root; launch a fresh Agent if the retained store is outside the stand",
+            binding_refusal: "Codex on a private stand requires its stand-owned SQLite root and original home selection; launch a fresh Agent if the retained binding differs",
         }),
         native_discovery: true,
         resume_previous_turn: true,
@@ -250,29 +232,6 @@ pub fn declaration() -> HarnessCapabilities {
         version_prefixes: &["codex-cli", "codex"],
         input_token_accounting: InputTokenAccounting::IncludesCacheReads,
         ..HarnessCapabilities::default()
-    }
-}
-
-fn auth_command(args: &[&str]) -> Option<NativeAuthInvocation> {
-    use eliot_plugin::install::{find_on_path, native_exe_name};
-
-    let exe = find_on_path(&native_exe_name("codex")).filter(|path| path.is_absolute())?;
-    Some((exe, args.iter().copied().map(Into::into).collect()))
-}
-
-fn classify_auth_status(code: Option<i32>, stdout: &[u8], stderr: &[u8]) -> NativeAuthState {
-    let has_line = |predicate: fn(&str) -> bool| {
-        [stdout, stderr]
-            .into_iter()
-            .filter_map(|bytes| std::str::from_utf8(bytes).ok())
-            .any(|text| text.lines().map(str::trim).any(predicate))
-    };
-    match code {
-        Some(0) if has_line(|line| line.starts_with("Logged in")) => NativeAuthState::SignedIn,
-        Some(1) if has_line(|line| line.eq_ignore_ascii_case("Not logged in")) => {
-            NativeAuthState::SignedOut
-        }
-        _ => NativeAuthState::Unknown,
     }
 }
 

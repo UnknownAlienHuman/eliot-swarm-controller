@@ -409,56 +409,53 @@ macro_rules! swarm_methods {
                 false, [Owner, Agent], false, 30, direct binding_get(request, principal),
                 "Read one retained Agent-generation binding's task text, coverage manifest or a numbered source in a pinned revision.", {"agent":"a1","generation":1,"task_command":$crate::api::discovery::EXAMPLE_ID,"section":"manifest"};
             TaskCreate: "task.create", $crate::api::TaskCreateRequest => $crate::api::TaskMutationResponse,
-                true, [Owner, RemoteManager], true, 30, direct task_create(request, principal, context),
+                true, [Owner, RemoteManager], true, 30, direct task_create(request, principal),
                 "Commit a new Task definition under a registered Project. Retain the mutation ID for exact replay.", {"id":$crate::api::discovery::EXAMPLE_ID,"definition":{"project_id":"project-1","source_request":"Update the guide.","goal":"Document setup","criteria":["C1: Setup is documented"],"scope":["docs/**"],"kind":"change"}};
+            TaskAdopt: "task.adopt", $crate::api::TaskAdoptRequest => $crate::api::TaskAdoptResponse,
+                true, [Owner], false, 60, direct task_adopt(request, principal),
+                "Admit a released native session as the first Attempt of a direct Task. Replay this request with the same ID to recover the original start ID.", {"id":$crate::api::discovery::EXAMPLE_ID,"route_id":"local-executor","native":{"native_scope":"native:scope","native_ref":"019b070f-0000-7000-8000-000000000001"},"definition":{"project_id":"project-1","source_request":"Finish setup notes.","goal":"Report on setup","criteria":["C1: Include setup instructions"],"kind":"report"}};
             TaskEdit: "task.edit", $crate::api::TaskEditRequest => $crate::api::TaskMutationResponse,
-                true, [Owner], false, 30, direct task_edit(request, principal),
+                true, [Owner, RemoteManager], true, 30, direct task_edit(request, principal),
                 "Replace a ready, claimed, running, or held Task definition at its expected revision.", {"id":$crate::api::discovery::EXAMPLE_ID,"task_id":$crate::api::discovery::EXAMPLE_ID,"expected_rev":1,"definition":{"source_request":"Update the guide.","goal":"Document setup","criteria":["C1: Setup is documented"],"scope":["docs/**"],"kind":"change"}};
             TaskCancel: "task.cancel", $crate::api::TaskCancelRequest => $crate::api::TaskMutationResponse,
-                true, [Owner], false, 30, direct task_cancel(request, principal),
+                true, [Owner, RemoteManager], true, 30, direct task_cancel(request, principal),
                 "Cancel a Task at its expected revision. Retain the mutation ID for exact replay.", {"id":$crate::api::discovery::EXAMPLE_ID,"task_id":$crate::api::discovery::EXAMPLE_ID,"expected_rev":1,"reason":"No longer needed"};
             TaskStop: "task.stop", $crate::api::TaskStopRequest => $crate::api::TaskControlResponse,
-                true, [Owner], false, 30, direct task_stop(request, principal),
+                true, [Owner, RemoteManager], true, 30, direct task_stop(request, principal),
                 "Pause a Task at its expected revision. Retain the mutation ID for exact replay.", {"id":$crate::api::discovery::EXAMPLE_ID,"task_id":$crate::api::discovery::EXAMPLE_ID,"expected_rev":1,"reason":"Owner pause"};
             TaskResume: "task.resume", $crate::api::TaskResumeRequest => $crate::api::TaskControlResponse,
-                true, [Owner], false, 30, direct task_resume(request, principal),
+                true, [Owner, RemoteManager], true, 30, direct task_resume(request, principal),
                 "Remove the owner pause from a Task at its expected revision. Retain the mutation ID for exact replay.", {"id":$crate::api::discovery::EXAMPLE_ID,"task_id":$crate::api::discovery::EXAMPLE_ID,"expected_rev":1};
             TaskSteer: "task.steer", $crate::api::TaskSteerRequest => $crate::api::TaskTurnControlReceipt,
-                true, [Owner], false, 40, direct task_steer(request, principal),
+                true, [Owner, RemoteManager], true, 40, direct task_steer(request, principal),
                 "Steer the exact live turn of the expected Task Attempt. Read the original operation with task.turn_control.get.", {"id":$crate::api::discovery::EXAMPLE_ID,"task_id":$crate::api::discovery::EXAMPLE_ID,"expected_rev":1,"gen":1,"attempt_id":$crate::api::discovery::EXAMPLE_ID,"text":"Focus on the failing check."};
             TaskInterrupt: "task.interrupt", $crate::api::TaskInterruptRequest => $crate::api::TaskTurnControlReceipt,
-                true, [Owner], false, 40, direct task_interrupt(request, principal),
+                true, [Owner, RemoteManager], true, 40, direct task_interrupt(request, principal),
                 "Interrupt the exact live turn of the expected Task Attempt. The Task remains eligible to continue.", {"id":$crate::api::discovery::EXAMPLE_ID,"task_id":$crate::api::discovery::EXAMPLE_ID,"expected_rev":1,"gen":1,"attempt_id":$crate::api::discovery::EXAMPLE_ID};
             TaskTurnControlGet: "task.turn_control.get", $crate::api::TaskTurnControlGetRequest => $crate::api::TaskTurnControlReceipt,
-                false, [Owner], false, 10, direct task_turn_control_get(request),
+                false, [Owner, RemoteManager], true, 10, direct task_turn_control_get(request),
                 "Read a Task steer or interrupt by its original operation ID and captured native turn.", {"task_id":$crate::api::discovery::EXAMPLE_ID,"op_id":$crate::api::discovery::EXAMPLE_ID};
             TaskInfraFixed: "task.infra_fixed", $crate::api::TaskInfraFixedRequest => $crate::api::TaskMutationResponse,
                 true, [Owner], false, 30, direct task_infra_fixed(request, principal),
                 "Confirm that the recorded infrastructure hold was repaired at the expected Task revision.", {"id":$crate::api::discovery::EXAMPLE_ID,"task_id":$crate::api::discovery::EXAMPLE_ID,"expected_rev":1};
-            TaskBudgetApprove: "task.budget.approve", $crate::api::TaskBudgetApproveRequest => $crate::api::TaskMutationResponse,
-                true, [Owner], false, 30, direct task_budget_approve(request, principal),
-                "Approve an open owner budget-extension Gate at its expected Task revision.", {"id":$crate::api::discovery::EXAMPLE_ID,"task_id":$crate::api::discovery::EXAMPLE_ID,"expected_rev":1,"gate_id":"01ARZ3NDEKTSV4RRFFQ69G5FAV"};
             TaskGateGet: "task.gate.get", $crate::api::TaskGateGetRequest => $crate::api::TaskGateGetResponse,
-                false, [Owner], false, 30, direct task_gate_get(request),
+                false, [Owner, RemoteManager], true, 30, direct task_gate_get(request),
                 "Read the active owner Gate and its exact subject.", {"task_id":"01ARZ3NDEKTSV4RRFFQ69G5FAV"};
             TaskGateDecide: "task.gate.decide", $crate::api::TaskGateDecisionRequest => $crate::api::TaskMutationResponse,
-                true, [Owner], false, 30, direct task_gate_decide(request, principal),
+                true, [Owner, RemoteManager], true, 30, direct task_gate_decide(request, principal),
                 "Approve or reject the specified current Task Gate by retained decision id.", {"task_id":"01ARZ3NDEKTSV4RRFFQ69G5FAV","expected_rev":1,"gate_id":"01ARZ3NDEKTSV4RRFFQ69G5FAW"};
             TaskList: "task.list", $crate::api::TaskListRequest => $crate::api::TaskListResponse,
                 false, [Owner, RemoteManager], true, 30, direct task_list(request, principal),
                 "Page current durable Tasks and their Git export progress.", {"limit":10};
             TaskGet: "task.get", $crate::api::TaskGetRequest => $crate::api::TaskGetResponse,
                 false, [Owner, RemoteManager], true, 30, direct task_get(request, principal),
-                "Read a current Store Task section with revision and digest-bound paging.", {"task_id":$crate::api::discovery::EXAMPLE_ID,"section":"task.md"};
+                "Read a current Store Task section with revision and digest-bound paging. The Owner can read plan or plan:<proposal_id> for retained proposal and replay receipts.", {"task_id":$crate::api::discovery::EXAMPLE_ID,"section":"task.md"};
             TaskManagerStart: "task.manager.start", $crate::api::TaskManagerStartRequest => $crate::api::TaskManagerStartResponse,
-                true, [Owner, Agent], false, 30, direct task_manager_start(request, principal),
+                true, [Owner, Agent, RemoteManager], true, 30, direct task_manager_start(request, principal),
                 "Admit the bounded manager Attempt for an aggregate Task.", {"id":$crate::api::discovery::EXAMPLE_ID,"task_id":$crate::api::discovery::EXAMPLE_ID,"expected_rev":1};
             TaskPlan: "task.plan", $crate::api::TaskPlanRequest => $crate::api::TaskPlanResponse,
                 true, [Attempt], false, 30, direct task_plan(request, principal),
-                "Submit the manager's complete next-child plan for an aggregate Task.", {"id":$crate::api::discovery::EXAMPLE_ID,"task_id":$crate::api::discovery::EXAMPLE_ID,"rev":1,"gen":0,"attempt_id":$crate::api::discovery::EXAMPLE_ID,"full_next_child_set":[{"kind":"retained","task_id":"01ARZ3NDEKTSV4RRFFQ69G5GAV","expected_rev":1,"criteria":["C1"],"allocation":null}]};
-            TaskBudgetGet: "task.budget.get", $crate::api::TaskBudgetGetRequest => $crate::api::TaskBudgetView,
-                false, [Owner], false, 30, direct task_budget_get(request),
-                "Read the current durable budget state for one Task.", {"task_id":$crate::api::discovery::EXAMPLE_ID};
+                "Submit the manager's complete next-child plan for an aggregate Task.", {"id":$crate::api::discovery::EXAMPLE_ID,"task_id":$crate::api::discovery::EXAMPLE_ID,"rev":1,"gen":0,"attempt_id":$crate::api::discovery::EXAMPLE_ID,"full_next_child_set":[{"kind":"retained","task_id":"01ARZ3NDEKTSV4RRFFQ69G5GAV","expected_rev":1,"criteria":["C1"]}]};
             TaskDone: "task.done", $crate::TaskFactRequest => $crate::TaskFactReceipt,
                 true, [Attempt], false, 30, direct task_fact(request, principal, name),
                 "Record a completion submission for the authenticated Task Attempt.", {"id":$crate::api::discovery::EXAMPLE_ID};
@@ -632,11 +629,11 @@ macro_rules! swarm_methods {
                 true, [Owner], false, 30, direct failed_custody_resolve(request, principal),
                 "Record the Owner's assertion that the exact failed generation's process family exited.", {"id":$crate::api::discovery::EXAMPLE_ID,"agent":"a1","generation":2,"reason":"Verified that the process family exited."};
             AgentGet: "agent.get", $crate::api::AgentGetRequest => $crate::api::AgentGetResponse,
-                false, [Owner, Agent], false, 30, direct agent_get(request, principal),
+                false, [Owner, Agent, RemoteManager], true, 30, direct agent_get(request, principal),
                 "Read Agent state, native capabilities and source health.", {"id":"a1"};
             AgentDiscover: "agent.discover", $crate::api::AgentDiscoverRequest => $crate::api::DiscoverPage,
                 false, [Owner], false, 45, direct agent_discover(request, principal),
-                "Discover native metadata through an installed profile without creating Agents.", {"profile":$crate::api::discovery::EXAMPLE_HARNESS,"limit":20};
+                "Discover native metadata or preflight a selected session for Task adoption without creating Agents or Tasks.", {"profile":$crate::api::discovery::EXAMPLE_HARNESS,"limit":20};
             HarnessList: "harness.list", $crate::api::HarnessListRequest => $crate::api::HarnessListResponse,
                 false, [Owner], false, 95, direct harness_list(request, principal),
                 "List installed harness executables with versions.", {};
@@ -656,10 +653,10 @@ macro_rules! swarm_methods {
                 false, [Owner], false, 30, direct agent_history(request, principal),
                 "Read a bounded native history view advertised by agent.get.", {"id":"a1","source":"native","view":"turns","limit":20};
             AgentList: "agent.list", $crate::api::AgentListRequest => $crate::api::AgentListResponse,
-                false, [Owner, Agent], false, 30, direct agent_list(request, principal),
+                false, [Owner, Agent, RemoteManager], true, 30, direct agent_list(request, principal),
                 "List scoped compact Agent summaries with filters and counts.", {"limit":20,"state":"busy"};
             AgentResult: "agent.result", $crate::api::AgentResultRequest => $crate::api::AgentResultResponse,
-                false, [Owner, Agent], false, 30, direct agent_result(request, principal),
+                false, [Owner, Agent, RemoteManager], true, 30, direct agent_result(request, principal),
                 "Page through one Agent's retained turns and their generation origins.", {"id":"a1","limit":20};
             AgentProcesses: "agent.processes", $crate::api::AgentProcessesRequest => $crate::api::AgentProcessesResponse,
                 false, [Owner, Agent], false, 30, direct agent_processes(request, principal),
@@ -674,7 +671,7 @@ macro_rules! swarm_methods {
                 false, [Owner], false, 30, direct harness_doctor(request, principal),
                 "Read installed-vs-verified harness versions, contract markers and missing profile executables.", {};
             UsageSummary: "usage.summary", $crate::api::UsageSummaryRequest => $crate::api::UsageSummaryResponse,
-                false, [Owner, Agent], false, 30, direct usage_summary(request, principal),
+                false, [Owner, Agent, RemoteManager], true, 30, direct usage_summary(request, principal),
                 "Read bounded usage totals over one Agent, project or tree scope.", {"agent":"a1"};
             AgentGit: "agent.git", $crate::api::AgentGitRequest => $crate::api::AgentGitResponse,
                 false, [Owner, Agent], false, 30, direct agent_git(request, principal),
@@ -713,8 +710,8 @@ macro_rules! swarm_methods {
                 true, [Agent], false, 30, direct child_run(request, principal),
                 "Launch one child with its first input. A new call returns immediately by default and sends a durable completion wake when the result is pending. Set wait_ms to wait for the result now.", {"id":$crate::api::discovery::EXAMPLE_ID,"text":"Review the requested source and summarize the result."};
             AgentWake: "agent.wake", $crate::api::AgentWakeRequest => $crate::api::AgentWakeResponse,
-                true, [Owner, Agent], false, 30, direct agent_wake(request, principal),
-                "Arm one self-scoped wake; the exact caller turn settles before one fact is sent. argv_exit0 names an already authorized Run receipt.", {"id":$crate::api::discovery::EXAMPLE_ID,"condition":{"kind":"seconds","seconds":5},"timeout_secs":60};
+                true, [Agent], false, 30, direct agent_wake(request, principal),
+                "Arm one wake for your own active turn and return immediately. Use file_appears for a completion file in your managed worktree or process_exit for an exact owned process. After the turn settles, Swarm sends one completion fact.", {"id":$crate::api::discovery::EXAMPLE_ID,"condition":{"kind":"file_appears","path":"out/build.done"},"timeout_secs":7200};
             SwarmWait: "swarm.wait", $crate::api::SwarmWaitRequest => $crate::api::SwarmWaitResponse,
                 false, [Owner, Agent], false, 30, direct swarm_wait(request, principal),
                 "Wait up to 30 s for frozen child commands/turns (all/any); completed turns return final_text.", {"commands":[$crate::api::discovery::EXAMPLE_ID],"turns":[],"mode":"all","wait_ms":30000};
@@ -758,7 +755,7 @@ macro_rules! swarm_methods {
                 false, [Owner], false, 30, direct project_get(request, principal),
                 "Read one approved project registration.", {"id":"project-1"};
             ProjectOverview: "project.overview", $crate::api::ProjectOverviewRequest => $crate::api::ProjectOverviewResponse,
-                false, [Owner, Agent], false, 30, direct project_overview(request, principal),
+                false, [Owner, Agent, RemoteManager], true, 30, direct project_overview(request, principal),
                 "Read project teams with authorized workspace Git status and token usage, queue, capacity and whole-fleet totals.", {"project":"project-1"};
             WorkspaceList: "workspace.list", $crate::api::WorkspaceListRequest => $crate::api::WorkspaceListResponse,
                 false, [Owner], false, 30, direct workspace_list(request, principal),
@@ -836,10 +833,10 @@ macro_rules! swarm_methods {
                 true, [Owner], false, 30, direct goal_round_close(request, principal),
                 "Assert that the checker for a burned historical Eliot Goal round has no remaining process custody.", {"id":$crate::api::discovery::EXAMPLE_ID,"agent":"a1","round":"idle:1"};
             MailSend: "mail.send", $crate::api::MailSendRequest => $crate::api::MailSendResponse,
-                true, [Owner, Agent], false, 30, direct mail_send(request, principal),
+                true, [Owner, Agent, RemoteManager], true, 30, direct mail_send(request, principal),
                 "Queue addressed mail to 1..100 concrete Agents; acknowledgement is separate.", {"id":$crate::api::discovery::EXAMPLE_ID,"to":["a1"],"mode":"queue","text":"Please report your progress."};
             MailInbox: "mail.inbox", $crate::api::MailInboxRequest => $crate::api::MailInboxResponse,
-                false, [Owner, Agent], false, 30, direct mail_inbox(request, principal),
+                false, [Owner, Agent, RemoteManager], true, 30, direct mail_inbox(request, principal),
                 "Page unread mail, long-polling up to 30 s with wait_ms; reading does not acknowledge.", {"limit":20,"wait_ms":30000};
             MailRead: "mail.read", $crate::api::MailReadRequest => $crate::api::MailDelivery,
                 false, [Owner, Agent], false, 30, direct mail_read(request, principal),
@@ -848,7 +845,7 @@ macro_rules! swarm_methods {
                 true, [Owner, Agent], false, 30, direct mail_ack(request, principal),
                 "Acknowledge 1..100 exact delivery ids in your mailbox.", {"id":$crate::api::discovery::EXAMPLE_ID,"deliveries":["previous-write/a1"]};
             VarSet: "var.set", $crate::api::VarSetRequest => $crate::api::VarSetResponse,
-                true, [Owner, Agent], false, 30, direct var_set(request, principal),
+                true, [Owner, Agent], false, 30, direct var_set(request, principal, owner_process),
                 "Set a shared variable, optionally using compare-and-swap.", {"id":$crate::api::discovery::EXAMPLE_ID,"key":"progress","value":"working","expect_version":0};
             VarGet: "var.get", $crate::api::VarGetRequest => $crate::api::VarGetResponse,
                 false, [Owner, Agent], false, 30, direct var_get(request, principal),
@@ -995,6 +992,7 @@ checked_requests! {
     super::BindingListRequest => super::BindingListResponse, BindingList;
     super::BindingGetRequest => super::BindingGetResponse, BindingGet;
     super::TaskCreateRequest => super::TaskMutationResponse, TaskCreate;
+    super::TaskAdoptRequest => super::TaskAdoptResponse, TaskAdopt;
     super::TaskEditRequest => super::TaskMutationResponse, TaskEdit;
     super::TaskCancelRequest => super::TaskMutationResponse, TaskCancel;
     super::TaskStopRequest => super::TaskControlResponse, TaskStop;
@@ -1003,14 +1001,12 @@ checked_requests! {
     super::TaskInterruptRequest => super::TaskTurnControlReceipt, TaskInterrupt;
     super::TaskTurnControlGetRequest => super::TaskTurnControlReceipt, TaskTurnControlGet;
     super::TaskInfraFixedRequest => super::TaskMutationResponse, TaskInfraFixed;
-    super::TaskBudgetApproveRequest => super::TaskMutationResponse, TaskBudgetApprove;
     super::TaskGateGetRequest => super::TaskGateGetResponse, TaskGateGet;
     super::TaskGateDecisionRequest => super::TaskMutationResponse, TaskGateDecide;
     super::TaskListRequest => super::TaskListResponse, TaskList;
     super::TaskGetRequest => super::TaskGetResponse, TaskGet;
     super::TaskManagerStartRequest => super::TaskManagerStartResponse, TaskManagerStart;
     super::TaskPlanRequest => super::TaskPlanResponse, TaskPlan;
-    super::TaskBudgetGetRequest => super::TaskBudgetView, TaskBudgetGet;
     super::ClaimListRequest => super::ClaimListResponse, ClaimList;
     super::MailInboxRequest => super::MailInboxResponse, MailInbox;
     super::GoalSetRequest => super::GoalView, GoalSet;

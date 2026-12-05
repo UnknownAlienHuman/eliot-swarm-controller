@@ -19,7 +19,7 @@
 | Задача | Файлы |
 | --- | --- |
 | Store: таблица, схема, admission, транзакция | [implementation/store.md](implementation/store.md), [implementation/core.md](implementation/core.md), [GRAPH.md](GRAPH.md) |
-| Переход задачи, детектор, разбор, бюджет, gate | [implementation/task-controller.md](implementation/task-controller.md), [implementation/automata.md](implementation/automata.md), [implementation/config.md](implementation/config.md) |
+| Переход задачи, детектор, разбор, учёт расхода, gate | [implementation/task-controller.md](implementation/task-controller.md), [implementation/automata.md](implementation/automata.md), [implementation/config.md](implementation/config.md) |
 | Супервизия, захват, поколения, сверка | [implementation/daemon.md](implementation/daemon.md), [implementation/store.md](implementation/store.md) |
 | Runtime агента, доставка сообщений | [implementation/runtime.md](implementation/runtime.md), [implementation/core.md](implementation/core.md) |
 | Интегратор: merge, проверки, push, чистка | [implementation/integrator.md](implementation/integrator.md), [implementation/plugins/checks.md](implementation/plugins/checks.md), [implementation/plugins/github.md](implementation/plugins/github.md) |
@@ -66,6 +66,7 @@
 | [implementation/plugins/codex.md](implementation/plugins/codex.md) | Плагин Codex (нативный, app-server, первая волна) |
 | [implementation/plugins/github.md](implementation/plugins/github.md) | Forge-плагин GitHub |
 | [implementation/plugins/muse-code.md](implementation/plugins/muse-code.md) | Плагин Muse Code (локальный харнесс, вторая волна) |
+| [implementation/plugins/muse-gadget.md](implementation/plugins/muse-gadget.md) | Оценка Muse Gadget SDK/Home Link как отдельного chat/device пути, не harness |
 | [implementation/plugins/notify.md](implementation/plugins/notify.md) | Плагин notify (уведомления владельцу) |
 | [implementation/plugins/opencode.md](implementation/plugins/opencode.md) | Плагин OpenCode (нативный, первая волна) |
 | [implementation/remote-mcp.md](implementation/remote-mcp.md) | Удалённый MCP: внешний агент вызывает Swarm |

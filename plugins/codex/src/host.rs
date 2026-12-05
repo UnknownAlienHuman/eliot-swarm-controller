@@ -25,16 +25,18 @@ use crate::{
 };
 use eliot_core::ErrorCode;
 use eliot_core::TaskSourceBatch;
-use eliot_core::api::TaskHookSurface::{CodexAppServer0172, CodexAppServer0173};
+use eliot_core::api::TaskHookSurface::{
+    CodexAppServer0172, CodexAppServer0173, CodexAppServer0174,
+};
 use eliot_core::api::native_profile::{CollaborationMode, SandboxPermissions};
 use eliot_core::api::{
     TaskTurnAction, TaskTurnCommand, TaskTurnControlReceipt, TaskTurnControlState,
 };
 use eliot_core::{
-    CommandScope, CompactionFailure, CompactionFailureStage, ContextOutcome, Error, InjectArgs,
-    InjectPoint, McpPolicy, NativeStoreBinding, Result, RuntimeDeadlines, SecretPolicy,
-    TaskAttemptInitialSendParams, TaskAttemptStartParams, TaskNativeSession, TaskRevisionAck,
-    TaskRevisionChangedParams,
+    CommandScope, CompactionFailure, CompactionFailureStage, ContextOutcome, CyberAccessProgram,
+    Error, InjectArgs, InjectPoint, McpPolicy, NativeStoreBinding, Result, RuntimeDeadlines,
+    SecretPolicy, TaskAttemptInitialSendParams, TaskAttemptStartParams, TaskNativeSession,
+    TaskRevisionAck, TaskRevisionChangedParams,
 };
 use eliot_plugin::{
     AgentCommandParams, AgentCommandVerb, AgentSnapshotParams, AgentStartParams, AgentStopParams,
@@ -45,6 +47,7 @@ use eliot_plugin::{
         ProfileStoreParams, stream_sources,
     },
     resume::ResumePreflight,
+    retry::{Readiness, settle_readiness},
     session::{
         ModelSelection, attach_reply_diagnostics, begin_stop, decode, ensure_dedicated_reader,
         ensure_reader_harness, initialize_fields_valid, is_passed_env, is_secret_name,
@@ -56,6 +59,7 @@ use eliot_plugin::{
     },
     skill,
 };
+use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, HashSet, VecDeque},
@@ -70,6 +74,10 @@ use tokio::{
 };
 
 const RPC_TIMEOUT: Duration = Duration::from_secs(30);
+// Leave time for turn dispatch and a reply inside the daemon's call budgets.
+const AGENT_RESTART_BUDGET: Duration = Duration::from_secs(20);
+const AGENT_RESTART_SEND_BUDGET: Duration = Duration::from_secs(25);
+const TASK_RESTART_BUDGET: Duration = Duration::from_secs(55);
 const COMPACTION_TIMEOUT: Duration = Duration::from_secs(120);
 const LIVE_POLL_INTERVAL: Duration = Duration::from_secs(1);
 const LIVE_POLL_DEADLINE: Duration = Duration::from_secs(2);
@@ -111,8 +119,11 @@ struct TaskSession {
     native_ref: String,
     selected_model: String,
     selected_effort: Option<String>,
+    cyber_access_program: Option<CyberAccessProgram>,
     native: NativeProcess,
     client: NativeClient,
+    principal: Option<CodexPrincipal>,
+    network_permission_revoked: watch::Receiver<bool>,
     resumed: bool,
     last_turn: Option<TaskInitialTurn>,
     last_detector_steer: Option<TaskDetectorSteer>,
@@ -121,13 +132,20 @@ struct TaskSession {
     event_turn: watch::Sender<TaskEventTurn>,
     completed_turn: watch::Receiver<Option<String>>,
     deadline_dispatch_closed: watch::Receiver<bool>,
-    event_actor: JoinHandle<Result<()>>,
+    event_actor: Option<JoinHandle<Result<()>>>,
     fact_sink: std::sync::Arc<TaskFactSink>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TaskHookQualificationRequest {
+    profile: Value,
+    target_environment: Value,
 }
 
 impl TaskSession {
     fn require_deadline_turn_authority(&self) -> Result<()> {
-        if *self.deadline_dispatch_closed.borrow() {
+        if self.event_actor.is_none() || *self.deadline_dispatch_closed.borrow() {
             return Err(Error::new(
                 ErrorCode::NativeNotDispatched,
                 "Task Runtime dispatch is closed while deadline or journal custody is resolved",
@@ -136,11 +154,15 @@ impl TaskSession {
         Ok(())
     }
 
+    fn restart_required(&self) -> bool {
+        *self.network_permission_revoked.borrow()
+    }
+
     async fn settle_turn_for_shutdown(&mut self, stop: &CommandScope) -> Result<()> {
         let turn = self.event_turn.borrow().clone();
         let (scope, turn_id) = match turn {
             TaskEventTurn::Idle => return Ok(()),
-            TaskEventTurn::Pending { .. } => {
+            TaskEventTurn::Pending => {
                 return Err(Error::new(
                     ErrorCode::Unknown,
                     "Codex Task shutdown could not identify the dispatched turn",
@@ -216,16 +238,11 @@ fn task_interrupt_params(thread_id: &str, turn_id: &str) -> Result<Value> {
 #[derive(Clone)]
 enum TaskEventTurn {
     Idle,
-    Pending {
-        scope: CommandScope,
-        started_at: events::TaskClock,
-        budget_ms: u64,
-    },
+    Pending,
     Bound {
         scope: CommandScope,
         turn_id: String,
         started_at: events::TaskClock,
-        budget_ms: u64,
     },
 }
 
@@ -247,6 +264,7 @@ struct TaskFactRuntime {
     progress: eliot_plugin::runtime_progress::RuntimeProgressPulse,
     completed_turn: watch::Sender<Option<String>>,
     deadline_dispatch_closed: watch::Sender<bool>,
+    network_permission_revoked: watch::Sender<bool>,
 }
 
 struct TaskFactSink {
@@ -288,6 +306,7 @@ struct TaskDetectorReadbackParams {
 }
 
 struct Initialized {
+    protocol: eliot_plugin::protocol::PluginProtocolVersion,
     credential: String,
     instance_dir: String,
     journal_root: Option<PathBuf>,
@@ -335,6 +354,7 @@ struct AgentSession {
     /// Pinned reasoning effort, or `None` when the profile omitted it and
     /// the native/provider default is preserved by omitting the wire field.
     selected_effort: Option<String>,
+    cyber_access_program: Option<CyberAccessProgram>,
     /// Actual native readback effort from thread start/resume. Used only to
     /// preserve the native selection through the full collaboration-settings
     /// replacement when the profile effort is omitted; `requested` stays
@@ -344,10 +364,113 @@ struct AgentSession {
     secrets: Vec<String>,
     native: NativeProcess,
     native_client: NativeClient,
+    launch: NativeLaunch,
+    principal: Option<CodexPrincipal>,
+    restart: Option<Box<AgentRestart>>,
     events: EventHandle,
     deadlines: Option<AgentDeadlineGuard>,
     current_turn: Option<(String, String)>,
     stop_command_id: Option<String>,
+}
+
+struct AgentRestart {
+    params: AgentStartParams,
+    plan: ValidatedStartPlan,
+}
+
+pub(crate) const NETWORK_PERMISSION_REVOKED: &str =
+    "Fatal error: application network permission was revoked";
+
+fn restart_deadline_error() -> Error {
+    Error::new(
+        ErrorCode::NativeNotDispatched,
+        "Codex app-server replacement timed out before input dispatch",
+    )
+}
+
+/// Non-secret native identity retained for automatic-resume comparison. A
+/// ChatGPT login proves its user and workspace; an adopted Responses route
+/// carries only its frozen credential selector. Raw identities are never
+/// retained: only an in-memory digest or a marker. The native CLI owns
+/// sign-in; Swarm never inspects its credential files or starts a login.
+#[derive(PartialEq, Eq)]
+enum CodexPrincipal {
+    ChatGpt(String),
+    FrozenProxyKey,
+}
+
+fn account_fence_error() -> Error {
+    Error::new(
+        ErrorCode::NativeNotDispatched,
+        "Codex could not prove the original provider Account. Restore that login or use an admitted route for the new Account.",
+    )
+    .with_where(eliot_core::api::harness::CODEX_ACCOUNT_FENCE_LOCATION)
+}
+
+fn chatgpt_principal(account: &Value) -> Option<CodexPrincipal> {
+    let user = account["userId"]
+        .as_str()
+        .filter(|id| !id.trim().is_empty())?;
+    let workspace = account
+        .pointer("/workspaceRouting/chatgptAccountId")?
+        .as_str()
+        .filter(|id| !id.trim().is_empty())?;
+    // Only an in-memory digest is retained. Do not retain display names or raw identities.
+    Some(CodexPrincipal::ChatGpt(
+        eliot_core::api::inference::sha256_hex(json!([user, workspace]).to_string().as_bytes()),
+    ))
+}
+
+/// Prove the live native identity for automatic-resume comparison. A ChatGPT
+/// route reads its non-secret digest via `account/read`; an adopted proxy
+/// route carries its frozen selector marker. Any failure yields `None` and
+/// the replacement comparison fails closed. This gates only automatic
+/// replacement: launches are never refused here, and no thread or input is
+/// dispatched by this read.
+async fn prove_current_principal(
+    client: &NativeClient,
+    route: &CodexRoute,
+) -> Option<CodexPrincipal> {
+    if !route.requires_chatgpt() {
+        return match route {
+            CodexRoute::Responses(binding) if binding.client_key_env_name.is_some() => {
+                Some(CodexPrincipal::FrozenProxyKey)
+            }
+            _ => None,
+        };
+    }
+    let account = client
+        .call(
+            "account/read",
+            json!({"refreshToken": false}),
+            Instant::now() + RPC_TIMEOUT,
+        )
+        .await
+        .ok()?;
+    if account
+        .get("account")
+        .and_then(|value| value.get("type"))
+        .and_then(Value::as_str)
+        != Some("chatgpt")
+    {
+        return None;
+    }
+    chatgpt_principal(&account)
+}
+
+/// Compare the retained provider Account against the replacement's proof
+/// before an automatic resume. A store path stays the same when its
+/// signed-in user or workspace changes, so scope and thread checks alone
+/// cannot prove the Account. A missing or changed principal refuses before
+/// dispatch and needs an explicit route/admission decision.
+fn verify_principal_replacement(
+    retained: Option<&CodexPrincipal>,
+    current: Option<&CodexPrincipal>,
+) -> Result<()> {
+    match (retained, current) {
+        (Some(retained), Some(current)) if retained == current => Ok(()),
+        _ => Err(account_fence_error()),
+    }
 }
 
 struct AgentDeadlineGuard {
@@ -451,6 +574,7 @@ struct NativeStartContext<'a> {
     catalogue_digest: Option<&'a str>,
     metadata_secrets: &'a [String],
     resuming: bool,
+    cyber_access_program: Option<CyberAccessProgram>,
 }
 
 /// Validated Codex start plan: every frozen-profile, workspace and launch
@@ -464,6 +588,7 @@ struct ValidatedStartPlan {
     requested_model: Option<String>,
     daemon_model: Option<String>,
     requested_effort: Option<String>,
+    cyber_access_program: Option<CyberAccessProgram>,
     collaboration_mode: Option<NativeCollaborationModeKind>,
     permissions: String,
     approval_policy: String,
@@ -512,6 +637,53 @@ struct SelectedModel {
     id: String,
     effort: Option<String>,
     catalogue_omits_model: bool,
+}
+
+fn agent_resume_params(
+    plan: &ValidatedStartPlan,
+    start: &AgentStartParams,
+    model: &str,
+    thread_id: &str,
+    config: Option<NativeThreadConfigOverrides>,
+) -> Result<Value> {
+    serde_json::to_value(NativeThreadResumeParams {
+        thread_id: thread_id.to_owned(),
+        exclude_turns: true,
+        model: Some(model.to_owned()),
+        model_provider: Some(plan.route.provider().to_owned()),
+        cwd: Some(plan.workspace.to_string_lossy().into_owned()),
+        sandbox: Some(plan.sandbox_mode),
+        approval_policy: Some(json!(plan.approval_policy)),
+        developer_instructions: start.owner_rules.clone(),
+        config,
+    })
+    .map_err(|_| {
+        Error::new(
+            ErrorCode::Internal,
+            "Codex thread/resume params could not be encoded",
+        )
+    })
+}
+
+fn agent_settings_match(
+    plan: &ValidatedStartPlan,
+    readback: &ThreadStartReadback,
+    model: &str,
+    effort: Option<&str>,
+) -> bool {
+    plan.requested_model
+        .as_deref()
+        .is_none_or(|requested| readback.model == requested)
+        && readback.model == model
+        && readback.model_provider == plan.route.provider()
+        && paths_equal(Path::new(&readback.cwd), &plan.workspace)
+        && readback_approval_matches(&readback.approval_policy, &plan.approval_policy)
+        && effort.is_none_or(|expected| {
+            readback
+                .reasoning_effort
+                .as_deref()
+                .is_none_or(|actual| actual == expected)
+        })
 }
 
 /// Validate the frozen Codex start plan before any native I/O: resume
@@ -727,6 +899,7 @@ fn validate_start_plan(
         requested_model,
         daemon_model,
         requested_effort,
+        cyber_access_program: profile_cyber_access_program(profile.get("cyber_access_program"))?,
         collaboration_mode,
         permissions,
         approval_policy,
@@ -903,8 +1076,6 @@ async fn observe_task_facts(
     let mut fact_state: Option<events::TaskFactState> = None;
     let mut bound_turn: Option<(CommandScope, String)> = None;
     let mut previous_terminal = None;
-    let mut budget_interrupt_sent = false;
-    let mut budget_terminal_deadline = None;
     let mut child_usage = events::TaskChildUsageTracker::new(thread_id.clone());
     let mut parent_binding: Option<TaskParentTurnBinding> = None;
     loop {
@@ -928,8 +1099,6 @@ async fn observe_task_facts(
                 }
                 bound_turn = Some((scope.clone(), turn_id.clone()));
                 fact_state = Some(events::TaskFactState::new(*started_at));
-                budget_interrupt_sent = false;
-                budget_terminal_deadline = None;
                 parent_binding = Some(TaskParentTurnBinding {
                     scope: scope.clone(),
                     thread_id: thread_id.clone(),
@@ -977,7 +1146,7 @@ async fn observe_task_facts(
         }
         let active = match &turn {
             TaskEventTurn::Idle => false,
-            TaskEventTurn::Pending { .. } => true,
+            TaskEventTurn::Pending => true,
             TaskEventTurn::Bound { .. } => fact_state.as_ref().is_some_and(|facts| !facts.terminal),
         };
         let mut daemon_wait = lost_at
@@ -1002,77 +1171,14 @@ async fn observe_task_facts(
                 .await?;
             return Ok(());
         }
-        let budget_grace_wait =
-            budget_terminal_deadline
-                .filter(|_| active)
-                .map(|until: Instant| {
-                    until.saturating_duration_since(Instant::now()).as_millis() as u64
-                });
-        if budget_grace_wait == Some(0) {
-            return Err(Error::new(
-                ErrorCode::Timeout,
-                "Task budget interrupt did not produce an exact terminal turn. Read back the retained native session.",
-            ));
-        }
-        let budget_wait = if active && !budget_interrupt_sent {
-            let (scope, turn_id, started_at, budget_ms) = match &turn {
-                TaskEventTurn::Bound {
-                    scope,
-                    turn_id,
-                    started_at,
-                    budget_ms,
-                } => (scope, Some(turn_id.as_str()), *started_at, *budget_ms),
-                TaskEventTurn::Pending {
-                    scope,
-                    started_at,
-                    budget_ms,
-                } => (scope, None, *started_at, *budget_ms),
-                TaskEventTurn::Idle => unreachable!("idle Task turn has no budget"),
-            };
-            let remaining = runtime_deadline_left(started_at, now, budget_ms)?;
-            if remaining == 0 {
-                let operation = source
-                    .retain_deadline(scope, turn_id, "task_budget_wall_exhausted", None)
-                    .await?;
-                let Some(turn_id) = turn_id else {
-                    return Err(Error::new(
-                        ErrorCode::Timeout,
-                        "Task budget wall exhausted before the native turn was bound",
-                    ));
-                };
-                let encoded = task_interrupt_params(&thread_id, turn_id)?;
-                let send = source
-                    .begin_interrupt(&operation, scope.rev, &encoded)
-                    .await?;
-                budget_interrupt_sent = true;
-                budget_terminal_deadline = Some(Instant::now() + RPC_TIMEOUT);
-                if send {
-                    let client = native.clone();
-                    tokio::spawn(async move {
-                        let _ = client
-                            .call("turn/interrupt", encoded, Instant::now() + RPC_TIMEOUT)
-                            .await;
-                    });
-                }
-                continue;
-            }
-            Some(remaining)
-        } else {
-            None
-        };
-        let wait = budget_wait
-            .into_iter()
-            .chain(budget_grace_wait)
-            .chain(daemon_wait)
-            .min();
-        let wake = wait
+        let wake = daemon_wait
             .map(|remaining| {
                 Instant::now()
                     .checked_add(Duration::from_millis(remaining))
                     .ok_or_else(|| {
                         Error::new(
                             ErrorCode::Invalid,
-                            "Task deadline is outside the local timer range",
+                            "Task daemon-loss deadline is outside the local timer range",
                         )
                     })
             })
@@ -1139,7 +1245,7 @@ async fn observe_task_facts(
         if method == "hook/completed" {
             if let Some(hooks) = hooks.as_mut() {
                 match &turn {
-                    TaskEventTurn::Pending { .. } => hooks.observe(&params, &thread_id, None),
+                    TaskEventTurn::Pending => hooks.observe(&params, &thread_id, None),
                     TaskEventTurn::Bound { turn_id, .. }
                         if fact_state.as_ref().is_some_and(|facts| !facts.terminal) =>
                     {
@@ -1216,7 +1322,7 @@ async fn observe_task_facts(
         }
         match turn {
             TaskEventTurn::Idle => {}
-            TaskEventTurn::Pending { .. } => {
+            TaskEventTurn::Pending => {
                 pending_bytes += serde_json::to_vec(&params)
                     .map_err(|_| {
                         Error::new(
@@ -1414,7 +1520,15 @@ async fn retain_task_notification(
         thread_id,
         turn_id,
         observed_at,
+        &source.runtime.secrets,
     )? {
+        if event.kind == "turn.completed"
+            && params["turn"]["status"] == "failed"
+            && params["turn"]["error"]["message"].as_str().map(str::trim)
+                == Some(NETWORK_PERMISSION_REVOKED)
+        {
+            source.runtime.network_permission_revoked.send_replace(true);
+        }
         if event.kind == "turn.completed"
             && let Some(hooks) = hooks
         {
@@ -1768,7 +1882,7 @@ pub(crate) async fn run_attached(
             let (task_transport, task_events) = plugin
                 .task_session
                 .as_mut()
-                .map(|session| (&mut session.native.transport, &mut session.event_actor))
+                .map(|session| (&mut session.native.transport, session.event_actor.as_mut()))
                 .unzip();
             tokio::select! {
                 biased;
@@ -1792,16 +1906,18 @@ pub(crate) async fn run_attached(
                 () = eliot_plugin::native_lifecycle::wait_for_native_exit(
                     task_transport
                 ) => {
-                    if let Some(mut session) = plugin.task_session.take() {
+                    if let Some(mut session) = plugin.task_session.take()
+                        && let Some(actor) = session.event_actor.as_mut()
+                    {
                         native_retirement = eliot_plugin::native_lifecycle::drain_native_exit(
                             &mut session.native.transport,
-                            wait_task_events(Some(&mut session.event_actor)),
+                            wait_task_events(Some(actor)),
                         ).await;
                     }
                     native_endpoint_retired = true;
                     break;
                 }
-                result = wait_task_events(task_events) => {
+                result = wait_task_events(task_events.flatten()) => {
                     if let Some(mut session) = plugin.task_session.take() {
                         let _ = session.native.terminate(true, Instant::now() + RPC_TIMEOUT).await;
                     }
@@ -1910,15 +2026,19 @@ pub(crate) async fn run_attached(
         }
         if let Some(mut session) = plugin.task_session.take() {
             native_retirement = tokio::select! {
-                result = wait_task_events(Some(&mut session.event_actor)) => {
+                result = wait_task_events(session.event_actor.as_mut()) => {
                     let stopped = session.native.terminate(true, Instant::now() + RPC_TIMEOUT).await;
                     result.and(stopped.map(|_| ()))
                 }
                 () = eliot_plugin::native_lifecycle::wait_for_native_exit(Some(&mut session.native.transport)) => {
-                    eliot_plugin::native_lifecycle::drain_native_exit(
-                        &mut session.native.transport,
-                        wait_task_events(Some(&mut session.event_actor)),
-                    ).await
+                    if let Some(actor) = session.event_actor.as_mut() {
+                        eliot_plugin::native_lifecycle::drain_native_exit(
+                            &mut session.native.transport,
+                            wait_task_events(Some(actor)),
+                        ).await
+                    } else {
+                        Ok(())
+                    }
                 }
             };
             native_endpoint_retired = true;
@@ -2037,23 +2157,24 @@ impl CodexPlugin {
                 "readback is not bound to this Runtime start",
             ));
         }
-        let instance_dir = self
-            .initialized
-            .as_ref()
-            .map(|instance| &instance.instance_dir);
+        let Some(initialized) = &self.initialized else {
+            return Ok(Value::Null);
+        };
+        let instance_dir = &initialized.instance_dir;
+        let manifest = codex_manifest().with_protocol(initialized.protocol);
         if let Some(session) = self.session.as_ref().filter(|session| {
             session.start_command_id == offered.start_op_id && session.phase == SessionPhase::Ready
         }) && let Some(thread) = &session.thread_id
         {
             return Ok(
-                json!({"native_scope":session.native_scope, "native_ref":thread, "instance_dir":instance_dir, "manifest":codex_manifest()}),
+                json!({"native_scope":session.native_scope, "native_ref":thread, "instance_dir":instance_dir, "manifest":manifest}),
             );
         }
         if let Some(session) = &self.task_session
             && eliot_plugin::peer::journal::Binding::from(&session.start_scope) == offered
         {
             return Ok(
-                json!({"native_scope":session.native_scope, "native_ref":session.native_ref, "instance_dir":instance_dir}),
+                json!({"native_scope":session.native_scope, "native_ref":session.native_ref, "instance_dir":instance_dir, "manifest":manifest}),
             );
         }
         Ok(Value::Null)
@@ -2085,6 +2206,7 @@ impl CodexPlugin {
             "native.unarchive" => self.native_unarchive(&request.params).await,
             "native.turn_evidence" => crate::history::read(&request.params).await,
             "task.turn_evidence" => self.task_turn_evidence(&request.params).await,
+            "task.hooks.qualify" => self.task_hooks_qualify(&request.params).await,
             "agent.attach" => self.attach(&request.params).await,
             "agent.detach" => self.detach(&request.params).await,
             "agent.validate_start" => self.validate_start(&request.params),
@@ -2094,12 +2216,12 @@ impl CodexPlugin {
             "task.revision_ready" => self.task_revision_ready(&request.params).await,
             "task.revision_changed" => self.task_revision_changed(&request.params, client).await,
             "task.revision_readback" => self.task_revision_readback(&request.params),
-            "task.initial_send" => self.task_initial_send(&request.params).await,
+            "task.initial_send" => self.task_initial_send(&request.params, client).await,
             "task.check_effort" => self.task_check_effort(&request.params).await,
             "task.initial_readback" => self.task_detector_readback(&request.params),
             "task.turn_control" => self.task_turn_control(&request.params).await,
             "agent.start.continue" => Box::pin(self.continue_start(&request.params)).await,
-            "agent.command" => self.command(&request.params).await,
+            "agent.command" => self.command(&request.params, client).await,
             "agent.snapshot" => self.snapshot(&request.params).await,
             "agent.stop" => self.stop(&request.params).await,
             "shutdown" => self.shutdown(&request.params).await,
@@ -2137,12 +2259,84 @@ impl CodexPlugin {
         crate::history::task_read(request, launch, metadata_secrets, secrets).await
     }
 
+    async fn task_hooks_qualify(&self, raw: &Value) -> Result<Value> {
+        ensure_dedicated_reader(
+            self.session.is_some()
+                || self.task_session.is_some()
+                || self.failed_start.is_some()
+                || self.failed_attach.is_some()
+                || self.observer.is_some(),
+            "Codex",
+            "task.hooks.qualify",
+        )?;
+        let request: TaskHookQualificationRequest =
+            decode(raw, "Codex task.hooks.qualify params are invalid")?;
+        let (launch, secrets, metadata_secrets) =
+            self.reader_launch(&request.profile, &request.target_environment)?;
+        let cwd = launch.cwd.to_string_lossy().into_owned();
+        let deadline = Instant::now() + crate::discovery::READ_TIMEOUT;
+        let (mut native, drainer, _) =
+            crate::discovery::start_initialized_reader_with_experimental_api(
+                launch,
+                &metadata_secrets,
+                &secrets,
+                deadline,
+                true,
+            )
+            .await?;
+        let client = native.client();
+        let readback = async {
+            let route = CodexRoute::from_profile(&request.profile)?;
+            let fields: ProfileFields =
+                serde_json::from_value(request.profile.clone()).map_err(|error| {
+                    Error::new(
+                        ErrorCode::ProfileError,
+                        format!("Codex hook qualification profile is invalid: {error}"),
+                    )
+                })?;
+            let mut params = json!({
+                "cwd": cwd,
+                "modelProvider": route.provider(),
+                "sandbox": "read-only",
+                "approvalPolicy": "never",
+                "ephemeral": true,
+                "config": {}
+            });
+            if let Some(model) = fields.model.filter(|model| !model.trim().is_empty()) {
+                params["model"] = json!(model);
+            }
+            task_hooks::configure(&mut params);
+            let response = client
+                .call("thread/start", params, deadline)
+                .await
+                .map_err(|error| client.diagnostic_error(error))?;
+            let thread_id = response
+                .pointer("/thread/id")
+                .and_then(Value::as_str)
+                .filter(|thread_id| !thread_id.trim().is_empty())
+                .ok_or_else(|| {
+                    Error::new(
+                        ErrorCode::NativeReadback,
+                        "Codex Task hook qualification omitted its native thread identity",
+                    )
+                })?;
+            let hooks = TaskHooks::read(&client, thread_id).await;
+            Ok::<_, Error>(json!({
+                "configuration_digest": hooks.configuration_digest()
+            }))
+        }
+        .await;
+        let cleanup = crate::discovery::finish_reader(&mut native, Some(drainer)).await;
+        cleanup?;
+        readback
+    }
+
     fn initialize(&mut self, raw: &Value) -> Result<Value> {
         let params: InitializeParams = decode(raw, "Codex plugin initialize params are invalid")?;
         if !initialize_fields_valid(&params) {
             return Err(Error::new(
                 ErrorCode::Invalid,
-                "Codex plugin initialize requires protocol, private instance directory, and credential",
+                "Codex plugin initialize requires a private instance directory, and credential",
             ));
         }
         self.initialize_instance(params, false)
@@ -2151,10 +2345,7 @@ impl CodexPlugin {
     fn initialize_discovery(&mut self, raw: &Value) -> Result<Value> {
         let params: InitializeParams =
             decode(raw, "Codex discovery initialize params are invalid")?;
-        if params.protocol != "eliot-plugin/1"
-            || !params.credential.is_empty()
-            || params.instance_dir.trim().is_empty()
-        {
+        if !params.credential.is_empty() || params.instance_dir.trim().is_empty() {
             return Err(Error::new(
                 ErrorCode::Invalid,
                 "Codex discovery initialize requires a private instance directory and no credential",
@@ -2179,9 +2370,11 @@ impl CodexPlugin {
         params: InitializeParams,
         discovery_only: bool,
     ) -> Result<Value> {
+        let protocol = params.select_protocol()?;
         let journal_root = params.store_root.map(PathBuf::from);
         if let Some(existing) = &self.initialized {
-            if existing.credential != params.credential
+            if existing.protocol != protocol
+                || existing.credential != params.credential
                 || existing.instance_dir != params.instance_dir
                 || existing.journal_root != journal_root
                 || existing.discovery_only != discovery_only
@@ -2193,13 +2386,14 @@ impl CodexPlugin {
             }
         } else {
             self.initialized = Some(Initialized {
+                protocol,
                 credential: params.credential,
                 instance_dir: params.instance_dir,
                 journal_root,
                 discovery_only,
             });
         }
-        serde_json::to_value(codex_manifest()).map_err(|_| {
+        serde_json::to_value(codex_manifest().with_protocol(protocol)).map_err(|_| {
             Error::new(
                 ErrorCode::Internal,
                 "Codex plugin manifest could not be encoded",
@@ -2239,15 +2433,29 @@ impl CodexPlugin {
         let snapshot =
             eliot_plugin::session::model_catalogue_profile(raw, occupied, "codex", "Codex", false)?;
         let route = CodexRoute::from_profile(snapshot)?;
-        let (launch, secrets, metadata_secrets) = self.reader_launch(snapshot, &json!({}))?;
+        let program = if raw["qualify_cyber_access_program"] == true {
+            profile_cyber_access_program(snapshot.get("cyber_access_program"))?
+        } else {
+            None
+        };
+        let empty_environment = json!({});
+        let environment = raw
+            .get("target_environment")
+            .filter(|_| program.is_some())
+            .unwrap_or(&empty_environment);
+        let (launch, secrets, metadata_secrets) = self.reader_launch(snapshot, environment)?;
         let entries = crate::discovery::list_models(
             launch,
             &route,
             &metadata_secrets,
             &secrets,
+            program.is_some(),
             tokio::time::Instant::now() + crate::discovery::READ_TIMEOUT,
         )
         .await?;
+        if let Some(program) = program {
+            require_cyber_access_program(&entries, snapshot["model"].as_str(), program)?;
+        }
         let default = entries
             .iter()
             .find(|entry| entry.is_default)
@@ -2579,7 +2787,16 @@ impl CodexPlugin {
         let params: TaskAttemptStartParams =
             decode(raw, "Codex TaskAttempt start params are invalid")?;
         let start_scope = params.scope.clone();
-        let session = self.open_task_session(params, &start_scope, peer).await?;
+        let session = Self::open_task_session(
+            self.initialized.as_ref(),
+            self.daemon_peer.as_ref(),
+            params,
+            &start_scope,
+            None,
+            None,
+            peer,
+        )
+        .await?;
         let result =
             json!({"native_scope": session.native_scope, "native_ref": session.native_ref});
         self.task_session = Some(session);
@@ -2587,16 +2804,16 @@ impl CodexPlugin {
     }
 
     async fn open_task_session(
-        &self,
+        initialized: Option<&Initialized>,
+        daemon_peer: Option<&watch::Receiver<Option<PeerClient>>>,
         params: TaskAttemptStartParams,
         start_scope: &CommandScope,
+        retained_turn: Option<&str>,
+        previous: Option<&mut TaskSession>,
         peer: &PeerClient,
     ) -> Result<TaskSession> {
         params.validate()?;
-        let initialized = self
-            .initialized
-            .as_ref()
-            .ok_or_else(|| not_initialized("Codex"))?;
+        let initialized = initialized.ok_or_else(|| not_initialized("Codex"))?;
         let journal_root = Path::new(&initialized.instance_dir)
             .parent()
             .ok_or_else(|| {
@@ -2618,6 +2835,8 @@ impl CodexPlugin {
         let profile = params.profile.as_object().ok_or_else(|| {
             local_start_plan_profile_error("TaskAttempt requires a frozen Codex profile")
         })?;
+        let cyber_access_program =
+            profile_cyber_access_program(profile.get("cyber_access_program"))?;
         if profile.get("harness").and_then(Value::as_str) != Some("codex") {
             return Err(local_start_plan_profile_error(
                 "Codex TaskAttempt received a profile for another harness",
@@ -2835,7 +3054,8 @@ impl CodexPlugin {
         let task_hooks_enabled = matches!(
             params.task_hook_surface,
             Some(CodexAppServer0172 | CodexAppServer0173)
-        );
+        ) || (params.task_hook_surface == Some(CodexAppServer0174)
+            && params.task_hook_config.is_some());
         let (selected, native_scope, codex_home) = Self::initialize_native(
             &client,
             &workspace,
@@ -2852,9 +3072,27 @@ impl CodexPlugin {
                     .and_then(Value::as_str),
                 metadata_secrets: &metadata_secrets,
                 resuming: params.native_session.is_some(),
+                cyber_access_program,
             },
         )
         .await?;
+        let principal = prove_current_principal(&client, &route).await;
+        if let Some(previous) = previous {
+            if let Err(error) =
+                verify_principal_replacement(previous.principal.as_ref(), principal.as_ref())
+            {
+                native.terminate(true, Instant::now() + RPC_TIMEOUT).await?;
+                return Err(error);
+            }
+            previous.require_deadline_turn_authority()?;
+            let until = Instant::now() + RPC_TIMEOUT;
+            previous.native.terminate(false, until).await?;
+            let drained = timeout_at(until, wait_task_events(previous.event_actor.as_mut()))
+                .await
+                .map_err(|_| Error::new(ErrorCode::Unknown, "Task fact source did not drain"))?;
+            previous.event_actor = None;
+            drained?;
+        }
         let developer_instructions = format!(
             "Use this Attempt's MCP server `{server}`. In Code Mode the tool is `mcp__{server}__swarm_run`.\n\n{TASK_REPORTING_INSTRUCTIONS}"
         );
@@ -2867,15 +3105,19 @@ impl CodexPlugin {
                     "TaskAttempt resume session is outside the authenticated Codex scope",
                 ));
             }
-            let thread = read_owned_thread(&client, &session.native_ref).await?;
-            if !matches!(
-                thread.pointer("/status/type").and_then(Value::as_str),
-                Some("idle" | "notLoaded")
-            ) {
-                return Err(Error::new(
-                    ErrorCode::NativeReadback,
-                    "Codex retained Task thread is active or has no resumable runtime status",
-                ));
+            if let Some(turn) = retained_turn {
+                verify_resume_preflight(&client, &session.native_ref, Some(turn), false).await?;
+            } else {
+                let thread = read_owned_thread(&client, &session.native_ref).await?;
+                if !matches!(
+                    thread.pointer("/status/type").and_then(Value::as_str),
+                    Some("idle" | "notLoaded")
+                ) {
+                    return Err(Error::new(
+                        ErrorCode::NativeReadback,
+                        "Codex retained Task thread is active or has no resumable runtime status",
+                    ));
+                }
             }
             thread_method = "thread/resume";
             serde_json::to_value(NativeThreadResumeParams {
@@ -2925,6 +3167,16 @@ impl CodexPlugin {
         let response = client
             .call(thread_method, thread_params, Instant::now() + RPC_TIMEOUT)
             .await?;
+        if params.native_session.is_some()
+            && response
+                .get("thread")
+                .is_none_or(|thread| thread_state(thread) != "idle")
+        {
+            return Err(Error::new(
+                ErrorCode::NativeReadback,
+                "Codex TaskAttempt resume did not prove the thread idle",
+            ));
+        }
         let readback: ThreadStartReadback = serde_json::from_value(response).map_err(|_| {
             Error::new(
                 ErrorCode::NativeReadback,
@@ -2944,21 +3196,37 @@ impl CodexPlugin {
             ));
         }
         let hooks = if task_hooks_enabled {
-            Some(TaskHooks::read(&client, &native_ref).await)
+            let mut hooks = TaskHooks::read(&client, &native_ref).await;
+            if params.task_hook_surface == Some(CodexAppServer0174)
+                && let Some(expected) = params.task_hook_config
+            {
+                hooks.restrict_to_config(expected);
+            }
+            Some(hooks)
         } else {
             None
         };
         // The native shell sandbox can deny local IPC. Verify that the
         // separate managed reporting path is usable before sending Task input.
-        Self::read_mcp_status(
-            &client,
-            &native_ref,
-            (mcp_policy == McpPolicy::Minimal).then_some(mcp_allow.as_slice()),
-            Some(&server),
-            &["swarm_search", "swarm_run"],
-            &metadata_secrets,
-        )
+        settle_readiness(Instant::now() + Duration::from_secs(5), async |deadline| {
+            let status = Self::read_mcp_status(
+                &client,
+                &native_ref,
+                (mcp_policy == McpPolicy::Minimal).then_some(mcp_allow.as_slice()),
+                Some(&server),
+                &["swarm_search", "swarm_run"],
+                &metadata_secrets,
+                Some(deadline),
+            )
+            .await;
+            if status.as_ref().is_err_and(|error| error.code == ErrorCode::Busy) {
+                Readiness::Pending(status)
+            } else {
+                Readiness::Settled(status)
+            }
+        })
         .await
+        .ok_or_else(|| Error::new(ErrorCode::NativeReadback, "Codex omitted the managed reporting inventory"))?
         .map_err(|error| {
             let message = format!(
                 "Codex Task reporting could not be qualified: {}. Check the managed Swarm MCP configuration for this route",
@@ -2969,12 +3237,13 @@ impl CodexPlugin {
         let (event_turn, turns) = watch::channel(TaskEventTurn::Idle);
         let (commit_boundary, completed_turn) = watch::channel(None);
         let (close_deadline_dispatch, deadline_dispatch_closed) = watch::channel(false);
+        let (revoked, network_permission_revoked) = watch::channel(false);
         let (retained, _available) = watch::channel(false);
         let fact_sink = std::sync::Arc::new(TaskFactSink {
             runtime: std::sync::Arc::new(TaskFactRuntime {
                 scope: params.scope.clone(),
                 limits: params.deadlines,
-                daemon_peer: self.daemon_peer.clone().ok_or_else(|| {
+                daemon_peer: daemon_peer.cloned().ok_or_else(|| {
                     Error::new(
                         ErrorCode::Internal,
                         "Task daemon connection monitor is missing",
@@ -2987,6 +3256,7 @@ impl CodexPlugin {
                 progress: eliot_plugin::runtime_progress::RuntimeProgressPulse::default(),
                 completed_turn: commit_boundary,
                 deadline_dispatch_closed: close_deadline_dispatch,
+                network_permission_revoked: revoked,
             }),
             sink: std::sync::Arc::new(eliot_plugin::CommitSink::new(
                 peer.clone(),
@@ -3011,8 +3281,11 @@ impl CodexPlugin {
             native_ref: native_ref.clone(),
             selected_model: selected.id,
             selected_effort: selected.effort,
+            cyber_access_program,
             native,
             client,
+            principal,
+            network_permission_revoked,
             resumed: params.native_session.is_some(),
             last_turn: None,
             last_detector_steer: None,
@@ -3021,7 +3294,7 @@ impl CodexPlugin {
             event_turn,
             completed_turn,
             deadline_dispatch_closed,
-            event_actor,
+            event_actor: Some(event_actor),
             fact_sink,
         })
     }
@@ -3071,7 +3344,7 @@ impl CodexPlugin {
 
     async fn task_turn_is_terminal(session: &TaskSession) -> Result<Option<bool>> {
         let current = session.event_turn.borrow().clone();
-        if matches!(current, TaskEventTurn::Pending { .. }) {
+        if matches!(current, TaskEventTurn::Pending) {
             return Err(Error::new(
                 ErrorCode::Unknown,
                 "Codex Task turn outcome is unresolved",
@@ -3207,34 +3480,10 @@ impl CodexPlugin {
             let credential = credential.as_ref().and_then(Value::as_str).ok_or_else(|| {
                 Error::new(ErrorCode::NotAllowed, "Task revision has no new credential")
             })?;
-            let session = self.task_session.as_mut().ok_or_else(|| {
-                Error::new(
-                    ErrorCode::BadState,
-                    "Codex Task revision has no retained Runtime",
-                )
-            })?;
             let mut launch = session.launch.clone();
             launch.scope = params.scope.clone();
             launch.task_credential = credential.to_owned();
-            launch.native_session = Some(TaskNativeSession {
-                native_scope: session.native_scope.clone(),
-                native_ref: session.native_ref.clone(),
-            });
-            launch.validate()?;
-            let until = Instant::now() + RPC_TIMEOUT;
-            session.native.terminate(false, until).await?;
-            session.native.await_output_drained(until).await?;
-            tokio::time::timeout_at(until, wait_task_events(Some(&mut session.event_actor)))
-                .await
-                .map_err(|_| Error::new(ErrorCode::Unknown, "Task fact source did not drain"))??;
-            let start_scope = session.start_scope.clone();
-            let resumed = session.resumed;
-            let last_turn = session.last_turn.take();
-            let mut replacement = self.open_task_session(launch, &start_scope, peer).await?;
-            replacement.start_scope = start_scope;
-            replacement.resumed = resumed;
-            replacement.last_turn = last_turn;
-            self.task_session = Some(replacement);
+            self.replace_task_session(launch, peer).await?;
         }
         let ack = TaskRevisionAck {
             scope: params.scope.clone(),
@@ -3254,6 +3503,81 @@ impl CodexPlugin {
                 "Codex Task revision ACK could not be encoded",
             )
         })
+    }
+
+    async fn replace_task_session(
+        &mut self,
+        mut launch: TaskAttemptStartParams,
+        peer: &PeerClient,
+    ) -> Result<&mut TaskSession> {
+        let session = self
+            .task_session
+            .as_mut()
+            .ok_or_else(|| Error::new(ErrorCode::BadState, "Codex Task has no retained Runtime"))?;
+        session.require_deadline_turn_authority()?;
+        let retained_turn = match &*session.event_turn.borrow() {
+            TaskEventTurn::Idle => None,
+            TaskEventTurn::Bound { turn_id, .. }
+                if session.completed_turn.borrow().as_ref() == Some(turn_id) =>
+            {
+                Some(turn_id.clone())
+            }
+            _ => {
+                return Err(Error::new(
+                    ErrorCode::NativeNotDispatched,
+                    "Codex Task replacement requires an acknowledged terminal turn",
+                ));
+            }
+        };
+        launch.native_session = Some(TaskNativeSession {
+            native_scope: session.native_scope.clone(),
+            native_ref: session.native_ref.clone(),
+        });
+        launch.validate()?;
+        let start_scope = session.start_scope.clone();
+        let mut replacement = Self::open_task_session(
+            self.initialized.as_ref(),
+            self.daemon_peer.as_ref(),
+            launch,
+            &start_scope,
+            retained_turn.as_deref(),
+            Some(&mut *session),
+            peer,
+        )
+        .await?;
+        replacement.start_scope = start_scope;
+        replacement.resumed = session.resumed;
+        replacement.last_turn = session.last_turn.take();
+        replacement.last_detector_steer = session.last_detector_steer.take();
+        replacement.revision_ack = session.revision_ack.take();
+        *session = replacement;
+        Ok(session)
+    }
+
+    async fn restart_task_for_input(
+        &mut self,
+        peer: &PeerClient,
+        deadline: Instant,
+    ) -> Result<&mut TaskSession> {
+        if Instant::now() >= deadline {
+            return Err(restart_deadline_error());
+        }
+        let session = self.task_session.as_ref().ok_or_else(|| {
+            Error::new(
+                ErrorCode::NativeNotDispatched,
+                "Codex Task has no retained Runtime",
+            )
+        })?;
+        if session.principal.is_none() {
+            return Err(account_fence_error());
+        }
+        let mut launch = session.launch.clone();
+        launch.scope = session.authorized_scope.clone();
+        let session = timeout_at(deadline, self.replace_task_session(launch, peer))
+            .await
+            .map_err(|_| restart_deadline_error())?
+            .map_err(|error| error.with_code(ErrorCode::NativeNotDispatched))?;
+        Ok(session)
     }
 
     /// Read-only exact replay of a previously retained revision ACK.
@@ -3491,12 +3815,13 @@ impl CodexPlugin {
         Ok(json!({"scope": request.scope, "effort": request.effort}))
     }
 
-    async fn task_initial_send(&mut self, raw: &Value) -> Result<Value> {
+    async fn task_initial_send(&mut self, raw: &Value, peer: &PeerClient) -> Result<Value> {
+        let restart_by = Instant::now() + TASK_RESTART_BUDGET;
         let params: TaskAttemptInitialSendParams =
             decode(raw, "Codex TaskAttempt initial-send params are invalid")?;
         params.validate()?;
         if params.next_turn_op_id.is_some() {
-            return self.task_detector_steer(params).await;
+            return self.task_detector_steer(params, peer, restart_by).await;
         }
         let session = self.task_session.as_mut().ok_or_else(|| {
             Error::new(
@@ -3540,6 +3865,11 @@ impl CodexPlugin {
             ));
         }
         session.require_deadline_turn_authority()?;
+        let session = if session.restart_required() {
+            self.restart_task_for_input(peer, restart_by).await?
+        } else {
+            session
+        };
         let receipt = session.last_turn.insert(TaskInitialTurn {
             scope: params.scope.clone(),
             input_digest,
@@ -3550,6 +3880,7 @@ impl CodexPlugin {
             input: task_native_input(params.text, params.correction_texts),
             cwd: None,
             model: Some(session.selected_model.clone()),
+            cyber_access_program: session.cyber_access_program,
             effort: params
                 .config
                 .effort_override
@@ -3570,11 +3901,7 @@ impl CodexPlugin {
         let started_at = events::task_clock_now()?;
         session
             .event_turn
-            .send(TaskEventTurn::Pending {
-                scope: params.scope.clone(),
-                started_at,
-                budget_ms: params.budget_ms,
-            })
+            .send(TaskEventTurn::Pending)
             .map_err(|_| {
                 Error::new(
                     ErrorCode::NativeNotDispatched,
@@ -3605,7 +3932,6 @@ impl CodexPlugin {
                 scope: params.scope.clone(),
                 turn_id: turn_id.clone(),
                 started_at,
-                budget_ms: params.budget_ms,
             })
             .map_err(|_| {
                 Error::new(
@@ -3621,7 +3947,12 @@ impl CodexPlugin {
         Ok(json!({"turn_id": turn_id}))
     }
 
-    async fn task_detector_steer(&mut self, params: TaskAttemptInitialSendParams) -> Result<Value> {
+    async fn task_detector_steer(
+        &mut self,
+        params: TaskAttemptInitialSendParams,
+        peer: &PeerClient,
+        restart_by: Instant,
+    ) -> Result<Value> {
         let session = self.task_session.as_mut().ok_or_else(|| {
             Error::new(
                 ErrorCode::BadState,
@@ -3741,14 +4072,15 @@ impl CodexPlugin {
             )
         })?;
         session.require_deadline_turn_authority()?;
+        let session = if session.restart_required() {
+            self.restart_task_for_input(peer, restart_by).await?
+        } else {
+            session
+        };
         let started_at = events::task_clock_now()?;
         session
             .event_turn
-            .send(TaskEventTurn::Pending {
-                scope: params.scope.clone(),
-                started_at,
-                budget_ms: params.budget_ms,
-            })
+            .send(TaskEventTurn::Pending)
             .map_err(|_| {
                 Error::new(
                     ErrorCode::NativeNotDispatched,
@@ -3771,6 +4103,7 @@ impl CodexPlugin {
                     input: task_native_input(params.text, params.correction_texts),
                     cwd: None,
                     model: Some(session.selected_model.clone()),
+                    cyber_access_program: session.cyber_access_program,
                     effort: params
                         .config
                         .effort_override
@@ -3815,7 +4148,6 @@ impl CodexPlugin {
                 scope: params.scope.clone(),
                 turn_id: turn_id.clone(),
                 started_at,
-                budget_ms: params.budget_ms,
             })
             .map_err(|_| {
                 Error::new(
@@ -4153,8 +4485,11 @@ impl CodexPlugin {
             environment: plan.environment.clone(),
         };
         let launch = crate::discovery::pinned_launch_for_binding(&launch, &plan.frozen_store)?;
-        let mut native =
-            NativeProcess::spawn(launch, SecretPolicy::new(plan.secrets.iter().cloned())).await?;
+        let mut native = NativeProcess::spawn_backpressured(
+            launch.clone(),
+            SecretPolicy::new(plan.secrets.iter().cloned()),
+        )
+        .await?;
         let frames = native.take_frames()?;
         let stream = native.stream_state();
         let native_client = native.client();
@@ -4191,12 +4526,16 @@ impl CodexPlugin {
             thread_id: None,
             native_scope: String::new(),
             selected_model: String::new(),
+            cyber_access_program: plan.cyber_access_program,
             selected_effort: None,
             native_effort: None,
             collaboration_mode: plan.collaboration_mode,
             secrets: plan.secrets.clone(),
             native,
             native_client,
+            launch,
+            principal: None,
+            restart: None,
             events,
             deadlines,
             current_turn: None,
@@ -4260,6 +4599,7 @@ impl CodexPlugin {
                 catalogue_digest: plan.catalogue_digest.as_deref(),
                 metadata_secrets: &plan.metadata_secrets,
                 resuming: plan.resume_subject.is_some(),
+                cyber_access_program: plan.cyber_access_program,
             },
         )
         .await
@@ -4287,6 +4627,7 @@ impl CodexPlugin {
         session.selected_model = selected.id.clone();
         session.selected_effort = selected.effort.clone();
         session.native_scope = native_scope;
+        session.principal = prove_current_principal(&session.native_client, &plan.route).await;
 
         #[cfg(windows)]
         if plan.sandbox_mode == NativeSandboxMode::WorkspaceWrite
@@ -4376,25 +4717,15 @@ impl CodexPlugin {
             &params.commit_roots,
         );
         let (thread_method, params_value) = if let Some(subject) = &plan.resume_subject {
-            let params = NativeThreadResumeParams {
-                thread_id: subject.native_ref.clone(),
-                exclude_turns: true,
-                model: Some(selected.id.clone()),
-                model_provider: Some(plan.route.provider().to_owned()),
-                cwd: Some(plan.workspace.to_string_lossy().into_owned()),
-                sandbox: Some(plan.sandbox_mode),
-                approval_policy: Some(json!(plan.approval_policy.clone())),
-                developer_instructions: params.owner_rules.clone(),
-                config: thread_config,
-            };
             (
                 "thread/resume",
-                serde_json::to_value(params).map_err(|_| {
-                    Error::new(
-                        ErrorCode::Internal,
-                        "Codex thread/resume params could not be encoded",
-                    )
-                })?,
+                agent_resume_params(
+                    &plan,
+                    &params,
+                    &selected.id,
+                    &subject.native_ref,
+                    thread_config,
+                )?,
             )
         } else {
             let params = NativeThreadStartParams {
@@ -4511,7 +4842,7 @@ impl CodexPlugin {
                 "Codex thread/resume did not prove the resumed thread idle; no input was sent",
             ));
         }
-        self.settle_start_readiness(session, &params, &plan, readback, selected)
+        self.settle_start_readiness(session, params, plan, readback, selected)
             .await
     }
 
@@ -4521,8 +4852,8 @@ impl CodexPlugin {
     async fn settle_start_readiness(
         &mut self,
         mut session: AgentSession,
-        params: &AgentStartParams,
-        plan: &ValidatedStartPlan,
+        params: AgentStartParams,
+        plan: ValidatedStartPlan,
         readback: ThreadStartReadback,
         selected: SelectedModel,
     ) -> Result<Value> {
@@ -4570,7 +4901,7 @@ impl CodexPlugin {
                     "owned app-server cleanup is unconfirmed; no input was sent",
                 ));
             }
-            let mut failure = eliot_plugin::session::failed_start_value(params, error);
+            let mut failure = eliot_plugin::session::failed_start_value(&params, error);
             failure["native_scope"] = json!(session.native_scope);
             failure["native_ref"] = json!(readback.thread.id);
             self.failed_start = Some(FailedStart);
@@ -4605,6 +4936,7 @@ impl CodexPlugin {
                 (!plan.provider_probe).then_some(plan.mcp_server_name.as_str()),
                 &[],
                 &plan.metadata_secrets,
+                None,
             )
             .await
             {
@@ -4661,20 +4993,12 @@ impl CodexPlugin {
         );
         // An omitted request accepts the native-selected model as
         // effective; an explicit request must match exactly.
-        let settings_match = plan.requested_model
-            .as_deref()
-            .is_none_or(|requested| readback.model == requested)
-            && readback.model == selected_model
-            && readback.model_provider == plan.route.provider()
-            && paths_equal(Path::new(&readback.cwd), &plan.workspace)
-            && readback_approval_matches(&readback.approval_policy, &plan.approval_policy)
-            // Enforce the exact effective effort only if one was requested;
-            // an omitted effort accepts and reports the native readback.
-            && (selected_effort.is_none()
-                || readback
-                    .reasoning_effort
-                    .as_deref()
-                    .is_none_or(|effort| Some(effort) == selected_effort.as_deref()));
+        let settings_match = agent_settings_match(
+            &plan,
+            &readback,
+            &selected_model,
+            selected_effort.as_deref(),
+        );
         if let Err(error) = session
             .events
             .ready(
@@ -4730,6 +5054,7 @@ impl CodexPlugin {
         if let Some(mode) = session.collaboration_mode {
             result["requested"]["collaboration_mode"] = json!(mode);
         }
+        session.restart = Some(Box::new(AgentRestart { params, plan }));
         self.session = Some(session);
         Ok(result)
     }
@@ -4783,7 +5108,10 @@ impl CodexPlugin {
                 version: env!("CARGO_PKG_VERSION").to_owned(),
                 title: Some("Eliot".to_owned()),
             },
-            capabilities: experimental_api.then_some(NativeInitializeCapabilities {
+            capabilities: (experimental_api
+                || context.cyber_access_program.is_some()
+                || context.route.requires_chatgpt())
+            .then_some(NativeInitializeCapabilities {
                 experimental_api: true,
             }),
         };
@@ -4863,35 +5191,6 @@ impl CodexPlugin {
         let native_scope = context.store.native_scope.clone();
         let codex_home = PathBuf::from(&initialized.codex_home);
 
-        if context.route.requires_chatgpt() {
-            let account = client
-                .call(
-                    "account/read",
-                    json!({"refreshToken": false}),
-                    Instant::now() + RPC_TIMEOUT,
-                )
-                .await
-                .map_err(|error| {
-                    // Only prerequisite reads ran; no thread or input was dispatched.
-                    pre_dispatch_read_error(
-                        error,
-                        ErrorCode::ProfileError,
-                        "Codex account/read failed",
-                    )
-                })?;
-            if account
-                .get("account")
-                .and_then(|value| value.get("type"))
-                .and_then(Value::as_str)
-                != Some("chatgpt")
-            {
-                return Err(Error::new(
-                    ErrorCode::ProfileError,
-                    "Codex profile requires an authenticated ChatGPT account",
-                ));
-            }
-        }
-
         let catalogue_changed = context
             .route
             .verify_effective_config(
@@ -4918,19 +5217,27 @@ impl CodexPlugin {
                     "Codex Responses route requires an explicit model id",
                 )
             })?;
-            let catalogue_omits_model = if catalogue_changed {
-                let entries = discover_models(client).await;
-                let entry = entries
-                    .as_deref()
-                    .ok()
-                    .and_then(|entries| entries.iter().find(|entry| entry.id == requested));
-                if let Some(effort) = requested_effort {
-                    verify_catalogue_effort(entry, effort, true)?;
-                }
-                entries.is_ok() && entry.is_none()
-            } else {
-                false
-            };
+            let catalogue_omits_model =
+                if catalogue_changed || context.cyber_access_program.is_some() {
+                    let entries = discover_models(client).await;
+                    if let Some(program) = context.cyber_access_program {
+                        require_cyber_access_program(
+                            entries.as_ref().map_err(Clone::clone)?,
+                            Some(requested),
+                            program,
+                        )?;
+                    }
+                    let entry = entries
+                        .as_deref()
+                        .ok()
+                        .and_then(|entries| entries.iter().find(|entry| entry.id == requested));
+                    if let Some(effort) = requested_effort {
+                        verify_catalogue_effort(entry, effort, true)?;
+                    }
+                    entries.is_ok() && entry.is_none()
+                } else {
+                    false
+                };
             return Ok((
                 SelectedModel {
                     id: requested.to_owned(),
@@ -4971,6 +5278,9 @@ impl CodexPlugin {
                 })?;
             ModelSelection::new(&default.id, Some(default))
         };
+        if let Some(program) = context.cyber_access_program {
+            require_cyber_access_program(&entries, Some(selection.id), program)?;
+        }
         // An unchanged catalogue may omit an explicit profile selector as an
         // advisory. A daemon-selected default needs a row to verify its effort.
         let advisory_omission =
@@ -5009,12 +5319,14 @@ impl CodexPlugin {
         own_mcp_server: Option<&str>,
         required_own_tools: &[&str],
         metadata_secrets: &[String],
+        deadline: Option<Instant>,
     ) -> Result<McpReadback> {
         let mut accumulated: Vec<String> = Vec::new();
         let mut seen: HashSet<String> = HashSet::new();
         let mut cursor: Option<String> = None;
         let mut incomplete = true;
         let mut own_tools_ready = required_own_tools.is_empty();
+        let mut own_tools_starting = false;
         for _ in 0..crate::mcp::MAX_MCP_STATUS_PAGES {
             let mut params = json!({
                 "detail": "toolsAndAuthOnly",
@@ -5025,7 +5337,11 @@ impl CodexPlugin {
                 params["cursor"] = Value::String(cursor.to_owned());
             }
             let response = client
-                .call("mcpServerStatus/list", params, Instant::now() + RPC_TIMEOUT)
+                .call(
+                    "mcpServerStatus/list",
+                    params,
+                    deadline.unwrap_or_else(|| Instant::now() + RPC_TIMEOUT),
+                )
                 .await
                 .map_err(|error| {
                     // The inventory is a read: no input was dispatched, so a
@@ -5042,16 +5358,22 @@ impl CodexPlugin {
                 own_mcp_server.unwrap_or_default(),
             )?;
             if !own_tools_ready && let Some(entries) = response["data"].as_array() {
-                own_tools_ready = entries.iter().any(|entry| {
-                    entry["name"].as_str() == own_mcp_server
-                        && entry["runtimeStatus"].as_str() == Some("connected")
-                        && entry["toolsError"].is_null()
-                        && entry["tools"].as_object().is_some_and(|tools| {
-                            required_own_tools
-                                .iter()
-                                .all(|tool| tools.contains_key(*tool))
-                        })
-                });
+                for entry in entries
+                    .iter()
+                    .filter(|entry| entry["name"].as_str() == own_mcp_server)
+                {
+                    match entry["runtimeStatus"].as_str() {
+                        Some("notStarted" | "starting") => own_tools_starting = true,
+                        Some("connected") if entry["toolsError"].is_null() => {
+                            own_tools_ready |= entry["tools"].as_object().is_some_and(|tools| {
+                                required_own_tools
+                                    .iter()
+                                    .all(|tool| tools.contains_key(*tool))
+                            });
+                        }
+                        _ => {}
+                    }
+                }
             }
             let names = Value::Array(page.effective.iter().cloned().map(Value::String).collect());
             if SecretPolicy::new(metadata_secrets.iter().cloned()).contains_value(&names) {
@@ -5073,6 +5395,12 @@ impl CodexPlugin {
             ));
         }
         if !own_tools_ready {
+            if own_tools_starting {
+                return Err(Error::new(
+                    ErrorCode::Busy,
+                    "Codex managed reporting tools are still starting",
+                ));
+            }
             return Err(Error::new(
                 ErrorCode::ProfileError,
                 "Codex did not connect the managed Swarm MCP server with its reporting tools",
@@ -5090,7 +5418,7 @@ impl CodexPlugin {
         Ok(McpReadback::verified(accumulated))
     }
 
-    async fn command(&mut self, raw: &Value) -> Result<Value> {
+    async fn command(&mut self, raw: &Value, peer: &PeerClient) -> Result<Value> {
         if self.observer.is_some() || self.failed_attach.is_some() {
             return Err(Error::new(
                 ErrorCode::Unsupported,
@@ -5115,7 +5443,7 @@ impl CodexPlugin {
             ));
         }
         match &params.verb {
-            AgentCommandVerb::Send => self.send_command(params).await,
+            AgentCommandVerb::Send => self.send_command(params, peer).await,
             AgentCommandVerb::Compact => self.compact_command(params).await,
             AgentCommandVerb::Steer => self.steer(params).await,
             AgentCommandVerb::Inject => self.inject_active_turn(params).await,
@@ -5469,6 +5797,7 @@ impl CodexPlugin {
         effort: Option<String>,
         collaboration_mode: Option<NativeCollaborationModeKind>,
         native_effort: Option<String>,
+        cyber_access_program: Option<CyberAccessProgram>,
     ) -> NativeTurnStartParams {
         NativeTurnStartParams {
             thread_id,
@@ -5486,6 +5815,7 @@ impl CodexPlugin {
             }),
             sandbox_policy: None,
             client_user_message_id: None,
+            cyber_access_program,
         }
     }
 
@@ -5543,7 +5873,163 @@ impl CodexPlugin {
         session.events.current_status(until).await
     }
 
-    async fn send_command(&mut self, params: AgentCommandParams) -> Result<Value> {
+    async fn restart_agent(session: &mut AgentSession, peer: &PeerClient) -> Result<()> {
+        if session.principal.is_none() {
+            return Err(account_fence_error());
+        }
+        let restart = session.restart.as_ref().ok_or_else(|| {
+            Error::new(
+                ErrorCode::BadState,
+                "Codex Agent has no retained launch plan",
+            )
+        })?;
+        let plan = &restart.plan;
+        let params = &restart.params;
+        let thread_id = session.thread_id.as_deref().ok_or_else(|| {
+            Error::new(
+                ErrorCode::NativeReadback,
+                "Codex Agent has no exact thread to resume",
+            )
+        })?;
+        let client = &session.native_client;
+        let latest = read_latest_native_turn_status(client, thread_id).await?;
+        let retained_turn = latest.as_ref().map(|(id, _)| id.as_str());
+        verify_resume_preflight(client, thread_id, retained_turn, false).await?;
+        let mut replacement = NativeProcess::spawn_backpressured(
+            session.launch.clone(),
+            SecretPolicy::new(session.secrets.iter().cloned()),
+        )
+        .await?;
+        let client = replacement.client();
+        let (selected, scope, _) = Self::initialize_native(
+            &client,
+            &plan.workspace,
+            Some(&session.selected_model),
+            plan.daemon_model.as_deref(),
+            session.selected_effort.as_deref(),
+            plan.collaboration_mode.is_some(),
+            NativeStartContext {
+                route: &plan.route,
+                store: &plan.frozen_store,
+                catalogue_digest: plan.catalogue_digest.as_deref(),
+                metadata_secrets: &plan.metadata_secrets,
+                resuming: true,
+                cyber_access_program: plan.cyber_access_program,
+            },
+        )
+        .await?;
+        let principal = prove_current_principal(&client, &plan.route).await;
+        if let Err(error) =
+            verify_principal_replacement(session.principal.as_ref(), principal.as_ref())
+        {
+            replacement
+                .terminate(true, Instant::now() + RPC_TIMEOUT)
+                .await?;
+            return Err(error);
+        }
+        if scope != session.native_scope {
+            return Err(Error::new(
+                ErrorCode::NativeScopeUnverified,
+                "Codex replacement is outside the retained native scope",
+            ));
+        }
+        session.events.begin_restart().await?;
+        session.phase = SessionPhase::Unknown;
+        let until = Instant::now() + RPC_TIMEOUT;
+        session
+            .native
+            .transport
+            .close_gracefully(until, true)
+            .await?;
+        session.native.await_output_drained(until).await?;
+        session.events.drain_native().await?;
+
+        session.native = replacement;
+        session
+            .events
+            .replace_transport(
+                client.clone(),
+                session.native.take_frames()?,
+                session.native.stream_state(),
+            )
+            .await?;
+        register_native_process(
+            peer,
+            &plan.credential,
+            &session.agent_id,
+            session.generation,
+            session.native.pid(),
+            "Codex",
+            "app-server",
+            "thread",
+            RPC_TIMEOUT,
+        )
+        .await?;
+        #[cfg(windows)]
+        if plan.sandbox_mode == NativeSandboxMode::WorkspaceWrite {
+            verify_windows_sandbox_ready(&client).await?;
+        }
+        verify_resume_preflight(&client, thread_id, retained_turn, false).await?;
+        let config = NativeThreadConfigOverrides::from_profile(
+            selected.effort.clone(),
+            plan.native_subagents.as_deref(),
+            params.pass_agent_identity_to_shell.unwrap_or(true),
+            &params.commit_roots,
+        );
+        let response = client
+            .call(
+                "thread/resume",
+                agent_resume_params(plan, params, &selected.id, thread_id, config)?,
+                Instant::now() + RPC_TIMEOUT,
+            )
+            .await?;
+        let idle = response
+            .get("thread")
+            .is_some_and(|thread| thread_state(thread) == "idle");
+        let readback: ThreadStartReadback =
+            decode(&response, "Codex replacement omitted thread readback")?;
+        if !idle
+            || readback.thread.id != thread_id
+            || !agent_settings_match(plan, &readback, &selected.id, selected.effort.as_deref())
+            || !sandbox_matches(
+                &readback.sandbox,
+                &plan.permissions,
+                &plan.workspace,
+                &params.commit_roots,
+            )
+        {
+            return Err(Error::new(
+                ErrorCode::NativeReadback,
+                "Codex replacement did not prove the exact idle thread and retained settings",
+            ));
+        }
+        if !plan.provider_probe {
+            deliver_swarm_skill(&client, &plan.data_dir).await?;
+        }
+        if plan.mcp_policy == McpPolicy::Minimal {
+            Self::read_mcp_status(
+                &client,
+                thread_id,
+                Some(&plan.mcp_allow),
+                (!plan.provider_probe).then_some(plan.mcp_server_name.as_str()),
+                &[],
+                &plan.metadata_secrets,
+                None,
+            )
+            .await?;
+        }
+        session.native_client = client;
+        session.native_effort = readback.reasoning_effort;
+        session.phase = SessionPhase::Ready;
+        Ok(())
+    }
+
+    async fn send_command(
+        &mut self,
+        params: AgentCommandParams,
+        peer: &PeerClient,
+    ) -> Result<Value> {
+        let request_received = Instant::now();
         let session = self.session.as_mut().ok_or_else(|| {
             Error::new(ErrorCode::BadState, "Codex Agent session has not started")
         })?;
@@ -5605,6 +6091,19 @@ impl CodexPlugin {
             );
         }
         let combined = with_claimed_context(text, &params.context, "Codex")?;
+        let restarted = event_status.network_permission_revoked;
+        if restarted {
+            let restart_by = request_received + AGENT_RESTART_BUDGET;
+            match timeout_at(restart_by, Self::restart_agent(session, peer)).await {
+                Ok(result) => {
+                    result.map_err(|error| error.with_code(ErrorCode::NativeNotDispatched))?
+                }
+                Err(_) => {
+                    session.phase = SessionPhase::Unknown;
+                    return Err(restart_deadline_error());
+                }
+            }
+        }
         let command_id = params.command_id.clone();
         // A retained `configure` overlay rides the per-turn fields the
         // installed schema accepts; without one the frozen session values
@@ -5613,6 +6112,15 @@ impl CodexPlugin {
             .model_override
             .clone()
             .unwrap_or_else(|| session.selected_model.clone());
+        if let Some(program) = session.cyber_access_program
+            && model != session.selected_model
+        {
+            let entries = discover_models(&session.native_client)
+                .await
+                .map_err(|error| error.with_code(ErrorCode::NativeNotDispatched))?;
+            require_cyber_access_program(&entries, Some(&model), program)
+                .map_err(|error| error.with_code(ErrorCode::NativeNotDispatched))?;
+        }
         let effort = params
             .effort_override
             .clone()
@@ -5639,6 +6147,7 @@ impl CodexPlugin {
             effort.clone(),
             session.collaboration_mode,
             session.native_effort.clone(),
+            session.cyber_access_program,
         );
         let encoded = serde_json::to_value(turn_params).map_err(|_| {
             Error::new(
@@ -5646,13 +6155,21 @@ impl CodexPlugin {
                 "Codex turn/start params could not be encoded",
             )
         })?;
+        let request_started_at = Instant::now();
+        let deadline = if restarted {
+            request_received + AGENT_RESTART_SEND_BUDGET
+        } else {
+            request_started_at + RPC_TIMEOUT
+        };
+        if request_started_at >= deadline {
+            return Err(restart_deadline_error());
+        }
         if let Some(deadlines) = &session.deadlines {
             deadlines.begin_turn(&command_id)?;
         }
-        let request_started_at = Instant::now();
         let response = session
             .native_client
-            .call("turn/start", encoded, request_started_at + RPC_TIMEOUT)
+            .call("turn/start", encoded, deadline)
             .await;
         if let Err(error) = &response
             && (native_no_write(error.code.as_str())
@@ -6301,12 +6818,16 @@ impl CodexPlugin {
                         "Codex Task native process or output did not settle during shutdown",
                     )
                 })?;
-                tokio::time::timeout_at(until, wait_task_events(Some(&mut session.event_actor)))
-                    .await
-                    .map_err(|_| Error::new(ErrorCode::Unknown, "Task fact source did not drain"))?
-                    .map_err(|error| {
-                        Error::new(error.code, "Codex Task fact source failed during shutdown")
-                    })?;
+                if let Some(actor) = session.event_actor.as_mut() {
+                    tokio::time::timeout_at(until, wait_task_events(Some(actor)))
+                        .await
+                        .map_err(|_| {
+                            Error::new(ErrorCode::Unknown, "Task fact source did not drain")
+                        })?
+                        .map_err(|error| {
+                            Error::new(error.code, "Codex Task fact source failed during shutdown")
+                        })?;
+                }
             }
         }
         eliot_plugin::session::shutdown_session(
@@ -6443,6 +6964,47 @@ fn verify_catalogue_effort(
 /// launch budget, so two slow pages fit their individual budgets.
 const LAUNCH_CATALOGUE_BUDGET: std::time::Duration = std::time::Duration::from_secs(120);
 
+fn profile_cyber_access_program(value: Option<&Value>) -> Result<Option<CyberAccessProgram>> {
+    value
+        .map(|value| {
+            serde_json::from_value(value.clone()).map_err(|_| {
+                local_start_plan_profile_error(
+                    "Codex cyber_access_program must be standard, daybreakBlue or daybreakRed",
+                )
+            })
+        })
+        .transpose()
+}
+
+fn require_cyber_access_program(
+    entries: &[NativeModelEntry],
+    model: Option<&str>,
+    program: CyberAccessProgram,
+) -> Result<()> {
+    let entry = entries
+        .iter()
+        .find(|entry| model.map_or(entry.is_default, |id| entry.id == id));
+    if entry
+        .and_then(|entry| entry.available_access_programs.as_ref())
+        .is_some_and(|advertised| {
+            advertised
+                .cyber
+                .iter()
+                .any(|value| value == program.as_str())
+        })
+    {
+        return Ok(());
+    }
+    let model = model.or_else(|| entry.map(|entry| entry.id.as_str()));
+    Err(Error::new(
+        ErrorCode::ProfileError,
+        format!(
+            "Codex model/list did not advertise cyber access program {program} for {}",
+            model.unwrap_or("the native default model")
+        ),
+    ))
+}
+
 async fn discover_models(client: &NativeClient) -> Result<Vec<NativeModelEntry>> {
     // Only prerequisite reads ran; no thread or input was dispatched.
     let (entries, truncated) = crate::discovery::collect_model_pages(
@@ -6577,26 +7139,38 @@ async fn read_owned_turn(
     if !terminal && status != "inProgress" {
         return Ok(None);
     }
-    let withheld_evidence = if status == "failed" {
-        turn.get("error")
-            .and_then(|error| {
-                serde_json::from_value::<super::native::types::NativeTurnError>(error.clone()).ok()
-            })
-            .and_then(|error| error.response_withheld_fact())
+    let turn_error = if status == "failed" {
+        turn.get("error").and_then(|error| {
+            serde_json::from_value::<super::native::types::NativeTurnError>(error.clone()).ok()
+        })
     } else {
         None
     };
+    let withheld_evidence = turn_error
+        .as_ref()
+        .and_then(|error| error.response_withheld_fact());
+    let mut diagnostics = json!({});
+    events::attach_native_error(
+        &mut diagnostics,
+        turn_error.as_ref(),
+        &SecretPolicy::new(secrets.iter().cloned()),
+    );
     let final_text = if terminal && withheld_evidence.is_none() {
         read_final_text(client, thread_id, turn_id, secrets).await?
     } else {
         None
     };
+    let failed_origin = (status == "failed")
+        .then(|| events::failed_turn_origin(turn_error.as_ref(), withheld_evidence.is_some()));
     Ok(Some(TurnFacts {
         command_id: command_id.to_owned(),
         turn_id: turn_id.to_owned(),
         status: Some(status.to_owned()),
         final_text,
         terminal,
+        native_error: diagnostics.get("native_error").cloned(),
+        origin: failed_origin.map(|(origin, _)| origin),
+        origin_evidence: failed_origin.map(|(_, evidence)| evidence),
         provider_response_withheld_evidence: withheld_evidence
             .as_ref()
             .map(|_| crate::native::types::WITHHELD_LEGACY_EVIDENCE),

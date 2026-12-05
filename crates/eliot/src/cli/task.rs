@@ -5,12 +5,12 @@ use super::{
 };
 use eliot_core::api::discovery::Checked;
 use eliot_core::api::{
-    TaskBudgetApproveRequest, TaskBudgetGetRequest, TaskBudgetView, TaskCancelRequest,
-    TaskControlResponse, TaskCreateRequest, TaskDefinition, TaskEditRequest,
-    TaskGateDecisionRequest, TaskGateGetRequest, TaskGateGetResponse, TaskGetRequest,
-    TaskGetResponse, TaskInfraFixedRequest, TaskInterruptRequest, TaskListRequest,
-    TaskListResponse, TaskMutationResponse, TaskResumeRequest, TaskSteerRequest, TaskStopRequest,
-    TaskTurnControlGetRequest, TaskTurnControlReceipt, TaskTurnControlState,
+    TaskAdoptRequest, TaskAdoptResponse, TaskCancelRequest, TaskControlResponse, TaskCreateRequest,
+    TaskDefinition, TaskEditRequest, TaskGateDecisionRequest, TaskGateGetRequest,
+    TaskGateGetResponse, TaskGetRequest, TaskGetResponse, TaskInfraFixedRequest,
+    TaskInterruptRequest, TaskListRequest, TaskListResponse, TaskMutationResponse,
+    TaskResumeRequest, TaskSteerRequest, TaskStopRequest, TaskTurnControlGetRequest,
+    TaskTurnControlReceipt, TaskTurnControlState,
 };
 use eliot_core::{TaskFactKind, TaskFactReceipt, TaskFactRequest};
 use std::path::PathBuf;
@@ -227,6 +227,22 @@ async fn run_command(
                 TaskMutationResponse
             )
         }
+        TaskCommand::Adopt { request } => {
+            let body = load_text(None, Some(&request))?
+                .ok_or_else(|| Failure::new(2, "An adoption request is required"))?;
+            let request: TaskAdoptRequest = serde_json::from_str(&body)
+                .map_err(|_| Failure::new(2, "The file must contain a valid adoption request"))?;
+            if supplied_id.as_ref().is_some_and(|id| id != &request.id) {
+                return Err(Failure::new(2, "--id must match the adoption request ID"));
+            }
+            mutate_and_print!(
+                &data_dir,
+                json_output,
+                "task.adopt",
+                request,
+                TaskAdoptResponse
+            )
+        }
         TaskCommand::Edit {
             task_id,
             expected_rev,
@@ -358,35 +374,6 @@ async fn run_command(
                 &data_dir,
                 json_output,
                 "task.infra_fixed",
-                request,
-                TaskMutationResponse
-            )
-        }
-        TaskCommand::Budget { task_id } => {
-            let request = TaskBudgetGetRequest { task_id };
-            read_and_print!(
-                &data_dir,
-                json_output,
-                "task.budget.get",
-                request,
-                TaskBudgetView
-            )
-        }
-        TaskCommand::BudgetApprove {
-            task_id,
-            expected_rev,
-            gate_id,
-        } => {
-            let request = TaskBudgetApproveRequest {
-                id: mutation_id(supplied_id)?,
-                task_id,
-                expected_rev,
-                gate_id,
-            };
-            mutate_and_print!(
-                &data_dir,
-                json_output,
-                "task.budget.approve",
                 request,
                 TaskMutationResponse
             )

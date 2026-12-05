@@ -18,34 +18,37 @@
 //! observing daemon (plugin), never inside the hook. Arbitrary panic
 //! payloads are never classified as safe, even when no policy is available.
 //!
-//! Daemon startup commits an Owner Envelope for each valid daemon marker
-//! before consuming it. Status and diagnosis can display the latest one from
-//! that startup. Plugin error settlement reads only the exact owned plugin's
+//! Daemon startup commits an Owner Envelope with redacted evidence for each
+//! valid daemon marker before consuming it. Status and diagnosis can display
+//! the latest committed panic. Plugin error settlement reads only the exact owned plugin's
 //! stderr pipe. Restart exhaustion has its own manager evidence and identity.
 
+pub use crate::platform::data_dir::{
+    DAEMON_RESTART_LIMIT, DaemonRestartBudget, DaemonRestartLimit, RestartFailure, RestartManager,
+    crash_dir, record_restart_failure, restart_failures,
+};
+use crate::platform::data_dir::{
+    MAX_MARKERS_PER_CODE, now_ms, restart_evidence_error, restart_failure_name,
+};
 use eliot_core::ErrorCode;
 use eliot_core::{
     SecretPolicy,
     api::{CrashMarker, truncate_bytes},
 };
 use eliot_plugin::sync::LockExt;
-use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock, TryLockError};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 static INSTALLED: AtomicBool = AtomicBool::new(false);
 /// Per-spawn nonce a plugin received as its first stdin line from its daemon.
 static PLUGIN_CRASH_NONCE: OnceLock<String> = OnceLock::new();
 /// Stderr line tag of a crash report.
 pub const PLUGIN_CRASH_LINE: &str = "eliot_crash";
-const MAX_MARKERS_PER_CODE: usize = 64;
 const MAX_MARKER_BYTES: usize = 64 * 1024;
-const MAX_RESTART_FAILURE_BYTES: usize = 512;
-const RESTART_FAILURE_PREFIX: &str = "daemon.restart-exhausted-";
 const DAEMON_MARKER_LOCK_WAIT: Duration = Duration::from_millis(50);
 static DAEMON_MARKER_WRITER: Mutex<()> = Mutex::new(());
 static PLUGIN_MARKER_WRITER: Mutex<()> = Mutex::new(());
@@ -98,189 +101,6 @@ fn set_plugin_crash_nonce(nonce: &str) {
     {
         let _ = PLUGIN_CRASH_NONCE.set(nonce.to_owned());
     }
-}
-
-/// Marker directory under the data root. Private to the data directory,
-/// like the daemon log.
-pub fn crash_dir(data_root: &Path) -> PathBuf {
-    data_root.join("crashes")
-}
-
-pub struct DaemonRestartLimit {
-    pub burst: u32,
-    pub interval: Duration,
-}
-
-pub const DAEMON_RESTART_LIMIT: DaemonRestartLimit = DaemonRestartLimit {
-    burst: 4,
-    interval: Duration::from_secs(4 * 60),
-};
-
-impl DaemonRestartLimit {
-    pub fn retry_delay(&self) -> Duration {
-        self.interval / self.burst
-    }
-}
-
-/// An external supervisor's start window. It counts attempts to start the
-/// daemon, including a launch that fails before a process exists.
-#[derive(Default)]
-pub struct DaemonRestartBudget {
-    window: Option<(Instant, u32)>,
-}
-
-impl DaemonRestartBudget {
-    pub fn record_start(&mut self) {
-        if let Some((first, starts)) = &mut self.window
-            && first.elapsed() < DAEMON_RESTART_LIMIT.interval
-        {
-            *starts = starts.saturating_add(1);
-        } else {
-            self.window = Some((Instant::now(), 1));
-        }
-    }
-
-    pub fn exhausted(&self) -> bool {
-        self.window.is_some_and(|(first, starts)| {
-            first.elapsed() < DAEMON_RESTART_LIMIT.interval && starts >= DAEMON_RESTART_LIMIT.burst
-        })
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum RestartManager {
-    Systemd,
-    WindowsTaskScheduler,
-    ContainerSupervisor,
-}
-
-impl RestartManager {
-    pub fn reason(self) -> &'static str {
-        match self {
-            Self::Systemd => {
-                "The user systemd manager rejected the Swarm daemon start (start-limit-hit)."
-            }
-            Self::WindowsTaskScheduler => {
-                "The Windows scheduled action exhausted its Swarm daemon starts."
-            }
-            Self::ContainerSupervisor => {
-                "The container supervisor exhausted its Swarm daemon starts."
-            }
-        }
-    }
-
-    pub fn recovery_action(self) -> &'static str {
-        match self {
-            Self::Systemd => {
-                "Review the Swarm user unit in the journal, correct the failure, then reset its failed state and start it."
-            }
-            Self::WindowsTaskScheduler => {
-                "Review the daemon log and the Swarm task in Task Scheduler, correct the failure, then run the task again."
-            }
-            Self::ContainerSupervisor => {
-                "Review the container logs, correct the failure, then start the container."
-            }
-        }
-    }
-}
-
-/// Evidence from an external manager. Only a stable identity, time and a
-/// fixed reason enter the crash record. Native logs and paths stay local.
-#[derive(Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct RestartFailure {
-    pub id: String,
-    pub manager: RestartManager,
-    pub occurred_at: i64,
-}
-
-fn restart_failure_name(id: ulid::Ulid) -> String {
-    format!("{RESTART_FAILURE_PREFIX}{id}.json")
-}
-
-pub fn record_restart_failure(
-    data_root: &Path,
-    id: ulid::Ulid,
-    manager: RestartManager,
-) -> eliot_core::Result<()> {
-    eliot_client::data_dir::validate_private_root(data_root)?;
-    let dir = crash_dir(data_root);
-    crate::platform::data_dir::ensure_private_root(&dir)?;
-    let name = restart_failure_name(id);
-    if dir
-        .join(&name)
-        .try_exists()
-        .map_err(|_| restart_evidence_error())?
-    {
-        return Ok(());
-    }
-    if restart_failure_ids(data_root)?.len() == MAX_MARKERS_PER_CODE {
-        return Err(eliot_core::Error::new(
-            ErrorCode::SourceIntegrity,
-            "Unimported daemon restart evidence has reached its file limit",
-        ));
-    }
-    let marker = RestartFailure {
-        id: id.to_string(),
-        manager,
-        occurred_at: now_ms(),
-    };
-    let bytes = serde_json::to_vec(&marker).map_err(|_| restart_evidence_error())?;
-    crate::platform::data_dir::replace_private_file(&dir, &name, &bytes)
-}
-
-fn restart_evidence_error() -> eliot_core::Error {
-    eliot_core::Error::new(
-        ErrorCode::SourceIntegrity,
-        "Daemon restart evidence is unavailable",
-    )
-}
-
-fn restart_failure_ids(data_root: &Path) -> eliot_core::Result<Vec<ulid::Ulid>> {
-    let dir = crash_dir(data_root);
-    match std::fs::symlink_metadata(&dir) {
-        Ok(_) => eliot_client::data_dir::validate_private_root(&dir)?,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(_) => return Err(restart_evidence_error()),
-    }
-    let mut ids = Vec::new();
-    for entry in std::fs::read_dir(dir).map_err(|_| restart_evidence_error())? {
-        let entry = entry.map_err(|_| restart_evidence_error())?;
-        let name = entry.file_name();
-        if let Some(id) = name.to_str().and_then(|name| {
-            let id = name
-                .strip_prefix(RESTART_FAILURE_PREFIX)?
-                .strip_suffix(".json")?;
-            ulid::Ulid::from_string(id)
-                .ok()
-                .filter(|parsed| parsed.to_string() == id)
-        }) {
-            ids.push(id);
-            if ids.len() == MAX_MARKERS_PER_CODE {
-                break;
-            }
-        }
-    }
-    Ok(ids)
-}
-
-pub fn restart_failures(data_root: &Path) -> eliot_core::Result<Vec<RestartFailure>> {
-    let dir = crash_dir(data_root);
-    let mut records = Vec::new();
-    for id in restart_failure_ids(data_root)? {
-        let path = dir.join(restart_failure_name(id));
-        let record =
-            crate::platform::data_dir::read_private_bytes(&path, MAX_RESTART_FAILURE_BYTES)
-                .ok()
-                .and_then(|bytes| serde_json::from_slice::<RestartFailure>(&bytes).ok())
-                .filter(|record| record.id == id.to_string() && record.occurred_at > 0);
-        if let Some(record) = record {
-            records.push(record);
-        }
-    }
-    records.sort_by_key(|record| record.occurred_at);
-    Ok(records)
 }
 
 pub(crate) fn import_restart_failures(
@@ -360,13 +180,6 @@ fn install_panic_hook_for(code: &'static str) {
         }
         let _ = writeln!(std::io::stderr().lock(), "{PLUGIN_CRASH_LINE} {line}");
     }));
-}
-
-fn now_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|elapsed| elapsed.as_millis().min(i64::MAX as u128) as i64)
-        .unwrap_or(0)
 }
 
 fn capture(code: &str, info: &std::panic::PanicHookInfo<'_>, policy: &SecretPolicy) -> CrashMarker {
@@ -525,7 +338,7 @@ pub(crate) fn import_daemon_panics(
     data_root: &Path,
     store: &mut eliot_store::Store,
     policy: &SecretPolicy,
-) -> eliot_core::Result<Option<CrashMarker>> {
+) -> eliot_core::Result<()> {
     let dir = crash_dir(data_root);
     let unavailable = || {
         eliot_core::Error::new(
@@ -535,16 +348,9 @@ pub(crate) fn import_daemon_panics(
     };
     match std::fs::symlink_metadata(&dir) {
         Ok(_) => eliot_client::data_dir::validate_private_root(&dir)?,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(_) => return Err(unavailable()),
     }
-    let wait = eliot_core::api::OwnerWait {
-        reason: policy.redact_text("The Swarm daemon panicked before shutdown."),
-        next_step: policy.redact_text("Swarm has restarted and will reconcile retained work."),
-        next_at_ms: None,
-        owner_action: Some(policy.redact_text(CrashMarker::DAEMON_RECOVERY_ACTION)),
-    };
-    let mut latest: Option<CrashMarker> = None;
     let paths = marker_paths(&dir, "daemon.panicked").map_err(|_| unavailable())?;
     for path in paths.into_iter().take(MAX_MARKERS_PER_CODE) {
         let marker = match read_marker(&path, "daemon.panicked") {
@@ -558,12 +364,32 @@ pub(crate) fn import_daemon_panics(
             .and_then(|marker| panic_marker_id(&path, marker.timestamp).map(|id| (marker, id)));
         let malformed = incident.is_none();
         if let Some((marker, incident)) = incident {
-            store.record_daemon_panic(incident, &wait, marker.timestamp)?;
-            if latest
-                .as_ref()
-                .is_none_or(|previous| previous.timestamp <= marker.timestamp)
-            {
-                latest = Some(marker);
+            let marker = redact_marker(marker, policy);
+            let wait = eliot_core::api::OwnerWait {
+                reason: marker.summary(),
+                next_step: policy
+                    .redact_text("Swarm has restarted and will reconcile retained work."),
+                next_at_ms: None,
+                owner_action: Some(policy.redact_text(CrashMarker::DAEMON_RECOVERY_ACTION)),
+            };
+            if store.record_daemon_panic(incident, &wait, &marker)? {
+                crate::logging::record(
+                    policy,
+                    "daemon.panicked",
+                    &[
+                        ("when", &marker.timestamp.to_string()),
+                        ("location", &marker.location),
+                        ("thread", &marker.thread),
+                    ],
+                    Some(
+                        &eliot_core::Error::new(ErrorCode::DaemonPanicked, wait.reason)
+                            .with_where("daemon.runtime.panic")
+                            .with_origin(
+                                eliot_core::FailureOrigin::Swarm,
+                                "previous daemon run panicked before shutdown",
+                            ),
+                    ),
+                );
             }
         }
         // An interrupted removal leaves the original id ready for Store replay.
@@ -583,7 +409,7 @@ pub(crate) fn import_daemon_panics(
             _ => {}
         }
     }
-    Ok(latest.map(|marker| redact_marker(marker, policy)))
+    Ok(())
 }
 
 fn panic_marker_id(path: &Path, timestamp: i64) -> Option<ulid::Ulid> {

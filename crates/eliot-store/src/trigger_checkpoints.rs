@@ -2,7 +2,8 @@
 
 use super::*;
 use eliot_core::api::{
-    MAX_TRIGGERS, OwnerWait, TriggerCheckpointView, TriggerFiringView, TriggersDefinition,
+    MAX_TRIGGERS, OwnerWait, TriggerCheckpointView, TriggerDefinition, TriggerFiringView,
+    TriggersDefinition,
 };
 
 pub(super) fn read(db: &Connection) -> Result<Vec<TriggerCheckpointView>> {
@@ -41,17 +42,62 @@ pub(super) fn accept_revision_tx(
     now: i64,
 ) -> Result<()> {
     let event_boundary = event_high_water(tx)?;
-    for checkpoint in read(tx)? {
-        if checkpoint.disabled_reason.is_some() {
-            coordination::sync_owner_wait_tx(tx, &wait_subject(&checkpoint.trigger_id), None, now)?;
+    // The revision this edit supersedes; absent on first accept, in which
+    // case every trigger below is new. When the superseded revision itself
+    // cannot decode, the Owner's expected-revision replacement must still
+    // land (the decode error recommends exactly this repair): no ambiguous
+    // old trigger counts as unchanged, so every trigger below takes the
+    // new/changed path. Real store failures still propagate.
+    let prior = match super::definitions::triggers_at_revision(tx, rev.saturating_sub(1)) {
+        Ok(prior) => prior,
+        Err(error) if super::definitions::is_definition_decode_failure(&error) => None,
+        Err(error) => return Err(error),
+    };
+    let previous: std::collections::HashMap<&str, &TriggerDefinition> = prior
+        .as_ref()
+        .map(|accepted| {
+            accepted
+                .triggers
+                .iter()
+                .map(|trigger| (trigger.id.as_str(), trigger))
+                .collect()
+        })
+        .unwrap_or_default();
+    let checkpoints: std::collections::HashMap<String, TriggerCheckpointView> = read(tx)?
+        .into_iter()
+        .map(|checkpoint| (checkpoint.trigger_id.clone(), checkpoint))
+        .collect();
+    // A removed trigger keeps its pending firing for receipt readback.
+    for (id, checkpoint) in &checkpoints {
+        if definition.triggers.iter().any(|trigger| &trigger.id == id) {
+            continue;
         }
+        if checkpoint.disabled_reason.is_some() {
+            coordination::sync_owner_wait_tx(tx, &wait_subject(id), None, now)?;
+        }
+        tx.execute(
+            "UPDATE trigger_checkpoints SET retired=1, disabled_reason=NULL WHERE trigger_id=?1",
+            params![id],
+        )
+        .map_err(sql_error!())?;
     }
-    tx.execute(
-        "UPDATE trigger_checkpoints SET retired=1, disabled_reason=NULL",
-        [],
-    )
-    .map_err(sql_error!())?;
     for trigger in &definition.triggers {
+        let unchanged = previous
+            .get(trigger.id.as_str())
+            .is_some_and(|prior| *prior == trigger)
+            && checkpoints.contains_key(&trigger.id);
+        if unchanged {
+            // Leave the definition revision and its firing identity intact.
+            continue;
+        }
+        // A new definition starts at the edit boundary. An earlier firing
+        // stays pending under its own revision until readback settles it.
+        if checkpoints
+            .get(&trigger.id)
+            .is_some_and(|checkpoint| checkpoint.disabled_reason.is_some())
+        {
+            coordination::sync_owner_wait_tx(tx, &wait_subject(&trigger.id), None, now)?;
+        }
         let cursor = if trigger.cron.is_some() {
             now
         } else {
@@ -61,7 +107,8 @@ pub(super) fn accept_revision_tx(
             "INSERT INTO trigger_checkpoints(trigger_id, revision, cursor, enabled)
              VALUES (?1, ?2, ?3, ?4)
              ON CONFLICT(trigger_id) DO UPDATE SET revision=excluded.revision,
-                 enabled=excluded.enabled, cursor=excluded.cursor, retired=0",
+                 enabled=excluded.enabled, cursor=excluded.cursor, retired=0,
+                 disabled_reason=NULL",
             params![trigger.id, rev, cursor, trigger.enabled],
         )
         .map_err(sql_error!())?;
@@ -150,6 +197,41 @@ pub enum TriggerSettlement {
 }
 
 impl Store {
+    /// Read the ordinary admission receipt before preparing an action again.
+    /// Once fenced, the old firing cannot create a receipt after this transaction.
+    pub fn trigger_firing_needs_dispatch(&mut self, trigger: TriggerAdmission<'_>) -> Result<bool> {
+        self.write_trigger_checkpoint(|tx| {
+            let TriggerAdmission { trigger_id, firing } = trigger;
+            let active: Option<bool> = tx
+                .query_row(
+                    "SELECT revision=pending_revision AND enabled=1 AND retired=0
+                            AND disabled_reason IS NULL
+                     FROM trigger_checkpoints WHERE trigger_id=?1 AND pending_id=?2
+                       AND pending_revision=?3 AND pending_cursor=?4",
+                    params![trigger_id, firing.id, firing.revision, firing.cursor],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(sql_error!())?;
+            let Some(active) = active else { return Ok(false) };
+            let admitted: bool = tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM task_admissions WHERE id=?1
+                             AND principal='trigger' AND method IN ('task.create','triggers.folder_intake'))
+                         OR EXISTS(SELECT 1 FROM writes WHERE id=?1
+                             AND principal='trigger' AND method='mail.send')",
+                    [&firing.id],
+                    |row| row.get(0),
+                )
+                .map_err(sql_error!())?;
+            if active && !admitted {
+                return Ok(true);
+            }
+            clear_pending_tx(tx, trigger_id, firing)?;
+            Ok(false)
+        })
+    }
+
     /// Advance a nonmatching Event page or reserve one matching Event/cron
     /// slot. A concurrent config edit wins the revision/cursor comparison.
     pub fn select_trigger_slot(

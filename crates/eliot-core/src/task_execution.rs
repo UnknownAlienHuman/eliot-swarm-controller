@@ -276,6 +276,26 @@ pub enum TaskDetectorAction {
 }
 
 impl TaskDetectorCounters {
+    pub fn observe_stop_progress(
+        &mut self,
+        previous: Option<&TaskTurnSnapshot>,
+        current: &TaskTurnSnapshot,
+    ) {
+        if previous.is_some_and(|previous| {
+            previous.fingerprint != current.fingerprint && previous.check_key != current.check_key
+        }) {
+            self.stop_blocks = 0;
+        }
+    }
+
+    pub fn commit_stop_block(&mut self) -> bool {
+        if self.stop_blocks >= 3 {
+            return false;
+        }
+        self.stop_blocks += 1;
+        true
+    }
+
     pub fn observe_turn(
         &mut self,
         previous: Option<&TaskTurnSnapshot>,
@@ -287,10 +307,6 @@ impl TaskDetectorCounters {
             self.no_progress = 0;
         }
         let (previous, snapshot) = previous.zip(snapshot)?;
-        if previous.fingerprint != snapshot.fingerprint && previous.check_key != snapshot.check_key
-        {
-            self.stop_blocks = 0;
-        }
         if previous != snapshot {
             self.no_progress_turns = 0;
             self.no_progress = 0;
@@ -312,14 +328,6 @@ impl TaskDetectorCounters {
             _ => None,
         }
     }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, JsonSchema, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum BudgetCharge {
-    Reserved,
-    Spent,
-    Released,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, JsonSchema, Serialize, Deserialize)]
@@ -353,7 +361,6 @@ pub struct TaskAttempt {
     pub n: i64,
     pub r#gen: i64,
     pub authorized_rev: i64,
-    pub budget_charge: BudgetCharge,
     pub route_binding: AcceptedRouteBinding,
     pub deadline_ms: i64,
     pub status: AttemptStatus,
@@ -370,7 +377,6 @@ pub enum ClaimBlockerReason {
     PriorCustody,
     Dependencies,
     Scope,
-    Budget,
     Capacity,
     Hold,
     QueuePressure,
@@ -397,7 +403,6 @@ pub struct ClaimFacts {
     pub op_id: String,
     pub now_ms: i64,
     pub claim_deadline_ms: i64,
-    pub attempts_left: i64,
     pub route_binding: Option<AcceptedRouteBinding>,
     /// Exact prior writer whose replacement custody was proven by Store admission.
     pub released_prior_attempt_id: Option<String>,
@@ -411,7 +416,6 @@ pub struct TaskExecutionState {
     pub status: TaskStatus,
     pub rev: i64,
     pub r#gen: i64,
-    pub attempts_left: i64,
     pub launch_failures: u32,
     #[serde(default)]
     pub launch_infra_trial: bool,
@@ -440,6 +444,28 @@ impl TaskExecutionState {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, JsonSchema, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskRouteWait {
+    Missing,
+    Qualification,
+}
+
+impl TaskRouteWait {
+    pub const fn reason(self) -> &'static str {
+        match self {
+            Self::Missing => "blocked:route_missing",
+            Self::Qualification => "blocked:route_qualification",
+        }
+    }
+
+    pub fn from_reason(reason: &str) -> Option<Self> {
+        [Self::Missing, Self::Qualification]
+            .into_iter()
+            .find(|wait| wait.reason() == reason)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, JsonSchema, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum TaskExecutionEvent {
@@ -452,6 +478,7 @@ pub enum TaskExecutionEvent {
         aux_restarts: u32,
     },
     IntegrationStarted,
+    IntegrationChecksRecovered,
     MergeGateRejected {
         resume: Option<(TaskAttempt, TaskCheckContinuation)>,
     },
@@ -527,6 +554,14 @@ pub enum TaskExecutionEvent {
     ProviderTrialRefused {
         scope: CommandScope,
     },
+    RetainedRouteBlocked {
+        scope: CommandScope,
+        wait: TaskRouteWait,
+    },
+    RetainedRouteRechecked {
+        scope: CommandScope,
+        provider_held: bool,
+    },
     EnterAnalysis {
         scope: CommandScope,
         stop_op_id: String,
@@ -588,9 +623,15 @@ pub enum TaskExecutionEvent {
         aggregate: bool,
         resume: Option<(TaskAttempt, TaskCheckContinuation)>,
     },
+    InitialRouteRefused {
+        scope: CommandScope,
+        adoption_wait: Option<TaskRouteWait>,
+    },
     LaunchRefused {
         scope: CommandScope,
         route_failure: bool,
+        #[serde(default)]
+        permanent: bool,
         #[serde(default)]
         auth_required: bool,
         native_work: NativeWorkEvidence,
@@ -636,17 +677,6 @@ pub enum TaskExecutionEvent {
     StopTimeout {
         scope: CommandScope,
     },
-    BudgetExhausted {
-        stop_op_id: String,
-    },
-    BudgetParked {
-        scope: CommandScope,
-    },
-    BudgetExtended {
-        previous: TaskStatus,
-        previous_hold: Option<String>,
-        resume_op_id: Option<String>,
-    },
     Recover {
         scope: CommandScope,
         now_ms: i64,
@@ -675,7 +705,8 @@ pub enum TaskResultTransition {
     Change,
     NoChange,
     MissingChange,
-    Report { review: bool },
+    MissingReport,
+    Report,
     ReportOwnerGate,
     Unavailable,
 }
@@ -696,8 +727,6 @@ pub enum TaskCheckTransition {
 pub struct TaskCheckContinuation {
     pub op_id: String,
     pub text: String,
-    #[serde(default)]
-    pub wait_for_budget: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, JsonSchema, Serialize, Deserialize)]
@@ -758,6 +787,13 @@ pub enum TaskExecutionFact {
         scope: CommandScope,
         trial: bool,
     },
+    RetainedRouteBlocked {
+        scope: CommandScope,
+        wait: TaskRouteWait,
+    },
+    RetainedRouteContinued {
+        scope: CommandScope,
+    },
     LaunchFailed {
         scope: CommandScope,
         class: TaskLaunchFailureClass,
@@ -771,18 +807,13 @@ pub enum TaskExecutionFact {
     StopUnknown {
         scope: CommandScope,
     },
-    BudgetExhausted {
-        task_id: String,
-    },
-    BudgetExtended {
-        task_id: String,
-    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, JsonSchema, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TaskLaunchFailureClass {
     Route,
+    LocalRoute,
     Authentication,
     Other,
     GateSuperseded,
@@ -880,6 +911,7 @@ lifecycle_rules! {
         EDIT_HELD_OTHER: [Held] "edit" ["held_other"] => None;
         LAUNCH_OK: [Claimed] "launch_ok" ["first_running"] => Some(TaskStatus::Running);
         LAUNCH_ROUTE: [Claimed] "launch_failed" ["route_failure"] => Some(TaskStatus::Held), "provider";
+        LAUNCH_LOCAL_ROUTE: [Claimed] "launch_failed" ["initial_route_refused_before_dispatch"] => Some(TaskStatus::Ready);
         LAUNCH_AUTH: [Claimed] "launch_failed" ["auth_required"] => Some(TaskStatus::Held), "auth_required";
         LAUNCH_CLAIM_GATE_STALE: [Claimed] "launch_failed" ["claim_gate_superseded"] => Some(TaskStatus::Ready);
         LAUNCH_REPLACEMENT_GATE_STALE: [Claimed] "launch_failed" ["replacement_gate_superseded"] => Some(TaskStatus::Held), "gate:replace_executor";
@@ -889,27 +921,27 @@ lifecycle_rules! {
         RESUME_AUTH: [Running] "resume_failed" ["auth_required"] => Some(TaskStatus::Held), "auth_required";
         RESUME_RETRY: [Running] "resume_failed" ["other_below_limit"] => Some(TaskStatus::Ready);
         RESUME_LIMIT: [Running] "resume_failed" ["other_at_limit"] => Some(TaskStatus::Held), "infra";
+        ROUTE_WAIT: [Running] "route_wait" ["retained_start_refused_before_dispatch"] => Some(TaskStatus::Held);
+        ADOPTED_ROUTE_WAIT: [Claimed] "route_wait" ["adopted_start_refused_before_dispatch"] => Some(TaskStatus::Held);
+        ADOPTED_ROUTE_CONTINUE: [Held] "route_qualified" ["adopted_route_current"] => Some(TaskStatus::Claimed);
+        ROUTE_WAIT_CONTINUE: [Held] "route_qualified" ["retained_route_current"] => Some(TaskStatus::Running);
+        ROUTE_WAIT_PROVIDER: [Held] "route_provider_wait" ["retained_route_current_and_provider_held"] => Some(TaskStatus::Held), "provider";
         PROVIDER_HOLD: [Running] "provider_hold" ["active_route_hold"] => Some(TaskStatus::Held), "provider";
         PROVIDER_CONTINUE: [Held] "hold_lifted" ["provider_parked_attempt"] => Some(TaskStatus::Running);
         CLAIM_TTL_RETRY: [Claimed] "claim_ttl" ["below_limit"] => Some(TaskStatus::Ready);
         CLAIM_TTL_LIMIT: [Claimed] "claim_ttl" ["at_limit"] => Some(TaskStatus::Held), "infra";
         RESULT_CHANGE: [Running] "result_change" ["committed_diff"] => Some(TaskStatus::Checking);
         REMOTE_TERMINAL_FAILURE_ANALYSIS: [Running] "cloud_terminal_failed" ["terminal_fail_or_cancel_analysis"] => Some(TaskStatus::Held), "analysis";
-        REMOTE_TERMINAL_FAILURE_BUDGET: [Running] "cloud_terminal_failed" ["terminal_fail_or_cancel_budget"] => Some(TaskStatus::Held), "budget";
         RESULT_MISSING: [Running] "result_change" ["false_done_below_limit"] => None;
         RESULT_MISSING_ANALYSIS: [Running] "result_change" ["false_done_analysis"] => Some(TaskStatus::Held), "analysis";
-        RESULT_MISSING_BUDGET: [Running] "result_change" ["false_done_budget"] => Some(TaskStatus::Held), "budget";
         RESULT_REPORT_REVIEW: [Running] "result_report" ["review_required"] => Some(TaskStatus::Review);
-        RESULT_REPORT_DONE: [Running] "result_report" ["review_disabled"] => Some(TaskStatus::Done);
-        RESULT_REPORT_GATE: [Running] "report_acceptance_wait" ["owner_gate"] => Some(TaskStatus::Held), "gate";
+        RESULT_REPORT_GATE: [Running] "result_report" ["review_disabled"] => Some(TaskStatus::Held), "gate:accept_review";
         RESULT_UNAVAILABLE: [Running] "result_unavailable" ["unreadable_subject"] => Some(TaskStatus::Held), "infra";
         CHECK_GREEN_QUEUE: [Checking] "checks_green" ["review_disabled"] => Some(TaskStatus::Queued);
         CHECK_GREEN_REVIEW: [Checking] "checks_green" ["review_required"] => Some(TaskStatus::Review);
         CHECK_RED_RESUME: [Checking] "checks_red" ["resumable"] => Some(TaskStatus::Running);
         CHECK_RED_READY: [Checking] "checks_red" ["no_session"] => Some(TaskStatus::Ready);
         CHECK_RED_ANALYSIS: [Checking] "checks_red" ["analysis"] => Some(TaskStatus::Held), "analysis";
-        CHECK_RED_ANALYSIS_BUDGET: [Checking] "checks_red" ["analysis_budget"] => Some(TaskStatus::Held), "budget";
-        CHECK_RED_CONTINUATION_BUDGET: [Checking] "checks_red" ["continuation_budget"] => Some(TaskStatus::Held), "budget";
         CHECK_ERROR: [Checking] "check_outcome_unknown" ["result_unknown"] => Some(TaskStatus::Held), "infra";
         INFRA_READY: [Held] "infra_fixed" ["infra_ready"] => Some(TaskStatus::Ready);
         INFRA_CHECKING: [Held] "infra_fixed" ["infra_checking"] => Some(TaskStatus::Checking);
@@ -923,11 +955,11 @@ lifecycle_rules! {
         INTEGRATION_START: [Queued] "queue_turn" ["unconditional"] => Some(TaskStatus::Integrating);
         INTEGRATION_UNKNOWN: [Integrating] "step_unknown" ["unconditional"] => Some(TaskStatus::Held), "integration_unknown";
         INTEGRATION_STEP_RECONCILED: [Held] "reconcile_step" ["forge_receipt"] => Some(TaskStatus::Integrating);
+        INTEGRATION_CHECKS_RECOVERED: [Held] "rebuild_check_recovered" ["settled_check_custody"] => Some(TaskStatus::Integrating);
         INTEGRATION_UNEXPECTED: [Integrating] "step_unexpected" ["unconditional"] => Some(TaskStatus::Held), "integration_unexpected";
         INTEGRATION_RETRY_EXHAUSTED: [Integrating] "step_not_sent_exhausted" ["unconditional"] => Some(TaskStatus::Held), "integration_failed";
         FALSE_DONE_RESUME: [Running] "continue_false_done" ["resumable"] => None;
         FALSE_DONE_READY: [Running] "continue_false_done" ["no_session"] => Some(TaskStatus::Ready);
-        FALSE_DONE_BUDGET: [Running] "continue_false_done" ["budget"] => Some(TaskStatus::Held), "budget";
         CANCEL: [Ready,Claimed,Running,Checking,Review,Queued] "cancel" ["unconditional"] => Some(TaskStatus::Cancelled);
         CANCEL_HELD: [Held] "cancel" ["outside_integration"] => Some(TaskStatus::Cancelled);
         OWNER_STOP_ACTIVE: [Ready,Claimed,Running,Checking,Review,Queued] "owner_stop" ["direct_pause"] => Some(TaskStatus::Held), "blocked:owner_stop";
@@ -938,13 +970,6 @@ lifecycle_rules! {
         OWNER_RESUME_CHECKING: [Held] "owner_resume" ["return_checking"] => Some(TaskStatus::Checking);
         OWNER_RESUME_REVIEW: [Held] "owner_resume" ["return_review"] => Some(TaskStatus::Review);
         OWNER_RESUME_QUEUED: [Held] "owner_resume" ["return_queued"] => Some(TaskStatus::Queued);
-        BUDGET_HOLD: [Ready,Claimed,Running,Checking,Review,Queued] "budget_exhausted" ["paid_work"] => Some(TaskStatus::Held), "budget";
-        BUDGET_HOLD_ANALYSIS: [Held] "budget_exhausted" ["analysis"] => None, "budget";
-        BUDGET_HOLD_CHILDREN: [Held] "budget_exhausted" ["children"] => None, "budget";
-        BUDGET_KEEP_HOLD: [Held] "budget_exhausted" ["other_hold"] => None;
-        BUDGET_RESTORE_ANALYSIS: [Held] "budget_extended" ["analysis"] => None, "analysis";
-        BUDGET_RESTORE_CHILDREN: [Held] "budget_extended" ["children"] => None, "children";
-        BUDGET_RESTORE_PREVIOUS: [Held] "budget_extended" ["previous"] => None;
     }
 }
 
@@ -964,6 +989,8 @@ lifecycle_rules! {
         ATTEMPT_PROVIDER_PARK: [Stopping,Lost] "park_confirmed" ["provider_and_spent"] => Some(AttemptStatus::Parked);
         ATTEMPT_OWNER_PARK: [Stopping,Lost] "park_confirmed" ["owner_pause_and_spent"] => Some(AttemptStatus::Parked);
         ATTEMPT_PROVIDER_RESUME: [Parked] "provider_continue" ["same_spent_attempt"] => Some(AttemptStatus::Starting);
+        ATTEMPT_ROUTE_WAIT: [Starting] "route_wait" ["retained_start_refused_before_dispatch"] => Some(AttemptStatus::Parked);
+        ATTEMPT_ROUTE_RESUME: [Parked] "route_qualified" ["retained_route_current"] => Some(AttemptStatus::Starting);
         ATTEMPT_PROVIDER_PROBE_ABSENT: [Starting] "provider_probe_refused" ["probe_effect_absent"] => Some(AttemptStatus::Parked);
         ATTEMPT_CANCEL_PARKED: [Parked] "cancel" ["parked_custody_is_closed"] => Some(AttemptStatus::Stopped);
         ATTEMPT_INFRA_RELEASE_PARK: [Parked] "infra_fixed" ["parked_fresh_claim"] => Some(AttemptStatus::Stopped);
@@ -971,8 +998,6 @@ lifecycle_rules! {
         ATTEMPT_GONE: [Lost] "confirmed_gone" ["no_retry"] => Some(AttemptStatus::Stopped);
         ATTEMPT_TIMEOUT: [Stopping] "stop_timeout" ["unconditional"] => Some(AttemptStatus::Lost);
         ATTEMPT_RESUME_GONE: [Starting,Running] "start_readback_absent" ["running_task"] => Some(AttemptStatus::Lost);
-        ATTEMPT_BUDGET_PARK: [Stopping] "park_confirmed" ["budget_drained"] => Some(AttemptStatus::Parked);
-        ATTEMPT_BUDGET_RESUME: [Parked] "resume_requested" ["budget_extended"] => Some(AttemptStatus::Starting);
         ATTEMPT_RESULT_PARK: [Stopping,Lost] "park_confirmed" ["result_and_spent"] => Some(AttemptStatus::Parked);
         ATTEMPT_RESULT_RESUME: [Parked] "resume_requested" ["check_continuation"] => Some(AttemptStatus::Starting);
     }
@@ -999,7 +1024,6 @@ fn transition_rows<S: Copy + Serialize>(
             guard: rule.guard,
             to: match (rule.hold, rule.event, rule.guard) {
                 (Some(reason), _, _) => serde_json::json!(format!("held({reason})")),
-                (None, "budget_extended", "previous") => serde_json::json!("prev"),
                 (None, _, _) => serde_json::json!(rule.to.unwrap_or(from)),
             },
         })
@@ -1057,6 +1081,15 @@ pub fn reduce_task_execution(
                     state.status = TaskStatus::Ready;
                 }
             }
+        }
+        TaskExecutionEvent::IntegrationChecksRecovered => {
+            if state.held_reason.as_deref() != Some("integration_unexpected") {
+                return Err(invalid_transition(
+                    "Task has no interrupted rebuild check hold",
+                ));
+            }
+            INTEGRATION_CHECKS_RECOVERED.apply_task(&mut state)?;
+            state.held_reason = None;
         }
         TaskExecutionEvent::IntegrationSettled { outcome } => {
             let reconciling = state.status == TaskStatus::Held
@@ -1165,7 +1198,7 @@ pub fn reduce_task_execution(
                 ));
             }
             let rule = match state.held_reason.as_deref() {
-                Some("analysis") if state.attempts_left > 0 => INFRA_ANALYSIS,
+                Some("analysis") => INFRA_ANALYSIS,
                 Some("children")
                     if state.current_attempt.as_ref().is_some_and(|attempt| {
                         attempt.role == AttemptRole::Manager
@@ -1198,25 +1231,29 @@ pub fn reduce_task_execution(
             }
             let rule = match result {
                 TaskResultTransition::Change | TaskResultTransition::NoChange => RESULT_CHANGE,
-                TaskResultTransition::Report { review: true } => RESULT_REPORT_REVIEW,
-                TaskResultTransition::Report { review: false } => RESULT_REPORT_DONE,
+                TaskResultTransition::Report => RESULT_REPORT_REVIEW,
                 TaskResultTransition::ReportOwnerGate => RESULT_REPORT_GATE,
                 TaskResultTransition::Unavailable => RESULT_UNAVAILABLE,
-                TaskResultTransition::MissingChange => {
+                TaskResultTransition::MissingChange | TaskResultTransition::MissingReport => {
                     state.false_done = state.false_done.saturating_add(1);
                     if state.false_done < 2 {
                         RESULT_MISSING
-                    } else if state.attempts_left > 0 {
-                        RESULT_MISSING_ANALYSIS
                     } else {
-                        RESULT_MISSING_BUDGET
+                        RESULT_MISSING_ANALYSIS
                     }
                 }
             };
             rule.apply_task(&mut state)?;
+            if matches!(
+                result,
+                TaskResultTransition::Report | TaskResultTransition::ReportOwnerGate
+            ) {
+                state.false_done = 0;
+            }
             let reason = match result {
-                TaskResultTransition::MissingChange => "false_done",
-                TaskResultTransition::Report { review: false } => "report_accepted",
+                TaskResultTransition::MissingChange | TaskResultTransition::MissingReport => {
+                    "false_done"
+                }
                 _ => "task_result",
             };
             let attempt = current_attempt_mut(&mut state, scope)?;
@@ -1243,7 +1280,6 @@ pub fn reduce_task_execution(
             }
             let attempt = current_attempt_mut(&mut state, scope)?;
             attempt.native_work = NativeWorkEvidence::Observed;
-            attempt.budget_charge = BudgetCharge::Spent;
             ATTEMPT_REMOTE_TERMINAL.apply(&mut attempt.status)?;
             facts.push(TaskExecutionFact::StopConfirmed {
                 scope: scope.clone(),
@@ -1267,9 +1303,6 @@ pub fn reduce_task_execution(
             }
             let attempt = current_attempt_mut(&mut state, scope)?;
             attempt.native_work = *native_work;
-            if *native_work == NativeWorkEvidence::Observed {
-                attempt.budget_charge = BudgetCharge::Spent;
-            }
             ATTEMPT_REMOTE_ORPHAN.apply(&mut attempt.status)?;
         }
         TaskExecutionEvent::RemoteResultSubmitted { scope } => {
@@ -1277,7 +1310,7 @@ pub fn reduce_task_execution(
             if state.status != TaskStatus::Running
                 || attempt.role != AttemptRole::Executor
                 || attempt.status != AttemptStatus::Stopped
-                || attempt.budget_charge != BudgetCharge::Spent
+                || attempt.native_work != NativeWorkEvidence::Observed
             {
                 return Err(invalid_transition(
                     "remote result requires the current stopped executor Attempt",
@@ -1290,23 +1323,16 @@ pub fn reduce_task_execution(
             if state.status != TaskStatus::Running
                 || attempt.role != AttemptRole::Executor
                 || attempt.status != AttemptStatus::Stopped
-                || attempt.budget_charge != BudgetCharge::Spent
+                || attempt.native_work != NativeWorkEvidence::Observed
             {
                 return Err(invalid_transition(
                     "remote terminal failure requires its stopped executor Attempt",
                 ));
             }
-            if state.attempts_left > 0 {
-                REMOTE_TERMINAL_FAILURE_ANALYSIS.apply_task(&mut state)?;
-            } else {
-                REMOTE_TERMINAL_FAILURE_BUDGET.apply_task(&mut state)?;
-            }
+            REMOTE_TERMINAL_FAILURE_ANALYSIS.apply_task(&mut state)?;
         }
         TaskExecutionEvent::ResultParked { scope } => {
             let attempt = current_attempt_mut(&mut state, scope)?;
-            if attempt.budget_charge != BudgetCharge::Spent {
-                return Err(invalid_transition("result park requires a spent Attempt"));
-            }
             ATTEMPT_RESULT_PARK.apply(&mut attempt.status)?;
             facts.push(TaskExecutionFact::StopConfirmed {
                 scope: scope.clone(),
@@ -1333,17 +1359,11 @@ pub fn reduce_task_execution(
                 TaskCheckTransition::Red => {
                     state.false_done = state.false_done.saturating_add(1);
                     if state.false_done >= 2 {
-                        if state.attempts_left > 0 {
-                            CHECK_RED_ANALYSIS
-                        } else {
-                            CHECK_RED_ANALYSIS_BUDGET
-                        }
+                        CHECK_RED_ANALYSIS
                     } else if continuation.is_some() {
                         CHECK_RED_RESUME
-                    } else if state.attempts_left > 0 {
-                        CHECK_RED_READY
                     } else {
-                        CHECK_RED_CONTINUATION_BUDGET
+                        CHECK_RED_READY
                     }
                 }
             };
@@ -1362,10 +1382,8 @@ pub fn reduce_task_execution(
             if let Some(continuation) = continuation {
                 FALSE_DONE_RESUME.apply_task(&mut state)?;
                 intents.push(check_continuation(&mut state, scope, continuation)?);
-            } else if state.attempts_left > 0 {
-                FALSE_DONE_READY.apply_task(&mut state)?;
             } else {
-                FALSE_DONE_BUDGET.apply_task(&mut state)?;
+                FALSE_DONE_READY.apply_task(&mut state)?;
             }
         }
         TaskExecutionEvent::Claim(claim) => {
@@ -1373,7 +1391,6 @@ pub fn reduce_task_execution(
                 || claim.expected_rev != state.rev
                 || state.r#gen.checked_add(1) != Some(claim.next_gen)
                 || !CLAIM.applies(state.status)
-                || claim.attempts_left != state.attempts_left
             {
                 return Err(invalid_transition("claim facts do not match current Task"));
             }
@@ -1413,10 +1430,7 @@ pub fn reduce_task_execution(
                     attempt_id: claim.attempt_id.clone(),
                 };
                 scope.validate()?;
-                if claim.attempt_id.trim().is_empty()
-                    || claim.claim_deadline_ms <= claim.now_ms
-                    || state.attempts_left <= 0
-                {
+                if claim.attempt_id.trim().is_empty() || claim.claim_deadline_ms <= claim.now_ms {
                     return Err(invalid_transition("claim cannot reserve this Attempt"));
                 }
                 let attempt = TaskAttempt {
@@ -1426,7 +1440,6 @@ pub fn reduce_task_execution(
                     n: claim.next_gen,
                     r#gen: claim.next_gen,
                     authorized_rev: claim.expected_rev,
-                    budget_charge: BudgetCharge::Reserved,
                     route_binding: route_binding.clone(),
                     deadline_ms: claim.claim_deadline_ms,
                     status: AttemptStatus::Starting,
@@ -1436,7 +1449,6 @@ pub fn reduce_task_execution(
                 CLAIM.apply_task(&mut state)?;
                 state.r#gen = claim.next_gen;
                 state.false_done = 0;
-                state.attempts_left -= 1;
                 state.current_attempt = Some(attempt);
                 facts.push(TaskExecutionFact::Claimed {
                     scope: scope.clone(),
@@ -1470,21 +1482,18 @@ pub fn reduce_task_execution(
                     .role
                     .matches_task(state.status, state.held_reason.as_deref())
                 || !prior_custody_is_clear
-                || state.attempts_left <= 0
                 || attempt.task != state.task_id
                 || attempt.r#gen != state.r#gen
                 || attempt.authorized_rev != state.rev
                 || attempt.n <= 0
                 || (attempt.role != AttemptRole::Manager && attempt.independence.is_none())
                 || attempt.status != AttemptStatus::Starting
-                || attempt.budget_charge != BudgetCharge::Reserved
                 || attempt.native_work != NativeWorkEvidence::NotObserved
             {
                 return Err(invalid_transition("auxiliary Attempt cannot be admitted"));
             }
             let scope = stop_scope(attempt, start_op_id.clone())?;
             state.current_attempt = Some(attempt.clone());
-            state.attempts_left -= 1;
             intents.push(TaskExecutionIntent::Start { scope });
         }
         TaskExecutionEvent::Edit {
@@ -1594,8 +1603,8 @@ pub fn reduce_task_execution(
                         (
                             false,
                             Some(
-                                "blocked:owner_stop" | "budget" | "provider" | "infra"
-                                | "dependency" | "children" | "gate:budget_extend",
+                                "blocked:owner_stop" | "provider" | "infra" | "dependency"
+                                | "children",
                             ),
                             _,
                         ) => EDIT_HELD_KEEP,
@@ -1608,13 +1617,7 @@ pub fn reduce_task_execution(
                     } else if *aggregate
                         && !matches!(
                             state.held_reason.as_deref(),
-                            Some(
-                                "blocked:owner_stop"
-                                    | "budget"
-                                    | "provider"
-                                    | "infra"
-                                    | "dependency"
-                            )
+                            Some("blocked:owner_stop" | "provider" | "infra" | "dependency")
                         )
                     {
                         state.held_reason = Some("children".to_owned());
@@ -1625,7 +1628,6 @@ pub fn reduce_task_execution(
                             || attempt.role != AttemptRole::Executor
                             || attempt.task != state.task_id
                             || attempt.r#gen != state.r#gen
-                            || continuation.wait_for_budget
                         {
                             return Err(invalid_transition(
                                 "held Task edit cannot use this resume",
@@ -1684,9 +1686,6 @@ pub fn reduce_task_execution(
             ) {
                 let attempt = current_attempt_mut(&mut state, scope)?;
                 attempt.native_work = NativeWorkEvidence::Observed;
-                if attempt.budget_charge == BudgetCharge::Reserved {
-                    attempt.budget_charge = BudgetCharge::Spent;
-                }
                 if attempt.status == AttemptStatus::Lost {
                     ATTEMPT_STOP.apply(&mut attempt.status)?;
                     intents.push(TaskExecutionIntent::Stop {
@@ -1714,9 +1713,6 @@ pub fn reduce_task_execution(
                     ));
                 }
                 attempt.native_work = *native_work;
-                if attempt.budget_charge == BudgetCharge::Reserved {
-                    attempt.budget_charge = BudgetCharge::Spent;
-                }
                 if late || cancelled {
                     ATTEMPT_STOP.apply(&mut attempt.status)?;
                     Some(stop_scope(attempt, stop_op_id.clone())?)
@@ -1754,9 +1750,7 @@ pub fn reduce_task_execution(
                 return Err(invalid_transition("Task resume requires running Task"));
             }
             let attempt = current_attempt_mut(&mut state, scope)?;
-            if attempt.status != AttemptStatus::Starting
-                || attempt.budget_charge != BudgetCharge::Spent
-            {
+            if attempt.status != AttemptStatus::Starting {
                 return Err(invalid_transition(
                     "Task resume requires the same spent starting Attempt",
                 ));
@@ -1769,9 +1763,6 @@ pub fn reduce_task_execution(
         TaskExecutionEvent::ProviderHold { scope, stop_op_id } => {
             PROVIDER_HOLD.apply_task(&mut state)?;
             let attempt = current_attempt_mut(&mut state, scope)?;
-            if attempt.budget_charge != BudgetCharge::Spent {
-                return Err(invalid_transition("provider Hold requires a spent Attempt"));
-            }
             match attempt.status {
                 AttemptStatus::Running => {
                     ATTEMPT_STOP.apply(&mut attempt.status)?;
@@ -1798,11 +1789,6 @@ pub fn reduce_task_execution(
                 ));
             }
             let attempt = current_attempt_mut(&mut state, scope)?;
-            if attempt.budget_charge != BudgetCharge::Spent {
-                return Err(invalid_transition(
-                    "provider continuation requires a spent Attempt",
-                ));
-            }
             ATTEMPT_PROVIDER_RESUME.apply(&mut attempt.status)?;
             PROVIDER_CONTINUE.apply_task(&mut state)?;
             state.held_reason = None;
@@ -1817,15 +1803,57 @@ pub fn reduce_task_execution(
         TaskExecutionEvent::ProviderTrialRefused { scope } => {
             PROVIDER_HOLD.apply_task(&mut state)?;
             let attempt = current_attempt_mut(&mut state, scope)?;
-            if attempt.budget_charge != BudgetCharge::Spent {
-                return Err(invalid_transition(
-                    "provider trial requires a spent Attempt",
-                ));
-            }
             ATTEMPT_PROVIDER_PROBE_ABSENT.apply(&mut attempt.status)?;
             facts.push(TaskExecutionFact::ProviderHeld {
                 scope: scope.clone(),
             });
+        }
+        TaskExecutionEvent::RetainedRouteBlocked { scope, wait } => {
+            ROUTE_WAIT.apply_task(&mut state)?;
+            let attempt = current_attempt_mut(&mut state, scope)?;
+            ATTEMPT_ROUTE_WAIT.apply(&mut attempt.status)?;
+            state.held_reason = Some(wait.reason().into());
+            facts.push(TaskExecutionFact::RetainedRouteBlocked {
+                scope: scope.clone(),
+                wait: *wait,
+            });
+        }
+        TaskExecutionEvent::RetainedRouteRechecked {
+            scope,
+            provider_held,
+        } => {
+            if state
+                .held_reason
+                .as_deref()
+                .and_then(TaskRouteWait::from_reason)
+                .is_none()
+            {
+                return Err(invalid_transition(
+                    "route recheck requires a retained route wait",
+                ));
+            }
+            let attempt = current_attempt_mut(&mut state, scope)?;
+            if *provider_held {
+                ROUTE_WAIT_PROVIDER.apply_task(&mut state)?;
+                facts.push(TaskExecutionFact::ProviderHeld {
+                    scope: scope.clone(),
+                });
+            } else {
+                let adopted = attempt.native_work == NativeWorkEvidence::ConfirmedAbsent;
+                ATTEMPT_ROUTE_RESUME.apply(&mut attempt.status)?;
+                if adopted {
+                    ADOPTED_ROUTE_CONTINUE.apply_task(&mut state)?;
+                } else {
+                    ROUTE_WAIT_CONTINUE.apply_task(&mut state)?;
+                }
+                state.held_reason = None;
+                intents.push(TaskExecutionIntent::Start {
+                    scope: scope.clone(),
+                });
+                facts.push(TaskExecutionFact::RetainedRouteContinued {
+                    scope: scope.clone(),
+                });
+            }
         }
         TaskExecutionEvent::EnterAnalysis { scope, stop_op_id } => {
             let attempt = current_attempt_mut(&mut state, scope)?;
@@ -1848,14 +1876,7 @@ pub fn reduce_task_execution(
                 }
             }
             state.status = TaskStatus::Held;
-            state.held_reason = Some(
-                if state.attempts_left > 0 {
-                    "analysis"
-                } else {
-                    "budget"
-                }
-                .into(),
-            );
+            state.held_reason = Some("analysis".into());
         }
         TaskExecutionEvent::AnalysisVerdictAccepted {
             scope,
@@ -2098,9 +2119,38 @@ pub fn reduce_task_execution(
             state.status = TaskStatus::Held;
             state.held_reason = Some("children".to_owned());
         }
+        TaskExecutionEvent::InitialRouteRefused {
+            scope,
+            adoption_wait,
+        } => {
+            let attempt = current_attempt_mut(&mut state, scope)?;
+            if attempt.role != AttemptRole::Executor {
+                return Err(invalid_transition(
+                    "initial route refusal requires the executor",
+                ));
+            }
+            attempt.native_work = NativeWorkEvidence::ConfirmedAbsent;
+            if let Some(wait) = adoption_wait {
+                ATTEMPT_ROUTE_WAIT.apply(&mut attempt.status)?;
+                ADOPTED_ROUTE_WAIT.apply_task(&mut state)?;
+                state.held_reason = Some(wait.reason().into());
+                facts.push(TaskExecutionFact::RetainedRouteBlocked {
+                    scope: scope.clone(),
+                    wait: *wait,
+                });
+            } else {
+                ATTEMPT_LAUNCH_ABSENT.apply(&mut attempt.status)?;
+                LAUNCH_LOCAL_ROUTE.apply_task(&mut state)?;
+                facts.push(TaskExecutionFact::LaunchFailed {
+                    scope: scope.clone(),
+                    class: TaskLaunchFailureClass::LocalRoute,
+                });
+            }
+        }
         TaskExecutionEvent::LaunchRefused {
             scope,
             route_failure,
+            permanent,
             auth_required,
             native_work,
             stop_op_id,
@@ -2119,7 +2169,7 @@ pub fn reduce_task_execution(
                     "Gate supersession requires a proven unsent executor start",
                 ));
             }
-            let (refund, stop_scope) = {
+            let stop_scope = {
                 let attempt = current_attempt_mut(&mut state, scope)?;
                 if attempt.status != AttemptStatus::Starting {
                     return Err(invalid_transition(
@@ -2137,20 +2187,12 @@ pub fn reduce_task_execution(
                     (true, false) => ATTEMPT_RESUME_UNCERTAIN,
                 }
                 .apply(&mut attempt.status)?;
-                let refund = proven_absent && attempt.budget_charge == BudgetCharge::Reserved;
-                if refund {
-                    attempt.budget_charge = BudgetCharge::Released;
-                }
-                let stop_scope = if proven_absent || auth_resume {
+                if proven_absent || auth_resume {
                     None
                 } else {
                     Some(stop_scope(attempt, stop_op_id.clone())?)
-                };
-                (refund, stop_scope)
+                }
             };
-            if refund {
-                state.attempts_left = state.attempts_left.saturating_add(1);
-            }
             if role == AttemptRole::Reviewer && *auxiliary_exhausted {
                 state.status = TaskStatus::Held;
                 state.held_reason = Some("infra".to_owned());
@@ -2164,8 +2206,8 @@ pub fn reduce_task_execution(
                 if !route_failure && !auth_required {
                     state.launch_failures = state.launch_failures.saturating_add(1);
                 }
-                let at_limit = state.launch_infra_trial || state.launch_failures >= 3;
-                if *auth_required {
+                let at_limit = *permanent || state.launch_infra_trial || state.launch_failures >= 3;
+                if *auth_required && !*route_failure {
                     if resuming {
                         RESUME_AUTH.apply_task(&mut state)?;
                     } else {
@@ -2196,10 +2238,10 @@ pub fn reduce_task_execution(
                 scope: scope.clone(),
                 class: if gate_superseded.is_some() {
                     TaskLaunchFailureClass::GateSuperseded
-                } else if *auth_required {
-                    TaskLaunchFailureClass::Authentication
                 } else if *route_failure {
                     TaskLaunchFailureClass::Route
+                } else if *auth_required {
+                    TaskLaunchFailureClass::Authentication
                 } else {
                     TaskLaunchFailureClass::Other
                 },
@@ -2354,9 +2396,7 @@ pub fn reduce_task_execution(
                     OWNER_RESUME_HELD
                 }
                 (TaskStatus::Ready, None, None) => OWNER_RESUME_READY,
-                (TaskStatus::Running, None, Some((scope, continuation)))
-                    if !continuation.wait_for_budget =>
-                {
+                (TaskStatus::Running, None, Some((scope, continuation))) => {
                     intents.push(check_continuation(&mut state, scope, continuation)?);
                     OWNER_RESUME_RUNNING
                 }
@@ -2388,7 +2428,7 @@ pub fn reduce_task_execution(
             let parked_hold = state.status == TaskStatus::Held
                 && matches!(
                     state.held_reason.as_deref(),
-                    Some("provider" | "analysis" | "budget" | "blocked:owner_stop")
+                    Some("provider" | "analysis" | "blocked:owner_stop")
                 );
             let current = validate_current_attempt(&state, scope)?;
             let deadline_ms = current.deadline_ms;
@@ -2402,7 +2442,7 @@ pub fn reduce_task_execution(
                     "same-Attempt restart is no longer authorized",
                 ));
             }
-            let (refund, start_scope) = {
+            let start_scope = {
                 let attempt = current_attempt_mut(&mut state, scope)?;
                 if !matches!(
                     attempt.status,
@@ -2419,16 +2459,6 @@ pub fn reduce_task_execution(
                     (previous, NativeWorkEvidence::NotObserved) => previous,
                     (_, observed) => observed,
                 };
-                let refund = attempt.native_work == NativeWorkEvidence::ConfirmedAbsent
-                    && attempt.budget_charge == BudgetCharge::Reserved
-                    && !retry;
-                if refund {
-                    attempt.budget_charge = BudgetCharge::Released;
-                } else if attempt.native_work == NativeWorkEvidence::Observed
-                    && attempt.budget_charge == BudgetCharge::Reserved
-                {
-                    attempt.budget_charge = BudgetCharge::Spent;
-                }
                 let start_scope = if let Some(start_op_id) = retry_start_op_id {
                     let next = CommandScope {
                         op_id: start_op_id.clone(),
@@ -2444,10 +2474,7 @@ pub fn reduce_task_execution(
                 };
                 let rule = if start_scope.is_some() {
                     ATTEMPT_RETRY
-                } else if parked_hold
-                    && attempt.role == AttemptRole::Executor
-                    && attempt.budget_charge == BudgetCharge::Spent
-                {
+                } else if parked_hold && attempt.role == AttemptRole::Executor {
                     if owner_pause {
                         ATTEMPT_OWNER_PARK
                     } else {
@@ -2459,11 +2486,8 @@ pub fn reduce_task_execution(
                     ATTEMPT_EXIT
                 };
                 rule.apply(&mut attempt.status)?;
-                (refund, start_scope)
+                start_scope
             };
-            if refund {
-                state.attempts_left = state.attempts_left.saturating_add(1);
-            }
             if let Some(start_scope) = start_scope {
                 intents.push(TaskExecutionIntent::Start { scope: start_scope });
             }
@@ -2480,81 +2504,6 @@ pub fn reduce_task_execution(
             attempt.native_work = NativeWorkEvidence::Unknown;
             facts.push(TaskExecutionFact::StopUnknown {
                 scope: scope.clone(),
-            });
-        }
-        TaskExecutionEvent::BudgetExhausted { stop_op_id } => {
-            let rule = match (state.status, state.held_reason.as_deref()) {
-                (TaskStatus::Held, Some("analysis")) => BUDGET_HOLD_ANALYSIS,
-                (TaskStatus::Held, Some("children")) => BUDGET_HOLD_CHILDREN,
-                (TaskStatus::Held, _) => BUDGET_KEEP_HOLD,
-                _ => BUDGET_HOLD,
-            };
-            rule.apply_task(&mut state)?;
-            if rule.guard != BUDGET_KEEP_HOLD.guard
-                && let Some(attempt) = state.current_attempt.as_mut()
-                && matches!(
-                    attempt.status,
-                    AttemptStatus::Starting | AttemptStatus::Running
-                )
-            {
-                ATTEMPT_STOP.apply(&mut attempt.status)?;
-                intents.push(TaskExecutionIntent::Stop {
-                    scope: stop_scope(attempt, stop_op_id.clone())?,
-                    reason: "budget".to_owned(),
-                });
-            }
-            facts.push(TaskExecutionFact::BudgetExhausted {
-                task_id: state.task_id.clone(),
-            });
-        }
-        TaskExecutionEvent::BudgetParked { scope } => {
-            if state.held_reason.as_deref() != Some("budget") {
-                return Err(invalid_transition(
-                    "budget park requires a current budget hold",
-                ));
-            }
-            let attempt = current_attempt_mut(&mut state, scope)?;
-            if attempt.budget_charge != BudgetCharge::Spent {
-                return Err(invalid_transition("budget park requires a spent Attempt"));
-            }
-            ATTEMPT_BUDGET_PARK.apply(&mut attempt.status)?;
-            facts.push(TaskExecutionFact::StopConfirmed {
-                scope: scope.clone(),
-            });
-        }
-        TaskExecutionEvent::BudgetExtended {
-            previous,
-            previous_hold,
-            resume_op_id,
-        } => {
-            if state.status != TaskStatus::Held || state.held_reason.as_deref() != Some("budget") {
-                return Err(invalid_transition(
-                    "budget extension requires a current budget hold",
-                ));
-            }
-            match previous_hold.as_deref() {
-                Some("analysis") => BUDGET_RESTORE_ANALYSIS.apply_task(&mut state)?,
-                Some("children") => BUDGET_RESTORE_CHILDREN.apply_task(&mut state)?,
-                _ => {
-                    BUDGET_RESTORE_PREVIOUS.apply_task(&mut state)?;
-                    state.held_reason = None;
-                    state.status = match previous {
-                        TaskStatus::Running | TaskStatus::Claimed => TaskStatus::Ready,
-                        previous => *previous,
-                    };
-                    if let Some(op_id) = resume_op_id {
-                        let attempt = state.current_attempt.as_mut().ok_or_else(|| {
-                            invalid_transition("budget resume requires a parked Attempt")
-                        })?;
-                        ATTEMPT_BUDGET_RESUME.apply(&mut attempt.status)?;
-                        let scope = stop_scope(attempt, op_id.clone())?;
-                        intents.push(TaskExecutionIntent::Start { scope });
-                        state.status = TaskStatus::Running;
-                    }
-                }
-            }
-            facts.push(TaskExecutionFact::BudgetExtended {
-                task_id: state.task_id.clone(),
             });
         }
         TaskExecutionEvent::Recover {
@@ -2788,19 +2737,12 @@ fn check_continuation(
     continuation: &TaskCheckContinuation,
 ) -> Result<TaskExecutionIntent> {
     let attempt = current_attempt_mut(state, scope)?;
-    if attempt.budget_charge != BudgetCharge::Spent {
-        return Err(invalid_transition(
-            "result continuation requires a spent Attempt",
-        ));
-    }
     if !ATTEMPT_RESULT_RESUME.applies(attempt.status) {
         return Err(invalid_transition(
             "result continuation requires a parked Attempt",
         ));
     }
-    if !continuation.wait_for_budget {
-        ATTEMPT_RESULT_RESUME.apply(&mut attempt.status)?;
-    }
+    ATTEMPT_RESULT_RESUME.apply(&mut attempt.status)?;
     Ok(TaskExecutionIntent::Continue {
         scope: stop_scope(attempt, continuation.op_id.clone())?,
         text: continuation.text.clone(),

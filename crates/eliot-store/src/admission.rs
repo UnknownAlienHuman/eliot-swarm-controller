@@ -385,6 +385,7 @@ pub(super) fn admit_send_member(
 ) -> Result<()> {
     provider_holds::require_model_unheld(tx, agent)?;
     let agent_num = parse_agent_id(&agent.id)?;
+    super::wakes::require_wake_send_scope(tx, &request.id, principal, agent_num, agent.generation)?;
     if agent.archived {
         return Err(Error::new(
             ErrorCode::BadState,
@@ -523,6 +524,7 @@ pub(super) fn admit_stop_member(
         ),
         json!({"command_id": request.id, "verb": "stop"}),
     )?);
+    super::wakes::cancel_unsubmitted_wakes_on_stop(tx, agent_num, agent.generation, now)?;
     Ok(())
 }
 
@@ -1555,31 +1557,16 @@ fn admit_worktree_remove_tx(
     Ok(())
 }
 
-/// Admit one `resume`: terminal-state and native-subject checks, then the
-/// resumed generation with optional linked input. Returns the linked id.
-#[allow(
-    clippy::too_many_arguments,
-    reason = "The admission inputs include whether the Owner explicitly requested Resume."
-)]
-fn admit_resume_tx(
+/// Source checks shared with an Owner wait that offers a plain Resume.
+pub(super) fn require_resume_admission_tx(
     tx: &Transaction<'_>,
-    principal: &str,
+    agent: &Agent,
     request: &SubmitCommand,
-    payload_digest: &[u8],
-    continuation_text: Option<&str>,
     explicit_owner_resume: bool,
-    now: i64,
-    events: &mut Vec<Event>,
-) -> Result<Option<String>> {
-    let target = request
-        .target
-        .as_deref()
-        .ok_or_else(|| Error::new(ErrorCode::Invalid, "resume requires an Agent target"))?;
-    let agent_num = parse_agent_id(target)?;
-    let agent = load_agent_by_num(tx, agent_num)?
-        .ok_or_else(|| Error::new(ErrorCode::NotFound, format!("Agent {target} was not found")))?;
-    super::native_session_failure::require_usable(tx, &agent)?;
-    provider_holds::require_model_unheld(tx, &agent)?;
+) -> Result<()> {
+    let agent_num = parse_agent_id(&agent.id)?;
+    super::native_session_failure::require_usable(tx, agent)?;
+    provider_holds::require_model_unheld(tx, agent)?;
     if agent.archived && !explicit_owner_resume {
         return Err(Error::new(
             ErrorCode::BadState,
@@ -1589,7 +1576,7 @@ fn admit_resume_tx(
     handoff::require_not_handed_off(tx, agent_num)?;
     switch::require_no_active_checkout_switch(tx, agent_num)?;
     switch::require_checkout_owner_tx(tx, agent.workspace.as_deref(), Some(agent_num))?;
-    cleanup::require_no_cleanup_attempt(tx, &agent)?;
+    cleanup::require_no_cleanup_attempt(tx, agent)?;
     if let Some(path) = &agent.workspace {
         workspace::require_managed_path_ready(tx, path)?;
         work_truth::require_no_checkpoint_restore(tx, path)?;
@@ -1645,6 +1632,32 @@ fn admit_resume_tx(
             "resume requires a retained native_scope and native_ref",
         ));
     }
+    Ok(())
+}
+
+/// Admit one `resume` and optional linked input. Returns the linked id.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "The admission inputs include whether the Owner explicitly requested Resume."
+)]
+fn admit_resume_tx(
+    tx: &Transaction<'_>,
+    principal: &str,
+    request: &SubmitCommand,
+    payload_digest: &[u8],
+    continuation_text: Option<&str>,
+    explicit_owner_resume: bool,
+    now: i64,
+    events: &mut Vec<Event>,
+) -> Result<Option<String>> {
+    let target = request
+        .target
+        .as_deref()
+        .ok_or_else(|| Error::new(ErrorCode::Invalid, "resume requires an Agent target"))?;
+    let agent_num = parse_agent_id(target)?;
+    let agent = load_agent_by_num(tx, agent_num)?
+        .ok_or_else(|| Error::new(ErrorCode::NotFound, format!("Agent {target} was not found")))?;
+    require_resume_admission_tx(tx, &agent, request, explicit_owner_resume)?;
     if continuation_text.is_none()
         && request
             .args
@@ -2267,7 +2280,19 @@ fn admit_start_postlude_tx(
                 .checked_add(1)
                 .ok_or_else(|| Error::new(ErrorCode::BadState, "generation overflow"))?
         };
-        capacity::reserve_tx(tx, &agent, generation, policy, interactive_owner_launch)?;
+        if let Some(warning) =
+            capacity::reserve_tx(tx, &agent, generation, policy, interactive_owner_launch)?
+        {
+            events.push(insert_daemon_command_event(
+                tx,
+                now,
+                "route.binding_repaired",
+                Some(agent_num),
+                command.generation,
+                &request.id,
+                warning,
+            )?);
+        }
     }
     Ok((command, linked_command))
 }
@@ -2675,8 +2700,10 @@ fn submit_tx_mode(
 }
 
 /// Candidate `c` is an admitted launch or user SEND, including an explicit
-/// Resume's linked input. Use the same predicate for admission and backfill.
-/// The trim set is Unicode White_Space, matching Rust's command validation.
+/// Resume's linked input and a handoff brief: the brief is the successor's
+/// first Owner task text when its launch carries none. Use the same predicate
+/// for admission and backfill. The trim set is Unicode White_Space, matching
+/// Rust's command validation.
 pub(super) const FIRST_OWNER_MESSAGE_PREDICATE: &str = "
     c.principal = 'owner'
     AND c.state <> 'rejected'
@@ -2689,6 +2716,9 @@ pub(super) const FIRST_OWNER_MESSAGE_PREDICATE: &str = "
     AND (c.verb = 'launch' AND json_type(c.args, '$._provider_probe') IS NULL
          OR c.verb = 'send' AND json_type(c.args, '$.notice_kind') IS NULL
          AND (c.parent_command IS NULL OR c.link_kind = 'selector'
+              OR c.link_kind = 'handoff' AND EXISTS (
+                  SELECT 1 FROM commands p WHERE p.id = c.parent_command
+                    AND p.verb = 'handoff')
               OR c.link_kind = 'send' AND EXISTS (
                   SELECT 1 FROM commands p WHERE p.id = c.parent_command
                     AND p.verb = 'resume'

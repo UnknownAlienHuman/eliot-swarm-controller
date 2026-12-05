@@ -13,7 +13,7 @@ session routing, adopted service ownership and reconnect by readback. No GPL cod
 
 ## Working profile
 
-An OpenCode 2.4.3 profile using a provider environment reference:
+An OpenCode profile using a provider environment reference:
 
 ```toml
 [profiles.opencode-openrouter]
@@ -23,8 +23,8 @@ auth_integration = "openrouter"
 pass_env = ["OPENROUTER_API_KEY"]
 ```
 
-`auth_integration` selects a native provider connection. Sign in once for the
-daemon with `swarm auth login opencode` through the interactive Swarm desktop.
+OpenCode resolves the provider through its native configuration and login.
+Existing `auth_integration` values remain optional profile labels.
 For an environment credential, set the provider's supported variable in the
 daemon environment and approve its name in `pass_env`. An omitted `cmd` uses the
 same native executable discovery as ad-hoc launch. An explicit `cmd` pins a
@@ -32,22 +32,26 @@ native executable. The model string is split at its first slash only.
 
 ## Authentication
 
-Model discovery and Runtime start use bounded native
-`auth list --format json --standalone` metadata under the selected roots and
-provider environment. The selector matches one integration by ID or display
-name. That integration must report exactly one connection. A fresh launch
-first checks an approved environment credential in its isolated database. The
-native login lives in `<data-dir>/native-login/opencode/opencode.db`, which
-discovery and native-login launches also use. A retained session uses its
-original database. OpenCode owns credential resolution and storage. Missing
-or ambiguous authentication gives a typed refusal before session creation.
+OpenCode owns credential resolution and storage. The installed CLI reports
+provider availability and authentication failures through its native interfaces.
+The approved provider environment-reference path and separate local-provider
+route use their scoped environments. Each retained session uses its original
+database and native scope, including legacy `opencode-login-store` sessions.
 [OpenCode provider authentication](https://opencode.ai/docs/cli/providers)
+
+A credential-free profile can omit the selector entirely.
+
+```toml
+[profiles.oc-hy4-free]
+harness = "opencode"
+model = "opencode/hy4-flash-free"
+```
 
 Startup emits metadata-only `opencode.start_step` records through the existing
 plugin debug channel: a static step name, wall-clock start and monotonic elapsed
 microseconds, bound by the host to the Agent generation. These cover frozen
-selector/environment admission, config/skill/hook files, native auth-list
-metadata, port reservation, serve spawn/readiness and session setup.
+environment and config/skill/hook files, port reservation, serve
+spawn/readiness and session setup.
 Credentials, helper output, environment values and config contents never
 enter these records. Standard logging discards them.
 
@@ -73,9 +77,12 @@ restart. Otherwise an owner-run shared session is observe-only.
 
 The host passes `{data_root}/plugins` at `initialize` as `store_root`. The
 adapter derives `opencode-{agent_id}/data` under that root. Native-login
-sessions share the installation's OpenCode database while retaining separate
-Agent or Attempt identities and owned server processes. The scope identifies
-which database to open for resume and archive.
+sessions share the Owner's OpenCode default database and retain separate Agent
+or Attempt identities and owned server processes. Swarm binds the native scope
+to the database path reported by `opencode debug paths db` before starting
+`serve`. Resume and archive verify that path and read back the exact session.
+Legacy `opencode-login-store` scopes still select the daemon's original
+`native-login/opencode/opencode.db` path.
 
 Server custody is separate from Agent custody. Adopted services are never signalled or
 repaired. New/uncertain controller takeover increments Eliot generation; exact recovery
@@ -96,6 +103,9 @@ OpenCode 2.2.7 can serve its bundled model snapshot while a fresh store fetches
 the current catalogue and reloads its integrations and providers. An exact
 `GET /api/model` row provides effort variants. An omitted model row produces
 the advisory diagnostic defined in the [plugin protocol](../spec/plugin-protocol.md).
+For native-login discovery, `models --standalone` waits for provider plugins
+and supplies model IDs. The standalone `model.list` snapshot provides optional
+metadata. [OpenCode v2.4.4 model API](https://github.com/anomalyco/opencode/blob/v2.4.4/packages/protocol/src/groups/model.ts)
 
 The native `x-opencode-directory` header is URI component encoded, including literal
 percent signs, using the same encoder as query values. Installed OpenCode 2.2.7
@@ -136,7 +146,7 @@ generation Job keeps custody of both processes and their descendants.
 
 | Eliot operation | Mechanism / settlement |
 | --- | --- |
-| launch | installed `POST /api/session` with the workspace directory, no input; per-Agent `serve` on loopback with a generated `OPENCODE_PASSWORD` and per-Agent `XDG_CONFIG_HOME`/`XDG_DATA_HOME`; before `serve`, native auth-list metadata proves the selected connection under the [isolated launch environment](#authentication); exact session/model/directory echo required before Eliot `session.ready`; an exact `GET /api/model` row supplies model limits and allowed effort variants; a missing row is advisory. The installed server resolves inference availability on the turn. Readiness is the installed `GET /api/config` proving the live server honors the per-Agent roots (password plus our config document path), polled to a 60 s bound inside one 75 s start envelope that leaves 15 s for shared retirement and settlement. The adapter reports the failing phase, dispatch evidence and any exact session ID from the create reply or the owned server’s early `session.created` event. The daemon retires the owned process tree. A confirmed pre-create refusal releases capacity after exit and source drain. A lost or invalid create reply or verification failure after creation remains `unknown`. Swarm records any exact session identity as a native-session artifact for Owner reconciliation. Each create is dispatched once |
+| launch | installed `POST /api/session` with the workspace directory, no input; per-Agent `serve` on loopback with a generated `OPENCODE_PASSWORD` and per-Agent `XDG_CONFIG_HOME`; OpenCode resolves its default database for native login. The adapter starts `serve` in the [selected launch environment](#authentication); exact session/model/directory echo required before Eliot `session.ready`; an exact `GET /api/model` row supplies model limits and allowed effort variants; a missing row is advisory. The installed server resolves inference availability on the turn. Readiness is the installed `GET /api/config` proving the live server honors the per-Agent roots (password plus our config document path), polled to a 60 s bound inside one 75 s start envelope that leaves 15 s for shared retirement and settlement. The adapter reports the failing phase, dispatch evidence and any exact session ID from the create reply or the owned server’s early `session.created` event. The daemon retires the owned process tree. A confirmed pre-create refusal releases capacity after exit and source drain. A lost or invalid create reply or verification failure after creation remains `unknown`. Swarm records any exact session identity as a native-session artifact for Owner reconciliation. Each create is dispatched once |
 | send | installed `POST /api/session/{id}/prompt`; the 200 inbox id is intermediate, applied needs the exact input-to-execution association on SSE (`session.inbox.enqueued`/`delivered` plus `session.execution.started`; turn id is the exact `started` event id) |
 | steer | exact-turn `POST /api/session/{id}/prompt` with explicit `delivery: steer` (v2.2.7 `Session.Inbox.Delivery`); the exact-turn gate refuses a finished turn as stale without a write, applied needs the input delivered on SSE while the exact turn stays active (native joins it at a step boundary, never a new turn here); terminal-first, cancelled, unwatched, or timed-out consumption is unknown with an exact `DELETE .../inbox/{inboxID}` whose removal must then be proven by inbox-list absence plus a stream-observed cancel — anything unproven latches the session unknown so no later send/Goal dispatches behind the unresolved input (the native 204 also covers the no-op, so it proves nothing alone) |
 | inject | `next_input` prepends inside the next `POST /api/session/{id}/prompt`; `turn_safe_point` claims through the authenticated `hook.event` channel (`hook=before_model`) and resolves to the vendor-native `context` hook (RPC `eliot-context` v1 `bind`/`next`/`resolve` over the existing authenticated HTTP transport) only after a verified v1 session binding; a hook never binds by copying its last-user message id without proving actual inbox delivery to the current turn, and only a confirmed `applied`/`empty` resolve emits a `hook.before_model` receipt; the poll paces repeat `next` offers of one still-pending hook with bounded backoff instead of hot-polling, and the first offer always forwards immediately |
@@ -394,16 +404,9 @@ edited by the scan.
 Ad-hoc OpenCode launch (`swarm launch --harness opencode [--model
 PROVIDER/MODEL] [--effort VARIANT] [--auth INTEGRATION] [--cmd PATH] --workspace W "prompt"`)
 is Owner-only and freezes a profile-equivalent snapshot from conservative
-defaults (explicit MCP `inherit`, since ad-hoc spans harnesses without a
-minimal mapping) plus flags. The launch snapshot carries an `auth_integration`
-to check in the server's own store. Use a named profile with an explicit
-environment allowlist for a fresh store that needs a provider credential.
-An explicit `--auth` freezes verbatim like the profile selector. An omitted
-one defaults to the model provider prefix, but only
-when the native `opencode auth list` holds an entry with exactly that id.
-Anything else refuses before spawning with a typed `profile_error` naming
-`--auth` and listing the available integration ids — another provider's
-credential is never picked silently. `--effort` freezes the installed
+defaults plus flags. OpenCode resolves the model provider through its native
+configuration. The optional `--auth` flag retains the integration label. Use a named profile with an explicit environment allowlist for
+an isolated provider environment credential. `--effort` freezes the installed
 per-model variant id verbatim. Launch validates it against an exact
 catalogue row when available. Omitted profile `cmd` uses this same discovery. The selected native
 executable is frozen in the launch generation; explicit `--cmd PATH` is an

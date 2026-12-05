@@ -1286,6 +1286,7 @@ impl DesktopApp {
             .unwrap_or_else(|| "The model".to_owned());
         let (lead, rest) = match hold.kind {
             Kind::RateLimit | Kind::Quota => (format!("{harness} limit reached."), when),
+            Kind::Outage => (format!("{harness} is unavailable."), when),
             Kind::Breaker => (
                 "The route is paused after repeated failed turns.".to_owned(),
                 when,
@@ -1300,7 +1301,7 @@ impl DesktopApp {
         let enabled = !self.submitting();
         let scope = self.hold_scope().is_some();
         let primary: View = match hold.kind {
-            Kind::Breaker => controls::text_button()
+            Kind::Breaker | Kind::Outage => controls::text_button()
                 .automation_name("Wait")
                 .on_click(context.message(Message::Chat(ChatMsg::HoldWait)))
                 .content(controls::label("Wait"))

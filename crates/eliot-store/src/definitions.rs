@@ -2,15 +2,15 @@
 
 use super::*;
 use eliot_core::AcceptedRouteBinding;
-use eliot_core::api::{
-    BudgetDefinition, NATIVE_DEFAULT_ROUTE_MODEL, ReviewDefinition, RouteDefinition,
-    RouteQualification, RouteQualificationBinding, RouteQualificationStatus,
-    RouteQualificationTarget, RouteQualifyRequest, RoutesDefinition, RoutesEditRequest,
-    RoutesGetResponse, TriggerDefinition, TriggersDefinition, TriggersEditRequest,
-    TriggersEditResponse, TriggersGetResponse, WorkflowDefinition, WorkflowEditRequest,
-    WorkflowGetResponse, default_legacy_account_id, default_legacy_profile_account_id,
-};
 use eliot_core::api::{ConfigEditRequest, ConfigGetResponse, ExtensionConfig};
+use eliot_core::api::{
+    NATIVE_DEFAULT_ROUTE_MODEL, ReviewDefinition, RouteDefinition, RouteQualification,
+    RouteQualificationBinding, RouteQualificationStatus, RouteQualificationTarget,
+    RouteQualifyRequest, RoutesDefinition, RoutesEditRequest, RoutesGetResponse, TriggerDefinition,
+    TriggersDefinition, TriggersEditRequest, TriggersEditResponse, TriggersGetResponse,
+    WorkflowDefinition, WorkflowEditRequest, WorkflowGetResponse, default_legacy_account_id,
+    default_legacy_profile_account_id,
+};
 use serde::{Serialize, de::DeserializeOwned};
 
 const ROUTES: &str = "routes";
@@ -23,7 +23,6 @@ const QUALIFY_ROUTE: &str = "routes.qualify";
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AcceptedWorkflowPolicy {
     pub workflow_rev: i64,
-    pub budget: BudgetDefinition,
     pub review: ReviewDefinition,
 }
 
@@ -274,7 +273,7 @@ impl Store {
 
     pub fn workflow_definition(&self) -> Result<WorkflowGetResponse> {
         self.ensure_committed_reads()?;
-        let (workflow_rev, definition) = head(&self.connection, WORKFLOW)?;
+        let (workflow_rev, definition) = workflow_head(&self.connection)?;
         Ok(WorkflowGetResponse {
             workflow_rev,
             definition,
@@ -294,7 +293,6 @@ impl Store {
         })?;
         Ok(AcceptedWorkflowPolicy {
             workflow_rev,
-            budget: definition.budget,
             review: definition.review,
         })
     }
@@ -577,13 +575,14 @@ pub(super) fn refreshed_resume_profile_snapshot(
         )
     })?;
     let (routes_rev, routes) = require_routing_policy(conn)?;
-    let mut accepted = resolve_route(routes_rev, &routes, agent)?;
+    let mut accepted = resolve_route(conn, routes_rev, &routes, agent)?;
     let effective_model = if route.legacy_profile.is_some() {
         profile_model(&agent.profile_snapshot).unwrap_or(NATIVE_DEFAULT_ROUTE_MODEL)
     } else {
         route.model.as_str()
     };
-    if accepted.route_id != target.route_id
+    if frozen_binding(agent)?.is_some_and(|original| original.route_id != accepted.route_id)
+        || accepted.route_id != target.route_id
         || accepted.harness != target.harness
         || accepted.model != effective_model
         || accepted.account_id != target.account_id
@@ -775,12 +774,28 @@ fn insert_definition(
 ) -> Result<()> {
     let encoded = serde_json::to_string(definition)
         .map_err(|_| Error::new(ErrorCode::Invalid, "definition could not be serialized"))?;
+    // Codec-1 rows decode straight into definition structs: a stored string
+    // or other scalar would fence the kind, so fail the write, not later
+    // reads. Codec-0 rows keep their legacy encodings for decode_accepted.
+    // The insert trigger is the backstop for out-of-band writes; this names
+    // the writer-side fault.
+    if !is_json_object(&encoded) {
+        return Err(Error::new(
+            ErrorCode::Invalid,
+            format!("accepted {kind} revision {revision} must serialize to a JSON object"),
+        ));
+    }
     tx.execute(
-        "INSERT INTO accepted_definitions(kind, revision, definition) VALUES (?1, ?2, ?3)",
-        params![kind, revision, encoded],
+        "INSERT INTO accepted_definitions(kind, revision, definition, codec_version)
+         VALUES (?1, ?2, ?3, ?4)",
+        params![kind, revision, encoded, DEFINITION_CODEC],
     )
     .map_err(sql_error!())?;
     Ok(())
+}
+
+fn is_json_object(encoded: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(encoded).is_ok_and(|value| value.is_object())
 }
 
 pub(super) fn accept_profile_routes_tx(
@@ -808,19 +823,23 @@ fn revision(conn: &Connection, kind: &str) -> Result<i64> {
 }
 
 fn head<T: DeserializeOwned>(conn: &Connection, kind: &str) -> Result<(i64, Option<T>)> {
-    let row: Option<(i64, String)> = conn
+    let row: Option<(i64, String, i64)> = conn
         .query_row(
-            "SELECT revision, definition FROM accepted_definitions
+            "SELECT revision, definition, codec_version FROM accepted_definitions
          WHERE kind = ?1 ORDER BY revision DESC LIMIT 1",
             [kind],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .optional()
         .map_err(sql_error!())?;
     match row {
-        Some((rev, raw)) => Ok((rev, Some(parse_definition(&raw)?))),
+        Some((rev, raw, codec)) => Ok((rev, Some(decode_accepted(kind, rev, codec, &raw)?))),
         None => Ok((0, None)),
     }
+}
+
+pub(super) fn workflow_head(conn: &Connection) -> Result<(i64, Option<WorkflowDefinition>)> {
+    head(conn, WORKFLOW)
 }
 
 fn at_revision<T: DeserializeOwned>(conn: &Connection, kind: &str, rev: i64) -> Result<T> {
@@ -839,20 +858,103 @@ pub(super) fn workflow_at_revision(
     definition_at_revision(conn, WORKFLOW, rev)
 }
 
+pub(super) fn route_at_binding(
+    conn: &Connection,
+    binding: &AcceptedRouteBinding,
+) -> Result<Option<RouteDefinition>> {
+    let definition: Option<RoutesDefinition> =
+        definition_at_revision(conn, ROUTES, binding.routes_rev)?;
+    Ok(definition.and_then(|routes| {
+        routes
+            .route
+            .into_iter()
+            .find(|route| route.id == binding.route_id)
+    }))
+}
+
+pub(super) fn triggers_at_revision(
+    conn: &Connection,
+    rev: i64,
+) -> Result<Option<TriggersDefinition>> {
+    definition_at_revision(conn, TRIGGERS, rev)
+}
+
+pub(super) fn triggers_revision(conn: &Connection) -> Result<i64> {
+    revision(conn, TRIGGERS)
+}
+
 fn definition_at_revision<T: DeserializeOwned>(
     conn: &Connection,
     kind: &str,
     rev: i64,
 ) -> Result<Option<T>> {
-    let raw: Option<String> = conn
+    let row: Option<(String, i64)> = conn
         .query_row(
-            "SELECT definition FROM accepted_definitions WHERE kind = ?1 AND revision = ?2",
+            "SELECT definition, codec_version FROM accepted_definitions WHERE kind = ?1 AND revision = ?2",
             params![kind, rev],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()
         .map_err(sql_error!())?;
-    raw.as_deref().map(parse_definition).transpose()
+    row.map(|(raw, codec)| decode_accepted(kind, rev, codec, &raw))
+        .transpose()
+}
+
+const DEFINITION_CODEC: i64 = 1;
+const DEFINITION_DECODE_LOCATION: &str = "store.definition.decode";
+
+/// Decode failures are scoped to one accepted revision, including future codecs.
+pub fn is_definition_decode_failure(error: &Error) -> bool {
+    error.failure_where.as_deref() == Some(DEFINITION_DECODE_LOCATION)
+}
+
+fn decode_accepted<T: DeserializeOwned>(kind: &str, rev: i64, codec: i64, raw: &str) -> Result<T> {
+    let decoded = match codec {
+        DEFINITION_CODEC => serde_json::from_str(raw).ok(),
+        0 => serde_json::from_str(raw)
+            .ok()
+            .or_else(|| serde_json::from_value(legacy_definition(kind, raw)?).ok()),
+        _ => None,
+    };
+    decoded.ok_or_else(|| {
+        Error::new(
+            ErrorCode::SourceIntegrity,
+            format!("Accepted {kind} revision {rev} (codec {codec}) could not be decoded. Owner can publish a compatible definition with {kind}.edit using expected_rev {rev}. For a pinned revision, use a release that supports that revision."),
+        )
+        .with_where(DEFINITION_DECODE_LOCATION)
+    })
+}
+
+fn unwrap_legacy_json(value: &mut Value) -> Option<()> {
+    if let Value::String(text) = value {
+        *value = serde_json::from_str(text).ok()?;
+    }
+    Some(())
+}
+
+// Historical storage encoded route objects and, in some releases, whole
+// definitions as JSON strings. Only known retired fields are removed. Unknown
+// policy fields must never be silently ignored by a release that cannot apply them.
+fn legacy_definition(kind: &str, raw: &str) -> Option<Value> {
+    let mut value = serde_json::from_str(raw).ok()?;
+    unwrap_legacy_json(&mut value)?;
+    let object = value.as_object_mut()?;
+    if kind == ROUTES
+        && let Some(routes) = object.get_mut("route")
+    {
+        unwrap_legacy_json(routes)?;
+        for route in routes.as_array_mut()? {
+            unwrap_legacy_json(route)?;
+            route.as_object_mut()?.remove("turn_max_min");
+        }
+    } else if kind == WORKFLOW
+        && let Some(limits) = object.get_mut("limits")
+    {
+        let limits = limits.as_object_mut()?;
+        limits.remove("turn_max_min");
+        limits.remove("tool_max_min");
+    }
+    Some(value)
 }
 
 fn parse_definition<T: DeserializeOwned>(encoded: &str) -> Result<T> {
@@ -889,9 +991,42 @@ pub(super) fn require_routing_policy(conn: &Connection) -> Result<(i64, RoutesDe
     Ok((accepted.routes_rev, routes))
 }
 
-pub(super) fn require_current_route(conn: &Connection, agent: &Agent) -> Result<()> {
+pub(super) fn resolve_current_route(
+    conn: &Connection,
+    agent: &Agent,
+) -> Result<AcceptedRouteBinding> {
     let (rev, routes) = require_routing_policy(conn)?;
-    resolve_route(rev, &routes, agent).map(|_| ())
+    resolve_route(conn, rev, &routes, agent)
+}
+
+/// An equivalent current route can authorize a start while the original
+/// binding still identifies the retained session and its provider restrictions.
+pub(super) fn current_agent_route_alias(
+    conn: &Connection,
+    agent: &Agent,
+    original: &AcceptedRouteBinding,
+) -> Result<Option<AcceptedRouteBinding>> {
+    if revision(conn, ROUTES)? == original.routes_rev {
+        return Ok(None);
+    }
+    let accepted = routes(conn)?;
+    let Some(routes) = accepted.definition else {
+        return Ok(None);
+    };
+    if routes
+        .route
+        .iter()
+        .any(|route| route.id == original.route_id)
+    {
+        return Ok(None);
+    }
+    match resolve_route(conn, accepted.routes_rev, &routes, agent) {
+        Ok(current) => Ok(Some(current)),
+        Err(error) if matches!(error.code, ErrorCode::ProfileError | ErrorCode::Conflict) => {
+            Ok(None)
+        }
+        Err(error) => Err(error),
+    }
 }
 
 pub(super) fn legacy_account(routes: &RoutesDefinition, harness: &str, legacy: &str) -> String {
@@ -937,63 +1072,16 @@ fn agent_process_profile_revision(snapshot: &Value) -> Result<String> {
 }
 
 pub(super) fn resolve_route(
+    conn: &Connection,
     routes_rev: i64,
     routes: &RoutesDefinition,
     agent: &Agent,
 ) -> Result<AcceptedRouteBinding> {
-    let frozen = frozen_binding(agent)?;
-    let legacy = agent
-        .profile_snapshot
-        .get("account")
-        .and_then(Value::as_str)
-        .map(|legacy| legacy_account(routes, &agent.harness, legacy));
     let model = profile_model(&agent.profile_snapshot);
-    let legacy_profile_account = legacy
-        .clone()
-        .unwrap_or_else(|| default_legacy_profile_account_id(&agent.harness, &agent.profile));
-    let route_matches = |route: &&core::api::RouteDefinition| {
-        route.harness == agent.harness
-            && route.legacy_profile.is_none()
-            && model.is_none_or(|model| route.model == model)
-            && legacy
-                .as_ref()
-                .is_none_or(|account| route.account == *account)
-    };
-    let route = if let Some(binding) = &frozen {
-        routes
-            .route
-            .iter()
-            .find(|route| route.id == binding.route_id)
-    } else {
-        let seeded = routes.route.iter().find(|route| {
-            route.legacy_profile.as_deref() == Some(agent.profile.as_str())
-                && route.harness == agent.harness
-                && route.account == legacy_profile_account
-        });
-        let named = routes
-            .route
-            .iter()
-            .filter(route_matches)
-            .find(|route| route.id == agent.profile);
-        named.or(seeded).or_else(|| {
-            let mut matching = routes.route.iter().filter(route_matches);
-            let first = matching.next()?;
-            matching.next().is_none().then_some(first)
-        })
-    }
-    .ok_or_else(|| {
-        Error::new(
-            ErrorCode::ProfileError,
-            format!(
-                "profile {} has no unambiguous accepted route; Owner can use routes.edit",
-                agent.profile
-            ),
-        )
-    })?;
     // Authority changes have their own admission checks. The automatic probe
     // uses narrower authority while keeping the same executable and route.
     let process_profile_rev = agent_process_profile_revision(&agent.profile_snapshot)?;
-    let current = AcceptedRouteBinding {
+    let bind = |route: &RouteDefinition| AcceptedRouteBinding {
         route_id: route.id.clone(),
         routes_rev,
         harness: route.harness.clone(),
@@ -1005,21 +1093,112 @@ pub(super) fn resolve_route(
         },
         account_id: route.account.clone(),
         process_profile_id: agent.profile.clone(),
-        process_profile_rev,
+        process_profile_rev: process_profile_rev.clone(),
     };
-    if let Some(original) = frozen {
-        if original.scope()? != current.scope()? {
-            return Err(Error::new(
-                ErrorCode::Conflict,
-                "accepted route changed since this Agent was bound",
-            ));
+    if let Some(original) = frozen_binding(agent)? {
+        if let Some(route) = routes
+            .route
+            .iter()
+            .find(|route| route.id == original.route_id)
+        {
+            if original.scope()? != bind(route).scope()? {
+                return Err(Error::new(
+                    ErrorCode::Conflict,
+                    "accepted route changed since this Agent was bound; restore its compatible route with routes.edit or launch a new Agent",
+                ));
+            }
+            return Ok(original);
         }
-        return Ok(original);
-    } else if model.is_none() && route.legacy_profile.is_none() {
+        let mut compatible = routes
+            .route
+            .iter()
+            .filter(|route| match route.legacy_profile.as_deref() {
+                Some(profile) => profile == agent.profile,
+                None => model.is_some(),
+            })
+            .map(bind)
+            .filter(|candidate| {
+                candidate.harness == original.harness
+                    && candidate.verified_version == original.verified_version
+                    && candidate.model == original.model
+                    && candidate.account_id == original.account_id
+                    && candidate.process_profile_id == original.process_profile_id
+                    && candidate.process_profile_rev == original.process_profile_rev
+            });
+        if let Some(current) = compatible.next()
+            && compatible.next().is_none()
+        {
+            return Ok(current);
+        }
+        return Err(Error::new(
+            ErrorCode::ProfileError,
+            format!(
+                "Agent's frozen route {} is absent and has no unique compatible replacement; Owner can restore the route with routes.edit or launch a new Agent",
+                original.route_id
+            ),
+        ));
+    }
+    let retained_account = if agent.generation > 0 {
+        conn.query_row(
+            "SELECT routing_account FROM agents WHERE id = ?1",
+            [parse_agent_id(&agent.id)?],
+            |row| row.get::<_, Option<String>>(0),
+        )
+        .optional()
+        .map_err(sql_error!())?
+        .flatten()
+    } else {
+        None
+    };
+    let legacy = retained_account.or_else(|| {
+        agent
+            .profile_snapshot
+            .get("account")
+            .and_then(Value::as_str)
+            .map(|legacy| legacy_account(routes, &agent.harness, legacy))
+    });
+    let legacy_profile_account = legacy
+        .clone()
+        .unwrap_or_else(|| default_legacy_profile_account_id(&agent.harness, &agent.profile));
+    let route_matches = |route: &&core::api::RouteDefinition| {
+        route.harness == agent.harness
+            && route.legacy_profile.is_none()
+            && model.is_none_or(|model| route.model == model)
+            && legacy
+                .as_ref()
+                .is_none_or(|account| route.account == *account)
+    };
+    let seeded = routes.route.iter().find(|route| {
+        route.legacy_profile.as_deref() == Some(agent.profile.as_str())
+            && route.harness == agent.harness
+            && route.account == legacy_profile_account
+    });
+    let named = routes
+        .route
+        .iter()
+        .filter(route_matches)
+        .find(|route| route.id == agent.profile);
+    let route = named
+        .or(seeded)
+        .or_else(|| {
+            let mut matching = routes.route.iter().filter(route_matches);
+            let first = matching.next()?;
+            matching.next().is_none().then_some(first)
+        })
+        .ok_or_else(|| {
+            Error::new(
+                ErrorCode::ProfileError,
+                format!(
+                    "profile {} has no unambiguous accepted route; Owner can use routes.edit",
+                    agent.profile
+                ),
+            )
+        })?;
+    if model.is_none() && route.legacy_profile.is_none() {
         return Err(Error::new(
             ErrorCode::ProfileError,
             "accepted route requires an explicit matching profile model",
         ));
     }
-    Ok(current)
+    Ok(bind(route))
 }

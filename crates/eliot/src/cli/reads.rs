@@ -20,9 +20,10 @@ use eliot_core::api::{
     EventsBoundsResponse, EventsFilter, EventsReadRequest, EventsReadResponse,
     EventsSubscribeRequest, EventsSubscribeResponse, GoalCheckDeadlineSource, HarnessCheckOutcome,
     HarnessDoctorRequest, HarnessDoctorResponse, MAX_SWARM_MCP_TURNS, ObservationPage,
-    ObserveHeavyRequest, ObserveHeavyResponse, ProfileCommandIssue, SwarmWaitRequest,
-    TaskGetRequest, TaskGetResponse, TurnCounterMissing, UsageCost, UsageSummaryRequest,
-    UsageSummaryResponse, UsageTurn, WaitTurnRef,
+    ObserveHeavyRequest, ObserveHeavyResponse, ProfileCommandIssue, RouteQualificationStatus,
+    RoutesQualificationRequest, RoutesQualificationResponse, SwarmWaitRequest, TaskGetRequest,
+    TaskGetResponse, TurnCounterMissing, UsageCost, UsageSummaryRequest, UsageSummaryResponse,
+    UsageTurn, WaitTurnRef,
 };
 use eliot_core::api::{AgentSummary, activity_state_name};
 use eliot_core::{AgentState, Error as CoreError, TurnState};
@@ -318,6 +319,7 @@ fn print_owner_rules_delivery(delivery: &eliot_core::api::OwnerRulesDeliveryView
     let method = match delivery.method {
         Method::DeveloperInstructions => "codex developer_instructions",
         Method::AppendSystemPromptFile => "claude append-system-prompt-file",
+        Method::AntigravitySystemPromptAppend => "Antigravity ACP systemPrompt.append",
         Method::SessionInstructionsFile => "OpenCode isolated AGENTS.md",
         Method::FirstInput => "first-input fallback",
     };
@@ -618,16 +620,38 @@ pub(super) fn print_task_usage(task: &str, usage: &eliot_core::api::TaskUsageVie
         outln!("  No retained Attempt usage.");
     }
     for attempt in &usage.attempts {
+        let wall_time = attempt
+            .wall_ms
+            .map_or_else(|| "unknown".to_owned(), |elapsed| format!("{elapsed} ms"));
         outln!(
-            "  Attempt {}#{} reservation {}",
+            "  Attempt {}#{} active wall time {}",
             attempt.attempt_id,
             attempt.generation,
-            if attempt.reservation_unresolved {
-                "unresolved"
-            } else {
-                "none unresolved"
-            }
+            wall_time,
         );
+        if let Some(totals) = &attempt.totals {
+            let coverage = if totals.recent_only {
+                "Recent turns"
+            } else {
+                "Retained turns"
+            };
+            outln!(
+                "    {coverage}: {} terminal, reported tokens input={} output={} total={}",
+                totals.terminal_turns,
+                usage_token(totals.tokens.input_tokens),
+                usage_token(totals.tokens.output_tokens),
+                usage_token(totals.tokens.total_tokens),
+            );
+            if let Some(usd) = totals.billed_usd {
+                outln!("    Billed USD {usd:.8}");
+            }
+            if let Some(usd) = totals.estimated_usd {
+                outln!("    Estimated USD {usd:.8}");
+            }
+            if !totals.usd_complete {
+                outln!("    Total USD unknown");
+            }
+        }
         if attempt.turns.is_empty() {
             outln!("    No retained turns; usage is unknown.");
         }
@@ -680,6 +704,24 @@ pub(crate) async fn run_doctor(
     params
         .validate_response(&response)
         .map_err(Failure::invalid_response)?;
+    let route_qualification: Option<RoutesQualificationResponse> =
+        match eliot_client::client_call_typed(
+            &data_dir,
+            "routes.qualification",
+            &RoutesQualificationRequest::default(),
+        )
+        .await
+        {
+            Ok(report) => Some(report),
+            Err(error) => {
+                diag!("Task route qualification unavailable: {}", error.message);
+                None
+            }
+        };
+    let antigravity_limits = response
+        .harnesses
+        .iter()
+        .any(|entry| entry.harness == "antigravity" && entry.installed);
     let acl_entries = match acl_report {
         Ok(entries) => entries,
         Err(error) => {
@@ -690,6 +732,13 @@ pub(crate) async fn run_doctor(
     if json_output {
         let mut value = serde_json::to_value(&response)
             .map_err(|_| Failure::new(4, "harness.doctor response is invalid"))?;
+        if let Some(report) = route_qualification {
+            value["task_route_qualification"] = serde_json::to_value(report)
+                .map_err(|_| Failure::new(4, "Task route qualification response is invalid"))?;
+        }
+        if antigravity_limits {
+            value["antigravity_runtime_limits"] = serde_json::json!(ANTIGRAVITY_RUNTIME_LIMITS);
+        }
         if !acl_entries.is_empty() {
             let entries = serde_json::to_value(&acl_entries)
                 .map_err(|_| Failure::new(4, "data directory ACL report is invalid"))?;
@@ -701,6 +750,29 @@ pub(crate) async fn run_doctor(
         print_value(&value, true);
     } else {
         print_doctor_table(&response);
+        if antigravity_limits {
+            for limit in ANTIGRAVITY_RUNTIME_LIMITS {
+                outln!("  Antigravity {limit}");
+            }
+        }
+        if let Some(report) = route_qualification.filter(|report| !report.routes.is_empty()) {
+            outln!("\nTask route qualification");
+            for (id, route) in report.routes {
+                match route.status {
+                    RouteQualificationStatus::Qualified => outln!("  {id} qualified"),
+                    RouteQualificationStatus::Stale => {
+                        outln!("  {id} requires `swarm routes qualify {id}`");
+                    }
+                    RouteQualificationStatus::Refused => {
+                        let reason = route.record.and_then(|record| record.refusal).map_or_else(
+                            || "qualification refused".to_owned(),
+                            |r| r.description(),
+                        );
+                        outln!("  {id} {reason}");
+                    }
+                }
+            }
+        }
         if let Some(project_checks) = &response.project_checks {
             use eliot_core::api::ProjectCheckConfiguration;
             match project_checks {
@@ -764,6 +836,12 @@ pub(crate) async fn run_doctor(
     }
     Ok(0)
 }
+
+const ANTIGRAVITY_RUNTIME_LIMITS: [&str; 3] = [
+    "ACP cannot read back a lost native prompt reply. Native completion remains unproven.",
+    "Task steering and Task Stop-hook continuation decisions are unsupported.",
+    "ACP has no effective MCP server inventory. Verify Swarm MCP with a tool call.",
+];
 
 pub(crate) fn report_doctor_acl(
     report: &eliot_core::Result<Vec<eliot_client::ForeignDataDirAce>>,
@@ -934,6 +1012,9 @@ pub(crate) fn print_doctor_table(response: &HarnessDoctorResponse) {
             "  repair: remove `cmd` from `[profiles.{}]` and save Profiles to follow the vendor installation.",
             issue.profile
         );
+    }
+    for (profile, reason) in &response.profile_cyber_access_program_issues {
+        outln!("Codex profile {profile} has an unverified cyber access program. {reason}");
     }
     if response.owner_rules_check_unavailable {
         outln!("Owner rules comparison unavailable");

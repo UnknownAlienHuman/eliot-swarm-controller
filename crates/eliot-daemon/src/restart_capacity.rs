@@ -18,7 +18,9 @@ use eliot_core::{Error, Result, SecretPolicy};
 use eliot_store::RetainedGeneration;
 use std::{sync::Arc, time::Duration};
 
-const RECHECK: Duration = Duration::from_secs(2);
+const FAST_RECHECK: Duration = Duration::from_secs(2);
+const FAST_RECHECK_WINDOW: Duration = Duration::from_secs(30);
+const RETAINED_RECHECK: Duration = Duration::from_secs(60);
 
 /// Generations reconciled per batch. Below the Store page size so one page
 /// fans out to several batches; the fleet is never materialized.
@@ -83,6 +85,33 @@ pub(crate) async fn reconcile(
                 missing: "custody_probe_failed",
             }
         });
+        #[cfg(any(windows, target_os = "linux"))]
+        match context
+            .router
+            .reap_refused_runtime(
+                &generation,
+                matches!(
+                    custody,
+                    RestartCustody::Closed {
+                        orphan_possible: false,
+                        ..
+                    }
+                ),
+                !first_pass,
+            )
+            .await
+        {
+            Ok(false) => {}
+            Ok(true) => {
+                remaining.push(generation);
+                continue;
+            }
+            Err(error) => {
+                context.log("daemon.runtime_retirement_failed", &generation, &error);
+                remaining.push(generation);
+                continue;
+            }
+        }
         let now = now_ms();
         let committed = match custody {
             RestartCustody::Closed {
@@ -132,29 +161,41 @@ pub(crate) async fn reconcile(
 /// Each pass re-pages the Store with a cursor instead of holding the fleet,
 /// so later passes also converge generations lost after startup. A failed
 /// page read is logged and retried on the next tick; it never ends the loop.
-pub(crate) async fn recheck(context: Reconcile) {
+pub(crate) async fn recheck(context: Reconcile, mut retry_resume: bool) {
+    let fast_until = tokio::time::Instant::now() + FAST_RECHECK_WINDOW;
     loop {
+        let delay = if tokio::time::Instant::now() + FAST_RECHECK <= fast_until {
+            FAST_RECHECK
+        } else {
+            RETAINED_RECHECK
+        };
         #[expect(
             clippy::disallowed_methods,
             reason = "This bounded wait is owned by the surrounding operation."
         )]
-        tokio::time::sleep(RECHECK).await;
-        match reconcile_pass(&context, false).await {
+        tokio::time::sleep(delay).await;
+        let reconciled = reconcile_pass(&context, false).await;
+        retry_resume |= reconciled
+            .as_ref()
+            .map_or(true, |report| report.processed > report.retained);
+        if retry_resume {
+            let resumed = context
+                .router
+                .recover_restart_agents(context.on_restart)
+                .await;
+            retry_resume = resumed.is_err();
+            if let Err(error) = resumed {
+                logging::record(
+                    &context.policy,
+                    "daemon.restart_agent_recovery_failed",
+                    &[],
+                    Some(&error),
+                );
+            }
+        }
+        match reconciled {
             Ok(report) => {
-                if report.processed > report.retained
-                    && let Err(error) = context
-                        .router
-                        .recover_restart_agents(context.on_restart)
-                        .await
-                {
-                    logging::record(
-                        &context.policy,
-                        "daemon.restart_agent_recovery_failed",
-                        &[],
-                        Some(&error),
-                    );
-                }
-                if report.retained == 0 {
+                if report.retained == 0 && !retry_resume {
                     break;
                 }
             }

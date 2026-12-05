@@ -57,6 +57,8 @@ struct CheckoutReflogEntry {
     from: String,
     to: String,
     at_ms: i64,
+    head: String,
+    record: String,
 }
 
 impl CheckoutReflogEntry {
@@ -65,6 +67,52 @@ impl CheckoutReflogEntry {
             && self.at_ms >= started_at_ms.saturating_sub(1_000)
             && self.at_ms <= completed_at_ms.saturating_add(1_000)
     }
+}
+
+fn read_checkout_evidence(worktree: &Repository, start: &str) -> Result<String> {
+    let key = eliot_core::api::inference::sha256_hex(start.as_bytes());
+    let path = worktree.git_dir.join(format!("swarm-checkouts-{key}"));
+    match fs::symlink_metadata(&path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(String::new()),
+        Ok(metadata) if metadata.is_file() => {}
+        _ => {
+            return Err(problem(
+                ErrorCode::WorkspaceBranchUnattributed,
+                "cannot read workspace checkout evidence",
+            ));
+        }
+    }
+    let mut evidence = String::new();
+    fs::File::open(path)
+        .and_then(|file| file.take(METADATA_BYTES + 1).read_to_string(&mut evidence))
+        .map_err(|_| {
+            problem(
+                ErrorCode::WorkspaceBranchUnattributed,
+                "cannot read workspace checkout evidence",
+            )
+        })?;
+    if evidence.len() as u64 > METADATA_BYTES {
+        return Err(problem(
+            ErrorCode::WorkspaceBranchUnattributed,
+            "workspace checkout evidence exceeds its read bound",
+        ));
+    }
+    Ok(evidence)
+}
+
+fn owned_checkout(
+    owned: &str,
+    reflog: &[CheckoutReflogEntry],
+    checkout: &CheckoutReflogEntry,
+) -> bool {
+    owned
+        .lines()
+        .any(|line| line.split_once('\t') == Some((&checkout.to, &checkout.record)))
+        && reflog
+            .iter()
+            .filter(|entry| entry.record == checkout.record)
+            .count()
+            == 1
 }
 
 #[derive(Clone)]
@@ -151,6 +199,47 @@ struct Subject {
     target: Repository,
     branch: String,
     head: String,
+}
+
+/// Stop-time WIP coverage for Task worktree removal: the checkout keeps the
+/// executor's archived dirt by design, so removal proves coverage by the
+/// scanned WIP `commit` instead of cleanliness against the `parent` tip.
+pub(crate) struct WipCoverage<'a> {
+    pub commit: &'a str,
+    pub parent: &'a str,
+}
+
+/// Disposable `read-tree` target for WIP coverage checks, inside the
+/// worktree's own git dir (invisible to status and diffs). Best-effort
+/// removed on drop, including a stale lock sibling.
+struct WipCheckIndex {
+    index: PathBuf,
+}
+
+impl WipCheckIndex {
+    fn create(git_dir: &Path) -> Result<Self> {
+        let name = format!("swarm-wip-check-{}.index", ulid::Ulid::generate());
+        Ok(Self {
+            index: git_dir.join(name),
+        })
+    }
+
+    fn path(&self) -> &Path {
+        &self.index
+    }
+}
+
+impl Drop for WipCheckIndex {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.index);
+        let _ = std::fs::remove_file(self.index.with_extension("lock"));
+    }
+}
+
+/// The generated task card capture excludes from WIP and removal deletes
+/// separately. Mirrors the capture exclusion, including Windows case folding.
+fn is_generated_task_card(path: &[u8]) -> bool {
+    path == b".swarm/task.md" || cfg!(windows) && path.eq_ignore_ascii_case(b".swarm/task.md")
 }
 
 #[cfg(windows)]
@@ -561,10 +650,11 @@ impl WorkspaceGit {
                     "index.sparse=false",
                     "-c",
                     "core.logAllRefUpdates=always",
+                    "-c",
+                    "worktree.useRelativePaths=false",
                     "worktree",
                     "add",
                     "--no-guess-remote",
-                    "--no-relative-paths",
                     "-b",
                     &preparation.requested_branch,
                     "--",
@@ -812,15 +902,7 @@ impl WorkspaceGit {
                                 ),
                             )
                         })?;
-                    self.verify_native_checkout_reflog(
-                        &subject.target.root,
-                        prior_drift.native_from_branch.as_deref().unwrap_or(""),
-                        &observed,
-                        prior_drift.native_started_at_ms.unwrap_or_default(),
-                        prior_drift.native_at_ms.unwrap_or_default(),
-                        deadline,
-                    )
-                    .await?;
+                    self.verify_checkout_reflog(&subject.target, prior_drift, deadline).await?;
                     let mut retained = prior_drift.clone();
                     retained.prior_generation_branch = Some(prior_branch.clone());
                     Some(retained)
@@ -836,6 +918,10 @@ impl WorkspaceGit {
                 };
                 let checkouts = self.checkout_reflog(&subject.target.root, deadline).await?;
                 let prior_generation = preparation.target_generation.saturating_sub(1);
+                let prior_start = preparation.outcome.as_ref()
+                    .and_then(|outcome| outcome["resume_previous"]["start_command_id"].as_str());
+                let owned = prior_start.map(|start| read_checkout_evidence(&subject.target, start))
+                    .transpose()?.unwrap_or_default();
                 let mut expected_to = observed.as_str();
                 let mut before_seq = i64::MAX;
                 let mut drift = None;
@@ -873,19 +959,30 @@ impl WorkspaceGit {
                         .find(|candidate| {
                             candidate.generation == prior_generation
                                 && candidate.terminal_seq < before_seq
-                        })
-                        .ok_or_else(unattributed)?;
-                    before_seq = evidence.start_seq;
+                        });
+                    let git_checkout = prior_start.filter(|_| owned_checkout(&owned, &checkouts, checkout))
+                        .map(|start| eliot_core::WorkspaceGitCheckout {
+                            start_command_id: start.to_owned(),
+                            head: checkout.head.clone(),
+                            at_ms: checkout.at_ms,
+                        });
+                    if git_checkout.is_none() && evidence.is_none() {
+                        return Err(unattributed());
+                    }
+                    if let Some(evidence) = evidence {
+                        before_seq = evidence.start_seq;
+                    }
                     drift.get_or_insert_with(|| eliot_core::WorkspaceBranchDrift {
                         original_branch: preparation.requested_branch.clone(),
                         observed_branch: observed.clone(),
                         prior_generation_branch: Some(prior_branch.clone()),
                         native_from_branch: Some(checkout.from.clone()),
-                        native_event_seq: Some(evidence.terminal_seq),
-                        native_start_seq: Some(evidence.start_seq),
-                        native_generation: Some(evidence.generation),
-                        native_at_ms: Some(evidence.completed_at_ms),
-                        native_started_at_ms: Some(evidence.started_at_ms),
+                        git_checkout,
+                        native_event_seq: evidence.map(|evidence| evidence.terminal_seq),
+                        native_start_seq: evidence.map(|evidence| evidence.start_seq),
+                        native_generation: Some(prior_generation),
+                        native_at_ms: evidence.map(|evidence| evidence.completed_at_ms),
+                        native_started_at_ms: evidence.map(|evidence| evidence.started_at_ms),
                     });
                     expected_to = &checkout.from;
                     if expected_to == prior_branch {
@@ -898,7 +995,7 @@ impl WorkspaceGit {
                 drift
             };
             if branch_drift.is_some() {
-                self.require_clean(&subject, deadline)
+                self.require_workspace_clean(&subject, deadline, true)
                     .await
                     .map_err(|mut error| {
                         error.message = format!(
@@ -924,24 +1021,36 @@ impl WorkspaceGit {
         readback.unwrap_or_else(unknown_workspace_readback)
     }
 
-    async fn verify_native_checkout_reflog(
+    async fn verify_checkout_reflog(
         &self,
-        worktree: &Path,
-        prior_branch: &str,
-        observed_branch: &str,
-        native_started_at_ms: i64,
-        native_completed_at_ms: i64,
+        worktree: &Repository,
+        drift: &eliot_core::WorkspaceBranchDrift,
         deadline: Instant,
     ) -> Result<()> {
-        let valid = self
-            .checkout_reflog(worktree, deadline)
-            .await?
+        let checkouts = self.checkout_reflog(&worktree.root, deadline).await?;
+        let prior_branch = drift.native_from_branch.as_deref().unwrap_or("");
+        let observed_branch = &drift.observed_branch;
+        let valid = if let Some(entry) = checkouts
             .first()
-            .is_some_and(|entry| {
-                entry.from == prior_branch
-                    && entry.to == observed_branch
-                    && entry.matches_time(native_started_at_ms, native_completed_at_ms)
-            });
+            .filter(|entry| entry.from == prior_branch && &entry.to == observed_branch)
+        {
+            if let Some(proof) = &drift.git_checkout {
+                entry.at_ms == proof.at_ms
+                    && entry.head == proof.head
+                    && owned_checkout(
+                        &read_checkout_evidence(worktree, &proof.start_command_id)?,
+                        &checkouts,
+                        entry,
+                    )
+            } else {
+                entry.matches_time(
+                    drift.native_started_at_ms.unwrap_or_default(),
+                    drift.native_at_ms.unwrap_or_default(),
+                )
+            }
+        } else {
+            false
+        };
         if !valid {
             return Err(problem(
                 ErrorCode::WorkspaceBranchUnattributed,
@@ -966,7 +1075,7 @@ impl WorkspaceGit {
                     "reflog",
                     "show",
                     "--date=unix",
-                    "--format=%gs%x09%gD",
+                    "--format=%gs%x09%gD%x09%H",
                     "-n",
                     "32",
                     "HEAD",
@@ -982,7 +1091,8 @@ impl WorkspaceGit {
         })?;
         // Git returns newest first. A current-branch rename also changes HEAD.
         let checkouts = text.lines().filter_map(|line| {
-            let (subject, selector) = line.split_once('\t')?;
+            let (subject, rest) = line.split_once('\t')?;
+            let (selector, head) = rest.split_once('\t')?;
             let epoch = selector.strip_prefix("HEAD@{")?.strip_suffix('}')?;
             let (from, to) = if let Some(checkout) = subject.strip_prefix("checkout: moving from ")
             {
@@ -996,11 +1106,11 @@ impl WorkspaceGit {
                     to.strip_prefix("refs/heads/")?,
                 )
             };
-            Some((from, to, epoch))
+            Some((from, to, epoch, head, line))
         });
         checkouts
-            .filter(|(from, to, _)| from != to)
-            .map(|(from, to, epoch)| {
+            .filter(|(from, to, ..)| from != to)
+            .map(|(from, to, epoch, head, line)| {
                 let at_ms = epoch
                     .parse::<i64>()
                     .ok()
@@ -1015,6 +1125,8 @@ impl WorkspaceGit {
                     from: from.to_owned(),
                     to: to.to_owned(),
                     at_ms,
+                    head: head.to_owned(),
+                    record: line.to_owned(),
                 })
             })
             .collect()
@@ -1110,6 +1222,35 @@ impl WorkspaceGit {
         expected_tip: Option<&str>,
         deadline: Instant,
     ) -> Result<(String, Vec<PathBuf>)> {
+        self.removal_candidates_inner(preparation, scratch, expected_tip, None, deadline)
+            .await
+    }
+
+    /// Removal preflight for a checkout whose tracked dirt is covered by a
+    /// scanned stop-time WIP commit instead of a clean parent tip. The
+    /// executor's archived work stays on disk by design; untracked files
+    /// outside the allowed scratch must still be covered, and ignored files
+    /// are never covered because capture cannot see them.
+    pub(crate) async fn removal_candidates_covered_by_wip(
+        &self,
+        preparation: &WorkspacePreparation,
+        scratch: &[String],
+        expected_tip: Option<&str>,
+        coverage: &WipCoverage<'_>,
+        deadline: Instant,
+    ) -> Result<(String, Vec<PathBuf>)> {
+        self.removal_candidates_inner(preparation, scratch, expected_tip, Some(coverage), deadline)
+            .await
+    }
+
+    async fn removal_candidates_inner(
+        &self,
+        preparation: &WorkspacePreparation,
+        scratch: &[String],
+        expected_tip: Option<&str>,
+        covered: Option<&WipCoverage<'_>>,
+        deadline: Instant,
+    ) -> Result<(String, Vec<PathBuf>)> {
         let subject = self.subject(preparation, deadline).await?;
         if expected_tip.is_some_and(|tip| tip != subject.head) {
             return Err(problem(
@@ -1117,10 +1258,11 @@ impl WorkspaceGit {
                 "worktree tip moved since the plan",
             ));
         }
-        self.require_tracked_clean(&subject, deadline).await?;
+        self.require_tracked_or_covered(&subject, covered, deadline)
+            .await?;
         let root = &subject.target.root;
         if scratch.is_empty() {
-            if self.has_extra_files(root, deadline).await? {
+            if self.has_extra_files(root, deadline, false).await? {
                 return Err(problem(
                     ErrorCode::NotAllowed,
                     "untracked or ignored file lies outside allowed scratch",
@@ -1209,6 +1351,12 @@ impl WorkspaceGit {
                 continue;
             }
             if !allowed.iter().any(|prefix| path.starts_with(prefix)) {
+                // Covered mode proved every worktree file against the WIP tree
+                // just above (and proves it again at readback), so an untracked
+                // path here is covered; ignored paths are never covered.
+                if covered.is_some() && other.contains(relative) {
+                    continue;
+                }
                 return Err(problem(
                     ErrorCode::NotAllowed,
                     "untracked or ignored file lies outside allowed scratch",
@@ -1217,7 +1365,8 @@ impl WorkspaceGit {
             candidates.insert(path);
         }
 
-        self.require_tracked_clean(&subject, deadline).await?;
+        self.require_tracked_or_covered(&subject, covered, deadline)
+            .await?;
         let cached_readback = scratch_paths(self.git.cached_index_paths(root, deadline).await?)?;
         if cached != cached_readback
             || other != self.scratch_listing(root, UNTRACKED_ARGS, deadline).await?
@@ -1231,6 +1380,128 @@ impl WorkspaceGit {
         self.confirm_subject(preparation, &subject, deadline)
             .await?;
         Ok((subject.head, candidates.into_iter().collect()))
+    }
+
+    async fn require_tracked_or_covered(
+        &self,
+        subject: &Subject,
+        covered: Option<&WipCoverage<'_>>,
+        deadline: Instant,
+    ) -> Result<()> {
+        match covered {
+            None => self.require_tracked_clean(subject, deadline).await,
+            Some(coverage) => {
+                self.require_tracked_covered_by_wip(subject, coverage, deadline)
+                    .await
+            }
+        }
+    }
+
+    /// Prove the checkout matches a scanned stop-time WIP commit: the real
+    /// index still equals the parent (no staged post-capture changes) and
+    /// every worktree file matches the WIP tree except the generated task
+    /// card, which capture excludes and the caller deletes separately. Any
+    /// post-capture work, unknown file, or unproven byte refuses Dirty.
+    async fn require_tracked_covered_by_wip(
+        &self,
+        subject: &Subject,
+        coverage: &WipCoverage<'_>,
+        deadline: Instant,
+    ) -> Result<()> {
+        if !is_git_oid(coverage.commit) || !is_git_oid(coverage.parent) {
+            return Err(problem(
+                ErrorCode::IdentityChanged,
+                "archived WIP identity is invalid",
+            ));
+        }
+        let root = &subject.target.root;
+        let staged = self
+            .git
+            .workspace_command(
+                root,
+                &["diff", "--cached", "--quiet", coverage.parent, "--"],
+                deadline,
+            )
+            .await?;
+        match staged.code {
+            0 => {}
+            1 => {
+                return Err(problem(
+                    ErrorCode::Dirty,
+                    "Task Workspace has staged changes outside the archived WIP",
+                ));
+            }
+            _ => {
+                return Err(problem(
+                    ErrorCode::Unavailable,
+                    "staged WIP coverage could not be verified",
+                ));
+            }
+        }
+        let index = WipCheckIndex::create(&subject.source.git_dir)?;
+        let overrides = self.git.batch_overrides(root, deadline).await?;
+        let seeded = self
+            .git
+            .workspace_input_with(
+                root,
+                &["read-tree", coverage.commit],
+                &overrides,
+                Some(index.path()),
+                &[],
+                deadline,
+            )
+            .await?;
+        if seeded.code != 0 {
+            return Err(problem(
+                ErrorCode::Unavailable,
+                "archived WIP tree could not be read",
+            ));
+        }
+        let status = self
+            .git
+            .workspace_input_with(
+                root,
+                &[
+                    "status",
+                    "--porcelain=v1",
+                    "-z",
+                    "--untracked-files=all",
+                    "--ignore-submodules=none",
+                    "--no-ahead-behind",
+                    "--no-renames",
+                ],
+                &overrides,
+                Some(index.path()),
+                &[],
+                deadline,
+            )
+            .await?;
+        if status.code != 0 {
+            return Err(problem(
+                ErrorCode::Unavailable,
+                "WIP coverage status could not be read",
+            ));
+        }
+        // The staged (X) column compares the WIP tree against the parent HEAD
+        // by construction; only the worktree (Y) column proves coverage.
+        for record in status.stdout.split(|byte| *byte == 0) {
+            if record.is_empty() || record.starts_with(b"#") {
+                continue;
+            }
+            let Some(worktree) = record.get(1).filter(|_| record.get(2) == Some(&b' ')) else {
+                return Err(problem(
+                    ErrorCode::Unavailable,
+                    "WIP coverage status is malformed",
+                ));
+            };
+            if *worktree != b' ' && !is_generated_task_card(&record[3..]) {
+                return Err(problem(
+                    ErrorCode::Dirty,
+                    "Task Workspace differs from its archived WIP",
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// Admit only frozen scratch directories outside the tracked Git paths.
@@ -1401,13 +1672,46 @@ impl WorkspaceGit {
         verified_tip: &str,
         deadline: Instant,
     ) -> Result<Command> {
+        self.prepare_remove_inner(preparation, verified_tip, None, deadline)
+            .await
+    }
+
+    /// Removal command for a checkout covered by a scanned stop-time WIP
+    /// commit. Coverage replaces git's own dirt guard, so the command forces
+    /// removal only after the coverage proof below succeeds.
+    #[expect(
+        clippy::disallowed_types,
+        reason = "This prepares the WIP-coverage-proven forced worktree removal command."
+    )]
+    pub(crate) async fn prepare_remove_covered_by_wip(
+        &self,
+        preparation: &WorkspacePreparation,
+        verified_tip: &str,
+        coverage: &WipCoverage<'_>,
+        deadline: Instant,
+    ) -> Result<Command> {
+        self.prepare_remove_inner(preparation, verified_tip, Some(coverage), deadline)
+            .await
+    }
+
+    #[expect(
+        clippy::disallowed_types,
+        reason = "This prepares the authorized worktree removal command for both modes."
+    )]
+    async fn prepare_remove_inner(
+        &self,
+        preparation: &WorkspacePreparation,
+        verified_tip: &str,
+        covered: Option<&WipCoverage<'_>>,
+        deadline: Instant,
+    ) -> Result<Command> {
         if preparation.phase != WorkspacePhase::Removing {
             return Err(problem(
                 ErrorCode::BadState,
                 "workspace remove requires its removing marker",
             ));
         }
-        self.prepare_remove_checked(preparation, verified_tip, deadline)
+        self.prepare_remove_checked(preparation, verified_tip, covered, deadline)
             .await
     }
 
@@ -1710,7 +2014,7 @@ impl WorkspaceGit {
         verified_tip: &str,
         deadline: Instant,
     ) -> Result<Command> {
-        self.prepare_remove_checked(preparation, verified_tip, deadline)
+        self.prepare_remove_checked(preparation, verified_tip, None, deadline)
             .await
     }
 
@@ -1722,6 +2026,7 @@ impl WorkspaceGit {
         &self,
         preparation: &WorkspacePreparation,
         verified_tip: &str,
+        covered: Option<&WipCoverage<'_>>,
         deadline: Instant,
     ) -> Result<Command> {
         let subject = self.subject(preparation, deadline).await?;
@@ -1731,14 +2036,27 @@ impl WorkspaceGit {
                 "worktree tip moved before removal",
             ));
         }
-        self.require_clean(&subject, deadline).await?;
+        match covered {
+            None => self.require_clean(&subject, deadline).await?,
+            Some(coverage) => {
+                self.require_tracked_covered_by_wip(&subject, coverage, deadline)
+                    .await?;
+                self.require_no_ignored_files(&subject.target.root, deadline)
+                    .await?;
+            }
+        }
         self.confirm_subject(preparation, &subject, deadline)
             .await?;
         let target = git_path_argument(&subject.target.root)?;
+        let mut argv = vec!["worktree", "remove"];
+        if covered.is_some() {
+            argv.push("--force");
+        }
+        argv.extend(["--", &target]);
         self.git
             .prepare_workspace_command_with_config_roots(
                 &subject.source.root,
-                &["worktree", "remove", "--", &target],
+                &argv,
                 GitBinding {
                     git_dir: &subject.source.git_dir,
                     common_dir: &subject.source.common_dir,
@@ -1747,6 +2065,24 @@ impl WorkspaceGit {
                 deadline,
             )
             .await
+    }
+
+    /// Ignored files are never covered: capture cannot see them, so no
+    /// archive proves them.
+    async fn require_no_ignored_files(&self, root: &Path, deadline: Instant) -> Result<()> {
+        let mut args = IGNORED_ARGS.to_vec();
+        args.extend(["--directory", "--no-empty-directory"]);
+        let output = self.git.workspace_command(root, &args, deadline).await?;
+        if output.code != 0 {
+            return Err(problem(ErrorCode::Unavailable, "Git path listing failed"));
+        }
+        if !output.stdout.is_empty() {
+            return Err(problem(
+                ErrorCode::Dirty,
+                "workspace contains ignored files after scratch cleanup",
+            ));
+        }
+        Ok(())
     }
 
     /// Call only after confirmed mutator quiescence. Present/partial/conflicting
@@ -2082,8 +2418,20 @@ impl WorkspaceGit {
     }
 
     async fn require_clean(&self, subject: &Subject, deadline: Instant) -> Result<()> {
+        self.require_workspace_clean(subject, deadline, false).await
+    }
+
+    async fn require_workspace_clean(
+        &self,
+        subject: &Subject,
+        deadline: Instant,
+        resume: bool,
+    ) -> Result<()> {
         self.require_tracked_clean(subject, deadline).await?;
-        if self.has_extra_files(&subject.target.root, deadline).await? {
+        if self
+            .has_extra_files(&subject.target.root, deadline, resume)
+            .await?
+        {
             return Err(problem(
                 ErrorCode::Dirty,
                 "workspace contains untracked or ignored files after scratch cleanup",
@@ -2092,7 +2440,7 @@ impl WorkspaceGit {
         Ok(())
     }
 
-    async fn has_extra_files(&self, root: &Path, deadline: Instant) -> Result<bool> {
+    async fn has_extra_files(&self, root: &Path, deadline: Instant, resume: bool) -> Result<bool> {
         for args in [UNTRACKED_ARGS, IGNORED_ARGS] {
             // Only presence matters. An ignored build directory does not need
             // a path record for every file to keep the checkout.
@@ -2102,7 +2450,9 @@ impl WorkspaceGit {
             if output.code != 0 {
                 return Err(problem(ErrorCode::Unavailable, "Git path listing failed"));
             }
-            if !output.stdout.is_empty() {
+            if output.stdout.split(|byte| *byte == 0).any(|path| {
+                !path.is_empty() && !(resume && args.contains(&"--ignored") && path == b"target/")
+            }) {
                 return Ok(true);
             }
         }

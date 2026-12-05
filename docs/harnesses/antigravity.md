@@ -66,20 +66,13 @@ diagnostic. Empty and missing native discriminator values use the valid tags
 retain their existing fatal handling.
 
 The adapter uses `start_requires_input = false`: spawn, `initialize`
-(retaining the reported protocol version), then `session/new` — or
-`session/load` with the exact
-retained session id on resume, which sends no input by itself. The
-load reply is fenced in wire order behind the history replay: validated
-matching-session updates before the reply are discarded (never
-republished, never turned into live output), and only the ordered reply
-publishes the startup outcome. `session.ready` is refused when the
-stream already went unknown during startup. The
-pinned `session/load` response deliberately carries no session id, so
-the adapter retains the exact id from its correlated request and
-validates it against the resume subject. Both paths validate the
-returned modes and `model`/`thought_level` selectors, then verify every
-config write by its echoed current value before committing
-`session.ready`.
+(retaining the reported protocol version), then `session/new`. To restore
+an exact retained session, the adapter prefers negotiated `session/resume`
+and uses `session/load` for servers that only advertise loading. Either
+response is fenced behind preceding native updates. A history replay
+during loading cannot publish new output. An echoed session identifier
+must match the exact retained identifier on the request. Both paths
+validate the native selectors before committing `session.ready`.
 
 ## Model and permission mapping
 
@@ -88,12 +81,12 @@ model (`gemini-3.8-flash-high`) translates to base `gemini-3.8-flash` plus
 `thought_level = high` via `session/set_config_option` (documented suffixes
 `-low`/`-medium`/`-high`/`-xhigh`, observed against agy 1.5.9), and both
 writes are verified by the server's echoed current values. An omitted model
-option produces the advisory catalogue diagnostic. The advertised thought
-levels gate effort for a listed model. Session mode
-is applied only when the profile mode names an actually advertised ACP
-mode; any other requested mode (including CLI `auto`, which has no ACP
-mode id) fails startup with a clear `unsupported` instead of being
-silently ignored. The launch-time permission posture remains
+option produces the advisory catalogue diagnostic. The chosen model's current
+options gate effort, including `max` where AGY advertises it. Model changes
+refresh the option set. A failed combined change restores the old model and
+effort from verified echoes or leaves the session unresolved. A requested
+mode is applied only when advertised and echoed, including `auto` when the
+selected session supports it. The launch-time permission posture remains
 `--dangerously-skip-permissions`; cwd is a launch fact (the server is
 spawned in the workspace), since the session response echoes no cwd.
 
@@ -454,20 +447,10 @@ Reproduced 2026-11-17 against installed `agy` 1.5.10 and
 `gemini-4-argon-high`: an `agent_message_chunk` contains only
 `⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 107h59m40s.`,
 followed by `{"stopReason":"end_turn"}`, without an error, usage or `_meta`.
-The adapter therefore uses the explicit text fallback in
-[`quota::turn_restriction`](../../plugins/antigravity/src/quota.rs): only the
-complete assembled assistant warning matches, allowing surrounding whitespace
-and the warning glyph. Quoted examples, substrings, additional prose and
-truncated answers do not match. This is vendor text matching, not a structured
-ACP refusal. A matching normal/refusal terminal settles `failed` / `failure`,
-origin `provider`, `native_error.code:"quota_exhausted"`; `native_status` still
-preserves `end_turn`. Cancelled and unknown native stops retain their semantics.
-The native h/m/s reset hint becomes `provider_restriction.retry_after` in Unix
-milliseconds; an absent, malformed or overflowing hint stays null.
-The existing exact-generation provider hold blocks that frozen profile/account;
-reset expiry only permits an explicit probe and never clears a hold or replays
-the refused input. Absence of token usage is never quota evidence. The warning
-glyph is UTF-8 (`E2 9A A0`); a single-byte console decoder can garble it.
+The adapter recognizes the complete assembled warning and keeps the
+result as a turn failure with a diagnostic quota hint. It preserves the
+native stop reason and a valid reset delay when available. Structured
+account quota comes from the native CLI read described below.
 
 There is no replay cursor/history API. Snapshots expose retained stream
 facts, not a native history poll. Loss means an explicit gap. Do not
@@ -515,8 +498,7 @@ refuses startup. The daemon atomically publishes the prepared MCP file in the
 private instance directory and removes abandoned MCP temporary files at startup.
 The plugin installs that prepared file at
 `<private-plugins>/<Agent>-g<generation>-agy/config/mcp_config.json` and selects the root with
-`acp --gemini-dir`. Exclusion of the user MCP file and user plugins from the
-effective ACP session inventory is unverified. Workspace MCP servers outside the allow list, workspace
+`acp --gemini-dir`. Minimal MCP mode also passes `--include-default-customizations=false` to disable the CLI's default user customizations. Workspace MCP servers outside the allow list, workspace
 plugin directories or manifests, and personal customization directory redirects
 refuse startup with the source path when the CLI cannot suppress them.
 A missing allowed name or an allowed owner Swarm transport also refuses startup.
@@ -537,50 +519,26 @@ is copied, and no login flow is launched by the plugin. The existing OpenCode
 credential import is a pattern for preserving native authentication under isolation;
 AGY's shared keyring makes an export/import unnecessary.
 
-Every managed ACP session carries the Agent-scoped swarm MCP server on the
-documented session-setup surface: `session/new` — and `session/load` with
-the exact retained session id on resume — sends
-`mcpServers: [{name, command, args, env}]` with one stdio entry,
-`eliot-swarm`, invoking the current Eliot executable as
-`<exe> --data-dir <Agent-bound root> mcp --require-agent`. The entry shape
-follows the official ACP v1 schema (`schema/v1/schema.json`: stdio entries
-carry name, command (absolute path), args and env, all required, and every
-Agent MUST support stdio). `env` stays empty by design: the stdio child
-inherits the ACP server's environment, which already carries the
-Agent-bound `ELIOT_AGENT_*` identity the daemon injected, so no token
-crosses the session params. Identity is per Agent and per run — a start
-without the matching inherited Agent generation identity fails
-`not_allowed` before any native I/O, never falling back to Owner auth —
-and no owner-global config is written. This is the same server command and
-identity injection the Codex route override and the Claude MCP config file
-use, delivered through this harness's own native MCP configuration.
+Managed ACP session setup offers one scoped stdio entry, `eliot-swarm`.
+The entry's `env` carries the Agent or Task Attempt identity for that server.
+The launcher refuses missing or mismatched identity and does not use an
+Owner credential as a fallback. Swarm's separate shell-identity policy
+controls whether managed shell tools also inherit the Agent identity.
+The native process receives the credentials for its generation-bound
+callback endpoint.
 
-Antigravity invokes the server over stdio via `call_mcp_tool`. The server exposes exactly one
-generic tool, `swarm`, accepting `{ method, params }`. The stdio child inherits caller identity
-from the process environment (`ELIOT_AGENT_ID`, `ELIOT_AGENT_GENERATION`, `ELIOT_AGENT_TOKEN`),
-which [`eliot_daemon::client_call`](../../crates/eliot-daemon/src/daemon.rs) validates against the
-running daemon. Partial, conflicting, or revoked managed identity fails closed; an unmanaged
-owner caller uses the existing owner credential path. Administrative methods (such as `daemon.status`)
-are rejected with `not_allowed` for managed Agent callers.
+The MCP server exposes `swarm_search(query)` for discovery and
+`swarm_run(command, args)` for execution. Antigravity qualifies the names
+with the server's name. Scoped identity is validated by the daemon,
+which also applies method authorization. Administrative operations such
+as `daemon.status` are refused for managed Agent callers.
 
-Wake and claim notices use the one neutral text every harness gets
-(`N unread: mail.inbox, then mail.ack`); an Antigravity Agent resolves those
-methods through this tool.
-
-Readback: ACP exposes no MCP inventory on any checked surface
-(`session/new` / `session/load` results carry no server list;
-`session/update` carries message and tool-call deltas only), so the
-effective readback stays `mcp_servers: null, mcp_servers_verified: false`
-at readiness instead of echoing the requested entry. Proof that the Agent
-reaches swarm is behavioral. Live 2026-11-15 with installed `agy` 1.5.9
-(`gemini-3.8-flash-high`, served as base `gemini-3.8-flash` plus
-`thought_level high`): one Agent received owner mail, read it
-(`mail.inbox`) and acked it (`mail.ack`) through 15 native
-`mcp_eliot-swarm_swarm` tool calls with no shell-CLI fallback, and stored
-the reply (`42`) via `var.set` (`set_by agent:a1:1`, read back by the
-owner). An agent-to-owner `mail.send` is rejected by design (`to` takes
-Agent ids only), which surfaced as one failed tool call, never as an
-inventory record.
+ACP readiness records the offer. An authenticated completed Swarm call
+on the exact Agent generation and turn proves the `eliot-swarm` connection
+in the effective readback. Full native inventory remains unverified.
+Swarm sends configured owner rules with the advertised Antigravity
+system-prompt append extension when establishing the native session.
+Native workspace instructions are collected by Antigravity.
 
 ## Project MCP consumption (manual)
 
@@ -697,27 +655,9 @@ skip. Implementation:
 
 ## Read-only provider quota
 
-`plugins/antigravity/src/quota.rs` follows OpenCodex 2.84.0's Cloud Code Assist
-quota pattern, without copied code. On Windows it reads the installed AGY
-`gemini:antigravity` Credential Manager entry (`token.access_token`) read-only,
-uses `loadCodeAssist` to read the existing quota project, then
-`retrieveUserQuotaSummary` on `daily-cloudcode-pa.googleapis.com`. It uses the
-installed 1.5.10 CLI fingerprint, verified from the vendor binary's
-`codeassistclient.userAgent` and `CLIAuthProvider.GetUserAgentName`, rather than
-the legacy `antigravity/1.0` header. With identical account/project/request,
-that old header returns only Claude/GPT groups; the CLI header also returns
-Gemini and the account's separate Gemini 4 Argon group (observed 2026-11-17).
-The vendor's embedded `QuotaSummaryGroup` / `QuotaSummaryBucket` descriptors
-define `groups`, `displayName`, `buckets`, `window`, `remainingFraction` and
-`resetTime`. Recognized buckets become separately named Gemini, Gemini 4 Argon
-and Claude/GPT 5-hour/weekly windows. A missing group remains absent; no legacy
-model-availability response is substituted for account quota. Tokens, email and project
-identifiers never leave the plugin. No credential refresh or onboarding is done.
-Window-to-model mapping is documented-group only, never substring: the
-`Gemini 4 Argon` group constrains models with an `argon` id token, so an
-exhausted Argon weekly bucket skips Argon models but never a Hydrogen model;
-an unrecognized provider group (projected as a `Model group` label) maps to
-no model.
-Other platforms currently report a supported environment error because their
-native keyring reader is unimplemented; provider failures also remain supported
-error states. Queries never start a turn.
+`swarm quota --harness antigravity --profile <PROFILE>` invokes bounded
+`agy usage --json` for the frozen native CLI route. It translates recognized
+Gemini and Claude weekly and short-window groups. The response omits raw
+command prose and invocation telemetry. External credential routes cannot
+use the native CLI account's quota. The command starts no model turn and
+lets Antigravity manage its own sign-in.

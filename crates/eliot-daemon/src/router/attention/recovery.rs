@@ -256,11 +256,29 @@ fn readback(
     {
         data["final_text_unavailable"] = json!(marker);
     }
+    // The adapter classifies the failed terminal once, so readback carries
+    // the same origin as live completion.
+    if outcome == TurnOutcome::Failure
+        && let Some(origin) = turn["origin"]
+            .as_str()
+            .and_then(eliot_core::FailureOrigin::parse)
+    {
+        data["origin"] = json!(origin);
+        if let Some(evidence) = turn["origin_evidence"]
+            .as_str()
+            .filter(|evidence| !evidence.trim().is_empty())
+        {
+            data["origin_evidence"] = json!(eliot_core::bound_chars(evidence, 512));
+        }
+    }
     if let Some(message) = turn["native_error"]
         .as_str()
         .or_else(|| turn["native_error"]["message"].as_str())
     {
         data["native_error"] = json!({"message": message});
+        if let Some(code) = turn["native_error"]["code"].as_str() {
+            data["native_error"]["code"] = json!(code);
+        }
     }
     Readback::Terminal(data)
 }

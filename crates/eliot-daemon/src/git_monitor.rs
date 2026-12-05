@@ -1203,7 +1203,8 @@ impl GitProbe {
 
     pub(crate) async fn diff_output(
         &self,
-        checkout: &crate::workspace_git::DiffCheckout,
+        root: &Path,
+        binding: GitBinding<'_>,
         base: &str,
         paths: &[&str],
     ) -> Result<(Vec<u8>, bool)> {
@@ -1230,10 +1231,10 @@ impl GitProbe {
         // The command cannot spawn even when repository config changes between
         // binding and execution. The leaf capture refuses Git diagnostics.
         let command = self.build_command(
-            &checkout.root.path,
+            root,
             &args,
             &[("core.quotepath".to_owned(), "false".to_owned())],
-            Some(checkout.binding()),
+            Some(binding),
         )?;
         let (status, bytes) =
             Self::capture_git_status(command, &[], deadline, false, |stdout| async move {
@@ -1466,19 +1467,17 @@ impl GitProbe {
         let Some((actual_oid, trailers)) = headers.split_once('\0') else {
             return Ok(None);
         };
-        let expected_task = format!("Swarm-Task: {task}");
-        let expected_gen = format!("Swarm-Gen: {generation}");
-        let mut task_trailers = trailers
-            .lines()
-            .filter(|line| line.starts_with("Swarm-Task:"));
-        let mut gen_trailers = trailers
-            .lines()
-            .filter(|line| line.starts_with("Swarm-Gen:"));
+        let has_exact_trailer = |name: &str, expected: &str| {
+            // Git treats trailer keys case-insensitively, including duplicates.
+            let mut matching = trailers.lines().filter(|line| {
+                line.split_once(':')
+                    .is_some_and(|(key, _)| key.eq_ignore_ascii_case(name))
+            });
+            matching.next() == Some(expected) && matching.next().is_none()
+        };
         if actual_oid != oid
-            || task_trailers.next() != Some(expected_task.as_str())
-            || task_trailers.next().is_some()
-            || gen_trailers.next() != Some(expected_gen.as_str())
-            || gen_trailers.next().is_some()
+            || !has_exact_trailer("Swarm-Task", &format!("Swarm-Task: {task}"))
+            || !has_exact_trailer("Swarm-Gen", &format!("Swarm-Gen: {generation}"))
         {
             return Ok(None);
         }

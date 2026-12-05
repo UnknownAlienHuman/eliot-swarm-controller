@@ -435,13 +435,32 @@ pub struct NativeChildUsageTurn {
 pub struct AttemptUsage {
     pub attempt_id: String,
     pub generation: i64,
+    pub wall_ms: Option<u64>,
     pub reservation_unresolved: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub totals: Option<AttemptUsageTotals>,
     pub turns: Vec<UsageTurn>,
     pub turns_truncated: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub native_child_turns: Vec<NativeChildUsageTurn>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub native_child_turns_truncated: bool,
+}
+
+/// Subtotals for the turns in this Attempt's usage view. Each token counter
+/// sums its supplied values. `recent_only` indicates earlier turns were omitted.
+#[derive(schemars::JsonSchema, Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AttemptUsageTotals {
+    pub terminal_turns: usize,
+    pub unpriced_turns: usize,
+    pub unresolved_turns: usize,
+    pub tokens: TurnCounterTotals,
+    pub recent_only: bool,
+    pub billed_usd: Option<f64>,
+    pub estimated_usd: Option<f64>,
+    /// Whether every terminal turn in the view has USD evidence and no turn is unresolved.
+    pub usd_complete: bool,
 }
 
 #[derive(schemars::JsonSchema, Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -463,6 +482,21 @@ impl TaskUsageView {
                 || !attempts.insert(&attempt.attempt_id)
                 || attempt.turns.len() > MAX_ATTEMPT_USAGE_TURNS
                 || attempt.native_child_turns.len() > MAX_ATTEMPT_USAGE_TURNS
+            {
+                return Err(invalid_response());
+            }
+            if let Some(totals) = &attempt.totals
+                && (totals.unpriced_turns > totals.terminal_turns
+                    || totals.recent_only != attempt.turns_truncated
+                    || [totals.billed_usd, totals.estimated_usd]
+                        .into_iter()
+                        .flatten()
+                        .any(|usd| !usd.is_finite() || usd < 0.0)
+                    || (totals.usd_complete
+                        && (totals.terminal_turns == 0
+                            || totals.unpriced_turns != 0
+                            || totals.unresolved_turns != 0
+                            || (totals.billed_usd.is_none() && totals.estimated_usd.is_none()))))
             {
                 return Err(invalid_response());
             }

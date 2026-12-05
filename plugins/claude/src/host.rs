@@ -48,6 +48,7 @@ struct ClaudePlugin {
 }
 
 struct Initialized {
+    protocol: eliot_plugin::protocol::PluginProtocolVersion,
     credential: String,
     instance_dir: String,
 }
@@ -63,10 +64,8 @@ struct FailedStart {
 /// Where a start failure happened relative to the first native CLI spawn.
 /// Every variant except `PostSpawn` proves no native process exists yet:
 /// plan validation runs before any native resource, the MCP config write
-/// and skill-root check only touch the private instance tree, the login
-/// check runs bounded read-only probes (plus the CLI's own browser login,
-/// whose failure leaves no session or prompt), and a failed spawn by
-/// definition produced no child. `PostSpawn` is the boundary pin: anything
+/// and skill-root check only touch the private instance tree, and a failed
+/// spawn by definition produced no child. `PostSpawn` is the boundary pin: anything
 /// at or after a live child keeps its honest classification and never
 /// converts. Only constructed in tests to pin the boundary: production
 /// never converts a post-spawn failure into a proven-no-effect value.
@@ -84,8 +83,6 @@ enum StartPhase {
     /// Daemon-materialized skill-root availability check (skill
     /// materialization) before `--plugin-dir` is passed to the CLI.
     Skill,
-    /// Read-only CLI auth status before any session.
-    Auth,
     /// Owned CLI spawn failure with no child produced.
     Spawn,
     /// At or after a live native child. Never proven-no-effect.
@@ -96,19 +93,16 @@ enum StartPhase {
 /// spawned by this generation, so the launch settles as a definite failed
 /// start instead of unknown. This is the regression anchor for the
 /// pre-spawn rule: every phase before the first spawn maps here, and no
-/// post-spawn phase may. Unlike the OpenCode auth transfer, Claude has no
-/// uncertain pre-spawn write: auth status, validation and private-tree
-/// file preparation happen before any session effect, so all pre-spawn
+/// post-spawn phase may. Validation and private-tree file preparation happen
+/// before any session effect, so all pre-spawn
 /// codes (including `unknown`) settle failed. Adding a phase forces an
 /// explicit entry in the classification test below.
 fn start_point_for_phase(phase: StartPhase) -> eliot_plugin::start_classification::StartPoint {
     use eliot_plugin::start_classification::StartPoint;
     match phase {
-        StartPhase::Plan
-        | StartPhase::McpConfig
-        | StartPhase::OwnerRules
-        | StartPhase::Skill
-        | StartPhase::Auth => StartPoint::BeforeSpawn,
+        StartPhase::Plan | StartPhase::McpConfig | StartPhase::OwnerRules | StartPhase::Skill => {
+            StartPoint::BeforeSpawn
+        }
         StartPhase::Spawn => StartPoint::SpawnRefused,
         StartPhase::PostSpawn => StartPoint::AfterDispatch,
     }
@@ -139,7 +133,6 @@ fn prespawn_reason(phase: StartPhase, code: &str) -> String {
         StartPhase::McpConfig => "Claude MCP config could not be prepared",
         StartPhase::OwnerRules => "Claude owner rules could not be prepared",
         StartPhase::Skill => "Claude skill root is unavailable",
-        StartPhase::Auth => "Claude CLI authentication status is unavailable",
         StartPhase::Spawn => "Claude CLI failed to spawn",
         StartPhase::PostSpawn => "Claude start failed after native spawn",
     };
@@ -514,26 +507,17 @@ impl ClaudePlugin {
             failure.phase,
             failure.error.code.as_str()
         ));
-        // Auth-phase messages are fixed owner-safe phrases (signed out, not
-        // found at the profile's cmd, timed out, no JSON status): show the
-        // specific one instead of a generic phase reason.
-        let reason = if failure.phase == StartPhase::Auth {
-            failure.error.message.to_string()
-        } else {
-            let mut reason = prespawn_reason(failure.phase, failure.error.code.as_str());
-            if failure.error.failure_where.as_deref() == Some(INHERIT_MCP_CHECK) {
-                reason.push_str(
-                    ". Set mcp = \"minimal\" in the Claude profile, or start an ad-hoc Claude chat",
-                );
-            }
-            reason
-        };
+        let mut reason = prespawn_reason(failure.phase, failure.error.code.as_str());
+        if failure.error.failure_where.as_deref() == Some(INHERIT_MCP_CHECK) {
+            reason.push_str(
+                ". Set mcp = \"minimal\" in the Claude profile, or start an ad-hoc Claude chat",
+            );
+        }
         let phase = match failure.phase {
             StartPhase::Plan => "plan",
             StartPhase::McpConfig => "mcp_config",
             StartPhase::OwnerRules => "owner_rules",
             StartPhase::Skill => "skill",
-            StartPhase::Auth => "auth",
             StartPhase::Spawn => "spawn",
             StartPhase::PostSpawn => "post_spawn",
         };
@@ -544,13 +528,12 @@ impl ClaudePlugin {
                 StartPhase::McpConfig
                     | StartPhase::OwnerRules
                     | StartPhase::Skill
-                    | StartPhase::Auth
                     | StartPhase::Spawn
             )
         {
             error = error.with_origin(
                 eliot_core::FailureOrigin::Environment,
-                "native executable, private file or authentication status check failed",
+                "native executable or private file preparation failed",
             );
         }
         let error = eliot_plugin::session::classify_start_failure(error, "claude", phase);
@@ -609,14 +592,16 @@ impl ClaudePlugin {
 
     fn initialize(&mut self, raw: &Value) -> Result<Value> {
         let params: InitializeParams = decode(raw, "Claude plugin initialize params are invalid")?;
+        let protocol = params.select_protocol()?;
         if !initialize_fields_valid(&params) {
             return Err(Error::new(
                 ErrorCode::Invalid,
-                "Claude plugin initialize requires protocol, private instance directory, and credential",
+                "Claude plugin initialize requires a private instance directory, and credential",
             ));
         }
         if let Some(existing) = &self.initialized {
-            if existing.credential != params.credential
+            if existing.protocol != protocol
+                || existing.credential != params.credential
                 || existing.instance_dir != params.instance_dir
             {
                 return Err(Error::new(
@@ -626,11 +611,12 @@ impl ClaudePlugin {
             }
         } else {
             self.initialized = Some(Initialized {
+                protocol,
                 credential: params.credential,
                 instance_dir: params.instance_dir,
             });
         }
-        serde_json::to_value(claude_manifest()).map_err(|_| {
+        serde_json::to_value(claude_manifest().with_protocol(protocol)).map_err(|_| {
             Error::new(
                 ErrorCode::Internal,
                 "Claude plugin manifest could not be encoded",
@@ -2141,7 +2127,7 @@ async fn dispatch_send(
 
 /// Spawn the owned CLI and bind the event task: the only start phase that
 /// creates native resources. Every failure before the spawn (MCP config
-/// write, skill-root check, auth status, and the spawn itself) returns a
+/// write, skill-root check, and the spawn itself) returns a
 /// `PhaseFailure` the caller converts into the proven-no-effect failed
 /// start; a failure after the child exists keeps its honest error and the
 /// child is ended before returning.
@@ -2150,13 +2136,6 @@ async fn launch_session(
     params: &AgentStartParams,
     peer: &PeerClient,
 ) -> std::result::Result<AgentSession, PhaseFailure> {
-    // Read the selected CLI's authentication before starting a native session.
-    crate::native::require_auth(&plan.program, &plan.workspace, &plan.environment)
-        .await
-        .map_err(|error| PhaseFailure {
-            phase: StartPhase::Auth,
-            error: Box::new(error),
-        })?;
     let token = eliot_plugin::native_cli::unique_environment_value(
         &plan.mcp_environment,
         "ELIOT_AGENT_TOKEN",

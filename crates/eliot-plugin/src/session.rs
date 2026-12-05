@@ -813,12 +813,10 @@ pub fn unknown_control(reason: &str) -> Value {
     json!({"state": "unknown", "reason": reason})
 }
 
-/// The shared `initialize` identity check: exact protocol, a non-empty
-/// private instance directory, and a bounded non-empty credential. Each
-/// adapter adds its own extra checks and error message.
+/// Shared `initialize` identity check for the private instance directory and
+/// credential. The adapter selects a protocol before accepting the identity.
 pub fn initialize_fields_valid(params: &InitializeParams) -> bool {
-    params.protocol == "eliot-plugin/1"
-        && !params.instance_dir.trim().is_empty()
+    !params.instance_dir.trim().is_empty()
         && !params.credential.trim().is_empty()
         && params.credential.len() <= MAX_CREDENTIAL_BYTES
 }
@@ -1080,6 +1078,16 @@ pub fn event_id(
 /// an over-budget message halves to char-boundary-safe redacted prefixes
 /// until it fits, marking `truncated`.
 pub fn attach_native_error(data: &mut Value, message: Option<&str>, policy: &SecretPolicy) {
+    attach_native_error_with_code(data, message, None, policy);
+}
+
+/// Attach a diagnostic code alongside the bounded native error message.
+pub fn attach_native_error_with_code(
+    data: &mut Value,
+    message: Option<&str>,
+    code: Option<&str>,
+    policy: &SecretPolicy,
+) {
     let Some(message) = message else { return };
     if ["native_error", "message", "truncated"]
         .into_iter()
@@ -1096,10 +1104,14 @@ pub fn attach_native_error(data: &mut Value, message: Option<&str>, policy: &Sec
     let budget = MAX_EVENT_BYTES
         .saturating_sub(encoded.len().saturating_add(r#","native_error":"#.len()))
         .min(4 * 1024);
+    let code = code.filter(|code| !policy.contains_text(code) && !policy.contains_text("code"));
     let mut message = policy.redact_text(message);
     let mut truncated = false;
     loop {
-        let diagnostic = json!({"message": &message, "truncated": truncated});
+        let mut diagnostic = json!({"message": &message, "truncated": truncated});
+        if let Some(code) = code {
+            diagnostic["code"] = json!(code);
+        }
         let Ok(encoded) = serde_json::to_vec(&diagnostic) else {
             return;
         };

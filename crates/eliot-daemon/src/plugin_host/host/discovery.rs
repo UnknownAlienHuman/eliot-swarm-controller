@@ -11,7 +11,7 @@ use eliot_core::{
 };
 use eliot_plugin::protocol::{
     ModelCatalogue, ModelListParams, ModelListPart, NativeArchiveParams, NativeTurnEvidenceRequest,
-    ProfileStoreParams, ProfileStoreResult,
+    ProfileStoreParams, ProfileStoreResult, RetiredNativeStore,
 };
 use eliot_plugin::sync::LockExt;
 use serde_json::{Value, json};
@@ -68,6 +68,76 @@ struct MetadataRead<T> {
 }
 
 impl PluginHost {
+    pub(crate) async fn probe_external_task_session(
+        &self,
+        profile: Value,
+        workspace: &str,
+        native: &eliot_core::TaskNativeSession,
+        model: &str,
+    ) -> Result<()> {
+        let environment = Value::Object(build_process_environment(&profile)?);
+        let payload = json!({
+            "profile": profile,
+            "target_environment": environment,
+            "workspace": workspace,
+            "native": native,
+            "model": model,
+        });
+        let (id, mut stop, done) = self.register_metadata_reader()?;
+        let host = self.clone();
+        let (reply, response) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            const METHOD: &str = "task.external_probe";
+            let harness = profile["harness"].as_str().unwrap_or_default();
+            let opened = host
+                .open_discovery_reader(
+                    &AgentKey {
+                        id: "task-external-probe".to_owned(),
+                        generation: 0,
+                    },
+                    harness,
+                    &profile,
+                    &environment,
+                )
+                .await;
+            let completion = match opened.result {
+                Ok(mut reader) => {
+                    let until = Instant::now() + READER_DEADLINE;
+                    let read = async {
+                        let manifest = reader.initialize(harness, until).await?;
+                        require_proxy_capability(&profile, &manifest)?;
+                        let expected = json!({"released": true, "native": payload["native"]});
+                        let value = reader.client.call(METHOD, payload, until).await?;
+                        if value != expected {
+                            return Err(Error::new(
+                                ErrorCode::SourceIntegrity,
+                                "Muse returned an invalid custody response",
+                            ));
+                        }
+                        Ok(())
+                    };
+                    let result = tokio::select! {
+                        result = tokio::time::timeout_at(until, read) => result.unwrap_or_else(|_| Err(Error::new(ErrorCode::Unavailable, "Muse custody probe exceeded its deadline"))),
+                        _ = stop.changed() => Err(Error::new(ErrorCode::Cancelled, "Muse custody probe was cancelled")),
+                    };
+                    let closure = reader
+                        .close_until(&host, None, metadata_reader_close_deadline(&stop))
+                        .await;
+                    MetadataRead {
+                        result: require_reader_cleanup(result, closure.closed, METHOD),
+                        cleanup: cleanup_state(closure.closed),
+                    }
+                }
+                Err(error) => failed_metadata_open(error, opened.cleanup_confirmed, METHOD),
+            };
+            host.finish_metadata_reader(&id, done, completion.cleanup);
+            let _ = reply.send(completion.result);
+        });
+        response
+            .await
+            .map_err(|_| Error::new(ErrorCode::Unavailable, "Muse custody probe stopped"))?
+    }
+
     pub(crate) async fn historical_turn_evidence(
         &self,
         turn: &eliot_store::HistoricalTurn,
@@ -95,7 +165,7 @@ impl PluginHost {
         if let Some(executable) = &target.executable {
             profile["cmd"] = json!(executable.path);
         }
-        crate::config::capture_observation_store_inputs(
+        crate::config::capture_native_store_inputs(
             &mut profile,
             self.state.stand_store_root.as_deref(),
         )?;
@@ -141,18 +211,23 @@ impl PluginHost {
             };
         }
         let harness = request.profile["harness"].as_str().unwrap_or_default();
-        let opened = self
-            .open_reader_with_cleanup(
-                &AgentKey {
-                    id: "turn-evidence".to_owned(),
-                    generation: 0,
-                },
+        let key = AgentKey {
+            id: "turn-evidence".to_owned(),
+            generation: 0,
+        };
+        let opened = if method == "task.turn_evidence" {
+            self.open_task_turn_reader(&key, harness, &request.profile, &request.target_environment)
+                .await
+        } else {
+            self.open_reader_with_cleanup(
+                &key,
                 harness,
                 &request.profile,
                 &request.target_environment,
                 None,
             )
-            .await;
+            .await
+        };
         let mut reader = match opened.result {
             Ok(reader) => reader,
             Err(error) => return failed_metadata_open(error, opened.cleanup_confirmed, method),
@@ -306,6 +381,38 @@ impl PluginHost {
         native_ref: &str,
         agent: &eliot_core::Agent,
     ) -> Result<()> {
+        self.run_native_archive(profile, native_ref, agent, false)
+            .await
+            .map(|_| ())
+    }
+
+    pub(crate) async fn verify_retired_native_store(
+        &self,
+        agent: &eliot_core::Agent,
+    ) -> Result<RetiredNativeStore> {
+        let native_ref = agent.native_ref.as_deref().ok_or_else(|| {
+            Error::new(
+                ErrorCode::NativeScopeUnverified,
+                "retired session binding is missing",
+            )
+        })?;
+        self.run_native_archive(agent.profile_snapshot.clone(), native_ref, agent, true)
+            .await?
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorCode::NativeScopeUnverified,
+                    "retired store proof is missing",
+                )
+            })
+    }
+
+    async fn run_native_archive(
+        &self,
+        profile: Value,
+        native_ref: &str,
+        agent: &eliot_core::Agent,
+        verify_retired_store: bool,
+    ) -> Result<Option<RetiredNativeStore>> {
         if HarnessCapabilities::of(profile["harness"].as_str().unwrap_or_default())
             .native_archive
             .is_none()
@@ -332,7 +439,14 @@ impl PluginHost {
         let (reply, response) = tokio::sync::oneshot::channel();
         tokio::spawn(async move {
             let completion = host
-                .read_archive(profile, environment, native_ref, &agent, stop_rx)
+                .read_archive(
+                    profile,
+                    environment,
+                    native_ref,
+                    &agent,
+                    verify_retired_store,
+                    stop_rx,
+                )
                 .await;
             host.finish_metadata_reader(&id, done_tx, completion.cleanup);
             let _ = reply.send(completion.result);
@@ -358,13 +472,13 @@ impl PluginHost {
             } else {
                 None
             };
-            let rules = if caps.owner_rules_delivery
-                != eliot_core::api::OwnerRulesDeliveryMethod::FirstInput
-            {
-                store.get_agent_owner_rules_delivery(&agent.id)?
-            } else {
-                None
-            };
+            let delivery = caps.owner_rules_delivery;
+            let rules = store
+                .get_agent_owner_rules_delivery(&agent.id)?
+                .filter(|receipt| {
+                    delivery != eliot_core::api::OwnerRulesDeliveryMethod::FirstInput
+                        && receipt.method == delivery
+                });
             (overlay, rules)
         };
         let owner_rules = rules_receipt
@@ -483,7 +597,7 @@ impl PluginHost {
                 if !manifest.verbs.iter().any(|value| value == verb) {
                     return Err(Error::new(ErrorCode::Unsupported, "adapter has no matching managed start verb"));
                 }
-                params.source_plan = Some(super::manifest_source_plan(&manifest, &harness)?);
+                params.source_plan = manifest.sources.get("controlled").map(|plan| json!(plan));
                 let wire = serde_json::to_value(params).map_err(|_| Error::new(ErrorCode::Unknown, "cannot encode start plan"))?;
                 let reply = reader.client.call(method, wire, until).await?;
                 if reply != json!({"validated":true}) {
@@ -565,6 +679,96 @@ impl PluginHost {
         workspace: Option<String>,
         deadline: Instant,
     ) -> Result<ModelCatalogue> {
+        self.read_models(profile, environment, workspace, deadline, false)
+            .await
+    }
+
+    pub(crate) async fn qualify_cyber_access_program(
+        &self,
+        profile: Value,
+        environment: Value,
+        deadline: Instant,
+    ) -> Result<()> {
+        self.read_models(profile, environment, None, deadline, true)
+            .await?;
+        Ok(())
+    }
+
+    pub(crate) async fn qualify_task_hook_config(
+        &self,
+        profile: Value,
+        environment: Value,
+        deadline: Instant,
+    ) -> Result<Option<[u8; 32]>> {
+        let slot = tokio::time::timeout_at(deadline, self.discovery_slot())
+            .await
+            .map_err(|_| crate::adhoc::discovery_timeout())??;
+        let (id, mut stop, done) = self.register_metadata_reader_slot(slot)?;
+        let host = self.clone();
+        let (reply, response) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            const METHOD: &str = "task.hooks.qualify";
+            let harness = profile["harness"].as_str().unwrap_or_default();
+            let opened = host
+                .open_reader_with_cleanup(
+                    &AgentKey {
+                        id: "task-hook-qualification".into(),
+                        generation: 0,
+                    },
+                    harness,
+                    &profile,
+                    &environment,
+                    None,
+                )
+                .await;
+            let completion = match opened.result {
+                Ok(mut reader) => {
+                    let read = async {
+                        let manifest = reader.initialize(harness, deadline).await?;
+                        require_proxy_capability(&profile, &manifest)?;
+                        let request =
+                            json!({"profile": profile, "target_environment": environment});
+                        let value = reader.client.call(METHOD, request, deadline).await?;
+                        reject_reserved_metadata(&value, &reader.metadata_secrets, METHOD)?;
+                        serde_json::from_value(value["configuration_digest"].clone()).map_err(
+                            |_| {
+                                Error::new(
+                                    ErrorCode::SourceIntegrity,
+                                    "Task hook proof is malformed",
+                                )
+                            },
+                        )
+                    };
+                    let result = tokio::select! {
+                        result = tokio::time::timeout_at(deadline, read) =>
+                            result.unwrap_or_else(|_| Err(crate::adhoc::discovery_timeout())),
+                        _ = stop.changed() =>
+                            Err(Error::new(ErrorCode::Cancelled, "Task hook qualification cancelled")),
+                    };
+                    host.close_metadata_reader(reader, &stop, result, METHOD)
+                        .await
+                }
+                Err(error) => failed_metadata_open(error, opened.cleanup_confirmed, METHOD),
+            };
+            host.finish_metadata_reader(&id, done, completion.cleanup);
+            let _ = reply.send(completion.result);
+        });
+        response.await.map_err(|_| {
+            Error::new(
+                ErrorCode::Unavailable,
+                "Task hook qualification reader stopped",
+            )
+        })?
+    }
+
+    async fn read_models(
+        &self,
+        profile: Value,
+        environment: Value,
+        workspace: Option<String>,
+        deadline: Instant,
+        qualify_cyber_access_program: bool,
+    ) -> Result<ModelCatalogue> {
         let Some(harness) = profile
             .get("harness")
             .and_then(Value::as_str)
@@ -581,6 +785,7 @@ impl PluginHost {
             profile,
             workspace,
             part: ModelListPart::Models,
+            qualify_cyber_access_program,
         };
         let slot = tokio::time::timeout_at(deadline, self.discovery_slot())
             .await
@@ -766,8 +971,9 @@ impl PluginHost {
         environment: Value,
         native_ref: String,
         agent: &eliot_core::Agent,
+        verify_retired_store: bool,
         mut stop: watch::Receiver<Option<Instant>>,
-    ) -> MetadataRead<()> {
+    ) -> MetadataRead<Option<RetiredNativeStore>> {
         if stop.borrow().is_some() {
             return MetadataRead {
                 result: Err(Error::new(
@@ -814,10 +1020,16 @@ impl PluginHost {
             require_proxy_capability(&profile, &manifest)?;
             // The OpenCode reader proves its served store derives this exact
             // retained scope before the delete; the workspace binds the
-            // server's directory context. Codex pins its store through the
+            // server's directory context and the prepared environment allows
+            // its native process to start. Codex pins its store through the
             // frozen binding inside the profile.
             let request = NativeArchiveParams {
-                target_environment: (!workspace_bound).then(|| history_environment(&profile)),
+                verify_retired_store,
+                target_environment: Some(if workspace_bound {
+                    environment
+                } else {
+                    history_environment(&profile)
+                }),
                 profile,
                 native_ref,
                 agent_id: workspace_bound.then(|| agent.id.clone()),
@@ -847,7 +1059,21 @@ impl PluginHost {
                     "native archive did not confirm the session",
                 ));
             }
-            Ok(())
+            if verify_retired_store {
+                let proof = value.get("retired_store").cloned().ok_or_else(|| {
+                    Error::new(
+                        ErrorCode::NativeScopeUnverified,
+                        "retired store proof is missing",
+                    )
+                })?;
+                return serde_json::from_value(proof).map(Some).map_err(|_| {
+                    Error::new(
+                        ErrorCode::SourceIntegrity,
+                        "retired store proof is malformed",
+                    )
+                });
+            }
+            Ok(None)
         };
         let result = tokio::select! {
             result = tokio::time::timeout_at(until, read) =>
@@ -856,7 +1082,7 @@ impl PluginHost {
         };
         let result = result.map_err(|error| {
             let refused = workspace_bound && error.code == ErrorCode::NativeArchiveRefused;
-            let error = if archive_dispatched && !refused {
+            let error = if archive_dispatched && !refused && !verify_retired_store {
                 Error::new(
                     ErrorCode::Unknown,
                     "native.archive may have taken effect; no replay",

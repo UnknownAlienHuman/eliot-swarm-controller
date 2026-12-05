@@ -130,7 +130,7 @@ impl Router {
                 pathspec.extend(paths.iter().take(MAX_DIFF_TEXT_FILES).map(String::as_str));
             }
             let (bytes, truncated) = GitProbe::new()?
-                .diff_output(&checkout, &base, &pathspec)
+                .diff_output(&checkout.root.path, checkout.binding(), &base, &pathspec)
                 .await?;
             diff.read_tracked(&bytes, truncated)?;
             if let Some(GitView::Data(git)) = git

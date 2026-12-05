@@ -20,11 +20,22 @@ pub struct TaskAttemptStartParams {
     pub task_data_scope: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub native_session: Option<TaskNativeSession>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub external_adoption: bool,
+    /// A continuation still needs native proof of the adopted Workspace.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub retained_adopted_workspace: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task_hook_surface: Option<crate::api::definitions::TaskHookSurface>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_hook_config: Option<[u8; 32]>,
 }
 
 impl TaskAttemptStartParams {
+    pub fn verifies_adopted_workspace(&self) -> bool {
+        self.external_adoption || self.retained_adopted_workspace
+    }
+
     pub fn validate(&self) -> crate::Result<()> {
         self.scope.validate()?;
         if self.deadlines.daemon_loss_ms == 0
@@ -42,6 +53,7 @@ impl TaskAttemptStartParams {
                 .native_session
                 .as_ref()
                 .is_some_and(|session| session.validate().is_err())
+            || (self.verifies_adopted_workspace() && self.native_session.is_none())
         {
             return Err(crate::Error::new(
                 crate::ErrorCode::Invalid,
@@ -68,7 +80,7 @@ impl From<&crate::api::LimitsDefinition> for RuntimeDeadlines {
 }
 
 /// Exact native session binding retained before Task's first business turn.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, schemars::JsonSchema, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TaskNativeSession {
     pub native_scope: String,
@@ -94,7 +106,6 @@ impl TaskNativeSession {
 /// One-shot first-business-turn request. Its scope is checked against the
 /// running TaskAttempt and persisted native session before native dispatch.
 #[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct TaskAttemptInitialSendParams {
     pub scope: CommandScope,
     pub text: String,
@@ -106,7 +117,6 @@ pub struct TaskAttemptInitialSendParams {
     pub corrections: Option<TaskInputCorrections>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub correction_texts: Vec<String>,
-    pub budget_ms: u64,
     #[serde(default)]
     pub config: TaskSendConfig,
 }
@@ -176,7 +186,7 @@ impl TaskAttemptInitialSendParams {
                 "a frozen Task send configuration",
             ));
         }
-        if self.text.trim().is_empty() || self.text.contains('\0') || self.budget_ms == 0 {
+        if self.text.trim().is_empty() || self.text.contains('\0') {
             return Err(crate::Error::new(
                 crate::ErrorCode::Invalid,
                 "Task initial business input is invalid",

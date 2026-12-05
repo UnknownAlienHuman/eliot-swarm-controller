@@ -136,17 +136,6 @@ pub struct AdhocLaunchDefaults {
     pub installed_profile_mcp: crate::McpPolicy,
 }
 
-/// Bounded metadata-only native integration inventory.
-pub type NativeAuthEnvironment = Vec<(std::ffi::OsString, std::ffi::OsString)>;
-
-#[derive(Clone, Copy, Debug)]
-pub struct NativeAuthInventory {
-    pub arguments: &'static [&'static str],
-    pub decode_ids: fn(&[u8]) -> Option<Vec<String>>,
-    /// Optional environment roots for an Owner login store owned by the harness.
-    pub environment: Option<fn(&std::path::Path) -> NativeAuthEnvironment>,
-}
-
 /// Reasoning effort accepted by an ad-hoc launch.
 #[derive(Clone, Copy, Debug)]
 pub enum AdhocEffort {
@@ -322,16 +311,6 @@ pub struct ModelReaderOptions {
     pub interruption_code: Option<&'static ErrorCode>,
 }
 
-/// Local metadata that changes when an adapter's effective login changes.
-#[derive(Clone, Copy, Debug)]
-pub enum ModelLoginSource {
-    Files {
-        root_env: &'static str,
-        default_root: &'static str,
-        files: &'static [&'static str],
-    },
-}
-
 /// Environment vocabulary contributed by an adapter. Stable selector names
 /// are retained in snapshots and in the opaque route identity.
 #[derive(Clone, Copy, Debug, Default)]
@@ -357,10 +336,10 @@ pub struct ProfileEnvironment {
 pub struct FrozenStoreEnvironment {
     pub display_name: &'static str,
     pub selectors: &'static [&'static str],
+    pub state_selector: &'static str,
     pub account_identity_keys: &'static [(&'static str, &'static str)],
     pub private_directory: &'static str,
     pub guard_file: &'static str,
-    pub direct_login_refusal: (&'static ErrorCode, &'static str),
     pub binding_refusal: &'static str,
 }
 
@@ -413,6 +392,7 @@ pub struct ProfileCapabilities {
     pub local_provider: Option<LocalProviderProfile>,
     pub launch_model_scope: LaunchModelScope,
     pub project_doc_max_bytes: bool,
+    pub cyber_access_program: bool,
     /// Native approval selector in profile summaries. The default field is `approval_policy`.
     pub approval_field: Option<&'static str>,
     pub native_subagents_policy: Option<super::native_profile::NativeSubagentsPolicy>,
@@ -547,6 +527,12 @@ pub struct HarnessCapabilities {
     pub task_route_capabilities: &'static [super::TaskRouteCapability],
     /// Runs a bounded, read-only native negotiation for Task route support.
     pub task_route_capability_probe: Option<TaskRouteCapabilityProbe>,
+    /// Task routes require Attempt-scoped shell identity: a profile with
+    /// `pass_agent_identity_to_shell = false` cannot serve Tasks.
+    pub task_route_requires_shell_identity: bool,
+    /// Task-qualified profile `permissions` values. `None` leaves any
+    /// declared value Task-eligible; otherwise only listed values qualify.
+    pub task_route_qualified_permissions: Option<&'static [&'static str]>,
     /// Recognize a stable vendor build suffix after the dash in a normalized version.
     pub release_build_suffix: Option<fn(&str) -> bool>,
     pub launch_capabilities: Option<super::HarnessLaunchCapabilities>,
@@ -555,7 +541,6 @@ pub struct HarnessCapabilities {
     /// Exact executable versions eligible for effective Task hook readback.
     pub task_hook_surfaces: &'static [(&'static str, super::TaskHookSurface)],
     pub native_auth: Option<NativeAuthCapability>,
-    pub auth_inventory: Option<NativeAuthInventory>,
     /// How to freeze a launch without a saved profile and seed its installed preset.
     pub adhoc_launch: Option<AdhocLaunchDefaults>,
     /// `None` when the adapter has no ad-hoc effort mapping.
@@ -581,7 +566,6 @@ pub struct HarnessCapabilities {
     pub catalogue_provider: CatalogueProvider,
     pub model_catalogue_presentation: Option<ModelCataloguePresentation>,
     pub model_reader: ModelReaderOptions,
-    pub model_login_source: Option<ModelLoginSource>,
     /// Refuses native-login operations when the frozen route is external or ambiguous.
     pub external_route: Option<QuotaRouteRefusal>,
     /// Clears only retired text-only quota holds without a reset.
@@ -687,6 +671,8 @@ pub struct HarnessCapabilities {
     pub frozen_store_environment: Option<FrozenStoreEnvironment>,
     /// Supports discovering existing native sessions through a dedicated reader.
     pub native_discovery: bool,
+    /// This adapter can verify external writer release and load into a Task Workspace.
+    pub task_external_adoption: bool,
     /// Native archive support and the binding required by its reader.
     pub native_archive: Option<NativeArchiveBinding>,
     /// Read quota evidence retained from an actual turn.
@@ -1269,6 +1255,14 @@ impl ConfigureSupport {
             effort_refusal: capabilities.configure_effort_refusal.map(str::to_owned),
         }
     }
+}
+
+/// A replacement Codex app-server could not prove the retained provider Account.
+pub const CODEX_ACCOUNT_FENCE_LOCATION: &str = "plugin.codex.restart.account_fence";
+
+pub fn is_codex_account_fence(error: &crate::Error) -> bool {
+    error.code == crate::ErrorCode::NativeNotDispatched
+        && error.failure_where.as_deref() == Some(CODEX_ACCOUNT_FENCE_LOCATION)
 }
 
 /// Whether a dispatched `configure` must switch the live native session

@@ -22,6 +22,7 @@ pub(super) enum TaskMsg {
     CloseDecision,
     TurnText(String, String),
     ControlTurn(TurnTarget, TaskTurnAction),
+    RetryTurnControl(String, String),
     ReadTurnReceipt,
     TurnReceipt(
         String,
@@ -41,7 +42,8 @@ pub(super) struct TurnTarget {
 
 struct TurnOperation {
     id: String,
-    steering: bool,
+    target: TurnTarget,
+    action: TaskTurnAction,
     busy: bool,
     awaiting_receipt: bool,
     receipt: Option<TaskTurnControlReceipt>,
@@ -51,6 +53,10 @@ struct TurnOperation {
 impl TurnOperation {
     fn blocks_control(&self) -> bool {
         self.busy || self.awaiting_receipt
+    }
+
+    fn can_retry(&self) -> bool {
+        !self.busy && self.awaiting_receipt && self.receipt.is_none()
     }
 }
 
@@ -225,6 +231,16 @@ impl DesktopApp {
                 }
             }
             TaskMsg::ControlTurn(target, action) => self.control_task_turn(target, action, context),
+            TaskMsg::RetryTurnControl(task, id) => {
+                if task == self.task.id
+                    && let Some(operation) = self.task.turn_operations.get(&task)
+                    && operation.id == id
+                    && operation.can_retry()
+                    && let Ok(data_dir) = self.data_dir.clone()
+                {
+                    self.send_task_turn_control(data_dir, &task, context);
+                }
+            }
             TaskMsg::ReadTurnReceipt => self.read_task_turn_receipt(context),
             TaskMsg::TurnReceipt(task, id, readback, result) => {
                 let Some(operation) = self
@@ -238,9 +254,9 @@ impl DesktopApp {
                 operation.busy = false;
                 match *result {
                     Ok(receipt) => {
-                        if !readback
-                            && task == self.task.id
-                            && operation.steering
+                        if task == self.task.id
+                            && let TaskTurnAction::Steer { text } = &operation.action
+                            && *text == self.task.turn_text
                             && matches!(
                                 receipt.state,
                                 TaskTurnControlState::Applied | TaskTurnControlState::Queued
@@ -256,22 +272,37 @@ impl DesktopApp {
                         operation.error = None;
                     }
                     Err(error) => {
-                        if !readback {
-                            operation.awaiting_receipt = !matches!(
-                                error.code,
-                                ErrorCode::Invalid
-                                    | ErrorCode::NotAllowed
-                                    | ErrorCode::Unsupported
-                                    | ErrorCode::SecretInPayload
-                                    | ErrorCode::FrameTooLarge
-                                    | ErrorCode::IdConflict
-                                    | ErrorCode::IdExpired
-                                    | ErrorCode::StaleRevision
-                                    | ErrorCode::StaleGeneration
-                                    | ErrorCode::StaleTurn
-                            );
+                        if !readback && operation.awaiting_receipt {
+                            // Store replay precedes the age check. An expired
+                            // same-ID retry cannot admit a new operation.
+                            operation.awaiting_receipt = error.code != ErrorCode::IdExpired;
+                        } else if !readback {
+                            operation.awaiting_receipt = error.failure_where.as_deref()
+                                != Some("client.rpc.before_send")
+                                && !matches!(
+                                    error.code,
+                                    ErrorCode::Invalid
+                                        | ErrorCode::NotAllowed
+                                        | ErrorCode::Unsupported
+                                        | ErrorCode::SecretInPayload
+                                        | ErrorCode::FrameTooLarge
+                                        | ErrorCode::IdConflict
+                                        | ErrorCode::IdExpired
+                                        | ErrorCode::StaleRevision
+                                        | ErrorCode::StaleGeneration
+                                        | ErrorCode::StaleTurn
+                                );
                         }
-                        operation.error = Some(error.user_message());
+                        operation.error = Some(
+                            if readback
+                                && operation.awaiting_receipt
+                                && error.code == ErrorCode::NotFound
+                            {
+                                "No receipt yet. You can retry the original operation.".into()
+                            } else {
+                                error.user_message()
+                            },
+                        );
                     }
                 }
                 if !readback && task == self.task.id && self.main == Main::Task {
@@ -314,18 +345,35 @@ impl DesktopApp {
         let Ok(data_dir) = self.data_dir.clone() else {
             return;
         };
-        let id = client::new_mutation_id();
+        let task_id = target.task.clone();
         self.task.turn_operations.insert(
-            target.task.clone(),
+            task_id.clone(),
             TurnOperation {
-                id: id.clone(),
-                steering: matches!(action, TaskTurnAction::Steer { .. }),
-                busy: true,
-                awaiting_receipt: true,
+                id: client::new_mutation_id(),
+                target,
+                action,
+                busy: false,
+                awaiting_receipt: false,
                 receipt: None,
                 error: None,
             },
         );
+        self.send_task_turn_control(data_dir, &task_id, context);
+    }
+
+    fn send_task_turn_control(
+        &mut self,
+        data_dir: std::path::PathBuf,
+        task_id: &str,
+        context: &ComponentContext<Self>,
+    ) {
+        let Some(operation) = self.task.turn_operations.get_mut(task_id) else {
+            return;
+        };
+        operation.busy = true;
+        let id = operation.id.clone();
+        let target = operation.target.clone();
+        let action = operation.action.clone();
         let _task = context.spawn_background(move |_| {
             let result = client::block_on(async {
                 match action {
@@ -662,7 +710,7 @@ impl DesktopApp {
                 None if operation.awaiting_receipt => "Outcome unknown",
                 None => "Refused",
             };
-            let label = if operation.steering {
+            let label = if matches!(operation.action, TaskTurnAction::Steer { .. }) {
                 "Steer"
             } else {
                 "Interrupt"
@@ -685,6 +733,16 @@ impl DesktopApp {
             }
             if let Some(error) = &operation.error {
                 rows.push(KeyedView::new("receipt-error", wrapped(error)));
+            }
+            if operation.can_retry() {
+                rows.push(KeyedView::new(
+                    "retry-turn-control",
+                    controls::outlined()
+                        .on_click(context.message(Message::Shell(ShellMsg::Task(
+                            TaskMsg::RetryTurnControl(state.id.clone(), operation.id.clone()),
+                        ))))
+                        .content(controls::label("Retry original operation")),
+                ));
             }
             if operation.awaiting_receipt || operation.receipt.is_some() {
                 rows.push(KeyedView::new(
@@ -737,7 +795,6 @@ fn task_sections(snapshot: &TaskGetResponse) -> Vec<KeyedView> {
     };
     if let Some(wait) = &detail.wait {
         let reason = match wait.reason.as_str() {
-            "task_gate_budget_extend" => "Budget extension Gate".to_owned(),
             "gate:merge" | "integration_owner_gate" => "Main publication Gate".to_owned(),
             reason => eliot_core::reason_words(reason),
         };
@@ -834,53 +891,6 @@ fn task_sections(snapshot: &TaskGetResponse) -> Vec<KeyedView> {
             page_ui::panel(tokens::spacing::SM, lines),
         ));
     }
-    let budget = &detail.budget;
-    let mut lines = vec![
-        KeyedView::new("head", page_ui::heading("Budget")),
-        kv(
-            "attempts",
-            "Attempts left",
-            &budget.attempts_left.to_string(),
-        ),
-        kv(
-            "wall",
-            "Wall time left",
-            &duration_label(budget.wall_left_ms),
-        ),
-        kv(
-            "reserved",
-            "Wall time reserved",
-            &duration_label(budget.wall_reserved_ms),
-        ),
-        kv(
-            "cost",
-            "USD left",
-            &budget
-                .usd_left
-                .map_or_else(|| "Unknown".to_owned(), |usd| format!("{usd:.2}")),
-        ),
-    ];
-    if budget.unknown_charge {
-        lines.push(KeyedView::new(
-            "charge",
-            page_ui::quiet("A charge is awaiting readback."),
-        ));
-    }
-    if let Some(gate) = &budget.gate_id {
-        lines.push(kv("gate", "Budget extension Gate", gate));
-        lines.push(kv(
-            "extension",
-            "Proposed extension",
-            &format!(
-                "{} attempts, {} h",
-                budget.extend_attempts, budget.extend_wall_hours
-            ),
-        ));
-    }
-    items.push(KeyedView::new(
-        "budget",
-        page_ui::panel(tokens::spacing::SM, lines),
-    ));
     items.push(task_usage_panel(&detail.usage));
     items.push(task_history_panel(&detail.history));
     if let Some(gate) = &detail.gate {
@@ -1067,10 +1077,39 @@ fn task_usage_panel(usage: &eliot_core::api::TaskUsageView) -> KeyedView {
             "Attempt",
             &format!("{} · generation {}", attempt.attempt_id, attempt.generation),
         ));
+        if let Some(wall_ms) = attempt.wall_ms {
+            lines.push(kv(
+                &format!("wall-{}", attempt.attempt_id),
+                "Active wall time",
+                &format!("{} min", wall_ms / 60_000),
+            ));
+        }
         if attempt.reservation_unresolved {
             lines.push(KeyedView::new(
                 format!("reservation-{}", attempt.attempt_id),
-                page_ui::quiet("A budget reservation is unresolved."),
+                page_ui::quiet("Usage settlement is unresolved."),
+            ));
+        }
+        if let Some(totals) = &attempt.totals {
+            let scope = if totals.recent_only {
+                "Recent turn costs"
+            } else {
+                "Retained turn costs"
+            };
+            let mut costs = Vec::new();
+            if let Some(usd) = totals.billed_usd {
+                costs.push(format!("Billed USD {usd:.8}"));
+            }
+            if let Some(usd) = totals.estimated_usd {
+                costs.push(format!("Estimated USD {usd:.8}"));
+            }
+            if !totals.usd_complete {
+                costs.push("Total USD unknown".into());
+            }
+            lines.push(kv(
+                &format!("costs-{}", attempt.attempt_id),
+                scope,
+                &costs.join(" · "),
             ));
         }
         if attempt.turns.is_empty() {
@@ -1349,14 +1388,6 @@ fn wrapped(text: &str) -> View {
         .text_wrapping(TextWrapping::Wrap)
         .is_text_selection_enabled(true)
         .into()
-}
-
-fn duration_label(ms: i64) -> String {
-    if ms >= 60_000 {
-        format!("{} h {} min", ms / 3_600_000, (ms / 60_000) % 60)
-    } else {
-        format!("{} s", ms / 1_000)
-    }
 }
 
 fn stop_label(status: TaskStopStatus) -> &'static str {

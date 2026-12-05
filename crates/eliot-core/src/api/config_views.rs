@@ -74,7 +74,6 @@ pub fn source_location(source: &str, offset: Option<usize>) -> String {
     format!("config.toml:{line}:{column}")
 }
 const MAX_PROJECT_CHECK_ROUNDS: i64 = 16;
-const DEFAULT_PROJECT_CHECK_ROUNDS: i64 = 3;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -218,7 +217,7 @@ pub fn normalize_project_policy(
     }
 
     let legacy_rounds_used = policy.budget.max_rounds.is_none() && legacy_max_rounds.is_some();
-    let mut max_rounds = policy.budget.max_rounds.or(legacy_max_rounds);
+    let max_rounds = policy.budget.max_rounds.or(legacy_max_rounds);
     if check.is_none() {
         let check_required_by = if legacy_rounds_used {
             Some("max_rounds")
@@ -242,9 +241,6 @@ pub fn normalize_project_policy(
                 ErrorCode::ProfileError,
             ));
         }
-    }
-    if check.is_some() && max_rounds.is_none() {
-        max_rounds = Some(DEFAULT_PROJECT_CHECK_ROUNDS);
     }
     if max_rounds.is_some_and(|rounds| !(1..=MAX_PROJECT_CHECK_ROUNDS).contains(&rounds)) {
         let field = if legacy_rounds_used {

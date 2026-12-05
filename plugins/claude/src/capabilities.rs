@@ -5,8 +5,7 @@ use eliot_core::ErrorCode;
 use eliot_core::McpPolicy;
 use eliot_core::api::harness::{
     AdhocEffort, AdhocLaunchDefaults, DocumentedModelCatalog, LegacyPreWriteRefusal,
-    ModelReaderOptions, NativeAccessBounds, NativeAuthCapability, NativeAuthCheck,
-    NativeAuthCommand, NativeAuthInvocation, NativeAuthState, NativeRoute, ProfileCapabilities,
+    ModelReaderOptions, NativeAccessBounds, NativeRoute, ProfileCapabilities,
     ProfileFieldDeclaration,
 };
 use eliot_core::api::native_profile::NativeSubagentsPolicy;
@@ -27,23 +26,11 @@ pub fn declaration() -> HarnessCapabilities {
             Box::pin(crate::native::probe_shell_credentials(deadline.into()))
         })),
         instruction_inventory: crate::instructions::INSTRUCTION_INVENTORY,
-        model_login_source: Some(eliot_core::api::harness::ModelLoginSource::Files {
-            root_env: "CLAUDE_CONFIG_DIR",
-            default_root: ".claude",
-            files: &[".credentials.json"],
-        }),
-        native_auth: Some(NativeAuthCapability {
-            login: Some(NativeAuthCommand {
-                resolve: || auth_command(&["auth", "login"]),
-            }),
-            signed_in_check: Some(NativeAuthCheck {
-                command: NativeAuthCommand {
-                    resolve: || auth_command(&["auth", "status", "--json"]),
-                },
-                classify: classify_auth_status,
-            }),
-        }),
         native_route: NativeRoute::FixedCredential("claude-cli-oauth"),
+        // Claude uses daemon-owned custody pending detached Runtime
+        // qualification. After restart, recovery may load the retained
+        // session in a new process once the old family has exited.
+        detached_runtime: false,
         profile: ProfileCapabilities {
             fields: &[
                 ProfileFieldDeclaration {
@@ -165,28 +152,6 @@ pub fn declaration() -> HarnessCapabilities {
         legacy_result_status: Some(legacy_result_outcome),
         input_token_accounting: InputTokenAccounting::ExcludesCacheWrites,
         ..HarnessCapabilities::default()
-    }
-}
-
-fn auth_command(args: &[&str]) -> Option<NativeAuthInvocation> {
-    let exe = crate::install::candidate_paths()
-        .ok()?
-        .into_iter()
-        .find(|path| path.is_absolute())?;
-    Some((exe, args.iter().copied().map(Into::into).collect()))
-}
-
-fn classify_auth_status(code: Option<i32>, stdout: &[u8], _: &[u8]) -> NativeAuthState {
-    #[derive(serde::Deserialize)]
-    struct Status {
-        #[serde(rename = "loggedIn")]
-        logged_in: bool,
-    }
-
-    match (code, serde_json::from_slice::<Status>(stdout).ok()) {
-        (Some(0), Some(Status { logged_in: true })) => NativeAuthState::SignedIn,
-        (Some(0 | 1), Some(Status { logged_in: false })) => NativeAuthState::SignedOut,
-        _ => NativeAuthState::Unknown,
     }
 }
 

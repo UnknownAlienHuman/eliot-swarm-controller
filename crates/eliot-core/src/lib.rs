@@ -40,6 +40,7 @@ pub use agent_start::{
     TaskCorrectionBinding, TaskInputCorrections, TaskNativeSession, TaskRevisionAck,
     TaskRevisionChangedParams, TaskSendConfig, task_revision_digest,
 };
+pub use api::native_profile::CyberAccessProgram;
 pub use background_wake::{
     BACKGROUND_SERVER_TOPIC, BACKGROUND_WAKE_AMBIGUOUS_TAIL, BACKGROUND_WAKE_NOTE_KIND,
     BACKGROUND_WAKE_PRINCIPAL, ConfiguredMcpServer, DEFAULT_BACKGROUND_WAKE_MAX_WAIT_SECS,
@@ -104,18 +105,159 @@ pub use observe::{
     harness_doc_section, merge_heavy_episodes, normalize_harness_version, resolve_heavy_category,
     same_harness_version, split_unix_cmdline, split_windows_command_line, unwrap_shell_command,
 };
+pub(crate) fn fence_width(text: &str) -> usize {
+    let longest = text.split(|ch| ch != '`').map(str::len).max().unwrap_or(0);
+    3.max(longest + 1)
+}
+
+pub(crate) fn fenced_untrusted_len(text: &str) -> usize {
+    text.len() + 2 * fence_width(text) + "text\n\n".len()
+}
 pub use presentation::{
     count_words, elapsed_milliseconds_words, fence_untrusted_prefix, fence_untrusted_text,
     origin_words, parse_elapsed_duration, parse_rfc3339_epoch_nanos, parse_rfc3339_timestamp_ms,
     reason_message, reason_words, swarm_note, swarm_note_with_trusted_review_labels,
 };
-pub use remote_call::{RemoteAccessGrant, RemoteCallContext, RemoteIdentity, RemoteManagerGrant};
+pub use remote_call::{
+    REMOTE_ACCESS_PRINCIPAL_PREFIX, RemoteAccessGrant, RemoteCallContext, RemoteIdentity,
+    RemoteManagerGrant,
+};
 pub use restart::{
     CONTINUE_FROM_STOP_ARG, RESTART_PRINCIPAL, UPDATE_STOP_PREPARATION_ARG, UPDATE_STOP_RESUME_ARG,
     format_restart_interrupted_turn_note_body,
 };
+pub(crate) fn validate_provider_scope(
+    scope: &str,
+    is_supported_harness: fn(&str) -> bool,
+) -> Result<()> {
+    if let Some(route) = scope.strip_prefix("route:") {
+        return crate::is_lowercase_hex(route, 64)
+            .then_some(())
+            .ok_or_else(invalid_provider_scope);
+    }
+    if let Some(account) = scope.strip_prefix("account-id:") {
+        return valid_name(account)
+            .then_some(())
+            .ok_or_else(invalid_provider_scope);
+    }
+    if let Some(profile) = scope.strip_prefix("model:") {
+        return if valid_name(profile) {
+            Ok(())
+        } else {
+            Err(invalid_provider_scope())
+        };
+    }
+    if let Some(account) = scope.strip_prefix("account:")
+        && let Some((name, harness)) = account.split_once('.')
+    {
+        // Profile/account names cannot contain '.', so this delimiter keeps
+        // the harness-qualified key disjoint from legacy `account:<name>` keys.
+        return if valid_name(name) && is_supported_harness(harness) {
+            Ok(())
+        } else {
+            Err(invalid_provider_scope())
+        };
+    }
+
+    CapacityScope {
+        scope: scope.to_owned(),
+        max_live: None,
+    }
+    .validate()
+}
+
+const MAX_NAME_BYTES: usize = 128;
+
+fn valid_name(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= MAX_NAME_BYTES
+        && value
+            .chars()
+            .all(|character| character.is_ascii_alphanumeric() || matches!(character, '-' | '_'))
+}
+
+fn invalid_provider_scope() -> Error {
+    Error::new(ErrorCode::Invalid, "frozen provider scope is invalid")
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CapacityScope {
+    /// Stable local key, such as `profile:codex-luna` or `proxy:opencodex`.
+    pub scope: String,
+    /// `None` is unlimited; zero disables admission to the scope.
+    #[serde(default)]
+    pub max_live: Option<u64>,
+}
+
+impl CapacityScope {
+    pub fn validate(&self) -> Result<()> {
+        let Some((kind, name)) = self.scope.split_once(':') else {
+            return Err(invalid_capacity_scope());
+        };
+        match kind {
+            "profile" | "account" | "proxy" => {
+                if !valid_name(name) {
+                    return Err(invalid_capacity_scope());
+                }
+            }
+            "global" => {
+                if name != "swarm" {
+                    return Err(invalid_capacity_scope());
+                }
+            }
+            "project" | "manager_assignment" => {
+                if !valid_project_scope_name(name) {
+                    return Err(invalid_capacity_scope());
+                }
+            }
+            _ => return Err(invalid_capacity_scope()),
+        }
+        Ok(())
+    }
+
+    /// Stable scope key for this daemon's controlled load.
+    pub fn global_scope() -> String {
+        "global:swarm".to_owned()
+    }
+
+    /// Stable scope key for one registered project.
+    pub fn is_daemon_owned(scope: &str) -> bool {
+        scope == "global:swarm"
+            || scope.starts_with("project:")
+            || scope.starts_with("manager_assignment:")
+    }
+
+    pub fn project_scope(project: &str) -> String {
+        format!("project:{project}")
+    }
+
+    /// Stable scope key for one project manager assignment.
+    pub fn manager_assignment_scope(project: &str) -> String {
+        format!("manager_assignment:{project}")
+    }
+}
+
+/// Project and manager-assignment scope names ride the registered project id
+/// when one is discovered, else the launch scope label, which defaults to the
+/// canonical workspace path. Names only need to be non-empty, bounded and
+/// free of control characters; the kind/name split is always the first colon.
+/// Project and manager-assignment scope names ride the registered project id
+/// when one is discovered, else the launch scope label, which defaults to the
+/// canonical workspace path. Names only need to be non-empty, bounded and
+/// free of control characters; the kind/name split is always the first colon.
+fn valid_project_scope_name(value: &str) -> bool {
+    if value.is_empty() || value.len() > 1024 {
+        return false;
+    }
+    !value.contains(char::is_control)
+}
+
+fn invalid_capacity_scope() -> Error {
+    Error::new(ErrorCode::Invalid, "invalid capacity scope")
+}
 pub use routing::{
-    AcceptedRouteBinding, CapacityScope, MAX_AUTOMATIC_PROVIDER_PROBES,
+    AcceptedRouteBinding, CYBER_POLICY_REFUSAL, MAX_AUTOMATIC_PROVIDER_PROBES,
     MAX_PROVIDER_RESET_HORIZON_MS, PROVIDER_LAUNCH_OVERRIDE_FIELDS, PROVIDER_MODEL_UNNAMED,
     PROVIDER_PROBE_LAUNCH_ARG, PROVIDER_PROBE_PROMPT, ProviderHold, ProviderHoldSource,
     ProviderHoldState, ProviderModelMismatch, ProviderRestriction, ProviderRestrictionKind,
@@ -128,14 +270,14 @@ pub use routing::{
 pub use secrets::SecretPolicy;
 pub use source_handoff::{SourceHandoff, SourceHandoffAck, SourceHandoffGap};
 pub use task_execution::{
-    AnalysisSubject, AttemptRole, AttemptStatus, BudgetCharge, ClaimBlocker, ClaimBlockerReason,
-    ClaimFacts, CommandScope, ExecutionScope, ExecutorGateRevocation, IntegrationTaskOutcome,
+    AnalysisSubject, AttemptRole, AttemptStatus, ClaimBlocker, ClaimBlockerReason, ClaimFacts,
+    CommandScope, ExecutionScope, ExecutorGateRevocation, IntegrationTaskOutcome,
     NativeWorkEvidence, RecoveryEvidence, RouteIndependence, TaskAttempt, TaskCheckContinuation,
     TaskCheckTransition, TaskDetectorAction, TaskDetectorCounters, TaskEditRuntime,
     TaskExecutionEvent, TaskExecutionFact, TaskExecutionIntent, TaskExecutionState,
     TaskExecutionTransition, TaskFactKind, TaskFactReceipt, TaskFactRequest, TaskResultTransition,
-    TaskSourceBatch, TaskTurnSnapshot, reduce_task_execution, task_execution_transition_table,
-    task_source_pending_name,
+    TaskRouteWait, TaskSourceBatch, TaskTurnSnapshot, reduce_task_execution,
+    task_execution_transition_table, task_source_pending_name,
 };
 pub use verbatim::{display_path, verbatim_path, workspace_path_key};
 
@@ -286,7 +428,10 @@ pub struct WorkspaceBranchDrift {
     pub prior_generation_branch: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub native_from_branch: Option<String>,
-    /// Exact Codex completion event that proves this branch switch.
+    /// A committed Git HEAD ref transaction observed in the originating generation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_checkout: Option<WorkspaceGitCheckout>,
+    /// Exact native completion event that proves an older branch switch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub native_event_seq: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -297,6 +442,13 @@ pub struct WorkspaceBranchDrift {
     pub native_at_ms: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub native_started_at_ms: Option<i64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceGitCheckout {
+    pub start_command_id: String,
+    pub head: String,
+    pub at_ms: i64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1828,6 +1980,10 @@ pub enum FailureOrigin {
     Harness,
     HarnessContractMismatch,
     Provider,
+    /// The provider refused the request under a usage policy named by a
+    /// structured code. This classifies the request, not the route: it is
+    /// never an outage, a Hold or a breaker failure.
+    ProviderPolicy,
     Environment,
     Unknown,
 }
@@ -1839,6 +1995,7 @@ impl FailureOrigin {
             Self::Harness => "harness",
             Self::HarnessContractMismatch => "harness_contract_mismatch",
             Self::Provider => "provider",
+            Self::ProviderPolicy => "provider_policy",
             Self::Environment => "environment",
             Self::Unknown => "unknown",
         }
@@ -1850,6 +2007,7 @@ impl FailureOrigin {
             "harness" => Some(Self::Harness),
             "harness_contract_mismatch" => Some(Self::HarnessContractMismatch),
             "provider" => Some(Self::Provider),
+            "provider_policy" => Some(Self::ProviderPolicy),
             "environment" => Some(Self::Environment),
             "unknown" => Some(Self::Unknown),
             _ => None,
@@ -2283,6 +2441,7 @@ error_codes! {
     ProcessHandleUnavailable => "process_handle_unavailable",
     ProcessIdentity => "process_identity",
     ProcessIdentityUnsupported => "process_identity_unsupported",
+    ProcessNestedJob => "process_nested_job",
     ProcessObservation => "process_observation",
     ProcessPipes => "process_pipes",
     ProcessRegistration => "process_registration",
@@ -2577,6 +2736,14 @@ fn bound_invalid_param_schema(schema: serde_json::Value) -> serde_json::Value {
 pub const STORE_WRITER_RECOVERING: &str = "store.writer_recovering";
 
 impl Error {
+    pub fn windows_nested_job() -> Self {
+        Self::new(
+            ErrorCode::ProcessNestedJob,
+            "Windows Job containment prevents Swarm from establishing independent process custody. Start the daemon from a terminal outside the enclosing Job, then retry.",
+        )
+        .with_where("platform.windows.job")
+    }
+
     /// A bounded, schema-owned field path and expectation; never a rejected value.
     pub fn invalid_field(field: impl Into<String>, expected: impl Into<String>) -> Self {
         Self::new(ErrorCode::Invalid, "invalid parameters").with_field(field, expected)
@@ -2744,6 +2911,7 @@ impl Error {
             crate::ProviderRestrictionKind::ModelRemoved => ErrorCode::ModelUnavailable,
             crate::ProviderRestrictionKind::ModelMismatch => ErrorCode::ModelMismatch,
             crate::ProviderRestrictionKind::Breaker => ErrorCode::ProviderHeld,
+            crate::ProviderRestrictionKind::Outage => ErrorCode::ProviderHeld,
         };
         Self::new(
             code,
@@ -2757,6 +2925,7 @@ impl Error {
                         "no longer serves the model for",
                     crate::ProviderRestrictionKind::ModelMismatch => "changed the model for",
                     crate::ProviderRestrictionKind::Breaker => "held the route for",
+                    crate::ProviderRestrictionKind::Outage => "could not serve the request for",
                 }
             ),
         )

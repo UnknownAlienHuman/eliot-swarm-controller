@@ -316,12 +316,34 @@ fn checkout_directory(base: &str, directory: &str) -> Option<String> {
         .ok()
 }
 
-fn valid_native_branch_switch_evidence(
+fn valid_branch_switch_evidence(
     tx: &Transaction<'_>,
     agent: i64,
     drift: &core::WorkspaceBranchDrift,
     workspace: &str,
 ) -> Result<bool> {
+    if let Some(proof) = &drift.git_checkout {
+        validate_git_oid(&proof.head)?;
+        let Some(generation) = drift.native_generation else {
+            return Ok(false);
+        };
+        // The workspace manager matches the live checkout and its reflog to
+        // the receipt. Confirm the process that could have emitted the receipt.
+        return tx
+            .query_row(
+                "SELECT EXISTS (SELECT 1 FROM commands
+              WHERE id=?1 AND target=?2 AND generation=?3 AND state='applied'
+                AND verb IN ('launch','resume') AND created_at<=?4)",
+                params![
+                    proof.start_command_id,
+                    agent,
+                    generation,
+                    proof.at_ms.saturating_add(999)
+                ],
+                |row| row.get(0),
+            )
+            .map_err(sql_error!());
+    }
     let (
         Some(terminal_seq),
         Some(start_seq),
@@ -1573,6 +1595,23 @@ pub(super) fn resolve_legacy_removal_tx(
     Ok(marker)
 }
 
+/// Record an owner-verified work commit proof on the Agent workspace
+/// outcome. The caller owns the decision receipt and staleness checks.
+pub(crate) fn record_work_commit_outcome_tx(
+    tx: &Transaction<'_>,
+    agent: i64,
+    generation: i64,
+    proof_json: &str,
+) -> Result<()> {
+    tx.execute(
+        "UPDATE workspaces SET outcome = json_set(outcome, '$.work_in_git', json(?3))
+         WHERE agent = ?1 AND target_generation = ?2",
+        params![agent, generation, proof_json],
+    )
+    .map_err(sql_error!())?;
+    Ok(())
+}
+
 pub(crate) fn reconcile_no_write_removal_tx(
     tx: &Transaction<'_>,
     proof: &WorkspacePreparation,
@@ -2332,6 +2371,9 @@ pub struct StandWorkspaceRecord {
     pub task_custody: Option<TaskWorkspaceCustody>,
     pub task_attempt_status: Option<eliot_core::AttemptStatus>,
     pub task_cleanup_pending: bool,
+    /// Recorded runtime process of the dispatching start intent, if any.
+    /// Stand cleanup uses it to prove no live writer survives the dead daemon.
+    pub task_process_identity: Option<core::ProcessIdentity>,
 }
 
 fn ensure_stand_workspace_capacity(current: usize) -> Result<()> {
@@ -2401,6 +2443,7 @@ impl Store {
                     task_custody: None,
                     task_attempt_status: None,
                     task_cleanup_pending: false,
+                    task_process_identity: None,
                 });
             }
         }
@@ -2547,6 +2590,7 @@ impl Store {
                         task_custody: Some(custody),
                         task_attempt_status: Some(attempt_status),
                         task_cleanup_pending,
+                        task_process_identity: row.process_identity.clone(),
                     });
                 }
             }
@@ -3328,7 +3372,7 @@ impl Store {
                                     && drift.native_generation.is_some_and(|generation| {
                                         generation <= command.command.generation.unwrap_or(-1)
                                     })
-                                    && valid_native_branch_switch_evidence(
+                                    && valid_branch_switch_evidence(
                                         &tx,
                                         agent_num,
                                         drift.as_ref(),

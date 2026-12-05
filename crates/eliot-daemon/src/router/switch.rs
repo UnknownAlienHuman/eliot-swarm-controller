@@ -484,11 +484,15 @@ impl Router {
                         reason,
                         kind,
                         held_since: None,
-                        withheld_event_seq: None,
+                        refusal_event_seq: None,
                     };
-                    if let Ok(events) =
-                        store.record_handoff_waiting(&candidate, &message, blocked, now_ms())
-                    {
+                    if let Ok(events) = store.record_handoff_waiting(
+                        &candidate,
+                        &message,
+                        blocked,
+                        routing::handoff_fallback_empty(&error),
+                        now_ms(),
+                    ) {
                         self.publish_locked(&events);
                     }
                 }

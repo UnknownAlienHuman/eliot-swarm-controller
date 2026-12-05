@@ -7,7 +7,7 @@ use eliot_core::api::{
     TaskVerdictSubject,
 };
 use eliot_core::{
-    AnalysisSubject, AttemptRole, AttemptStatus, BudgetCharge, CommandScope, NativeWorkEvidence,
+    AnalysisSubject, AttemptRole, AttemptStatus, CommandScope, NativeWorkEvidence,
     RouteIndependence, TaskAttempt, TaskExecutionEvent,
     api::{RouteQualificationBinding, TaskStatus, WorkflowDefinition},
 };
@@ -75,7 +75,67 @@ pub struct TaskAnalysisRoute {
     pub independence: RouteIndependence,
 }
 
+pub fn verdict_assignment_unavailable() -> Error {
+    Error::new(
+        ErrorCode::BadState,
+        "This Attempt has no live verdict assignment. The Owner can inspect the Task for its outcome and next action. If a verdict is still needed, submit it from the new reviewer or analyst assignment.",
+    )
+    .with_where("task.verdict.assignment")
+}
+
+fn verdict_scope_on(conn: &Connection, credential_digest: &str) -> Result<CommandScope> {
+    let scope = match Store::task_credential_scope_on(conn, credential_digest) {
+        Ok(scope) => scope,
+        Err(error)
+            if matches!(
+                error.code,
+                ErrorCode::AuthenticationFailed
+                    | ErrorCode::StaleGeneration
+                    | ErrorCode::StaleRevision
+            ) =>
+        {
+            // A retained digest can explain the denial. It grants no authority
+            // to read the Task or accept another verdict.
+            let known_verdict_author: bool = db!(conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM task_runtime_intents i
+                 JOIN task_attempts a ON a.task_id=i.task_id AND a.gen=i.gen AND a.attempt_id=i.attempt_id
+                 WHERE i.credential_digest=?1 AND i.kind IN ('start','revision_changed')
+                   AND a.role IN ('reviewer','analyst'))",
+                [credential_digest],
+                |row| row.get(0),
+            ));
+            return Err(if known_verdict_author {
+                verdict_assignment_unavailable()
+            } else {
+                error
+            });
+        }
+        Err(error) => return Err(error),
+    };
+    let (role, status): (AttemptRole, AttemptStatus) = db!(conn.query_row(
+        "SELECT role,status FROM task_attempts WHERE attempt_id=?1",
+        [&scope.attempt_id],
+        |row| Ok((read_task_enum(row, 0)?, read_task_enum(row, 1)?)),
+    ));
+    if !matches!(role, AttemptRole::Reviewer | AttemptRole::Analyst) {
+        return Err(Error::new(
+            ErrorCode::NotAllowed,
+            "Verdict requires the assigned reviewer or analyst",
+        ));
+    }
+    if status != AttemptStatus::Running {
+        return Err(verdict_assignment_unavailable());
+    }
+    Ok(scope)
+}
+
 impl Store {
+    pub fn task_verdict_scope(&self, credential_digest: &str) -> Result<CommandScope> {
+        validate_task_credential_digest(credential_digest)?;
+        self.ensure_committed_reads()?;
+        verdict_scope_on(&self.connection, credential_digest)
+    }
+
     pub fn task_verdict_replay_scope(
         &self,
         credential_digest: &str,
@@ -116,14 +176,14 @@ impl Store {
                 };
                 return Ok(Change {value,events:Vec::new()});
             }
-            if Self::task_credential_scope_on(tx,credential_digest)? != *scope {
-                return Err(Error::new(ErrorCode::NotAllowed,"Verdict Attempt authority changed"));
+            if verdict_scope_on(tx,credential_digest)? != *scope {
+                return Err(verdict_assignment_unavailable());
             }
             let state = load_task_execution_state_on(tx,&scope.task)?;
             let attempt = state.current_attempt.as_ref().filter(|attempt| {
                 matches!(attempt.role,AttemptRole::Reviewer | AttemptRole::Analyst)
                     && attempt.status == AttemptStatus::Running && scope.validate_for(attempt).is_ok()
-            }).ok_or_else(|| Error::new(ErrorCode::NotAllowed,"Verdict requires the assigned role"))?;
+            }).ok_or_else(verdict_assignment_unavailable)?;
             if (attempt.role == AttemptRole::Analyst) != (request.kind == TaskVerdictKind::Analysis) {
                 return Err(Error::new(ErrorCode::Invalid,"Verdict kind does not match the assigned role"));
             }
@@ -243,7 +303,7 @@ impl Store {
             }
             let summary = task_summary(tx,&scope.task)?;
             let value = TaskMutationResponse {id:request.id.clone(),task_id:summary.task_id,rev:summary.rev,
-                status:summary.status,budget_root_id:summary.budget_root_id,held_reason:summary.held_reason,plan_ready:summary.plan_ready,edit_disposition:None};
+                status:summary.status,held_reason:summary.held_reason,plan_ready:summary.plan_ready,edit_disposition:None};
             let receipt = VerdictReceipt::Recorded { response: value.clone(), verdict: Box::new(verdict) };
             insert_task_admission_tx(tx,&request.id,&principal,"task.verdict",&digest,&scope.task,&receipt,now)?;
             Ok(Change {value,events})
@@ -321,23 +381,6 @@ impl Store {
             let review = require_review_input(tx, &state)?;
             if review.subject != *subject || review.author.attempt_id == scope.attempt_id {
                 return Err(Error::new(ErrorCode::StaleSubject, "Reviewer admission differs from the frozen result"));
-            }
-            let (wall, reserved, usd_left, unresolved) = super::super::tasks::budget_balance(tx, &scope.task)?;
-            if state.attempts_left <= 0 || wall <= 0 || unresolved || usd_left.is_some_and(|left| left <= 0.0) {
-                return super::hold_task_budget_tx(tx, &scope.task, &scope.op_id, now);
-            }
-            if wall <= reserved {
-                let missing_elapsed: bool = db!(tx.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM task_attempts a
-                     JOIN task_attempt_custody c USING(task_id,gen,attempt_id)
-                     JOIN task_runtime_intents i USING(task_id,gen,attempt_id)
-                     WHERE a.task_id=?1 AND a.role='executor' AND a.status='parked'
-                       AND c.stop_proof_json IS NOT NULL AND i.budget_wall_ms>0)",
-                    [&scope.task], |row| row.get(0),
-                ));
-                let reason = if missing_elapsed { "review_budget_receipt_missing" } else { "review_budget_reserved" };
-                super::super::tasks::sync_task_wait_tx(tx, &scope.task, Some(reason), now)?;
-                return Ok(Vec::new());
             }
             if matches!(subject, TaskVerdictSubject::CodeCandidate { .. }) {
                 let clean = match &review.clean_scan_key {
@@ -454,17 +497,6 @@ impl Store {
                 .frozen_range
                 .as_ref()
                 .is_some_and(|(tree, tip)| &scan.tree != tree || &scan.tip != tip)
-        {
-            return Ok(Change {
-                value: false,
-                events: Vec::new(),
-            });
-        }
-        let (wall, reserved, usd_left, unresolved) = budget_balance(tx, &subject.task_id)?;
-        if state.attempts_left <= 0
-            || wall <= reserved
-            || unresolved
-            || usd_left.is_some_and(|left| left <= 0.0)
         {
             return Ok(Change {
                 value: false,
@@ -604,13 +636,18 @@ pub(super) fn record_analyst_exit_tx(
     let Some(author) = author else {
         return Ok(None);
     };
+    if super::super::provider_holds::task_route_hold_on(tx, &analyst.route_binding, None)?.is_some()
+    {
+        super::super::tasks::restore_analysis_author_tx(tx, &state.task_id, &analyst.id, &author)?;
+        return Ok(None);
+    }
     let restarts = super::super::tasks::record_task_analyst_failure_tx(
         tx,
         &state.task_id,
         &analyst.id,
         &author,
     )?;
-    if restarts == 3 && state.attempts_left > 0 {
+    if restarts == 3 {
         super::infra::schedule_local_retry_tx(
             tx,
             &state.task_id,
@@ -756,9 +793,11 @@ fn admit_independent_attempt_tx(
         .map_err(sql_error!())?;
     let routes = definitions::routes(tx)?;
     let workflow = task_verdict_workflow(tx, &scope.task)?;
-    let (_, _, usd, _) = budget_balance(tx, &scope.task)?;
     let author_family = analysis_author_family_on(tx, author)?;
     let mut selected = None;
+    let mut candidate_count = 0usize;
+    let mut held_count = 0usize;
+    let mut held_scope = None;
     for choice in choices {
         if workflow.review.independence == "require"
             && choice.independence == RouteIndependence::SameModel
@@ -780,22 +819,36 @@ fn admit_independent_attempt_tx(
                 &route.model,
                 &route.family,
             )
-            || super::role_route_admission_blocker_on(
-                tx,
-                &project_id,
-                &choice.binding,
-                &choice.qualification,
-                usd.is_some(),
-                Some(scope),
-            )?
-            .is_some()
         {
+            continue;
+        }
+        candidate_count = candidate_count.saturating_add(1);
+        let blocker = super::role_route_admission_blocker_on(
+            tx,
+            &project_id,
+            &choice.binding,
+            &choice.qualification,
+            Some(scope),
+        )?;
+        if let Some(blocker) = blocker {
+            if blocker.reason == eliot_core::ClaimBlockerReason::Hold {
+                held_count = held_count.saturating_add(1);
+                if held_scope.is_none() {
+                    held_scope = blocker.blocking_ids.first().cloned();
+                }
+            }
             continue;
         }
         selected = Some(choice);
         break;
     }
     let Some(choice) = selected else {
+        if candidate_count > 0
+            && candidate_count == held_count
+            && let Some(scope) = held_scope
+        {
+            super::super::provider_holds::activate_task_route_hold_wait_tx(tx, &scope, now)?;
+        }
         return Ok(None);
     };
     let ttl = if role == AttemptRole::Reviewer {
@@ -825,7 +878,6 @@ fn admit_independent_attempt_tx(
         )),
         r#gen: scope.r#gen,
         authorized_rev: scope.rev,
-        budget_charge: BudgetCharge::Reserved,
         route_binding: choice.binding.clone(),
         deadline_ms,
         status: AttemptStatus::Starting,
@@ -847,11 +899,7 @@ fn analysis_author_family_on(
     conn: &Connection,
     binding: &AcceptedRouteBinding,
 ) -> Result<Option<String>> {
-    conn.query_row(
-        "SELECT json_extract(r.value, '$.family') FROM accepted_definitions d,json_each(d.definition,'$.route') r
-         WHERE d.kind='routes' AND d.revision=?1 AND json_extract(r.value,'$.id')=?2",
-        params![binding.routes_rev,binding.route_id], |row| row.get::<_,Option<String>>(0),
-    ).optional().map_err(sql_error!()).map(Option::flatten)
+    Ok(definitions::route_at_binding(conn, binding)?.map(|route| route.family))
 }
 
 fn review_slot_available(conn: &Connection, state: &core::TaskExecutionState) -> Result<bool> {
@@ -1056,15 +1104,18 @@ pub(crate) fn apply_review_gate_tx(
     now: i64,
 ) -> Result<Vec<Event>> {
     let task = &request.task_id;
-    let state = load_task_execution_state_on(tx, task)?;
+    let mut state = load_task_execution_state_on(tx, task)?;
     let stale = || {
         Error::new(
             ErrorCode::StaleSubject,
             "Review Gate no longer refers to the current result",
         )
     };
+    let legacy_report = state.held_reason.as_deref() == Some("gate")
+        && verdict_id.is_none()
+        && matches!(subject, TaskVerdictSubject::Report { .. });
     if state.status != TaskStatus::Held
-        || state.held_reason.as_deref() != Some("gate:accept_review")
+        || (!legacy_report && state.held_reason.as_deref() != Some("gate:accept_review"))
         || subject.coordinates() != (task.as_str(), state.rev, state.r#gen)
     {
         return Err(stale());
@@ -1078,6 +1129,10 @@ pub(crate) fn apply_review_gate_tx(
     let review = review_result_on(tx, &state)?;
     if review.subject != *subject {
         return Err(stale());
+    }
+    if legacy_report {
+        // Apply the canonical reducer transition to the verified legacy Gate.
+        state.held_reason = Some("gate:accept_review".to_owned());
     }
     if request.reject.is_none() {
         require_review_acceptance_on(tx, &review)?;
@@ -1360,16 +1415,15 @@ pub(crate) fn accepted_code_review_on(
 }
 
 fn task_verdict_workflow(conn: &Connection, task: &str) -> Result<WorkflowDefinition> {
-    let raw: String = db!(conn.query_row(
-        "SELECT w.definition FROM tasks t JOIN accepted_definitions w ON w.kind='workflow'
-           AND w.revision=COALESCE(t.workflow_rev,t.creation_workflow_rev) WHERE t.id=?1",
+    let rev: i64 = db!(conn.query_row(
+        "SELECT COALESCE(workflow_rev,creation_workflow_rev) FROM tasks WHERE id=?1",
         [task],
         |row| row.get(0),
     ));
-    serde_json::from_str(&raw).map_err(|_| {
+    definitions::workflow_at_revision(conn, rev)?.ok_or_else(|| {
         Error::new(
             ErrorCode::SourceIntegrity,
-            "Stored Task workflow is invalid",
+            "Stored Task workflow is missing",
         )
     })
 }
@@ -1801,7 +1855,7 @@ pub(super) fn split_plan_drained_on(
             SELECT 1 FROM task_attempts a JOIN task_attempt_custody c
               ON c.task_id=a.task_id AND c.gen=a.gen AND c.attempt_id=a.attempt_id
             WHERE a.task_id=?1 AND a.attempt_id=?2 AND a.role IN ('executor','reviewer')
-              AND a.status IN ('parked','stopped') AND a.budget_charge<>'reserved'
+              AND a.status IN ('parked','stopped')
               AND c.stop_proof_json IS NOT NULL
               AND c.workspace_state IN ('not_reserved','ready','removed')
               AND (a.native_work='confirmed_absent' OR (a.native_work='observed' AND EXISTS(
@@ -1812,14 +1866,14 @@ pub(super) fn split_plan_drained_on(
         ) AND NOT EXISTS(
             SELECT 1 FROM task_attempts a WHERE a.task_id=?1 AND (
                 a.status IN ('starting','running','stopping')
-                OR (a.status='lost' AND a.native_work<>'confirmed_absent')
-                OR a.budget_charge='reserved')
+                OR (a.status='lost' AND a.native_work<>'confirmed_absent'))
         ) AND NOT EXISTS(
             SELECT 1 FROM task_runtime_intents i WHERE i.task_id=?1 AND (
-                i.state IN ('sending','unknown') OR i.budget_wall_ms IS NOT NULL
-                OR i.budget_unknown_usd<>0 OR (i.state='planned' AND i.kind IN ('start','resume','stop')))
+                i.state IN ('sending','unknown')
+                OR (i.state='planned' AND i.kind IN ('start','resume','stop')))
         )",
-        params![request.task_id, split.source_attempt_id], |row| row.get(0),
+        params![request.task_id, split.source_attempt_id],
+        |row| row.get(0),
     )))
 }
 
@@ -2080,7 +2134,6 @@ pub(super) fn resolve_review_stop_tx(
                 && !has_children
                 && runtime.attempt.role == AttemptRole::Executor
                 && runtime.attempt.status == AttemptStatus::Parked
-                && runtime.attempt.budget_charge == BudgetCharge::Spent
                 && runtime
                     .workspace
                     .as_ref()
@@ -2130,17 +2183,6 @@ pub(super) fn resolve_review_stop_tx(
             ..review.author
         };
         events.extend(enter_task_analysis_tx(tx, &author, &event, now)?);
-    }
-    if state.attempts_left == 0
-        && (transition.state.status == TaskStatus::Ready
-            || transition.state.held_reason.as_deref() == Some("analysis"))
-    {
-        events.extend(super::hold_task_budget_tx(
-            tx,
-            &scope.task,
-            &scope.op_id,
-            now,
-        )?);
     }
     events.push(event);
     events.sort_unstable_by_key(|event| event.seq);
@@ -2281,32 +2323,25 @@ pub(crate) fn enter_task_analysis_tx(
             encode_json(&evidence)?,scope.attempt_id],
     ));
     let mut events = Vec::new();
-    let held_reason = if state.status == TaskStatus::Held
-        && matches!(state.held_reason.as_deref(), Some("analysis" | "budget"))
-    {
-        state.held_reason.clone()
-    } else {
-        let transition = reduce_task_execution(
-            &state,
-            &TaskExecutionEvent::EnterAnalysis {
-                scope: scope.clone(),
-                stop_op_id: format!("detector-park-{}", stop.seq),
-            },
-        )?;
-        events.extend(persist_task_execution_transition_tx(
-            tx,
-            &transition,
-            None,
-            now,
-        )?);
-        transition.state.held_reason
-    };
-    if held_reason.as_deref() == Some("budget") {
-        let mut underlying = state;
-        underlying.status = TaskStatus::Held;
-        underlying.held_reason = Some("analysis".to_owned());
-        events.push(open_budget_gate_tx(tx, &underlying, now)?);
-    }
+    let held_reason =
+        if state.status == TaskStatus::Held && state.held_reason.as_deref() == Some("analysis") {
+            state.held_reason.clone()
+        } else {
+            let transition = reduce_task_execution(
+                &state,
+                &TaskExecutionEvent::EnterAnalysis {
+                    scope: scope.clone(),
+                    stop_op_id: format!("detector-park-{}", stop.seq),
+                },
+            )?;
+            events.extend(persist_task_execution_transition_tx(
+                tx,
+                &transition,
+                None,
+                now,
+            )?);
+            transition.state.held_reason
+        };
     events.push(insert_daemon_event(
         tx,
         now,

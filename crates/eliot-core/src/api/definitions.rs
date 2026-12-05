@@ -18,6 +18,14 @@ fn valid_id(value: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
 }
 
+/// Return the exact route ID selected by a project cloud-route allowlist entry.
+///
+/// The suffix uses the same bounded identifier syntax as RouteDefinition::id.
+pub fn cloud_route_selector(value: &str) -> Option<&str> {
+    let route_id = value.strip_prefix("cloud:")?;
+    valid_id(route_id).then_some(route_id)
+}
+
 fn require_id(value: &str, field: &str) -> Result<()> {
     if valid_id(value) {
         Ok(())
@@ -197,6 +205,8 @@ pub struct CredentialRouteSelector {
 pub struct RouteQualificationBinding {
     pub target: RouteQualificationTarget,
     pub version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_hook_config: Option<[u8; 32]>,
 }
 
 impl RouteQualificationBinding {
@@ -216,6 +226,7 @@ impl RouteQualificationBinding {
 pub enum TaskHookSurface {
     CodexAppServer0172,
     CodexAppServer0173,
+    CodexAppServer0174,
 }
 
 #[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -255,6 +266,7 @@ pub enum RouteQualificationRefusal {
     VersionBelowMinimum { minimum: String },
     CapabilityMissing { capability: TaskRouteCapability },
     TaskRouteProbeUnverified,
+    CyberAccessProgramUnverified { program: crate::CyberAccessProgram },
     OsIsolationUnverified,
     NetworkIsolationUnverified,
     DetachedCustodyUnverified,
@@ -283,6 +295,9 @@ impl RouteQualificationRefusal {
             }
             Self::TaskRouteProbeUnverified => {
                 "the selected harness task capabilities could not be verified".into()
+            }
+            Self::CyberAccessProgramUnverified { program } => {
+                format!("Codex model/list did not verify cyber access program {program} for the selected model")
             }
             Self::OsIsolationUnverified => "the requested OS isolation is unverified".into(),
             Self::NetworkIsolationUnverified => {
@@ -921,6 +936,13 @@ impl LegacyAccountMapping {
     }
 }
 
+// Accept the retired key when reading retained definitions or an older file.
+pub(super) fn ignore_retired_field<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<(), D::Error> {
+    serde::de::IgnoredAny::deserialize(deserializer).map(|_| ())
+}
+
 #[derive(schemars::JsonSchema, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WorkflowDefinition {
@@ -937,9 +959,16 @@ pub struct WorkflowDefinition {
     #[serde(default)]
     pub gate: GateDefinition,
     #[serde(default)]
-    pub budget: BudgetDefinition,
-    #[serde(default)]
     pub limits: LimitsDefinition,
+    #[serde(
+        default,
+        skip_serializing,
+        rename = "budget",
+        deserialize_with = "ignore_retired_field"
+    )]
+    #[schemars(skip)]
+    #[doc(hidden)]
+    pub legacy_budget: (),
 }
 
 impl WorkflowDefinition {
@@ -994,7 +1023,6 @@ impl WorkflowDefinition {
         self.plan.validate()?;
         self.merge.validate()?;
         self.gate.validate()?;
-        self.budget.validate()?;
         self.limits.validate()
     }
 }
@@ -1029,7 +1057,6 @@ impl CheckDefinition {
                 | "cleanup"
                 | "deploy"
                 | "analysis_verdict"
-                | "budget_extend"
                 | "dependency"
         ) || self.artifact != "subject.commit"
             || self.run.trim().is_empty()
@@ -1176,9 +1203,16 @@ pub struct GateDefinition {
     #[serde(default = "auto")]
     pub analysis_verdict: String,
     #[serde(default = "auto")]
-    pub budget_extend: String,
-    #[serde(default = "auto")]
     pub dependency: String,
+    #[serde(
+        default,
+        skip_serializing,
+        rename = "budget_extend",
+        deserialize_with = "ignore_retired_field"
+    )]
+    #[schemars(skip)]
+    #[doc(hidden)]
+    pub legacy_budget_extend: (),
 }
 fn auto() -> String {
     "auto".into()
@@ -1196,8 +1230,8 @@ impl Default for GateDefinition {
             cleanup: auto(),
             deploy: owner(),
             analysis_verdict: auto(),
-            budget_extend: auto(),
             dependency: auto(),
+            legacy_budget_extend: (),
         }
     }
 }
@@ -1211,7 +1245,6 @@ impl GateDefinition {
             &self.cleanup,
             &self.deploy,
             &self.analysis_verdict,
-            &self.budget_extend,
             &self.dependency,
         ] {
             if !matches!(value.as_str(), "auto" | "owner") {
@@ -1219,82 +1252,6 @@ impl GateDefinition {
             }
         }
         Ok(())
-    }
-}
-
-#[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct BudgetDefinition {
-    pub attempts: u64,
-    pub wall_hours: u64,
-    pub usd: serde_json::Value,
-    #[serde(default = "default_extend_attempts")]
-    pub extend_attempts: u64,
-    #[serde(default = "default_extend_wall_hours")]
-    pub extend_wall_hours: u64,
-    #[serde(default = "default_max_auto_extends")]
-    pub max_auto_extends: u64,
-    #[serde(default = "default_child_attempts")]
-    pub child_attempts: u64,
-    #[serde(default = "default_child_wall_hours")]
-    pub child_wall_hours: u64,
-}
-fn default_extend_attempts() -> u64 {
-    3
-}
-fn default_extend_wall_hours() -> u64 {
-    4
-}
-fn default_max_auto_extends() -> u64 {
-    2
-}
-fn default_child_attempts() -> u64 {
-    4
-}
-fn default_child_wall_hours() -> u64 {
-    2
-}
-impl Default for BudgetDefinition {
-    fn default() -> Self {
-        Self {
-            attempts: 6,
-            wall_hours: 8,
-            usd: serde_json::Value::String("unknown".into()),
-            extend_attempts: default_extend_attempts(),
-            extend_wall_hours: default_extend_wall_hours(),
-            max_auto_extends: default_max_auto_extends(),
-            child_attempts: default_child_attempts(),
-            child_wall_hours: default_child_wall_hours(),
-        }
-    }
-}
-impl BudgetDefinition {
-    fn validate(&self) -> Result<()> {
-        if self.usd.as_str() != Some("unknown")
-            && !self
-                .usd
-                .as_f64()
-                .is_some_and(|usd| usd.is_finite() && usd >= 0.0)
-        {
-            return Err(Error::new(
-                ErrorCode::Invalid,
-                "workflow budget usd must be unknown or a finite nonnegative amount",
-            ));
-        }
-        if self.attempts == 0
-            || self.wall_hours == 0
-            || self.extend_attempts == 0
-            || self.extend_wall_hours == 0
-            || self.child_attempts == 0
-            || self.child_wall_hours == 0
-        {
-            Err(Error::new(
-                ErrorCode::Invalid,
-                "budget limits must be positive",
-            ))
-        } else {
-            Ok(())
-        }
     }
 }
 
@@ -1312,8 +1269,19 @@ pub struct LimitsDefinition {
     pub review_ttl_min: u64,
     #[serde(default = "default_integrate_ttl")]
     pub integrate_ttl_min: u64,
-    #[serde(default = "default_held_ttl")]
-    pub held_ttl_min: u64,
+    /// Removed `held_ttl_min` setting, retained only so stored workflow
+    /// definitions that still carry the key keep decoding under
+    /// `deny_unknown_fields`. Never read, never written: Tasks have no
+    /// wall-clock limits.
+    #[serde(
+        default,
+        skip_serializing,
+        rename = "held_ttl_min",
+        deserialize_with = "ignore_retired_field"
+    )]
+    #[schemars(skip)]
+    #[doc(hidden)]
+    pub legacy_held_ttl_min: (),
     #[serde(default = "default_disk_reserve")]
     pub disk_reserve_mb: u64,
 }
@@ -1332,9 +1300,6 @@ fn default_review_ttl() -> u64 {
 fn default_integrate_ttl() -> u64 {
     30
 }
-fn default_held_ttl() -> u64 {
-    240
-}
 fn default_disk_reserve() -> u64 {
     256
 }
@@ -1347,7 +1312,7 @@ impl Default for LimitsDefinition {
             check_output_max_mib: default_check_output(),
             review_ttl_min: default_review_ttl(),
             integrate_ttl_min: default_integrate_ttl(),
-            held_ttl_min: default_held_ttl(),
+            legacy_held_ttl_min: (),
             disk_reserve_mb: default_disk_reserve(),
         }
     }
@@ -1360,7 +1325,6 @@ impl LimitsDefinition {
             self.check_ttl_min,
             self.review_ttl_min,
             self.integrate_ttl_min,
-            self.held_ttl_min,
         ];
         if minutes
             .iter()
@@ -1634,9 +1598,6 @@ impl TriggersDefinition {
             match &trigger.action {
                 TriggerAction::Task { definition } => definition.validate()?,
                 TriggerAction::Message { to, text } => {
-                    if trigger.cron.is_some() {
-                        return Err(Error::new(ErrorCode::Invalid, "cron triggers create Tasks"));
-                    }
                     require_text(to, "trigger message recipient")?;
                     require_text(text, "trigger message text")?;
                     crate::parse_agent_id(to)?;
@@ -1866,7 +1827,6 @@ impl TriggerFolderIntakeRequest {
     pub fn validate_response(&self, reply: &super::TaskMutationResponse) -> Result<()> {
         super::agent_lifecycle::validate_ulid(&reply.task_id)?;
         if reply.id != reply.task_id
-            || reply.budget_root_id != reply.task_id
             || reply.rev != 1
             || reply.status != super::TaskStatus::Ready
             || reply.held_reason.is_some()

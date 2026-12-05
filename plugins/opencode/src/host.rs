@@ -3,16 +3,14 @@ use crate::{
     events::{self, EventConfig, EventHandle, EventStatus, InboxRecord, SteerVerdict, TurnFacts},
     native::{
         HttpOutcome, OpenCodeHttp, OwnedServer, SWARM_MCP_SERVER_NAME, ServerLaunch,
-        login::{
-            IntegrationSelector, database_for_store_root, has_environment_references,
-            prepare_login_database, select_store,
-        },
+        client::server_native_directory,
+        login::SessionStore,
         models::{
             MAX_MODEL_ID_BYTES, ReaderContext, run_canonical_models, run_model_metadata, run_models,
         },
         server::{
-            ArchiveServerLaunch, RemoteAgentMcp, provider_config, validate_local_provider,
-            validate_local_provider_environment,
+            ArchiveServerLaunch, RemoteAgentMcp, provider_config, stable_store_dir,
+            validate_local_provider, validate_local_provider_environment,
         },
         types::{
             ConfigEntry, ConfigMcpServer, InboxUser, McpServerReadback, ModelRef, NativeModelEntry,
@@ -221,9 +219,26 @@ struct OpenCodePlugin {
 }
 
 struct Initialized {
+    protocol: eliot_plugin::protocol::PluginProtocolVersion,
     credential: String,
     instance_dir: String,
     store_root: String,
+}
+
+struct RetiredStoreCandidate {
+    path: PathBuf,
+    shared: bool,
+    native_scope: String,
+}
+
+struct RetiredStorePathContext<'a> {
+    program: &'a OsStr,
+    workspace: &'a Path,
+    instance_dir: &'a Path,
+    store_root: &'a Path,
+    agent_id: &'a str,
+    native_scope: &'a str,
+    environment: &'a [(OsString, OsString)],
 }
 
 /// One start already settled failed: the daemon retires this plugin
@@ -310,10 +325,8 @@ struct AgentSession {
 }
 
 /// A start request that passed admission: decoded params plus the validated
-/// frozen profile, workspace, child environment, selected native auth
-/// integration (cloud path) or typed local provider, and
-/// redaction secrets. Exactly one of `auth_selector` and `local_provider`
-/// is set: local providers use environment-backed authentication.
+/// frozen profile, workspace, child environment, optional local provider,
+/// and redaction secrets.
 struct ParsedStart {
     /// Frozen per-launch native permission policy for a Goal auditor.
     goal_audit_read_only: bool,
@@ -355,7 +368,6 @@ struct ParsedStart {
     workspace: PathBuf,
     program: OsString,
     environment: Vec<(OsString, OsString)>,
-    auth_selector: Option<IntegrationSelector>,
     local_provider: Option<LocalProvider>,
     secrets: Vec<String>,
     credential: String,
@@ -634,8 +646,11 @@ impl OpenCodePlugin {
                 "OpenCode Runtime readback differs from its start binding",
             ));
         }
+        let Some(initialized) = &self.initialized else {
+            return Ok(Value::Null);
+        };
         if let Some(session) = &self.task {
-            return Ok(session.runtime_start_readback(self.initialized.as_ref()));
+            return Ok(session.runtime_start_readback(initialized));
         }
         let Some(session) = self.session.as_ref().filter(|session| {
             session.start_command_id == offered.start_op_id && session.phase == SessionPhase::Ready
@@ -645,13 +660,10 @@ impl OpenCodePlugin {
         let Some(native_ref) = session.session_id.as_ref() else {
             return Ok(Value::Null);
         };
-        let instance_dir = self
-            .initialized
-            .as_ref()
-            .map(|instance| &instance.instance_dir);
+        let manifest = opencode_manifest().with_protocol(initialized.protocol);
         Ok(
             json!({"native_scope":session.native_scope,"native_ref":native_ref,
-            "instance_dir":instance_dir,"manifest":opencode_manifest()}),
+            "instance_dir":initialized.instance_dir,"manifest":manifest}),
         )
     }
 
@@ -723,6 +735,7 @@ impl OpenCodePlugin {
         let params: InitializeParams =
             decode(raw, "OpenCode plugin initialize params are invalid")?;
         let store_root = params.store_root.clone().unwrap_or_default();
+        let protocol = params.select_protocol()?;
         if !initialize_fields_valid(&params)
             || params.store_root.is_none()
             || !Path::new(&store_root).is_absolute()
@@ -730,11 +743,12 @@ impl OpenCodePlugin {
         {
             return Err(Error::new(
                 ErrorCode::Invalid,
-                "OpenCode plugin initialize requires protocol, private instance directory, absolute store root, and credential",
+                "OpenCode plugin initialize requires a private instance directory, absolute store root, and credential",
             ));
         }
         if let Some(existing) = &self.initialized {
-            if existing.credential != params.credential
+            if existing.protocol != protocol
+                || existing.credential != params.credential
                 || existing.instance_dir != params.instance_dir
                 || existing.store_root != store_root
             {
@@ -745,12 +759,13 @@ impl OpenCodePlugin {
             }
         } else {
             self.initialized = Some(Initialized {
+                protocol,
                 credential: params.credential,
                 instance_dir: params.instance_dir,
                 store_root,
             });
         }
-        serde_json::to_value(opencode_manifest()).map_err(|_| {
+        serde_json::to_value(opencode_manifest().with_protocol(protocol)).map_err(|_| {
             Error::new(
                 ErrorCode::Internal,
                 "OpenCode plugin manifest could not be encoded",
@@ -822,9 +837,39 @@ impl OpenCodePlugin {
         let TargetEnvironment {
             variables: environment,
             mut secrets,
-        } = target_environment(None, params.profile.get("pass_env"), "OpenCode")?;
-        secrets.push(initialized.credential.clone());
+        } = target_environment(
+            params.target_environment.as_ref(),
+            params.profile.get("pass_env"),
+            "OpenCode",
+        )?;
         let envelope = Instant::now() + ARCHIVE_ENVELOPE;
+        let retired_candidate = if params.verify_retired_store {
+            let candidate = retired_store_candidate(
+                &params.profile,
+                native_scope,
+                Path::new(&initialized.store_root),
+                agent_id,
+            )?;
+            Some(
+                verify_retired_store_paths(
+                    RetiredStorePathContext {
+                        program: OsStr::new(program),
+                        workspace: Path::new(workspace),
+                        instance_dir: Path::new(&initialized.instance_dir),
+                        store_root: Path::new(&initialized.store_root),
+                        agent_id,
+                        native_scope,
+                        environment: &environment,
+                    },
+                    candidate,
+                    envelope,
+                )
+                .await?,
+            )
+        } else {
+            None
+        };
+        secrets.push(initialized.credential.clone());
         let mut server = OwnedServer::spawn_archive_reader(
             ArchiveServerLaunch {
                 program: OsString::from(program),
@@ -833,15 +878,18 @@ impl OpenCodePlugin {
                 store_root: PathBuf::from(&initialized.store_root),
                 agent_id: agent_id.to_owned(),
                 native_scope: native_scope.to_owned(),
-                environment,
+                environment: environment.clone(),
             },
             &secrets,
             phase_deadline(envelope, ARCHIVE_SPAWN_BUDGET),
         )
         .await?;
-        let result =
+        let result = if let Some(candidate) = retired_candidate.as_ref() {
+            Self::verify_retired_store(&server, &params.native_ref, candidate, envelope).await
+        } else {
             Self::archive_retained_session(&server, native_scope, &params.native_ref, envelope)
-                .await;
+                .await
+        };
         // The reader server is ours: end it on every path. An unconfirmed
         // termination after a successful delete leaves the outcome unknown,
         // never a claimed archive.
@@ -969,6 +1017,63 @@ impl OpenCodePlugin {
         }
     }
 
+    /// Prove that a historical OpenCode transfer store is already retired.
+    /// This shares one retained-store reader for exact-target and exhaustive
+    /// inventory reconciliation, and never sends DELETE.
+    async fn verify_retired_store(
+        server: &OwnedServer,
+        native_ref: &str,
+        candidate: &RetiredStoreCandidate,
+        envelope: Instant,
+    ) -> Result<Value> {
+        if server.native_scope() != candidate.native_scope.as_str() {
+            return Err(Error::new(
+                ErrorCode::SourceIntegrity,
+                "OpenCode retired-store reader differs from the retained native scope",
+            ));
+        }
+
+        let http = server.http();
+        let present = http
+            .archive_session_present(native_ref, phase_deadline(envelope, RPC_TIMEOUT))
+            .await
+            .map_err(|error| {
+                Error::new(
+                    ErrorCode::Unknown,
+                    format!(
+                        "OpenCode retired-store target readback is unconfirmed ({}); no mutation",
+                        error.message
+                    ),
+                )
+            })?;
+        let inventory = http
+            .archive_session_inventory(native_ref, phase_deadline(envelope, RPC_TIMEOUT))
+            .await
+            .map_err(|error| {
+                Error::new(
+                    ErrorCode::Unknown,
+                    format!(
+                        "OpenCode retired-store inventory is unconfirmed ({}); no mutation",
+                        error.message
+                    ),
+                )
+            })?;
+        if present || inventory.target_present || inventory.session_count != 0 {
+            return Err(Error::new(
+                ErrorCode::NativeScopeUnverified,
+                "OpenCode retired store still contains a session; no mutation",
+            ));
+        }
+
+        Ok(json!({
+            "archived": true,
+            "retired_store": {
+                "path": candidate.path.to_string_lossy(),
+                "shared": candidate.shared,
+            }
+        }))
+    }
+
     /// One read-only `harness.models` phase: `models --standalone` ids or
     /// `api model.list --standalone` metadata. The daemon gives each phase
     /// its own reader Job and proves family closure before overlaying results.
@@ -1021,14 +1126,16 @@ impl OpenCodePlugin {
         let until = Instant::now() + RPC_TIMEOUT;
         let config_home = base.join("config");
         let data_home = base.join("data");
-        let auth = if fragment.is_some() || profile.get("auth_integration").is_some() {
-            start_auth_selector(profile, fragment.is_some())?
+        let store = if fragment.is_some() {
+            SessionStore::Isolated
         } else {
-            None
+            SessionStore::fresh(profile.get("pass_env"))
         };
-        let xdg = if auth.is_some() || fragment.is_some() {
+        let scoped = fragment.is_some() || model.is_some() || store == SessionStore::Environment;
+        let data_home = store.data_home(&data_home);
+        if scoped {
             let config_dir = config_home.join("opencode");
-            for dir in [&config_dir, &data_home] {
+            for dir in std::iter::once(config_dir.as_path()).chain(data_home) {
                 std::fs::create_dir_all(dir).map_err(|_| {
                     Error::new(
                         ErrorCode::NativeSpawn,
@@ -1046,40 +1153,23 @@ impl OpenCodePlugin {
                     "OpenCode model reader could not write its provider config",
                 )
             })?;
-            Some((config_home.as_path(), data_home.as_path()))
-        } else {
-            None
-        };
-        let login_database = database_for_store_root(Path::new(&initialized.store_root))?;
-        let mut context = ReaderContext {
+        }
+        let context = ReaderContext {
             workspace,
             environment: &environment,
-            xdg,
+            config_home: scoped.then_some(config_home.as_path()),
+            data_home,
             database: None,
             local_provider: fragment.is_some(),
         };
-        if let Some(selector) = auth.as_ref() {
-            let store = select_store(
-                program,
-                selector,
-                context,
-                &login_database,
-                None,
-                has_environment_references(profile.get("pass_env")),
-                until,
-            )
-            .await?;
-            context.database = store.database(&login_database);
-        } else if fragment.is_none() {
-            prepare_login_database(&login_database)?;
-            context.database = Some(&login_database);
-        }
         let models: Vec<Value> = match params.part {
             ModelListPart::Models => {
-                let ids = if xdg.is_some() {
-                    run_models(program, until, &context).await?
-                } else {
+                // OpenCode's `models` waits for native providers to load. The
+                // standalone model.list API may answer with a cold snapshot.
+                let ids = if store == SessionStore::Native {
                     run_canonical_models(program, until, &context).await?
+                } else {
+                    run_models(program, until, &context).await?
                 };
                 ids.into_iter()
                     .map(|id| json!({"id": id, "default": false}))
@@ -1093,11 +1183,7 @@ impl OpenCodePlugin {
                 })
                 .collect(),
         };
-        let provenance = if xdg.is_some() {
-            "preview"
-        } else {
-            "canonical"
-        };
+        let provenance = if scoped { "preview" } else { "canonical" };
         Ok(json!({"models": models, "default": Value::Null, "provenance": provenance}))
     }
 
@@ -1279,7 +1365,6 @@ impl OpenCodePlugin {
         // without a model fails closed instead of falling back to the native
         // default.
         let local_provider = start_local_provider(profile)?;
-        let auth_selector = start_auth_selector(profile, local_provider.is_some())?;
         let (workspace, program) = start_paths(profile, params)?;
         let TargetEnvironment {
             variables: environment,
@@ -1348,7 +1433,6 @@ impl OpenCodePlugin {
             workspace,
             program,
             environment,
-            auth_selector,
             local_provider,
             secrets,
             credential: initialized.credential.clone(),
@@ -1441,7 +1525,6 @@ impl OpenCodePlugin {
                     .map(|resume| resume.native_scope.clone()),
                 environment: parsed.environment.clone(),
                 model: parsed.requested_model.clone(),
-                auth: parsed.auth_selector.clone(),
                 local_provider: parsed.local_provider.clone(),
                 owner_rules: if parsed.goal_audit_read_only {
                     None
@@ -4136,37 +4219,6 @@ impl OpenCodePlugin {
     }
 }
 
-/// The frozen, nonsecret integration ID or name. OpenCode resolves the
-/// selected connection in its launch store and process environment.
-fn start_auth_selector(
-    profile: &serde_json::Map<String, Value>,
-    is_fragment: bool,
-) -> Result<Option<IntegrationSelector>> {
-    let raw = profile
-        .get("auth_integration")
-        .and_then(Value::as_str)
-        .filter(|value| !value.trim().is_empty());
-    if is_fragment {
-        if raw.is_some() {
-            return Err(Error::new(
-                ErrorCode::ProfileError,
-                "OpenCode local provider profiles cannot name an auth_integration",
-            ));
-        }
-        return Ok(None);
-    }
-    let Some(raw) = raw else {
-        if let Some(migration) = retained_eliot_local_migration(profile) {
-            return Err(migration);
-        }
-        return Err(Error::new(
-            ErrorCode::ProfileError,
-            "OpenCode profile requires an explicit auth_integration selector",
-        ));
-    };
-    IntegrationSelector::new(raw).map(Some)
-}
-
 /// Older local-provider snapshots need a new profile before they can run.
 fn retained_eliot_local_migration(profile: &serde_json::Map<String, Value>) -> Option<Error> {
     let has_old_fields = [
@@ -5059,6 +5111,166 @@ fn split_model(model: &str) -> Option<ModelRef> {
         provider_id: provider_id.to_owned(),
         variant: None,
     })
+}
+
+fn retired_store_candidate(
+    profile: &Value,
+    native_scope: &str,
+    store_root: &Path,
+    agent_id: &str,
+) -> Result<RetiredStoreCandidate> {
+    let has_historical_selector = profile
+        .get("auth_integration")
+        .and_then(Value::as_str)
+        .is_some_and(|selector| !selector.trim().is_empty());
+    let no_pass_env = match profile.get("pass_env") {
+        None => true,
+        Some(Value::Array(values)) => values.is_empty(),
+        _ => false,
+    };
+    if !has_historical_selector || !no_pass_env || profile.get("local_provider").is_some() {
+        return Err(Error::new(
+            ErrorCode::NativeScopeUnverified,
+            "OpenCode retired-store proof requires a historical auth integration with no local provider or pass_env",
+        ));
+    }
+
+    let data_dir = stable_store_dir(store_root, agent_id)?;
+    let store = SessionStore::retained(native_scope, &data_dir)?;
+    let (candidate, shared) = match store {
+        SessionStore::LegacyLogin => {
+            let data_root = store_root.parent().ok_or_else(retired_store_unverified)?;
+            (data_root.join("native-login").join("opencode"), true)
+        }
+        SessionStore::Isolated => (data_dir, false),
+        SessionStore::Environment | SessionStore::Native => {
+            return Err(retired_store_unverified());
+        }
+    };
+    if !candidate.is_dir() {
+        return Err(retired_store_unverified());
+    }
+    let path = std::fs::canonicalize(&candidate).map_err(|_| retired_store_unverified())?;
+    Ok(RetiredStoreCandidate {
+        path,
+        shared,
+        native_scope: native_scope.to_owned(),
+    })
+}
+
+async fn verify_retired_store_paths(
+    context: RetiredStorePathContext<'_>,
+    candidate: RetiredStoreCandidate,
+    envelope: Instant,
+) -> Result<RetiredStoreCandidate> {
+    let data_dir = stable_store_dir(context.store_root, context.agent_id)?;
+    let store = SessionStore::retained(context.native_scope, &data_dir)?;
+    if (store != SessionStore::LegacyLogin && store != SessionStore::Isolated)
+        || candidate.shared != (store == SessionStore::LegacyLogin)
+    {
+        return Err(retired_store_unverified());
+    }
+    let database = store.legacy_database(context.store_root)?;
+    let workspace =
+        server_native_directory(context.workspace).map_err(|_| retired_store_unverified())?;
+    let config_root = context.instance_dir.join("config");
+    let retained_context = ReaderContext {
+        workspace: &workspace,
+        environment: context.environment,
+        config_home: Some(&config_root),
+        data_home: store.data_home(&data_dir),
+        database: database.as_deref(),
+        local_provider: false,
+    };
+    let resolved = SessionStore::resolved_database(
+        context.program,
+        &retained_context,
+        phase_deadline(envelope, RPC_TIMEOUT),
+    )
+    .await?;
+    let resolved = std::fs::canonicalize(&resolved).map_err(|_| retired_store_unverified())?;
+    if !resolved.is_file() || !path_is_within(&candidate.path, &resolved) {
+        return Err(retired_store_unverified());
+    }
+    if candidate.shared {
+        let expected = std::fs::canonicalize(candidate.path.join("opencode.db"))
+            .map_err(|_| retired_store_unverified())?;
+        if !paths_equal(&resolved, &expected) {
+            return Err(retired_store_unverified());
+        }
+    }
+
+    // Preserve the prepared scope environment, including native XDG/DB
+    // selections. The ReaderContext adds no per-Agent config/data/database
+    // roots here, so an explicit Owner default into the candidate is rejected.
+    let default_context = ReaderContext {
+        workspace: &workspace,
+        environment: context.environment,
+        config_home: None,
+        data_home: None,
+        database: None,
+        local_provider: false,
+    };
+    let owner_default = SessionStore::resolved_database(
+        context.program,
+        &default_context,
+        phase_deadline(envelope, RPC_TIMEOUT),
+    )
+    .await?;
+    let owner_default = canonicalize_owner_database(&owner_default)?;
+    if path_is_within(&candidate.path, &owner_default) {
+        return Err(Error::new(
+            ErrorCode::NativeScopeUnverified,
+            "OpenCode Owner default database resolves inside the retired store",
+        ));
+    }
+    Ok(candidate)
+}
+
+fn canonicalize_owner_database(path: &Path) -> Result<PathBuf> {
+    if !path.is_absolute()
+        || path
+            .components()
+            .any(|component| component == std::path::Component::ParentDir)
+    {
+        return Err(retired_store_unverified());
+    }
+    let mut ancestor = path;
+    let mut missing = Vec::new();
+    while !ancestor.exists() {
+        match std::fs::symlink_metadata(ancestor) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            _ => return Err(retired_store_unverified()),
+        }
+        missing.push(
+            ancestor
+                .file_name()
+                .ok_or_else(retired_store_unverified)?
+                .to_os_string(),
+        );
+        ancestor = ancestor.parent().ok_or_else(retired_store_unverified)?;
+    }
+    let mut resolved = std::fs::canonicalize(ancestor).map_err(|_| retired_store_unverified())?;
+    for component in missing.iter().rev() {
+        resolved.push(component);
+    }
+    Ok(resolved)
+}
+
+fn path_is_within(root: &Path, path: &Path) -> bool {
+    if cfg!(windows) {
+        PathBuf::from(path.to_string_lossy().to_lowercase())
+            .starts_with(PathBuf::from(root.to_string_lossy().to_lowercase()))
+    } else {
+        path.starts_with(root)
+    }
+}
+
+fn retired_store_unverified() -> Error {
+    Error::new(
+        ErrorCode::NativeScopeUnverified,
+        "OpenCode historical retired-store path could not be verified",
+    )
 }
 
 fn opencode_manifest() -> PluginManifest {

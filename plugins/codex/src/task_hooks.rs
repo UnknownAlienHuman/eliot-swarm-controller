@@ -5,6 +5,7 @@
 
 use std::time::Duration;
 
+use eliot_core::canonical_json_sha256;
 use serde_json::{Map, Value, json};
 use tokio::time::Instant;
 
@@ -68,6 +69,8 @@ pub(crate) fn configure(request: &mut Value) {
 
 pub(crate) struct TaskHooks {
     handlers: [Option<HandlerBinding>; HOOKS.len()],
+    config_digest: Option<[u8; 32]>,
+    observation_enabled: bool,
     observations: Vec<Observation>,
     compacted: bool,
     incomplete: bool,
@@ -81,7 +84,7 @@ struct HandlerBinding {
 struct Observation {
     event: usize,
     turn: String,
-    started_at: i64,
+    summary: [u8; 32],
     status: &'static str,
 }
 
@@ -89,6 +92,8 @@ impl TaskHooks {
     pub(crate) async fn read(client: &NativeClient, thread_id: &str) -> Self {
         let mut result = Self {
             handlers: [const { None }; HOOKS.len()],
+            config_digest: None,
+            observation_enabled: true,
             observations: Vec::new(),
             compacted: false,
             incomplete: false,
@@ -134,10 +139,29 @@ impl TaskHooks {
                 });
             }
         }
+        if result.handlers.iter().all(Option::is_some) {
+            result.config_digest = effective_configuration_digest();
+        }
         result
     }
 
+    /// Returns a stable proof of the managed declarations that hooks/list
+    /// verified as effective for this thread. Native display order is omitted
+    /// because it can change independently of the configured declaration.
+    pub(crate) fn configuration_digest(&self) -> Option<[u8; 32]> {
+        self.config_digest
+    }
+
+    /// Keep observations enabled only when this session's verified hooks match
+    /// the configuration qualified by the Runtime.
+    pub(crate) fn restrict_to_config(&mut self, expected: [u8; 32]) {
+        self.observation_enabled &= self.config_digest == Some(expected);
+    }
+
     pub(crate) fn observe(&mut self, params: &Value, thread_id: &str, bound_turn: Option<&str>) {
+        if !self.observation_enabled {
+            return;
+        }
         if params["threadId"] != thread_id {
             return;
         }
@@ -164,30 +188,38 @@ impl TaskHooks {
         }) else {
             return;
         };
-        let Some(started_at) = run["startedAt"].as_i64().filter(|at| *at >= 0) else {
-            return;
-        };
-        let status = match run["status"].as_str() {
-            Some("completed") => "continued",
-            Some("failed") if timed_out(run) => "timed_out",
-            _ => "failed",
-        };
-        // The native ID identifies the handler. A timestamp can collapse
-        // repeated summaries for diagnostics only.
-        if let Some(prior) = self.observations.iter().find(|prior| {
-            prior.event == event && prior.turn == turn && prior.started_at == started_at
-        }) {
-            self.incomplete |= prior.status != status;
+        if run["startedAt"].as_i64().is_none_or(|at| at < 0) {
             return;
         }
         if self.observations.len() == MAX_OBSERVATIONS {
             self.incomplete = true;
             return;
         }
+        let Ok(summary) = canonical_json_sha256(run) else {
+            self.incomplete = true;
+            return;
+        };
+        // The handler ID repeats and native timestamps have second precision.
+        // Equal summaries leave the invocation count ambiguous, while a
+        // different summary can still supply an observation for this turn.
+        if self
+            .observations
+            .iter()
+            .any(|prior| prior.event == event && prior.turn == turn && prior.summary == summary)
+        {
+            self.incomplete = true;
+            return;
+        }
+        let status = match run["status"].as_str() {
+            Some("completed") => "continued",
+            Some("blocked") => "blocked",
+            Some("failed") if timed_out(run) => "timed_out",
+            _ => "failed",
+        };
         self.observations.push(Observation {
             event,
             turn: turn.to_owned(),
-            started_at,
+            summary,
             status,
         });
     }
@@ -212,7 +244,7 @@ impl TaskHooks {
                 } else {
                     self.compacted
                 };
-                let status = if self.handlers[index].is_none() {
+                let status = if !self.observation_enabled || self.handlers[index].is_none() {
                     "unqualified"
                 } else if !callbacks.is_empty() {
                     "observed"
@@ -229,7 +261,14 @@ impl TaskHooks {
             .collect();
         self.observations.clear();
         self.compacted = false;
-        json!({"events": results, "incomplete": std::mem::take(&mut self.incomplete)})
+        // App-server lifecycle notifications carry a handler ID. The native
+        // command continues without asking Store for a per-invocation decision.
+        json!({
+            "events": results,
+            "configuration_digest": self.config_digest.filter(|_| self.observation_enabled),
+            "stop_decision": "unqualified_invocation_identity",
+            "incomplete": std::mem::take(&mut self.incomplete)
+        })
     }
 }
 
@@ -240,4 +279,27 @@ fn timed_out(run: &Value) -> bool {
             .iter()
             .any(|entry| entry["kind"] == "error" && entry["text"] == timeout)
     })
+}
+
+fn effective_configuration_digest() -> Option<[u8; 32]> {
+    let declarations: Vec<_> = HOOKS
+        .iter()
+        .map(|hook| {
+            json!({
+                "config_name": hook.config_name,
+                "event_name": hook.event_name,
+                "key_event": hook.key_event,
+                "source": "sessionFlags",
+                "source_path": SOURCE,
+                "handler_type": "command",
+                "command": COMMAND,
+                "enabled": true,
+                "async": false,
+                "matcher": Value::Null,
+                "timeout_sec": TIMEOUT_SECS,
+                "trusted_hash": hook.hash,
+            })
+        })
+        .collect();
+    canonical_json_sha256(&json!({"managed_hooks": declarations})).ok()
 }

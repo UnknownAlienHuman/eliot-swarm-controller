@@ -24,10 +24,12 @@ use eliot_core::{
     Agent, Command, CommandState, UPDATE_STOP_PREPARATION_ARG, UPDATE_STOP_RESUME_ARG,
 };
 use eliot_daemon::operator::{
-    RESTART_CONTINUATION_BRIEF_SCHEMA, binary_sha256, continue_after_restart,
-    copy_store_for_update_check, discard_update_backup, lock_offline, lock_transition,
-    record_update_health_decision, replacement_data_dir, restore_update_backup, running_binary,
-    update_backup_path,
+    RESTART_CONTINUATION_BRIEF_SCHEMA, STORE_REPLACEMENT_PROTOCOL, StoreReplacementReplay,
+    binary_sha256, complete_legacy_update_backup, continue_after_restart,
+    copy_rollback_store_for_update_check, copy_store_for_update_check, discard_update_backup,
+    lock_offline, lock_transition, record_update_health_decision, replacement_data_dir,
+    restore_update_backup, running_binary, update_backup_path, verify_update_backup,
+    verify_update_unpublished,
 };
 use futures_util::{StreamExt, stream};
 use serde_json::{Value, json};
@@ -232,8 +234,11 @@ async fn run_update(
     }
     let _transition = lock_transition(&data_dir).map_err(Failure::for_read)?;
     require_lossless_restart_drain(&data_dir).await?;
-    let previous_binary = running_binary(&old).map_err(Failure::for_read)?;
-    let previous_hash = binary_sha256(&previous_binary).map_err(Failure::for_read)?;
+    let running = running_binary(&old).map_err(Failure::for_read)?;
+    let running_hash = binary_sha256(&running).map_err(Failure::for_read)?;
+    let previous_working_directory = running
+        .parent()
+        .ok_or_else(|| Failure::new(2, "invalid previous release working directory"))?;
     let binary = release_binary(&source)?;
     let working_directory = binary
         .parent()
@@ -252,8 +257,19 @@ async fn run_update(
     let (launch_binary, sha256) = prepare_update_release(&binary, &image_directory)?;
     #[cfg(windows)]
     let _launch_pin = pin_update_release(&launch_binary, &sha256)?;
+    let (previous_binary, previous_hash) = prepare_update_release(&running, &image_directory)?;
+    if previous_hash != running_hash {
+        return Err(Failure::new(
+            2,
+            "previous binary changed while being retained",
+        ));
+    }
+    #[cfg(windows)]
+    let _previous_pin = pin_update_release(&previous_binary, &previous_hash)?;
     let previous = release_info(&previous_binary).await?;
     let candidate = release_info(&launch_binary).await?;
+    let replay = replacement_replay(&previous, &previous_hash);
+    let schema_advancing = candidate.store_schema > previous.store_schema;
     if candidate.store_schema < previous.store_schema {
         return Err(Failure::new(
             2,
@@ -280,13 +296,27 @@ async fn run_update(
         .transpose()?;
     check_same_daemon(&data_dir, &old)?;
     let startup_path = replacement_data_dir(&data_dir, &old).map_err(Failure::for_read)?;
-    preflight_store(&startup_path, &launch_binary).await?;
+    if schema_advancing {
+        require_replacement_replay(replay)?;
+        preflight_store(&startup_path, &previous_binary, None).await?;
+    }
+    preflight_store(&startup_path, &launch_binary, None).await?;
+    if binary_sha256(&previous_binary).map_err(Failure::for_read)? != previous_hash {
+        return Err(Failure::new(2, "previous binary changed during preflight"));
+    }
     if binary_sha256(&launch_binary).map_err(Failure::for_read)? != sha256 {
         return Err(Failure::new(
             2,
             "replacement binary changed during preflight",
         ));
     }
+    #[cfg(windows)]
+    eliot_client::platform::windows::preflight_update_daemon_executable(
+        &launch_binary,
+        &working_directory,
+        &[],
+    )
+    .map_err(Failure::for_read)?;
     check_same_daemon(&data_dir, &old)?;
     let before = agents(&data_dir).await?.into_values()
         .filter(|agent| !agent.state.is_terminal())
@@ -322,11 +352,16 @@ async fn run_update(
     )
     .await
     .map_err(Failure::for_read)?;
+    #[cfg(not(target_os = "linux"))]
+    let supervised = false;
     let previous = PreviousRelease {
         binary: &previous_binary,
+        working_directory: previous_working_directory,
         sha256: &previous_hash,
         daemon: &old,
         store_schema: previous_schema,
+        schema_advancing,
+        replay,
         #[cfg(target_os = "linux")]
         supervised,
     };
@@ -422,6 +457,42 @@ async fn run_update(
         );
         return Ok(error.exit_code);
     }
+    if !supervised {
+        let verification = async {
+            let offline = lock_offline(&startup_path).map_err(Failure::for_read)?;
+            if previous.replay == Some(StoreReplacementReplay::Legacy) {
+                complete_legacy_update_backup(&startup_path, backup.id, &old, &offline)
+                    .map_err(Failure::for_read)?;
+            } else {
+                verify_update_backup(&startup_path, backup.id).map_err(Failure::for_read)?;
+            }
+            if schema_advancing {
+                preflight_store(&startup_path, previous.binary, Some(backup.id)).await?;
+            }
+            Ok::<_, Failure>(())
+        }
+        .await;
+        if let Err(error) = verification {
+            return Ok(rollback(
+                &startup_path,
+                &previous,
+                &backup,
+                RollbackStore::Current,
+                format!(
+                    "Update deferred because the rollback backup could not be verified. {}",
+                    error.message
+                ),
+                UpdateAgents {
+                    before,
+                    stopped,
+                    mode,
+                    health: None,
+                },
+                json_output,
+            )
+            .await);
+        }
+    }
     let next_release = async {
         #[cfg(target_os = "linux")]
         if supervised {
@@ -473,13 +544,10 @@ async fn run_update(
                 mode,
                 health: None,
             },
-            None,
             json_output,
         )
         .await);
     }
-    // Publication by the verified image follows successful Store migration.
-    let schema_advanced = candidate.store_schema > previous.store_schema;
     if let Err(error) = check_health(
         &startup_path,
         &replacement,
@@ -488,8 +556,7 @@ async fn run_update(
     )
     .await
     {
-        if schema_advanced
-            || update_result_decode_failed(&error)
+        if update_result_decode_failed(&error)
             || error.code.as_deref() == Some("release_identity_mismatch")
         {
             return Ok(retain_candidate(
@@ -503,7 +570,6 @@ async fn run_update(
                     mode,
                     health: None,
                 },
-                None,
                 json_output,
             )
             .await);
@@ -524,38 +590,13 @@ async fn run_update(
         )
         .await);
     }
-    let startup_health = Box::pin(health::assess_update(&startup_path, previous_health)).await;
+    let startup_health = Box::pin(health::assess_update(
+        &startup_path,
+        previous_health,
+        &stopped,
+    ))
+    .await;
     let matching_refusal = startup_health.matching_refusal();
-    if let Some(evidence) = matching_refusal
-        && schema_advanced
-    {
-        let error = Failure::new(
-            4,
-            format!(
-                "replacement refused the previously accepted {} generation {} {} startup ({}) after committing Store schema {}",
-                evidence.subject.agent,
-                evidence.subject.generation,
-                evidence.subject.harness,
-                evidence.code.as_deref().unwrap_or("validation"),
-                candidate.store_schema,
-            ),
-        );
-        return Ok(retain_candidate(
-            &startup_path,
-            &replacement,
-            &backup,
-            &error,
-            UpdateAgents {
-                before,
-                stopped,
-                mode,
-                health: Some(startup_health),
-            },
-            Some(candidate.store_schema),
-            json_output,
-        )
-        .await);
-    }
     let decision = match matching_refusal {
         Some(_) if startup_health.rollback_evidence_complete() => "rollback_requested",
         Some(_) => "rollback_held",
@@ -603,15 +644,19 @@ async fn run_update(
             .await
             .map_err(Failure::for_read)?;
     }
-    // Deadline Stops are explicit Owner commands and are excluded from boot
-    // recovery. Continue only the exact Stops from this update.
+    // Read back the exact update Resume IDs. The replacement can already have
+    // admitted them at boot, while older daemons still depend on the CLI.
     let (interruptions, resume_failed) = Box::pin(resume_interrupted(
         &data_dir,
         &stopped,
         candidate.store_schema,
     ))
     .await;
-    let backup_cleanup = discard_update_backup(&startup_path, backup.id).err();
+    let backup_cleanup = if health_uncertain || resume_failed || decision_failed {
+        None
+    } else {
+        discard_update_backup(&startup_path, backup.id).err()
+    };
 
     #[cfg(windows)]
     let (desktop_result, desktop_failed) =
@@ -620,7 +665,12 @@ async fn run_update(
     let (desktop_result, desktop_failed) = (None::<Value>, false);
     #[cfg(any(windows, target_os = "linux"))]
     let image_cleanup = {
-        if desktop_failed || backup_cleanup.is_some() || resume_failed || health_uncertain {
+        if desktop_failed
+            || backup_cleanup.is_some()
+            || resume_failed
+            || health_uncertain
+            || decision_failed
+        {
             None
         } else {
             let mut retained = vec![sha256.as_str(), previous_hash.as_str()];
@@ -667,9 +717,12 @@ async fn run_update(
 
 struct PreviousRelease<'a> {
     binary: &'a Path,
+    working_directory: &'a Path,
     sha256: &'a str,
     daemon: &'a DaemonInfo,
     store_schema: i64,
+    schema_advancing: bool,
+    replay: Option<StoreReplacementReplay>,
     #[cfg(target_os = "linux")]
     supervised: bool,
 }
@@ -692,6 +745,7 @@ struct StoppedAgent {
     turn: String,
     stop_id: String,
     resume_id: String,
+    stop_confirmed: bool,
 }
 
 struct StoreBackup<'a> {
@@ -1229,6 +1283,7 @@ async fn stop_active_turns(
                     turn,
                     stop_id: request.id.clone(),
                     resume_id,
+                    stop_confirmed: false,
                 },
                 request,
             )))
@@ -1259,8 +1314,11 @@ async fn stop_active_turns(
             _ => {}
         }
     }
-    let mut readbacks = stream::iter(&stopped[first..])
-        .map(|candidate| async move { read_update_stop(path, candidate, deadline, false).await })
+    let mut readbacks = stream::iter(&mut stopped[first..])
+        .map(|candidate| async move {
+            candidate.stop_confirmed = read_update_stop(path, candidate, deadline, false).await?;
+            Ok::<(), Failure>(())
+        })
         .buffer_unordered(UPDATE_READBACK_CONCURRENCY);
     while let Some(result) = readbacks.next().await {
         if let Err(error) = result {
@@ -1540,17 +1598,11 @@ async fn retain_candidate(
     backup: &StoreBackup<'_>,
     error: &Failure,
     agents: UpdateAgents,
-    resume_schema: Option<i64>,
     json_output: bool,
 ) -> u8 {
     let (process, admission) = observe_rollback_candidate(path, candidate).await;
     let current = process == "alive" && check_same_daemon(path, candidate).is_ok();
-    let (interruptions, _) = match resume_schema {
-        Some(schema) if current && admission.as_deref() == Some("open") => {
-            Box::pin(resume_interrupted(path, &agents.stopped, schema)).await
-        }
-        _ => hold_interrupted(&agents.stopped, "retained for continuation"),
-    };
+    let (interruptions, _) = hold_interrupted(&agents.stopped, "retained for continuation");
     let next = if update_result_decode_failed(error) {
         "install the new CLI, then run swarm status and resume any held interrupted Agents"
     } else if current {
@@ -1610,38 +1662,73 @@ async fn rollback(
             ));
         }
         if let RollbackStore::Published(current) = store {
+            // Keep the published candidate running if the previous release
+            // cannot use the current Store. The backup predates admitted writes.
+            preflight_store(path, previous.binary, None).await?;
+            if binary_sha256(previous.binary).map_err(Failure::for_read)? != previous.sha256 {
+                return Err(Failure::new(
+                    4,
+                    "the previous release binary changed during rollback preflight",
+                ));
+            }
             retire_failed_candidate(path, current).await?;
         }
         // Do not race a surviving candidate or open a second writer.
         let offline = lock_offline(path).map_err(Failure::for_read)?;
         if matches!(store, RollbackStore::Unpublished) {
-            // Store migration happens before publication. Check a fresh copy
-            // under the offline fence before replacing any committed data.
-            preflight_store(path, previous.binary)
-                .await
-                .map_err(|error| {
-                    Failure::for_read(
-                        eliot_core::Error::new(
-                            ErrorCode::InvalidStore,
-                            format!(
-                                "previous release cannot safely open the current Store: {}",
-                                error.message
-                            ),
-                        )
-                        .with_where("update.rollback.preflight"),
-                    )
-                })?;
-            restore_update_backup(path, backup.id, previous.daemon, previous.sha256, &offline)
-                .map_err(|error| {
-                    Failure::for_read(error.with_where("update.rollback.store_replacement"))
-                })?;
-            store_restored = true;
+            verify_update_unpublished(path, previous.daemon, &offline)
+                .map_err(Failure::for_read)?;
+            let replay = require_replacement_replay(previous.replay)?;
+            let backup_check = match verify_update_backup(path, backup.id) {
+                Ok(()) => preflight_store(path, previous.binary, Some(backup.id)).await,
+                Err(error) => Err(Failure::for_read(error)),
+            };
+            let restore_needed = if let Err(error) = backup_check {
+                // The candidate can reject the backup before touching the original Store.
+                // Prove the previous release can still open a copy before restarting it.
+                if !previous.schema_advancing
+                    || preflight_store(path, previous.binary, None).await.is_err()
+                {
+                    return Err(rollback_preflight_failure(
+                        ErrorCode::InvalidStore,
+                        format!("previous release cannot safely open the retained rollback backup: {}", error.message),
+                    ));
+                }
+                false
+            } else {
+                true
+            };
+            #[cfg(target_os = "linux")]
+            if previous.supervised {
+                eliot_daemon::verify_container_rollback_release(path, backup.id, previous.sha256)
+                    .await
+                    .map_err(|error| rollback_preflight_failure(
+                        error.code,
+                        format!("The container supervisor could not verify the rollback executable: {}", error.message),
+                    ))?;
+            }
+            if binary_sha256(previous.binary).map_err(Failure::for_read)? != previous.sha256 {
+                return Err(rollback_preflight_failure(
+                    ErrorCode::Conflict, "The previous release binary changed during rollback preflight.",
+                ));
+            }
+            if restore_needed {
+                restore_update_backup(
+                    path, backup.id, previous.daemon, previous.sha256,
+                    replay, &offline,
+                )
+                    .map_err(|error| {
+                        Failure::for_read(error.with_where("update.rollback.store_replacement"))
+                    })?;
+                store_restored = true;
+            }
         }
         drop(offline);
         #[cfg(target_os = "linux")]
         if previous.supervised {
             let since = eliot_client::startup::daemon_now_ms();
-            let pid = eliot_daemon::rollback_container_update(path, backup.id)
+            let verified_hash = matches!(store, RollbackStore::Unpublished).then_some(previous.sha256);
+            let pid = eliot_daemon::rollback_container_update(path, backup.id, verified_hash)
                 .await
                 .map_err(Failure::for_read)?;
             let old = published.unwrap_or(previous.daemon);
@@ -1649,7 +1736,7 @@ async fn rollback(
                 .await
                 .map(|info| info.pid);
         }
-        start_owned(path, previous.binary).await
+        start_owned(path, previous.binary, previous.working_directory).await
     }
     .await;
     let (candidate_state, candidate_admission) = match (published, &restored) {
@@ -1665,11 +1752,11 @@ async fn rollback(
             .and_then(|error| error.failure_where.as_deref())
     });
     let restore_pending = restore_location == Some("update.rollback.store_replacement");
-    let incompatible_current_store = restore_location == Some("update.rollback.preflight");
+    let rollback_preflight_failed = restore_location == Some("update.rollback.preflight");
     let (state, pid, rollback_error) = match restored {
         Ok(pid) => ("rolled_back", Some(pid), None),
         Err(error) => (
-            if restore_pending || incompatible_current_store {
+            if restore_pending || rollback_preflight_failed {
                 "recovery_required"
             } else if candidate_state == "alive" || error.code.as_deref() == Some("rollback_held") {
                 "rollback_held"
@@ -1680,7 +1767,7 @@ async fn rollback(
             Some(error.message),
         ),
     };
-    let cleanup = if pid.is_some() && !matches!(store, RollbackStore::Unpublished) {
+    let cleanup = if pid.is_some() {
         discard_update_backup(path, backup.id)
             .err()
             .map(|error| error.to_string())
@@ -1710,8 +1797,8 @@ async fn rollback(
         "agents_after": if pid.is_some() { observe_agents(path, &agents_at_update.before).await } else { Value::Null },
         "continuation": if restore_pending {
             "preserve the restore evidence and restart the previously verified release to reconcile a pending Store replacement"
-        } else if incompatible_current_store {
-            "start the candidate release on the retained Store and inspect its startup log"
+        } else if rollback_preflight_failed {
+            "preserve the retained Store backup and inspect the previous release preflight failure"
         } else if state == "rollback_held" {
             "unconfirmed candidate is held for settlement"
         } else if retained_candidate.is_some() && pid.is_none() {
@@ -1907,18 +1994,56 @@ struct ReleaseInfo {
     #[serde(default)]
     backup_update: bool,
     #[serde(default)]
+    store_replacement_protocol: u8,
+    #[serde(default)]
     update_readiness_v1: bool,
     #[cfg(target_os = "linux")]
     #[serde(default)]
     container_runtime_protocol: u8,
 }
 
-async fn preflight_store(root: &Path, binary: &Path) -> Result<(), Failure> {
+fn replacement_replay(release: &ReleaseInfo, sha256: &str) -> Option<StoreReplacementReplay> {
+    if release.store_replacement_protocol == STORE_REPLACEMENT_PROTOCOL {
+        return Some(StoreReplacementReplay::WithConfig);
+    }
+    // The deployed Windows schema-191 image predates the capability field.
+    // Its replay accepts only the legacy intent shape. Match its exact bytes.
+    const WINDOWS_191_REPLAY_SHA256: &str =
+        "db2f4554c4f9cf2c505af17d49609b6d338471c16b4dbda78667c2785e7a49e7";
+    (cfg!(windows)
+        && release.store_replacement_protocol == 0
+        && release.store_schema == 191
+        && sha256 == WINDOWS_191_REPLAY_SHA256)
+        .then_some(StoreReplacementReplay::Legacy)
+}
+
+fn require_replacement_replay(
+    replay: Option<StoreReplacementReplay>,
+) -> Result<StoreReplacementReplay, Failure> {
+    replay.ok_or_else(|| {
+        rollback_preflight_failure(
+            ErrorCode::Unsupported,
+            "The previous release cannot confirm it can resume an interrupted Store replacement. Use a release that supports rollback recovery.",
+        )
+    })
+}
+
+fn rollback_preflight_failure(code: ErrorCode, message: impl Into<String>) -> Failure {
+    Failure::for_read(eliot_core::Error::new(code, message).with_where("update.rollback.preflight"))
+}
+
+async fn preflight_store(
+    root: &Path,
+    binary: &Path,
+    rollback_backup: Option<&str>,
+) -> Result<(), Failure> {
     let id = mutation_id(None)?;
     let snapshot_root = root.to_owned();
     let snapshot_id = id.clone();
-    let snapshot = tokio::task::spawn_blocking(move || {
-        copy_store_for_update_check(&snapshot_root, &snapshot_id)
+    let rollback_backup = rollback_backup.map(str::to_owned);
+    let snapshot = tokio::task::spawn_blocking(move || match rollback_backup {
+        Some(backup) => copy_rollback_store_for_update_check(&snapshot_root, &backup, &snapshot_id),
+        None => copy_store_for_update_check(&snapshot_root, &snapshot_id),
     })
     .await
     .map_err(|error| Failure::new(4, format!("Store copy worker failed: {error}")))?

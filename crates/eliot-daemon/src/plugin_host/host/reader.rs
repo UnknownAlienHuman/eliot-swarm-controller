@@ -105,6 +105,25 @@ impl PluginHost {
         .await
     }
 
+    pub(super) async fn open_task_turn_reader(
+        &self,
+        key: &AgentKey,
+        harness: &str,
+        profile: &Value,
+        environment: &Value,
+    ) -> ReaderOpen {
+        // Terminal readback uses the verified native store without an inference route.
+        self.open_reader_with_policy(
+            key,
+            harness,
+            profile,
+            environment,
+            None,
+            ReaderPurpose::Observation,
+        )
+        .await
+    }
+
     pub(super) async fn open_discovery_reader(
         &self,
         key: &AgentKey,
@@ -132,13 +151,7 @@ impl PluginHost {
         observation: Option<&Agent>,
         purpose: ReaderPurpose,
     ) -> ReaderOpen {
-        let verify_policy = match purpose {
-            ReaderPurpose::Observation | ReaderPurpose::ExternalDiscovery => {
-                crate::config::verify_stand_observation_store
-            }
-            ReaderPurpose::Metadata => crate::config::verify_stand_native_route,
-        };
-        if let Err(error) = verify_policy(
+        if let Err(error) = crate::config::verify_stand_native_route(
             self.state.stand_store_root.as_deref(),
             harness,
             profile,
@@ -329,7 +342,9 @@ impl ReaderTransport {
             .call(
                 method,
                 json!({
-                    "protocol": "eliot-plugin/1", "credential": self.credential,
+                    "protocol": eliot_plugin::protocol::PLUGIN_PROTOCOL,
+                    "protocol_range": eliot_plugin::protocol::PLUGIN_PROTOCOL_RANGE,
+                    "credential": self.credential,
                     "instance_dir": self.instance_dir.to_string_lossy(),
                     "store_root": self.store_root.to_string_lossy(),
                     "config": {"harness": harness},
@@ -337,16 +352,7 @@ impl ReaderTransport {
                 until,
             )
             .await?;
-        let manifest: PluginManifest = serde_json::from_value(value)
-            .map_err(|_| Error::new(ErrorCode::Unsupported, "invalid reader manifest"))?;
-        if manifest.protocol != "eliot-plugin/1" || manifest.name != harness || !manifest.available
-        {
-            return Err(Error::new(
-                ErrorCode::Unsupported,
-                "plugin does not support the requested reader",
-            ));
-        }
-        Ok(manifest)
+        super::compatible_manifest(value, harness)
     }
 
     pub(super) async fn observe_os(

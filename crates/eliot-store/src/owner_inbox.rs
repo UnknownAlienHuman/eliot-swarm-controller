@@ -4,7 +4,7 @@ use crate::context::UNDISPATCHED_SWARM_NOTE_SQL;
 use eliot_core::ErrorCode;
 use eliot_core::api::{
     GoalMode, GoalStatus, LaunchIntentState, LaunchIntentView, OwnerAction, OwnerInboxItem,
-    OwnerInboxKind, OwnerWait, SwarmLiveness, TaskGateState, TaskGateSubject,
+    OwnerInboxKind, OwnerWait, SwarmLiveness, TaskGateState, TaskGateSubject, TaskVerdictSubject,
 };
 use eliot_core::liveness::{self, AgentWaitEvidence, LivenessObject, Mover};
 use rusqlite::{CachedStatement, Connection, OptionalExtension, ToSql};
@@ -26,8 +26,12 @@ pub(crate) const REPEATED_FAILURE_REASON: &str = "repeated_failure";
 /// startup recovery attempt already establishes the wait, so the inbox
 /// reports it without a second liveness sample.
 pub(crate) const PROBE_RECOVERY_NEEDS_OWNER: &str = "provider_probe_artifact_unknown";
+pub(crate) const RESTART_CAPACITY_NEEDS_OWNER: &str = "restart_capacity_custody_unproven";
 const ARTIFACT_LEDGER_SUBJECT: &str = "artifact-ledger";
 const CLEANUP_WORKTREES_SUBJECT: &str = "automatic-sweep";
+const ARCHIVED_UNKNOWN_COMMANDS_SUBJECT: &str = "archived-unknown-commands";
+const ARCHIVED_UNKNOWN_TURNS_SUBJECT: &str = "archived-unknown-turns";
+const ARCHIVED_UNKNOWN_LISTED: usize = 8;
 const TASK_OWNER_WAIT_PAGE_SIZE: usize = 100;
 
 fn queued_sends_blocked_by(
@@ -178,9 +182,10 @@ pub(super) fn project_into(
     project_unknown_commands(connection, now, items, &mut liveness, &[])?;
     project_unknown_restores(connection, now, items, &mut liveness, &[])?;
     project_unknown_turns(connection, now, items, &mut liveness, &[])?;
+    project_restart_capacity(connection, now, items, &mut liveness, &[])?;
     project_holds(connection, now, items, &mut liveness, &[])?;
     project_harness_checks(connection, now, items, &mut liveness, &[])?;
-    super::auth_login::project_harness_auth(connection, now, items, &mut liveness, &[])?;
+    project_harness_auth(connection, now, items, &mut liveness, &[])?;
     project_agents(connection, now, items, &mut liveness, &[])?;
     project_resume_failures(connection, now, items, &mut liveness, &[])?;
     project_goals(connection, now, items, &mut liveness, &[])?;
@@ -226,6 +231,7 @@ pub(crate) fn project_item(
     if kind == OwnerInboxKind::Stuck
         && (subject.starts_with("runtime-journal:")
             || subject.starts_with("runtime-adoption:")
+            || subject.starts_with("handoff:agent:")
             || subject.starts_with("disk-reserve:")
             || super::coordination::is_daemon_incident_subject(subject)
             || subject.starts_with("update-stop:"))
@@ -240,6 +246,18 @@ pub(crate) fn project_item(
         let mut items = Vec::new();
         project_folder_timer_waits(db, now, &mut items, Some(rule))?;
         return Ok(items.pop());
+    }
+    if kind == OwnerInboxKind::UnknownCommand && subject == ARCHIVED_UNKNOWN_COMMANDS_SUBJECT {
+        let mut items = Vec::new();
+        let mut stats = SwarmLiveness::default();
+        project_unknown_commands(db, now, &mut items, &mut stats, &[])?;
+        return Ok(items.into_iter().find(|item| item.subject == subject));
+    }
+    if kind == OwnerInboxKind::UnknownTurn && subject == ARCHIVED_UNKNOWN_TURNS_SUBJECT {
+        let mut items = Vec::new();
+        let mut stats = SwarmLiveness::default();
+        project_unknown_turns(db, now, &mut items, &mut stats, &[])?;
+        return Ok(items.into_iter().find(|item| item.subject == subject));
     }
     if kind == OwnerInboxKind::TaskWait {
         if let Some(task) = subject.strip_prefix("task-control:") {
@@ -286,7 +304,7 @@ pub(crate) fn project_item(
         OwnerInboxKind::UnknownTurn => (project_unknown_turns, subject),
         OwnerInboxKind::Hold => (project_holds, subject),
         OwnerInboxKind::HarnessCheck => (project_harness_checks, subject),
-        OwnerInboxKind::HarnessAuth => (super::auth_login::project_harness_auth, subject),
+        OwnerInboxKind::HarnessAuth => (project_harness_auth, subject),
         OwnerInboxKind::Agent => (project_resume_failures, subject),
         OwnerInboxKind::BlockedGoal => (project_goals, subject),
         OwnerInboxKind::Handoff => (project_handoffs, subject),
@@ -301,6 +319,9 @@ pub(crate) fn project_item(
             Some(("timer", timer)) if kind == OwnerInboxKind::Stuck => (project_timers, timer),
             Some(("artifact", id)) if kind == OwnerInboxKind::Stuck => {
                 (project_probe_recovery_artifacts, id)
+            }
+            Some(("restart-capacity", key)) if kind == OwnerInboxKind::Stuck => {
+                (project_restart_capacity, key)
             }
             Some(("launch", id)) => (project_launch_intents, id),
             Some(("assignment", timer)) => (project_assignment_waits, timer),
@@ -326,6 +347,17 @@ pub(crate) fn project_item(
         kind.as_str()
     };
     match key_kind {
+        "restart-capacity" => {
+            let Some((agent, generation)) = key.split_once(":g") else {
+                return Ok(None);
+            };
+            let (Ok(agent), Ok(generation)) =
+                (eliot_core::parse_agent_id(agent), generation.parse::<i64>())
+            else {
+                return Ok(None);
+            };
+            projector(db, now, &mut items, &mut stats, &[&agent, &generation])?;
+        }
         "harness_request" | "unknown_turn" => {
             let Some((agent, tail)) = key.split_once(":g") else {
                 return Ok(None);
@@ -660,6 +692,7 @@ fn project_supervisor_waits(
             "SELECT thread,delivery_id,admitted_at,text FROM messages
          WHERE recipient=0 AND owner_wait_closed_at IS NULL
            AND (thread GLOB 'runtime-journal:*' OR thread GLOB 'runtime-adoption:*'
+                OR thread GLOB 'handoff:agent:*'
                 OR thread GLOB 'update-stop:*' OR thread GLOB 'daemon-restart:*'
                 OR thread GLOB 'daemon-panic:*' OR thread GLOB 'disk-reserve:*'
                 OR thread GLOB 'store-writer:*')
@@ -676,6 +709,29 @@ fn project_supervisor_waits(
             crate::Error::new(ErrorCode::Corrupt, "Supervisor wait Envelope is invalid")
         })?;
         let (informational, actions) = match subject.split(':').collect::<Vec<_>>().as_slice() {
+            ["handoff", "agent", agent_id, generation] => {
+                let generation = generation.parse::<i64>().map_err(|_| {
+                    crate::Error::new(ErrorCode::Corrupt, "Handoff wait generation is invalid")
+                })?;
+                let agent = crate::parse_agent_id(agent_id)?;
+                if crate::load_agent_by_num(db, agent)?
+                    .is_none_or(|agent| agent.generation != generation || agent.archived)
+                {
+                    continue;
+                }
+                (
+                    false,
+                    vec![
+                        action("inspect", "agent.get", json!({"id": agent_id})),
+                        action(
+                            "resume",
+                            "command.submit",
+                            json!({"verb": "resume", "target": agent_id,
+                                   "expected_generation": generation, "args": {}}),
+                        ),
+                    ],
+                )
+            }
             [_, "agent", agent_id, _] => (
                 false,
                 vec![action("inspect", "agent.get", json!({"id": agent_id}))],
@@ -1016,6 +1072,7 @@ fn project_unknown_commands(
             ))
         })
         .map_err(sql_error!())?;
+    let mut skipped: Vec<(String, i64)> = Vec::new();
     for row in rows {
         let (
             id,
@@ -1063,7 +1120,11 @@ fn project_unknown_commands(
             && stop_turn.is_none()
             && let (Some(agent), Some(generation)) = (target, generation)
             && crate::capacity::has_owned_exit_and_reader_drain_tx(db, agent, generation)?
+            && queued_sends_blocked_by(db, agent, generation, &id)?.is_empty()
         {
+            if bindings.is_empty() {
+                skipped.push((id, since));
+            }
             continue;
         }
         let result = liveness::mover(
@@ -1297,6 +1358,16 @@ fn project_unknown_commands(
         }
         items.push(projected);
     }
+    if !skipped.is_empty() {
+        items.push(archived_unknown_item(
+            OwnerInboxKind::UnknownCommand,
+            ARCHIVED_UNKNOWN_COMMANDS_SUBJECT,
+            "archived_unknown_commands_retained",
+            &skipped,
+            now,
+            "No action is required: these commands stay unknown because their generations ended and were archived with proven owned exit and drained readers. If you can verify an exact outcome from retained history, resolve the individual receipt.",
+        ));
+    }
     Ok(())
 }
 
@@ -1393,7 +1464,8 @@ fn project_unknown_turns(
                   ORDER BY e.seq DESC LIMIT 1),0),
                 a.archived=1 AND a.state IN ('stopped','failed','lost')
          FROM turns t CROSS JOIN agents a INDEXED BY owner_inbox_ordinary_agent ON a.id=t.agent
-         WHERE t.state='unknown' AND json_type(a.profile_snapshot, '$._harness_check') IS NULL",
+         WHERE t.state='unknown' AND a.observe_only=0
+           AND json_type(a.profile_snapshot, '$._harness_check') IS NULL",
         "t.agent=?1 AND t.generation=?2 AND t.turn_id=?3",
         bindings,
     )?;
@@ -1409,11 +1481,16 @@ fn project_unknown_turns(
             ))
         })
         .map_err(sql_error!())?;
+    let mut skipped: Vec<(String, i64)> = Vec::new();
     for row in rows {
         let (agent, generation, turn, since, seq, archived_ended) = row.map_err(sql_error!())?;
         if archived_ended
             && crate::capacity::has_owned_exit_and_reader_drain_tx(db, agent, generation)?
+            && queued_sends_blocked_by(db, agent, generation, &turn)?.is_empty()
         {
+            if bindings.is_empty() {
+                skipped.push((format!("a{agent}:g{generation}:{turn}"), since));
+            }
             continue;
         }
         let result = liveness::mover(
@@ -1455,6 +1532,65 @@ fn project_unknown_turns(
             ));
         }
         items.push(projected);
+    }
+    if !skipped.is_empty() {
+        items.push(archived_unknown_item(
+            OwnerInboxKind::UnknownTurn,
+            ARCHIVED_UNKNOWN_TURNS_SUBJECT,
+            "archived_unknown_turns_retained",
+            &skipped,
+            now,
+            "No action is required: these turns stay unknown because their generations ended and were archived with proven owned exit and drained readers. If you can verify an exact terminal outcome from the retained native session and history, resolve the individual turn.",
+        ));
+    }
+    Ok(())
+}
+
+fn project_restart_capacity(
+    db: &Connection,
+    now: i64,
+    items: &mut dyn OwnerInboxItemSink,
+    _stats: &mut SwarmLiveness,
+    bindings: &[&dyn ToSql],
+) -> eliot_core::Result<()> {
+    let query = format!(
+        "SELECT a.id,a.generation,COALESCE(e.ts,a.updated_at),COALESCE(e.seq,0),
+                json_extract(e.data,'$.missing')
+         FROM agents a LEFT JOIN events e ON e.seq=(
+           SELECT retained.seq FROM events retained
+           WHERE retained.agent=a.id AND retained.generation=a.generation
+             AND retained.kind='capacity.retained' AND retained.source='daemon'
+           ORDER BY retained.seq DESC LIMIT 1)
+         WHERE {}",
+        super::capacity::RESTART_RETAINED_RESERVATION,
+    );
+    let mut statement = projection_query(db, &query, "a.id=?1 AND a.generation=?2", bindings)?;
+    let mut rows = statement.query(bindings).map_err(sql_error!())?;
+    while let Some(row) = rows.next().map_err(sql_error!())? {
+        let agent = format!("a{}", row.get::<_, i64>(0).map_err(sql_error!())?);
+        let generation: i64 = row.get(1).map_err(sql_error!())?;
+        let since: i64 = row.get(2).map_err(sql_error!())?;
+        let seq: i64 = row.get(3).map_err(sql_error!())?;
+        let missing: Option<String> = row.get(4).map_err(sql_error!())?;
+        let mut entry = item(
+            OwnerInboxKind::Stuck,
+            format!("restart-capacity:{agent}:g{generation}"),
+            format!("event:{seq}"),
+            now,
+            since,
+            RESTART_CAPACITY_NEEDS_OWNER,
+            None,
+            vec![action("inspect", "agent.get", json!({"id":agent}))],
+        );
+        entry.detail = Some(format!(
+            "{agent} generation {generation} still holds a capacity reservation."
+        ));
+        entry.instructions = Some(match missing {
+            Some(missing) => format!("Inspect the Agent and its custody evidence. The last probe reported {}. Swarm will release capacity after proving process exit and source drain.", eliot_core::reason_words(&missing)),
+            None => "Inspect the Agent and its custody evidence. Swarm will release capacity after proving process exit and source drain.".to_owned(),
+        });
+        entry.blocks_work = true;
+        items.push(entry);
     }
     Ok(())
 }
@@ -1645,7 +1781,13 @@ fn project_handoffs(
                           AND json_extract(withheld.data,'$.turn_id') <> ''
                           AND json_type(withheld.data,'$.task_command') = 'text'
                           AND json_extract(withheld.data,'$.task_command') <> ''
-                          AND withheld.seq < e.seq)))
+                          AND withheld.seq < e.seq))
+                OR (json_extract(e.data,'$.reason') = 'cyber_policy'
+                    AND a.state IN ('idle','lost','failed')
+                    AND EXISTS(SELECT 1 FROM events refused INDEXED BY events_agent
+                        WHERE refused.agent = e.agent AND refused.generation = e.generation
+                          AND refused.kind = 'provider.cyber_policy_refused'
+                          AND refused.seq < e.seq)))
            AND NOT EXISTS(SELECT 1 FROM events newer INDEXED BY events_agent
                WHERE newer.agent = a.id AND newer.generation = a.generation AND newer.seq > e.seq
                  AND newer.kind IN ('handoff.waiting','handoff.queued','handoff.settled'))
@@ -1674,7 +1816,7 @@ fn project_handoffs(
              AND NOT EXISTS(SELECT 1 FROM goals g WHERE g.agent=a.id AND g.generation=a.generation
                AND json_extract(g.state,'$.status') IN ('active','blocked'))
            )
-           AND (json_extract(e.data,'$.reason') <> 'provider_response_withheld'
+           AND (json_extract(e.data,'$.reason') NOT IN ('provider_response_withheld','cyber_policy')
                 OR (NOT EXISTS(SELECT 1 FROM events newer_success INDEXED BY events_agent
                         WHERE newer_success.agent = a.id AND newer_success.generation = a.generation
                           AND newer_success.seq > e.seq
@@ -1928,11 +2070,11 @@ fn project_holds(
                     'provider.hold_probe_outcome_unknown','provider.hold_cleared','provider.hold_probe_deferred')),0),
                 EXISTS(SELECT 1 FROM commands c WHERE c.id=h.probe_command AND c.state IN ('accepted','queued','dispatched')),
                 h.source, m.delivery_id, h.task_probe_op IS NOT NULL,
-                CASE WHEN h.task_only=1 AND h.kind='model_removed' THEN m.text END
+                CASE WHEN h.task_only=1 THEN m.text END
          FROM provider_holds h
          LEFT JOIN messages m ON m.thread='hold:' || h.scope
             AND m.recipient=0 AND m.owner_wait_closed_at IS NULL
-         WHERE h.state IN ('held','probing')", "h.scope=?1", bindings)?;
+         WHERE h.state IN ('held','probing') AND (h.task_only=0 OR m.delivery_id IS NOT NULL)", "h.scope=?1", bindings)?;
     let rows = stmt
         .query_map(bindings, |r| {
             Ok((
@@ -1972,7 +2114,7 @@ fn project_holds(
             source,
             delivery,
             task_probe,
-            model_removed_wait,
+            task_hold_wait,
         ) = row.map_err(sql_error!())?;
         let state = match raw_state.as_str() {
             "held" => eliot_core::ProviderHoldState::Held,
@@ -1991,6 +2133,7 @@ fn project_holds(
             "model_removed" => eliot_core::ProviderRestrictionKind::ModelRemoved,
             "model_mismatch" => eliot_core::ProviderRestrictionKind::ModelMismatch,
             "breaker" => eliot_core::ProviderRestrictionKind::Breaker,
+            "outage" => eliot_core::ProviderRestrictionKind::Outage,
             _ => {
                 return Err(crate::Error::new(
                     ErrorCode::Corrupt,
@@ -2038,10 +2181,12 @@ fn project_holds(
                 automatic_probes: u32::try_from(attempts).unwrap_or_default(),
                 probe_outcome_unknown: unknown,
             });
-            if let Some(model_removed_wait) = model_removed_wait {
-                wait = serde_json::from_str(&model_removed_wait).map_err(|_| {
-                    crate::Error::new(ErrorCode::Corrupt, "invalid model removal Hold Envelope")
-                })?;
+            if let Some(task_hold_wait) = task_hold_wait {
+                let retained: eliot_core::api::OwnerWait = serde_json::from_str(&task_hold_wait)
+                    .map_err(|_| {
+                        crate::Error::new(ErrorCode::Corrupt, "invalid Task provider Hold Envelope")
+                    })?;
+                wait.owner_action = retained.owner_action;
             }
             if task_probe && !unknown {
                 wait.next_step = "Read the result of the in-flight Task probe.".to_owned();
@@ -2214,6 +2359,76 @@ fn project_probe_recovery_artifacts(
             },
         );
         items.push(projected);
+    }
+    Ok(())
+}
+
+pub(super) fn project_harness_auth(
+    db: &Connection,
+    now: i64,
+    items: &mut dyn OwnerInboxItemSink,
+    _liveness: &mut SwarmLiveness,
+    keys: &[&dyn rusqlite::ToSql],
+) -> eliot_core::Result<()> {
+    let mut statement = db.prepare_cached(if keys.is_empty() {
+        "SELECT harness, revision, phase, first_seen, signed_out, recovered FROM harness_auth WHERE resolved=0"
+    } else {
+        "SELECT harness, revision, phase, first_seen, signed_out, recovered FROM harness_auth WHERE resolved=0 AND harness=?1"
+    }).map_err(sql_error!())?;
+    let mut rows = statement.query(keys).map_err(sql_error!())?;
+    while let Some(row) = rows.next().map_err(sql_error!())? {
+        let harness: String = row.get(0).map_err(sql_error!())?;
+        let revision: String = row.get(1).map_err(sql_error!())?;
+        let phase: String = row.get(2).map_err(sql_error!())?;
+        let first_seen: i64 = row.get(3).map_err(sql_error!())?;
+        let signed_out: bool = row.get(4).map_err(sql_error!())?;
+        let recovered: bool = row.get(5).map_err(sql_error!())?;
+        let detail = match phase.as_str() {
+            "open" => "The sign-in window is open. Complete sign-in with the vendor.",
+            "queued" if recovered => "A sign-in claim expired. Swarm queued it again.",
+            "queued" => "Swarm is waiting for the interactive desktop to handle sign-in.",
+            "claimed" => "Swarm is waiting for the desktop to confirm the sign-in window.",
+            "unknown" => {
+                "Swarm could not confirm whether the sign-in window opened. Complete sign-in with the vendor to clear this item."
+            }
+            "closed" if recovered => "The previous sign-in console process exited.",
+            "closed" => "The sign-in window closed. Swarm is checking the vendor sign-in status.",
+            "failed" => "The desktop could not open the vendor sign-in window.",
+            _ => "This installation has no supported interactive vendor sign-in command.",
+        };
+        let choices = (!matches!(phase.as_str(), "unsupported" | "unknown"))
+            .then(|| OwnerAction {
+                choice: "sign_in".to_owned(),
+                method: "auth.login".to_owned(),
+                args: json!({"harness": harness, "revision": revision}),
+                confirmation: None,
+            })
+            .into_iter()
+            .collect();
+        items.push(OwnerInboxItem {
+            kind: OwnerInboxKind::HarnessAuth,
+            subject: harness,
+            revision,
+            age_ms: now.saturating_sub(first_seen),
+            reason: if phase == "unknown" {
+                "auth_attempt_unknown"
+            } else if signed_out {
+                "auth_required"
+            } else {
+                "auth_requested"
+            }
+            .to_owned(),
+            detail: Some(detail.to_owned()),
+            recommended: None,
+            choices,
+            instructions: None,
+            envelope: None,
+            wait: None,
+            group: None,
+            blocks_work: false,
+            outcome_unknown: phase == "unknown",
+            audit_history: None,
+        });
     }
     Ok(())
 }
@@ -3074,18 +3289,31 @@ fn project_task_owner_wait(
     };
 
     let mut choices = Vec::new();
-    if row.status == TaskStatus::Held && wait.reason == "budget" {
-        project_budget_gate(db, &row.task_id, &mut wait, &mut choices)?;
-    }
+    let mut inspect_args = json!({"task_id": row.task_id});
     if matches!(
         wait.reason.as_str(),
-        "gate:accept_review" | "gate:analysis_verdict"
+        "gate" | "gate:accept_review" | "gate:analysis_verdict"
     ) && let Some(gate) = super::task_attempts::verdict_task_gate_on(db, &row.task_id)?
     {
+        let report_gate = matches!(
+            gate.subject,
+            TaskGateSubject::AcceptReview {
+                result: TaskVerdictSubject::Report { .. },
+                ..
+            }
+        );
+        if report_gate {
+            inspect_args["section"] = json!("result");
+            inspect_args["rev"] = json!(gate.rev);
+            wait.next_step = "Read the saved report to decide the acceptance Gate.".to_owned();
+            wait.owner_action = Some("Approve or reject the saved report.".to_owned());
+        }
         if super::tasks::task_infra_custody_open_on(db, &row.task_id)? {
             wait.next_step =
                 "Swarm will recheck the Gate after the assigned Runtime drains.".to_owned();
             wait.owner_action = None;
+        } else if report_gate {
+            append_task_gate_choices(&mut choices, &gate);
         } else {
             choices.push(approve_task_gate(&gate));
         }
@@ -3098,11 +3326,7 @@ fn project_task_owner_wait(
     {
         append_task_gate_choices(&mut choices, &gate);
     }
-    choices.push(action(
-        "inspect",
-        "task.get",
-        json!({"task_id": row.task_id}),
-    ));
+    choices.push(action("inspect", "task.get", inspect_args));
     let mut detail = row.detail;
     let mut executor_gate_id = None;
     if row.status == TaskStatus::Held
@@ -3211,44 +3435,6 @@ fn approve_task_gate(gate: &eliot_core::api::TaskGateView) -> OwnerAction {
         "task.gate.decide",
         json!({"task_id":gate.task_id,"expected_rev":gate.rev,"gate_id":gate.id}),
     )
-}
-
-fn project_budget_gate(
-    db: &Connection,
-    task: &str,
-    wait: &mut OwnerWait,
-    choices: &mut Vec<OwnerAction>,
-) -> eliot_core::Result<()> {
-    let budget = super::tasks::read_task_budget(db, task)?;
-    let Some(gate) = budget.gate_id else {
-        return Ok(());
-    };
-    wait.reason = "task_gate_budget_extend".to_owned();
-    if !super::task_attempts::budget_stop_settled(db, task)? {
-        wait.next_step = format!(
-            "Swarm will recheck budget Gate {gate} after the previous Task Runtime drains."
-        );
-        wait.owner_action = None;
-        return Ok(());
-    }
-    if budget.usd_left.is_some_and(|remaining| remaining <= 0.0) {
-        wait.owner_action = Some(format!(
-            "The finite USD limit is exhausted. Budget Gate {gate} only extends attempts and wall time."
-        ));
-        return Ok(());
-    }
-    choices.push(action(
-        "approve_budget",
-        "task.budget.approve",
-        json!({
-            "task_id": task, "expected_rev": budget.rev, "gate_id": gate
-        }),
-    ));
-    wait.owner_action = Some(format!(
-        "Approve budget Gate {gate} to add {} attempts and {} hours.",
-        budget.extend_attempts, budget.extend_wall_hours
-    ));
-    Ok(())
 }
 
 fn project_assignment_waits(
@@ -3540,6 +3726,51 @@ fn action(choice: &str, method: &str, args: Value) -> OwnerAction {
         },
     }
 }
+/// One low-priority item for unknown receipts skipped on archived generations
+/// with proven exit: the rows linger without an outcome, so they stay visible
+/// instead of silent. Deliberately choiceless and untallied.
+fn archived_unknown_item(
+    kind: OwnerInboxKind,
+    subject: &str,
+    reason: &str,
+    skipped: &[(String, i64)],
+    now: i64,
+    instructions: &str,
+) -> OwnerInboxItem {
+    let mut ids: Vec<&str> = skipped.iter().map(|(id, _)| id.as_str()).collect();
+    ids.sort_unstable();
+    let since = skipped.iter().map(|(_, since)| *since).min().unwrap_or(now);
+    let listed = ids
+        .iter()
+        .take(ARCHIVED_UNKNOWN_LISTED)
+        .copied()
+        .collect::<Vec<_>>()
+        .join(", ");
+    let mut detail = format!(
+        "{} retained unknown receipts on archived generations with proven exit: {listed}",
+        ids.len()
+    );
+    if ids.len() > ARCHIVED_UNKNOWN_LISTED {
+        detail.push_str(&format!(
+            " and {} more",
+            ids.len() - ARCHIVED_UNKNOWN_LISTED
+        ));
+    }
+    let mut projected = item(
+        kind,
+        subject.to_owned(),
+        eliot_core::api::inference::sha256_hex(ids.join(",").as_bytes()),
+        now,
+        since,
+        reason,
+        None,
+        Vec::new(),
+    );
+    projected.detail = Some(detail);
+    projected.instructions = Some(instructions.to_owned());
+    projected
+}
+
 #[allow(
     clippy::too_many_arguments,
     reason = "The decision item's identity, timestamps, and actions are explicit at each call site"

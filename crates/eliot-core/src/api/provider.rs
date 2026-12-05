@@ -3,8 +3,7 @@
 use super::{DEFAULT_LIMIT, MAX_LIMIT, mutations::nullable, reads::validate_identifier};
 use crate::ErrorCode;
 use crate::limits::MAX_COMMAND_ID_BYTES;
-use crate::routing::validate_provider_scope;
-use crate::{Error, ProviderHold, Result};
+use crate::{Error, ProviderHold, Result, validate_provider_scope};
 use serde::{Deserialize, Serialize};
 
 #[derive(schemars::JsonSchema, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -22,11 +21,9 @@ impl ProviderHoldsRequest {
     }
 
     pub fn validate(&self) -> Result<()> {
-        if self
-            .after
-            .as_deref()
-            .is_some_and(|scope| validate_provider_scope(scope).is_err())
-            || !(1..=MAX_LIMIT).contains(&self.effective_limit())
+        if self.after.as_deref().is_some_and(|scope| {
+            validate_provider_scope(scope, super::is_supported_harness).is_err()
+        }) || !(1..=MAX_LIMIT).contains(&self.effective_limit())
         {
             return Err(Error::new(ErrorCode::Invalid, "invalid provider hold page"));
         }
@@ -56,7 +53,6 @@ impl ProviderHoldsRequest {
 }
 
 #[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct ProviderHoldsResponse {
     pub holds: Vec<ProviderHold>,
     #[serde(deserialize_with = "nullable")]
@@ -96,7 +92,7 @@ pub struct ProviderClearHoldRequest {
 impl ProviderClearHoldRequest {
     pub fn validate(&self) -> Result<()> {
         validate_identifier(&self.id, "invalid provider hold write id")?;
-        validate_provider_scope(&self.scope)?;
+        validate_provider_scope(&self.scope, super::is_supported_harness)?;
         if self
             .expected_probe_command
             .as_deref()

@@ -9,6 +9,7 @@ use eliot_core::{Error, FailureOrigin, Result};
 
 use crate::DataDir;
 pub use crate::data_dir::{check_acl_repair_target, repairable_data_dir_acl};
+pub use crate::platform::daemon_now_ms;
 
 /// Failure location for the daemon's validation of its startup config.
 pub const CONFIG_STARTUP_LOCATION: &str = "daemon.start.config";
@@ -73,8 +74,7 @@ pub async fn ensure_running(data_dir: &Path, swarm_executable: &Path) -> Result<
     if acl_problem.is_none() && probe(data_dir).await? {
         return Ok(false);
     }
-    let started = daemon_now_ms();
-    start_daemon_process(swarm_executable, data_dir)?;
+    let started = start_daemon_process(swarm_executable, data_dir).await?;
     let deadline = tokio::time::Instant::now() + STARTUP_WAIT;
     loop {
         if daemon_ready(data_dir).await {
@@ -218,12 +218,6 @@ pub const STARTUP_WAIT: Duration = Duration::from_secs(30);
 const STARTUP_POLL: Duration = Duration::from_millis(200);
 pub const STARTUP_RPC_TIMEOUT: Duration = Duration::from_secs(2);
 
-pub fn daemon_now_ms() -> u128 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |time| time.as_millis())
-}
-
 pub async fn probe_status(
     data_dir: &Path,
 ) -> std::result::Result<Result<DaemonStatusResponse>, tokio::time::error::Elapsed> {
@@ -245,13 +239,35 @@ pub async fn pause_before_probe(deadline: tokio::time::Instant) {
     .await;
 }
 
-/// Start the exact Swarm executable supplied by the caller.
-pub fn start_daemon_process(executable: &Path, data_dir: &Path) -> Result<()> {
+/// Start the supplied Swarm executable and return the start time for diagnostics.
+pub async fn start_daemon_process(executable: &Path, data_dir: &Path) -> Result<u128> {
+    // Owner stop is acknowledged before the daemon releases its lock. Read the
+    // recorded identity before the marker, which the next daemon clears before
+    // publishing its own identity.
+    if let Ok(Some(previous)) = crate::daemon_info(data_dir)
+        && crate::owner_stopped(data_dir)
+        && crate::daemon_alive(&previous)?
+    {
+        tokio::time::timeout(
+            STARTUP_WAIT,
+            crate::process::wait_for_daemon_exit(&previous),
+        )
+        .await
+        .map_err(|_| {
+            Error::new(
+                ErrorCode::Timeout,
+                format!("daemon PID {} did not exit after Owner stop", previous.pid),
+            )
+        })?;
+    }
+
+    let started = daemon_now_ms();
     #[cfg(windows)]
-    return crate::platform::windows::start_background_daemon_executable(executable, data_dir);
+    crate::platform::windows::start_background_daemon_executable(executable, data_dir)?;
     #[cfg(not(windows))]
     crate::start_detached_daemon(executable, data_dir)
-        .map_err(|error| crate::io_error("start background daemon", error))
+        .map_err(|error| crate::io_error("start background daemon", error))?;
+    Ok(started)
 }
 
 /// The separate operator transition fence coordinates with update and cleanup.

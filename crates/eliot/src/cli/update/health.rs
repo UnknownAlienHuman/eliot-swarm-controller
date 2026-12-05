@@ -9,8 +9,7 @@ use tokio::{
     time::{Instant, sleep_until, timeout, timeout_at},
 };
 
-use super::Failure;
-use eliot_core::{Error, ErrorCode};
+use super::{Failure, StoppedAgent};
 
 const RPC: &str = "daemon.update.health";
 const OBSERVE_FOR: Duration = Duration::from_secs(30);
@@ -28,13 +27,9 @@ pub(super) async fn readiness(path: &Path) -> Result<(String, bool), Failure> {
             admission,
             store_write_faulted,
         }) => Ok((admission, store_write_faulted)),
-        Ok(_) => Err(Failure::for_read(
-            Error::new(
-                ErrorCode::Unknown,
-                "CLI older than daemon, install the new CLI",
-            )
-            .with_where("client.rpc.decode_result"),
-        )),
+        Ok(_) => Err(Failure::for_read(eliot_client::unreadable_daemon_result(
+            RPC,
+        ))),
         Err(error) => Err(Failure::for_read(error)),
     }
 }
@@ -188,7 +183,11 @@ pub(super) async fn capture_previous(path: &Path) -> PreviousHealth {
     }
 }
 
-pub(super) async fn assess_update(path: &Path, previous: PreviousHealth) -> HealthReport {
+pub(super) async fn assess_update(
+    path: &Path,
+    previous: PreviousHealth,
+    stopped: &[StoppedAgent],
+) -> HealthReport {
     let deadline = Instant::now() + OBSERVE_FOR;
     let (mut last_requested, mut last_attempts, mut last_summary) =
         (0, Vec::new(), UpdateStartSummary::default());
@@ -238,7 +237,30 @@ pub(super) async fn assess_update(path: &Path, previous: PreviousHealth) -> Heal
                 samples
             };
             let count = samples.len();
-            let evidence = probes(path, samples, probe_deadline).await;
+            // The exact generations this update stopped are covered by the
+            // separate continuation readback. A probe would race their Resume.
+            let (retired, samples): (Vec<_>, Vec<_>) = samples.into_iter().partition(|sample| {
+                stopped.iter().any(|agent| {
+                    agent.stop_confirmed
+                        && agent.agent.id == sample.agent
+                        && agent.agent.generation == sample.generation
+                })
+            });
+            let mut evidence = probes(path, samples, probe_deadline).await;
+            evidence.extend(retired.into_iter().map(|subject| {
+                UpdateStartEvidence {
+                    subject,
+                    state: UpdateStartState::NotDispatched,
+                    code: None,
+                    origin: None,
+                    command_id: None,
+                    message: Some(
+                        "Generation stopped by this update. Continuation is read back separately."
+                            .to_owned(),
+                    ),
+                }
+            }));
+            evidence.sort_by(|a, b| a.subject.agent.cmp(&b.subject.agent));
             let summary = summary_from_evidence(&evidence);
             break (
                 "readiness_probes",

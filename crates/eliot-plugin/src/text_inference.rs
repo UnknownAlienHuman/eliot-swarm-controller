@@ -2,11 +2,7 @@
 
 use eliot_core::ErrorCode;
 use eliot_core::{Error, Result};
-use std::{
-    ffi::OsString,
-    path::{Path, PathBuf},
-    sync::OnceLock,
-};
+use std::{ffi::OsString, path::PathBuf, sync::OnceLock};
 
 pub struct TextResult {
     pub text: String,
@@ -18,9 +14,8 @@ pub struct TextInferenceAdapter {
     pub executable_key: &'static str,
     pub decode_route: fn(&[u8]) -> Option<PathBuf>,
     pub invalid_executable: &'static str,
-    pub credentials_file: &'static str,
     pub arguments: fn() -> Vec<String>,
-    pub environment: fn(&Path) -> Vec<(&'static str, OsString)>,
+    pub environment: fn() -> Vec<(&'static str, OsString)>,
     pub result: fn(&[u8], usize) -> Result<TextResult>,
 }
 

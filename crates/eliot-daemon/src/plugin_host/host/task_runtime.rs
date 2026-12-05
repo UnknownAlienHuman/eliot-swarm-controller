@@ -9,21 +9,23 @@ use super::{
 use crate::common::now_ms;
 use crate::platform;
 use eliot_core::{
-    AttemptStatus, CommandScope, Error, ErrorCode, ProcessIdentity, Result, RuntimeDeadlines,
-    SecretPolicy, TaskAttemptInitialSendParams, TaskAttemptStartParams, TaskNativeSession,
-    TaskRevisionAck, TaskRevisionChangedParams,
+    AttemptRole, AttemptStatus, CommandScope, Error, ErrorCode, ProcessIdentity, Result,
+    RuntimeDeadlines, SecretPolicy, TaskAttemptInitialSendParams, TaskAttemptStartParams,
+    TaskNativeSession, TaskRevisionAck, TaskRevisionChangedParams,
     api::{
-        RouteExecutableIdentity, RouteQualificationBinding, TaskDefinition, TaskTurnAction,
-        TaskTurnControlReceipt,
+        RouteExecutableIdentity, RouteQualificationBinding, TaskDefinition, TaskKind,
+        TaskTurnAction, TaskTurnControlReceipt,
     },
 };
 use eliot_plugin::sync::LockExt;
-use eliot_store::{Store, TaskDispatchState, TaskIntentKind, TaskTurnAdmission};
+use eliot_store::{Store, TaskDispatchState, TaskIntentKind, TaskIntentWork, TaskTurnAdmission};
 use serde_json::{Map, Value};
 use std::{path::PathBuf, sync::Arc, time::Duration};
 use tokio::sync::Mutex;
 use tokio::time::Instant;
 use ulid::Ulid;
+
+const REPORT_SUBMISSION_GUIDANCE: &str = "\n\nSubmit the complete report required by the Task criteria in task.done text. Swarm saves that text as the report artifact. Include the findings and evidence themselves. A link, file path, or note that the report was sent elsewhere does not deliver the report.";
 
 #[derive(Clone, Debug)]
 pub(crate) struct TaskAttemptRuntime {
@@ -46,6 +48,8 @@ pub(crate) struct TaskAttemptRuntime {
     pub stop_op_id: String,
     /// Required to resume a previously recorded native session; never inferred.
     pub resume_session: Option<TaskNativeSession>,
+    pub external_adoption: bool,
+    pub retained_adopted_workspace: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -129,7 +133,7 @@ fn current_task_input_context(
     store: &Store,
     scope: &CommandScope,
     runtime: &ProcessIdentity,
-) -> Result<(CommandScope, TaskDefinition)> {
+) -> Result<(CommandScope, TaskDefinition, AttemptRole)> {
     let unauthorized = || {
         Error::new(
             ErrorCode::NativeNotDispatched,
@@ -160,11 +164,11 @@ fn current_task_input_context(
                 TaskDispatchState::Sending | TaskDispatchState::Applied
             ) | (TaskIntentKind::RevisionChanged, TaskDispatchState::Applied)
         )
-        || store.task_source_runtime(&intent.scope)?.is_none()
+        || !store.task_input_uses_current_source(&intent.scope)?
     {
         return Err(unauthorized());
     }
-    Ok((intent.scope, definition))
+    Ok((intent.scope, definition, attempt.role))
 }
 
 impl PluginHost {
@@ -480,7 +484,7 @@ impl PluginHost {
             )
         })?;
         let deadline = Instant::now() + Duration::from_secs(90);
-        let value = tokio::time::timeout_at(deadline, async {
+        let result = tokio::time::timeout_at(deadline, async {
             client
                 .begin_task_effect(scope, op_id, METHOD, &params)
                 .await?;
@@ -492,7 +496,17 @@ impl PluginHost {
             client.call(METHOD, params, deadline).await
         })
         .await
-        .map_err(|_| Error::new(ErrorCode::Unknown, "Task input deadline elapsed"))??;
+        .map_err(|_| Error::new(ErrorCode::Unknown, "Task input deadline elapsed"))?;
+        if result
+            .as_ref()
+            .is_err_and(eliot_core::api::harness::is_codex_account_fence)
+        {
+            let mut store = self.state.store.lock().await;
+            current_task_input_context(&store, scope, &runtime)?;
+            let events = store.hold_task_provider_auth(scope, now_ms())?;
+            self.state.bus.publish(&events);
+        }
+        let value = result?;
         value
             .get("turn_id")
             .and_then(Value::as_str)
@@ -514,7 +528,7 @@ impl PluginHost {
         text: &str,
     ) -> Result<String> {
         let (client, runtime) = self.task_input_runtime(scope)?;
-        let (scope, definition) = current_task_input_context(store, scope, &runtime)?;
+        let (scope, definition, role) = current_task_input_context(store, scope, &runtime)?;
         let policy = SecretPolicy::new(
             self.state
                 .secrets
@@ -524,6 +538,9 @@ impl PluginHost {
         );
         let evidence = store.task_result(&scope.task)?;
         let mut text = text.to_owned();
+        if role == AttemptRole::Executor && definition.kind == TaskKind::Report {
+            text.push_str(REPORT_SUBMISSION_GUIDANCE);
+        }
         text.push_str(&crate::work_truth::render_task_input_context(
             &scope,
             &definition,
@@ -660,7 +677,11 @@ impl PluginHost {
             process: None,
             pre_native_auth_exit: None,
             exit_code: None,
-            native_session: request.resume_session.clone(),
+            native_session: if request.external_adoption {
+                None
+            } else {
+                request.resume_session.clone()
+            },
             first_turn_id: None,
             state: TaskRuntimeState::Refused,
         };
@@ -943,11 +964,12 @@ impl PluginHost {
                 credential: credential.clone(),
             },
         )?;
-        let _manifest = client
+        let manifest = client
             .call(
                 "initialize",
                 serde_json::json!({
-                    "protocol": "eliot-plugin/1",
+                    "protocol": eliot_plugin::protocol::PLUGIN_PROTOCOL,
+                    "protocol_range": eliot_plugin::protocol::PLUGIN_PROTOCOL_RANGE,
                     "credential": credential,
                     "instance_dir": instance_dir.to_string_lossy(),
                     "store_root": self.state.data_root.join("plugins").to_string_lossy(),
@@ -956,6 +978,7 @@ impl PluginHost {
                 Instant::now() + Duration::from_secs(30),
             )
             .await?;
+        super::compatible_manifest(manifest, harness)?;
         let start_params = TaskAttemptStartParams {
             scope: request.scope.clone(),
             deadlines: request.deadlines,
@@ -967,6 +990,9 @@ impl PluginHost {
             task_data_scope: eliot_client::identity_data_scope(&self.state.data_root),
             native_session: request.resume_session.clone(),
             task_hook_surface: request.qualification.task_hook_surface(),
+            task_hook_config: request.qualification.task_hook_config,
+            external_adoption: request.external_adoption,
+            retained_adopted_workspace: request.retained_adopted_workspace,
         };
         let native = self
             .retained_task_plugin(&request.scope)?
@@ -982,33 +1008,41 @@ impl PluginHost {
                 })?,
             )
             .await;
-        let native = match native {
-            Ok(native) => native,
+        let native_session = match native {
+            Ok(native) => TaskNativeSession {
+                native_scope: native
+                    .get("native_scope")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| {
+                        Error::new(ErrorCode::NativeReadback, "Task start omitted native scope")
+                    })?
+                    .to_owned(),
+                native_ref: native
+                    .get("native_ref")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| {
+                        Error::new(
+                            ErrorCode::NativeReadback,
+                            "Task start omitted native session ID",
+                        )
+                    })?
+                    .to_owned(),
+            },
             Err(error) if pre_native_auth_refusal(&error).is_some() => return Err(error),
-            Err(error) => {
-                return Err(error.with_code(ErrorCode::Unknown));
-            }
-        };
-        let native_session = TaskNativeSession {
-            native_scope: native
-                .get("native_scope")
-                .and_then(Value::as_str)
-                .ok_or_else(|| {
-                    Error::new(ErrorCode::NativeReadback, "Task start omitted native scope")
-                })?
-                .to_owned(),
-            native_ref: native
-                .get("native_ref")
-                .and_then(Value::as_str)
-                .ok_or_else(|| {
-                    Error::new(
-                        ErrorCode::NativeReadback,
-                        "Task start omitted native session ID",
-                    )
-                })?
-                .to_owned(),
+            Err(error) => match self.read_live_task_start(&request.scope).await {
+                Ok(Some(session)) => session,
+                _ => return Err(error.with_code(ErrorCode::Unknown)),
+            },
         };
         native_session.validate()?;
+        if (request.external_adoption || request.retained_adopted_workspace)
+            && request.resume_session.as_ref() != Some(&native_session)
+        {
+            return Err(Error::new(
+                ErrorCode::SourceIntegrity,
+                "Task adoption returned a different native session",
+            ));
+        }
         let revised = self
             .record_native_session(&request.scope, &native_session)
             .await?;
@@ -1094,6 +1128,16 @@ impl PluginHost {
             let mut store = self.state.store.lock().await;
             let text = if request.resume_session.is_some() {
                 self.prepare_task_input_context(&store, &request.scope, &request.initial_input)
+            } else if intent.attempt.role == AttemptRole::Executor {
+                store
+                    .task_definition(&request.scope.task)
+                    .map(|(_, definition)| {
+                        let mut text = request.initial_input.clone();
+                        if definition.kind == TaskKind::Report {
+                            text.push_str(REPORT_SUBMISSION_GUIDANCE);
+                        }
+                        text
+                    })
             } else {
                 Ok(request.initial_input.clone())
             };
@@ -1125,6 +1169,9 @@ impl PluginHost {
             .await;
         let turn = match turn {
             Ok(turn) => turn,
+            Err(error) if eliot_core::api::harness::is_codex_account_fence(&error) => {
+                return Err(error);
+            }
             Err(error) => {
                 if let Some(native_session) = receipt.native_session.as_ref()
                     && self
@@ -1136,12 +1183,11 @@ impl PluginHost {
                     // the Store already owns the replacement revision.
                     return Ok(());
                 }
-                let _ = self
-                    .state
-                    .store
-                    .lock()
-                    .await
-                    .mark_task_turn_unknown(&request.scope, now_ms());
+                let _ = self.state.store.lock().await.mark_task_turn_unknown(
+                    &request.scope,
+                    &request.initial_turn_op_id,
+                    now_ms(),
+                );
                 return Err(error.with_code(ErrorCode::Unknown));
             }
         };
@@ -1355,7 +1401,7 @@ impl PluginHost {
                     slot.insert(RunningPlugin::Task(TaskPluginEntry {
                         endpoint: endpoint.clone(),
                         process: Arc::clone(&process),
-                        identity,
+                        identity: identity.clone(),
                         instance_dir: instance_dir.clone(),
                     }));
                 }
@@ -1390,10 +1436,36 @@ impl PluginHost {
                 drained,
             },
         ));
+        let state = Arc::downgrade(&self.state);
+        let runtime = scope.clone();
         tokio::spawn(async move {
             endpoint.client.wait_closed().await;
-            if let Some(process) = process.upgrade() {
-                process.lock().await.observe_exit(&owner, &endpoint).await;
+            let (Some(process), Some(state)) = (process.upgrade(), state.upgrade()) else {
+                return;
+            };
+            let closed = {
+                let mut process = process.lock().await;
+                process.observe_exit(&owner, &endpoint).await;
+                process.family_closed
+            };
+            if !closed {
+                return;
+            }
+            let result = {
+                let mut store = state.store.lock().await;
+                defer_exited_task_runtime(&mut store, &runtime, &identity)
+            };
+            match result {
+                Ok(events) => state.bus.publish(&events),
+                Err(error) => crate::logging::record(
+                    &SecretPolicy::new(endpoint.source_credentials.iter()),
+                    "task.plugin_exit_recovery",
+                    &[
+                        ("context_id", &runtime.task),
+                        ("attempt", &runtime.attempt_id),
+                    ],
+                    Some(&error),
+                ),
             }
         });
         Ok(client)
@@ -1406,7 +1478,8 @@ impl PluginHost {
         readback: &CommandScope,
     ) -> Result<Option<Vec<eliot_core::Event>>> {
         use eliot_plugin::peer::journal::Binding;
-        if !self.detached_runtime_enabled(&intent.attempt.route_binding.harness) {
+        let harness = &intent.attempt.route_binding.harness;
+        if !self.detached_runtime_enabled(harness) {
             return Ok(None);
         }
         let identity = intent.process_identity.clone().ok_or_else(|| {
@@ -1435,11 +1508,12 @@ impl PluginHost {
                 return Ok(None);
             }
             let value = super::read_runtime_start(&client, &binding).await?;
+            let session = task_session_readback(&value, harness)?;
             let change = self.state.store.lock().await.settle_task_start_adoption(
                 scope,
                 readback,
                 &identity,
-                &task_session_readback(&value),
+                &session,
                 now_ms(),
             )?;
             return Ok(change.value.then_some(change.events));
@@ -1460,7 +1534,7 @@ impl PluginHost {
         let (reader, writer) = tokio::io::split(stream);
         let connection = super::PluginConnection::new(reader, writer);
         let value = super::read_runtime_start(&connection.client(), &binding).await?;
-        let session = task_session_readback(&value);
+        let session = task_session_readback(&value, harness)?;
         let journal = open_runtime_journal(&self.state.data_root, binding, false)
             .await?
             .ok_or_else(|| {
@@ -1677,13 +1751,30 @@ impl PluginHost {
             }
         };
         let target = target.ok_or_else(|| missing.clone())?;
-        let outcome = self.task_turn_evidence(&target).await?.ok_or(missing)?;
+        let outcome = match self.task_turn_evidence(&target).await {
+            Ok(outcome) => outcome,
+            Err(error)
+                if matches!(
+                    error.code,
+                    ErrorCode::Unavailable
+                        | ErrorCode::Timeout
+                        | ErrorCode::Cancelled
+                        | ErrorCode::Unsupported
+                ) =>
+            {
+                None
+            }
+            Err(error) => return Err(error),
+        };
+        if outcome.is_none() && runtime.is_none() {
+            return Err(missing);
+        }
         if let Some(event) = self
             .state
             .store
             .lock()
             .await
-            .record_task_terminal_readback(scope, exited, &target, outcome, now_ms())?
+            .record_task_terminal_after_exit(scope, exited, &target, outcome, now_ms())?
         {
             self.state.bus.publish(&[event]);
         }
@@ -1831,6 +1922,28 @@ impl PluginHost {
     }
 }
 
+fn defer_exited_task_runtime(
+    store: &mut Store,
+    runtime: &CommandScope,
+    identity: &ProcessIdentity,
+) -> Result<Vec<eliot_core::Event>> {
+    // A planned Stop owns its exit. Reconcile only an applied start still
+    // bound to this process, through the controller's original-start readback.
+    if !store.task_runtime_intent(runtime)?.is_some_and(|intent| {
+        intent.dispatch_state == TaskDispatchState::Applied
+            && intent.attempt.status == AttemptStatus::Running
+            && intent.process_identity.as_ref() == Some(identity)
+    }) {
+        return Ok(Vec::new());
+    }
+    store.defer_task_runtime_intent(
+        runtime,
+        TaskIntentWork::RecoverStart,
+        "The original Task Runtime exited",
+        now_ms(),
+    )
+}
+
 fn pre_native_auth_refusal(error: &Error) -> Option<&str> {
     if error.code != ErrorCode::AuthRequired {
         return None;
@@ -1908,14 +2021,20 @@ pub(crate) fn task_scope_key(scope: &CommandScope) -> String {
 }
 
 #[cfg(any(windows, target_os = "linux"))]
-fn task_session_readback(value: &Value) -> TaskNativeSession {
-    TaskNativeSession {
+fn task_session_readback(value: &Value, harness: &str) -> Result<TaskNativeSession> {
+    if let Some(manifest) = value.get("manifest") {
+        super::compatible_manifest(manifest.clone(), harness)?;
+    } else {
+        // Earlier Task Runtime readbacks omit the manifest and ran only v1.0.
+        eliot_plugin::protocol::validate_plugin_protocol(eliot_plugin::protocol::PLUGIN_PROTOCOL)?;
+    }
+    Ok(TaskNativeSession {
         native_scope: value["native_scope"]
             .as_str()
             .unwrap_or_default()
             .to_owned(),
         native_ref: value["native_ref"].as_str().unwrap_or_default().to_owned(),
-    }
+    })
 }
 
 fn task_native_session(

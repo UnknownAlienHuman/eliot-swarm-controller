@@ -1,5 +1,7 @@
 # Нативный адаптер Muse Code (MSP)
 
+Отдельный вариант через Gadget SDK/Home Link — это чат и устройство, не этот MSP harness; см. [оценку Gadget SDK](muse-gadget.md).
+
 **Зачем.** Подключить локальный Muse Code через его MSP JSON-RPC протокол по stdio. Это отдельный harness, не ACP и не hosted cloud agent.
 
 **Владеет.** MSP session lifecycle, native turn ids, cursor-based view events, bounded readback, resume preflight и перевод native errors/events в Runtime, Delivery и Attempt.
@@ -17,6 +19,7 @@
 - turn/steer {commandId, sessionId, expectedTurnId, input} → result with absorbed turnId. Пара sessionId/expectedTurnId обязательна, чтобы поздний steer не попал в следующий ход.
 - turn/cancel {commandId, sessionId, turnId} → admission response. Terminal turn/completed и дочитанный view stream устанавливают исход хода; completed/failed не переименовываются в cancelled. Для mode=stop дополнительно подтверждается выход принадлежащих runtime процессов/custody; terminal turn сам по себе не освобождает Workspace.
 - view/page и view/readback читают события после сохранённого cursor. Уникальность события и source receipt связывают event stream с commit-before-ack.
+- Retained Task corrections travel as text parts in the original scoped turn/start. An exact native start retains the turn fact and correction receipt together in the Task Runtime journal. After a lost response, the adapter reads the original session and command ID. An unresolved read leaves the input pending.
 - item/readOutput — read-only запрос диапазона stored output; maximum page size 6 MiB. Сохраняются только безопасные content headers/пути, не полный body инструмента.
 - approval/request и userInput/request сохраняют точные session/turn/request id и предложенные choices. Если запрос действительно ждёт человека, Task получает blocked:permission/owner, а владелец отвечает через существующий native reply bridge; разрешённое native policy действие не получает второго Swarm approval. Ответ допускает только предложенные варианты, все обязательные вопросы и one-shot reply. Capability объявляется после квалификации этой схемы; неподдержанный запрос получает явный unsupported, а не поддельное одобрение или молчаливый отказ всей сессии.
 

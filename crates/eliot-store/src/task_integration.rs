@@ -12,11 +12,12 @@ use super::check_runs::{
     TaskCheckReceipt, TaskCheckRun, TaskCheckStep, begin_frozen_check_tx, ci_stale,
     clean_secret_scan_receipt_on, enqueue_integration_checks, integration_check_work_on,
     passing_external_ci_on, prepare_external_ci_tx, publication_check_receipts_on,
+    restore_unsent_rebuild_checks_tx, retry_interrupted_integration_check_tx,
     settle_external_ci_tx, settle_integration_check_tx, supersede_integration_checks_tx,
 };
 use super::task_attempts::{accepted_code_review_on, load_task_execution_state_on};
 use super::tasks::{
-    apply_task_execution_state_tx, budget_workflow, set_integration_task_result_tx,
+    accepted_task_workflow, apply_task_execution_state_tx, set_integration_task_result_tx,
     set_publication_result_tx, settle_deferred_integration_controls_tx, sync_task_wait_tx,
     sync_timed_task_wait_tx, task_owner_wait_on, task_result_on, task_summary,
 };
@@ -226,6 +227,15 @@ pub enum TaskPushAdmission {
     Settled(Vec<Event>),
 }
 
+pub enum TaskPublicationWork {
+    Step(Box<TaskIntegrationStep>),
+    Candidate {
+        task_id: String,
+        project_id: String,
+        common_dir: String,
+    },
+}
+
 pub struct TaskPushTarget<'a> {
     pub transport: &'a FrozenGitFetch,
     pub old_oid: &'a str,
@@ -239,9 +249,37 @@ enum CiReadback {
 }
 
 impl Store {
-    pub fn integration_candidates(&self) -> Result<Vec<(String, String, String)>> {
+    pub fn task_publication_work(&self, after: Option<&str>) -> Result<Vec<TaskPublicationWork>> {
         self.ensure_committed_reads()?;
-        publication_queue_heads(&self.connection, None)
+        let mut statement = db!(self.connection.prepare_cached(&format!(
+            "{PUBLICATION_QUEUE_HEADS}, work AS (
+                 SELECT common_dir,id AS operation_id,NULL AS project_id FROM integration_steps
+                 WHERE kind<>'cleanup' AND state IN ('planned','sending','unknown')
+                   AND NOT COALESCE(outcome='remote_unreadable' AND state<>'unknown',0)
+                 UNION ALL
+                 SELECT common_dir,task_id,project_id FROM queued_publications
+             )
+             SELECT common_dir,operation_id,project_id FROM work
+             ORDER BY (?1 IS NOT NULL AND common_dir<=?1),common_dir,operation_id LIMIT 32"
+        )));
+        let rows = db!(statement.query_map([after], |row| Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, Option<String>>(2)?,
+        ))));
+        rows.map(|row| {
+            let (common_dir, id, project_id) = row.map_err(sql_error!())?;
+            match project_id {
+                Some(project_id) => Ok(TaskPublicationWork::Candidate {
+                    task_id: id,
+                    project_id,
+                    common_dir,
+                }),
+                None => read_step(&self.connection, &id)
+                    .map(|step| TaskPublicationWork::Step(Box::new(step))),
+            }
+        })
+        .collect()
     }
 
     pub fn integration_candidate(&self, task: &str) -> Result<TaskPublicationCandidate> {
@@ -249,26 +287,19 @@ impl Store {
         current_candidate(&self.connection, task)
     }
 
-    pub fn integration_steps(
-        &self,
-        origin_recovery: bool,
-        now: i64,
-    ) -> Result<Vec<TaskIntegrationStep>> {
+    pub fn expired_origin_step(&self, now: i64) -> Result<Option<TaskIntegrationStep>> {
         self.ensure_committed_reads()?;
-        let mut statement = db!(self.connection.prepare_cached(
-            "SELECT id FROM integration_steps WHERE kind<>'cleanup' AND state IN ('planned','sending','unknown')
-               AND COALESCE(outcome='remote_unreadable' AND state<>'unknown',0)=?1
-               AND (NOT ?1 OR updated_at<=?2)
-             ORDER BY updated_at,id LIMIT ?3"
-        ));
         let due = now.saturating_sub(ORIGIN_RECOVERY_BACKOFF_MS);
-        let limit = if origin_recovery { 1 } else { 32 };
-        let rows = db!(
-            statement.query_map(params![origin_recovery, due, limit], |r| r
-                .get::<_, String>(0))
-        );
-        rows.map(|row| read_step(&self.connection, &row.map_err(sql_error!())?))
-            .collect()
+        let id: Option<String> = db!(self.connection.query_row(
+            "SELECT id FROM integration_steps WHERE kind<>'cleanup' AND state IN ('planned','sending')
+               AND outcome='remote_unreadable' AND updated_at<=?1
+             ORDER BY updated_at,id LIMIT 1",
+            [due],
+            |row| row.get(0),
+        ).optional());
+        id.as_deref()
+            .map(|id| read_step(&self.connection, id))
+            .transpose()
     }
 
     pub fn integration_step(&self, id: &str) -> Result<TaskIntegrationStep> {
@@ -280,18 +311,6 @@ impl Store {
         self.ensure_committed_reads()?;
         let summary = task_summary(&self.connection, &step.candidate.author.task)?;
         verify_publication_target(&self.connection, &summary.project_id, &step.transport)?;
-        if step.transport.hardened.is_some()
-            && matches!(
-                step.phase,
-                IntegrationPhase::BranchPlanned | IntegrationPhase::PrPlanned
-            )
-        {
-            return Err(Error::new(
-                ErrorCode::Unsupported,
-                "The hardened route authorizes direct main publication only",
-            )
-            .with_where("publication.hardened.forge_steps"));
-        }
         Ok(())
     }
 
@@ -455,7 +474,7 @@ impl Store {
             let task = &candidate.author.task;
             let state = load_task_execution_state_on(tx, task)?;
             if current_candidate(tx, task)? != *candidate
-                || publication_queue_heads(tx, Some(task))?.is_empty()
+                || !queued_publication_head_on(tx, task)?
                 || transport.advertised_oid != candidate.base
                 || transport.source_ref != "refs/heads/main"
             {
@@ -554,11 +573,7 @@ impl Store {
             verify_admission(tx, &step.candidate, &step.transport)?;
             let scope = rebuild_scope(&step);
             let workflow_rev = step.candidate.workflow_rev;
-            let subject = json!({
-                "task":scope.task,"rev":scope.rev,"gen":scope.r#gen,"attempt_id":scope.attempt_id,
-                "kind":"change","base":rebuild.base,"tree":rebuild.tree,"commit":rebuild.commit,
-                "payload_digest":null,"workflow_rev":workflow_rev,
-            });
+            let subject = rebuild_check_subject(&scope, &rebuild, workflow_rev);
             let check_runs = enqueue_integration_checks(tx, &scope, &subject, workflow_rev)?;
             let admission = RebuildAdmission { rebuild, check_runs, carried_review: None };
             db!(tx.execute(
@@ -611,16 +626,92 @@ impl Store {
         run: &TaskCheckRun,
         outcome: TaskCheckOutcome,
         now: i64,
-    ) -> Result<bool> {
+    ) -> Result<Vec<Event>> {
         self.task_write(|tx| {
-            let step = read_step(tx, id)?;
+            let mut step = read_step(tx, id)?;
             require_rebuild(&step)?;
             let current = integration_check_work_on(tx, &rebuild_scope(&step), &step.rebuild_checks, step.candidate.workflow_rev)?;
-            if !matches!(current, TaskCheckStep::Run(current) if current.id == run.id && current.subject_key == run.subject_key && current.running) {
-                return Ok(false);
+            if !matches!(current, TaskCheckStep::Run(current) if current.id == run.id && current.subject_key == run.subject_key && current.running)
+                || !settle_integration_check_tx(tx, run, outcome, now)?
+            {
+                return Ok(Vec::new());
             }
-            settle_integration_check_tx(tx, run, outcome, now)
+            if let Some(events) = cancel_preparation_tx(tx, &step, now)? {
+                return Ok(events);
+            }
+            Ok(retry_rebuild_check(tx, &mut step, &run.id, now)?.into_iter().collect())
         })
+    }
+
+    /// Reopen a rebuild that an older release held after resolving the
+    /// interrupted local check. An edited, superseded or occupied subject stays held.
+    pub fn recover_held_rebuilds(&mut self, now: i64) -> Result<Vec<Event>> {
+        self.ensure_task_control_durable()?;
+        let candidates = {
+            let mut statement = db!(self.connection.prepare_cached(
+                "SELECT s.id,t.id,c.id FROM integration_steps s JOIN tasks t ON t.id=s.task_id
+                 JOIN json_each(s.admissions,'$.check_runs') r
+                 JOIN check_runs c ON c.id=r.value AND c.task_id=t.id AND c.rev=t.rev AND c.gen=t.gen
+                 WHERE s.kind='merge_test' AND s.state='failed' AND s.outcome='unexpected'
+                   AND t.status='held' AND t.held_reason='integration_unexpected'
+                   AND s.rev=t.rev AND s.gen=t.gen AND s.updated_at=t.updated_at
+                   AND c.detector_fingerprint='integration' AND c.status='error' AND c.reason=?1
+                   AND json_extract(c.local_receipt,'$.cleanup_pending')=0
+                   AND json_extract(c.local_receipt,'$.completed.Error')=?1
+                   AND NOT EXISTS (SELECT 1 FROM integration_steps newer
+                       WHERE newer.task_id=s.task_id AND newer.rev=s.rev AND newer.gen=s.gen AND newer.id>s.id)
+                   AND NOT EXISTS (SELECT 1 FROM integration_steps active WHERE active.common_dir=s.common_dir
+                       AND active.kind<>'cleanup' AND active.state IN ('planned','sending','unknown'))
+                 ORDER BY s.updated_at,s.id LIMIT 32",
+            ));
+            let rows = db!(
+                statement.query_map([super::check_runs::CHECK_INTERRUPTED], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                    ))
+                })
+            );
+            db!(rows.collect::<rusqlite::Result<Vec<_>>>())
+        };
+        let mut events = Vec::new();
+        for (id, task, interrupted) in candidates {
+            let recovered = self.task_write(|tx| {
+                let state = load_task_execution_state_on(tx, &task)?;
+                let active = db!(tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM integration_steps active, integration_steps original
+                     WHERE original.id=?1 AND active.common_dir=original.common_dir AND active.kind<>'cleanup'
+                       AND active.state IN ('planned','sending','unknown'))",
+                    [&id], |row| row.get::<_, bool>(0),
+                ));
+                if active || integration_control_pending(tx, &task)? {
+                    return Ok(None);
+                }
+                let transition = reduce_task_execution(&state, &TaskExecutionEvent::IntegrationChecksRecovered)?;
+                apply_task_execution_state_tx(tx, &transition.state, now)?;
+                db!(tx.execute("UPDATE integration_steps SET state='sending',outcome=NULL WHERE id=?1", [&id]));
+                let mut step = read_step(tx, &id)?;
+                verify_admission(tx, &step.candidate, &step.transport)?;
+                restore_unsent_rebuild_checks_tx(tx, &rebuild_scope(&step), &step.rebuild_checks, &interrupted)?;
+                retry_rebuild_check(tx, &mut step, &interrupted, now)?
+                    .map(Some).ok_or_else(|| stale("The interrupted rebuild check has no settled custody"))
+            });
+            match recovered {
+                Ok(Some(event)) => events.push(event),
+                Ok(None) => {}
+                Err(error)
+                    if matches!(
+                        error.code,
+                        ErrorCode::StaleSubject
+                            | ErrorCode::NotAllowed
+                            | ErrorCode::NotFound
+                            | ErrorCode::Unsupported
+                    ) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(events)
     }
 
     pub fn finish_integration_rebuild(
@@ -1026,11 +1117,14 @@ impl Store {
     pub fn arm_task_integration_sender(&mut self, id: &str) -> Result<()> {
         self.task_write(|tx| {
             cleanup::require_cleanup_sender_tx(tx, id)?;
+            // One open sender at a time: a closed sender (armed=0, process
+            // cleared) may arm again for the next effect on the same step.
+            // Each effect is proven before the next arms, and a crash leaves
+            // the sender open, which reconcile treats as unsettled.
             let count = db!(tx.execute(
                 "UPDATE integration_steps SET sender_armed=1,sender_started=1 WHERE id=?1
                    AND kind IN ('push_main','push_branch','pr','cleanup')
-                   AND state='sending' AND sender_boot IS NOT NULL AND sender_armed=0
-                   AND (kind<>'cleanup' OR sender_started=0)",
+                   AND state='sending' AND sender_boot IS NOT NULL AND sender_armed=0",
                 [id],
             ));
             require_sender_write(count)
@@ -1068,6 +1162,7 @@ impl Store {
         id: &str,
         outcome: IntegrationOutcome,
         observed_oid: Option<&str>,
+        detail: Option<&str>,
         now: i64,
     ) -> Result<Vec<Event>> {
         self.ensure_task_control_durable()?;
@@ -1154,11 +1249,17 @@ impl Store {
                 return Ok(gate_events);
             }
             let transition = reduce_task_execution(&state, &TaskExecutionEvent::IntegrationSettled { outcome: result })?;
+            let event = if let Some(detail) = detail {
+                insert_daemon_event(tx, now, event_kind, "task", None, None,
+                    json!({"task_id":task,"step_id":id,"detail":detail}),
+                )?
+            } else {
+                integration_event(tx, task, id, event_kind, now)?
+            };
             apply_task_execution_state_tx(tx, &transition.state, now)?;
             if outcome == AccessUnknown {
                 sync_task_wait_tx(tx, task, Some("integration_sender_access"), now)?;
             }
-            let event = integration_event(tx, task, id, event_kind, now)?;
             supersede_integration_checks_tx(tx, &step.rebuild_checks, now)?;
             if result == IntegrationTaskOutcome::NotSent && transition.state.status == TaskStatus::Integrating {
                 insert_step(tx, &ulid::Ulid::generate().to_string(), "push_main", &step.candidate, &step.transport, step.new_oid.as_deref(), now)?;
@@ -1357,6 +1458,11 @@ fn pr_plan(
     let head = owned_head(step)?;
     let outgoing = outgoing_on(step)?;
     if repository_id == 0
+        || step
+            .transport
+            .hardened
+            .as_ref()
+            .is_some_and(|binding| binding.policy.repository_id != repository_id)
         || last_branch_oid(conn, step, &format!("refs/heads/{head}"))?.as_deref() != Some(outgoing)
     {
         return Err(stale(
@@ -1433,7 +1539,7 @@ fn external_ci_policy_on(
     if step.phase != IntegrationPhase::PushPlanned {
         return Err(ci_stale("External CI requires the planned main step"));
     }
-    let (workflow_rev, mut workflow) = budget_workflow(conn)?;
+    let (workflow_rev, mut workflow) = accepted_task_workflow(conn)?;
     let Some(requirements) = workflow
         .external_ci
         .remove(&step.transport.repository)
@@ -1833,30 +1939,74 @@ fn rebuild_scope(step: &TaskIntegrationStep) -> CommandScope {
     }
 }
 
-fn publication_queue_heads(
-    conn: &Connection,
-    task: Option<&str>,
-) -> Result<Vec<(String, String, String)>> {
-    let mut statement = db!(conn.prepare_cached(
-        "WITH heads AS (
+fn rebuild_check_subject(
+    scope: &CommandScope,
+    rebuild: &IntegrationRebuildInput,
+    workflow_rev: i64,
+) -> Value {
+    json!({
+        "task":scope.task,"rev":scope.rev,"gen":scope.r#gen,"attempt_id":scope.attempt_id,
+        "kind":"change","base":rebuild.base,"tree":rebuild.tree,"commit":rebuild.commit,
+        "payload_digest":null,"workflow_rev":workflow_rev,
+    })
+}
+
+fn retry_rebuild_check(
+    tx: &Transaction<'_>,
+    step: &mut TaskIntegrationStep,
+    id: &str,
+    now: i64,
+) -> Result<Option<Event>> {
+    let rebuild = require_rebuild(step)?;
+    let scope = rebuild_scope(step);
+    let subject = rebuild_check_subject(&scope, rebuild, step.candidate.workflow_rev);
+    let Some(index) = step.rebuild_checks.iter().position(|check| check == id) else {
+        return Ok(None);
+    };
+    let Some(retry) = retry_interrupted_integration_check_tx(tx, &scope, &subject, id)? else {
+        return Ok(None);
+    };
+    step.rebuild_checks[index] = retry.clone();
+    db!(tx.execute(
+        "UPDATE integration_steps SET admissions=json_set(admissions,'$.check_runs',json(?2)),updated_at=?3
+         WHERE id=?1 AND kind='merge_test' AND state='sending'",
+        params![step.id, encode_json(&step.rebuild_checks)?, now],
+    ));
+    insert_daemon_event(
+        tx,
+        now,
+        "task.rebuild_check_recovered",
+        "task",
+        None,
+        None,
+        json!({"task_id":scope.task,"step_id":step.id,"interrupted_check_id":id,"check_id":retry}),
+    )
+    .map(Some)
+}
+
+const PUBLICATION_QUEUE_HEADS: &str = "WITH heads AS (
              SELECT p.repo_common_dir,MIN(t.queue_ticket) AS ticket
              FROM tasks t JOIN project_registrations p ON p.id=t.project_id
              WHERE t.status IN ('queued','review') AND t.queue_ticket>0
                AND json_extract(t.result,'$.kind')='change'
              GROUP BY p.repo_common_dir
-         )
-         SELECT t.id,t.project_id,p.repo_common_dir FROM tasks t
+         ), queued_publications AS (
+         SELECT t.id AS task_id,t.project_id,p.repo_common_dir AS common_dir FROM tasks t
          JOIN task_attempts a ON a.task_id=t.id AND a.attempt_id=t.current_attempt_id
          JOIN project_registrations p ON p.id=t.project_id
          JOIN heads h ON h.repo_common_dir=p.repo_common_dir AND h.ticket=t.queue_ticket
          WHERE t.status='queued' AND a.status IN ('parked','stopped')
-           AND (?1 IS NULL OR t.id=?1)
            AND NOT EXISTS(SELECT 1 FROM integration_steps s WHERE s.common_dir=p.repo_common_dir AND s.kind<>'cleanup'
                           AND s.state IN ('planned','sending','unknown'))
-         ORDER BY t.queue_ticket,t.id LIMIT 32"
-    ));
-    let rows = db!(statement.query_map([task], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))));
-    rows.collect::<rusqlite::Result<_>>().map_err(sql_error!())
+         )";
+
+fn queued_publication_head_on(conn: &Connection, task: &str) -> Result<bool> {
+    let mut statement = db!(conn.prepare_cached(&format!(
+        "{PUBLICATION_QUEUE_HEADS} SELECT EXISTS(SELECT 1 FROM queued_publications WHERE task_id=?1)"
+    )));
+    statement
+        .query_row([task], |row| row.get(0))
+        .map_err(sql_error!())
 }
 
 fn verify_admission(
@@ -1885,15 +2035,8 @@ fn verify_admission(
             "Publication is blocked by a dependency or owner control",
         ));
     }
-    let publication = verify_publication_target(conn, &summary.project_id, transport)?;
-    if publication.hardened.is_some() && publication.task_publication != TaskPublicationMode::Main {
-        return Err(Error::new(
-            ErrorCode::Unsupported,
-            "The hardened route authorizes direct main publication only",
-        )
-        .with_where("publication.hardened.forge_steps"));
-    }
-    let (workflow_rev, workflow) = budget_workflow(conn)?;
+    verify_publication_target(conn, &summary.project_id, transport)?;
+    let (workflow_rev, workflow) = accepted_task_workflow(conn)?;
     if workflow_rev != candidate.workflow_rev {
         let pinned = super::definitions::workflow_at_revision(conn, candidate.workflow_rev)?;
         let compatible = pinned.is_some_and(|pinned| {
@@ -1968,6 +2111,13 @@ fn verify_publication_target(
             stale("Publication target or its registered authority changed")
                 .with_where("publication.target.registration"),
         );
+    }
+    if !publication.supports_hardened_task_publication() {
+        return Err(Error::new(
+            ErrorCode::Unsupported,
+            "Hardened Task publication requires main mode or pull-request mode with a GitHub CLI user",
+        )
+        .with_where("publication.hardened.forge_steps"));
     }
     Ok(publication.clone())
 }
@@ -2128,12 +2278,8 @@ fn read_step(conn: &Connection, id: &str) -> Result<TaskIntegrationStep> {
 }
 
 fn integration_deadline(conn: &Connection, step: &TaskIntegrationStep) -> Result<i64> {
-    let raw: String = db!(conn.query_row(
-        "SELECT definition FROM accepted_definitions WHERE kind='workflow' AND revision=?1",
-        [step.candidate.workflow_rev],
-        |row| row.get(0),
-    ));
-    let workflow: core::api::WorkflowDefinition = decode_step(&raw)?;
+    let workflow = super::definitions::workflow_at_revision(conn, step.candidate.workflow_rev)?
+        .ok_or_else(|| stale("Integration workflow revision is missing"))?;
     let ttl = i64::try_from(workflow.limits.integrate_ttl_min)
         .unwrap_or(i64::MAX)
         .saturating_mul(60_000);
@@ -2327,7 +2473,7 @@ mod cleanup {
                     if step.archive_tip.as_deref() != Some(tip) {
                         return Err(cleanup_integrity());
                     }
-                    let (rev, workflow) = budget_workflow(tx)?;
+                    let (rev, workflow) = accepted_task_workflow(tx)?;
                     if let Some(gate) = step.admission.gate.take() {
                         if workflow.gate.cleanup == "owner" && cleanup_gate_matches(tx, &step, &gate, rev)? {
                             step.admission.gate = Some(gate);
@@ -2435,7 +2581,7 @@ mod cleanup {
         task: &str,
         workspace: Option<&str>,
     ) -> Result<Option<TaskGateView>> {
-        let (rev, workflow) = budget_workflow(conn)?;
+        let (rev, workflow) = accepted_task_workflow(conn)?;
         if workflow.gate.cleanup != "owner" {
             return Ok(None);
         }
@@ -2476,7 +2622,7 @@ mod cleanup {
         let Some(id) = id else { return Ok(false) };
         let mut step = read_cleanup(tx, &id)?;
         let mut gate = step.admission.gate.take().ok_or_else(cleanup_integrity)?;
-        let (rev, workflow) = budget_workflow(tx)?;
+        let (rev, workflow) = accepted_task_workflow(tx)?;
         crate::tasks::require_open_task_gate(request, &gate.view)?;
         if workflow.gate.cleanup != "owner" || !cleanup_gate_matches(tx, &step, &gate, rev)? {
             return Err(stale(
@@ -2484,6 +2630,7 @@ mod cleanup {
             ));
         }
         let (state, outcome) = if request.reject.is_some() {
+            gate.view.state = TaskGateState::Rejected;
             ("cancelled", Some("gate_rejected"))
         } else {
             require_cleanup_workspace_tx(tx, &step)?;
@@ -2626,7 +2773,7 @@ mod cleanup {
         require_cleanup_workspace_tx(conn, &step)?;
         require_cleanup_writers_closed(conn, &step)?;
         if step.effect != TaskCleanupEffect::Archive {
-            let (rev, workflow) = budget_workflow(conn)?;
+            let (rev, workflow) = accepted_task_workflow(conn)?;
             let authorized = match workflow.gate.cleanup.as_str() {
                 "auto" => step.admission.gate.is_none(),
                 "owner" => match &step.admission.gate {

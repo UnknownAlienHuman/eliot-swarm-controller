@@ -37,7 +37,10 @@ pub(super) fn hold_owner_wait(hold: &ProviderHold) -> core::api::OwnerWait {
         "Lift the Hold when the provider reset is due."
     } else if auth && hold.next_probe_at.is_none() {
         "Probe the same route after login."
-    } else if hold.kind == ProviderRestrictionKind::ModelRemoved {
+    } else if matches!(
+        hold.kind,
+        ProviderRestrictionKind::ModelRemoved | ProviderRestrictionKind::ModelMismatch
+    ) {
         "Wait for the Owner to correct the route configuration and clear the Hold."
     } else {
         "Probe the same route."
@@ -46,16 +49,40 @@ pub(super) fn hold_owner_wait(hold: &ProviderHold) -> core::api::OwnerWait {
         reason: hold.kind.as_str().to_owned(),
         next_step: next_step.to_owned(),
         next_at_ms: hold.next_probe_at.or(hold.retry_after),
-        owner_action: (auth
-            && hold.next_probe_at.is_none()
-            && hold.state == ProviderHoldState::Held
-            && !hold.probe_outcome_unknown)
-            .then(|| match harness {
-                Some(harness) => {
-                    format!("Sign in to {harness} with `swarm auth login --harness {harness}`.")
-                }
-                None => "Sign in to the harness for this Hold.".to_owned(),
-            }),
+        owner_action: match hold.kind {
+            ProviderRestrictionKind::Auth
+                if hold.state == ProviderHoldState::Held && !hold.probe_outcome_unknown =>
+            {
+                Some(match harness {
+                    Some(harness) => format!(
+                        "Sign in through {harness}, then retry the route or select another qualified route."
+                    ),
+                    None => "Sign in to the harness for this Hold, or add another qualified route.".to_owned(),
+                })
+            }
+            ProviderRestrictionKind::Quota | ProviderRestrictionKind::RateLimit => Some(
+                harness.map_or_else(
+                    || "Add provider quota or configure another qualified route.".to_owned(),
+                    |harness| format!(
+                        "Add quota to the {harness} account or configure another qualified route."
+                    ),
+                ),
+            ),
+            ProviderRestrictionKind::ModelRemoved | ProviderRestrictionKind::ModelMismatch => Some(
+                harness.map_or_else(
+                    || "Correct the model or configure another qualified route.".to_owned(),
+                    |harness| format!(
+                        "Correct the model on {harness} or configure another qualified route."
+                    ),
+                ),
+            ),
+            _ => Some(harness.map_or_else(
+                || "Configure another qualified route for this provider failure.".to_owned(),
+                |harness| format!(
+                    "Check {harness} availability or configure another qualified route."
+                ),
+            )),
+        },
     }
 }
 
@@ -66,7 +93,12 @@ fn sync_hold_wait_tx(
     now: i64,
 ) -> Result<()> {
     let mut wait = hold_owner_wait(hold);
-    if let Some(route) = route.filter(|_| hold.kind == ProviderRestrictionKind::ModelRemoved) {
+    if let Some(route) = route.filter(|_| {
+        matches!(
+            hold.kind,
+            ProviderRestrictionKind::ModelRemoved | ProviderRestrictionKind::ModelMismatch
+        )
+    }) {
         wait.next_step = format!(
             "Route `{}` is held because model `{}` was not found.",
             route.route_id, route.model,
@@ -75,6 +107,11 @@ fn sync_hold_wait_tx(
             "Correct the model in routes.toml and requalify route `{}`, or remove the route. Then run `swarm provider clear-hold {} --corrective-evidence configuration_updated`.",
             route.route_id, hold.scope,
         ));
+    } else if let Some(route) = route {
+        wait.next_step = format!(
+            "{} account `{}`, route `{}`. {}",
+            route.harness, route.account_id, route.route_id, wait.next_step,
+        );
     }
     super::coordination::sync_owner_wait_tx(tx, &format!("hold:{}", hold.scope), Some(&wait), now)
 }
@@ -170,13 +207,14 @@ pub(super) fn task_route_hold_on(
     .map_err(sql_error!())
 }
 
-pub(super) fn is_task_probe_on(connection: &Connection, op: &str) -> Result<bool> {
+pub(super) fn task_probe_scope_on(connection: &Connection, op: &str) -> Result<Option<String>> {
     connection
         .query_row(
-            "SELECT EXISTS(SELECT 1 FROM provider_holds WHERE task_probe_op=?1)",
+            "SELECT scope FROM provider_holds WHERE task_probe_op=?1",
             [op],
             |row| row.get(0),
         )
+        .optional()
         .map_err(sql_error!())
 }
 
@@ -229,12 +267,53 @@ pub(super) struct TaskTurnOutcome {
     outcome: core::TurnOutcome,
     origin: Option<String>,
     provider_restriction: Option<ProviderRestriction>,
+    #[serde(default)]
+    native_error: Option<TaskNativeError>,
+}
+
+/// The bounded diagnostic the adapter attached to a failed native turn.
+#[derive(serde::Deserialize)]
+pub(super) struct TaskNativeError {
+    #[serde(default)]
+    pub(super) code: Option<String>,
+    #[serde(default)]
+    pub(super) message: Option<String>,
+}
+
+impl TaskTurnOutcome {
+    pub(super) fn turn_id(&self) -> &str {
+        &self.turn_id
+    }
+
+    /// Only the adapter's structured `cyber_policy` code qualifies; text never does.
+    pub(super) fn cyber_policy_refusal(&self) -> Option<&TaskNativeError> {
+        self.native_error.as_ref().filter(|error| {
+            self.outcome == core::TurnOutcome::Failure
+                && error.code.as_deref() == Some(core::CYBER_POLICY_REFUSAL)
+        })
+    }
+
+    /// A provider policy refusal classifies the request, not the route. A
+    /// cyber code recorded under the earlier `provider` origin is the same fact.
+    fn provider_policy_refusal(&self) -> bool {
+        self.outcome == core::TurnOutcome::Failure
+            && (self.origin.as_deref() == Some(core::FailureOrigin::ProviderPolicy.as_str())
+                || self.cyber_policy_refusal().is_some())
+    }
 }
 
 pub(super) enum TaskProviderTransition {
     Held {
         scope: String,
         attempts: Vec<core::CommandScope>,
+    },
+    AuxHeld {
+        scope: core::CommandScope,
+    },
+    /// A per-request cyber-policy refusal of the current executor turn. It
+    /// says nothing about the route's availability, so no Hold is written.
+    CyberRefused {
+        scope: core::CommandScope,
     },
     ProbeSucceeded,
 }
@@ -309,6 +388,7 @@ fn record_task_hold_tx(
         code: auth.and_then(|restriction| restriction.code.clone()),
         http_status: auth.and_then(|restriction| restriction.http_status),
         model_mismatch: None,
+        quota_model: None,
     };
     let until = auth
         .and_then(|restriction| restriction.retry_after)
@@ -339,13 +419,40 @@ fn record_task_hold_tx(
     if changed == 0 {
         return Ok(None);
     }
-    let hold = get(tx, scope)?
-        .ok_or_else(|| Error::new(ErrorCode::SourceIntegrity, "Task Hold disappeared"))?;
-    sync_hold_wait_tx(tx, &hold, Some(route), now)?;
+    // Task Holds are staged before the replacement controller evaluates the
+    // fallback chain. Publish the Owner wait only after every eligible route
+    // has been exhausted, so an available route never creates a false stop.
     super::insert_daemon_event(tx, now, "provider.hold_updated", "provider", None, None, json!({
         "scope":scope,"kind":kind.as_str(),"source":source,"retry_after":until,"next_probe_at":next,
         "held_since":now,"task_route":true,
     })).map(Some)
+}
+
+pub(super) fn record_task_launch_hold_tx(
+    tx: &Transaction<'_>,
+    route: &core::AcceptedRouteBinding,
+    kind: ProviderRestrictionKind,
+    now: i64,
+) -> Result<Change<String>> {
+    if let Some((scope, _)) = task_route_hold_on(tx, route, None)? {
+        return Ok(Change {
+            value: scope,
+            events: Vec::new(),
+        });
+    }
+    let scope = route.scope()?;
+    let restriction = ProviderRestriction {
+        kind,
+        retry_after: None,
+        code: Some(kind.as_str().to_owned()),
+        http_status: None,
+    };
+    let policy = task_probe_policy(tx)?;
+    let event = record_task_hold_tx(tx, &scope, route, kind, Some(&restriction), &policy, now)?;
+    Ok(Change {
+        value: scope,
+        events: event.into_iter().collect(),
+    })
 }
 
 fn settle_task_provider_probe_tx(
@@ -423,19 +530,29 @@ fn settle_task_provider_probe_tx(
     })
 }
 
+pub(super) fn release_unsent_task_probe_tx(
+    tx: &Transaction<'_>,
+    hold: &str,
+    scope: &core::CommandScope,
+    now: i64,
+) -> Result<()> {
+    tx.execute(
+        "UPDATE provider_holds SET task_probe_op=NULL,probe_outcome_unknown=0,
+                next_probe_at=CASE WHEN retry_after IS NULL THEN ?3 END,updated_at=?3
+         WHERE scope=?1 AND task_probe_op=?2",
+        params![hold, scope.op_id, now],
+    )
+    .map_err(sql_error!())?;
+    Ok(())
+}
+
 pub(super) fn settle_absent_task_probe_tx(
     tx: &Transaction<'_>,
+    hold: &str,
     scope: &core::CommandScope,
     now: i64,
 ) -> Result<core::Event> {
-    let hold: String = tx
-        .query_row(
-            "SELECT scope FROM provider_holds WHERE task_probe_op=?1",
-            [&scope.op_id],
-            |row| row.get(0),
-        )
-        .map_err(sql_error!())?;
-    reschedule_task_probe_tx(tx, &hold, scope, false, &task_probe_policy(tx)?, now)
+    reschedule_task_probe_tx(tx, hold, scope, false, &task_probe_policy(tx)?, now)
 }
 
 fn reschedule_task_probe_tx(
@@ -464,7 +581,9 @@ fn reschedule_task_probe_tx(
         params![hold, &scope.op_id, next, now, auth, attempts],
     )
     .map_err(sql_error!())?;
-    if let Some(provider_hold) = get(tx, hold)? {
+    if let Some(provider_hold) = get(tx, hold)?
+        && super::coordination::owner_wait_delivery_on(tx, &format!("hold:{hold}"))?.is_some()
+    {
         sync_hold_wait_tx(tx, &provider_hold, None, now)?;
     }
     super::insert_daemon_event(
@@ -486,10 +605,16 @@ pub(super) fn apply_task_turn_outcome_tx(
     now: i64,
 ) -> Result<Change<Option<TaskProviderTransition>>> {
     let scope = &outcome.scope;
-    let route: Option<(String, bool)> = tx.query_row(
+    let route: Option<(String, bool, bool)> = tx.query_row(
         "SELECT a.route_binding_json,
-           t.status='running' AND t.rev=?6 AND t.gen=i.gen
+           t.status='running' AND a.role='executor' AND t.rev=?6 AND t.gen=i.gen
+             AND t.current_attempt_id IS i.attempt_id AND a.authorized_rev=t.rev,
+           a.role IN ('manager','reviewer','analyst') AND t.rev=?6 AND t.gen=i.gen
              AND t.current_attempt_id IS i.attempt_id AND a.authorized_rev=t.rev
+             AND a.status='running' AND (
+               (a.role='manager' AND t.status='held' AND t.held_reason='children')
+               OR (a.role='reviewer' AND t.status='review')
+               OR (a.role='analyst' AND t.status='held' AND t.held_reason='analysis'))
          FROM task_runtime_intents i
          JOIN task_attempts a ON a.task_id=i.task_id AND a.gen=i.gen AND a.attempt_id=i.attempt_id
          JOIN task_attempt_custody c ON c.task_id=a.task_id AND c.gen=a.gen AND c.attempt_id=a.attempt_id
@@ -500,9 +625,9 @@ pub(super) fn apply_task_turn_outcome_tx(
                AND EXISTS(SELECT 1 FROM provider_holds WHERE task_probe_op=i.op_id)))",
         params![outcome.runtime_id, scope.task, scope.r#gen, scope.attempt_id,
             outcome.turn_id, scope.rev, scope.op_id],
-        |row| Ok((row.get(0)?, row.get(1)?)),
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
     ).optional().map_err(sql_error!())?;
-    let Some((route, current)) = route else {
+    let Some((route, current, auxiliary)) = route else {
         return Ok(Change {
             value: None,
             events: Vec::new(),
@@ -521,9 +646,22 @@ pub(super) fn apply_task_turn_outcome_tx(
     if let Some(held) = trial {
         return settle_task_provider_probe_tx(tx, &held, outcome, policy, now);
     }
-    if !outcome.current || !current {
+    if !outcome.current || !(current || auxiliary) {
         return Ok(Change {
             value: None,
+            events: Vec::new(),
+        });
+    }
+    if outcome.provider_policy_refusal() {
+        // Never an outage, Hold or breaker failure: other Tasks on this route
+        // stay unaffected. Auxiliary roles keep their ordinary failed-turn
+        // path; only an executor cyber refusal continues on a fallback.
+        return Ok(Change {
+            value: (current && outcome.cyber_policy_refusal().is_some()).then(|| {
+                TaskProviderTransition::CyberRefused {
+                    scope: scope.clone(),
+                }
+            }),
             events: Vec::new(),
         });
     }
@@ -535,10 +673,17 @@ pub(super) fn apply_task_turn_outcome_tx(
                     | ProviderRestrictionKind::Quota
                     | ProviderRestrictionKind::RateLimit
                     | ProviderRestrictionKind::ModelRemoved
+                    | ProviderRestrictionKind::ModelMismatch
+                    | ProviderRestrictionKind::Outage
             )
             && restriction.validate().is_ok()
     });
-    let kind = if outcome.outcome == core::TurnOutcome::Failure
+    let provider_outage = outcome.outcome == core::TurnOutcome::Failure
+        && outcome.origin.as_deref() == Some("provider")
+        && restriction.is_none();
+    let kind = if provider_outage {
+        Some(ProviderRestrictionKind::Outage)
+    } else if outcome.outcome == core::TurnOutcome::Failure
         && outcome.provider_restriction.is_none()
     {
         let count: i64 = tx
@@ -580,13 +725,93 @@ pub(super) fn apply_task_turn_outcome_tx(
             &scope.task,
         )?);
     }
-    Ok(Change {
-        value: Some(TaskProviderTransition::Held {
+    let transition = if auxiliary {
+        TaskProviderTransition::AuxHeld {
+            scope: scope.clone(),
+        }
+    } else {
+        TaskProviderTransition::Held {
             scope: route_scope,
             attempts,
-        }),
+        }
+    };
+    Ok(Change {
+        value: Some(transition),
         events: event.into_iter().collect(),
     })
+}
+
+pub(super) fn activate_task_provider_wait_tx(
+    tx: &Transaction<'_>,
+    task: &str,
+    now: i64,
+) -> Result<Vec<core::Event>> {
+    let projection: Option<(String, String)> = tx
+        .query_row(
+            "SELECT t.provider_wait_scope,a.route_binding_json
+             FROM tasks t JOIN task_attempts a ON a.attempt_id=t.current_attempt_id
+             WHERE t.id=?1 AND t.status='held' AND t.held_reason='provider'
+               AND t.provider_wait_scope IS NOT NULL",
+            [task],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .map_err(sql_error!())?;
+    let Some((scope, route)) = projection else {
+        return Ok(Vec::new());
+    };
+    let Some(hold) = get(tx, &scope)? else {
+        return Ok(Vec::new());
+    };
+    let route = decode_task_route(&route)?;
+    sync_hold_wait_tx(tx, &hold, Some(&route), now)?;
+    Ok(Vec::new())
+}
+
+pub(super) fn activate_task_manager_provider_wait_tx(
+    tx: &Transaction<'_>,
+    task: &str,
+    now: i64,
+) -> Result<bool> {
+    let raw: Option<String> = tx
+        .query_row(
+            "SELECT a.route_binding_json FROM tasks t JOIN task_attempts a
+           ON a.task_id=t.id AND a.gen=t.gen AND a.attempt_id=t.current_attempt_id
+         WHERE t.id=?1 AND a.role='manager'",
+            [task],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(sql_error!())?;
+    let Some(raw) = raw else {
+        return Ok(false);
+    };
+    let route = decode_task_route(&raw)?;
+    let Some((scope, _)) = task_route_hold_on(tx, &route, None)? else {
+        return Ok(false);
+    };
+    let Some(hold) = get(tx, &scope)? else {
+        return Ok(false);
+    };
+    sync_hold_wait_tx(tx, &hold, Some(&route), now)?;
+    Ok(true)
+}
+
+pub(super) fn activate_task_route_hold_wait_tx(
+    tx: &Transaction<'_>,
+    scope: &str,
+    now: i64,
+) -> Result<()> {
+    if let Some(hold) = get(tx, scope)? {
+        sync_hold_wait_tx(tx, &hold, None, now)?;
+    }
+    Ok(())
+}
+
+impl Store {
+    pub fn activate_task_manager_provider_wait(&mut self, task: &str, now: i64) -> Result<bool> {
+        self.task_write(|tx| activate_task_manager_provider_wait_tx(tx, task, now))
+    }
 }
 
 fn decode_task_route(raw: &str) -> Result<core::AcceptedRouteBinding> {
@@ -720,7 +945,7 @@ pub(super) fn migrate_route_holds_tx(
         {
             continue;
         }
-        let Ok(binding) = super::definitions::resolve_route(revision, routes, &agent) else {
+        let Ok(binding) = super::definitions::resolve_route(tx, revision, routes, &agent) else {
             continue;
         };
         let mapped = if model_hold {
@@ -764,7 +989,7 @@ fn route_binding(
     let Some(routes) = accepted.definition else {
         return Ok(None);
     };
-    match super::definitions::resolve_route(accepted.routes_rev, &routes, agent) {
+    match super::definitions::resolve_route(connection, accepted.routes_rev, &routes, agent) {
         Ok(binding) => Ok(Some(binding)),
         Err(error) if error.code == ErrorCode::ProfileError => Ok(None),
         Err(error) => Err(error),
@@ -780,10 +1005,16 @@ pub(super) fn applicable_holds(
 
 pub(super) fn applicable_scopes(connection: &Connection, agent: &Agent) -> Result<Vec<String>> {
     if let Some(binding) = route_binding(connection, agent)? {
-        Ok(vec![
+        let mut scopes = vec![
             core::AcceptedRouteBinding::account_scope(&binding.account_id),
             binding.scope()?,
-        ])
+        ];
+        if let Some(alias) =
+            super::definitions::current_agent_route_alias(connection, agent, &binding)?
+        {
+            scopes.push(alias.scope()?);
+        }
+        Ok(scopes)
     } else {
         Ok(vec![format!("profile:{}", agent.profile)])
     }
@@ -1787,12 +2018,22 @@ fn has_model_holds(connection: &Connection) -> Result<bool> {
 }
 
 fn model_hold(connection: &Connection, agent: &Agent) -> Result<Option<ProviderHold>> {
-    Ok(
-        admin::projected_scopes(connection, &[model_scope(connection, agent)?])?
-            .into_values()
-            .next()
-            .filter(|hold| hold.kind == ProviderRestrictionKind::ModelMismatch),
-    )
+    let scopes = model_hold_scopes(&applicable_scopes(connection, agent)?, &agent.profile);
+    Ok(admin::projected_scopes(connection, &scopes)?
+        .into_values()
+        .find(|hold| hold.kind == ProviderRestrictionKind::ModelMismatch))
+}
+
+pub(super) fn model_hold_scopes(provider_scopes: &[String], profile: &str) -> Vec<String> {
+    let mut scopes: Vec<_> = provider_scopes
+        .iter()
+        .filter_map(|scope| scope.strip_prefix("route:"))
+        .map(core::model_hold_scope)
+        .collect();
+    if scopes.is_empty() {
+        scopes.push(core::model_hold_scope(profile));
+    }
+    scopes
 }
 
 pub(super) fn require_model_unheld(connection: &rusqlite::Connection, agent: &Agent) -> Result<()> {
@@ -2202,9 +2443,20 @@ pub(super) fn terminal_tx(
         .as_ref()
         .filter(|(_, record)| record.command.probe)
         .map(|(id, _)| *id);
+    let quota_model = native_event
+        .data
+        .get("provider_quota_model")
+        .and_then(Value::as_str);
     if let Some(restriction) = &restriction
-        && let Some(event) =
-            record_restriction_tx(tx, agent, turn_id, restriction, None, probe_command, now)?
+        && let Some(event) = record_restriction_tx(
+            tx,
+            agent,
+            turn_id,
+            restriction,
+            RestrictionEvidence::QuotaModel(quota_model),
+            probe_command,
+            now,
+        )?
     {
         let reaction = core::AttentionStep {
             incident_id: format!("provider-refusal-{}", event.seq),
@@ -2418,7 +2670,20 @@ pub(super) fn model_mismatch_tx(
         code: Some("model_mismatch".to_owned()),
         http_status: None,
     };
-    record_restriction_tx(tx, agent, turn_id, &restriction, Some(mismatch), None, now)
+    record_restriction_tx(
+        tx,
+        agent,
+        turn_id,
+        &restriction,
+        RestrictionEvidence::ModelMismatch(mismatch),
+        None,
+        now,
+    )
+}
+
+enum RestrictionEvidence<'a> {
+    ModelMismatch(core::ProviderModelMismatch),
+    QuotaModel(Option<&'a str>),
 }
 
 fn record_restriction_tx(
@@ -2426,10 +2691,24 @@ fn record_restriction_tx(
     agent: &Agent,
     turn_id: &str,
     restriction: &ProviderRestriction,
-    model_mismatch: Option<core::ProviderModelMismatch>,
+    evidence: RestrictionEvidence<'_>,
     probe_command: Option<&str>,
     now: i64,
 ) -> Result<Option<core::Event>> {
+    let (model_mismatch, quota_model) = match evidence {
+        RestrictionEvidence::ModelMismatch(mismatch) => (Some(mismatch), None),
+        RestrictionEvidence::QuotaModel(model) => (
+            None,
+            model
+                .filter(|model| {
+                    restriction.kind == ProviderRestrictionKind::Quota
+                        && !model.trim().is_empty()
+                        && model.len() <= 256
+                        && !model.chars().any(char::is_control)
+                })
+                .map(str::to_owned),
+        ),
+    };
     let mut scope = if model_mismatch.is_some() {
         model_scope(tx, agent)?
     } else if let Some(binding) = route_binding(tx, agent)? {
@@ -2532,6 +2811,7 @@ fn record_restriction_tx(
             code: restriction.code.clone(),
             http_status: restriction.http_status,
             model_mismatch,
+            quota_model,
         }),
         retry_after,
         next_probe_at,

@@ -1,7 +1,7 @@
 use super::*;
 use eliot_core::ErrorCode;
 
-pub(super) const CURRENT_SCHEMA_VERSION: i64 = TASK_REMOTE_FORGE_BINDING_VERSION;
+pub(super) const CURRENT_SCHEMA_VERSION: i64 = EVENT_COMPACTION_COVERAGE_VERSION;
 const HARNESS_CHECK_SCHEMA_VERSION: i64 = 112;
 const WORK_TRUTH_VERSION: i64 = 113;
 const WORK_TRUTH_INTENT_VERSION: i64 = 114;
@@ -79,6 +79,57 @@ const EXTENSION_CONFIG_VERSION: i64 = 186;
 const EXTERNAL_CALL_ID_RETENTION_VERSION: i64 = 187;
 const TASK_REMOTE_RUNTIME_VERSION: i64 = 188;
 const TASK_REMOTE_FORGE_BINDING_VERSION: i64 = 189;
+const TASK_STOP_CALLBACKS_VERSION: i64 = 190;
+const DEFINITION_CODEC_VERSION: i64 = 191;
+const REPAIR_STRINGIFIED_ROUTES_VERSION: i64 = 192;
+const TASK_COUNTER_BUDGET_REMOVAL_VERSION: i64 = 193;
+const FIRST_OWNER_MESSAGE_HANDOFF_VERSION: i64 = 194;
+const DAEMON_PANIC_EVIDENCE_VERSION: i64 = 195;
+const DEFINITIONS_OBJECT_CHECK_VERSION: i64 = 196;
+const FIRST_OWNER_MESSAGE_REPIN_VERSION: i64 = 197;
+const TASK_ADOPTION_RECEIPT_VERSION: i64 = 198;
+const SUPERSEDED_READBACK_SETTLE_VERSION: i64 = 199;
+const TASK_PLAN_REPLAY_PROOF_VERSION: i64 = 200;
+const TASK_ADOPTION_PENDING_VERSION: i64 = 201;
+const EVENT_COMPACTION_COVERAGE_VERSION: i64 = 202;
+
+pub(super) fn validate_read_only_schema(connection: &Connection) -> Result<()> {
+    let has_versions: bool = connection
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema
+                 WHERE type='table' AND name='schema_migrations'
+                   AND EXISTS(SELECT 1 FROM pragma_table_info('schema_migrations')
+                               WHERE name='version'))",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(sql_error!())?;
+    let version: Option<i64> = if has_versions {
+        connection
+            .query_row(
+                "SELECT CASE WHEN typeof(MAX(version))='integer' THEN MAX(version) END
+                 FROM schema_migrations",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(sql_error!())?
+    } else {
+        None
+    };
+    match version {
+        Some(version) if (1..=CURRENT_SCHEMA_VERSION).contains(&version) => Ok(()),
+        Some(version) if version > CURRENT_SCHEMA_VERSION => Err(Error::new(
+            ErrorCode::Unsupported,
+            format!(
+                "Store schema {version} is newer than this release supports ({CURRENT_SCHEMA_VERSION}). Use a release that supports schema {version} or select a compatible Store backup."
+            ),
+        ).with_where("store.open_read_only.schema")),
+        _ => Err(Error::new(
+            ErrorCode::InvalidStore,
+            "Read-only Store open requires a valid recorded schema version. Select an initialized Store or run its normal migration with a compatible release before retrying."
+        ).with_where("store.open_read_only.schema")),
+    }
+}
 
 fn has_restart_continuation_brief_column(connection: &Connection) -> Result<bool> {
     connection
@@ -118,43 +169,67 @@ impl Store {
                 format!("Store schema version {current} is newer than this binary"),
             ));
         }
+        // The old order could advance to 147–172 before running 121–146.
+        // Repair those interrupted migrations before attempting 173 again.
+        let repair_interrupted = (SWITCH_CHILD_ID_RESERVATIONS_VERSION
+            ..TASK_AUXILIARY_GENERATION_VERSION)
+            .contains(&current);
+        let mut applied_versions = HashSet::new();
+        if repair_interrupted {
+            let mut statement = self
+                .connection
+                .prepare("SELECT version FROM schema_migrations WHERE version BETWEEN ?1 AND ?2")
+                .map_err(sql_error!())?;
+            let versions = statement
+                .query_map(
+                    [NATIVE_FOLLOWUP_SCHEMA_VERSION, DESKTOP_USAGE_LOOKUP_VERSION],
+                    |row| row.get::<_, i64>(0),
+                )
+                .map_err(sql_error!())?;
+            for version in versions {
+                applied_versions.insert(version.map_err(sql_error!())?);
+            }
+        }
         self.migrate_through_42(current)?;
         self.migrate_after_42(current)?;
         self.migrate_work_truth(current)?;
         self.migrate_model_mismatch_hold(current)?;
         self.migrate_repeat_failure_alerts(current)?;
-        if current < NATIVE_FOLLOWUP_SCHEMA_VERSION {
+        let migration_missing = |version| {
+            current < version || (repair_interrupted && !applied_versions.contains(&version))
+        };
+        if migration_missing(NATIVE_FOLLOWUP_SCHEMA_VERSION) {
             self.migrate_native_followup()?;
         }
-        if current < MUSE_TURN_MODEL_VERSION {
+        if migration_missing(MUSE_TURN_MODEL_VERSION) {
             self.migrate_muse_turn_models()?;
         }
-        if current < AUTH_LOGIN_SCHEMA_VERSION {
+        if migration_missing(AUTH_LOGIN_SCHEMA_VERSION) {
             self.migrate_auth_login(AUTH_LOGIN_SCHEMA_VERSION)?;
         }
-        if current < MAIL_PENDING_WAKE_VERSION {
+        if migration_missing(MAIL_PENDING_WAKE_VERSION) {
             self.migrate_mail_pending_wake()?;
         }
-        if current < ATTENTION_LOOKUPS_VERSION {
+        if migration_missing(ATTENTION_LOOKUPS_VERSION) {
             self.migrate_attention_lookups()?;
         }
-        if current < MAIL_NOTICE_REVISION_VERSION {
+        if migration_missing(MAIL_NOTICE_REVISION_VERSION) {
             self.migrate_mail_notice_revision()?;
         }
-        if current < CHECKPOINT_RESTORE_INTENT_VERSION {
+        if migration_missing(CHECKPOINT_RESTORE_INTENT_VERSION) {
             self.migrate_checkpoint_restore_intents()?;
         }
-        if current < CHECKPOINT_RESTORE_CUSTODY_VERSION {
+        if migration_missing(CHECKPOINT_RESTORE_CUSTODY_VERSION) {
             self.migrate_sql(
                 "ALTER TABLE checkpoint_restore_intents ADD COLUMN writer_namespace TEXT;
                  ALTER TABLE checkpoint_restore_intents ADD COLUMN custody_error TEXT;",
                 Some(CHECKPOINT_RESTORE_CUSTODY_VERSION),
             )?;
         }
-        if current < FAILED_CUSTODY_VERSION {
+        if migration_missing(FAILED_CUSTODY_VERSION) {
             self.migrate_failed_custody(FAILED_CUSTODY_VERSION)?;
         }
-        if current < CHAT_ARTIFACT_RESUME_VERSION {
+        if migration_missing(CHAT_ARTIFACT_RESUME_VERSION) {
             self.migrate_sql(
                 "UPDATE artifacts AS artifact
                  SET generation = agent.generation,
@@ -173,7 +248,7 @@ impl Store {
                 None,
             )?;
         }
-        if current < OWNER_INBOX_LOOKUPS_VERSION {
+        if migration_missing(OWNER_INBOX_LOOKUPS_VERSION) {
             self.migrate_sql(
                 "CREATE INDEX owner_inbox_resume_failures ON commands(id, updated_at)
                    WHERE verb = 'resume' AND principal = 'owner'
@@ -182,7 +257,7 @@ impl Store {
                 None,
             )?;
         }
-        if current < ATTENTION_NATIVE_TURN_ACTIVITY_VERSION {
+        if migration_missing(ATTENTION_NATIVE_TURN_ACTIVITY_VERSION) {
             self.migrate_sql(
                 "CREATE INDEX attention_native_turn_activity
                  ON events(agent, generation, json_extract(data, '$.turn_id'), seq, ts, source)
@@ -195,23 +270,23 @@ impl Store {
                 None,
             )?;
         }
-        if current < AUTH_LOGIN_UNKNOWN_VERSION {
+        if migration_missing(AUTH_LOGIN_UNKNOWN_VERSION) {
             self.migrate_auth_login_unknown(AUTH_LOGIN_UNKNOWN_VERSION)?;
         }
-        if current < ATTENTION_ENDPOINTS_CUSTODY_VERSION {
+        if migration_missing(ATTENTION_ENDPOINTS_CUSTODY_VERSION) {
             self.migrate_sql(
                 include_str!("../migrations/attention_endpoints_and_custody.sql"),
                 Some(ATTENTION_ENDPOINTS_CUSTODY_VERSION),
             )?;
         }
-        if current < PROJECT_OVERVIEW_GIT_VERSION {
+        if migration_missing(PROJECT_OVERVIEW_GIT_VERSION) {
             self.migrate_sql(
                 "CREATE INDEX project_overview_git ON events(agent, generation, seq DESC)
                    WHERE source = 'git' AND kind = 'git.changed';",
                 Some(PROJECT_OVERVIEW_GIT_VERSION),
             )?;
         }
-        if current < BROKEN_NATIVE_SESSION_VERSION {
+        if migration_missing(BROKEN_NATIVE_SESSION_VERSION) {
             self.migrate_sql(
                 "CREATE TABLE broken_native_sessions (
                     agent INTEGER NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
@@ -224,7 +299,7 @@ impl Store {
                 Some(BROKEN_NATIVE_SESSION_VERSION),
             )?;
         }
-        if current < CHILD_CLEANUP_VERSION {
+        if migration_missing(CHILD_CLEANUP_VERSION) {
             self.migrate_sql(
                 "CREATE TABLE child_cleanup (
                      child INTEGER NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
@@ -280,7 +355,7 @@ impl Store {
                     DEFAULT 0 CHECK (sealed IN (0, 1));",
             ).map_err(sql_error!())?;
         }
-        if current < RESTART_CONTINUATION_BRIEF_VERSION {
+        if migration_missing(RESTART_CONTINUATION_BRIEF_VERSION) {
             let tx = self
                 .connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -311,7 +386,7 @@ impl Store {
             .map_err(sql_error!())?;
             tx.commit().map_err(sql_error!(@ "COMMIT"))?;
         }
-        if current < NEXT_INPUT_CONTEXT_EXPIRY_VERSION {
+        if migration_missing(NEXT_INPUT_CONTEXT_EXPIRY_VERSION) {
             self.migrate_sql(
                 "CREATE INDEX commands_next_input_context_expiry
                  ON commands(json_extract(args, '$.expires_at_ms'))
@@ -322,13 +397,13 @@ impl Store {
                 Some(NEXT_INPUT_CONTEXT_EXPIRY_VERSION),
             )?;
         }
-        if current < SOURCE_REPLAY_COMPARISON_VERSION {
+        if migration_missing(SOURCE_REPLAY_COMPARISON_VERSION) {
             self.migrate_sql(
                 "ALTER TABLE source_state ADD COLUMN last_batch_replay TEXT;",
                 Some(SOURCE_REPLAY_COMPARISON_VERSION),
             )?;
         }
-        if current < CHILD_DIGEST_ASSIGNMENT_VERSION {
+        if migration_missing(CHILD_DIGEST_ASSIGNMENT_VERSION) {
             self.migrate_sql(
                 "ALTER TABLE completion_digests ADD COLUMN requested_parent INTEGER;
                  ALTER TABLE completion_digests ADD COLUMN transferred_child INTEGER;
@@ -339,13 +414,13 @@ impl Store {
                 Some(CHILD_DIGEST_ASSIGNMENT_VERSION),
             )?;
         }
-        if current < OWNER_PROJECTION_LOOKUP_VERSION {
+        if migration_missing(OWNER_PROJECTION_LOOKUP_VERSION) {
             self.migrate_sql(
                 include_str!("../migrations/owner_projection_lookup.sql"),
                 Some(OWNER_PROJECTION_LOOKUP_VERSION),
             )?;
         }
-        if current < AGENT_RESULT_READS_VERSION {
+        if migration_missing(AGENT_RESULT_READS_VERSION) {
             self.migrate_sql(
                 "CREATE TABLE agent_result_reads (
                      child INTEGER NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
@@ -357,13 +432,13 @@ impl Store {
                 Some(AGENT_RESULT_READS_VERSION),
             )?;
         }
-        if current < FLUENT_READ_REVISIONS_VERSION {
+        if migration_missing(FLUENT_READ_REVISIONS_VERSION) {
             self.migrate_sql(
                 include_str!("../migrations/fluent_read_revisions.sql"),
                 Some(FLUENT_READ_REVISIONS_VERSION),
             )?;
         }
-        if current < DESKTOP_USAGE_LOOKUP_VERSION {
+        if migration_missing(DESKTOP_USAGE_LOOKUP_VERSION) {
             let tx = self
                 .connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -388,6 +463,7 @@ impl Store {
             .map_err(sql_error!())?;
             commit_transaction(tx, &self.write_faulted)?;
         }
+        self.migrate_after_146(current)?;
         Ok(())
     }
 
@@ -406,6 +482,50 @@ impl Store {
             )
             .map_err(sql_error!())?;
         }
+        tx.commit().map_err(sql_error!(@ "COMMIT"))
+    }
+
+    fn migrate_task_plan_replay_proof(&mut self) -> Result<()> {
+        // Keep the first observed reply of each kind and its original sequence.
+        // The removed duplicates are non-destructive compaction: each shares its
+        // identity with the surviving first reply, so tombstone every removed
+        // sequence in the same transaction. The trigger scan skips proven
+        // compaction holes instead of mistaking them for a restore gap.
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(sql_error!())?;
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS event_compaction_coverage (
+                 seq INTEGER PRIMARY KEY
+             );",
+        )
+        .map_err(sql_error!())?;
+        crate::event_coverage::record_event_compaction_tx(
+            &tx,
+            "kind='task.plan_replayed' AND seq NOT IN (
+                 SELECT MIN(seq) FROM events WHERE kind='task.plan_replayed'
+                 GROUP BY json_extract(data,'$.receipt.plan_pending_id'),
+                          json_extract(data,'$.receipt.status'))",
+            [],
+        )
+        .map_err(sql_error!())?;
+        tx.execute_batch(
+            "DELETE FROM events WHERE kind='task.plan_replayed' AND seq NOT IN (
+                 SELECT MIN(seq) FROM events WHERE kind='task.plan_replayed'
+                 GROUP BY json_extract(data,'$.receipt.plan_pending_id'),
+                          json_extract(data,'$.receipt.status'));
+             CREATE UNIQUE INDEX events_task_plan_replay_reply ON events(
+                 json_extract(data,'$.receipt.plan_pending_id'),
+                 json_extract(data,'$.receipt.status'))
+             WHERE kind='task.plan_replayed';",
+        )
+        .map_err(sql_error!())?;
+        tx.execute(
+            "INSERT INTO schema_migrations(version) VALUES (?1)",
+            [TASK_PLAN_REPLAY_PROOF_VERSION],
+        )
+        .map_err(sql_error!())?;
         tx.commit().map_err(sql_error!(@ "COMMIT"))
     }
 
@@ -453,7 +573,7 @@ impl Store {
                  FROM task_attempts;
 
                  CREATE TABLE task_attempt_custody_new (
-                     swarm_task_id TEXT NOT NULL,
+                     task_id TEXT NOT NULL,
                      gen INTEGER NOT NULL,
                      attempt_id TEXT NOT NULL UNIQUE,
                      custody_namespace TEXT NOT NULL,
@@ -2939,6 +3059,10 @@ impl Store {
                 Some(REPEAT_FAILURE_ALERTS_VERSION),
             )?;
         }
+        Ok(())
+    }
+
+    fn migrate_after_146(&mut self, current: i64) -> Result<()> {
         if current < SWITCH_CHILD_ID_RESERVATIONS_VERSION {
             self.migrate_sql(
                 "CREATE TABLE switch_child_id_reservations (
@@ -3753,7 +3877,9 @@ impl Store {
                                                 ORDER BY CAST(route.key AS INTEGER))
                         FROM json_each(saved.definition,'$.route') AS route
                     )))
-                    WHERE kind='routes' AND json_type(definition,'$.route')='array';
+                    WHERE kind='routes' AND json_type(definition,'$.route')='array'
+                      AND NOT EXISTS (SELECT 1 FROM json_each(definition,'$.route') AS entry
+                                      WHERE entry.type='text' AND NOT json_valid(entry.value));
                  UPDATE tasks SET counters=json_remove(counters,'$.silence','$.turn_deadlines','$.tool_deadlines');
                  CREATE INDEX events_task_turn_progress ON events(task_id,task_gen,attempt_id,runtime_id,seq DESC)
                     WHERE task_id IS NOT NULL AND family IN ('turn','message','tool','request');",
@@ -3846,6 +3972,304 @@ impl Store {
                  UPDATE task_remote_runtimes
                  SET forge_binding = 'legacy-credential-ref:' || forge_binding;",
                 Some(TASK_REMOTE_FORGE_BINDING_VERSION),
+            )?;
+        }
+        if current < TASK_STOP_CALLBACKS_VERSION {
+            self.migrate_sql(
+                "CREATE TABLE task_stop_callbacks (
+                     runtime_id TEXT NOT NULL,
+                     callback_id TEXT NOT NULL,
+                     task_id TEXT NOT NULL REFERENCES tasks(id),
+                     attempt_id TEXT NOT NULL REFERENCES task_attempts(attempt_id),
+                     rev INTEGER NOT NULL,
+                     gen INTEGER NOT NULL,
+                     turn_id TEXT NOT NULL,
+                     deadline_ms INTEGER NOT NULL,
+                     digest BLOB NOT NULL,
+                     snapshot TEXT CHECK (snapshot IS NULL OR json_valid(snapshot)),
+                     decision TEXT NOT NULL CHECK (json_valid(decision)),
+                     event_seq INTEGER NOT NULL UNIQUE,
+                     PRIMARY KEY (runtime_id, callback_id)
+                 ) WITHOUT ROWID;
+                 CREATE INDEX task_stop_callbacks_baseline
+                     ON task_stop_callbacks(task_id,rev,gen,event_seq DESC)
+                     WHERE snapshot IS NOT NULL;",
+                Some(TASK_STOP_CALLBACKS_VERSION),
+            )?;
+        }
+        if current < DEFINITION_CODEC_VERSION {
+            self.migrate_sql(
+                "ALTER TABLE accepted_definitions ADD COLUMN codec_version INTEGER NOT NULL
+                     DEFAULT 0 CHECK (codec_version >= 0);",
+                Some(DEFINITION_CODEC_VERSION),
+            )?;
+        }
+        if current < REPAIR_STRINGIFIED_ROUTES_VERSION {
+            // The original migration 185 stored the route array as JSON text.
+            self.migrate_sql(
+                "UPDATE accepted_definitions
+                    SET definition=json_set(definition,'$.route',json(json_extract(definition,'$.route')))
+                    WHERE kind='routes' AND json_type(definition,'$.route')='text'
+                      AND CASE WHEN json_valid(json_extract(definition,'$.route'))
+                          THEN json_type(json_extract(definition,'$.route'))='array'
+                          ELSE 0 END;",
+                Some(REPAIR_STRINGIFIED_ROUTES_VERSION),
+            )?;
+        }
+        if current < TASK_COUNTER_BUDGET_REMOVAL_VERSION {
+            // Retain immutable usage and admission history. The existing
+            // launch recovery retires a parked writer only after its custody
+            // settles, then ordinary claim rechecks the Task and its route.
+            self.migrate_sql(
+                "CREATE TABLE provider_holds_new (
+                     scope TEXT PRIMARY KEY CHECK(length(scope)>0),
+                     kind TEXT NOT NULL CHECK(kind IN
+                         ('rate_limit','quota','auth','model_removed','model_mismatch','breaker','outage')),
+                     retry_after INTEGER CHECK(retry_after IS NULL OR retry_after>=0),
+                     probe_command TEXT REFERENCES commands(id),
+                     state TEXT NOT NULL CHECK(state IN ('held','probing')),
+                     updated_at INTEGER NOT NULL,
+                     next_probe_at INTEGER CHECK(next_probe_at IS NULL OR next_probe_at>=0),
+                     probe_attempts INTEGER NOT NULL DEFAULT 0 CHECK(probe_attempts>=0),
+                     probe_profile TEXT CHECK(probe_profile IS NULL OR length(probe_profile)>0),
+                     held_since INTEGER NOT NULL DEFAULT 0 CHECK(held_since>=0),
+                     automatic_probes INTEGER NOT NULL DEFAULT 0 CHECK(automatic_probes BETWEEN 0 AND 6),
+                     probe_outcome_unknown INTEGER NOT NULL DEFAULT 0 CHECK(probe_outcome_unknown IN (0,1)),
+                     attention_notified INTEGER NOT NULL DEFAULT 0 CHECK(attention_notified IN (0,1)),
+                     source TEXT,
+                     mapped_scope TEXT,
+                     task_only INTEGER NOT NULL DEFAULT 0 CHECK(task_only IN (0,1)),
+                     task_probe_op TEXT REFERENCES task_runtime_intents(op_id),
+                     CHECK((state='held' AND probe_command IS NULL)
+                        OR (state='probing' AND probe_command IS NOT NULL)),
+                     CHECK(task_probe_op IS NULL OR
+                        (task_only=1 AND state='held' AND next_probe_at IS NULL))
+                 );
+                 INSERT INTO provider_holds_new (
+                     scope,kind,retry_after,probe_command,state,updated_at,next_probe_at,
+                     probe_attempts,probe_profile,held_since,automatic_probes,
+                     probe_outcome_unknown,attention_notified,source,mapped_scope,task_only,task_probe_op
+                 )
+                 SELECT scope,kind,retry_after,probe_command,state,updated_at,next_probe_at,
+                        probe_attempts,probe_profile,held_since,automatic_probes,
+                        probe_outcome_unknown,attention_notified,source,mapped_scope,task_only,task_probe_op
+                 FROM provider_holds;
+                 DROP TABLE provider_holds;
+                 ALTER TABLE provider_holds_new RENAME TO provider_holds;
+                 CREATE INDEX provider_holds_probe_due ON provider_holds(next_probe_at,scope)
+                     WHERE next_probe_at IS NOT NULL;
+                 CREATE INDEX provider_holds_reset_due ON provider_holds(retry_after,scope)
+                     WHERE retry_after IS NOT NULL AND state='held' AND kind IN ('rate_limit','quota');
+                 CREATE INDEX provider_holds_mapped_scope ON provider_holds(mapped_scope)
+                     WHERE mapped_scope IS NOT NULL;
+                 CREATE INDEX autonomy_fleet_provider_hold_age ON provider_holds(held_since,scope)
+                     WHERE state IN ('held','probing');
+                 CREATE INDEX provider_holds_task_probe ON provider_holds(task_probe_op)
+                     WHERE task_probe_op IS NOT NULL;
+                 UPDATE messages SET owner_wait_closed_at=unixepoch()*1000
+                   WHERE recipient=0 AND owner_wait_closed_at IS NULL
+                     AND thread IN (SELECT 'task:'||id FROM tasks
+                                    WHERE status='held' AND held_reason IN ('budget','gate:budget_extend'))
+                     AND json_valid(text)
+                     AND json_extract(text,'$.reason') IN
+                         ('task_budget','task_gate_budget_extend','budget');
+                 UPDATE tasks
+                   SET status=CASE
+                         WHEN held_reason_before IN ('analysis','children') THEN 'held'
+                         WHEN current_attempt_id IS NOT NULL
+                           AND COALESCE(prev_status,'ready') IN ('running','claimed','ready') THEN 'held'
+                         WHEN prev_status IN ('checking','review','queued') THEN prev_status
+                         ELSE 'ready' END,
+                       held_reason=CASE
+                         WHEN held_reason_before IN ('analysis','children') THEN held_reason_before
+                         WHEN current_attempt_id IS NOT NULL
+                           AND COALESCE(prev_status,'ready') IN ('running','claimed','ready') THEN 'infra'
+                         ELSE NULL END,
+                       counters=CASE WHEN COALESCE(held_reason_before,'') NOT IN ('analysis','children')
+                         AND current_attempt_id IS NOT NULL
+                         AND COALESCE(prev_status,'ready') IN ('running','claimed','ready')
+                         THEN json_set(counters,'$.infra_retry',json_object(
+                             'rev',rev,'kind','launch','failures',0,'next_at',unixepoch()*1000))
+                         ELSE counters END,
+                       queue_ticket=CASE WHEN prev_status='queued' AND queue_ticket=0 THEN COALESCE((
+                         SELECT MAX(e.seq) FROM events e WHERE e.family='task'
+                            AND COALESCE(json_extract(e.data,'$.task_id'),json_extract(e.data,'$.scope.task'))=tasks.id
+                         ),0) ELSE queue_ticket END,
+                       held_reason_before=NULL,
+                       gate_wait=NULL,
+                       updated_at=unixepoch()*1000
+                 WHERE status='held' AND held_reason IN ('budget','gate:budget_extend');
+                 UPDATE tasks SET gate_wait=NULL
+                   WHERE status='held' AND held_reason='blocked:owner_stop'
+                     AND held_reason_before IN ('budget','gate:budget_extend');",
+                Some(TASK_COUNTER_BUDGET_REMOVAL_VERSION),
+            )?;
+        }
+        if current < FIRST_OWNER_MESSAGE_HANDOFF_VERSION {
+            // Pin the oldest eligible first Owner message for roots and chats
+            // the original backfill left unpinned: handoff-brief sends now
+            // qualify. Agents that already pinned keep their pin.
+            self.migrate_sql(
+                &format!(
+                    "UPDATE agents AS a SET first_owner_command = (
+                     SELECT c.id FROM commands c INDEXED BY commands_target
+                     WHERE c.target = a.id AND {}
+                     ORDER BY c.created_at, c.rowid LIMIT 1
+                 ) WHERE a.first_owner_command IS NULL AND (a.parent IS NULL OR a.chat = 1);",
+                    admission::FIRST_OWNER_MESSAGE_PREDICATE
+                ),
+                Some(FIRST_OWNER_MESSAGE_HANDOFF_VERSION),
+            )?;
+        }
+        if current < DAEMON_PANIC_EVIDENCE_VERSION {
+            self.migrate_sql(
+                "ALTER TABLE messages ADD COLUMN panic_evidence_json TEXT
+                     CHECK(panic_evidence_json IS NULL OR json_valid(panic_evidence_json));",
+                Some(DAEMON_PANIC_EVIDENCE_VERSION),
+            )?;
+        }
+        if current < DEFINITIONS_OBJECT_CHECK_VERSION {
+            // Guard new codec-1 writes without revalidating retained history:
+            // a table CHECK would re-check every historical row and fail the
+            // upgrade on one already-fenced definition. Codec-0 rows keep
+            // grandfathered legacy encodings, which decode_accepted still
+            // reads, and opaque future codecs stay untouched.
+            self.migrate_sql(
+                "CREATE TRIGGER accepted_definitions_object_insert BEFORE INSERT
+                     ON accepted_definitions WHEN NEW.codec_version = 1
+                     AND json_type(NEW.definition) != 'object'
+                 BEGIN SELECT RAISE(ABORT,'new codec-1 definition must be a JSON object'); END;",
+                Some(DEFINITIONS_OBJECT_CHECK_VERSION),
+            )?;
+        }
+        if current < FIRST_OWNER_MESSAGE_REPIN_VERSION {
+            // Correct pins that a pre-handoff predicate left on a later SEND:
+            // when the oldest eligible handoff brief predates the pinned
+            // command (or the pin dangles), the brief is the real first Owner
+            // input. Already-correct pins are untouched; unpinned agents were
+            // covered by migration 194.
+            self.migrate_sql(
+                &format!(
+                    "CREATE TEMP TABLE pin_repoint(agent_id INTEGER PRIMARY KEY, brief_id TEXT);
+                     INSERT INTO pin_repoint(agent_id, brief_id)
+                     SELECT a.id, (
+                         SELECT c.id FROM commands c INDEXED BY commands_target
+                         WHERE c.target = a.id AND {} AND c.link_kind = 'handoff'
+                         ORDER BY c.created_at, c.rowid LIMIT 1
+                     ) FROM agents a
+                     WHERE (a.parent IS NULL OR a.chat = 1) AND a.first_owner_command IS NOT NULL;
+                     DELETE FROM pin_repoint WHERE brief_id IS NULL;
+                     DELETE FROM pin_repoint WHERE EXISTS (
+                         SELECT 1 FROM agents a
+                         JOIN commands pinned ON pinned.id = a.first_owner_command
+                         JOIN commands brief ON brief.id = pin_repoint.brief_id
+                         WHERE a.id = pin_repoint.agent_id
+                           AND (pinned.created_at, pinned.rowid) <= (brief.created_at, brief.rowid));
+                     UPDATE agents SET first_owner_command = (
+                         SELECT brief_id FROM pin_repoint WHERE agent_id = agents.id
+                     ) WHERE id IN (SELECT agent_id FROM pin_repoint);
+                     DROP TABLE pin_repoint;",
+                    admission::FIRST_OWNER_MESSAGE_PREDICATE
+                ),
+                Some(FIRST_OWNER_MESSAGE_REPIN_VERSION),
+            )?;
+        }
+        if current < TASK_ADOPTION_RECEIPT_VERSION {
+            self.migrate_sql(
+                "CREATE TABLE task_adoption_receipts (
+                     task_id TEXT NOT NULL,
+                     gen INTEGER NOT NULL CHECK (gen > 0),
+                     attempt_id TEXT NOT NULL UNIQUE,
+                     adoption_id TEXT NOT NULL UNIQUE,
+                     start_op_id TEXT NOT NULL UNIQUE,
+                     request_digest BLOB NOT NULL,
+                     native_scope TEXT NOT NULL,
+                     native_ref TEXT NOT NULL,
+                     project_id TEXT NOT NULL,
+                     project_revision INTEGER NOT NULL CHECK (project_revision > 0),
+                     project_checkout TEXT NOT NULL,
+                     project_common_dir TEXT NOT NULL,
+                     claim_input_json TEXT NOT NULL CHECK (json_valid(claim_input_json)),
+                     state TEXT NOT NULL CHECK (state IN ('admitted','refused')),
+                     created_at INTEGER NOT NULL,
+                     updated_at INTEGER NOT NULL,
+                     PRIMARY KEY(task_id, gen, attempt_id),
+                     UNIQUE(native_scope, native_ref),
+                     FOREIGN KEY(task_id, gen, attempt_id)
+                         REFERENCES task_attempts(task_id, gen, attempt_id) ON DELETE CASCADE
+                 ) WITHOUT ROWID;
+                 CREATE INDEX task_adoption_receipts_task_state
+                     ON task_adoption_receipts(task_id, state);",
+                Some(TASK_ADOPTION_RECEIPT_VERSION),
+            )?;
+        }
+        if current < SUPERSEDED_READBACK_SETTLE_VERSION {
+            // Readbacks orphaned by the pre-fix Owner-stop path: a readback
+            // left sending/unknown whose Attempt later confirmed a Stop is
+            // moot, because the Stop proves that process family exited. Only
+            // readbacks older than the confirming Stop are settled, so a
+            // readback from a newer start cycle is never touched. The Stop's
+            // confirmation time becomes the settlement time.
+            self.migrate_sql(
+                "UPDATE task_runtime_intents
+                 SET state='confirmed_absent',
+                     updated_at=(SELECT MAX(s.updated_at) FROM task_runtime_intents s
+                                 WHERE s.task_id=task_runtime_intents.task_id
+                                   AND s.gen=task_runtime_intents.gen
+                                   AND s.attempt_id=task_runtime_intents.attempt_id
+                                   AND s.kind='stop' AND s.state='confirmed_absent'
+                                   AND (s.created_at, s.op_id) >
+                                       (task_runtime_intents.created_at, task_runtime_intents.op_id))
+                 WHERE kind='readback' AND state IN ('sending','unknown')
+                   AND EXISTS (SELECT 1 FROM task_runtime_intents s
+                               WHERE s.task_id=task_runtime_intents.task_id
+                                 AND s.gen=task_runtime_intents.gen
+                                 AND s.attempt_id=task_runtime_intents.attempt_id
+                                 AND s.kind='stop' AND s.state='confirmed_absent'
+                                 AND (s.created_at, s.op_id) >
+                                     (task_runtime_intents.created_at, task_runtime_intents.op_id));",
+                Some(SUPERSEDED_READBACK_SETTLE_VERSION),
+            )?;
+        }
+        if current < TASK_PLAN_REPLAY_PROOF_VERSION {
+            self.migrate_task_plan_replay_proof()?;
+        }
+        if current < TASK_ADOPTION_PENDING_VERSION {
+            // Adoptions that wait for an Owner claim gate keep their Task,
+            // gate and session binding without an Attempt yet. The admitted
+            // receipt table requires a bound attempt, so pending adoptions
+            // live here until the approval-time claim binds them.
+            self.migrate_sql(
+                "CREATE TABLE task_adoption_pending (
+                     adoption_id TEXT NOT NULL PRIMARY KEY,
+                     task_id TEXT NOT NULL,
+                     request_digest BLOB NOT NULL,
+                     native_scope TEXT NOT NULL,
+                     native_ref TEXT NOT NULL,
+                     project_id TEXT NOT NULL,
+                     project_revision INTEGER NOT NULL CHECK (project_revision > 0),
+                     project_checkout TEXT NOT NULL,
+                     project_common_dir TEXT NOT NULL,
+                     claim_input_json TEXT NOT NULL CHECK (json_valid(claim_input_json)),
+                     created_at INTEGER NOT NULL,
+                     updated_at INTEGER NOT NULL,
+                     UNIQUE(native_scope, native_ref),
+                     FOREIGN KEY(task_id) REFERENCES tasks(id) ON DELETE CASCADE
+                 ) WITHOUT ROWID;
+                 CREATE INDEX task_adoption_pending_task
+                     ON task_adoption_pending(task_id);",
+                Some(TASK_ADOPTION_PENDING_VERSION),
+            )?;
+        }
+        if current < EVENT_COMPACTION_COVERAGE_VERSION {
+            // Stores that applied the original migration 200 keep their
+            // unrecorded holes: the scheduler holds on those until the Owner
+            // accepts a fresh trigger revision past them.
+            self.migrate_sql(
+                "CREATE TABLE IF NOT EXISTS event_compaction_coverage (
+                     seq INTEGER PRIMARY KEY
+                 );",
+                Some(EVENT_COMPACTION_COVERAGE_VERSION),
             )?;
         }
         Ok(())

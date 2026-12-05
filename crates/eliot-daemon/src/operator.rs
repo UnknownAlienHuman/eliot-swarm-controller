@@ -11,6 +11,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 pub use crate::daemon::run_for_update_with_agent_mcp_url;
+pub use crate::platform::binary_sha256;
 pub use crate::platform::data_dir::{DaemonLock, OperatorLock};
 pub use crate::stand_cleanup::{
     LocatedRegistration, PinnedStandRoot, STAND_MARKER, StandBranchOutcome, StandEntry,
@@ -24,8 +25,10 @@ pub use crate::stand_cleanup::{
     write_stand_registration,
 };
 pub use crate::update_backup::{
-    check_update_store_copy, copy_store_for_update_check, discard_update_backup,
-    lock_update_publication, restore_update_backup, update_backup_path,
+    STORE_REPLACEMENT_PROTOCOL, StoreReplacementReplay, check_update_store_copy,
+    complete_legacy_update_backup, copy_rollback_store_for_update_check,
+    copy_store_for_update_check, discard_update_backup, lock_update_publication,
+    restore_update_backup, update_backup_path, verify_update_backup, verify_update_unpublished,
 };
 use eliot_client::data_dir::{READ_ONLY_STAND_STORE, read_only_stand_exists};
 #[cfg(windows)]
@@ -187,15 +190,9 @@ pub fn refuse_issuing_root(
 /// is no credential to bind or return, and only the root protections apply.
 pub fn verify_stand_target(
     root: &Path,
-    registration: &crate::stand_cleanup::StandRegistration,
+    registration: &StandRegistration,
 ) -> Result<Option<String>> {
-    if target_is_protected_from_stand_owner_auth(root) {
-        return Err(Error::new(
-            ErrorCode::NotAllowed,
-            "a stand operation cannot target a daemon root this process resolves as its own",
-        ));
-    }
-    refuse_issuing_root(root, registration)?;
+    verify_stand_root_protection(root, registration)?;
     let live = match daemon_info(root) {
         Ok(None) => false,
         Ok(Some(info)) => daemon_alive(&info).unwrap_or(true),
@@ -222,6 +219,33 @@ pub fn verify_stand_target(
         )),
         Err(error) => Err(error),
     }
+}
+
+/// Prove a registered stand never bound an owner token or published a daemon
+/// endpoint. This is teardown evidence only. The caller must also hold the
+/// offline daemon lock before removing the stand.
+pub fn verify_unpublished_stand(root: &Path, registration: &StandRegistration) -> Result<bool> {
+    if registration.owner_token_sha256.is_some()
+        || registration.removing_pid.is_some_and(|pid| pid != 0)
+    {
+        return Ok(false);
+    }
+    verify_stand_root_protection(root, registration)?;
+    if daemon_info(root)?.is_some() {
+        return Ok(false);
+    }
+    crate::stand_cleanup::verify_registered_stand(root, registration)?;
+    Ok(true)
+}
+
+fn verify_stand_root_protection(root: &Path, registration: &StandRegistration) -> Result<()> {
+    if target_is_protected_from_stand_owner_auth(root) {
+        return Err(Error::new(
+            ErrorCode::NotAllowed,
+            "a stand operation cannot target a daemon root this process resolves as its own",
+        ));
+    }
+    refuse_issuing_root(root, registration)
 }
 
 pub fn lock_offline(path: &Path) -> Result<DaemonLock> {
@@ -570,42 +594,6 @@ pub fn replacement_data_dir(path: &Path, info: &DaemonInfo) -> Result<PathBuf> {
     #[cfg(not(windows))]
     let _ = info;
     Ok(path.to_owned())
-}
-
-pub fn binary_sha256(path: &Path) -> Result<String> {
-    let file = std::fs::File::open(path).map_err(|error| {
-        Error::new(
-            ErrorCode::PlatformIo,
-            format!("open release binary: {error}"),
-        )
-    })?;
-    binary_reader_sha256(file)
-}
-
-pub(crate) fn binary_reader_sha256(file: impl std::io::Read) -> Result<String> {
-    use sha2::{Digest, Sha256};
-    use std::io::{BufRead, BufReader};
-    let mut reader = BufReader::new(file);
-    let mut hash = Sha256::new();
-    loop {
-        let bytes = reader.fill_buf().map_err(|error| {
-            Error::new(
-                ErrorCode::PlatformIo,
-                format!("hash release binary: {error}"),
-            )
-        })?;
-        if bytes.is_empty() {
-            break;
-        }
-        hash.update(bytes);
-        let len = bytes.len();
-        reader.consume(len);
-    }
-    Ok(hash
-        .finalize()
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect())
 }
 
 /// Private updater staging and deletion within the selected data directory.

@@ -56,7 +56,7 @@ mod control_failures;
 mod definitions;
 mod folder_intake;
 mod trigger_checkpoints;
-pub use definitions::AcceptedWorkflowPolicy;
+pub use definitions::{AcceptedWorkflowPolicy, is_definition_decode_failure};
 pub use folder_intake::FolderTaskInput;
 pub use trigger_checkpoints::{TriggerAdmission, TriggerSettlement};
 mod failed_custody;
@@ -68,7 +68,9 @@ use eliot_core::ErrorCode;
 pub use launch_queue::{LAUNCH_SOURCE_SNAPSHOT_ARG, PendingLaunch};
 pub use online_backup::{BackupBoundary, RuntimeSourceWatermark};
 mod cleanup;
-pub use cleanup::{CleanupInventoryPage, CleanupJobReceipt, cleanup_worktree_command_id};
+pub use cleanup::{
+    CleanupInventoryPage, CleanupJobReceipt, RegisteredBranches, cleanup_worktree_command_id,
+};
 mod git_integration_custody;
 mod projects;
 pub use git_integration_custody::IntegrationCustody;
@@ -90,8 +92,13 @@ pub use config_overlay::AgentConfig;
 pub use context::{
     ContextDispatch, SendInput, TurnInsertionEvidence, observe_context_digest_warnings,
 };
-pub use coordination::{MailSendOutcome, MailSendResult, NoticeClaim};
-pub use digests::{DigestRegisterOutcome, DigestRow, DigestTurn, child_run_digest_id};
+pub use coordination::{
+    GroupedVarSet, MailSendOutcome, MailSendResult, NoticeClaim, VarSetAudit, VarSetGroupOutcome,
+};
+pub use digests::{
+    DigestRegisterOutcome, DigestRow, DigestTurn, PendingDigestRows, SkippedDigestRow,
+    child_run_digest_id,
+};
 pub use failed_custody::FailedGenerationExitSnapshot;
 pub use fleet::{AgentListFilter, AgentListPage};
 pub use git::CodeProgressState;
@@ -426,9 +433,10 @@ mod source_handoff;
 mod source_install;
 mod switch;
 pub use switch::{
-    AutomaticHandoff, HANDOFF_QUEUED, HANDOFF_SETTLED, HANDOFF_WAITING, PROVIDER_SWITCH_QUEUED,
-    PROVIDER_SWITCH_SETTLED, PreparedSwitchBrief, SwitchContinuation, SwitchLaunchCheckout,
-    SwitchLiveCheckout, SwitchReservation, SwitchWork,
+    AutomaticHandoff, HANDOFF_QUEUED, HANDOFF_SETTLED, HANDOFF_WAITING,
+    PROVIDER_CYBER_POLICY_REFUSED, PROVIDER_SWITCH_QUEUED, PROVIDER_SWITCH_SETTLED,
+    PreparedSwitchBrief, SwitchContinuation, SwitchLaunchCheckout, SwitchLiveCheckout,
+    SwitchReservation, SwitchWork,
 };
 mod check_runs;
 mod swarm_usage;
@@ -441,20 +449,25 @@ pub(crate) mod task_attempts;
 mod task_integration;
 mod tasks;
 pub use task_attempts::{
-    RemoteProviderStateClass, TaskAnalysisAdmission, TaskAnalysisRoute, TaskClaimBlockerTransition,
-    TaskClaimCandidate, TaskClaimInput, TaskClaimOutcome, TaskCorrectionReadback,
-    TaskDetectorSteer, TaskDispatchState, TaskInfraProbe, TaskIntegrationRework, TaskIntentKind,
-    TaskIntentWork, TaskRemoteImportBinding, TaskRemoteRuntime, TaskRuntimeIntent, TaskStopProof,
-    TaskTerminalReadback, TaskTurnAdmission, TaskTurnCapture, TaskWip, TaskWorkspaceCustody,
-    TaskWorkspaceCustodyRow, TaskWorkspaceHandoff,
+    RemoteProviderStateClass, TASK_ADOPTION_PROJECT_DRIFT, TaskAnalysisAdmission,
+    TaskAnalysisRoute, TaskClaimBlockerTransition, TaskClaimCandidate, TaskClaimInput,
+    TaskClaimOutcome, TaskCorrectionReadback, TaskDetectorSteer, TaskDispatchState, TaskInfraProbe,
+    TaskIntegrationRework, TaskIntentKind, TaskIntentWork, TaskLaunchRefusal,
+    TaskRemoteImportBinding, TaskRemoteRuntime, TaskRuntimeIntent, TaskStopCallback,
+    TaskStopDecision, TaskStopProof, TaskTerminalReadback, TaskTurnAdmission, TaskTurnCapture,
+    TaskWip, TaskWorkspaceCustody, TaskWorkspaceCustodyRow, TaskWorkspaceHandoff,
+    verdict_assignment_unavailable,
 };
 pub use task_integration::{
     IntegrationOutcome, IntegrationPhase, IntegrationRebuildInput, TaskCleanupEffect,
     TaskCleanupStep, TaskExternalCiProbe, TaskExternalCiWork, TaskForgeIntent, TaskForgeOutcome,
     TaskIntegrationStep, TaskPrIntent, TaskPrReceipt, TaskPublicationCandidate,
-    TaskPublicationText, TaskPushAdmission, TaskPushTarget,
+    TaskPublicationText, TaskPublicationWork, TaskPushAdmission, TaskPushTarget,
 };
-pub use tasks::{TaskAggregateReview, TaskExport, TaskExportNotice};
+pub use tasks::{
+    TASK_CYBER_POLICY_REFUSED, TaskAggregateReview, TaskCyberPolicyRefusal, TaskExport,
+    TaskExportNotice,
+};
 mod work_truth;
 pub use work_truth::{CheckpointRestoreIntent, GIT_CHECKPOINT, HandoffTaskBinding, JournalTurn};
 mod turn_recovery;
@@ -805,9 +818,12 @@ pub struct Store {
     /// from another holder is a crashed round: it reads as `unknown`.
     goal_holder: String,
     hierarchy_limits: core::api::HierarchyLimits,
+    startup_recovery: Option<capacity::StartupRecovery>,
     capacity_policy: Option<std::sync::Arc<capacity::PolicyLoader>>,
     remote_manager_policy: Option<std::sync::Arc<remote_managers::PolicyLoader>>,
     remote_access_grant_policy: Option<std::sync::Arc<tasks::RemoteAccessGrantLoader>>,
+    /// Armed only for one synchronous remote manager mutation.
+    remote_fence: Option<tasks::RemoteFence>,
     /// Live readback watermark, including unchanged probes. This is not a
     /// durable heartbeat; committed Git views and HEAD transitions fence restart.
     git_observed_at: BTreeMap<String, i64>,
@@ -946,6 +962,7 @@ impl Store {
         connection
             .execute_batch("PRAGMA query_only = ON; BEGIN DEFERRED;")
             .map_err(sql_error!())?;
+        schema::validate_read_only_schema(&connection)?;
         // A read-only stand can contain an older Store, which it cannot migrate.
         let has_first_owner_message = connection
             .query_row(
@@ -976,9 +993,11 @@ impl Store {
             retention_attention_advisory_cursor: None,
             goal_holder: String::new(),
             hierarchy_limits: core::api::HierarchyLimits::default(),
+            startup_recovery: None,
             capacity_policy: None,
             remote_manager_policy: None,
             remote_access_grant_policy: None,
+            remote_fence: None,
             git_observed_at: BTreeMap::new(),
         })
     }
@@ -1069,9 +1088,11 @@ impl Store {
             git_observed_at: BTreeMap::new(),
             goal_holder: Ulid::generate().to_string(),
             hierarchy_limits: core::api::HierarchyLimits::default(),
+            startup_recovery: None,
             capacity_policy: None,
             remote_manager_policy: None,
             remote_access_grant_policy: None,
+            remote_fence: None,
         };
         store.migrate()?;
         store.bind_custody_namespace(path)?;
@@ -1122,11 +1143,10 @@ impl Store {
         autonomy::revision(&self.connection)
     }
 
-    /// Refuse retained-command reads if a failed transaction left the
-    /// connection outside autocommit. In that state the same connection could
-    /// still observe transaction-local rows.
+    /// A read-only connection can pin a committed snapshot. A writer outside
+    /// autocommit could still observe transaction-local rows after a failure.
     pub fn ensure_committed_reads(&self) -> Result<()> {
-        if !self.connection.is_autocommit() {
+        if !self.connection.is_autocommit() && !db!(self.connection.is_readonly("main")) {
             return Err(Error::new(
                 ErrorCode::Unavailable,
                 "Store transaction state is uncertain; retained commands cannot be read",
@@ -1814,7 +1834,7 @@ impl Store {
             }
             if lossless {
                 let prepare_id = required_string(semantic_payload, "restart_id")?;
-                restart_queue::seal(&tx, &prepare_id)?;
+                restart_events.push(restart_queue::seal(&tx, &prepare_id, now)?);
             }
             for (agent, generation) in native_sources {
                 let agent_num = parse_agent_id(agent)?;
@@ -6104,6 +6124,36 @@ fn digest_id_bound(connection: &Connection, id: &str) -> Result<bool> {
         .map_err(sql_error!())
 }
 
+fn read_cleanup_receipt<T: DeserializeOwned>(json: &str) -> Result<T> {
+    serde_json::from_str(json)
+        .map_err(|_| Error::new(ErrorCode::SourceIntegrity, "invalid cleanup receipt"))
+}
+
+fn replay_cleanup_write<T: DeserializeOwned>(
+    conn: &Connection,
+    principal: &str,
+    id: &str,
+    method: &str,
+    digest: &[u8],
+) -> Result<Option<T>> {
+    if let Some((p, m, d, result)) = write_binding(conn, id)? {
+        if p != principal || m != method || d != digest {
+            return Err(Error::new(
+                ErrorCode::IdConflict,
+                "cleanup write id has another binding",
+            ));
+        }
+        return read_cleanup_receipt(&result).map(Some);
+    }
+    if command_binding(conn, id)?.is_some() || digest_id_bound(conn, id)? {
+        return Err(Error::new(
+            ErrorCode::IdConflict,
+            "cleanup id is already in use",
+        ));
+    }
+    Ok(None)
+}
+
 /// Shared digest-ID reservation: no public write path may bind a fresh
 /// pending digest id. Only the exact registered digest-delivery conversion
 /// (through `mail_send_digest_delivery`) may reuse the id.
@@ -6755,7 +6805,7 @@ fn write_command_state(
     switch::refresh_disposal_parent_tx(tx, id, state, now)
 }
 
-fn owner_submission_event_tx(
+pub(crate) fn owner_submission_event_tx(
     tx: &Transaction<'_>,
     method: &str,
     mutation_id: Option<&str>,
@@ -6810,6 +6860,25 @@ fn insert_daemon_event_input(tx: &Transaction<'_>, event: DaemonEventInput<'_>) 
             data: event.data,
         },
     )
+}
+
+fn record_retired_task_control_boundary_tx(
+    tx: &Transaction<'_>,
+    seq: i64,
+    at: i64,
+    task: &str,
+    operation: &str,
+) -> Result<()> {
+    db!(tx.execute(
+        "INSERT INTO events(seq,ts,kind,family,source,data)
+         VALUES (?1,?2,'task.budget_control_retired','task','daemon',?3)",
+        params![
+            seq,
+            at,
+            encode_json(&json!({"task_id":task,"operation_id":operation}))?
+        ],
+    ));
+    Ok(())
 }
 
 fn insert_daemon_command_event(
@@ -8003,6 +8072,24 @@ fn has_pending_send_input(
 
 /// Unknown command or turn fencing notice presentation; shared by the
 /// notice claim gate and mail admission revalidation.
+fn agent_has_active_stop_tx(
+    connection: &Connection,
+    agent_num: i64,
+    generation: i64,
+) -> Result<bool> {
+    connection
+        .query_row(
+            "SELECT EXISTS(
+                 SELECT 1 FROM commands INDEXED BY commands_target
+                 WHERE target = ?1 AND generation = ?2 AND verb = 'stop'
+                   AND state IN ('accepted', 'queued', 'dispatched', 'applied', 'unknown')
+             )",
+            params![agent_num, generation],
+            |row| row.get(0),
+        )
+        .map_err(sql_error!())
+}
+
 fn has_unknown_gate(connection: &Connection, agent_num: i64) -> Result<bool> {
     let unknown_command: bool = connection
         .query_row(

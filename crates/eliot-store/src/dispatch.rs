@@ -137,6 +137,39 @@ fn dispatch_target_tx(tx: &Transaction<'_>, command: &CommandRecord) -> Result<(
     Ok((agent_num, agent, command_generation))
 }
 
+fn check_start_route(
+    tx: &Transaction<'_>,
+    agent: &Agent,
+    agent_num: i64,
+    command: &Command,
+    now: i64,
+) -> Result<Option<Event>> {
+    let current = definitions::resolve_current_route(tx, agent)?;
+    let Some(original) = definitions::frozen_binding(agent)? else {
+        return Ok(None);
+    };
+    if original.route_id == current.route_id {
+        return Ok(None);
+    }
+    insert_daemon_command_event(
+        tx,
+        now,
+        "route.binding_repaired",
+        Some(agent_num),
+        command.generation,
+        &command.id,
+        json!({
+            "severity": "warning",
+            "reason": "compatible_route_replacement",
+            "previous_route_id": original.route_id,
+            "previous_routes_rev": original.routes_rev,
+            "current_route_id": current.route_id,
+            "current_routes_rev": current.routes_rev,
+        }),
+    )
+    .map(Some)
+}
+
 /// Dispatch one `launch`: first generation, native snapshot, and starting
 /// state.
 #[allow(
@@ -165,7 +198,13 @@ fn dispatch_launch_tx(
         ));
     }
     workspace::gate_workspace_start(tx, agent, &command.command, 1)?;
-    definitions::require_current_route(tx, agent)?;
+    events.extend(check_start_route(
+        tx,
+        agent,
+        agent_num,
+        &command.command,
+        now,
+    )?);
     capacity::require_reservation_tx(tx, agent_num, 1)?;
     events.extend(super::restart_queue::retire_sealed(
         tx,
@@ -352,7 +391,13 @@ fn dispatch_resume_tx(
         false
     };
     workspace::gate_workspace_start(tx, agent, &command.command, next_generation)?;
-    definitions::require_current_route(tx, agent)?;
+    events.extend(check_start_route(
+        tx,
+        agent,
+        agent_num,
+        &command.command,
+        now,
+    )?);
     capacity::require_reservation_tx(tx, agent_num, next_generation)?;
     for old_id in pending_command_ids(tx, agent_num, agent.generation)? {
         if old_id == id || super::restart_queue::is_parked(tx, &old_id)? {
@@ -435,6 +480,12 @@ fn dispatch_resume_tx(
             ],
         ));
     }
+    coordination::sync_owner_wait_tx(
+        tx,
+        &format!("handoff:agent:{}:{old_generation}", agent.id),
+        None,
+        now,
+    )?;
     Store::inherit_handoff_lineage_tx(tx, agent_num, old_generation, next_generation)?;
     let reason = if restart_resume {
         eliot_core::api::GenerationReason::RestartResume

@@ -3,52 +3,21 @@ use super::*;
 use eliot_core::ErrorCode;
 use eliot_core::api::{
     BindingGetRequest, BindingGetResponse, BindingListRequest, BindingListResponse, SecretScanKey,
-    TaskBudgetApproveRequest, TaskBudgetGetRequest, TaskBudgetView, TaskCancelRequest,
-    TaskControlResponse, TaskCreateRequest, TaskEditRequest, TaskGateDecisionRequest,
-    TaskGateGetRequest, TaskGateGetResponse, TaskGetRequest, TaskGetResponse,
-    TaskInfraFixedRequest, TaskInterruptRequest, TaskKind, TaskListRequest, TaskListResponse,
-    TaskManagerStartRequest, TaskManagerStartResponse, TaskMutationResponse, TaskPlanRequest,
-    TaskPlanResponse, TaskResult, TaskResumeRequest, TaskStatus, TaskSteerRequest, TaskStopRequest,
-    TaskTurnAction, TaskTurnControlGetRequest, TaskTurnControlReceipt, TaskTurnControlState,
+    TaskAdoptRequest, TaskAdoptResponse, TaskCancelRequest, TaskControlResponse, TaskCreateRequest,
+    TaskEditRequest, TaskGateDecisionRequest, TaskGateGetRequest, TaskGateGetResponse,
+    TaskGetRequest, TaskGetResponse, TaskInfraFixedRequest, TaskInterruptRequest, TaskKind,
+    TaskListRequest, TaskListResponse, TaskManagerStartRequest, TaskManagerStartResponse,
+    TaskMutationResponse, TaskPlanRequest, TaskPlanResponse, TaskResult, TaskResumeRequest,
+    TaskStatus, TaskSteerRequest, TaskStopRequest, TaskTurnAction, TaskTurnControlGetRequest,
+    TaskTurnControlReceipt, TaskTurnControlState, task_plan_section,
 };
 use eliot_store::{
     SecretScanOutcome, SecretScanWork, Store, TaskCheckStep, TaskCheckWork, TaskDoneObservation,
     TaskDoneSubmission, TaskTurnAdmission,
 };
+use pulldown_cmark::{Event, Parser, Tag, TagEnd};
 
 impl Router {
-    pub(super) async fn task_budget_get(
-        &self,
-        params: RpcParams<'_, TaskBudgetGetRequest>,
-    ) -> Result<RpcReply<TaskBudgetView>> {
-        let request = params.decode()?;
-        request.validate()?;
-        task_reply(
-            self.inner
-                .store
-                .lock()
-                .await
-                .task_budget(&request.task_id)?,
-        )
-    }
-
-    pub(super) async fn task_budget_approve(
-        &self,
-        params: RpcParams<'_, TaskBudgetApproveRequest>,
-        principal: &Principal,
-    ) -> Result<RpcReply<TaskMutationResponse>> {
-        let request = params.decode()?;
-        let policy = self.secret_policy_snapshot();
-        let mut store = self.inner.store.lock().await;
-        super::owner_inbox::check_binding(&store)?;
-        self.flush_task_controls(&mut store)?;
-        let change =
-            store.approve_task_budget(&principal_name(principal), &request, &policy, now_ms())?;
-        self.flush_task_controls(&mut store)?;
-        self.publish_locked(&change.events);
-        task_reply(change.value)
-    }
-
     pub(super) async fn task_gate_get(
         &self,
         params: RpcParams<'_, TaskGateGetRequest>,
@@ -65,12 +34,16 @@ impl Router {
     ) -> Result<RpcReply<TaskMutationResponse>> {
         let request = params.decode()?;
         let policy = self.secret_policy_snapshot();
-        let mut store = self.inner.store.lock().await;
+        let mut store = self.inner.store.lock_owner_gate().await?;
         super::owner_inbox::check_binding(&store)?;
         self.flush_task_controls(&mut store)?;
-        let change =
-            store.decide_task_gate(&principal_name(principal), &request, &policy, now_ms())?;
+        let change = crate::rpc_latency::measure_admission(|| {
+            super::auth::store_as(&mut store, principal, |store, name| {
+                store.decide_task_gate(name, &request, &policy, now_ms())
+            })
+        })?;
         self.flush_task_controls(&mut store)?;
+        crate::rpc_latency::record_owner_ack();
         self.publish_locked(&change.events);
         self.signal_launch_arbitration();
         task_reply(change.value)
@@ -80,24 +53,8 @@ impl Router {
         &self,
         params: RpcParams<'_, TaskCreateRequest>,
         principal: &Principal,
-        context: SubmissionContext<'_>,
     ) -> Result<RpcReply<TaskMutationResponse>> {
         let request = params.decode()?;
-        let remote = if let Principal::RemoteAccess(grant) = principal {
-            let remote = context
-                .remote
-                .filter(|remote| grant.matches_identity(&remote.identity))
-                .filter(|_| grant.allows_project(&request.definition.project_id))
-                .ok_or_else(|| {
-                    Error::new(
-                        ErrorCode::NotAllowed,
-                        "Task is outside the remote project Grant",
-                    )
-                })?;
-            Some((remote, grant.revision))
-        } else {
-            None
-        };
         let scope_admission = self.task_scope_admission(&request.definition).await;
         let policy = self.secret_policy_snapshot();
         let mut store = self.inner.store.lock().await;
@@ -105,28 +62,76 @@ impl Router {
         // Keep the Store guard through admission so a workflow edit cannot
         // move the head between the policy read and the Task commit.
         let workflow = store.current_workflow_policy();
-        let change = crate::rpc_latency::measure_admission(|| match remote {
-            Some((remote, revision)) => store.create_remote_task(
-                remote,
-                revision,
-                &request,
-                workflow,
-                scope_admission,
-                &policy,
-                now_ms(),
-            ),
-            None => store.create_task(
-                &principal_name(principal),
-                &request,
-                workflow,
-                scope_admission,
-                &policy,
-                now_ms(),
-            ),
+        let change = crate::rpc_latency::measure_admission(|| {
+            super::auth::store_as(&mut store, principal, |store, name| {
+                store.create_task(name, &request, workflow, scope_admission, &policy, now_ms())
+            })
         })?;
         self.flush_task_controls(&mut store)?;
         crate::rpc_latency::record_owner_ack();
         self.publish_locked(&change.events);
+        task_reply(change.value)
+    }
+
+    pub(super) async fn task_adopt(
+        &self,
+        params: RpcParams<'_, TaskAdoptRequest>,
+        principal: &Principal,
+    ) -> Result<RpcReply<TaskAdoptResponse>> {
+        require_owner(principal)?;
+        let request = params.decode()?;
+        request.validate()?;
+        let principal = principal_name(principal);
+        let policy = self.secret_policy_snapshot();
+        let receipt = {
+            let mut store = self.inner.store.lock().await;
+            self.flush_task_controls(&mut store)?;
+            store.task_adoption_receipt(&principal, &request, &policy, now_ms())?
+        };
+        if let Some(receipt) = receipt {
+            return task_reply(receipt);
+        }
+        if self.inner.mode.load(Ordering::SeqCst) != MODE_OPEN {
+            return Err(Error::new(
+                ErrorCode::Unavailable,
+                "Daemon is shutting down",
+            ));
+        }
+        let scope_admission = self.task_scope_admission(&request.definition).await;
+        let (project, input) = match self.prepare_external_task_adoption(&request).await {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                let mut store = self.inner.store.lock().await;
+                self.flush_task_controls(&mut store)?;
+                let receipt =
+                    store.task_adoption_receipt(&principal, &request, &policy, now_ms())?;
+                return match receipt {
+                    Some(receipt) => task_reply(receipt),
+                    None => Err(error),
+                };
+            }
+        };
+        let mut store = self.inner.store.lock().await;
+        if self.inner.mode.load(Ordering::SeqCst) != MODE_OPEN {
+            return Err(Error::new(
+                ErrorCode::Unavailable,
+                "Daemon is shutting down",
+            ));
+        }
+        self.flush_task_controls(&mut store)?;
+        let change = store.adopt_external_task(
+            &principal,
+            &request,
+            &input,
+            &project,
+            scope_admission,
+            &policy,
+            now_ms(),
+        )?;
+        self.flush_task_controls(&mut store)?;
+        crate::rpc_latency::record_owner_ack();
+        self.publish_locked(&change.events);
+        self.signal_launch_arbitration();
         task_reply(change.value)
     }
 
@@ -142,13 +147,9 @@ impl Router {
         super::owner_inbox::check_binding(&store)?;
         self.flush_task_controls(&mut store)?;
         let change = crate::rpc_latency::measure_admission(|| {
-            store.edit_task(
-                &principal_name(principal),
-                &request,
-                scope_admission,
-                &policy,
-                now_ms(),
-            )
+            super::auth::store_as(&mut store, principal, |store, name| {
+                store.edit_task(name, &request, scope_admission, &policy, now_ms())
+            })
         })?;
         self.flush_task_controls(&mut store)?;
         crate::rpc_latency::record_owner_ack();
@@ -209,7 +210,7 @@ impl Router {
         &self,
         launch: &SubmitCommand,
     ) -> Result<Option<TaskMutationResponse>> {
-        use eliot_core::api::{GoalDefinition, TaskDefinition, TaskMode};
+        use eliot_core::api::{TaskDefinition, TaskMode};
 
         if let Some(receipt) = self.inner.store.lock().await.launch_task_receipt(launch)? {
             return Ok(Some(receipt));
@@ -232,22 +233,25 @@ impl Router {
             return Ok(None);
         };
         reject_launch_derived_keys(&launch.args)?;
-        let mut prepared = launch.clone();
-        prepared.args["registered_project"] = json!(&project);
-        super::goals::launch::freeze_launch_goal(self, &mut prepared, &Principal::Owner).await?;
-        let Some(goal) = prepared.args.get(eliot_core::PROJECT_CHECK_GOAL_ARG) else {
+        let mut args = launch.args.clone();
+        args["registered_project"] = json!(&project);
+        let Some(goal) = super::goals::launch::resolve_task_launch_goal(self, &args).await? else {
             return Ok(None);
         };
         launch.validate_no_agent_bindings("Task launch omits Agent, turn and request bindings")?;
-        let goal: GoalDefinition = serde_json::from_value(goal.clone())
-            .map_err(|_| Error::new(ErrorCode::SourceIntegrity, "Frozen launch Goal is invalid"))?;
-        let unsupported = |detail: &str| {
-            Error::new(
+        let explicit_goal = launch.args.get("goal").is_some();
+        let unmapped_goal = |detail: &str| {
+            if !explicit_goal {
+                // The native launch freezes the inherited project check with
+                // the caller's checkout and route.
+                return Ok(None);
+            }
+            Err(Error::new(
                 ErrorCode::Unsupported,
                 format!(
                     "Managed Git Goal cannot launch as a Task: {detail}. Use swarm task create with an approved definition."
                 ),
-            )
+            ))
         };
         if [
             "profile",
@@ -267,19 +271,18 @@ impl Router {
                 .as_str()
                 .is_some_and(|name| !name.is_empty())
         {
-            return Err(unsupported("the launch selects a native route or checkout"));
+            return unmapped_goal("the launch selects a native route or checkout");
         }
         if let Some((field, _)) = [
             ("max_turns", goal.max_turns),
-            ("max_rounds", goal.max_rounds),
             ("max_without_progress", goal.max_without_progress),
         ]
         .into_iter()
         .find(|(_, bound)| bound.is_some())
         {
-            return Err(unsupported(&format!(
+            return unmapped_goal(&format!(
                 "the Task workflow does not enforce the Goal's {field} limit"
-            )));
+            ));
         }
         if goal.check_cwd.is_some()
             || goal.check_timeout_retry_safe
@@ -289,11 +292,8 @@ impl Router {
             || !goal.check_inputs.is_empty()
             || !goal.policy_scope.is_empty()
         {
-            return Err(unsupported(
-                "a legacy Goal override has no exact Task mapping",
-            ));
+            return unmapped_goal("a legacy Goal override has no exact Task mapping");
         }
-        let registration = self.verify_folder_task_project(&project).await?;
         let (policy, check) = {
             let store = self.inner.store.lock().await;
             let policy = store.current_workflow_policy()?;
@@ -310,13 +310,12 @@ impl Router {
                     name
                 }
                 _ => {
-                    return Err(unsupported(
-                        "the Goal must match one required workflow check",
-                    ));
+                    return unmapped_goal("the Goal must match one required workflow check");
                 }
             };
             (policy, check)
         };
+        let registration = self.verify_folder_task_project(&project).await?;
         let definition = TaskDefinition {
             project_id: project.clone(),
             source_request: launch.args["text"]
@@ -422,7 +421,9 @@ impl Router {
         // Owner cancellation must still reach Store when an earlier journal
         // record is pending. Store sequences the new obligation after it.
         let change = crate::rpc_latency::measure_admission(|| {
-            store.cancel_task(&principal_name(principal), &request, &policy, now_ms())
+            super::auth::store_as(&mut store, principal, |store, name| {
+                store.cancel_task(name, &request, &policy, now_ms())
+            })
         })?;
         let durability = self.flush_task_controls(&mut store);
         if durability.is_ok() {
@@ -447,7 +448,9 @@ impl Router {
         // Like cancellation, an explicit pause must reach the Store behind
         // any earlier pending record and wake the scoped Stop dispatcher.
         let change = crate::rpc_latency::measure_admission(|| {
-            store.stop_task(&principal_name(principal), &request, &policy, now_ms())
+            super::auth::store_as(&mut store, principal, |store, name| {
+                store.stop_task(name, &request, &policy, now_ms())
+            })
         })?;
         let durability = self.flush_task_controls(&mut store);
         if durability.is_ok() {
@@ -469,7 +472,9 @@ impl Router {
         super::owner_inbox::check_binding(&store)?;
         self.flush_task_controls(&mut store)?;
         let change = crate::rpc_latency::measure_admission(|| {
-            store.resume_task(&principal_name(principal), &request, &policy, now_ms())
+            super::auth::store_as(&mut store, principal, |store, name| {
+                store.resume_task(name, &request, &policy, now_ms())
+            })
         })?;
         self.flush_task_controls(&mut store)?;
         crate::rpc_latency::record_owner_ack();
@@ -489,7 +494,9 @@ impl Router {
             text: request.text.clone(),
         };
         self.submit_task_turn_control(action, |store, policy| {
-            store.admit_task_steer(&principal_name(principal), &request, policy, now_ms())
+            super::auth::store_as(store, principal, |store, name| {
+                store.admit_task_steer(name, &request, policy, now_ms())
+            })
         })
         .await
     }
@@ -503,7 +510,9 @@ impl Router {
         self.refuse_unsupported_remote_turn_control(&request.scope())
             .await?;
         self.submit_task_turn_control(TaskTurnAction::Interrupt, |store, policy| {
-            store.admit_task_interrupt(&principal_name(principal), &request, policy, now_ms())
+            super::auth::store_as(store, principal, |store, name| {
+                store.admit_task_interrupt(name, &request, policy, now_ms())
+            })
         })
         .await
     }
@@ -670,7 +679,7 @@ impl Router {
         principal: &Principal,
     ) -> Result<RpcReply<TaskListResponse>> {
         let request = params.decode()?;
-        if let Principal::RemoteAccess(grant) = principal
+        if let Principal::RemoteAccess(grant, _) = principal
             && request
                 .project_id
                 .as_deref()
@@ -683,7 +692,7 @@ impl Router {
         }
         let policy = self.secret_policy_snapshot();
         let store = self.inner.store.lock().await;
-        let page = if let Principal::RemoteAccess(grant) = principal {
+        let page = if let Principal::RemoteAccess(grant, _) = principal {
             store.list_tasks_scoped(&request, &policy, Some(&grant.projects))?
         } else {
             store.list_tasks(&request, &policy)?
@@ -712,30 +721,27 @@ impl Router {
         let request = params.decode()?;
         request.validate()?;
         let policy = self.secret_policy_snapshot();
-        let (mut task, definition, attempt, claim_blocker, result, detail) = {
-            let store = self.inner.store.lock().await;
-            let (task, definition) = match store.task_definition(&request.task_id) {
-                Ok(task) => task,
-                Err(error)
-                    if error.code == ErrorCode::NotFound
-                        && matches!(principal, Principal::RemoteAccess(_)) =>
-                {
-                    return Err(Error::new(ErrorCode::NotAllowed, "Task is unavailable"));
-                }
-                Err(error) => return Err(error),
-            };
-            if let Principal::RemoteAccess(grant) = principal
-                && !grant.allows_project(&task.project_id)
-            {
-                return Err(Error::new(ErrorCode::NotAllowed, "Task is unavailable"));
-            }
+        if task_plan_section(&request.section).is_some()
+            && matches!(principal, Principal::RemoteAccess(..))
+        {
+            return Err(Error::new(
+                ErrorCode::NotAllowed,
+                "Task plan receipts require the Owner",
+            ));
+        }
+        let is_detail = request.section == "detail";
+        let project = move |store: &Store| {
+            // A remote manager's Task scope was checked before dispatch.
+            let (task, definition) = store.task_definition(&request.task_id)?;
             let (attempt, claim_blocker) = store.task_execution_projection(&request.task_id)?;
-            let result = if request.section == "result" {
-                store.task_result(&request.task_id)?
+            let section_value = if let Some(section) = task_plan_section(&request.section) {
+                Some(store.task_plan_receipts(&request.task_id, section)?)
+            } else if request.section == "result" {
+                Some(json!(store.task_result(&request.task_id)?))
             } else {
                 None
             };
-            let detail = if request.section == "detail" {
+            let detail = if is_detail {
                 let mut stop = store.task_current_stop(&request.task_id)?;
                 if let Some(reason) = stop.as_mut().and_then(|stop| stop.reason.as_mut()) {
                     *reason = policy.redact_bounded(reason, 4096);
@@ -752,7 +758,6 @@ impl Router {
                 };
                 Some(eliot_core::api::TaskDetailState {
                     stop,
-                    budget: store.task_budget(&request.task_id)?,
                     usage: store.task_attempt_usage(&request.task_id)?,
                     history: store.task_attempt_history(&request.task_id)?,
                     gate,
@@ -766,21 +771,30 @@ impl Router {
             } else {
                 None
             };
-            (task, definition, attempt, claim_blocker, result, detail)
+            let mut task = task;
+            if is_detail {
+                task.set_title(&definition.goal, &policy);
+            }
+            let mut response = crate::work_truth::task_record_reads::read_task_definition_section(
+                task,
+                &definition,
+                attempt,
+                claim_blocker,
+                section_value,
+                &request,
+                &policy,
+            )?;
+            response.detail = detail;
+            Ok(response)
         };
-        if detail.is_some() {
-            task.set_title(&definition.goal, &policy);
-        }
-        let mut response = crate::work_truth::task_record_reads::read_task_definition_section(
-            task,
-            &definition,
-            attempt,
-            claim_blocker,
-            result.as_ref(),
-            &request,
-            &policy,
-        )?;
-        response.detail = detail;
+        let response = if is_detail {
+            let readers = Arc::clone(&self.inner.projection_readers);
+            tokio::task::spawn_blocking(move || readers.read(project))
+                .await
+                .map_err(|_| Error::new(ErrorCode::Internal, "Task detail reader failed"))??
+        } else {
+            project(&*self.inner.store.lock().await)?
+        };
         task_reply(response)
     }
 
@@ -790,9 +804,7 @@ impl Router {
         principal: &Principal,
     ) -> Result<RpcReply<TaskManagerStartResponse>> {
         let request = params.decode()?;
-        let response = self
-            .admit_task_manager(&principal_name(principal), &request)
-            .await?;
+        let response = self.admit_task_manager(principal, &request).await?;
         task_reply(response)
     }
 
@@ -1053,13 +1065,11 @@ impl Router {
                         .request
                         .text
                         .as_deref()
-                        .is_some_and(|text| !text.trim().is_empty())
+                        .is_some_and(has_report_content)
                     {
                         TaskDoneObservation::Report
                     } else {
-                        TaskDoneObservation::Unavailable(
-                            "The report submission has no artifact.".to_owned(),
-                        )
+                        TaskDoneObservation::MissingReport
                     },
                 );
             }
@@ -1387,6 +1397,53 @@ impl Router {
         RpcReply::encode(response)
             .map_err(|_| Error::new(ErrorCode::Internal, "binding.get response encoding failed"))
     }
+}
+
+fn has_report_content(text: &str) -> bool {
+    // Titles, link labels, and paths can point to the report. The body is
+    // checked here only for presence. Criteria are checked on the saved result.
+    static REFERENCE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(
+            r"(?i)^(?:[a-z][a-z0-9+.-]*://\S+|(?:\.{1,2}[/\\]|[/\\]|[a-z]:[/\\]).+|[^\s]+\.[a-z][a-z0-9]{0,9})$",
+        )
+        .expect("whole report reference pattern is valid")
+    });
+    let mut body = String::new();
+    let mut reference_depth = 0;
+    for event in Parser::new(text) {
+        match event {
+            Event::Start(Tag::Heading { .. } | Tag::Link { .. } | Tag::Image { .. }) => {
+                if reference_depth == 0 {
+                    body.push(' ');
+                }
+                reference_depth += 1;
+            }
+            Event::End(TagEnd::Heading(_) | TagEnd::Link | TagEnd::Image) => reference_depth -= 1,
+            Event::Text(text) if reference_depth == 0 => body.push_str(&text),
+            Event::Code(text) if reference_depth == 0 => {
+                if REFERENCE.is_match(text.trim()) {
+                    body.push(' ');
+                } else {
+                    body.push_str(&text);
+                }
+            }
+            Event::SoftBreak
+            | Event::HardBreak
+            | Event::End(TagEnd::Paragraph | TagEnd::Item | TagEnd::CodeBlock)
+                if reference_depth == 0 =>
+            {
+                body.push(' ');
+            }
+            _ => {}
+        }
+    }
+    body.split_whitespace().any(|word| {
+        let word = word.trim_matches([
+            '#', '*', '-', '_', '~', '>', '<', '.', ',', ':', ';', '!', '?', '(', ')', '[', ']',
+            '"', '\'',
+        ]);
+        !word.is_empty() && !REFERENCE.is_match(word)
+    })
 }
 
 fn task_reply<T: serde::Serialize>(value: T) -> Result<RpcReply<T>> {

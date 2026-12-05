@@ -9,6 +9,7 @@
 //! Snapshots retain admitted environment names and declared native-store execution inputs. Private
 //! route selectors are bound by digest and resolved only in the process environment.
 use crate::harness_capabilities::ProfileCapabilities;
+use crate::platform::data_dir::MAX_CONFIG_BYTES;
 use core::api::harness::NativeRoute;
 use core::api::native_profile::{NativeProfileInput, ProfileEffort};
 use eliot_core as core;
@@ -40,7 +41,6 @@ use eliot_core::api::{
     validate_absolute_setting_path,
 };
 
-const MAX_CONFIG_BYTES: usize = 128 * 1024;
 const MAX_PROFILE_NAME_LEN: usize = 128;
 const MAX_PROFILES: usize = 256;
 const MAX_MODEL_LEN: usize = 256;
@@ -50,12 +50,7 @@ const MAX_ENV_NAME_LEN: usize = 256;
 const MAX_PASS_ENV_ENTRIES: usize = 64;
 const MAX_CHILD_PROFILES: usize = 64;
 
-pub(crate) fn profile_environments() -> impl Iterator<Item = core::api::harness::ProfileEnvironment>
-{
-    core::api::HarnessCapabilities::declarations()
-        .iter()
-        .map(|(_, caps)| caps.profile.environment)
-}
+pub(crate) use crate::harness_capabilities::profile_environments;
 
 pub(crate) fn frozen_store_environments()
 -> impl Iterator<Item = core::api::harness::FrozenStoreEnvironment> {
@@ -308,19 +303,6 @@ pub(crate) fn stand_store_root(data_root: &Path) -> core::Result<Option<PathBuf>
     }
 }
 
-fn require_stand_proxy(
-    profile: &Value,
-    native: core::api::harness::FrozenStoreEnvironment,
-) -> core::Result<()> {
-    if !profile["route_binding"].is_object() {
-        return Err(core::Error::new(
-            native.direct_login_refusal.0.clone(),
-            native.direct_login_refusal.1,
-        ));
-    }
-    Ok(())
-}
-
 /// Compare the actual environment and any retained native store before the plugin
 /// starts. A retained binding can repin the home after environment setup.
 pub(crate) fn verify_stand_native_route(
@@ -329,35 +311,11 @@ pub(crate) fn verify_stand_native_route(
     profile: &Value,
     environment: Option<&JsonMap<String, Value>>,
 ) -> core::Result<()> {
-    verify_stand_native_store(stand_home, harness, profile, environment, true)
-}
-
-/// Metadata observation never starts a turn. It still must use the verified
-/// private home and retained binding, even when no inference route is present.
-pub(crate) fn verify_stand_observation_store(
-    stand_home: Option<&Path>,
-    harness: &str,
-    profile: &Value,
-    environment: Option<&JsonMap<String, Value>>,
-) -> core::Result<()> {
-    verify_stand_native_store(stand_home, harness, profile, environment, false)
-}
-
-fn verify_stand_native_store(
-    stand_home: Option<&Path>,
-    harness: &str,
-    profile: &Value,
-    environment: Option<&JsonMap<String, Value>>,
-    require_proxy: bool,
-) -> core::Result<()> {
     let Some((root, native)) =
         stand_home.zip(core::api::HarnessCapabilities::of(harness).frozen_store_environment)
     else {
         return Ok(());
     };
-    if require_proxy {
-        require_stand_proxy(profile, native)?;
-    }
     let home =
         canonical_stand_native_home(&root.join(native.private_directory), native.display_name)?;
     match std::fs::symlink_metadata(home.join(native.guard_file)) {
@@ -388,15 +346,20 @@ fn verify_stand_native_store(
                     .is_ok_and(|path| crate::operator::data_dirs_match(&path, &home))
         })
     };
+    let adopted_proxy = profile["route_binding"].is_object();
     if profile["stand_native_store"] == true
         && native.selectors.iter().all(|&name| {
-            environment
-                .and_then(|env| env.get(name))
-                .is_some_and(matches_home)
+            let selected = environment.and_then(|env| env.get(name));
+            if adopted_proxy || name == native.state_selector {
+                selected.is_some_and(matches_home)
+            } else {
+                // Direct login uses the Owner's native home, including the CLI default.
+                selected.and_then(Value::as_str) == profile["pass_env_values"][name].as_str()
+            }
         })
-        && profile
-            .get("native_store_binding")
-            .is_none_or(|binding| matches_home(&binding["home"]) && matches_home(&binding["root"]))
+        && profile.get("native_store_binding").is_none_or(|binding| {
+            matches_home(&binding["root"]) && (!adopted_proxy || matches_home(&binding["home"]))
+        })
     {
         return Ok(());
     }
@@ -411,28 +374,9 @@ pub(crate) fn capture_native_store_inputs(
     profile: &mut Value,
     stand_home: Option<&Path>,
 ) -> core::Result<()> {
-    capture_store_inputs(profile, stand_home, true)
-}
-
-/// Capture selectors for an owner discovery or observe-only attach.
-pub(crate) fn capture_observation_store_inputs(
-    profile: &mut Value,
-    stand_home: Option<&Path>,
-) -> core::Result<()> {
-    capture_store_inputs(profile, stand_home, false)
-}
-
-fn capture_store_inputs(
-    profile: &mut Value,
-    stand_home: Option<&Path>,
-    require_proxy: bool,
-) -> core::Result<()> {
     let capabilities =
         core::api::HarnessCapabilities::of(profile["harness"].as_str().unwrap_or_default());
     let home = if let Some((root, native)) = stand_home.zip(capabilities.frozen_store_environment) {
-        if require_proxy {
-            require_stand_proxy(profile, native)?;
-        }
         let home = root.join(native.private_directory);
         if let Err(error) = std::fs::create_dir(&home)
             && error.kind() != std::io::ErrorKind::AlreadyExists
@@ -442,39 +386,45 @@ fn capture_store_inputs(
                 format!("create stand {} home: {error}", native.display_name),
             ));
         }
-        let names = profile["pass_env"].as_array_mut().ok_or_else(|| {
-            core::Error::new(
-                ErrorCode::Invalid,
-                "resolved profile pass_env must be an array",
-            )
-        })?;
-        for &selector in native.selectors {
-            if admitted_selector(names, selector).is_none() {
-                names.push(Value::from(selector));
-            }
-        }
         Some(canonical_stand_native_home(&home, native.display_name)?)
     } else {
         None
     };
 
-    let names = profile
-        .get("pass_env")
-        .and_then(Value::as_array)
-        .ok_or_else(|| {
-            core::Error::new(
-                ErrorCode::Invalid,
-                "resolved profile pass_env must be an array",
-            )
-        })?;
+    let adopted_proxy = profile["route_binding"].is_object();
+    let names = profile["pass_env"].as_array_mut().ok_or_else(|| {
+        core::Error::new(
+            ErrorCode::Invalid,
+            "resolved profile pass_env must be an array",
+        )
+    })?;
+    if let Some(native) = capabilities.frozen_store_environment {
+        for &selector in native.selectors {
+            if (home.is_some() || std::env::var_os(selector).is_some())
+                && admitted_selector(names, selector).is_none()
+            {
+                names.push(Value::from(selector));
+            }
+        }
+    }
+    if let Some(directory) = capabilities.profile.environment.credential_directory
+        && std::env::var_os(directory).is_some()
+        && admitted_selector(names, directory).is_none()
+    {
+        names.push(Value::from(directory));
+    }
+    let names = profile["pass_env"]
+        .as_array()
+        .expect("native store capture preserves the validated environment allowlist");
     let mut values = serde_json::Map::new();
     for selector in frozen_store_selectors() {
         let selected = home
             .as_ref()
             .filter(|_| {
-                capabilities
-                    .frozen_store_environment
-                    .is_some_and(|native| native.selectors.contains(&selector))
+                capabilities.frozen_store_environment.is_some_and(|native| {
+                    native.selectors.contains(&selector)
+                        && (adopted_proxy || selector == native.state_selector)
+                })
             })
             .map(|path| core::display_path(&path.to_string_lossy()).into())
             .or_else(|| admitted_selector(names, selector).and_then(std::env::var_os));
@@ -620,8 +570,11 @@ pub(crate) fn capture_build_inputs(
     Ok(())
 }
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct FileConfig {
+    #[serde(default, rename = "config_version")]
+    _config_version: Option<i64>,
+    #[serde(skip)]
+    ignored_fields: Vec<String>,
     // The accepted definitions Store owns these sections after bootstrap.
     #[serde(default, rename = "extensions")]
     _extensions: Option<serde::de::IgnoredAny>,
@@ -654,7 +607,6 @@ struct FileConfig {
 }
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
 struct OwnerRulesConfig {
     #[serde(default)]
     text: String,
@@ -729,7 +681,6 @@ enum DesktopStartup {
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
 struct DesktopWindow {
     width: u32,
     height: u32,
@@ -745,7 +696,6 @@ struct DesktopWindow {
 /// `[desktop] panels`: the desktop's sidebar and context pane widths in
 /// DIPs, as their drag handles left them.
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
 struct DesktopPanels {
     sidebar: u32,
     pane: u32,
@@ -758,7 +708,6 @@ const DESKTOP_PANE_WIDTH: std::ops::RangeInclusive<u32> = 320..=720;
 
 /// One desktop model favorite or recent entry.
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
 struct DesktopModelRef {
     #[serde(default)]
     harness: String,
@@ -771,7 +720,6 @@ struct DesktopModelRef {
 /// One "Manage models" choice: a model (`model`) or a whole provider group
 /// of one harness (`provider`) shown or hidden in the desktop's picker.
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
 struct DesktopModelVisibility {
     #[serde(default)]
     harness: String,
@@ -785,7 +733,6 @@ struct DesktopModelVisibility {
 /// One desktop display name: a sidebar project (`project:<key>`) or an
 /// Agent (`agent:<id>`) and the name the owner gave it.
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
 struct DesktopDisplayName {
     key: String,
     name: String,
@@ -816,7 +763,6 @@ impl FileConfig {
 /// access level. Stored in the unified `[desktop]` section via the existing
 /// settings writer.
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
 struct DesktopSettings {
     #[serde(default)]
     theme: DesktopTheme,
@@ -1012,7 +958,7 @@ impl DesktopSettings {
 }
 
 #[derive(Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 struct CloudMcpSettings {
     enabled: bool,
     cloudflared_executable: PathBuf,
@@ -1083,7 +1029,6 @@ pub struct CloudOriginConfig {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct AccessGrantSettings {
     issuer: String,
     subject: String,
@@ -1116,7 +1061,6 @@ impl From<AccessGrantSettings> for core::RemoteAccessGrant {
 }
 
 #[derive(Clone, Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct RemoteManagerGrantSettings {
     project: String,
     audience: String,
@@ -1124,16 +1068,7 @@ struct RemoteManagerGrantSettings {
     revision: i64,
 }
 
-pub(crate) const NEW_STORE_RETENTION_CONFIG: &str = "
-[daemon.retention]
-events_days = 30
-processes_seconds = 86400
-commands_days = 90
-mail_days = 90
-
-[automation]
-auto_cleanup = true
-";
+pub(crate) use crate::platform::data_dir::NEW_STORE_RETENTION_CONFIG;
 pub(crate) const DEFAULT_EVENT_RETENTION_DAYS: i64 = 30;
 const SECONDS_PER_DAY: i64 = 24 * 60 * 60;
 const DEFAULT_RETENTION_INTERVAL_SECONDS: i64 = 5 * 60;
@@ -1141,7 +1076,6 @@ const MAX_RETENTION_INTERVAL_SECONDS: i64 = 24 * 60 * 60;
 
 /// Physical retention policy and SQLite space maintenance.
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
 pub(crate) struct RetentionConfig {
     #[serde(default)]
     pub(crate) events_days: Option<i64>,
@@ -1231,7 +1165,6 @@ impl RetentionConfig {
 /// docs/spec/configuration.md: mail. Unlike retention windows, these always
 /// apply: an unset value keeps its coordination-contract default.
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
 pub(crate) struct MailConfig {
     #[serde(default = "default_max_unread_bytes_per_agent")]
     pub(crate) max_unread_bytes_per_agent: i64,
@@ -1282,7 +1215,6 @@ fn default_max_unread_messages_per_agent() -> i64 {
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
 pub(crate) struct TimedAttentionConfig {
     #[serde(default = "default_attention_enabled")]
     pub(crate) enabled: bool,
@@ -1300,7 +1232,6 @@ impl Default for TimedAttentionConfig {
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
 pub(crate) struct NoProgressAttentionConfig {
     #[serde(default = "default_attention_enabled")]
     pub(crate) enabled: bool,
@@ -1322,7 +1253,6 @@ impl Default for NoProgressAttentionConfig {
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
 pub(crate) struct SwitchAttentionConfig {
     #[serde(default = "default_attention_enabled")]
     pub(crate) enabled: bool,
@@ -1354,7 +1284,6 @@ where
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
 pub(crate) struct AttentionConfig {
     #[serde(default)]
     pub(crate) no_progress: NoProgressAttentionConfig,
@@ -1410,7 +1339,6 @@ impl AttentionConfig {
     }
 }
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
 pub(crate) struct DaemonConfig {
     /// Whether to reopen eligible idle retained sessions after restart.
     #[serde(default)]
@@ -1659,7 +1587,6 @@ impl DaemonConfig {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct AccountEntry {
     // Import once into the accepted Account policy.
     #[serde(default, rename = "max_live")]
@@ -1672,7 +1599,6 @@ struct AccountEntry {
 /// snapshot, so lowering one blocks new admissions without stopping running
 /// work.
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
 pub(crate) struct CapacityConfig {
     #[serde(default)]
     pub(crate) global_max_live: Option<u64>,
@@ -1682,7 +1608,6 @@ pub(crate) struct CapacityConfig {
 
 /// Per-project Owner bounds: the project cap and the manager-assignment cap.
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
 pub(crate) struct CapacityProjectEntry {
     #[serde(default)]
     pub(crate) max_live: Option<u64>,
@@ -1741,7 +1666,6 @@ impl<'de> Deserialize<'de> for ProxyBaseUrls {
     }
 }
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct ProxyEntry {
     attach: String,
     health: String,
@@ -1752,7 +1676,6 @@ struct ProxyEntry {
     base_url_for: ProxyBaseUrls,
 }
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct ProfileEntry {
     harness: String,
     #[serde(default)]
@@ -1783,6 +1706,8 @@ struct ProfileEntry {
     approval: Option<String>,
     #[serde(default)]
     collaboration_mode: Option<String>,
+    #[serde(default)]
+    cyber_access_program: Option<core::CyberAccessProgram>,
     #[serde(default)]
     permissions: Option<String>,
     #[serde(default)]
@@ -2026,7 +1951,12 @@ pub(crate) fn resolve_profile_cached(
 
 /// Launch-time profile resolution over already parsed source text. The same
 /// path validates an edited draft before `settings.save` replaces the file,
-/// so a saved profile is one the next launch can resolve.
+/// so a saved profile is one the next launch can resolve. Only the requested
+/// profile closure is validated here (the name itself plus the child, account
+/// and proxy references its own freeze steps check): one invalid sibling name
+/// must not fence resolving an unrelated valid profile. Unrelated names are
+/// reported lazily when they are resolved; `settings.save` still covers every
+/// profile by resolving each one.
 fn resolve_profile_in(config: &FileConfig, source: &str, name: &str) -> core::Result<Value> {
     validate_profile_name(name)?;
     if config.profiles.len() > MAX_PROFILES {
@@ -2034,39 +1964,6 @@ fn resolve_profile_in(config: &FileConfig, source: &str, name: &str) -> core::Re
             ErrorCode::ProfileError,
             "config.toml: profiles: profile count exceeds 256 entries",
         ));
-    }
-    for (profile_name, entry) in &config.profiles {
-        if validate_profile_name(profile_name).is_err() {
-            return Err(config_error_at(
-                source,
-                entry.span().start,
-                "profiles",
-                "invalid profile name",
-                ErrorCode::ProfileError,
-            ));
-        }
-    }
-    for (account_name, entry) in &config.accounts {
-        if validate_profile_name(account_name).is_err() {
-            return Err(config_error_at(
-                source,
-                entry.span().start,
-                "accounts",
-                "invalid account name",
-                ErrorCode::ProfileError,
-            ));
-        }
-    }
-    for (proxy_name, entry) in &config.proxies {
-        if validate_profile_name(proxy_name).is_err() {
-            return Err(config_error_at(
-                source,
-                entry.span().start,
-                "proxies",
-                "invalid proxy name",
-                ErrorCode::ProfileError,
-            ));
-        }
     }
     let entry = config.profiles.get(name).ok_or_else(|| {
         core::Error::new(
@@ -2229,11 +2126,61 @@ fn read_config(data_root: &Path) -> core::Result<Option<(FileConfig, String)>> {
     Ok(Some((config, source)))
 }
 
-/// The one `config.toml` parser: strict (`deny_unknown_fields`) with
-/// located errors.
 fn parse_config(source: &str) -> core::Result<FileConfig> {
-    let config = toml::from_str(source).map_err(|error| map_toml_error(source, error))?;
+    let document =
+        toml::de::DeTable::parse(source).map_err(|error| map_toml_error(source, error))?;
+    let config = decode_config(source, document)?;
     validate_config_shape(&config)?;
+    Ok(config)
+}
+
+const CONFIG_VERSION: i64 = 1;
+
+fn check_config_version(document: &toml::de::DeTable<'_>) -> core::Result<()> {
+    let Some((_, value)) = document
+        .iter()
+        .find(|(key, _)| key.get_ref().as_ref() == "config_version")
+    else {
+        return Ok(());
+    };
+    let version =
+        i64::deserialize(toml::de::ValueDeserializer::from(value.clone())).map_err(|_| {
+            core::Error::new(
+                ErrorCode::ProfileError,
+                "config.toml: config_version must be a positive integer",
+            )
+        })?;
+    if version == CONFIG_VERSION {
+        return Ok(());
+    }
+    Err(core::Error::new(
+        ErrorCode::Unsupported,
+        format!(
+            "config.toml: unsupported config_version {version}. This release supports {CONFIG_VERSION}. Use a release that supports this config or restore its matching config.toml backup."
+        ),
+    ))
+}
+
+fn decode_config(
+    source: &str,
+    document: toml::Spanned<toml::de::DeTable<'_>>,
+) -> core::Result<FileConfig> {
+    check_config_version(document.get_ref())?;
+    let mut ignored = Vec::new();
+    let mut config: FileConfig =
+        serde_ignored::deserialize(toml::de::Deserializer::from(document), |path| {
+            let path = path.to_string();
+            if ignored.len() < 16
+                && !matches!(
+                    path.split('.').next(),
+                    Some("extensions" | "process_profiles")
+                )
+            {
+                ignored.push(path);
+            }
+        })
+        .map_err(|error| map_toml_error(source, error))?;
+    config.ignored_fields = ignored;
     Ok(config)
 }
 
@@ -2397,7 +2344,11 @@ pub(crate) fn bootstrap_definitions(
     policy: &core::SecretPolicy,
 ) -> core::Result<()> {
     use core::api::{ExtensionConfig, WorkflowDefinition};
-    let extension_config = if store.extension_config()?.config_rev == 0 {
+    let extension = boot_definition(store.extension_config(), policy)?;
+    let extension_config = if extension
+        .as_ref()
+        .is_some_and(|accepted| accepted.config_rev == 0)
+    {
         let source = read_config_source(data_root)?.unwrap_or_default();
         let source =
             settings::project_source_sections(&source, core::api::EXTENSION_CONFIG_SECTIONS);
@@ -2408,7 +2359,8 @@ pub(crate) fn bootstrap_definitions(
     } else {
         None
     };
-    let workflow = if store.workflow_definition()?.workflow_rev == 0 {
+    let accepted_workflow = boot_definition(store.workflow_definition(), policy)?;
+    let workflow = if accepted_workflow.is_some_and(|accepted| accepted.workflow_rev == 0) {
         Some(
             read_definition_source(data_root, "workflow.toml")?
                 .as_deref()
@@ -2419,8 +2371,11 @@ pub(crate) fn bootstrap_definitions(
     } else {
         None
     };
-    let accepted = store.routes_definition()?;
-    let (routes, seed_retained_routes) = if accepted.routes_rev == 0 {
+    let accepted = boot_definition(store.routes_definition(), policy)?;
+    let (routes, seed_retained_routes) = if accepted
+        .as_ref()
+        .is_some_and(|accepted| accepted.routes_rev == 0)
+    {
         let (definition, seed_retained_routes) =
             match read_definition_source(data_root, "routes.toml")? {
                 Some(source) => (core::api::RoutesDefinition::from_toml(&source)?, false),
@@ -2433,11 +2388,17 @@ pub(crate) fn bootstrap_definitions(
             }),
             seed_retained_routes,
         )
-    } else {
+    } else if let Some(accepted) = accepted {
         (
-            plan_loaded_profile_routes(data_root, store, accepted)?,
+            boot_definition(
+                plan_loaded_profile_routes(data_root, store, accepted),
+                policy,
+            )?
+            .flatten(),
             false,
         )
+    } else {
+        (None, false)
     };
     if let Some(workflow) = &workflow {
         require_definition_safe(workflow, policy)?;
@@ -2451,11 +2412,30 @@ pub(crate) fn bootstrap_definitions(
         seed_retained_routes,
         extension_config.as_ref(),
     )?;
-    let accepted = store.extension_config()?;
-    if let Err(error) = settings::export_extension_config(data_root, &accepted.definition) {
+    if let Some(accepted) = boot_definition(store.extension_config(), policy)?
+        && let Err(error) = settings::export_extension_config(data_root, &accepted.definition)
+    {
         crate::logging::record(policy, "config.extension_export_failed", &[], Some(&error));
     }
     Ok(())
+}
+
+fn boot_definition<T>(
+    result: core::Result<T>,
+    policy: &core::SecretPolicy,
+) -> core::Result<Option<T>> {
+    match result {
+        Err(error) if eliot_store::is_definition_decode_failure(&error) => {
+            crate::logging::record(
+                policy,
+                "config.accepted_definition_unavailable",
+                &[],
+                Some(&error),
+            );
+            Ok(None)
+        }
+        result => result.map(Some),
+    }
 }
 
 pub(crate) fn validate_extension_environment<'a>(
@@ -2654,6 +2634,26 @@ pub(crate) fn load_daemon_config(data_root: &Path) -> core::Result<DaemonConfig>
     let Some((config, _)) = read_config(data_root)? else {
         return Ok(DaemonConfig::default());
     };
+    static LAST_IGNORED_FIELDS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    let mut last = LAST_IGNORED_FIELDS
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    if *last != config.ignored_fields {
+        for field in &config.ignored_fields {
+            let diagnostic: String = field
+                .chars()
+                .filter(|ch| !ch.is_control())
+                .take(128)
+                .collect();
+            crate::logging::record(
+                &core::SecretPolicy::default(),
+                "config.unknown_field_ignored",
+                &[("config_field", &diagnostic)],
+                None,
+            );
+        }
+        *last = config.ignored_fields;
+    }
     let daemon = config.daemon.validate()?;
     if daemon.legacy_growth_ratio
         || daemon.legacy_growth_file_size
@@ -2945,6 +2945,12 @@ fn snapshot_from_entry(
                     && entry.project_doc_max_bytes.is_some(),
                 "project_doc_max_bytes has no mapping on this harness",
             ),
+            (
+                "cyber_access_program",
+                !ProfileCapabilities::of(harness).cyber_access_program
+                    && entry.cyber_access_program.is_some(),
+                "cyber access programs have no mapping on this harness",
+            ),
         ],
     )?;
     let mapping = ProfileCapabilities::of(harness)
@@ -2992,6 +2998,18 @@ fn snapshot_from_entry(
     };
     let mut snapshot = profile_snapshot(harness, model, effort);
     (mapping.fields)(&native, &mut snapshot).map_err(native_refusal)?;
+    if let Some(program) = entry.cyber_access_program {
+        snapshot.insert(
+            "cyber_access_program".to_owned(),
+            serde_json::to_value(program).map_err(|_| {
+                site.error(
+                    "cyber_access_program",
+                    "could not encode selected cyber access program",
+                    ErrorCode::ProfileError,
+                )
+            })?,
+        );
+    }
     if !entry.process_requirements.is_empty() {
         snapshot.insert(
             "process_requirements".to_owned(),
@@ -3218,18 +3236,29 @@ fn insert_profile_tail(
 /// Used by the `models.catalog` aggregate to merge profile-scoped provider
 /// previews independently of the ad-hoc read.
 pub(crate) fn profile_names_for_harness(data_root: &Path, harness: &str) -> Vec<String> {
+    matching_profile_names(data_root, |entry| entry.harness.trim() == harness)
+}
+
+pub(crate) fn profiles_with_cyber_access_program(data_root: &Path) -> Vec<String> {
+    matching_profile_names(data_root, |entry| entry.cyber_access_program.is_some())
+}
+
+fn matching_profile_names(
+    data_root: &Path,
+    matches: impl Fn(&ProfileEntry) -> bool,
+) -> Vec<String> {
     let source = match read_config_source(data_root) {
         Ok(Some(source)) => source,
         _ => return Vec::new(),
     };
-    let parsed: Option<FileConfig> = toml::from_str(&source).ok();
+    let parsed = parse_config(&source).ok();
     let Some(config) = parsed else {
         return Vec::new();
     };
     let mut names: Vec<String> = config
         .profiles
         .iter()
-        .filter(|(_, entry)| entry.get_ref().harness.trim() == harness)
+        .filter(|(_, entry)| matches(entry.get_ref()))
         .map(|(name, _)| name.clone())
         .collect();
     names.sort();

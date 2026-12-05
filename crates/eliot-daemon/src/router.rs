@@ -213,6 +213,22 @@ fn error_from_wire_code(code: &str, message: &str) -> Error {
     }
 }
 
+fn retry_restart_resume_admission(code: &ErrorCode) -> bool {
+    matches!(
+        code,
+        ErrorCode::Busy
+            | ErrorCode::Capacity
+            | ErrorCode::CapacityUnavailable
+            | ErrorCode::DaemonUpdateInProgress
+            | ErrorCode::Internal
+            | ErrorCode::PlatformIo
+            | ErrorCode::ProviderHeld
+            | ErrorCode::Timeout
+            | ErrorCode::Unavailable
+            | ErrorCode::Unknown
+    )
+}
+
 #[derive(Clone)]
 pub(crate) struct Router {
     inner: Arc<RouterInner>,
@@ -278,7 +294,7 @@ struct RouterInner {
     attention: crate::config::AttentionConfig,
     attention_threshold_cache: Mutex<attention::ThresholdCache>,
     background_wake_max_wait_ms: i64,
-    /// Automatic handoff covers only sessions lost since this daemon started.
+    /// Ordinary live-loss handoff starts at this daemon's startup time.
     started_at_ms: i64,
     owner_token: String,
     cloud_mcp_credential: OnceLock<String>,
@@ -336,6 +352,12 @@ struct RouterInner {
     /// wraps once the cursor passes this bound, so a continuously growing
     /// tail cannot trap older registrations behind the cursor forever.
     digest_sweep_end: Mutex<Option<(i64, String)>>,
+    /// Fenced digest rows already reported this process lifetime, by
+    /// `(created_at, id)`. Undecodable registrations stay pending and are
+    /// re-examined every sweep; without this the 2s poll would log the same
+    /// corruption finding forever. Entries only exist for corrupt rows, so
+    /// the set stays tiny; a restart re-reports whatever is still fenced.
+    digest_quarantine_noted: Mutex<HashSet<(i64, String)>>,
     /// Bumped by `goal.set`/`goal.resume` when the Goal ends up active and
     /// idle-keyed. The goal driver sweeps the retained idle subjects on
     /// every change; reads never bump it. Startup performs no sweep: the
@@ -455,7 +477,11 @@ struct PluginCrashStatus {
 #[derive(Clone)]
 enum Principal {
     Owner,
-    RemoteAccess(eliot_core::RemoteAccessGrant),
+    /// The Owner's current Grant and the verified Access call it admits.
+    RemoteAccess(
+        eliot_core::RemoteAccessGrant,
+        Box<eliot_core::RemoteCallContext>,
+    ),
     Swarm(&'static str),
     MemoryInference {
         client_id: String,
@@ -879,6 +905,7 @@ impl Router {
                 inference_unquiescent: Mutex::new(HashSet::new()),
                 digest_poll_cursor: Mutex::new(None),
                 digest_sweep_end: Mutex::new(None),
+                digest_quarantine_noted: Mutex::new(HashSet::new()),
                 goal_reconcile,
                 launch_arbitration,
                 direct_launches: Mutex::new(launch_queue::DirectLaunches::default()),
@@ -1117,6 +1144,9 @@ impl Router {
     ) -> Result<Value> {
         let operation = registered_method(method);
         authorize_rpc_method(&principal, method, operation)?;
+        if let Principal::RemoteAccess(grant, _) = &principal {
+            self.authorize_remote_scope(grant, method, &params).await?;
+        }
         let operation =
             operation.ok_or_else(|| discovery::unavailable_method(method, &principal))?;
         let _write = if method != "daemon.shutdown" && operation.mutates {
@@ -1145,14 +1175,18 @@ impl Router {
         } else {
             None
         };
-        if let Some(process) = context.owner_process {
+        // var.set carries its audit in the var worker's group commit, so it
+        // crosses one queue instead of two. Attempts refused before the
+        // worker audit through the FIFO from the var.set handler.
+        if method != "var.set"
+            && let Some(process) = context.owner_process
+        {
             let mutation_id = params
                 .get("id")
                 .and_then(Value::as_str)
                 .filter(|id| ulid::Ulid::from_string(id).is_ok());
-            let batched = method == "var.set"
-                || (method == "command.submit"
-                    && params["verb"].as_str().is_some_and(is_user_event_verb));
+            let batched = method == "command.submit"
+                && params["verb"].as_str().is_some_and(is_user_event_verb);
             let result = if batched {
                 self.record_ready_owner_submission(method, mutation_id, process)
                     .await
@@ -1222,7 +1256,11 @@ impl Router {
         mutation_id: Option<&str>,
         process: &OwnerProcess,
     ) -> Result<()> {
-        let mut store = self.inner.store.lock().await;
+        let mut store = if method == "task.gate.decide" {
+            self.inner.store.lock_owner_gate().await?
+        } else {
+            self.inner.store.lock().await
+        };
         self.commit_owner_submission_locked(&mut store, method, mutation_id, process)
     }
 
@@ -1587,7 +1625,29 @@ impl Router {
         self.inner.plugin_host.recover_agent_journals().await
     }
 
-    pub(crate) async fn recover_accepted_commands(&self) -> Result<()> {
+    #[cfg(any(windows, target_os = "linux"))]
+    pub(crate) async fn reap_refused_runtime(
+        &self,
+        generation: &eliot_store::RetainedGeneration,
+        exit_proven: bool,
+        allow_stop: bool,
+    ) -> Result<bool> {
+        self.inner
+            .plugin_host
+            .reap_refused_runtime(generation, exit_proven, allow_stop)
+            .await
+    }
+
+    pub(crate) async fn recover_accepted_commands(
+        &self,
+        update_attempt: Option<&str>,
+    ) -> Result<()> {
+        if let Some(attempt) = update_attempt {
+            let mut store = self.inner.store.lock().await;
+            if let Some(event) = store.import_update_commit(attempt, now_ms())? {
+                self.publish_locked(&[event]);
+            }
+        }
         let mut after = None;
         loop {
             let keys = {
@@ -1595,7 +1655,7 @@ impl Router {
                 store.recover_accepted_command_keys(after, STATUS_BLOCKER_MAX)?
             };
             if keys.is_empty() {
-                self.spawn_cancelled_update_recovery(None);
+                self.spawn_update_stop_recovery(None);
                 return Ok(());
             }
             let mut resumes = Vec::with_capacity(RESTART_RESUME_BATCH_SIZE);
@@ -1634,6 +1694,7 @@ impl Router {
             return Ok(());
         }
         let mut after = None;
+        let mut retry_error = None;
         loop {
             let candidates = {
                 let store = self.inner.store.lock().await;
@@ -1654,18 +1715,34 @@ impl Router {
                 self.note_update_boot_request(&candidate.agent, candidate.generation)
                     .await;
                 match self.prepare_restart_resume(&candidate).await {
-                    Some(admission)
+                    Ok(admission)
                         if admission.is_new && command_needs_worker(&admission.command) =>
                     {
                         let target = Some((candidate.agent, candidate.generation));
                         self.queue_boot_resume(&mut workers, &admission, target)
                             .await?;
                     }
-                    Some(_) | None => {
+                    Ok(_) => {
                         self.note_update_boot_not_dispatched(
                             &candidate.agent,
                             candidate.generation,
                         );
+                    }
+                    Err(error) => {
+                        self.note_update_boot_not_dispatched(
+                            &candidate.agent,
+                            candidate.generation,
+                        );
+                        if retry_restart_resume_admission(&error.code) {
+                            retry_error.get_or_insert(error);
+                        } else {
+                            self.report_restart_resume_blocked(
+                                &candidate.agent,
+                                candidate.generation,
+                                error,
+                            )
+                            .await;
+                        }
                     }
                 }
             }
@@ -1673,7 +1750,7 @@ impl Router {
             tokio::task::yield_now().await;
         }
         self.signal_progress();
-        Ok(())
+        retry_error.map_or(Ok(()), Err)
     }
 
     async fn queue_boot_resume(
@@ -1763,41 +1840,24 @@ impl Router {
     async fn prepare_restart_resume(
         &self,
         candidate: &RestartResumeCandidate,
-    ) -> Option<Admission> {
+    ) -> Result<Admission> {
         if candidate.interrupted && candidate.undelivered_send_text.is_some() {
-            self.report_restart_resume_blocked(
-                &candidate.agent,
-                candidate.generation,
-                Error::new(
-                    ErrorCode::BadState,
-                    "restart has both an interrupted turn and an undelivered launch input",
-                ),
-            )
-            .await;
-            return None;
+            return Err(Error::new(
+                ErrorCode::BadState,
+                "restart has both an interrupted turn and an undelivered launch input",
+            ));
         }
         let id = ulid::Ulid::generate().to_string();
         let args = if candidate.interrupted {
-            match self
+            let text = self
                 .continuation_brief(
                     &candidate.agent,
                     candidate.generation,
                     candidate.turn_id.as_deref(),
                     &id,
                 )
-                .await
-            {
-                Ok(text) => json!({"text": text}),
-                Err(error) => {
-                    self.report_restart_resume_blocked(
-                        &candidate.agent,
-                        candidate.generation,
-                        error,
-                    )
-                    .await;
-                    return None;
-                }
-            }
+                .await?;
+            json!({"text": text})
         } else if let Some(text) = candidate.undelivered_send_text.as_deref() {
             json!({"text": text})
         } else {
@@ -1815,49 +1875,21 @@ impl Router {
             probe: false,
             trusted_review_labels: None,
         };
-        let prepared = match self.prepare_submission(request, &Principal::Owner).await {
-            Ok(prepared) => prepared,
-            Err(error) => {
-                self.report_restart_resume_blocked(&candidate.agent, candidate.generation, error)
-                    .await;
-                return None;
-            }
-        };
+        let prepared = self.prepare_submission(request, &Principal::Owner).await?;
         let PreparedSubmission { request, workspace } = prepared;
         if workspace.is_some() {
-            let error = Error::new(
+            return Err(Error::new(
                 ErrorCode::Unsupported,
                 "automatic restart Resume cannot prepare a workspace",
-            );
-            self.report_restart_resume_blocked(&candidate.agent, candidate.generation, error)
-                .await;
-            return None;
+            ));
         }
-        let result = {
-            let mut store = self.inner.store.lock().await;
-            match self.check_command_admission_mode("resume") {
-                Err(error) => Err(error),
-                Ok(()) => {
-                    match store.submit_restart_resume(request, candidate.interrupted, now_ms()) {
-                        Ok(admission) => {
-                            if !admission.events.is_empty() {
-                                self.publish_locked(&admission.events);
-                            }
-                            Ok(admission)
-                        }
-                        Err(error) => Err(error),
-                    }
-                }
-            }
-        };
-        match result {
-            Ok(admission) => Some(admission),
-            Err(error) => {
-                self.report_restart_resume_blocked(&candidate.agent, candidate.generation, error)
-                    .await;
-                None
-            }
+        let mut store = self.inner.store.lock().await;
+        self.check_command_admission_mode("resume")?;
+        let admission = store.submit_restart_resume(request, candidate.interrupted, now_ms())?;
+        if !admission.events.is_empty() {
+            self.publish_locked(&admission.events);
         }
+        Ok(admission)
     }
 
     async fn report_restart_resume_blocked(&self, agent: &str, generation: i64, error: Error) {
@@ -1866,26 +1898,23 @@ impl Router {
         let policy = self.secret_policy_snapshot();
         let generation_field = generation.to_string();
         let fields = [("agent", agent), ("generation", generation_field.as_str())];
+        let detail = eliot_core::bound_chars(&error.message, 360);
         let message = format!(
-            "Automatic resume for {} generation {} was blocked ({}). {}. When resolved, run swarm resume {}.",
+            "Automatic resume for {} generation {} was blocked ({}). {}. Run swarm why {} to inspect the generation.",
             agent,
             generation,
             eliot_core::bound_chars(error.code.as_str(), 128),
-            eliot_core::bound_chars(&error.message, 360).trim_end_matches('.'),
+            detail.trim_end_matches('.'),
             agent
         );
-        let data = json!({"message": &message});
+        let data = json!({"message": &message, "detail": detail});
         let record: Result<bool> = {
             let mut store = self.inner.store.lock().await;
             (|| {
                 let Some(current) = store.get_agent(agent)? else {
                     return Ok(false);
                 };
-                if current.generation != generation
-                    || !current.is_terminal()
-                    || current.archived
-                    || store.restart_resume_blocked(agent, generation)?.as_ref() == Some(&data)
-                {
+                if current.generation != generation || !current.is_terminal() || current.archived {
                     return Ok(false);
                 }
                 let event = store.commit_observe_event(
@@ -2237,14 +2266,8 @@ impl Router {
         authorize_command(principal, &mut request)?;
         self.authorize_submission_scope(&mut request, principal)
             .await?;
-        let task_intake = request.verb == "launch"
-            && matches!(principal, Principal::Owner)
-            && request.args["task_intake"] == true;
-        if request.verb == "launch"
-            && let Some(args) = request.args.as_object_mut()
-        {
-            args.remove("task_intake");
-        }
+        let task_intake =
+            request.verb == "launch" && take_task_launch_intake(&mut request.args, principal);
         let replay_request = request.clone();
         match self
             .replay_command_submission(&mut request, principal, remote)
@@ -3948,10 +3971,8 @@ impl Router {
                 }
             };
             let deadline = std::time::Instant::now() + crate::adhoc::DISCOVERY_BUDGET;
-            let data_root = self.inner.data_root.clone();
             let mut snapshot = crate::adhoc::blocking_discovery(deadline, move || {
                 crate::adhoc::adhoc_snapshot(
-                    &data_root,
                     &harness,
                     model.as_deref(),
                     effort.as_deref(),
@@ -4558,7 +4579,7 @@ impl Router {
             )
             .await?;
         crate::adhoc::write_profile_command_snapshot(&mut profile, candidate)?;
-        crate::config::capture_observation_store_inputs(
+        crate::config::capture_native_store_inputs(
             &mut profile,
             self.inner.stand_store_root.as_deref(),
         )?;
@@ -4573,8 +4594,8 @@ impl Router {
             .plugin_host
             .discover(
                 profile,
-                request.native_scope,
-                request.cursor,
+                request.native_scope.clone(),
+                request.cursor.clone(),
                 request.archived,
                 request.limit,
             )
@@ -4585,8 +4606,107 @@ impl Router {
                 "plugin returned an invalid discovery page",
             )
         })?;
+        if let Some(selection) = &request.adoption_preflight {
+            request.validate_response(&page)?;
+            self.check_external_session_adoption(&request.profile, &page, selection)
+                .await?;
+        }
         RpcReply::encode(page)
             .map_err(|_| Error::new(ErrorCode::Internal, "discovery page could not be encoded"))
+    }
+
+    async fn check_external_session_adoption(
+        &self,
+        profile: &str,
+        page: &DiscoverPage,
+        selection: &eliot_core::api::ExternalSessionAdoptionPreflight,
+    ) -> Result<()> {
+        let subject = page
+            .subjects
+            .iter()
+            .find(|subject| subject.native_ref == selection.native_ref)
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorCode::NotFound,
+                    "The selected session is absent from the reread page. Refresh the inventory.",
+                )
+            })?;
+        let (project, route, qualified) = {
+            let store = self.inner.store.lock().await;
+            let project = store
+                .get_project_registration("owner", &selection.project_id)?
+                .ok_or_else(|| {
+                    Error::new(
+                        ErrorCode::NotFound,
+                        "The selected Project is not registered",
+                    )
+                })?;
+            let route = store.selected_route(&selection.route_id)?;
+            let qualified = if let Some(qualification) = store.route_qualification(&route.id)? {
+                store.check_route_qualification(&qualification.binding)?
+                    == eliot_core::api::RouteQualificationStatus::Qualified
+            } else {
+                false
+            };
+            (project, route, qualified)
+        };
+        if route.harness != page.harness
+            || route.legacy_profile.is_some()
+            || route.qualification_profile() != profile
+            || eliot_core::api::HarnessCapabilities::of(&route.harness)
+                .task_route_minimum
+                .is_none()
+            || (!project.profiles.is_empty()
+                && !project.profiles.iter().any(|name| name == profile))
+        {
+            return Err(Error::new(
+                ErrorCode::ScopeMismatch,
+                "The selected Task route does not match the discovery profile and Project policy",
+            ));
+        }
+        if !qualified {
+            return Err(Error::new(
+                ErrorCode::ProfileError,
+                "The selected Task route needs a current Owner qualification",
+            ));
+        }
+        let workspace = subject.workspace.as_deref().ok_or_else(|| {
+            Error::new(
+                ErrorCode::ScopeMismatch,
+                "The selected session has no reported workspace",
+            )
+        })?;
+        crate::automation::verify_project_registration(&self.inner.data_root, &project).await?;
+        let mut projects = [project];
+        self.project_git_readbacks(&mut projects, true, true).await;
+        let [project] = projects;
+        let key = eliot_core::workspace_path_key(workspace);
+        if key != eliot_core::workspace_path_key(&project.checkout)
+            && !project
+                .checkouts
+                .iter()
+                .any(|checkout| key == eliot_core::workspace_path_key(&checkout.path))
+        {
+            return Err(Error::new(
+                ErrorCode::ScopeMismatch,
+                "The selected session workspace is not a verified checkout of the Project",
+            ));
+        }
+        if subject.ephemeral == Some(true) {
+            return Err(Error::new(
+                ErrorCode::Unsupported,
+                "An ephemeral session has no durable session to adopt",
+            ));
+        }
+        let detail = match subject.state.as_str() {
+            "busy" | "waiting" => {
+                "The native reader reports active work or pending input in the selected session."
+            }
+            _ => {
+                "The native reader cannot prove that the selected session's writer has stopped. Task admission requires evidence of writer release."
+            }
+        };
+        Err(Error::new(ErrorCode::CustodyUnproven, detail).with_where("task.adopt.custody"))
     }
 
     /// Fleet heavy-work readback over a window: closed `activity.heavy`
@@ -4611,7 +4731,7 @@ impl Router {
                     Some(vec![id.clone()])
                 }
             }
-            Principal::RemoteAccess(_)
+            Principal::RemoteAccess(..)
             | Principal::MemoryInference { .. }
             | Principal::Attempt(..)
             | Principal::Swarm(_) => {
@@ -4819,6 +4939,7 @@ impl Router {
             rpc_latency: Some(self.inner.rpc_latencies.report()),
             harnesses,
             profile_command_issues,
+            profile_cyber_access_program_issues: self.doctor_cyber_access_program_issues().await,
             profile_first_calls,
             profile_first_calls_truncated,
             profile_native_child_usage,
@@ -5052,7 +5173,7 @@ impl Router {
             default_goal_objective,
         ) = {
             let store = self.inner.store.lock().await;
-            hierarchy::authorize_agent_read(&store, principal, id, None)?;
+            hierarchy::authorize_agent_status_read(&store, principal, id, None)?;
             let agent = store.get_agent(id)?.ok_or_else(|| {
                 Error::new(ErrorCode::NotFound, format!("Agent {id} was not found"))
             })?;
@@ -5475,7 +5596,10 @@ impl Router {
             let resolved = store.resolve_usage_scope(&request)?;
             let truncated = resolved.truncated;
             let (pairs, agents_included) = match principal {
-                Principal::Owner => (resolved.pairs, resolved.agents_included),
+                // A remote manager's usage scope was checked before dispatch.
+                Principal::Owner | Principal::RemoteAccess(..) => {
+                    (resolved.pairs, resolved.agents_included)
+                }
                 Principal::Agent { id, .. } => {
                     if let Some(target) = request.agent.as_deref() {
                         hierarchy::authorize_agent_read(
@@ -5501,8 +5625,7 @@ impl Router {
                     }
                     (pairs, agents.len())
                 }
-                Principal::RemoteAccess(_)
-                | Principal::MemoryInference { .. }
+                Principal::MemoryInference { .. }
                 | Principal::Attempt(..)
                 | Principal::Swarm(_) => {
                     return Err(Error::new(
@@ -5588,12 +5711,10 @@ impl Router {
         let request: AgentListRequest = params.decode()?;
         request.validate()?;
         let agent_caller = match principal {
-            Principal::Owner => None,
+            // A remote manager's `project` filter was checked before dispatch.
+            Principal::Owner | Principal::RemoteAccess(..) => None,
             Principal::Agent { id, .. } => Some(id.clone()),
-            Principal::MemoryInference { .. }
-            | Principal::RemoteAccess(_)
-            | Principal::Attempt(..)
-            | Principal::Swarm(_) => {
+            Principal::MemoryInference { .. } | Principal::Attempt(..) | Principal::Swarm(_) => {
                 return Err(Error::new(
                     ErrorCode::NotAllowed,
                     "this principal cannot list Agents",
@@ -5905,7 +6026,8 @@ impl Router {
         let id = request.id.as_str();
         let mut response = {
             let store = self.inner.store.lock().await;
-            hierarchy::authorize_agent_read(&store, principal, id, request.generation)?;
+            let child_generation =
+                hierarchy::authorize_agent_status_read(&store, principal, id, request.generation)?;
             let agent = store.get_agent(id)?.ok_or_else(|| {
                 Error::new(ErrorCode::NotFound, format!("Agent {id} was not found"))
             })?;
@@ -5916,7 +6038,7 @@ impl Router {
                 } if caller_id == id => Some(*generation),
                 _ => None,
             };
-            let generation_filter = request.generation.or(self_generation);
+            let generation_filter = request.generation.or(self_generation).or(child_generation);
             let generation = generation_filter.unwrap_or(agent.generation);
             if let Some(before) = &request.before
                 && (before.generation > generation
@@ -6136,7 +6258,7 @@ impl Router {
         match principal {
             Principal::Owner | Principal::Agent { .. } => {}
             Principal::MemoryInference { .. }
-            | Principal::RemoteAccess(_)
+            | Principal::RemoteAccess(..)
             | Principal::Attempt(..)
             | Principal::Swarm(_) => {
                 return Err(Error::new(
@@ -7150,7 +7272,7 @@ impl Router {
                 ShutdownMode::CancelRestart => {
                     *lease = None;
                     self.inner.mode.store(MODE_OPEN, Ordering::SeqCst);
-                    self.spawn_cancelled_update_recovery(request.restart_id);
+                    self.spawn_update_stop_recovery(request.restart_id);
                 }
                 ShutdownMode::Restart => {
                     // A definite pre-seal failure leaves native intake live.
@@ -7211,41 +7333,39 @@ impl Router {
                     Some(&error),
                 );
             }
-            self.spawn_cancelled_update_recovery(Some(id.to_owned()));
+            self.spawn_update_stop_recovery(Some(id.to_owned()));
             return;
         }
     }
 
-    fn spawn_cancelled_update_recovery(&self, restart_id: Option<String>) {
+    fn spawn_update_stop_recovery(&self, restart_id: Option<String>) {
         let router = self.clone();
         tokio::spawn(async move {
-            router
-                .recover_cancelled_update_stops(restart_id.as_deref())
-                .await;
+            router.recover_update_stops(restart_id.as_deref()).await;
         });
     }
 
-    /// A cancelled preparation owns the exact admitted Stops across a lost
-    /// updater reply or daemon boot. Normal Stops never enter this recovery.
-    async fn recover_cancelled_update_stops(&self, restart_id: Option<&str>) {
-        if let Err(error) = self.continue_cancelled_update_stops(restart_id).await {
+    /// A committed or cancelled update owns its exact admitted Stops across
+    /// daemon boot and a lost updater reply. Ordinary Stops stay out of recovery.
+    async fn recover_update_stops(&self, restart_id: Option<&str>) {
+        if let Err(error) = self.continue_update_stops(restart_id).await {
             crate::logging::record(
                 &self.secret_policy_snapshot(),
-                "daemon.cancelled_update_recovery_failed",
+                "daemon.update_stop_recovery_failed",
                 &[],
                 Some(&error),
             );
         }
     }
 
-    async fn continue_cancelled_update_stops(&self, restart_id: Option<&str>) -> Result<()> {
+    async fn continue_update_stops(&self, restart_id: Option<&str>) -> Result<()> {
         if crate::config::load_daemon_config(&self.inner.data_root)?.on_restart == OnRestart::Hold {
             return Ok(());
         }
         let mut cursor = None;
         let mut held = HashSet::new();
         loop {
-            let page = self.inner.store.lock().await.cancelled_update_stops(
+            let page = self.inner.store.lock().await.settled_update_stops(
                 restart_id,
                 cursor,
                 RESTART_RESUME_BATCH_SIZE,
@@ -7257,7 +7377,7 @@ impl Router {
             for layer in page.chunk_by(|(left, _), (right, _)| left.0 == right.0) {
                 let mut reads = Vec::with_capacity(layer.len());
                 for (_, stop) in layer {
-                    reads.push(self.continue_cancelled_update_stop(stop, &held));
+                    reads.push(self.continue_update_stop(stop, &held));
                 }
                 let results = futures_util::future::join_all(reads).await;
                 for result in results {
@@ -7269,7 +7389,7 @@ impl Router {
         }
     }
 
-    async fn continue_cancelled_update_stop(
+    async fn continue_update_stop(
         &self,
         stop: &Command,
         held_parents: &HashSet<String>,
@@ -7404,7 +7524,7 @@ impl Router {
             Err(error) => error,
         };
         let wait = eliot_core::api::OwnerWait {
-            reason: format!("Cancelled update could not restore {agent} generation {generation}"),
+            reason: format!("Update could not restore {agent} generation {generation}"),
             next_step: format!(
                 "Read the original Stop {} and its custody proof ({}) before continuing.",
                 stop.id,
@@ -7848,7 +7968,7 @@ async fn freeze_attach_profile(
         crate::adhoc::resolve_profile_command(profile_name, &harness, command).await?
     };
     crate::adhoc::write_profile_command_snapshot(&mut snapshot, candidate)?;
-    crate::config::capture_observation_store_inputs(&mut snapshot, stand_store_root)?;
+    crate::config::capture_native_store_inputs(&mut snapshot, stand_store_root)?;
     install_frozen_profile(request, &harness, snapshot, true)
 }
 
@@ -9066,7 +9186,7 @@ fn require_owner(principal: &Principal) -> Result<()> {
 fn diagnostic_principal(principal: &Principal) -> String {
     match principal {
         Principal::Owner => "owner".to_owned(),
-        Principal::RemoteAccess(grant) => format!("remote_access:{}", grant.revision),
+        Principal::RemoteAccess(_, call) => call.identity.principal(),
         Principal::Swarm(name) => (*name).to_owned(),
         Principal::MemoryInference { client_id, .. } => format!("memory_inference:{client_id}"),
         Principal::Agent { id, generation } => format!("{id}#{generation}"),
@@ -9076,12 +9196,19 @@ fn diagnostic_principal(principal: &Principal) -> String {
 fn principal_name(principal: &Principal) -> String {
     match principal {
         Principal::Owner => "owner".to_owned(),
-        Principal::RemoteAccess(grant) => format!("remote_access:{}", grant.revision),
+        Principal::RemoteAccess(_, call) => call.identity.principal(),
         Principal::Swarm(name) => (*name).to_owned(),
         Principal::MemoryInference { client_id, .. } => format!("memory_inference:{client_id}"),
         Principal::Agent { id, generation } => format!("agent:{id}:{generation}"),
         Principal::Attempt(scope, _) => format!("attempt:{}:{}", scope.attempt_id, scope.rev),
     }
+}
+
+fn take_task_launch_intake(args: &mut Value, principal: &Principal) -> bool {
+    args.as_object_mut()
+        .and_then(|args| args.remove("task_intake"))
+        .is_some_and(|flag| flag == Value::Bool(true))
+        && matches!(principal, Principal::Owner)
 }
 
 fn task_launch_submit_result(receipt: eliot_core::api::TaskMutationResponse) -> Value {

@@ -4,11 +4,13 @@ use super::{Router, now_ms, transient_admission_change};
 use crate::git_actions::task_publication::{cloud_forge_binding, qualify_cloud_policy};
 use crate::scripts::process::{ProcessOutcome, local_process_command, run_owned_process};
 use eliot_core::api::{
-    HardenedGitHubBinding, ProjectRegistrationView, TaskKind, inference::sha256_hex,
+    HardenedGitHubBinding, ProjectRegistrationView, TaskKind, TaskPublicationMode,
+    inference::sha256_hex,
 };
 use eliot_core::{AttemptRole, CommandScope, Error, ErrorCode, Result};
 use eliot_store::{
-    RemoteProviderStateClass as State, TaskDispatchState, TaskRuntimeIntent, TaskStopProof,
+    RemoteProviderStateClass as State, TaskDispatchState, TaskLaunchRefusal, TaskRuntimeIntent,
+    TaskStopProof,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -25,12 +27,13 @@ struct CloudProject {
     owner: String,
     repository: String,
     forge: HardenedGitHubBinding,
+    publication: TaskPublicationMode,
     forge_digest: String,
 }
 
 impl CloudProject {
     fn from_registration(project: &ProjectRegistrationView) -> Result<Self> {
-        let forge = cloud_forge_binding(project)?;
+        let (forge, publication) = cloud_forge_binding(project)?;
         let (owner, repository) = forge
             .cli
             .repository
@@ -41,6 +44,7 @@ impl CloudProject {
             owner: owner.to_owned(),
             repository: repository.to_owned(),
             forge,
+            publication,
             forge_digest: sha256_hex(&encoded),
         })
     }
@@ -90,7 +94,7 @@ impl Router {
             return self
                 .refuse_task_start(
                     scope,
-                    true,
+                    TaskLaunchRefusal::Other,
                     None,
                     &Error::new(
                         ErrorCode::Unsupported,
@@ -113,12 +117,14 @@ impl Router {
                 return Err(Error::new(
                     ErrorCode::Unsupported,
                     "Copilot qualification supports change Tasks only",
-                ));
+                )
+                .into());
             }
-            let (_, project, prompt, _) = self.task_start_inputs(&intent).await?;
+            let (qualification, project, prompt, _) = self.task_start_inputs(&intent).await?;
             let cloud = CloudProject::from_registration(&project)?;
             qualify_cloud_policy(
                 &cloud.forge,
+                cloud.publication,
                 &self.inner.data_root,
                 self.secret_policy_snapshot(),
                 shutdown.clone(),
@@ -128,15 +134,15 @@ impl Router {
                 return Err(Error::new(
                     ErrorCode::NotAllowed,
                     "The Task card exceeds the cloud prompt bound or contains a secret",
-                ));
+                )
+                .into());
             }
-            Ok::<_, Error>((project, prompt, cloud))
+            Ok::<_, super::TaskStartInputError>((qualification, project, prompt, cloud))
         }
         .await;
-        let (project, prompt, cloud) = match ready {
+        let (qualification, project, prompt, cloud) = match ready {
             Ok(input) => input,
-            Err(error) if transient_admission_change(&error) => return Ok(()),
-            Err(error) => return self.refuse_task_start(scope, true, None, &error).await,
+            Err(failure) => return self.refuse_task_start_input(scope, failure).await,
         };
         if let Some(detail) = self
             .disk_reserve_blocker(Some(Path::new(&project.checkout)))
@@ -160,7 +166,9 @@ impl Router {
             if transient_admission_change(&error) {
                 return Ok(());
             }
-            return self.refuse_task_start(scope, false, None, &error).await;
+            return self
+                .refuse_task_start(scope, TaskLaunchRefusal::Other, None, &error)
+                .await;
         }
         let marker = format!(
             "swarm:{}:r{}:g{}:executor:{}",
@@ -175,22 +183,9 @@ impl Router {
             {
                 return Ok(());
             }
-            if !store.executor_start_gate_current(&intent)? {
-                drop(store);
-                return self
-                    .refuse_task_start(
-                        scope,
-                        true,
-                        None,
-                        &Error::new(
-                            ErrorCode::ProfileError,
-                            "Executor Gate basis changed before cloud start",
-                        ),
-                    )
-                    .await;
-            }
             store.begin_remote_task_start(
                 scope,
+                &qualification,
                 VENDOR,
                 &cloud.owner,
                 &cloud.repository,
@@ -198,10 +193,17 @@ impl Router {
                 &cloud.forge_digest,
                 &marker,
                 now_ms(),
-            )?
+            )
         };
-        if !sending {
-            return Ok(());
+        match sending {
+            Ok(true) => {}
+            Ok(false) => return Ok(()),
+            Err(error) if matches!(error.code, ErrorCode::NotAllowed | ErrorCode::ProfileError) => {
+                return self
+                    .refuse_task_start(scope, TaskLaunchRefusal::Other, None, &error)
+                    .await;
+            }
+            Err(error) => return Err(error),
         }
         let reply = self
             .call_copilot(
@@ -343,7 +345,7 @@ impl Router {
     ) -> Result<()> {
         let now = now_ms();
         let mut store = self.inner.store.lock().await;
-        let changed = match observation {
+        match observation {
             Some(observed) => {
                 let state = match observed.state.as_str() {
                     "active" | "created_unresolved" => State::Active,
@@ -364,17 +366,18 @@ impl Router {
                     now.saturating_add(ACTIVE_POLL_MS),
                     now,
                 )?;
-                if state.is_terminal()
+                self.publish_locked(&changed.events);
+                if changed.value
+                    && state.is_terminal()
                     && let (Some(task), Some(session)) =
                         (observed.task_id.as_deref(), observed.session_id.as_deref())
                 {
-                    self.publish_locked(&changed.events);
                     let terminal_id = format!("{task}:{session}");
                     let result = observed
                         .head_ref
                         .as_deref()
                         .zip(observed.result_oid.as_deref());
-                    store.settle_remote_task_terminal(
+                    let settled = store.settle_remote_task_terminal(
                         scope,
                         task,
                         session,
@@ -383,24 +386,25 @@ impl Router {
                         result.map(|(branch, _)| branch),
                         result.map(|(_, oid)| oid),
                         now,
-                    )?
-                } else {
-                    changed
+                    )?;
+                    self.publish_locked(&settled.events);
                 }
             }
-            None => store.record_remote_task_observation(
-                scope,
-                None,
-                None,
-                cursor,
-                None,
-                Some(unknown_state),
-                State::Unknown,
-                now.saturating_add(UNCONFIRMED_POLL_MS),
-                now,
-            )?,
-        };
-        self.publish_locked(&changed.events);
+            None => {
+                let changed = store.record_remote_task_observation(
+                    scope,
+                    None,
+                    None,
+                    cursor,
+                    None,
+                    Some(unknown_state),
+                    State::Unknown,
+                    now.saturating_add(UNCONFIRMED_POLL_MS),
+                    now,
+                )?;
+                self.publish_locked(&changed.events);
+            }
+        }
         Ok(())
     }
 
@@ -493,7 +497,10 @@ fn drop_create_reply(scope: &CommandScope, reply: &Value) -> bool {
 }
 
 fn parse_observation(mut reply: Value) -> Option<Observation> {
-    if matches!(reply["state"].as_str(), Some("found" | "created")) {
+    if matches!(
+        reply["state"].as_str(),
+        Some("found" | "created" | "created_unresolved")
+    ) {
         reply = reply.get_mut("task")?.take();
     }
     let observation = serde_json::from_value::<Observation>(reply).ok()?;

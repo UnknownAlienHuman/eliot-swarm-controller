@@ -239,18 +239,43 @@ impl Store {
                     "reviewed stop command disappeared",
                 )
             })?;
+            if let Some(seq) = stop.restart_custody_seq {
+                evidence::settle_restart_stop_tx(
+                    &tx,
+                    &record,
+                    (agent_num, stop.generation),
+                    seq,
+                    now,
+                    &mut events,
+                )?;
+                continue;
+            }
             let command = CommandResolveRequest {
                 id: request.id.clone(),
                 command_id: stop.command_id.clone(),
                 resolution: CommandResolution::Applied,
                 reason: "Owned processes exited and the native reader drained.".into(),
             };
+            // Cancelled update continuation uses the terminal Stop receipt as
+            // its proof gate. Historical settlement only reaches this branch
+            // after the exact generation's owned exit and reader drain were
+            // rechecked by historical_settlement_page above.
+            let outcome = record
+                .command
+                .args
+                .get(eliot_core::UPDATE_STOP_PREPARATION_ARG)
+                .map(|_| {
+                    json!({
+                        "process_custody_exit_proven": true,
+                        "native_source_drain_proven": true,
+                    })
+                });
             events.push(resolve_command_tx(
                 &tx,
                 &record,
                 &command,
                 CommandState::Applied,
-                None,
+                outcome,
                 now,
             )?);
             if let Some(fallback) = &stop.interrupt_fallback {
@@ -1199,9 +1224,19 @@ fn historical_settlement_page(
                         "reviewed stop command disappeared",
                     )
                 })?;
-                if super::capacity::has_owned_exit_and_reader_drain_tx(
+                let exit_proven = super::capacity::has_owned_exit_and_reader_drain_tx(
                     connection, agent, generation,
-                )? && super::lifecycle::unproven_stop_turn_on(connection, &stop)?.is_none()
+                )?;
+                let restart_custody_seq = if exit_proven {
+                    super::capacity::exact_restart_custody_receipt_on(
+                        connection, agent, generation,
+                    )?
+                } else {
+                    None
+                };
+                if exit_proven
+                    && (restart_custody_seq.is_some()
+                        || super::lifecycle::unproven_stop_turn_on(connection, &stop)?.is_none())
                 {
                     stops.push(StoppedCommandSettlement {
                         agent: super::format_agent_id(agent),
@@ -1209,6 +1244,7 @@ fn historical_settlement_page(
                         command_id,
                         mark_stopped: is_lost && lost.insert(agent),
                         interrupted_turn: None,
+                        restart_custody_seq,
                         interrupt_fallback: interrupt_fallback
                             .filter(|fallback| interrupts.insert(fallback.command_id.clone())),
                     });

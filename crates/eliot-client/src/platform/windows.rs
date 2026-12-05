@@ -5,9 +5,13 @@
 
 mod data_acl;
 mod prepared_console;
+mod update_process;
 
 use eliot_core::ErrorCode;
 pub use prepared_console::{LoginConsole, PreparedConsole, prepare_console};
+pub use update_process::{
+    UpdateDaemonProcess, preflight_update_daemon_executable, start_update_daemon_executable,
+};
 
 pub use data_acl::{
     acl_repair_failed, check_acl_write_access, data_dir_acl_report, inspect_current_user_acl,
@@ -15,8 +19,8 @@ pub use data_acl::{
 };
 
 use super::data_owner;
-use crate::data_dir::{DATA_DIR_ACL_UNREPAIRABLE_LOCATION, DATA_DIR_OWNER_LOCATION};
 use crate::io_error;
+use crate::platform::{DATA_DIR_ACL_UNREPAIRABLE_LOCATION, DATA_DIR_OWNER_LOCATION};
 use eliot_core::{Error, ProcessState, Result, verbatim_path};
 use std::ffi::{OsStr, OsString, c_void};
 use std::fs;
@@ -51,10 +55,10 @@ use windows_sys::Win32::System::Console::{
 use windows_sys::Win32::System::JobObjects::IsProcessInJob;
 use windows_sys::Win32::System::Pipes::WaitNamedPipeW;
 use windows_sys::Win32::System::Threading::{
-    CREATE_BREAKAWAY_FROM_JOB, CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW, CreateEventW,
-    CreateProcessW, GetCurrentProcess, GetProcessTimes, OpenProcess, OpenProcessToken,
-    PROCESS_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, STARTUPINFOW,
-    WaitForSingleObject,
+    CREATE_BREAKAWAY_FROM_JOB, CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW, CREATE_SUSPENDED,
+    CreateEventW, CreateProcessW, GetCurrentProcess, GetProcessTimes, OpenProcess,
+    OpenProcessToken, PROCESS_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+    ResumeThread, STARTUPINFOW, TerminateProcess, WaitForSingleObject,
 };
 
 /// Check that a process belongs to an active Windows desktop session.
@@ -196,7 +200,7 @@ pub fn start_background_daemon_executable(executable: &Path, data_dir: &Path) ->
                 null(),
                 null(),
                 0,
-                CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP | job_flags,
+                CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP | CREATE_SUSPENDED | job_flags,
                 null(),
                 null(),
                 &startup,
@@ -210,14 +214,38 @@ pub fn start_background_daemon_executable(executable: &Path, data_dir: &Path) ->
     };
     let process =
         with_job_breakaway(create).map_err(|error| io_error("start background daemon", error))?;
-    // SAFETY: successful CreateProcessW returned these two uniquely owned handles.
-    // Closing them neither waits for nor terminates the detached daemon. No PID
-    // is retained or adopted as later control authority.
-    unsafe {
-        CloseHandle(process.hThread);
-        CloseHandle(process.hProcess);
+    // SAFETY: CreateProcessW returned two uniquely owned non-null handles.
+    let (child, thread) = unsafe {
+        (
+            OwnedHandle::from_raw_handle(process.hProcess),
+            OwnedHandle::from_raw_handle(process.hThread),
+        )
+    };
+    let ready = (|| {
+        if process_in_job(child.as_raw_handle())
+            .map_err(|error| io_error("verify Windows daemon Job membership", error))?
+        {
+            return Err(Error::windows_nested_job());
+        }
+        // SAFETY: thread is the live primary thread created suspended above.
+        let count = unsafe { ResumeThread(thread.as_raw_handle()) };
+        match count {
+            1 => Ok(()),
+            u32::MAX => Err(io_error(
+                "resume Windows daemon",
+                std::io::Error::last_os_error(),
+            )),
+            _ => Err(Error::new(
+                ErrorCode::ProcessResumeFailed,
+                "Windows daemon primary thread had an unexpected suspend count",
+            )),
+        }
+    })();
+    if ready.is_err() {
+        // SAFETY: this is our own child. No daemon identity has been published.
+        unsafe { TerminateProcess(child.as_raw_handle(), 1) };
     }
-    Ok(())
+    ready
 }
 
 /// Start the exact image in the current console and wait for its native status.
@@ -352,16 +380,28 @@ pub fn with_job_breakaway<T>(
     mut create: impl FnMut(u32) -> std::io::Result<T>,
 ) -> std::io::Result<T> {
     create(CREATE_BREAKAWAY_FROM_JOB).or_else(|error| {
-        let mut in_job = 0;
-        // SAFETY: the pseudo-handle is valid and the output flag is writable.
         if error.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32)
-            && unsafe { IsProcessInJob(GetCurrentProcess(), null_mut(), &mut in_job) } != 0
-            && in_job != 0
+            && current_process_in_job().is_ok_and(|in_job| in_job)
         {
             return create(0);
         }
         Err(error)
     })
+}
+
+pub fn current_process_in_job() -> Result<bool> {
+    // SAFETY: the pseudo-handle names the current process.
+    process_in_job(unsafe { GetCurrentProcess() })
+        .map_err(|error| io_error("inspect current Windows Job membership", error))
+}
+
+fn process_in_job(process: HANDLE) -> std::io::Result<bool> {
+    let mut in_job = 0;
+    // SAFETY: both callers supply a live process handle and the flag is writable.
+    if unsafe { IsProcessInJob(process, null_mut(), &mut in_job) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(in_job != 0)
 }
 
 pub fn windows_command_line(arguments: &[&OsStr]) -> Result<Vec<u16>> {

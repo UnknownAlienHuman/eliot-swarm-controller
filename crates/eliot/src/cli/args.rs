@@ -225,6 +225,8 @@ pub(crate) enum CliCommand {
     Events(EventsArgs),
     /// Wait for a frozen set of child commands/turns with all/any semantics.
     Wait(WaitArgs),
+    /// Schedule one input to yourself when a completion file exists, then end the turn (Agent only).
+    Wake(WakeArgs),
     /// Register a durable completion digest delivering one coalesced parent mailbox result.
     Digest(DigestArgs),
     /// Move one Agent subtree, or all children, to another manager (Owner only).
@@ -297,6 +299,9 @@ pub(crate) enum CleanupCommand {
         project: Option<String>,
         #[arg(long)]
         older_than: Option<i64>,
+        /// Verify and record the retired legacy OpenCode store of this archived Agent. Owner only.
+        #[arg(long, value_name = "AGENT")]
+        retire_native_store: Option<String>,
         /// Continue a truncated listing with the opaque token from the
         /// previous plan response. Legacy JSON text and continuation
         /// objects are accepted; the emitted token is PowerShell-safe.
@@ -534,6 +539,15 @@ pub(crate) struct DiscoverArgs {
     pub(crate) after: Option<String>,
     #[arg(long)]
     pub(crate) archived: bool,
+    /// Recheck this session on the selected inventory page for Task adoption.
+    #[arg(long, value_name = "NATIVE_REF", requires_all = ["scope", "project", "route"])]
+    pub(crate) check_adoption: Option<String>,
+    /// Registered Project for the read-only adoption preflight.
+    #[arg(long, value_name = "PROJECT", requires = "check_adoption")]
+    pub(crate) project: Option<String>,
+    /// Accepted Task route for the read-only adoption preflight.
+    #[arg(long, value_name = "ROUTE", requires = "check_adoption")]
+    pub(crate) route: Option<String>,
     #[command(flatten)]
     pub(crate) page: PageArgs,
 }
@@ -626,10 +640,8 @@ pub(crate) struct LaunchArgs {
     /// reject it.
     #[arg(long, value_name = "EFFORT")]
     pub(crate) effort: Option<String>,
-    /// Ad-hoc auth integration; OpenCode-only. An explicit selector freezes
-    /// verbatim like the profile's auth_integration; omitted defaults to
-    /// the model provider prefix when the native auth list holds exactly
-    /// that id. Requires --harness.
+    /// Optional OpenCode integration label, like the profile's auth_integration.
+    /// OpenCode resolves credentials through its native configuration. Requires --harness.
     #[arg(long, value_name = "INTEGRATION")]
     pub(crate) auth: Option<String>,
     /// Ad-hoc access level: ask routes approvals to the Owner, auto uses the
@@ -1040,6 +1052,12 @@ pub(crate) enum TaskCommand {
         )]
         definition_json: Option<String>,
     },
+    /// Admit a released Muse session using a JSON request with a retained adoption ID.
+    Adopt {
+        /// Read the complete request from FILE. Use - to read stdin.
+        #[arg(value_name = "FILE")]
+        request: PathBuf,
+    },
     /// Edit a ready, claimed, running, or held Task with a complete JSON definition.
     Edit {
         #[arg(long)]
@@ -1124,20 +1142,6 @@ pub(crate) enum TaskCommand {
         task_id: String,
         #[arg(long, value_parser = clap::value_parser!(i64).range(1..))]
         expected_rev: i64,
-    },
-    /// Read the current durable budget for one Task.
-    Budget {
-        #[arg(value_name = "TASK_ID")]
-        task_id: String,
-    },
-    /// Approve an open budget-extension Gate at the expected Task revision.
-    BudgetApprove {
-        #[arg(value_name = "TASK_ID")]
-        task_id: String,
-        #[arg(long, value_parser = clap::value_parser!(i64).range(1..))]
-        expected_rev: i64,
-        #[arg(long)]
-        gate_id: String,
     },
     /// Read the current Owner gate for one Task.
     Gate {
@@ -1598,6 +1602,16 @@ pub(crate) struct WaitArgs {
     /// End the wait when the calling Agent receives new mail.
     #[arg(long)]
     pub(crate) mail: bool,
+}
+
+#[derive(Args)]
+pub(crate) struct WakeArgs {
+    /// Regular file relative to this Agent's managed worktree.
+    #[arg(long, value_name = "PATH")]
+    pub(crate) file: String,
+    /// Expire if the work has not finished within this many seconds.
+    #[arg(long, default_value_t = eliot_core::api::DEFAULT_AGENT_WAKE_TIMEOUT_SECS)]
+    pub(crate) timeout_seconds: u64,
 }
 
 #[derive(Args)]

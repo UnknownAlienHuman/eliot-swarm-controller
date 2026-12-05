@@ -1,8 +1,8 @@
 use super::super::check_runs::{retry_task_checks_tx, supersede_stale_task_checks_tx};
 use super::super::tasks::{
     TaskAdmission, TaskAdmissionOutcome, admission_response, append_task_pending_tx, decode,
-    is_owner_stop, propose_budget_gate, task_has_open_integration_tx, task_infra_custody_open_on,
-    task_result_on, update_task_pending_tx, write_budget_gate_tx, write_previous_hold_tx,
+    is_owner_stop, task_has_open_integration_tx, task_infra_custody_open_on, task_result_on,
+    update_task_pending_tx, write_previous_hold_tx,
 };
 use super::*;
 use eliot_core::api::{TaskControlResponse, TaskResumeRequest, TaskStopRequest};
@@ -49,7 +49,7 @@ impl Store {
     ) -> Result<Change<TaskControlResponse>> {
         request.validate()?;
         let admission =
-            owner_admission(principal, &request.id, "task.stop", request, secrets, now)?;
+            self.owner_admission(principal, &request.id, "task.stop", request, secrets, now)?;
         self.apply_owner_task_control(admission, |tx| stop_tx(tx, request, now))
     }
 
@@ -62,7 +62,7 @@ impl Store {
     ) -> Result<Change<TaskControlResponse>> {
         request.validate()?;
         let admission =
-            owner_admission(principal, &request.id, "task.resume", request, secrets, now)?;
+            self.owner_admission(principal, &request.id, "task.resume", request, secrets, now)?;
         self.apply_owner_task_control(admission, |tx| resume_tx(tx, request, now))
     }
 
@@ -80,23 +80,24 @@ impl Store {
         }
         self.task_write(|tx| admission.commit_with(tx, |tx, _| apply(tx)))
     }
-}
 
-fn owner_admission<'a>(
-    principal: &'a str,
-    id: &'a str,
-    method: &'static str,
-    request: &impl serde::Serialize,
-    secrets: &'a core::SecretPolicy,
-    now: i64,
-) -> Result<TaskAdmission<'a>> {
-    if principal != "owner" {
-        return Err(Error::new(
-            ErrorCode::NotAllowed,
-            "Only the Owner can pause or resume a Task",
-        ));
+    fn owner_admission<'a>(
+        &self,
+        principal: &'a str,
+        id: &'a str,
+        method: &'static str,
+        request: &impl serde::Serialize,
+        secrets: &'a core::SecretPolicy,
+        now: i64,
+    ) -> Result<TaskAdmission<'a>> {
+        if principal != "owner" {
+            return Err(Error::new(
+                ErrorCode::NotAllowed,
+                "Only the Owner can pause or resume a Task",
+            ));
+        }
+        self.task_admission(principal, id, method, request, secrets, now)
     }
-    TaskAdmission::prepare(principal, id, method, request, secrets, now)
 }
 
 fn current_control_state(tx: &Transaction<'_>, task: &str, rev: i64) -> Result<TaskExecutionState> {
@@ -205,7 +206,8 @@ fn resume_tx(
             ));
         }
         let operation = format!("owner-resume-{}", request.id);
-        let text = "The Owner resumed this Task after signing in to its selected provider.";
+        let text =
+            "The Owner resumed this Task after restoring its selected provider authentication.";
         let definition = current_definition(tx, task, state.rev)?;
         let resume = task_held_resume_on(tx, &state, &definition, operation, text)?
             .filter(|(attempt, _)| {
@@ -274,9 +276,12 @@ fn resume_tx(
         );
     }
     if task_infra_custody_open_on(tx, task)? {
+        let blocker = task_infra_custody_blocker(tx, task)?;
         return Err(Error::new(
             ErrorCode::Busy,
-            "Task stop custody is unresolved. Swarm will keep checking it. Read the Task before retrying resume with the same id.",
+            format!(
+                "Task stop custody is unresolved ({blocker}). Swarm will keep checking it; retry resume with the same id after it settles."
+            ),
         ));
     }
 
@@ -285,20 +290,25 @@ fn resume_tx(
     let edited = evidence
         .as_ref()
         .is_some_and(|evidence| evidence.rev != state.rev);
-    let nested = evidence
+    let mut nested = evidence
         .and_then(|evidence| evidence.held_reason_before)
         .filter(|nested| !edited || nested == "children");
+    if matches!(hold.as_deref(), Some("budget" | "gate:budget_extend")) {
+        hold = nested
+            .take()
+            .filter(|reason| matches!(reason.as_str(), "analysis" | "children"));
+    }
     let gate_present: bool = db!(tx.query_row(
         "SELECT gate_wait IS NOT NULL FROM tasks WHERE id=?1",
         [task],
         |row| row.get(0)
     ));
-    if let Some(reason) = hold.as_deref().filter(|reason| reason.starts_with("gate:"))
+    if hold
+        .as_deref()
+        .is_some_and(|reason| reason.starts_with("gate:"))
         && !gate_present
     {
-        if reason == "gate:budget_extend" {
-            hold = Some("budget".to_owned());
-        } else if edited {
+        if edited {
             // An edit invalidates its earlier Gate and subject while retaining the pause.
             hold = None;
             previous = Some(TaskStatus::Ready);
@@ -326,12 +336,7 @@ fn resume_tx(
                 } else {
                     "The Owner resumed this Task. Continue the current Task revision."
                 };
-                let continuation =
-                    task_check_continuation_on(tx, task, operation.clone(), text.to_owned())?;
-                if continuation.wait_for_budget {
-                    hold = Some("budget".to_owned());
-                    TaskStatus::Held
-                } else if let Some((attempt, continuation)) =
+                if let Some((attempt, continuation)) =
                     task_held_resume_on(tx, &state, &definition, operation, text)?.filter(
                         |(attempt, _)| {
                             attempt.authorized_rev == state.rev
@@ -365,7 +370,6 @@ fn resume_tx(
             _ => TaskStatus::Ready,
         }
     };
-    let open_budget = hold.as_deref() == Some("budget") && !gate_present;
     if target == TaskStatus::Checking {
         retry_task_checks_tx(tx, task, &request.id, now)?;
     }
@@ -378,11 +382,7 @@ fn resume_tx(
             resume,
         },
     )?;
-    let mut events = persist_task_execution_transition_tx(tx, &transition, None, now)?;
-    if open_budget {
-        let (gate, _) = propose_budget_gate(tx, task, request.id.clone())?;
-        events.push(write_budget_gate_tx(tx, task, &gate, now)?);
-    }
+    let events = persist_task_execution_transition_tx(tx, &transition, None, now)?;
     write_previous_hold_tx(
         tx,
         task,
@@ -401,6 +401,34 @@ fn resume_tx(
         false,
         events,
     )
+}
+
+fn task_infra_custody_blocker(tx: &Transaction<'_>, task: &str) -> Result<String> {
+    let blocker = db!(
+        tx.query_row(
+            "SELECT a.attempt_id,i.op_id,i.kind,i.state,a.status
+             FROM tasks t JOIN task_attempts a ON a.attempt_id=t.current_attempt_id AND a.task_id=t.id
+             LEFT JOIN task_runtime_intents i ON i.attempt_id=a.attempt_id
+               AND (i.state IN ('sending','unknown') OR (i.kind='stop' AND i.state='planned'))
+             WHERE t.id=?1
+             ORDER BY CASE WHEN i.op_id IS NOT NULL THEN 0 ELSE 1 END,
+                      i.created_at DESC,i.op_id DESC LIMIT 1",
+            [task],
+            |row| {
+                let attempt: String = row.get(0)?;
+                if let Some(op_id) = row.get::<_, Option<String>>(1)? {
+                    let kind: String = row.get(2)?;
+                    let state: String = row.get(3)?;
+                    Ok(format!("Attempt {attempt}, runtime operation {op_id} ({kind} {state})"))
+                } else {
+                    let state: String = row.get(4)?;
+                    Ok(format!("Attempt {attempt} (status {state}) has open custody without an unsettled runtime operation"))
+                }
+            },
+        )
+        .optional()
+    );
+    Ok(blocker.unwrap_or_else(|| "current Attempt custody evidence is incomplete".into()))
 }
 
 fn outcome(

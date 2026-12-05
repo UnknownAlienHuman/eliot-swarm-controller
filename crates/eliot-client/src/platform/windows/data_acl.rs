@@ -3,10 +3,10 @@ use super::{
     LocalSecurityDescriptor, SecurityHandle, check_no_reparse_components, check_owner,
     current_user_sid, open_security_handle, sid_pointer, sid_text, sid_to_string,
 };
-use crate::data_dir::{
+use crate::io_error;
+use crate::platform::{
     DATA_DIR_ACL_LOCATION, DATA_DIR_ACL_UNREPAIRABLE_LOCATION, ForeignDataDirAce,
 };
-use crate::io_error;
 use eliot_core::ErrorCode;
 use eliot_core::{Error, Result, display_path};
 use std::path::Path;
