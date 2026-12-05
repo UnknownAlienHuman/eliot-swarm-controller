@@ -276,6 +276,32 @@ struct PendingOwnerSubmission {
     reply: oneshot::Sender<(Result<()>, std::time::Instant)>,
 }
 
+/// Already-prepared command submissions waiting for one grouped admission.
+/// One live RPC leads each group; no spawned worker, so shutdown needs no
+/// join: a cancelled leader leaves its ready FIFO for the next waiter.
+#[derive(Default)]
+struct CommandSubmissionQueue {
+    pending: Mutex<VecDeque<PendingCommandSubmission>>,
+    flush: AsyncMutex<()>,
+}
+
+struct PendingCommandSubmission {
+    item: eliot_store::CommandSubmitGroupItem,
+    queued_at: Option<std::time::Instant>,
+    reply: oneshot::Sender<Result<CommandSubmitReceipt>>,
+}
+
+struct CommandSubmitReceipt {
+    admission: Admission,
+    commit: Option<(std::time::Instant, std::time::Duration)>,
+    writer_wait: std::time::Duration,
+}
+
+struct CommandSubmissionPreflight {
+    retained: Option<Admission>,
+    restart_send: Option<String>,
+}
+
 struct RouterInner {
     rpc_latencies: crate::rpc_latency::RpcLatencies,
     update_boot: Mutex<update_health::BootHealth>,
@@ -309,6 +335,7 @@ struct RouterInner {
     catalog_refresh: tokio::sync::Notify,
     catalog_updates: tokio::sync::watch::Sender<catalog::AggregateUpdate>,
     owner_submissions: OwnerSubmissionQueue,
+    command_submits: CommandSubmissionQueue,
     var_writes: Mutex<coordination::VarWriteQueue>,
     var_worker: AsyncMutex<Option<tokio::task::JoinHandle<()>>>,
     plugin_host: PluginHost,
@@ -867,6 +894,7 @@ impl Router {
                 catalog_refresh: tokio::sync::Notify::new(),
                 catalog_updates: tokio::sync::watch::channel(None).0,
                 owner_submissions: OwnerSubmissionQueue::default(),
+                command_submits: CommandSubmissionQueue::default(),
                 var_writes: Mutex::new(coordination::VarWriteQueue::default()),
                 var_worker: AsyncMutex::new(None),
                 plugin_host,
@@ -2369,19 +2397,8 @@ impl Router {
             self.arbitrate_direct_launch(principal, submission, workspace, context)
                 .await
         } else {
-            let mut store = self.inner.store.lock().await;
-            let principal = principal_name(principal);
-            let submitted =
-                self.admit_submission(&mut store, &principal, submission, workspace, context);
-            match submitted {
-                Ok(admission) => {
-                    if !admission.events.is_empty() {
-                        self.publish_locked(&admission.events);
-                    }
-                    Ok(admission)
-                }
-                Err(error) => Err(error),
-            }
+            self.admit_grouped_submission(principal, submission, workspace, context)
+                .await
         };
         let admission = match submitted {
             Ok(admission) => admission,
@@ -2396,11 +2413,10 @@ impl Router {
                 return Err(error);
             }
         };
+        // Grouped admission already published, noted, scheduled and
+        // signalled; the repeats below are idempotent, like the direct
+        // launch path that never scheduled here.
         self.note_unknown_command(&admission.command);
-
-        if !direct_launch && admission.is_new && command_needs_worker(&admission.command) {
-            self.schedule_admission(&admission);
-        }
         self.signal_progress();
         crate::logging::record_debug(
             &self.secret_policy_snapshot(),
@@ -2446,19 +2462,51 @@ impl Router {
         context: SubmissionContext<'_>,
     ) -> Result<Admission> {
         let request = submission.request();
+        let preflight = self.preflight_command_submission(store, principal, request, context)?;
+        if let Some(admission) = preflight.retained {
+            return Ok(admission);
+        }
+        crate::rpc_latency::measure_admission(|| {
+            store.submit_with_context(
+                principal,
+                submission,
+                workspace,
+                SubmissionContext {
+                    restart_send: preflight.restart_send.as_deref(),
+                    ..context
+                },
+                now_ms(),
+            )
+        })
+    }
+
+    /// Run every check that precedes the admission transaction: retained
+    /// readback, owner binding, the restart lease and shutdown gate, and the
+    /// answer-target read. Single and grouped admission share it so both
+    /// refuse the same submissions before any COMMIT.
+    fn preflight_command_submission(
+        &self,
+        store: &eliot_store::Store,
+        principal: &str,
+        request: &SubmitCommand,
+        context: SubmissionContext<'_>,
+    ) -> Result<CommandSubmissionPreflight> {
         if let Some(admission) =
             store.replay_command_submission(principal, request, context.remote)?
         {
-            return Ok(admission);
+            return Ok(CommandSubmissionPreflight {
+                retained: Some(admission),
+                restart_send: None,
+            });
         }
         owner_inbox::check_binding(store)?;
         // The direct RPC exemption must survive asynchronous preparation.
         // The writer keeps the selected lease fixed through admission.
-        let restart_id = context
+        let restart_send = context
             .direct_command_rpc
             .then(|| self.restart_send_preparation(&request.verb))
             .flatten();
-        if restart_id.is_none() {
+        if restart_send.is_none() {
             self.check_command_admission_mode(&request.verb)?;
         }
         if let Some(preparation) = request.args.get(eliot_core::UPDATE_STOP_PREPARATION_ARG)
@@ -2497,18 +2545,225 @@ impl Router {
         if request.verb == "answer" {
             validate_answer_request(store, request)?;
         }
-        crate::rpc_latency::measure_admission(|| {
-            store.submit_with_context(
-                principal,
-                submission,
-                workspace,
-                SubmissionContext {
-                    restart_send: restart_id.as_deref(),
-                    ..context
-                },
-                now_ms(),
-            )
+        Ok(CommandSubmissionPreflight {
+            retained: None,
+            restart_send,
         })
+    }
+
+    /// Admit one prepared submission, grouping it with already-ready
+    /// submissions under a single COMMIT when the writer is contended. The
+    /// fast path commits alone exactly like the previous single admission;
+    /// queued items share one group COMMIT and each caller is acknowledged
+    /// only with its own outcome, after that COMMIT.
+    async fn admit_grouped_submission(
+        &self,
+        principal: &Principal,
+        submission: CommandSubmission,
+        workspace: Option<WorkspacePreparationInput>,
+        context: SubmissionContext<'_>,
+    ) -> Result<Admission> {
+        use eliot_store::MAX_COMMAND_SUBMIT_QUEUE;
+
+        let queue = &self.inner.command_submits;
+        let immediate = {
+            let pending = queue.pending.lock_recover();
+            // Reserve the writer before unlocking the queue. A ready
+            // submission already in the FIFO always precedes this one.
+            if pending.is_empty() {
+                self.inner.store.try_lock().ok()
+            } else {
+                None
+            }
+        };
+        if let Some(mut store) = immediate {
+            let principal = principal_name(principal);
+            let admission =
+                self.admit_submission(&mut store, &principal, submission, workspace, context)?;
+            if !admission.events.is_empty() {
+                self.publish_locked(&admission.events);
+            }
+            drop(store);
+            self.note_unknown_command(&admission.command);
+            if admission.is_new && command_needs_worker(&admission.command) {
+                self.schedule_admission(&admission);
+            }
+            self.signal_progress();
+            return Ok(admission);
+        }
+        let queued_at = std::time::Instant::now();
+        let (reply, mut received) = oneshot::channel();
+        {
+            let mut pending = queue.pending.lock_recover();
+            pending.retain(|write| !write.reply.is_closed());
+            if pending.len() >= MAX_COMMAND_SUBMIT_QUEUE {
+                return Err(Error::new(
+                    ErrorCode::Busy,
+                    "command admission queue is full; nothing admitted",
+                ));
+            }
+            pending.push_back(PendingCommandSubmission {
+                item: eliot_store::CommandSubmitGroupItem {
+                    principal: principal_name(principal),
+                    submission,
+                    workspace,
+                    remote: context.remote.cloned(),
+                    owner_process: context.owner_process.cloned(),
+                    owner_automation: context.owner_automation,
+                    direct_command_rpc: context.direct_command_rpc,
+                    restart_send: None,
+                },
+                queued_at: crate::rpc_latency::observes_admission().then_some(queued_at),
+                reply,
+            });
+        }
+        loop {
+            // One live RPC leads. If it is cancelled while acquiring the
+            // writer, another waiter takes over with the same ready FIFO.
+            let _flush = tokio::select! {
+                biased;
+                receipt = &mut received => {
+                    let receipt = receipt
+                        .map_err(|_| {
+                            Error::new(
+                                ErrorCode::Unknown,
+                                "command admission result was not delivered",
+                            )
+                        })??;
+                    if let Some(commit) = receipt.commit {
+                        // The group leader boundary is this admission's writer
+                        // wait: queueing until the leader acquires the writer
+                        // for the group.
+                        crate::rpc_latency::record_admission(
+                            commit,
+                            receipt.writer_wait,
+                            receipt.writer_wait,
+                        );
+                    }
+                    return Ok(receipt.admission);
+                }
+                guard = queue.flush.lock() => guard,
+            };
+            self.flush_command_submissions().await;
+        }
+    }
+
+    /// Drain one ready FIFO of command submissions into a single COMMIT.
+    /// Call with the queue flush held; every outcome is delivered to its own
+    /// caller only. Preflight refusals keep their own error, retained retries
+    /// keep their retained admission, and an unconfirmed COMMIT resolves every
+    /// item by its original id through the caller's existing readback.
+    async fn flush_command_submissions(&self) {
+        use eliot_store::MAX_COMMAND_SUBMIT_GROUP;
+
+        let mut store = self.inner.store.lock().await;
+        let acquired_at = std::time::Instant::now();
+        let mut batch: Vec<PendingCommandSubmission> = {
+            let mut pending = self.inner.command_submits.pending.lock_recover();
+            let count = pending.len().min(MAX_COMMAND_SUBMIT_GROUP);
+            pending.drain(..count).collect()
+        };
+        if batch.is_empty() {
+            return;
+        }
+        // Preflight every item under the same guard, mirroring the single
+        // admission order: retained readback first, then the shared checks.
+        let mut replies: Vec<Option<Result<CommandSubmitReceipt>>> =
+            Vec::with_capacity(batch.len());
+        let mut admittable = Vec::with_capacity(batch.len());
+        for pending in batch.iter_mut() {
+            let context = SubmissionContext {
+                remote: pending.item.remote.as_ref(),
+                owner_process: pending.item.owner_process.as_ref(),
+                owner_automation: pending.item.owner_automation,
+                direct_launch: None,
+                direct_command_rpc: pending.item.direct_command_rpc,
+                restart_send: None,
+            };
+            let writer_wait = pending
+                .queued_at
+                .map_or(std::time::Duration::ZERO, |queued| {
+                    acquired_at.saturating_duration_since(queued)
+                });
+            match self.preflight_command_submission(
+                &store,
+                &pending.item.principal,
+                pending.item.submission.request(),
+                context,
+            ) {
+                Ok(preflight) => {
+                    if let Some(retained) = preflight.retained {
+                        replies.push(Some(Ok(CommandSubmitReceipt {
+                            admission: retained,
+                            commit: None,
+                            writer_wait,
+                        })));
+                        admittable.push(false);
+                    } else {
+                        pending.item.restart_send = preflight.restart_send;
+                        replies.push(None);
+                        admittable.push(true);
+                    }
+                }
+                Err(error) => {
+                    replies.push(Some(Err(error)));
+                    admittable.push(false);
+                }
+            }
+        }
+        let mut group = Vec::new();
+        let mut positions = Vec::new();
+        let mut senders = Vec::with_capacity(batch.len());
+        let mut queued = Vec::with_capacity(batch.len());
+        for (position, pending) in batch.into_iter().enumerate() {
+            queued.push(pending.queued_at);
+            senders.push(pending.reply);
+            if admittable[position] {
+                positions.push(position);
+                group.push(pending.item);
+            }
+        }
+        if !group.is_empty() {
+            let measured = positions.iter().any(|position| queued[*position].is_some());
+            let (results, commit) = if measured {
+                eliot_store::observe_commit(|| store.submit_command_group(group, now_ms()))
+            } else {
+                (store.submit_command_group(group, now_ms()), None)
+            };
+            for (position, result) in positions.into_iter().zip(results) {
+                replies[position] = Some(result.map(|admission| {
+                    let commit = commit.filter(|_| queued[position].is_some() && admission.is_new);
+                    CommandSubmitReceipt {
+                        admission,
+                        commit,
+                        writer_wait: queued[position]
+                            .map_or(std::time::Duration::ZERO, |queued_at| {
+                                acquired_at.saturating_duration_since(queued_at)
+                            }),
+                    }
+                }));
+            }
+        }
+        // Publish all committed rows in Store order before another writer can
+        // publish a later sequence, then deliver each caller's own outcome.
+        for reply in replies.iter().flatten() {
+            if let Ok(receipt) = reply
+                && !receipt.admission.events.is_empty()
+            {
+                self.publish_locked(&receipt.admission.events);
+            }
+        }
+        drop(store);
+        self.signal_progress();
+        for receipt in replies.iter().flatten().flatten() {
+            self.note_unknown_command(&receipt.admission.command);
+            if receipt.admission.is_new && command_needs_worker(&receipt.admission.command) {
+                self.schedule_admission(&receipt.admission);
+            }
+        }
+        for (reply, outcome) in senders.into_iter().zip(replies) {
+            let _ = reply.send(outcome.expect("every grouped submission has an outcome"));
+        }
     }
 
     fn check_command_admission_mode(&self, verb: &str) -> Result<()> {
@@ -5173,7 +5428,7 @@ impl Router {
             default_goal_objective,
         ) = {
             let store = self.inner.store.lock().await;
-            hierarchy::authorize_agent_read(&store, principal, id, None)?;
+            hierarchy::authorize_agent_status_read(&store, principal, id, None)?;
             let agent = store.get_agent(id)?.ok_or_else(|| {
                 Error::new(ErrorCode::NotFound, format!("Agent {id} was not found"))
             })?;
@@ -6026,7 +6281,8 @@ impl Router {
         let id = request.id.as_str();
         let mut response = {
             let store = self.inner.store.lock().await;
-            hierarchy::authorize_agent_read(&store, principal, id, request.generation)?;
+            let child_generation =
+                hierarchy::authorize_agent_status_read(&store, principal, id, request.generation)?;
             let agent = store.get_agent(id)?.ok_or_else(|| {
                 Error::new(ErrorCode::NotFound, format!("Agent {id} was not found"))
             })?;
@@ -6037,7 +6293,7 @@ impl Router {
                 } if caller_id == id => Some(*generation),
                 _ => None,
             };
-            let generation_filter = request.generation.or(self_generation);
+            let generation_filter = request.generation.or(self_generation).or(child_generation);
             let generation = generation_filter.unwrap_or(agent.generation);
             if let Some(before) = &request.before
                 && (before.generation > generation

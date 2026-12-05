@@ -580,10 +580,26 @@ impl MusePlugin {
             )
         };
         if !events.check_turn(&command.turn_id).await? {
-            return Err(Error::new(
-                ErrorCode::NativeReadback,
-                "Muse Task interrupt does not match the exact active native turn",
-            ));
+            // The turn finished before the interrupt arrived: nothing was
+            // sent natively, so retain a Refused receipt (like the steer
+            // branch and the other adapters) instead of stranding the
+            // operation as Unknown.
+            let receipt = TaskTurnControlReceipt {
+                scope: command.scope,
+                turn_id: command.turn_id,
+                state: TaskTurnControlState::Refused,
+                terminal_outcome: None,
+            };
+            events
+                .retain_task_event("turn.notice", receipt.native_id(), receipt.source_data()?)
+                .await?;
+            self.task.as_mut().expect("Task was checked").control = Some(receipt.clone());
+            return serde_json::to_value(receipt).map_err(|_| {
+                Error::new(
+                    ErrorCode::Internal,
+                    "Muse Task control receipt encoding failed",
+                )
+            });
         }
         let source = self.runtime_source().await?.ok_or_else(|| {
             Error::new(
@@ -591,7 +607,9 @@ impl MusePlugin {
                 "Muse Task journal is unavailable",
             )
         })?;
-        let params = json!({"native_ref": session_id, "turn_id": command.turn_id});
+        // The runtime journal schema is shared across adapters: Codex's
+        // {threadId, turnId} vocabulary, which update_backup verifies.
+        let params = json!({"threadId": session_id, "turnId": command.turn_id});
         if !source
             .journal
             .begin_task_interrupt(command.scope.op_id.clone(), command.scope.rev, &params)

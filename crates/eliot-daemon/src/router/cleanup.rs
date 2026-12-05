@@ -171,7 +171,6 @@ pub(super) struct AutomaticCleanupState {
     runtime_retention_after: Option<String>,
     terminal_scratch_after: Option<String>,
     terminal_scratch_done: HashSet<(String, i64)>,
-    #[cfg(windows)]
     terminal_scratch_refusals: HashMap<(String, i64), TerminalScratchRefusal>,
 }
 
@@ -2526,7 +2525,6 @@ impl Router {
             let mut state = self.inner.automatic_cleanup.lock_recover();
             if workspaces.is_empty() {
                 state.terminal_scratch_after = None;
-                #[cfg(windows)]
                 state
                     .terminal_scratch_refusals
                     .retain(|_, refusal| std::mem::take(&mut refusal.seen));
@@ -2560,7 +2558,6 @@ impl Router {
             {
                 continue;
             }
-            #[cfg(windows)]
             {
                 let mut state = self.inner.automatic_cleanup.lock_recover();
                 if let Some(refusal) = state.terminal_scratch_refusals.get_mut(&key) {
@@ -2571,7 +2568,6 @@ impl Router {
                     state.terminal_scratch_refusals.remove(&key);
                 }
             }
-            #[cfg(windows)]
             let observation = TerminalScratchRefusal::observe(&self.inner.data_root, &workspace);
             // One bounded Git preflight per scheduler tick, plus one retry for
             // transient preflight failures. A slow scan writes nothing, so a
@@ -2611,7 +2607,6 @@ impl Router {
                     // Transient preflight failures stay out of the refusal map
                     // even after the retry: only proven persistent refusals earn
                     // change-based suppression.
-                    #[cfg(windows)]
                     if error.code != ErrorCode::Unavailable {
                         self.inner
                             .automatic_cleanup
@@ -4518,6 +4513,39 @@ impl TerminalScratchRefusal {
             metadata.last_write_time(),
             metadata.file_attributes(),
         ))
+    }
+}
+
+#[cfg(not(windows))]
+struct TerminalScratchRefusal {
+    seen: bool,
+    workspace_update: i64,
+    root_stamp: Option<(std::time::SystemTime, u64)>,
+    dot_git_stamp: Option<(std::time::SystemTime, u64)>,
+}
+
+#[cfg(not(windows))]
+impl TerminalScratchRefusal {
+    fn observe(_data_root: &Path, workspace: &eliot_core::WorkspacePreparation) -> Self {
+        let root = Path::new(&workspace.worktree_path);
+        Self {
+            seen: true,
+            workspace_update: workspace.updated_at,
+            root_stamp: Self::stamp(root),
+            dot_git_stamp: Self::stamp(&root.join(".git")),
+        }
+    }
+
+    fn changed(&self, workspace: &eliot_core::WorkspacePreparation) -> bool {
+        let root = Path::new(&workspace.worktree_path);
+        self.workspace_update != workspace.updated_at
+            || self.root_stamp != Self::stamp(root)
+            || self.dot_git_stamp != Self::stamp(&root.join(".git"))
+    }
+
+    fn stamp(path: &Path) -> Option<(std::time::SystemTime, u64)> {
+        let metadata = std::fs::symlink_metadata(path).ok()?;
+        Some((metadata.modified().ok()?, metadata.len()))
     }
 }
 

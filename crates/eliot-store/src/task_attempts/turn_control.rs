@@ -259,6 +259,19 @@ impl Store {
                 _ => TaskTurnControlState::Unknown,
             };
         }
+        if admission.interrupt
+            && receipt.state == TaskTurnControlState::Unknown
+            && matches!(
+                receipt.terminal_outcome,
+                Some(TurnOutcome::Success | TurnOutcome::Failure)
+            )
+        {
+            // The turn ran to a natural terminal, so the interrupt provably
+            // did not take effect: settle Refused instead of stranding
+            // Unknown forever. An interrupted or unterminated turn stays
+            // Unknown, since the effect remains uncertain.
+            receipt.state = TaskTurnControlState::Refused;
+        }
         Ok(receipt)
     }
 }
@@ -320,8 +333,8 @@ pub(super) fn retained_correction_on(
     scope: &CommandScope,
     binding: &core::TaskCorrectionBinding,
 ) -> Result<(String, i64)> {
-    let (receipt, digest, at): (String, Vec<u8>, i64) = db!(conn.query_row(
-        "SELECT receipt,digest,created_at FROM task_admissions WHERE id=?1 AND task_id=?2
+    let (receipt, digest, control_seq): (String, Vec<u8>, i64) = db!(conn.query_row(
+        "SELECT receipt,digest,control_seq FROM task_admissions WHERE id=?1 AND task_id=?2
            AND principal='owner' AND method='task.steer'",
         params![binding.envelope_id, scope.task],
         |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
@@ -334,7 +347,10 @@ pub(super) fn retained_correction_on(
     {
         return Err(invalid_receipt());
     }
-    Ok((admission.correction_text.ok_or_else(invalid_receipt)?, at))
+    Ok((
+        admission.correction_text.ok_or_else(invalid_receipt)?,
+        control_seq,
+    ))
 }
 
 fn invalid_receipt() -> Error {

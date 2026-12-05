@@ -3,7 +3,7 @@
 use super::{
     ActiveIncident, AgentKey, AttentionState, FrozenReport, IncidentKey, Router, Trigger,
     delivery::{persist_and_notify, persist_loss_delivery},
-    incidents::retire_superseded_incidents,
+    incidents::{deliver_active_incident, retire_superseded_incidents},
     inspect_agent,
 };
 use eliot_core::Result;
@@ -667,8 +667,12 @@ async fn retry_pending_deliveries(router: &Router, state: Arc<Mutex<AttentionSta
                     router.attention_config().agent_lost.enabled,
                 )
                 .await
+            } else if recovery {
+                persist_and_notify(&router, &delivery).await.map(|_| ())
             } else {
-                persist_and_notify(&router, &delivery).await
+                deliver_active_incident(&router, &state, &key)
+                    .await
+                    .map(|_| ())
             };
             if let Err(error) = delivered {
                 crate::logging::record(
@@ -679,6 +683,9 @@ async fn retry_pending_deliveries(router: &Router, state: Arc<Mutex<AttentionSta
                 );
                 return;
             }
+            if !recovery && !is_loss {
+                return;
+            }
             let mut state = state.lock().unwrap_or_else(|error| error.into_inner());
             if !state
                 .active
@@ -687,18 +694,8 @@ async fn retry_pending_deliveries(router: &Router, state: Arc<Mutex<AttentionSta
             {
                 return;
             }
-            if recovery || is_loss {
-                // Loss delivery is terminal: no recovery follows a lost
-                // Agent, so drop the entry and free its reservation slot.
-                state.active.remove(&key);
-            } else if let Some(incident) = state.active.get_mut(&key)
-                && incident
-                    .incident_delivery
-                    .as_ref()
-                    .is_some_and(|current| current.emit_command_id == delivery.emit_command_id)
-            {
-                incident.incident_delivery = None;
-            }
+            // Recovery and loss deliveries are terminal.
+            state.active.remove(&key);
         });
     }
     while tasks.join_next().await.is_some() {}

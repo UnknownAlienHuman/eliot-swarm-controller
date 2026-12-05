@@ -25,6 +25,7 @@ enum CommandEvidence<'a> {
     ClaudeSteerContextRefusal,
     ForceStopMissingCustody,
     OwnedExitAndReaderDrain,
+    RestartCustodyClosed { seq: i64 },
     RemovalNeverDispatched,
     RemovalAbsenceVerified,
 }
@@ -64,6 +65,9 @@ impl CommandEvidence<'_> {
             }
             Self::OwnedExitAndReaderDrain => {
                 "Owned processes exited and the native reader drained for the exact Stop generation."
+            }
+            Self::RestartCustodyClosed { .. } => {
+                "Restart verified the exact Stop generation's process custody closed."
             }
             Self::RemovalNeverDispatched => {
                 "The checkout is present and the retained removal marker proves Git was never dispatched."
@@ -267,6 +271,11 @@ fn reconcile_command_tx(
         && (agent.generation > generation || agent.is_terminal())
         && super::super::capacity::has_owned_exit_and_reader_drain_tx(tx, target, generation)?
     {
+        if let Some(seq) =
+            super::super::capacity::exact_restart_custody_receipt_on(tx, target, generation)?
+        {
+            return settle_restart_stop_tx(tx, record, (target, generation), seq, now, events);
+        }
         if let Some(turn) = super::super::lifecycle::unproven_stop_turn_on(tx, record)? {
             return super::super::lifecycle::defer_stop_turn_tx(
                 tx,
@@ -324,6 +333,46 @@ fn reconcile_command_tx(
         )?);
     }
     Ok(())
+}
+
+/// Apply the Stop after its exact restart receipt and closed sources were
+/// checked in this transaction. The native turn may still need its own readback.
+pub(super) fn settle_restart_stop_tx(
+    tx: &Transaction<'_>,
+    record: &CommandRecord,
+    scope: (i64, i64),
+    seq: i64,
+    now: i64,
+    events: &mut Vec<Event>,
+) -> Result<()> {
+    let mut outcome = json!({
+        "state": "applied",
+        "process_custody_exit_proven": true,
+        "native_source_drain_proven": true,
+    });
+    if let Some(turn) = super::super::lifecycle::unproven_stop_turn_on(tx, record)? {
+        outcome["unproven_turn_id"] = json!(turn);
+    }
+    events.push(settle_evidence_tx(
+        tx,
+        record,
+        CommandState::Applied,
+        outcome,
+        &CommandEvidence::RestartCustodyClosed { seq },
+        now,
+    )?);
+    let id = &record.command.id;
+    if let Some(interrupt) = super::super::lifecycle::stop_fallback_interrupt_on(tx, id)? {
+        super::super::lifecycle::settle_interrupt_after_fallback_tx(
+            tx,
+            &interrupt,
+            &record.command,
+            scope,
+            now,
+            events,
+        )?;
+    }
+    super::super::lifecycle::settle_lost_stop_after_restart_tx(tx, id, now, events)
 }
 
 fn retained_pre_write_refusal(
