@@ -306,6 +306,7 @@ fn public_approval_details(details: &Map<String, Value>) -> Result<Value> {
                 label: choice.label.clone(),
                 decision,
                 feedback_allowed: choice.accepts_feedback,
+                scope: Some(choice_scope_label(&choice.decision).to_owned()),
             })
         })
         .collect::<Vec<_>>();
@@ -335,6 +336,17 @@ fn public_decision(decision: &str) -> Option<ApprovalDecision> {
         }
         "denied" | "deniedPolicyAmendment" => Some(ApprovalDecision::Deny),
         _ => None,
+    }
+}
+
+/// Owner-facing scope for an offered approval decision. Only decisions
+/// admitted by `public_decision` reach the public offer.
+fn choice_scope_label(decision: &str) -> &'static str {
+    match decision {
+        "approved" | "denied" => "one-shot",
+        "approvedForSession" => "session",
+        "approvedPolicyAmendment" | "deniedPolicyAmendment" => "policy",
+        _ => "unknown",
     }
 }
 
@@ -661,55 +673,36 @@ fn resolve_choice<'a>(
         .iter()
         .filter(|choice| compatible(&choice.decision))
         .collect();
-    match compatible.as_slice() {
-        [] => Err(Error::new(
+    if compatible.is_empty() {
+        return Err(Error::new(
             ErrorCode::Invalid,
             format!("no approval choice is currently offered for {verb}"),
+        ));
+    }
+    // A bare verb selects only a unique explicit one-shot choice: anything
+    // broader (session, policy) or ambiguous needs an explicit choice_id,
+    // with the offered scopes shown in the inbox. The owner inbox offers
+    // bare verbs, so refusing here must stay decidable there.
+    let mut one_shots = compatible
+        .iter()
+        .copied()
+        .filter(|choice| is_one_shot_decision(&choice.decision));
+    match (one_shots.next(), one_shots.next()) {
+        (Some(only), None) => Ok(only),
+        (None, _) => Err(Error::new(
+            ErrorCode::Invalid,
+            format!("no one-shot approval choice is offered for {verb}; name choice_id"),
         )),
-        [only] => Ok(*only),
-        // The owner inbox offers bare verbs without a choice id, and native
-        // offers routinely pair a one-shot choice with a session/policy
-        // variant. Rejecting here strands the decision: the same bare verb
-        // rejects identically on every retry while the native turn waits.
-        // Prefer the narrowest compatible scope so a bare verb always means
-        // "this once". Ties at the narrowest rank stay ambiguous.
-        many => {
-            let mut best = many[0];
-            let mut tied = false;
-            for choice in many[1..].iter().copied() {
-                let (rank, best_rank) = (
-                    choice_scope_rank(&choice.decision),
-                    choice_scope_rank(&best.decision),
-                );
-                if rank < best_rank {
-                    best = choice;
-                    tied = false;
-                } else if rank == best_rank {
-                    tied = true;
-                }
-            }
-            if tied {
-                Err(Error::new(
-                    ErrorCode::Invalid,
-                    format!("more than one approval choice is offered for {verb}; name choice_id"),
-                ))
-            } else {
-                Ok(best)
-            }
-        }
+        (Some(_), Some(_)) => Err(Error::new(
+            ErrorCode::Invalid,
+            format!("more than one one-shot approval choice is offered for {verb}; name choice_id"),
+        )),
     }
 }
 
-/// Narrowness rank for an approve/deny-compatible native decision: a bare
-/// verb decides the smallest scope offered (one-shot before session before
-/// policy amendment). Unknown decisions rank last and never win.
-fn choice_scope_rank(decision: &str) -> u8 {
-    match decision {
-        "approved" | "denied" => 0,
-        "approvedForSession" => 1,
-        "approvedPolicyAmendment" | "deniedPolicyAmendment" => 2,
-        _ => u8::MAX,
-    }
+/// Whether a native approval decision is an explicit one-shot grant.
+fn is_one_shot_decision(decision: &str) -> bool {
+    matches!(decision, "approved" | "denied")
 }
 
 fn reply_to_user_input(
