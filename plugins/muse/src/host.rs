@@ -192,10 +192,12 @@ fn steer_error_shape(error: &Error) -> Value {
 
 /// Decide whether one steered input reached the native log from a full
 /// session/read (tdd SS2.5.5): the submitting command id joins an absorbed
-/// turn item exactly (schema `Item.commandId`); otherwise the exact input
-/// text joins a queued entry, which the native queue holds for delivery
-/// without any second submission. Text is compared in memory only and never
-/// persisted. Absence is proven only when both surfaces were readable.
+/// turn item exactly (schema `Item.commandId`); otherwise a queued entry
+/// that names its source joins by id only (schema
+/// `QueuedInput.sourceCommandId`), while an id-less entry joins by exact
+/// input text, which the native queue holds for delivery without any
+/// second submission. Text is compared in memory only and never persisted.
+/// Absence is proven only when both surfaces were readable.
 fn steer_readback_verdict(read: &Value, command_id: &str, text: &str) -> SteerAbsorption {
     let items = read
         .get("history")
@@ -212,7 +214,10 @@ fn steer_readback_verdict(read: &Value, command_id: &str, text: &str) -> SteerAb
     if let Some(entries) = read.get("queuedInputs").and_then(Value::as_array)
         && entries
             .iter()
-            .any(|entry| entry.get("text").and_then(Value::as_str) == Some(text))
+            .any(|entry| match entry.get("sourceCommandId") {
+                Some(source) => source.as_str() == Some(command_id),
+                None => entry.get("text").and_then(Value::as_str) == Some(text),
+            })
     {
         return SteerAbsorption::Absorbed;
     }
@@ -2729,11 +2734,14 @@ impl MusePlugin {
                     .filter(|steered| {
                         steered.command_id == native_command_id
                             && steered.turn_id == turn_id
-                            && (steered.status == "accepted" || steered.status == "queued")
+                            && steered.status == "accepted"
                     });
                 if admitted.is_some() {
                     // Native owns the input now (an accepted steer also queues
-                    // for model delivery): never submit it again.
+                    // for model delivery): never submit it again. Any other
+                    // echo-clean status (e.g. an undocumented `queued`) has no
+                    // measured landing evidence, so it reads back below instead
+                    // of settling applied unseen.
                     let mut result = json!({
                         "state": "applied",
                         "command_id": params.command_id.clone(),

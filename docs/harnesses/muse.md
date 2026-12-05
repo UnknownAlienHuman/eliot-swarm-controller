@@ -113,21 +113,21 @@ with an open enum). A malformed result or contradictory echo is a diagnostic
 instead of guessed. A native refusal alone does not prove a contract mismatch
 or an upstream failure.
 
-Settlement by evidence (verified live against 1.4.25): an echo-clean
-`accepted` (or a future `queued`) means native owns the input — an accepted
-steer lands as a turn item carrying the submitted command id and queues for
-model delivery — so it settles applied and is never submitted again. A native
-refusal that proves non-admission (1.4.25 answers a dead turn with
-`commandRejected` and lands nothing) settles rejected; with
-`_fallback_to_next_input` the existing settle-time move delivers it at the
-next input. Any other response — contradictory echo, unparseable body,
-timeout, or an error that leaves admission unruled-out — triggers one bounded
-`session/read` with items: absorption (command-id item join, else exact-text
-queue join, in memory only) settles applied, proven absence settles rejected,
-and only an unreadable log stays unknown. Every steer outcome persists its
-bounded content-free native shape (`native_steer`) and absorption verdict
-(`absorbed`), preserved across the next-input move, so production stays
-diagnosable.
+An `accepted` response with matching command and turn IDs settles applied.
+Muse 1.4.25 was observed to record the command as a turn item and queue it for
+model delivery. A refusal that proves non-admission, such as `commandRejected`
+for a dead turn on 1.4.25, settles rejected. With `_fallback_to_next_input`, a
+rejected steer moves to the next input at settlement.
+
+Other responses, including an undocumented `queued` status, a mismatched echo,
+a malformed body, or a timeout, trigger one bounded `session/read` with items.
+Readback checks the item `commandId` and then the queue entry `sourceCommandId`.
+Entries without a source ID fall back to exact text comparison in memory.
+Absorption settles applied. A readable absence after a completed response
+settles rejected. After a timeout or admission-uncertain error, readable absence
+leaves the result unknown because the write may still land. An unreadable log
+also leaves the result unknown. The bounded native shape (`native_steer`) and
+absorption verdict (`absorbed`) survive the next-input move.
 
 | Eliot verb | Installed MSP mechanism to verify |
 | --- | --- |
