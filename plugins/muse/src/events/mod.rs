@@ -29,7 +29,7 @@ use eliot_plugin::{
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::{path::PathBuf, time::Duration};
+use std::{future::Future, path::PathBuf, time::Duration};
 use tokio::{
     sync::{mpsc, oneshot, watch},
     time::{Instant, timeout_at},
@@ -568,6 +568,7 @@ pub(crate) struct SendAssociation {
 
 struct EventProcessor {
     native: NativeClient,
+    inbox: NativeInbox,
     host: PeerClient,
     progress: eliot_plugin::runtime_progress::RuntimeProgressPulse,
     sink: CommitSink,
@@ -653,6 +654,49 @@ struct EventProcessor {
     frame_decide_diag: DecideViewDiag,
 }
 
+struct NativeInbox {
+    frames: mpsc::Receiver<NativeFrame>,
+    deferred: VecDeque<NativeFrame>,
+}
+
+impl NativeInbox {
+    fn try_recv(&mut self) -> Option<NativeFrame> {
+        self.deferred
+            .pop_front()
+            .or_else(|| self.frames.try_recv().ok())
+    }
+
+    async fn recv(&mut self) -> Option<NativeFrame> {
+        match self.deferred.pop_front() {
+            Some(frame) => Some(frame),
+            None => self.frames.recv().await,
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.deferred.is_empty() && self.frames.is_empty()
+    }
+
+    /// Keep the pump moving while the actor owns an event or control that
+    /// awaits a native reply. Apply intervening frames in wire order after
+    /// the operation. A full reserve reapplies backpressure and the caller's
+    /// original RPC deadline remains in force.
+    async fn await_reply<T>(&mut self, reply: impl Future<Output = T>) -> T {
+        tokio::pin!(reply);
+        while self.deferred.len() < self.frames.max_capacity() {
+            tokio::select! {
+                biased;
+                result = &mut reply => return result,
+                frame = self.frames.recv() => match frame {
+                    Some(frame) => self.deferred.push_back(frame),
+                    None => break,
+                },
+            }
+        }
+        reply.await
+    }
+}
+
 struct StashedPending {
     request: PendingRequest,
     capture: u64,
@@ -667,12 +711,12 @@ pub(crate) fn spawn(
     config: EventConfig,
 ) -> EventHandle {
     let task = config.task.clone();
-    let processor = EventProcessor::new(native, host, sink, config);
+    let processor = EventProcessor::new(native, frames, host, sink, config);
     let actor = EventActor::spawn(
         CONTROL_QUEUE,
         EventStatus::default(),
         move |control_rx, status_tx| async move {
-            run(frames, stream, processor, control_rx, status_tx).await;
+            run(stream, processor, control_rx, status_tx).await;
         },
     );
     EventHandle { actor, task }
@@ -998,10 +1042,35 @@ impl EventHandle {
     }
 }
 
+/// A well-formed item frame of the owned session naming a settled turn (a
+/// late background completion, a stale replay): observable but not
+/// committable against the active turn. Callers record it as unclassified
+/// instead of gapping the source, so one odd notification never blocks
+/// all later input.
+fn item_names_idle_turn(
+    owned_session: Option<&str>,
+    active_turn: Option<&str>,
+    frame_session: &str,
+    frame_turn: Option<&str>,
+) -> bool {
+    owned_session == Some(frame_session)
+        && frame_turn.is_some_and(|turn| !turn.trim().is_empty() && active_turn != Some(turn))
+}
+
 impl EventProcessor {
-    fn new(native: NativeClient, host: PeerClient, sink: CommitSink, config: EventConfig) -> Self {
+    fn new(
+        native: NativeClient,
+        frames: mpsc::Receiver<NativeFrame>,
+        host: PeerClient,
+        sink: CommitSink,
+        config: EventConfig,
+    ) -> Self {
         Self {
             native,
+            inbox: NativeInbox {
+                frames,
+                deferred: VecDeque::new(),
+            },
             host,
             progress: eliot_plugin::runtime_progress::RuntimeProgressPulse::default(),
             sink,
@@ -1060,11 +1129,7 @@ impl EventProcessor {
         self.status.observation
     }
 
-    async fn handle_control(
-        &mut self,
-        frames: &mut mpsc::Receiver<NativeFrame>,
-        control: Control,
-    ) -> bool {
+    async fn handle_control(&mut self, control: Control) -> bool {
         match control {
             Control::RetainUnknownTurn { turn_id, reply } => {
                 self.status.retained_unknown_turn = Some(turn_id);
@@ -1160,7 +1225,7 @@ impl EventProcessor {
                 reply,
             } => {
                 let result = self
-                    .reply_request(frames, &command_id, &request_id, &turn_id, &verb, &args)
+                    .reply_request(&command_id, &request_id, &turn_id, &verb, &args)
                     .await;
                 let _ = reply.send(result);
                 true
@@ -1616,12 +1681,13 @@ impl EventProcessor {
             ));
         }
         self.provider_subscription = Some(
-            provider::subscribe(
-                &self.native,
-                &session_id,
-                Instant::now() + Duration::from_secs(5),
-            )
-            .await?,
+            self.inbox
+                .await_reply(provider::subscribe(
+                    &self.native,
+                    &session_id,
+                    Instant::now() + Duration::from_secs(5),
+                ))
+                .await?,
         );
         let native_id = format!("muse:{session_id}:session.ready");
         self.commit_event(
@@ -1804,7 +1870,15 @@ impl EventProcessor {
         if self.task.is_some() {
             // A native wake has no authorized Task input binding.
             let deadline = cancellation_deadline();
-            let proof = provider::cancel(&self.native, &session_id, &turn_id, deadline).await;
+            let proof = self
+                .inbox
+                .await_reply(provider::cancel(
+                    &self.native,
+                    &session_id,
+                    &turn_id,
+                    deadline,
+                ))
+                .await;
             self.status.model_stop_at = Some(stop_after_cancel(deadline, proof));
             return self
                 .record_gap("Muse started a native turn without Task input authority")
@@ -1817,7 +1891,15 @@ impl EventProcessor {
         self.messages = TurnMessages::default();
         if cancellation.is_some() {
             let deadline = cancellation_deadline();
-            let proof = provider::cancel(&self.native, &session_id, &turn_id, deadline).await;
+            let proof = self
+                .inbox
+                .await_reply(provider::cancel(
+                    &self.native,
+                    &session_id,
+                    &turn_id,
+                    deadline,
+                ))
+                .await;
             self.status.model_stop_at = Some(stop_after_cancel(deadline, proof));
             return Ok(());
         }
@@ -2201,7 +2283,6 @@ impl EventProcessor {
     /// write, never renewed) and stream EOF both end the wait unproven.
     async fn pump_decide_proof(
         &mut self,
-        frames: &mut mpsc::Receiver<NativeFrame>,
         capture: &DecideCapture,
         deadline: Instant,
         admission_proven: bool,
@@ -2214,10 +2295,10 @@ impl EventProcessor {
         self.frame_decide_diag = DecideViewDiag::default();
         let proven = 'outer: loop {
             while Instant::now() < deadline {
-                let Ok(frame) = frames.try_recv() else {
+                let Some(frame) = self.inbox.try_recv() else {
                     break;
                 };
-                let frame_proven = self.pump_one_decide_frame(frames, frame, diag).await;
+                let frame_proven = self.pump_one_decide_frame(frame, diag).await;
                 if frame_proven {
                     break 'outer true;
                 }
@@ -2228,9 +2309,9 @@ impl EventProcessor {
             if Instant::now() >= deadline {
                 break false;
             }
-            match timeout_at(deadline, frames.recv()).await {
+            match timeout_at(deadline, self.inbox.recv()).await {
                 Ok(Some(frame)) => {
-                    let frame_proven = self.pump_one_decide_frame(frames, frame, diag).await;
+                    let frame_proven = self.pump_one_decide_frame(frame, diag).await;
                     if frame_proven {
                         break true;
                     }
@@ -2253,7 +2334,6 @@ impl EventProcessor {
     /// when the owning path proved this decide applied.
     async fn pump_one_decide_frame(
         &mut self,
-        frames: &mut mpsc::Receiver<NativeFrame>,
         frame: NativeFrame,
         diag: &mut DecideViewDiag,
     ) -> bool {
@@ -2263,7 +2343,7 @@ impl EventProcessor {
         // Decide pumps already run inside control processing, so the frame
         // path must not re-enter the live queues here.
         let _ = self.handle_frame(Some(frame)).await;
-        self.report_gap_if_queue_empty(frames.is_empty()).await;
+        self.report_gap_if_queue_empty(self.inbox.is_empty()).await;
         if self.frame_decide_diag.resolved_seen {
             diag.resolved_seen = true;
             diag.decider_present = self.frame_decide_diag.decider_present;
@@ -2333,7 +2413,6 @@ impl EventProcessor {
 
     async fn reply_request(
         &mut self,
-        frames: &mut mpsc::Receiver<NativeFrame>,
         command_id: &str,
         request_id: &str,
         turn_id: &str,
@@ -2442,7 +2521,11 @@ impl EventProcessor {
         // ONE absolute deadline, captured before the write and carried
         // through the RPC and the view wait alike: never renewed.
         let deadline = Instant::now() + EVENT_DEADLINE;
-        let acknowledged = match self.native.call(reply.method, params, deadline).await {
+        let acknowledged = match self
+            .inbox
+            .await_reply(self.native.call(reply.method, params, deadline))
+            .await
+        {
             Ok(ack) => ack,
             Err(error)
                 if native_no_write(error.code.as_str())
@@ -2483,7 +2566,6 @@ impl EventProcessor {
                 };
                 return self
                     .qualify_decide(
-                        frames,
                         DecideQualification {
                             command_id,
                             request_id,
@@ -2567,21 +2649,17 @@ impl EventProcessor {
         // ambiguous RPC error (a resolution naming our decide still proves
         // the write applied).
         if acked {
-            self.qualify_decide(
-                frames,
-                DecideQualification {
-                    command_id,
-                    request_id,
-                    turn_id,
-                    capture: &capture,
-                    deadline,
-                    rpc: DecideRpcOutcome::Admitted,
-                },
-            )
+            self.qualify_decide(DecideQualification {
+                command_id,
+                request_id,
+                turn_id,
+                capture: &capture,
+                deadline,
+                rpc: DecideRpcOutcome::Admitted,
+            })
             .await
         } else {
             self.qualify_decide(
-                frames,
                 DecideQualification {
                     command_id,
                     request_id,
@@ -2614,11 +2692,7 @@ impl EventProcessor {
     /// exact native decide id can bind it (otherwise it closes unbound);
     /// an ambiguous write likewise stays fenced unknown. Never resends,
     /// never rearms Unknown.
-    async fn qualify_decide(
-        &mut self,
-        frames: &mut mpsc::Receiver<NativeFrame>,
-        qualification: DecideQualification<'_>,
-    ) -> Result<Value> {
+    async fn qualify_decide(&mut self, qualification: DecideQualification<'_>) -> Result<Value> {
         let DecideQualification {
             command_id,
             request_id,
@@ -2630,7 +2704,7 @@ impl EventProcessor {
         let admission_proven = matches!(rpc, DecideRpcOutcome::Admitted);
         let mut diag = DecideViewDiag::default();
         let proven = self
-            .pump_decide_proof(frames, capture, deadline, admission_proven, &mut diag)
+            .pump_decide_proof(capture, deadline, admission_proven, &mut diag)
             .await;
         if proven {
             if let Some(refreshed) = self
@@ -2971,13 +3045,14 @@ impl EventProcessor {
                     self.status.session_id.clone(),
                     self.status.active_turn_id.clone(),
                 ) {
-                    provider::cancel(
-                        &self.native,
-                        &session,
-                        &turn,
-                        Instant::now() + Duration::from_secs(5),
-                    )
-                    .await;
+                    self.inbox
+                        .await_reply(provider::cancel(
+                            &self.native,
+                            &session,
+                            &turn,
+                            Instant::now() + Duration::from_secs(5),
+                        ))
+                        .await;
                 }
                 self.record_gap(reason).await?;
             }
@@ -3125,6 +3200,19 @@ impl EventProcessor {
                         notification.item.turn_id.as_deref(),
                     )?;
                 } else {
+                    if item_names_idle_turn(
+                        self.status.session_id.as_deref(),
+                        self.status.active_turn_id.as_deref(),
+                        &notification.session_id,
+                        notification.item.turn_id.as_deref(),
+                    ) {
+                        return self
+                            .record_unclassified_native(
+                                "muse.item.started.out_of_turn",
+                                &notification.item.kind,
+                            )
+                            .await;
+                    }
                     self.validate_item_turn(
                         &notification.session_id,
                         notification.item.turn_id.as_ref(),
@@ -3175,6 +3263,19 @@ impl EventProcessor {
                     self.complete_compaction(&notification.session_id, &notification.item)
                         .await?;
                 } else {
+                    if item_names_idle_turn(
+                        self.status.session_id.as_deref(),
+                        self.status.active_turn_id.as_deref(),
+                        &notification.session_id,
+                        notification.item.turn_id.as_deref(),
+                    ) {
+                        return self
+                            .record_unclassified_native(
+                                "muse.item.completed.out_of_turn",
+                                &notification.item.kind,
+                            )
+                            .await;
+                    }
                     self.validate_item_turn(
                         &notification.session_id,
                         notification.item.turn_id.as_ref(),
@@ -3365,9 +3466,11 @@ impl EventProcessor {
         Ok(())
     }
 
-    /// Items outside the exact active turn are gaps. A turn-less item (only
-    /// `userShell`) carries no Eliot turn binding and stays unmapped; a
-    /// turn-bound `userShell` normalizes like `toolCall` under its kind.
+    /// Items outside the exact active turn are gaps here; callers divert
+    /// well-formed idle-turn items to unclassified first (see
+    /// `item_names_idle_turn`). A turn-less item (only `userShell`) carries
+    /// no Eliot turn binding and stays unmapped; a turn-bound `userShell`
+    /// normalizes like `toolCall` under its kind.
     fn validate_item_turn(&self, session_id: &str, turn_id: Option<&String>) -> Result<()> {
         if self.status.session_id.as_deref() != Some(session_id) {
             return Err(Error::new(
@@ -3630,14 +3733,24 @@ impl EventProcessor {
                 // The hold and the exact native cancellation are independent.
                 let native = self.native.clone();
                 let deadline = cancellation_deadline();
-                let (committed, proof) = tokio::join!(
-                    self.commit_event(
+                let cancel = provider::cancel(&native, signal.session_id, signal.turn_id, deadline);
+                tokio::pin!(cancel);
+                let (committed, proof) = {
+                    let commit = self.commit_event(
                         "turn.model_observed",
                         native_id,
                         json!({ "turn_id": signal.turn_id, "model_mismatch": mismatch }),
-                    ),
-                    provider::cancel(&native, signal.session_id, signal.turn_id, deadline),
-                );
+                    );
+                    tokio::pin!(commit);
+                    tokio::select! {
+                        committed = &mut commit => (committed, None),
+                        proof = &mut cancel => (commit.await, Some(proof)),
+                    }
+                };
+                let proof = match proof {
+                    Some(proof) => proof,
+                    None => self.inbox.await_reply(cancel).await,
+                };
                 self.status.model_stop_at = Some(stop_after_cancel(deadline, proof));
                 return committed;
             }
@@ -3970,7 +4083,7 @@ impl EventProcessor {
     /// before serving other items. Any failure or timeout returns no paths
     /// with the page marked incomplete, and the caller keeps today's
     /// empty-paths coverage gap.
-    async fn read_patch_hint_paths(&self, item: &NativeItem) -> (Vec<String>, bool) {
+    async fn read_patch_hint_paths(&mut self, item: &NativeItem) -> (Vec<String>, bool) {
         let incomplete: (Vec<String>, bool) = (Vec::new(), false);
         let Some(patch_ref) = item.patch_ref.as_ref() else {
             return incomplete;
@@ -3988,8 +4101,14 @@ impl EventProcessor {
         let Some(session_id) = self.status.session_id.clone() else {
             return incomplete;
         };
-        let client = self.native.clone();
-        fetch_patch_page_paths(&client, &session_id, &item.item_id, patch_ref).await
+        self.inbox
+            .await_reply(fetch_patch_page_paths(
+                &self.native,
+                &session_id,
+                &item.item_id,
+                patch_ref,
+            ))
+            .await
     }
 
     /// The exact Eliot turn/command a tool item binds to, or `None` for a
@@ -5258,7 +5377,6 @@ fn is_owned_subagent_presentation(
 }
 
 async fn run(
-    mut frames: mpsc::Receiver<NativeFrame>,
     mut stream: watch::Receiver<StreamState>,
     mut processor: EventProcessor,
     mut controls: mpsc::Receiver<Control>,
@@ -5271,7 +5389,7 @@ async fn run(
         // turn, never a still-live one.
         tokio::select! {
             biased;
-            frame = frames.recv(), if accept_frames => {
+            frame = processor.inbox.recv(), if accept_frames => {
                 if frame.is_none() {
                     let current = *stream.borrow_and_update();
                     processor.handle_stream_state(current).await;
@@ -5283,7 +5401,7 @@ async fn run(
                     processor.status.source_unknown = true;
                     processor.defer_gap(*error.message);
                 }
-                processor.report_gap_if_queue_empty(frames.is_empty()).await;
+                processor.report_gap_if_queue_empty(processor.inbox.is_empty()).await;
             }
             changed = stream.changed(), if accept_frames => {
                 let current = match changed {
@@ -5291,19 +5409,19 @@ async fn run(
                     Err(_) => StreamState::Closed,
                 };
                 processor.handle_stream_state(current).await;
-                processor.report_gap_if_queue_empty(frames.is_empty()).await;
+                processor.report_gap_if_queue_empty(processor.inbox.is_empty()).await;
             }
             control = controls.recv() => {
                 match control {
                     Some(control) => {
-                        if !processor.handle_control(&mut frames, control).await {
+                        if !processor.handle_control(control).await {
                             break;
                         }
                         // Associate flushes buffered frames inline and request
                         // handling defers loss the same way frames do; report
                         // here too so a deferred gap never waits on a frame
                         // that never comes.
-                        processor.report_gap_if_queue_empty(frames.is_empty()).await;
+                        processor.report_gap_if_queue_empty(processor.inbox.is_empty()).await;
                     }
                     None => break,
                 }
