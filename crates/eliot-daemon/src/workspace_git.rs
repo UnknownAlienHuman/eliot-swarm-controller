@@ -245,7 +245,7 @@ fn is_generated_task_card(path: &[u8]) -> bool {
 #[cfg(windows)]
 pub(crate) struct ScratchReclaimScan {
     subject: Subject,
-    index: BTreeSet<String>,
+    git: CacheGitCheck,
     pub(crate) directories: Vec<PathBuf>,
 }
 
@@ -1597,9 +1597,14 @@ impl WorkspaceGit {
             }
             directories.insert(path);
         }
-        let index = self.git.cached_index_paths(root, deadline).await?;
-        let head = self.git.head_tree_paths(root, deadline).await?;
-        exclude_tracked_directories(root, &mut directories, index.union(&head), deadline)?;
+        let git = self
+            .screen_cache_directories(
+                root,
+                &preparation.repo_common_dir,
+                &mut directories,
+                deadline,
+            )
+            .await?;
         let mut selected: Vec<PathBuf> = Vec::new();
         for directory in directories {
             if !selected
@@ -1611,7 +1616,7 @@ impl WorkspaceGit {
         }
         Ok(ScratchReclaimScan {
             subject,
-            index,
+            git,
             directories: selected,
         })
     }
@@ -1623,15 +1628,9 @@ impl WorkspaceGit {
         scan: &ScratchReclaimScan,
         deadline: Instant,
     ) -> Result<()> {
-        let root = &scan.subject.target.root;
-        if self.git.cached_index_paths(root, deadline).await? != scan.index {
-            return Err(problem(
-                ErrorCode::IdentityChanged,
-                "Git index changed before scratch reclaim",
-            ));
-        }
         self.confirm_subject(preparation, &scan.subject, deadline)
-            .await
+            .await?;
+        scan.git.confirm()
     }
 
     async fn scratch_listing(

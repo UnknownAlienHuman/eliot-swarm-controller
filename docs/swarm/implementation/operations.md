@@ -73,7 +73,9 @@ Agent becomes terminal or its Task Attempt ends, is superseded, or belongs to
 a done or cancelled Task. Committed workspace and writer custody must still
 permit removal. Cache previews and removal exclude any directory that overlaps
 a tracked path in the worktree's Git index or HEAD. If that check is unavailable
-or its evidence changes, removal is refused. The bounded maintenance pass
+or its evidence changes, removal is refused. Configured Windows scratch
+directories use the same Git proof so they cannot bypass the cache check.
+The bounded maintenance pass
 rechecks custody and reserves the worktree before opening exclusive handles.
 The worker holds that reservation through cleanup while the Store remains available.
 An overlapping writer can retry after the reservation clears. Previews use
