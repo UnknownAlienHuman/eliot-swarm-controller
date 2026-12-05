@@ -67,6 +67,7 @@ use tokio::{
 };
 use ulid::Ulid;
 
+pub(crate) use source_intake::task_turn_capture;
 pub(crate) use task_runtime::{TaskAttemptRuntime, TaskRuntimeState};
 
 const RPC_DEADLINE: Duration = Duration::from_secs(30);

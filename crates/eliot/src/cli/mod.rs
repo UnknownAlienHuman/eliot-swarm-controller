@@ -41,6 +41,7 @@ use std::{
     path::{Path, PathBuf},
     pin::Pin,
 };
+pub(crate) use task::run_codex_stop_hook;
 
 pub(crate) fn foreground_daemon(command: Option<&CliCommand>) -> bool {
     matches!(
