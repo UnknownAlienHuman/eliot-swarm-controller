@@ -62,7 +62,7 @@ impl PreparedCache {
 
     fn verify_bound_path(&self) -> Result<(), Error> {
         let root = open_absolute(&self.expected_root)?;
-        if identity(&root)? != self.expected_root_identity {
+        if identity(&root)? != self.expected_root_identity || is_stand(&root)? {
             return Err(refused("worktree cache root changed before removal"));
         }
         let relative = self
@@ -77,6 +77,11 @@ impl PreparedCache {
             };
             current = open_dir_at(current.as_raw_fd(), &c_name(name.as_bytes())?)?;
             ensure_same_mount(&current, self.root_device, self.root_mount)?;
+            if protected(&current)? {
+                return Err(refused(
+                    "tagged cache crosses a repository or stand boundary",
+                ));
+            }
         }
         if identity(&current)? != identity(&self.root.file)? {
             return Err(refused("tagged cache changed before removal"));
@@ -134,7 +139,7 @@ pub(super) fn prepare(
     }
     let root_name = names.last().unwrap().clone();
     let mut current = root_file;
-    if present(&current, "daemon.lock")? || present(&current, crate::stand_cleanup::STAND_MARKER)? {
+    if is_stand(&current)? {
         return Err(refused(
             "worktree cache root is a protected stand directory",
         ));
@@ -158,6 +163,7 @@ pub(super) fn prepare(
     }
     let tag_name = c_name(TAG.as_bytes())?;
     let mut tag = open_file_at(current.as_raw_fd(), &tag_name)?;
+    ensure_same_mount(&tag, root_device, root_mount)?;
     if !crate::platform::script_file::valid_cache_tag(&mut tag)
         || tag.metadata().map_err(io_error)?.nlink() != 1
     {
@@ -281,6 +287,23 @@ fn inspect_directory(
 }
 
 impl Node {
+    fn checked_tag(&self, name: &CString) -> Result<&File, Error> {
+        let tag = self
+            .tag
+            .as_ref()
+            .ok_or_else(|| refused("prepared cache marker handle missing"))?;
+        let mut current = open_file_at(self.file.as_raw_fd(), name)?;
+        if eliot_plugin::file_identity(&current).map_err(io_error)?
+            != eliot_plugin::file_identity(tag).map_err(io_error)?
+            || mount_boundary(&current)? != mount_boundary(&self.file)?
+            || current.metadata().map_err(io_error)?.nlink() != 1
+            || !crate::platform::script_file::valid_cache_tag(&mut current)
+        {
+            return Err(refused("tagged cache marker changed before removal"));
+        }
+        Ok(tag)
+    }
+
     fn total_bytes(&self) -> Result<u64, Error> {
         let mut files = std::collections::HashMap::<(u64, u64), (u64, u64, u64)>::new();
         self.collect_file_links(&mut files)?;
@@ -328,7 +351,12 @@ impl Node {
         deadline: Instant,
         removed: &mut u64,
     ) -> Result<(), Error> {
-        if !is_root {
+        if protected(&self.file)? {
+            return Err(refused("tagged cache contains a repository or stand"));
+        }
+        if is_root {
+            self.checked_tag(&c_name(TAG.as_bytes())?)?;
+        } else {
             let parent = self
                 .parent
                 .as_ref()
@@ -382,19 +410,8 @@ impl Node {
                     return Err(refused("tagged cache changed during removal"));
                 }
             }
-            let tag_name = c_name(TAG.as_bytes()).map_err(|error| refused(&error.message))?;
-            let tag = self
-                .tag
-                .as_ref()
-                .ok_or_else(|| refused("prepared cache marker handle missing"))?;
-            let mut current_tag = open_file_at(self.file.as_raw_fd(), &tag_name)?;
-            if !same_identity(tag, &stat_at(self.file.as_raw_fd(), &tag_name)?)?
-                || eliot_plugin::file_identity(&current_tag).map_err(io_error)?
-                    != eliot_plugin::file_identity(tag).map_err(io_error)?
-                || !crate::platform::script_file::valid_cache_tag(&mut current_tag)
-            {
-                return Err(refused("tagged cache marker changed before removal"));
-            }
+            let tag_name = c_name(TAG.as_bytes())?;
+            let tag = self.checked_tag(&tag_name)?;
             let reclaimed = checked_unlink(self.file.as_raw_fd(), &tag_name, tag, false)
                 .map_err(|error| unavailable("tagged cache marker could not be removed", error))?;
             *removed = removed.saturating_add(reclaimed);
@@ -466,11 +483,15 @@ fn same_identity_io(file: &File, stat: &libc::stat) -> io::Result<bool> {
 
 fn protected(directory: &File) -> Result<bool, Error> {
     Ok(present(directory, ".git")?
-        || present(directory, "daemon.lock")?
-        || present(directory, crate::stand_cleanup::STAND_MARKER)?
+        || is_stand(directory)?
         || (present(directory, "HEAD")?
             && present(directory, "objects")?
             && present(directory, "refs")?))
+}
+
+fn is_stand(directory: &File) -> Result<bool, Error> {
+    Ok(present(directory, "daemon.lock")?
+        || present(directory, crate::stand_cleanup::STAND_MARKER)?)
 }
 
 fn present(directory: &File, name: &str) -> Result<bool, Error> {
