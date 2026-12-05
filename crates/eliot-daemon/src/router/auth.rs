@@ -305,6 +305,35 @@ impl Router {
         authenticated.map(|(principal, payload)| (principal, payload, owner_peer))
     }
 
+    /// Recheck a remote caller against its current Grant, as at admission,
+    /// before a long read returns data that arrived while it waited.
+    pub(super) async fn reauthorize_remote(
+        &self,
+        principal: &Principal,
+        method: &str,
+        params: &Value,
+    ) -> Result<()> {
+        let Principal::RemoteAccess(_, remote) = principal else {
+            return Ok(());
+        };
+        let now = crate::common::now_ms();
+        if remote.expires_at.saturating_mul(1_000) <= now.max(0) as u64 {
+            return Err(Error::new(
+                ErrorCode::NotAllowed,
+                "remote Access identity is expired",
+            ));
+        }
+        let grant =
+            crate::config::active_cloud_access_grant(&self.inner.data_root, &remote.identity)?;
+        if !grant.allows(method, now) {
+            return Err(Error::new(
+                ErrorCode::NotAllowed,
+                "method is outside the remote manager grant",
+            ));
+        }
+        self.authorize_remote_scope(&grant, method, params).await
+    }
+
     /// Check the Project scope of a remote manager call before its handler.
     /// Each remote method names where its Project comes from; a method
     /// without a rule is refused. Store admissions recheck mutations in
@@ -318,15 +347,19 @@ impl Router {
         let text = |field: &str| params.get(field).and_then(Value::as_str);
         let store = self.inner.store.lock().await;
         let project = |project: Option<&str>| {
-            project
+            let project = project
                 .filter(|project| grant.allows_project(project))
-                .map(drop)
-                .ok_or_else(|| outside_remote_grant("Project"))
+                .ok_or_else(|| outside_remote_grant("Project"))?;
+            if store.get_project_registration("owner", project)?.is_none() {
+                return Err(outside_remote_grant("Project"));
+            }
+            Ok(())
         };
+        // A Task or Agent outside the Grant is refused like a missing one.
         let task = |task: Option<&str>| {
             let task = task.ok_or_else(|| outside_remote_grant("Task"))?;
             match store.task_definition(task) {
-                Ok((task, _)) => project(Some(&task.project_id)),
+                Ok((task, _)) => project(Some(&task.project_id)).map_err(refused_as("Task")),
                 Err(error) if error.code == ErrorCode::NotFound => {
                     Err(outside_remote_grant("Task"))
                 }
@@ -336,7 +369,7 @@ impl Router {
         let agent = |agent: Option<&str>| {
             let agent = agent.ok_or_else(|| outside_remote_grant("Agent"))?;
             match store.get_agent(agent) {
-                Ok(Some(agent)) => project(Some(&agent.project)),
+                Ok(Some(agent)) => project(Some(&agent.project)).map_err(refused_as("Agent")),
                 Ok(None) => Err(outside_remote_grant("Agent")),
                 Err(error) if error.code == ErrorCode::Invalid => {
                     Err(outside_remote_grant("Agent"))
@@ -344,15 +377,47 @@ impl Router {
                 Err(error) => Err(error),
             }
         };
+        let definition = |definition: &eliot_core::api::TaskDefinition| {
+            project(Some(&definition.project_id))?;
+            for dependency in &definition.depends {
+                task(Some(dependency))?;
+            }
+            Ok(())
+        };
         match method {
-            // Discovery reads only the registry. task.list filters its page
-            // and mail.send checks every recipient in its transaction.
-            "api.methods" | "api.help" | "task.list" | "mail.send" => Ok(()),
-            "task.create" => project(params["definition"]["project_id"].as_str()),
+            // Discovery reads the registry. An unfiltered task.list scopes
+            // each row in its Store query.
+            "api.methods" | "api.help" => Ok(()),
+            "task.list" => match text("project_id") {
+                Some(project_id) => project(Some(project_id)),
+                None => Ok(()),
+            },
+            "mail.send" => {
+                let request: eliot_core::api::MailSendRequest =
+                    eliot_core::api::discovery::decode_params(params.clone())?;
+                request.validate()?;
+                for recipient in &request.to {
+                    agent(Some(recipient))?;
+                }
+                Ok(())
+            }
+            // A malformed definition gets its field error, not a scope refusal.
+            "task.create" => {
+                let request: eliot_core::api::TaskCreateRequest =
+                    eliot_core::api::discovery::decode_params(params.clone())?;
+                request.validate()?;
+                definition(&request.definition)
+            }
+            "task.edit" => {
+                let request: eliot_core::api::TaskEditRequest =
+                    eliot_core::api::discovery::decode_params(params.clone())?;
+                request.validate()?;
+                task(Some(&request.task_id))?;
+                definition(&request.definition)
+            }
             "task.get"
             | "task.gate.get"
             | "task.turn_control.get"
-            | "task.edit"
             | "task.cancel"
             | "task.stop"
             | "task.resume"
@@ -360,7 +425,16 @@ impl Router {
             | "task.interrupt"
             | "task.gate.decide"
             | "task.manager.start" => task(text("task_id")),
-            "project.overview" | "agent.list" => project(text("project")),
+            "project.overview" => project(text("project")),
+            "agent.list" => {
+                project(text("project"))?;
+                for field in ["parent", "root"] {
+                    if let Some(id) = text(field) {
+                        agent(Some(id))?;
+                    }
+                }
+                Ok(())
+            }
             "agent.get" | "agent.result" => agent(text("id")),
             "mail.inbox" => agent(text("agent")),
             "usage.summary" => match (text("agent"), text("project"), text("root")) {
@@ -381,6 +455,17 @@ fn outside_remote_grant(what: &str) -> Error {
         ErrorCode::NotAllowed,
         format!("{what} is outside the remote project Grant"),
     )
+}
+
+/// Replace a Project refusal with the refusal for the referenced item.
+fn refused_as(what: &'static str) -> impl Fn(Error) -> Error {
+    move |error| {
+        if error.code == ErrorCode::NotAllowed {
+            outside_remote_grant(what)
+        } else {
+            error
+        }
+    }
 }
 
 /// Run one synchronous Store mutation as the caller. A remote manager's runs

@@ -125,18 +125,26 @@ fn count(conn: &Connection, sql: &str, values: impl rusqlite::Params) -> Result<
         .map_err(sql_error!())
 }
 
-fn read_fleet(conn: &Connection, limits: &ScopeLimits) -> Result<(FleetTotals, OverviewCoverage)> {
-    let lifecycle = lifecycle(conn, None)?;
-    let global = core::CapacityScope::global_scope();
-    let usage = capacity::capacity_scope_usage(conn, &global)?;
+fn read_fleet(
+    conn: &Connection,
+    limits: &ScopeLimits,
+    project: Option<&str>,
+) -> Result<(FleetTotals, OverviewCoverage)> {
+    let lifecycle = lifecycle(conn, project)?;
+    let scope = project.map_or_else(
+        core::CapacityScope::global_scope,
+        core::CapacityScope::project_scope,
+    );
+    let usage = capacity::capacity_scope_usage(conn, &scope)?;
     // The daemon knows its retained registrations exactly. A controlled
     // generation with outstanding custody can have native work outside the
     // registered observations; it has no complete enumeration proof.
     let outstanding_observation = conn
         .query_row(
             "SELECT EXISTS(SELECT 1 FROM agents
-         WHERE observe_only = 0 AND generation > 0 AND capacity_generation = generation)",
-            [],
+             WHERE observe_only = 0 AND generation > 0 AND capacity_generation = generation
+               AND (?1 IS NULL OR project = ?1))",
+            [project],
             |row| row.get::<_, bool>(0),
         )
         .map_err(sql_error!())?;
@@ -147,35 +155,46 @@ fn read_fleet(conn: &Connection, limits: &ScopeLimits) -> Result<(FleetTotals, O
     };
     let fleet = FleetTotals {
         live_harnesses: lifecycle.live,
-        live_by_harness: list_live_by_harness(conn)?,
+        live_by_harness: list_live_by_harness(conn, project)?,
         active_turns: lifecycle.active,
         queued_work: lifecycle.queued,
         retained_unknown: lifecycle.retained_unknown,
         manager_total: count(
             conn,
             &format!(
-                "SELECT COUNT(*) FROM project_assignments p JOIN agents a ON {ASSIGNED_MANAGER}"
+                "SELECT COUNT(*) FROM project_assignments p JOIN agents a ON {ASSIGNED_MANAGER}
+                 WHERE (?1 IS NULL OR p.project = ?1)"
             ),
-            [],
+            [project],
         )?,
         worker_total: count(
             conn,
             &format!(
-                "SELECT COUNT(*) FROM agents a WHERE {WORKER}
+                "SELECT COUNT(*) FROM agents a WHERE {WORKER} AND (?1 IS NULL OR a.project = ?1)
              AND NOT EXISTS (SELECT 1 FROM project_assignments p WHERE {ASSIGNED_MANAGER})"
             ),
-            [],
+            [project],
         )?,
         lifecycle,
         native_children: Vec::new(),
-        native_child_total: count_native_children(conn, None)?,
+        native_child_total: count_native_children(conn, project)?,
         native_children_truncated: false,
         capacity: ScopeUsage {
-            scope: global,
+            scope,
             usage,
-            limit: limits.global,
+            limit: match project {
+                Some(project) => limits
+                    .projects
+                    .get(project)
+                    .and_then(|policy| policy.project),
+                None => limits.global,
+            },
         },
-        projects: count(conn, &format!("SELECT COUNT(*) FROM ({PROJECTS})"), [])?,
+        projects: if project.is_some() {
+            1
+        } else {
+            count(conn, &format!("SELECT COUNT(*) FROM ({PROJECTS})"), [])?
+        },
     };
     Ok((fleet, coverage))
 }
@@ -613,15 +632,15 @@ fn lifecycle(conn: &Connection, project: Option<&str>) -> Result<LifecycleTotals
     })
 }
 
-fn list_live_by_harness(conn: &Connection) -> Result<Vec<HarnessCount>> {
+fn list_live_by_harness(conn: &Connection, project: Option<&str>) -> Result<Vec<HarnessCount>> {
     let mut stmt = conn
         .prepare(&format!(
             "SELECT harness, COUNT(*) FROM agents a WHERE a.observe_only = 0 AND {LIVE}
-         GROUP BY harness ORDER BY harness"
+         AND (?1 IS NULL OR a.project = ?1) GROUP BY harness ORDER BY harness"
         ))
         .map_err(sql_error!())?;
     let rows = stmt
-        .query_map([], |row| {
+        .query_map([project], |row| {
             Ok(HarnessCount {
                 harness: row.get(0)?,
                 total: row.get::<_, i64>(1)? as usize,

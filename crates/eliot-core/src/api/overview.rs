@@ -36,6 +36,18 @@ impl ProjectOverviewRequest {
 
     pub fn validate_response(&self, reply: &ProjectOverviewResponse) -> Result<()> {
         reply.validate()?;
+        let scope = &reply.fleet.capacity.scope;
+        if scope != "global:swarm"
+            && self
+                .project
+                .as_ref()
+                .is_none_or(|project| scope != &CapacityScope::project_scope(project))
+        {
+            return Err(Error::new(
+                ErrorCode::Unknown,
+                "project.overview response is outside the requested Project",
+            ));
+        }
         if let Some(project) = &self.project
             && (reply.projects.iter().any(|entry| &entry.project != project)
                 || self.after.is_none() && reply.projects.is_empty()
@@ -403,7 +415,7 @@ pub struct HarnessCount {
     pub total: usize,
 }
 
-/// Exact whole-fleet totals plus the separately listed native children.
+/// Exact totals for the response's authorized scope, plus listed native children.
 #[derive(JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FleetTotals {
@@ -427,10 +439,12 @@ pub struct FleetTotals {
     pub native_children: Vec<NativeChildView>,
     pub native_child_total: usize,
     pub native_children_truncated: bool,
-    #[schemars(description = "The global:swarm usage beside its Owner limit.")]
+    #[schemars(
+        description = "Usage for the fleet or authorized project scope beside its Owner limit."
+    )]
     pub capacity: ScopeUsage,
     #[schemars(
-        description = "Exact project count for the fleet, independent of filtering and paging."
+        description = "Exact project count for the fleet or authorized project scope, independent of paging."
     )]
     pub projects: usize,
 }
@@ -458,7 +472,7 @@ impl FleetTotals {
             child.validate()?;
         }
         self.capacity.validate()?;
-        if self.capacity.scope != "global:swarm" {
+        if self.capacity.scope != "global:swarm" && !self.capacity.scope.starts_with("project:") {
             return Err(Error::new(
                 ErrorCode::Unknown,
                 "project.overview response is invalid",
@@ -476,11 +490,11 @@ pub enum OverviewCoverage {
     Partial,
 }
 
-/// The fleet readback: per-project teams plus whole-fleet totals.
+/// Project teams and totals for the full fleet or a remote manager's granted Project.
 #[derive(JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProjectOverviewResponse {
-    /// Store event sequence at the committed snapshot used for this reply.
+    /// Store event sequence at the committed snapshot. Zero for project-only reads.
     #[serde(default)]
     pub event_watermark: i64,
     pub as_of: i64,

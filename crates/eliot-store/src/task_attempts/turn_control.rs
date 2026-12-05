@@ -281,13 +281,15 @@ fn turn_admission_on(
     task_id: &str,
     op_id: &str,
 ) -> Result<Option<TaskTurnAdmission>> {
-    let encoded: Option<String> =
-        db!(conn.query_row(
-        "SELECT receipt FROM task_admissions WHERE id=?1 AND task_id=?2 AND principal='owner'
+    let encoded: Option<String> = db!(conn
+        .query_row(
+            "SELECT receipt FROM task_admissions WHERE id=?1 AND task_id=?2
+           AND (principal='owner' OR substr(principal,1,14)='remote_access:')
            AND method IN ('task.steer','task.interrupt')",
-        params![op_id, task_id],
-        |row| row.get(0),
-    ).optional());
+            params![op_id, task_id],
+            |row| row.get(0),
+        )
+        .optional());
     encoded.as_deref().map(decode).transpose()
 }
 
@@ -332,13 +334,18 @@ pub(super) fn retained_correction_on(
     conn: &Connection,
     scope: &CommandScope,
     binding: &core::TaskCorrectionBinding,
-) -> Result<(String, i64)> {
-    let (receipt, digest, control_seq): (String, Vec<u8>, i64) = db!(conn.query_row(
-        "SELECT receipt,digest,control_seq FROM task_admissions WHERE id=?1 AND task_id=?2
-           AND principal='owner' AND method='task.steer'",
-        params![binding.envelope_id, scope.task],
-        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-    ));
+) -> Result<CorrectionOrder> {
+    // An Owner steer has its control-journal position; a remote manager's
+    // steer stays outside the journal and has only its admission time.
+    let (receipt, digest, control_seq, at): (String, Vec<u8>, Option<i64>, i64) = db!(conn
+        .query_row(
+            "SELECT receipt,digest,control_seq,created_at FROM task_admissions
+             WHERE id=?1 AND task_id=?2
+               AND (principal='owner' OR substr(principal,1,14)='remote_access:')
+               AND method='task.steer'",
+            params![binding.envelope_id, scope.task],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        ));
     let admission: TaskTurnAdmission = decode(&receipt)?;
     if digest != binding.envelope_digest
         || admission.receipt.scope.execution_scope() != scope.execution_scope()
@@ -347,10 +354,18 @@ pub(super) fn retained_correction_on(
     {
         return Err(invalid_receipt());
     }
-    Ok((
-        admission.correction_text.ok_or_else(invalid_receipt)?,
+    Ok(CorrectionOrder {
+        text: admission.correction_text.ok_or_else(invalid_receipt)?,
         control_seq,
-    ))
+        admitted_at: at,
+    })
+}
+
+/// A retained correction with the position that orders its delivery.
+pub(super) struct CorrectionOrder {
+    pub text: String,
+    pub control_seq: Option<i64>,
+    pub admitted_at: i64,
 }
 
 fn invalid_receipt() -> Error {

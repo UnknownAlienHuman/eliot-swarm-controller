@@ -459,6 +459,10 @@ impl<'a> TaskAdmission<'a> {
         &self,
         db: &Connection,
     ) -> Result<Option<T>> {
+        // A remote reply needs the same transaction-level Grant check as a write.
+        if self.remote.is_some() {
+            return Ok(None);
+        }
         replay(db, self.id, self.principal, self.method, &self.digest)
     }
 
@@ -478,11 +482,26 @@ impl<'a> TaskAdmission<'a> {
             trigger,
             remote,
         } = self;
-        if let Some(value) = replay(tx, id, principal, method, &digest)? {
+        let receipt_principal = remote
+            .as_ref()
+            .map_or_else(|| principal.to_owned(), RemoteFence::receipt_principal);
+        let verified_remote = remote
+            .as_ref()
+            .map(|fence| fence.verify_tx(tx, method, RemoteScope::Task(&payload)))
+            .transpose()?;
+        let replayed = if let Some(fence) = &remote {
+            fence.replay::<T>(tx, id, method, &digest)?
+        } else {
+            replay(tx, id, principal, method, &digest)?
+        };
+        if let Some(value) = replayed {
             return Ok(Change {
                 value,
                 events: Vec::new(),
             });
+        }
+        if let Some(verified) = &verified_remote {
+            verified.require_fresh_tx(tx)?;
         }
         if command_binding(tx, id)?.is_some() || write_exists(tx, id)? {
             return Err(Error::new(
@@ -503,12 +522,7 @@ impl<'a> TaskAdmission<'a> {
             ));
         }
         RemoteFence::refuse_unfenced(principal)?;
-        let remote = remote
-            .map(|fence| {
-                let project = fence.admit_tx(tx, method, RemoteScope::Task(&payload))?;
-                Ok::<_, Error>((fence, project))
-            })
-            .transpose()?;
+        let remote = remote.zip(verified_remote.map(|verified| verified.primary_project));
         let mut control = match remote {
             Some(_) => None,
             None => task_control_context(tx, principal, method, &payload)?,
@@ -527,9 +541,24 @@ impl<'a> TaskAdmission<'a> {
             *context = core::task_revision_digest(encode_json(&(&*context, &receipt))?.as_bytes());
         }
         db!(insert_write_tx(
-            tx, id, principal, method, &digest, "null", now
+            tx,
+            id,
+            &receipt_principal,
+            method,
+            &digest,
+            "null",
+            now
         ));
-        insert_task_admission_tx(tx, id, principal, method, &digest, &task_id, &receipt, now)?;
+        insert_task_admission_tx(
+            tx,
+            id,
+            &receipt_principal,
+            method,
+            &digest,
+            &task_id,
+            &receipt,
+            now,
+        )?;
         let mut event_data = json!(value);
         if matches!(method, "task.steer" | "task.interrupt") {
             event_data = event_data["receipt"].clone();
@@ -656,7 +685,102 @@ pub(super) enum RemoteScope<'a> {
     Agents(&'a [String]),
 }
 
+pub(super) struct VerifiedRemoteScope {
+    pub(super) primary_project: String,
+    projects: Vec<String>,
+    task_disables_review: bool,
+}
+
+impl VerifiedRemoteScope {
+    pub(super) fn require_fresh_tx(&self, tx: &Transaction<'_>) -> Result<()> {
+        if self.task_disables_review && accepted_task_workflow(tx)?.1.review.enabled {
+            return Err(Error::new(
+                ErrorCode::NotAllowed,
+                "A remote manager must preserve the workflow review requirement",
+            ));
+        }
+        for project in &self.projects {
+            project_transfer::require_no_intent(tx, project)?;
+        }
+        Ok(())
+    }
+}
+
 impl RemoteFence {
+    pub(super) fn receipt_principal(&self) -> String {
+        // The verified Access identity owns the retry binding. The delegated
+        // Owner principal is only the business authority used by the handler.
+        // Keep this value derivable without retaining issuer or subject.
+        self.identity.principal()
+    }
+
+    pub(super) fn replay<T: serde::de::DeserializeOwned>(
+        &self,
+        conn: &Connection,
+        id: &str,
+        method: &str,
+        digest: &[u8],
+    ) -> Result<Option<T>> {
+        let binding: Option<(String, String, Vec<u8>)> = conn
+            .query_row(
+                "SELECT principal,method,digest FROM task_admissions WHERE id=?1",
+                [id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()
+            .map_err(sql_error!())?;
+        let Some((principal, bound_method, bound_digest)) = binding else {
+            return Ok(None);
+        };
+        if bound_method == method
+            && bound_digest == digest
+            && (principal == self.identity.principal()
+                || principal == "owner" && self.has_audit_provenance(conn, id, method)?)
+        {
+            return replay(conn, id, &principal, method, digest);
+        }
+        Err(Error::new(
+            ErrorCode::IdConflict,
+            "Task operation id is already bound to another principal, method or request",
+        ))
+    }
+
+    fn has_audit_provenance(&self, conn: &Connection, id: &str, method: &str) -> Result<bool> {
+        conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM events WHERE kind='remote.mutation'
+             AND json_extract(data,'$.request_id')=?1
+             AND json_extract(data,'$.method')=?2
+             AND json_extract(data,'$.identity_sha256')=?3)",
+            params![id, method, self.identity.digest()],
+            |row| row.get(0),
+        )
+        .map_err(sql_error!())
+    }
+
+    pub(super) fn replay_write(
+        &self,
+        conn: &Connection,
+        id: &str,
+        method: &str,
+        digest: &[u8],
+    ) -> Result<Option<String>> {
+        let Some((principal, bound_method, bound_digest, result)) = super::write_binding(conn, id)?
+        else {
+            return Ok(None);
+        };
+        if bound_method == method
+            && bound_digest == digest
+            && (principal == self.identity.principal()
+                || principal == "owner" && self.has_audit_provenance(conn, id, method)?)
+        {
+            return Ok(Some(result));
+        }
+        Err(Error::new(
+            ErrorCode::IdConflict,
+            "write id is already bound to another principal, method, or payload",
+        ))
+    }
+
     /// A remote principal acts only through [`Store::as_remote_manager`].
     pub(super) fn refuse_unfenced(principal: &str) -> Result<()> {
         if principal.starts_with(core::REMOTE_ACCESS_PRINCIPAL_PREFIX) {
@@ -674,19 +798,43 @@ impl RemoteFence {
         tx: &Transaction<'_>,
         method: &str,
         agents: &[String],
-    ) -> Result<String> {
-        self.admit_tx(tx, method, RemoteScope::Agents(agents))
+        reply_to_delivery: Option<&str>,
+    ) -> Result<VerifiedRemoteScope> {
+        let mut participants = agents.to_vec();
+        if let Some(reply) = reply_to_delivery {
+            let source: Option<(String, i64)> = tx
+                .query_row(
+                    "SELECT sender,recipient FROM messages WHERE delivery_id=?1",
+                    [reply],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()
+                .map_err(sql_error!())?;
+            let Some((sender, recipient)) = source else {
+                return Err(remote_scope_refusal());
+            };
+            participants.push(super::format_agent_id(recipient));
+            if sender != "owner" && sender != core::api::SWARM_MAIL_SENDER {
+                participants.push(sender);
+            }
+        }
+        self.verify_tx(tx, method, RemoteScope::Agents(&participants))
     }
 
-    /// Recheck the current Grant inside the admitting transaction and return
-    /// the primary Project for the audit Event.
-    pub(super) fn admit_tx(
+    /// Verify current Grant and scope inside the mutation transaction.
+    pub(super) fn verify_tx(
         &self,
         tx: &Transaction<'_>,
         method: &str,
         scope: RemoteScope<'_>,
-    ) -> Result<String> {
+    ) -> Result<VerifiedRemoteScope> {
         let grant = (self.load)(&self.identity)?;
+        let method_decl = core::api::discovery::method(method).ok_or_else(|| {
+            Error::new(
+                ErrorCode::NotAllowed,
+                "method is not registered for remote access",
+            )
+        })?;
         let admitted_at: i64 = db!(tx.query_row(
             "SELECT CAST(unixepoch('subsec') * 1000 AS INTEGER)",
             [],
@@ -696,6 +844,11 @@ impl RemoteFence {
             || grant.revision != self.grant_revision
             || self.expires_at.saturating_mul(1_000) <= admitted_at.max(0) as u64
             || !grant.allows(method, admitted_at)
+            || !method_decl.remote
+            || !method_decl
+                .principals
+                .contains(&core::api::discovery::MethodPrincipal::RemoteManager)
+            || !method_decl.mutates
         {
             return Err(Error::new(
                 ErrorCode::NotAllowed,
@@ -703,6 +856,7 @@ impl RemoteFence {
             ));
         }
         let mut projects = Vec::new();
+        let mut task_disables_review = false;
         match scope {
             RemoteScope::Task(payload) => {
                 if let Some(task) = payload.get("task_id").and_then(Value::as_str) {
@@ -710,7 +864,6 @@ impl RemoteFence {
                 }
                 let definition = &payload["definition"];
                 if let Some(project) = definition.get("project_id").and_then(Value::as_str) {
-                    require_registered_task_project(tx, project)?;
                     projects.push(project.to_owned());
                 }
                 for task in definition["depends"].as_array().into_iter().flatten() {
@@ -719,20 +872,13 @@ impl RemoteFence {
                         task.as_str().unwrap_or_default(),
                     )?);
                 }
-                if definition["review"] == Value::Bool(false)
-                    && accepted_task_workflow(tx)?.1.review.enabled
-                {
-                    return Err(Error::new(
-                        ErrorCode::NotAllowed,
-                        "A remote manager must preserve the workflow review requirement",
-                    ));
-                }
+                task_disables_review = definition["review"] == Value::Bool(false);
             }
             RemoteScope::Agents(agents) => {
                 for agent in agents {
                     let project: Option<String> = db!(tx
                         .query_row(
-                            "SELECT project FROM agents WHERE num=?1",
+                            "SELECT project FROM agents WHERE id=?1",
                             [core::parse_agent_id(agent)?],
                             |row| row.get(0),
                         )
@@ -741,19 +887,29 @@ impl RemoteFence {
                 }
             }
         }
-        if projects.is_empty()
-            || projects
-                .iter()
-                .any(|project| !grant.allows_project(project))
+        let primary_project = projects.first().cloned().ok_or_else(remote_scope_refusal)?;
+        if projects
+            .iter()
+            .any(|project| !grant.allows_project(project))
         {
             return Err(remote_scope_refusal());
         }
         projects.sort();
         projects.dedup();
         for project in &projects {
-            project_transfer::require_no_intent(tx, project)?;
+            require_registered_task_project(tx, project).map_err(|error| {
+                if error.code == ErrorCode::NotFound {
+                    remote_scope_refusal()
+                } else {
+                    error
+                }
+            })?;
         }
-        Ok(projects.swap_remove(0))
+        Ok(VerifiedRemoteScope {
+            primary_project,
+            projects,
+            task_disables_review,
+        })
     }
 
     pub(super) fn identity_sha256(&self) -> String {
@@ -1126,7 +1282,7 @@ impl Store {
     ) -> Result<Change<TaskMutationResponse>> {
         let admission = self.task_admission(principal, id, method, request, secrets, now)?;
         self.ensure_committed_reads()?;
-        if let Some(value) = replay(&self.connection, id, principal, method, &admission.digest)? {
+        if let Some(value) = admission.replay_on(&self.connection)? {
             return Ok(Change {
                 value,
                 events: Vec::new(),
@@ -3189,7 +3345,8 @@ pub(super) fn pending_dependency_edit_on(
     let raw: Option<String> = db!(conn
         .query_row(
             "SELECT json_extract(receipt,'$.request') FROM task_admissions
-         WHERE task_id=?1 AND principal='owner' AND method='task.edit' AND id=?2
+         WHERE task_id=?1 AND (principal='owner' OR substr(principal,1,14)='remote_access:')
+           AND method='task.edit' AND id=?2
            AND json_extract(receipt,'$.gate.subject.kind')='dependency'
            AND json_extract(receipt,'$.response.edit_disposition')='accepted_pending'",
             params![task, edit_id],
@@ -3262,7 +3419,8 @@ pub(crate) fn dependency_task_gate_on(
         .query_row(
             "SELECT json_extract(a.receipt,'$.gate')
          FROM tasks t JOIN task_admissions a ON a.id=t.pending_edit_id AND a.task_id=t.id
-         WHERE t.id=?1 AND a.principal='owner' AND a.method='task.edit'
+         WHERE t.id=?1 AND (a.principal='owner' OR substr(a.principal,1,14)='remote_access:')
+           AND a.method='task.edit'
            AND json_extract(a.receipt,'$.gate.subject.kind')='dependency'",
             [task],
             |row| row.get(0),

@@ -1813,7 +1813,9 @@ pub(super) fn split_plan_drained_on(
         Some(AnalysisSplitApproval::Auto) => true,
         Some(AnalysisSplitApproval::Owner(id)) => db!(conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM task_admissions
-               WHERE id=?1 AND task_id=?2 AND principal='owner' AND method='task.gate.decide')",
+               WHERE id=?1 AND task_id=?2
+                 AND (principal='owner' OR substr(principal,1,14)='remote_access:')
+                 AND method='task.gate.decide')",
             params![id, request.task_id],
             |row| row.get(0),
         )),
