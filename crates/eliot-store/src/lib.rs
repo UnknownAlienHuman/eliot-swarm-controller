@@ -385,7 +385,7 @@ pub const MAX_COMMAND_SUBMIT_GROUP: usize = 8;
 pub const MAX_COMMAND_SUBMIT_QUEUE: usize = 128;
 mod digests;
 mod dispatch;
-pub use dispatch::HARNESS_UPGRADE_PRINCIPAL;
+pub use dispatch::{GroupedUserEventOutcome, HARNESS_UPGRADE_PRINCIPAL, MAX_DISPATCH_GROUP};
 mod event_coverage;
 mod fleet;
 mod git;

@@ -336,6 +336,7 @@ struct RouterInner {
     catalog_updates: tokio::sync::watch::Sender<catalog::AggregateUpdate>,
     owner_submissions: OwnerSubmissionQueue,
     command_submits: CommandSubmissionQueue,
+    dispatch_queue: command::DispatchQueue,
     var_writes: Mutex<coordination::VarWriteQueue>,
     var_worker: AsyncMutex<Option<tokio::task::JoinHandle<()>>>,
     plugin_host: PluginHost,
@@ -895,6 +896,7 @@ impl Router {
                 catalog_updates: tokio::sync::watch::channel(None).0,
                 owner_submissions: OwnerSubmissionQueue::default(),
                 command_submits: CommandSubmissionQueue::default(),
+                dispatch_queue: command::DispatchQueue::default(),
                 var_writes: Mutex::new(coordination::VarWriteQueue::default()),
                 var_worker: AsyncMutex::new(None),
                 plugin_host,
@@ -2656,7 +2658,9 @@ impl Router {
     async fn flush_command_submissions(&self) {
         use eliot_store::MAX_COMMAND_SUBMIT_GROUP;
 
-        let mut store = self.inner.store.lock().await;
+        // Group acquisition on behalf of the batch: outside the leader's
+        // own timing scope, since every item reports its own wait.
+        let mut store = self.inner.store.lock_for_group().await;
         let acquired_at = std::time::Instant::now();
         let mut batch: Vec<PendingCommandSubmission> = {
             let mut pending = self.inner.command_submits.pending.lock_recover();

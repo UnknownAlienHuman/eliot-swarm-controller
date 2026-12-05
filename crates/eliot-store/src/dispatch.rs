@@ -1719,4 +1719,180 @@ impl Store {
             events,
         })
     }
+
+    /// Dispatch already-known user-event effects in one FULL-WAL commit.
+    /// Each id keeps its own outcome: dispatch refusals and effect refusals
+    /// settle through the worker's existing paths, while a persistence
+    /// failure aborts the whole group like any dispatch failure. Same-id
+    /// readback resolves every original id after an unknown COMMIT.
+    pub fn dispatch_user_event_group(
+        &mut self,
+        ids: &[String],
+        redact: impl Fn(&mut Value) + Copy,
+        now: i64,
+    ) -> Vec<GroupedUserEventOutcome> {
+        if ids.is_empty() || ids.len() > MAX_DISPATCH_GROUP {
+            return ids
+                .iter()
+                .map(|_| GroupedUserEventOutcome {
+                    dispatch: Err(Error::new(
+                        ErrorCode::Invalid,
+                        "user-event dispatch group exceeds bound",
+                    )),
+                    effect: None,
+                })
+                .collect();
+        }
+        let result = (|| {
+            self.ensure_writer_healthy()?;
+            let tx = self
+                .connection
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(sql_error!())?;
+            let mut outcomes = Vec::with_capacity(ids.len());
+            for id in ids {
+                outcomes.push(Self::dispatch_one_user_event_tx(
+                    &tx,
+                    self.remote_manager_policy.as_deref(),
+                    id,
+                    redact,
+                    now,
+                )?);
+            }
+            commit_transaction(tx, &self.write_faulted)?;
+            Ok(outcomes)
+        })();
+        self.fault_on_persistence_error(&result);
+        match result {
+            Ok(outcomes) => outcomes,
+            Err(error) => ids
+                .iter()
+                .map(|_| GroupedUserEventOutcome {
+                    dispatch: Err(error.clone()),
+                    effect: None,
+                })
+                .collect(),
+        }
+    }
+
+    /// Dispatch one user-event command with its already-known effect inside
+    /// the caller's transaction. Returns the per-item outcome; only a
+    /// persistence failure aborts the group. A refused effect keeps its
+    /// dispatch, exactly like the single-shot path.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Grouped dispatch shares one explicit per-item transaction body."
+    )]
+    fn dispatch_one_user_event_tx(
+        tx: &Transaction<'_>,
+        remote_manager_policy: Option<&remote_managers::PolicyLoader>,
+        id: &str,
+        redact: impl Fn(&mut Value),
+        now: i64,
+    ) -> Result<GroupedUserEventOutcome> {
+        tx.execute_batch("SAVEPOINT dispatch_item")
+            .map_err(sql_error!())?;
+        // Same head as dispatch_inner's targetless path: gate, remote and
+        // assignment checks, then the dispatch transition. Keep in sync
+        // with dispatch_inner if that head changes.
+        let head = (|| {
+            let record = load_dispatchable_tx(tx, id)?;
+            if remote_managers::is_remote(&record.command.principal) {
+                let remote = command_cause_tx(tx, id)?.and_then(|cause| cause.remote_call);
+                remote_managers::check_command(
+                    tx,
+                    remote_manager_policy,
+                    &record.command.principal,
+                    &record.command.verb,
+                    record.command.target.as_deref(),
+                    record.command.generation,
+                    remote.as_ref(),
+                )?;
+            }
+            project_assignment::check_dispatch(tx, &record)?;
+            if !matches!(
+                record.command.verb.as_str(),
+                "notify" | "emit" | "attention.emit"
+            ) {
+                return Err(Error::new(
+                    ErrorCode::SourceIntegrity,
+                    "user-event dispatch folded a different verb",
+                ));
+            }
+            let mut events = Vec::new();
+            let dispatched = targetless::dispatch_tx(tx, id, &record, now, &mut events)?
+                .ok_or_else(|| {
+                    Error::new(
+                        ErrorCode::SourceIntegrity,
+                        "user-event dispatch refused its own verb",
+                    )
+                })?;
+            Ok((dispatched, events))
+        })();
+        let (dispatched, events) = match head {
+            Ok(ok) => ok,
+            Err(error) if error.is_persistence_failure() || error.code == ErrorCode::Busy => {
+                return Err(error);
+            }
+            Err(error) => {
+                tx.execute_batch("ROLLBACK TO dispatch_item")
+                    .map_err(sql_error!())?;
+                tx.execute_batch("RELEASE dispatch_item")
+                    .map_err(sql_error!())?;
+                return Ok(GroupedUserEventOutcome {
+                    dispatch: Err(error),
+                    effect: None,
+                });
+            }
+        };
+        tx.execute_batch("SAVEPOINT user_event_effect")
+            .map_err(sql_error!())?;
+        let effect = match super::lifecycle::prepare_user_event_tx(tx, id)? {
+            super::lifecycle::PreparedUserEvent::Rejected(error) => {
+                Ok(UserEventDispatch::Rejected(error))
+            }
+            super::lifecycle::PreparedUserEvent::Failed(error) => Err(error),
+            super::lifecycle::PreparedUserEvent::Replay => {
+                Ok(UserEventDispatch::Applied(Vec::new()))
+            }
+            super::lifecycle::PreparedUserEvent::Ready(ready) => {
+                super::lifecycle::apply_user_event_tx(tx, id, *ready, redact, now)
+            }
+        };
+        match &effect {
+            Ok(_) => {}
+            Err(error) if error.is_persistence_failure() || error.code == ErrorCode::Busy => {
+                return Err(error.clone());
+            }
+            Err(_) => {
+                tx.execute_batch("ROLLBACK TO user_event_effect")
+                    .map_err(sql_error!())?;
+            }
+        }
+        tx.execute_batch("RELEASE user_event_effect")
+            .map_err(sql_error!())?;
+        tx.execute_batch("RELEASE dispatch_item")
+            .map_err(sql_error!())?;
+        Ok(GroupedUserEventOutcome {
+            dispatch: Ok(Change {
+                value: dispatched,
+                events,
+            }),
+            effect: Some(effect),
+        })
+    }
+}
+
+/// Bound grouped user-event dispatch holds near a single dispatch hold:
+///
+/// each item costs roughly a millisecond of transition and effect body,
+/// and unrelated operations must not wait behind a long atomic group.
+/// The shared FULL-WAL COMMIT keeps most of its amortization.
+pub const MAX_DISPATCH_GROUP: usize = 8;
+
+/// One grouped user-event outcome: the dispatch transition plus the
+/// already-known effect outcome, committed together.
+pub struct GroupedUserEventOutcome {
+    pub dispatch: Result<Change<Command>>,
+    pub effect: Option<Result<UserEventDispatch>>,
 }

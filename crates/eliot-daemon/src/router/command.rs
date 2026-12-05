@@ -23,8 +23,9 @@ use eliot_plugin::{MAX_EVENT_BYTES, sync::LockExt};
 use futures_util::future::BoxFuture;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::sync::atomic::Ordering;
-use tokio::sync::broadcast;
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex, atomic::Ordering};
+use tokio::sync::{Mutex as AsyncMutex, broadcast, oneshot};
 
 mod task_execution;
 
@@ -75,6 +76,28 @@ struct PreparedCommand {
 struct DispatchedCommand {
     command: Command,
     plugin: Option<Result<(Agent, PendingCommand)>>,
+    /// Already-known user-event effect, committed with the dispatch.
+    user_effect: Option<Result<eliot_store::UserEventDispatch>>,
+}
+
+/// User-event commands waiting for one grouped dispatch. One live worker
+/// leads each group; no spawned task, so shutdown needs no join. The
+/// queue is unbounded because admissions bound dispatch arrivals through
+/// the same writer.
+#[derive(Default)]
+pub(super) struct DispatchQueue {
+    pending: Mutex<VecDeque<PendingDispatch>>,
+    flush: AsyncMutex<()>,
+}
+
+pub(super) struct PendingDispatch {
+    id: String,
+    reply: oneshot::Sender<DispatchReceipt>,
+}
+
+pub(super) struct DispatchReceipt {
+    outcome: eliot_store::GroupedUserEventOutcome,
+    write_faulted: bool,
 }
 
 /// Launch/resume start inputs captured before dispatch: the native Store
@@ -99,14 +122,7 @@ impl Router {
     }
 
     pub(super) async fn process_command_inner(self, id: String, linked_id: Option<String>) {
-        let command = self
-            .inner
-            .store
-            .lock()
-            .await
-            .get_command(&id)
-            .ok()
-            .flatten();
+        let command = self.read_command_snapshot(&id).await.ok().flatten();
         if let Some(command) = command.as_ref()
             && command.verb == "switch"
         {
@@ -183,7 +199,7 @@ impl Router {
             }
         }
         let git_fetch_registration = self.load_git_fetch_registration(id, &command).await.ok()?;
-        let assignment = self.inner.store.lock().await.check_assignment_dispatch(id);
+        let assignment = self.check_assignment_snapshot(id).await;
         if let Err(error) = assignment {
             self.reject_undispatched_error(id, &error).await;
             return None;
@@ -212,13 +228,35 @@ impl Router {
     /// dispatches on this path, so no external effect is uncertain.
     async fn load_command_for_dispatch(&self, id: &str) -> Result<Option<Command>> {
         for _ in 1..LOAD_COMMAND_READ_ATTEMPTS {
-            let store = self.inner.store.lock().await;
-            if let Ok(command) = store.get_command(id) {
+            if let Ok(command) = self.read_command_snapshot(id).await {
                 return Ok(command);
             }
         }
-        let store = self.inner.store.lock().await;
-        store.get_command(id)
+        self.read_command_snapshot(id).await
+    }
+
+    /// Read one command from a committed snapshot instead of the writer.
+    /// Dispatch re-validates state in its own transaction, so a snapshot
+    /// taken a moment earlier can only cause wasted work, never a wrong
+    /// effect; errors keep their existing recovery paths.
+    async fn read_command_snapshot(&self, id: &str) -> Result<Option<Command>> {
+        let readers = Arc::clone(&self.inner.projection_readers);
+        let id = id.to_owned();
+        tokio::task::spawn_blocking(move || readers.read(|store| store.get_command(&id)))
+            .await
+            .map_err(|_| Error::new(ErrorCode::Internal, "command snapshot reader failed"))?
+    }
+
+    /// Check assignment dispatch against a committed snapshot. The dispatch
+    /// transaction repeats the same check authoritatively.
+    async fn check_assignment_snapshot(&self, id: &str) -> Result<()> {
+        let readers = Arc::clone(&self.inner.projection_readers);
+        let id = id.to_owned();
+        tokio::task::spawn_blocking(move || {
+            readers.read(|store| store.check_assignment_dispatch(&id))
+        })
+        .await
+        .map_err(|_| Error::new(ErrorCode::Internal, "assignment snapshot reader failed"))?
     }
 
     /// A Store read failure before any dispatch keeps its typed error and
@@ -1032,6 +1070,15 @@ impl Router {
         command: &Command,
         start_binding: &Option<StartBinding>,
     ) -> Option<DispatchedCommand> {
+        // User-event effects are deterministic, so ready ones share one
+        // dispatch commit; an idle writer keeps today's split flow below.
+        // The skipped gates exclude user-event verbs, so bypassing them
+        // changes nothing for these commands.
+        let user_event =
+            is_user_event_verb(command.verb.as_str()) || command.verb == "attention.emit";
+        if user_event && !self.user_event_dispatch_idle() {
+            return self.queued_user_event_dispatch(id).await;
+        }
         loop {
             self.refresh_model_hold_for_dispatch(command).await;
             if !self.wait_for_disk_reserve(id, command).await {
@@ -1147,7 +1194,14 @@ impl Router {
                         } else {
                             None
                         };
-                        Ok((DispatchedCommand { command, plugin }, fresh))
+                        Ok((
+                            DispatchedCommand {
+                                command,
+                                plugin,
+                                user_effect: None,
+                            },
+                            fresh,
+                        ))
                     }
                     Err(error) => Err(error),
                 };
@@ -1174,6 +1228,116 @@ impl Router {
                     return None;
                 }
             }
+        }
+    }
+
+    /// True when no user-event dispatch group is forming: nothing queued and
+    /// no leader running. Either race just picks the other valid path.
+    fn user_event_dispatch_idle(&self) -> bool {
+        let pending = self.inner.dispatch_queue.pending.lock_recover();
+        pending.is_empty() && self.inner.dispatch_queue.flush.try_lock().is_ok()
+    }
+
+    /// Dispatch one user-event command through the ready group. Each item
+    /// keeps its own dispatch and effect outcomes; dispatch failures settle
+    /// through the existing path and successful transitions execute
+    /// uniformly with the fast path.
+    async fn queued_user_event_dispatch(&self, id: &str) -> Option<DispatchedCommand> {
+        let queue = &self.inner.dispatch_queue;
+        let (reply, mut received) = oneshot::channel();
+        {
+            let mut pending = queue.pending.lock_recover();
+            pending.retain(|write| !write.reply.is_closed());
+            pending.push_back(PendingDispatch {
+                id: id.to_owned(),
+                reply,
+            });
+        }
+        loop {
+            // One live worker leads. If it is cancelled while acquiring
+            // the writer, another waiter takes over with the same FIFO.
+            let _flush = tokio::select! {
+                biased;
+                receipt = &mut received => {
+                    let receipt = receipt.ok()?;
+                    let outcome = receipt.outcome;
+                    match outcome.dispatch {
+                        Ok(change) => {
+                            return Some(DispatchedCommand {
+                                command: change.value,
+                                // User-event verbs are never native-control,
+                                // so the enqueue check always yields None.
+                                plugin: None,
+                                user_effect: outcome.effect,
+                            });
+                        }
+                        Err(error) => {
+                            self.settle_dispatch_error(id, &error, receipt.write_faulted)
+                                .await;
+                            return None;
+                        }
+                    }
+                }
+                guard = queue.flush.lock() => guard,
+            };
+            self.flush_user_event_dispatch().await;
+        }
+    }
+
+    /// Drain one ready FIFO of user-event commands into a single COMMIT.
+    /// Call with the queue flush held; every outcome is delivered to its
+    /// own waiter only. A persistence failure aborts the group and every
+    /// item settles as its own dispatch failure, exactly like the
+    /// single-shot path; same-id readback resolves unknown outcomes.
+    async fn flush_user_event_dispatch(&self) {
+        use eliot_store::MAX_DISPATCH_GROUP;
+
+        let mut store = self.inner.store.lock_for_group().await;
+        let batch: Vec<PendingDispatch> = {
+            let mut pending = self.inner.dispatch_queue.pending.lock_recover();
+            let count = pending.len().min(MAX_DISPATCH_GROUP);
+            pending.drain(..count).collect()
+        };
+        if batch.is_empty() {
+            return;
+        }
+        // MODE_FORCE refuses user-event dispatch authoritatively here (the
+        // fast path keeps the match's own force arm).
+        let outcomes = if self.inner.mode.load(Ordering::SeqCst) == MODE_FORCE {
+            batch
+                .iter()
+                .map(|_| eliot_store::GroupedUserEventOutcome {
+                    dispatch: Err(Error::new(
+                        ErrorCode::BadState,
+                        "force shutdown prevents local event dispatch",
+                    )),
+                    effect: None,
+                })
+                .collect()
+        } else {
+            let ids: Vec<String> = batch.iter().map(|item| item.id.clone()).collect();
+            store.dispatch_user_event_group(&ids, |data| self.redact_native_value(data), now_ms())
+        };
+        // Publish all committed rows in Store order before another writer
+        // can publish a later sequence. Each effect follows its own
+        // dispatch, matching the commit order.
+        for outcome in outcomes.iter() {
+            if let Ok(change) = &outcome.dispatch {
+                self.publish_locked(&change.events);
+                if let Some(Ok(eliot_store::UserEventDispatch::Applied(effect))) = &outcome.effect
+                    && !effect.is_empty()
+                {
+                    self.publish_locked(effect);
+                }
+            }
+        }
+        let write_faulted = store.is_write_faulted();
+        drop(store);
+        for (item, outcome) in batch.into_iter().zip(outcomes) {
+            let _ = item.reply.send(DispatchReceipt {
+                outcome,
+                write_faulted,
+            });
         }
     }
 
@@ -1421,6 +1585,7 @@ impl Router {
         let DispatchedCommand {
             command: dispatched,
             plugin,
+            user_effect,
         } = dispatched;
         let id = dispatched.id.clone();
         if dispatched.is_owner_interrupt()
@@ -1511,7 +1676,8 @@ impl Router {
             return;
         }
         if is_user_event_verb(&dispatched.verb) || dispatched.verb == "attention.emit" {
-            self.execute_user_event_command(&id, &dispatched.verb).await;
+            self.execute_user_event_command(&id, &dispatched.verb, user_effect)
+                .await;
             return;
         }
         if is_coordination_verb(&dispatched.verb) {

@@ -13,6 +13,127 @@ pub enum UserEventDispatch {
     Applied(Vec<Event>),
     Rejected(Error),
 }
+
+/// A validated user-event effect waiting for its writes.
+pub(crate) struct ReadyUserEvent {
+    record: CommandRecord,
+    kind: String,
+    data: Value,
+    attention: bool,
+}
+
+/// Validation outcome for a user-event effect. Rejected and Failed settle
+/// without effect writes; Replay is already applied; Ready carries the
+/// validated effect. Nothing here writes; persistence errors propagate.
+pub(crate) enum PreparedUserEvent {
+    Rejected(Error),
+    Failed(Error),
+    Replay,
+    Ready(Box<ReadyUserEvent>),
+}
+
+/// Validate a user-event effect without writing: decode, gates, replay and
+/// state checks. Reads only; the caller commits as documented per variant.
+pub(crate) fn prepare_user_event_tx(
+    tx: &Transaction<'_>,
+    command_id: &str,
+) -> Result<PreparedUserEvent> {
+    let Some(record) = load_command_record(tx, command_id)? else {
+        return Ok(PreparedUserEvent::Failed(Error::new(
+            ErrorCode::NotFound,
+            "user-event command was not found",
+        )));
+    };
+    let (kind, data, attention) =
+        match UserEventCommand::decode(&record.command.verb, record.command.args.clone()).and_then(
+            |event| {
+                let (kind, data) = event.event()?;
+                Ok((
+                    kind,
+                    data,
+                    matches!(event, UserEventCommand::AttentionEmit(_)),
+                ))
+            },
+        ) {
+            Ok(event) => event,
+            Err(error) => return Ok(PreparedUserEvent::Rejected(error)),
+        };
+    match (attention, kind.as_str()) {
+        // Retained public emits may predate the admission gate.
+        (false, ATTENTION_EVENT_KIND) => {
+            return Ok(PreparedUserEvent::Rejected(
+                Error::new(
+                    ErrorCode::Invalid,
+                    "the reserved attention topic is never bound through emit",
+                )
+                .with_origin(
+                    FailureOrigin::Swarm,
+                    "user event gate: reserved attention topic through emit",
+                ),
+            ));
+        }
+        (true, kind) if kind != ATTENTION_EVENT_KIND => {
+            return Ok(PreparedUserEvent::Failed(Error::new(
+                ErrorCode::Invalid,
+                "not an attention user-event command",
+            )));
+        }
+        _ => {}
+    }
+    if record.target.is_some() || record.command.generation.is_some() {
+        return Ok(PreparedUserEvent::Failed(Error::new(
+            ErrorCode::Invalid,
+            "user-event command must be targetless",
+        )));
+    }
+    if applied_user_event_replay(&record, &kind) {
+        return Ok(PreparedUserEvent::Replay);
+    }
+    if record.state != CommandState::Dispatched {
+        return Ok(PreparedUserEvent::Failed(Error::new(
+            ErrorCode::BadState,
+            "user-event command is not dispatched",
+        )));
+    }
+    Ok(PreparedUserEvent::Ready(Box::new(ReadyUserEvent {
+        record,
+        kind,
+        data,
+        attention,
+    })))
+}
+
+/// Apply a validated user-event effect: bind, insert and settle Applied.
+/// Runs inside the caller's transaction under its savepoint discipline.
+pub(crate) fn apply_user_event_tx(
+    tx: &Transaction<'_>,
+    command_id: &str,
+    ready: ReadyUserEvent,
+    redact: impl FnOnce(&mut Value),
+    now: i64,
+) -> Result<UserEventDispatch> {
+    let ReadyUserEvent {
+        record,
+        kind,
+        mut data,
+        attention,
+    } = ready;
+    redact(&mut data);
+    let (agent, generation) = if attention {
+        let (agent, generation) = bind_attention_event_tx(tx, &mut data)?;
+        (Some(agent), Some(generation))
+    } else {
+        (None, None)
+    };
+    let mut events = vec![insert_daemon_event_for_command(
+        tx,
+        command_id,
+        DaemonEventInput::new(now, &kind, "user", agent, generation, data),
+    )?];
+    let outcome = json!({"kind": kind, "seq": events[0].seq});
+    settle_applied_tx(tx, &record, command_id, outcome, now, &mut events)?;
+    Ok(UserEventDispatch::Applied(events))
+}
 pub struct RuleCoordinationDispatch {
     pub events: Vec<Event>,
     pub mail_recipients: Vec<String>,
@@ -438,6 +559,9 @@ impl Store {
     /// Decode the dispatched local event from its durable command and commit
     /// the event and Applied settlement together. The redactor runs before
     /// binding an attention report or persisting any payload.
+    /// Commit one user-event effect and its Applied settlement together.
+    /// Single-shot path for uncontended dispatch; grouped dispatch shares
+    /// the same prepare/apply steps.
     pub fn commit_user_event(
         &mut self,
         command_id: &str,
@@ -450,76 +574,19 @@ impl Store {
                 .connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(sql_error!())?;
-            let record = load_command_record(&tx, command_id)?.ok_or_else(|| {
-                Error::new(ErrorCode::NotFound, "user-event command was not found")
-            })?;
-            let (kind, mut data, attention) =
-                match UserEventCommand::decode(&record.command.verb, record.command.args.clone())
-                    .and_then(|event| {
-                        let (kind, data) = event.event()?;
-                        Ok((
-                            kind,
-                            data,
-                            matches!(event, UserEventCommand::AttentionEmit(_)),
-                        ))
-                    }) {
-                    Ok(event) => event,
-                    Err(error) => return Ok(UserEventDispatch::Rejected(error)),
-                };
-            match (attention, kind.as_str()) {
-                // Retained public emits may predate the admission gate.
-                (false, ATTENTION_EVENT_KIND) => {
-                    return Ok(UserEventDispatch::Rejected(
-                        Error::new(
-                            ErrorCode::Invalid,
-                            "the reserved attention topic is never bound through emit",
-                        )
-                        .with_origin(
-                            FailureOrigin::Swarm,
-                            "user event gate: reserved attention topic through emit",
-                        ),
-                    ));
+            match prepare_user_event_tx(&tx, command_id)? {
+                PreparedUserEvent::Rejected(error) => Ok(UserEventDispatch::Rejected(error)),
+                PreparedUserEvent::Failed(error) => Err(error),
+                PreparedUserEvent::Replay => {
+                    commit_transaction(tx, &self.write_faulted)?;
+                    Ok(UserEventDispatch::Applied(Vec::new()))
                 }
-                (true, kind) if kind != ATTENTION_EVENT_KIND => {
-                    return Err(Error::new(
-                        ErrorCode::Invalid,
-                        "not an attention user-event command",
-                    ));
+                PreparedUserEvent::Ready(ready) => {
+                    let outcome = apply_user_event_tx(&tx, command_id, *ready, redact, now)?;
+                    commit_transaction(tx, &self.write_faulted)?;
+                    Ok(outcome)
                 }
-                _ => {}
             }
-            if record.target.is_some() || record.command.generation.is_some() {
-                return Err(Error::new(
-                    ErrorCode::Invalid,
-                    "user-event command must be targetless",
-                ));
-            }
-            if applied_user_event_replay(&record, &kind) {
-                commit_transaction(tx, &self.write_faulted)?;
-                return Ok(UserEventDispatch::Applied(Vec::new()));
-            }
-            if record.state != CommandState::Dispatched {
-                return Err(Error::new(
-                    ErrorCode::BadState,
-                    "user-event command is not dispatched",
-                ));
-            }
-            redact(&mut data);
-            let (agent, generation) = if attention {
-                let (agent, generation) = bind_attention_event_tx(&tx, &mut data)?;
-                (Some(agent), Some(generation))
-            } else {
-                (None, None)
-            };
-            let mut events = vec![insert_daemon_event_for_command(
-                &tx,
-                command_id,
-                DaemonEventInput::new(now, &kind, "user", agent, generation, data),
-            )?];
-            let outcome = json!({"kind": kind, "seq": events[0].seq});
-            settle_applied_tx(&tx, &record, command_id, outcome, now, &mut events)?;
-            commit_transaction(tx, &self.write_faulted)?;
-            Ok(UserEventDispatch::Applied(events))
         })();
         self.fault_on_persistence_error(&result);
         result
