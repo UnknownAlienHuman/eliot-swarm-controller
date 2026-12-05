@@ -3240,6 +3240,15 @@ fn project_task_owner_wait(
             wait.next_step = "Read the result of the current provider probe.".to_owned();
             wait.owner_action = None;
         }
+        // The retained queued notice is written once on entry; its blocker
+        // changes without a new notice, so read the current queue fence.
+        if row.status == TaskStatus::Queued
+            && wait.reason == "queued"
+            && let Some(blocker) =
+                super::task_integration::queued_publication_blocker_on(db, &row.task_id)?
+        {
+            wait.next_step = blocker;
+        }
         (wait, current.delivery_id.clone(), current.since_ms)
     } else if let Some(kind) = kind.as_deref() {
         let delivery = if kind == "start" && state.as_deref() == Some("planned") {
