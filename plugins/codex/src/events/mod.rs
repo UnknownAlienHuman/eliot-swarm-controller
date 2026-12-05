@@ -226,6 +226,7 @@ pub(crate) struct EventStatus {
     pub active_command_id: Option<String>,
     pub active_turn_id: Option<String>,
     pub last_turn: Option<TurnFacts>,
+    pub pending_late_item_readbacks: usize,
     pub failure: Option<String>,
     pub batch_unknown: bool,
     pub source_unknown: bool,
@@ -862,6 +863,7 @@ impl EventProcessor {
             || self.status.active_command_id.is_some()
             || self.status.compaction.is_some()
             || self.status.source_unknown
+            || self.status.pending_late_item_readbacks != 0
             || !self.pending_requests.is_empty()
         {
             return Err(Error::new(
@@ -961,7 +963,7 @@ impl EventProcessor {
             None => {
                 self.accept_frames = false;
                 // The pump has failed pending RPCs before closing the queue.
-                // Apply their receipts before settling child state and stop.
+                // Settle readbacks on this transport before allowing replacement.
                 while let Some(readback) = self.child_readbacks.join_next().await {
                     self.apply_child_readback(readback).await;
                 }
@@ -1278,6 +1280,7 @@ impl EventProcessor {
             || command_id.trim().is_empty()
             || self.writes_blocked
             || self.status.source_unknown
+            || self.status.pending_late_item_readbacks != 0
             || self
                 .status
                 .compaction
@@ -2029,7 +2032,14 @@ impl EventProcessor {
         })
     }
 
-    async fn record_out_of_turn_item(&mut self, site: &'static str, item: &Value) -> Result<()> {
+    async fn qualify_out_of_turn_item(
+        &mut self,
+        site: &'static str,
+        thread_id: &str,
+        turn_id: &str,
+        item: &Value,
+        gap_reason: &'static str,
+    ) -> Result<()> {
         let malformed = || {
             Error::new(
                 ErrorCode::NativeProtocol,
@@ -2043,7 +2053,48 @@ impl EventProcessor {
         if item["id"].as_str().is_none_or(|id| id.trim().is_empty()) {
             return Err(malformed());
         }
-        self.record_unclassified_native(site, item_type).await
+        if self.is_last_terminal_turn(turn_id) {
+            return self.record_unclassified_native(site, item_type).await;
+        }
+        if self.child_readbacks.len() >= children::MAX_CHILD_THREADS {
+            return self.record_gap(gap_reason).await;
+        }
+        // Use the frame's transport. The actor keeps draining stdout while
+        // the lookup runs and settles its result before replacing the transport.
+        let client = self.native.clone();
+        let thread_id = thread_id.to_owned();
+        let turn_id = turn_id.to_owned();
+        let native_tag = if eliot_core::is_native_discriminator(item_type) {
+            item_type.to_owned()
+        } else {
+            String::new()
+        };
+        self.status.pending_late_item_readbacks += 1;
+        self.child_readbacks.spawn(async move {
+            let terminal = crate::host::find_owned_turn(
+                &client,
+                &thread_id,
+                &turn_id,
+                Instant::now() + EVENT_DEADLINE,
+            )
+            .await
+            .ok()
+            .flatten()
+            .is_some_and(|turn| {
+                matches!(
+                    turn["status"].as_str(),
+                    Some("completed" | "interrupted" | "failed")
+                )
+            });
+            ChildReadback::OwnedLateItem {
+                thread_id,
+                site,
+                native_tag,
+                terminal,
+                gap_reason,
+            }
+        });
+        Ok(())
     }
 
     async fn observe_account_quota(&mut self, params: &Value) -> Result<()> {
@@ -2141,11 +2192,6 @@ impl EventProcessor {
                     &notification.turn_id,
                 )?;
                 if self.status.active_turn_id.as_deref() != Some(notification.turn_id.as_str()) {
-                    if !self.is_last_terminal_turn(&notification.turn_id) {
-                        return self
-                            .record_gap("Codex item/started was outside the exact active turn")
-                            .await;
-                    }
                     // The start DTO carries a raw item for the ordinary
                     // projection. Validate known item shapes before treating
                     // an out-of-turn start as diagnostic evidence.
@@ -2158,9 +2204,12 @@ impl EventProcessor {
                         },
                     )?;
                     return self
-                        .record_out_of_turn_item(
+                        .qualify_out_of_turn_item(
                             "codex.native_rpc.item_started.out_of_turn",
+                            &notification.thread_id,
+                            &notification.turn_id,
                             &notification.item,
+                            "Codex item/started was outside the exact active turn",
                         )
                         .await;
                 }
@@ -2244,15 +2293,13 @@ impl EventProcessor {
                     &notification.turn_id,
                 )?;
                 if self.status.active_turn_id.as_deref() != Some(notification.turn_id.as_str()) {
-                    if !self.is_last_terminal_turn(&notification.turn_id) {
-                        return self
-                            .record_gap("Codex item/completed was outside the exact active turn")
-                            .await;
-                    }
                     return self
-                        .record_out_of_turn_item(
+                        .qualify_out_of_turn_item(
                             "codex.native_rpc.item_completed.out_of_turn",
+                            &notification.thread_id,
+                            &notification.turn_id,
                             &params["item"],
+                            "Codex item/completed was outside the exact active turn",
                         )
                         .await;
                 }
