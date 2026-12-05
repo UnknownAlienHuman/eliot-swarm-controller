@@ -4147,18 +4147,48 @@ async fn read_owned_turn(
             terminal: false,
         }));
     }
-    // The turn is not the live foreground turn. Prove its terminal state,
-    // native failure text and final text from the durable-sourced view
-    // records, newest first.
+    read_owned_turn_history(client, session_id, turn_id, command_id, secrets, true).await
+}
+
+pub(crate) async fn prove_owned_terminal_turn(
+    client: &NativeClient,
+    session_id: &str,
+    turn_id: &str,
+    secrets: &[String],
+) -> Result<bool> {
+    Ok(
+        read_owned_turn_history(client, session_id, turn_id, None, secrets, false)
+            .await?
+            .is_some(),
+    )
+}
+
+async fn read_owned_turn_history(
+    client: &NativeClient,
+    session_id: &str,
+    turn_id: &str,
+    command_id: Option<String>,
+    secrets: &[String],
+    needs_final_text: bool,
+) -> Result<Option<TurnFacts>> {
+    // Late item admission needs only the exact terminal receipt. Snapshot
+    // readback also looks for final text, including on earlier view pages.
     let policy = SecretPolicy::new(secrets.iter().cloned());
     let mut cursor: Option<String> = None;
     let mut seen_cursors = HashSet::new();
     let mut terminal: Option<String> = None;
     let mut final_text: Option<String> = None;
     let mut native_error: Option<String> = None;
-    for _ in 0..MAX_VIEW_PAGES {
+    'pages: for _ in 0..MAX_VIEW_PAGES {
         let response = read_backward_page(client, session_id, cursor.clone()).await?;
         for event in response.events.iter().rev() {
+            if !needs_final_text
+                && (event.method != "turn/completed"
+                    || event.params["sessionId"].as_str() != Some(session_id)
+                    || event.params["turnId"].as_str() != Some(turn_id))
+            {
+                continue;
+            }
             observe_view_event(
                 event,
                 session_id,
@@ -4168,12 +4198,9 @@ async fn read_owned_turn(
                 &mut final_text,
                 &mut native_error,
             )?;
-            if terminal.is_some() && final_text.is_some() {
-                break;
+            if terminal.is_some() && (!needs_final_text || final_text.is_some()) {
+                break 'pages;
             }
-        }
-        if terminal.is_some() && final_text.is_some() {
-            break;
         }
         match response.next_cursor {
             Some(next) if !next.is_empty() && seen_cursors.insert(next.clone()) => {

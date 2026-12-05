@@ -1046,21 +1046,6 @@ impl EventHandle {
     }
 }
 
-/// A well-formed item frame of the owned session naming a settled turn (a
-/// late background completion, a stale replay): observable but not
-/// committable against the active turn. Callers record it as unclassified
-/// instead of gapping the source, so one odd notification never blocks
-/// all later input.
-fn item_names_idle_turn(
-    owned_session: Option<&str>,
-    active_turn: Option<&str>,
-    frame_session: &str,
-    frame_turn: Option<&str>,
-) -> bool {
-    owned_session == Some(frame_session)
-        && frame_turn.is_some_and(|turn| !turn.trim().is_empty() && active_turn != Some(turn))
-}
-
 impl EventProcessor {
     fn new(
         native: NativeClient,
@@ -3019,26 +3004,6 @@ impl EventProcessor {
         if is_workflow_item_frame(&method, &params) {
             return self.observe_workflow_item(params).await;
         }
-        if matches!(
-            method.as_str(),
-            "item/started" | "item/updated" | "item/completed"
-        ) && params.pointer("/item/kind").and_then(Value::as_str) != Some("compaction")
-            && (method != "item/updated"
-                || self.status.session_id.as_deref().is_none_or(|session_id| {
-                    params.get("sessionId").and_then(Value::as_str) == Some(session_id)
-                }))
-            && (params.pointer("/item/kind").and_then(Value::as_str)
-                == Some("backgroundTerminalCompletion")
-                || self.status.active_turn_id.is_none()
-                || self.status.last_turn.as_ref().is_some_and(|last| {
-                    native_notification_turn_id(&params) == Some(last.turn_id.as_str())
-                }))
-        {
-            // Background receipts and idle view items can outlive their
-            // foreground turn. An update for another bound session goes
-            // through the session validation below even when idle.
-            return Ok(());
-        }
         match method.as_str() {
             "log/record" => self.observe_provider_model(&params).await?,
             "log/gap"
@@ -3247,24 +3212,15 @@ impl EventProcessor {
                         &notification.session_id,
                         notification.item.turn_id.as_deref(),
                     )?;
-                } else {
-                    if item_names_idle_turn(
-                        self.status.session_id.as_deref(),
-                        self.status.active_turn_id.as_deref(),
+                } else if !self
+                    .admit_ordinary_item(
+                        "muse.item.started.out_of_turn",
                         &notification.session_id,
-                        notification.item.turn_id.as_deref(),
-                    ) {
-                        return self
-                            .record_unclassified_native(
-                                "muse.item.started.out_of_turn",
-                                &notification.item.kind,
-                            )
-                            .await;
-                    }
-                    self.validate_item_turn(
-                        &notification.session_id,
-                        notification.item.turn_id.as_ref(),
-                    )?;
+                        &notification.item,
+                    )
+                    .await?
+                {
+                    return Ok(());
                 }
                 self.start_tool(&notification.item).await?;
             }
@@ -3311,23 +3267,16 @@ impl EventProcessor {
                     self.complete_compaction(&notification.session_id, &notification.item)
                         .await?;
                 } else {
-                    if item_names_idle_turn(
-                        self.status.session_id.as_deref(),
-                        self.status.active_turn_id.as_deref(),
-                        &notification.session_id,
-                        notification.item.turn_id.as_deref(),
-                    ) {
-                        return self
-                            .record_unclassified_native(
-                                "muse.item.completed.out_of_turn",
-                                &notification.item.kind,
-                            )
-                            .await;
+                    if !self
+                        .admit_ordinary_item(
+                            "muse.item.completed.out_of_turn",
+                            &notification.session_id,
+                            &notification.item,
+                        )
+                        .await?
+                    {
+                        return Ok(());
                     }
-                    self.validate_item_turn(
-                        &notification.session_id,
-                        notification.item.turn_id.as_ref(),
-                    )?;
                     if notification.item.kind == "agentMessage" {
                         let text = notification.item.text.as_deref().ok_or_else(|| {
                             Error::new(
@@ -3514,34 +3463,80 @@ impl EventProcessor {
         Ok(())
     }
 
-    /// Items outside the exact active turn are gaps here; callers divert
-    /// well-formed idle-turn items to unclassified first (see
-    /// `item_names_idle_turn`). A turn-less item (only `userShell`) carries
-    /// no Eliot turn binding and stays unmapped; a turn-bound `userShell`
-    /// normalizes like `toolCall` under its kind.
-    fn validate_item_turn(&self, session_id: &str, turn_id: Option<&String>) -> Result<()> {
+    /// Ordinary lifecycle items can commit only against their active turn.
+    /// A different exact turn requires a terminal receipt from this session.
+    async fn admit_ordinary_item(
+        &mut self,
+        site: &'static str,
+        session_id: &str,
+        item: &NativeItem,
+    ) -> Result<bool> {
         if self.status.session_id.as_deref() != Some(session_id) {
             return Err(Error::new(
                 ErrorCode::SourceIntegrity,
                 "Muse notification did not belong to the owned native session",
             ));
         }
-        match turn_id.map(String::as_str) {
-            None => Ok(()),
-            Some(turn_id) if turn_id.trim().is_empty() => Err(Error::new(
+        let Some(turn_id) = item.turn_id.as_deref() else {
+            // Idle turn-less view items have no turn binding to normalize.
+            return Ok(self.status.active_turn_id.is_some());
+        };
+        if turn_id.trim().is_empty() {
+            return Err(Error::new(
                 ErrorCode::SourceIntegrity,
                 "Muse notification did not belong to the owned native session",
-            )),
-            Some(turn_id) => {
-                if self.status.active_turn_id.as_deref() != Some(turn_id) {
-                    return Err(Error::new(
-                        ErrorCode::SourceIntegrity,
-                        "Muse item was outside the exact active turn",
-                    ));
-                }
-                Ok(())
-            }
+            ));
         }
+        if self.status.active_turn_id.as_deref() == Some(turn_id) {
+            return Ok(true);
+        }
+        if item.item_id.trim().is_empty()
+            || item.kind.trim().is_empty()
+            || item.status.trim().is_empty()
+            || item.revision <= 0
+        {
+            return Err(Error::new(
+                ErrorCode::NativeProtocol,
+                "Muse late item did not carry a valid identity and revision",
+            ));
+        }
+        if self.proves_terminal_item_turn(session_id, turn_id).await {
+            self.record_unclassified_native(site, &item.kind).await?;
+            return Ok(false);
+        }
+        Err(Error::new(
+            ErrorCode::SourceIntegrity,
+            "Muse item was outside the exact active turn and its turn was not proven terminal",
+        ))
+    }
+
+    async fn proves_terminal_item_turn(&mut self, session_id: &str, turn_id: &str) -> bool {
+        if self.status.last_turn.as_ref().is_some_and(|last| {
+            last.turn_id == turn_id
+                && last.terminal
+                && matches!(
+                    last.status.as_deref(),
+                    Some("completed" | "interrupted" | "failed")
+                )
+        }) {
+            return true;
+        }
+        if self.status.view_unavailable {
+            return false;
+        }
+        let readback = crate::host::prove_owned_terminal_turn(
+            &self.native,
+            session_id,
+            turn_id,
+            &self.secrets,
+        );
+        self.inbox
+            .await_reply(tokio::time::timeout_at(
+                Instant::now() + EVENT_DEADLINE,
+                readback,
+            ))
+            .await
+            .is_ok_and(|result| result.unwrap_or(false))
     }
 
     /// A compaction item can finish after the run it summarizes has settled.
