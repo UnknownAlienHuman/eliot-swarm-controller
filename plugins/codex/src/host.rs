@@ -415,6 +415,14 @@ fn account_unavailable_error() -> Error {
     .with_where("plugin.codex.restart.account_unavailable")
 }
 
+fn task_original_account_unproven() -> Error {
+    Error::new(
+        ErrorCode::NativeNotDispatched,
+        "Codex did not retain proof of the provider Account that opened this Task session",
+    )
+    .with_where(eliot_core::api::harness::CODEX_ACCOUNT_FENCE_LOCATION)
+}
+
 fn chatgpt_principal(account: &Value) -> Option<CodexPrincipal> {
     let user = account["userId"]
         .as_str()
@@ -3502,6 +3510,9 @@ impl CodexPlugin {
             ));
         }
         if !first_resume_ack {
+            if session.principal.is_none() {
+                return Err(task_original_account_unproven());
+            }
             let credential = credential.as_ref().and_then(Value::as_str).ok_or_else(|| {
                 Error::new(ErrorCode::NotAllowed, "Task revision has no new credential")
             })?;
@@ -3622,6 +3633,11 @@ impl CodexPlugin {
             .as_ref()
             .filter(|ack| ack.scope.op_id == params.scope.op_id)
         else {
+            // The original proof cannot be acquired by a later account read.
+            // Replay the refusal after a lost reply, without guessing an ACK.
+            if params.scope.rev > session.authorized_scope.rev && session.principal.is_none() {
+                return Err(task_original_account_unproven());
+            }
             return Ok(Value::Null);
         };
         if ack.scope != params.scope || ack.task_md_digest != params.task_md_digest {
