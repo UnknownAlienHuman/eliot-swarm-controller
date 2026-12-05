@@ -49,16 +49,31 @@ struct Declaration {
     hash: String,
 }
 
+/// Codex finds these PowerShell executables without PATH. Either one makes
+/// its Windows turn shell PowerShell; without both it may fall back to cmd.exe.
+/// [detection](https://github.com/openai/codex/blob/rust-v0.174.0/codex-rs/shell-command/src/shell_detect.rs#L264-L292),
+/// [fallback](https://github.com/openai/codex/blob/rust-v0.174.0/codex-rs/shell-command/src/shell_detect.rs#L328-L338)
+const POWERSHELL_PATHS: [&str; 2] = [
+    r"C:\Program Files\PowerShell\7\pwsh.exe",
+    r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
+];
+
 /// The Stop command runs this Swarm executable's hook entry point. Codex runs
 /// a command hook through the turn shell, which on Windows is PowerShell
-/// `-NoProfile -Command`, so the path is a literal behind the call operator:
-/// `& '<swarm>' plugin codex-stop-hook`. A path PowerShell cannot quote as a
-/// literal leaves the declaration continue-only.
+/// `-NoProfile -Command` when its detection finds one, so the path is a
+/// literal behind the call operator: `& '<swarm>' plugin codex-stop-hook`.
+/// Any other shell, or a path PowerShell cannot quote as a literal, leaves
+/// the declaration continue-only.
 /// [shell](https://github.com/openai/codex/blob/rust-v0.174.0/codex-rs/core/src/session/mod.rs#L6574-L6582),
 /// [PowerShell on Windows](https://github.com/openai/codex/blob/rust-v0.174.0/codex-rs/shell-command/src/shell_detect.rs#L363-L366)
 fn declarations() -> [Declaration; 2] {
+    let powershell = cfg!(windows)
+        && POWERSHELL_PATHS
+            .iter()
+            .any(|path| std::path::Path::new(path).is_file());
     let stop = std::env::current_exe()
         .ok()
+        .filter(|_| powershell)
         .and_then(|path| path.to_str().map(str::to_owned))
         .filter(|path| !path.contains(['\'', '\u{2018}', '\u{2019}', '\u{201A}', '\u{201B}']))
         .map_or_else(
