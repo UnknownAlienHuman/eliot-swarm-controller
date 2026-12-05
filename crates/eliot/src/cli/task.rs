@@ -12,8 +12,99 @@ use eliot_core::api::{
     TaskResumeRequest, TaskSteerRequest, TaskStopRequest, TaskTurnControlGetRequest,
     TaskTurnControlReceipt, TaskTurnControlState,
 };
-use eliot_core::{TaskFactKind, TaskFactReceipt, TaskFactRequest};
-use std::path::PathBuf;
+use eliot_core::{
+    ErrorCode, TaskFactKind, TaskFactReceipt, TaskFactRequest, TaskStopCallbackRequest,
+    TaskStopCallbackResponse,
+};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+use tokio::io::AsyncReadExt;
+use tokio::time::{Instant, timeout_at};
+
+/// Codex gives the managed Stop hook a two-second deadline. The daemon call,
+/// including the turn fingerprint, must finish well inside it.
+const STOP_HOOK_BUDGET: Duration = Duration::from_millis(1_500);
+const STOP_HOOK_RETRY: Duration = Duration::from_millis(100);
+const STOP_HOOK_INPUT_LIMIT: u64 = 1024 * 1024;
+
+/// Codex runs the managed Task Stop hook once per Stop execution, in its own
+/// process, and never retries a command hook. This process therefore mints
+/// the invocation ID once and reuses it for every retry of its daemon call.
+/// Any failure prints nothing and exits 0, which Codex applies as continue.
+pub(crate) async fn run_codex_stop_hook(data_dir: &Path) -> Result<u8, Failure> {
+    let until = Instant::now() + STOP_HOOK_BUDGET;
+    let id = ulid::Ulid::generate().to_string();
+    let deadline_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .and_then(|now| i64::try_from((now + STOP_HOOK_BUDGET).as_millis()).ok());
+    let mut input = Vec::new();
+    let mut stdin = tokio::io::stdin().take(STOP_HOOK_INPUT_LIMIT);
+    if !matches!(
+        timeout_at(until, stdin.read_to_end(&mut input)).await,
+        Ok(Ok(_))
+    ) {
+        return Ok(0);
+    }
+    let Ok(input) = serde_json::from_slice::<serde_json::Value>(&input) else {
+        return Ok(0);
+    };
+    let (Some(session_id), Some(turn_id), Some(deadline_ms)) = (
+        input["session_id"].as_str(),
+        input["turn_id"].as_str(),
+        deadline_ms,
+    ) else {
+        return Ok(0);
+    };
+    if input["hook_event_name"] != "Stop" {
+        return Ok(0);
+    }
+    let request = TaskStopCallbackRequest {
+        id,
+        session_id: session_id.to_owned(),
+        turn_id: turn_id.to_owned(),
+        deadline_ms,
+    };
+    let (true, Ok(params)) = (request.validate().is_ok(), serde_json::to_value(&request)) else {
+        return Ok(0);
+    };
+    loop {
+        let reply = timeout_at(
+            until,
+            eliot_client::client_call(data_dir, "task.stop_callback", params.clone()),
+        )
+        .await;
+        match reply {
+            Ok(Ok(value)) => {
+                if let Ok(TaskStopCallbackResponse::Block { reason, .. }) =
+                    serde_json::from_value(value)
+                {
+                    let block = serde_json::json!({"decision": "block", "reason": reason});
+                    use std::io::Write as _;
+                    let mut stdout = std::io::stdout().lock();
+                    let _ = writeln!(stdout, "{block}");
+                    let _ = stdout.flush();
+                }
+                return Ok(0);
+            }
+            // The same ID retries a lost transport or a restarting daemon; the
+            // Store returns the retained decision or continues once late.
+            Ok(Err(error))
+                if matches!(
+                    error.code,
+                    ErrorCode::Unavailable | ErrorCode::Busy | ErrorCode::PlatformIo
+                ) && Instant::now() + STOP_HOOK_RETRY < until =>
+            {
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "The Swarm CLI hook retries its own bounded daemon call."
+                )]
+                tokio::time::sleep(STOP_HOOK_RETRY).await;
+            }
+            _ => return Ok(0),
+        }
+    }
+}
 
 fn fact_text(text: Option<String>, text_file: Option<PathBuf>) -> Result<Option<String>, Failure> {
     load_text(text, text_file.as_deref())

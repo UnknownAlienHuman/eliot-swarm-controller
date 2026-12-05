@@ -462,6 +462,9 @@ macro_rules! swarm_methods {
             TaskNote: "task.note", $crate::TaskFactRequest => $crate::TaskFactReceipt,
                 true, [Attempt], false, 30, direct task_fact(request, principal, name),
                 "Record a note submission for the authenticated Task Attempt.", {"id":$crate::api::discovery::EXAMPLE_ID,"text":"Updated the setup section."};
+            TaskStopCallback: "task.stop_callback", $crate::TaskStopCallbackRequest => $crate::TaskStopCallbackResponse,
+                true, [Attempt], false, 5, direct task_stop_callback(request, principal),
+                "Decide one native Stop execution of the authenticated executor Attempt within its deadline.", {"id":$crate::api::discovery::EXAMPLE_ID,"session_id":"thread","turn_id":"turn","deadline_ms":1};
             TaskBlocked: "task.blocked", $crate::TaskFactRequest => $crate::TaskFactReceipt,
                 true, [Attempt], false, 30, direct task_fact(request, principal, name),
                 "Record a blocker submission for the authenticated Task Attempt.", {"id":$crate::api::discovery::EXAMPLE_ID,"text":"Waiting for the required input."};

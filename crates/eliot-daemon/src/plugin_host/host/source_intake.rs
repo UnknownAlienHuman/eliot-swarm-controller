@@ -901,44 +901,16 @@ async fn put_task_events(
         .find(|event| event.kind == "turn.completed")
         .and_then(|event| event.data.get("turn_id").and_then(Value::as_str))
     {
-        let boundary = match timeout_at(until, source.store.lock()).await {
-            Ok(store) => store
-                .task_turn_capture_boundary(runtime, &batch.scope, turn_id)
-                .ok()
-                .flatten(),
-            Err(_) => None,
-        };
-        let project_check = boundary.as_ref().and_then(|(_, _, project)| {
-            let state = source.state.upgrade()?;
-            let projects =
-                crate::config::load_project_registration_config(&state.data_root).ok()?;
-            let project = projects
-                .iter()
-                .find(|configured| configured.id == *project)?;
-            Some(
-                project
-                    .policy
-                    .as_ref()
-                    .is_some_and(|policy| policy.check.is_some()),
-            )
-        });
-        if let (Some((turn_op_id, path, _)), Some(project_check_required), Ok(probe)) =
-            (boundary, project_check, GitProbe::new())
-        {
-            timeout_at(until - RPC_GRACE, probe.task_turn_fingerprint(&path))
-                .await
-                .ok()
-                .and_then(Result::ok)
-                .flatten()
-                .map(|fingerprint| TaskTurnCapture {
-                    turn_id: turn_id.to_owned(),
-                    turn_op_id,
-                    fingerprint,
-                    project_check_required,
-                })
-        } else {
-            None
-        }
+        let data_root = source.state.upgrade().map(|state| state.data_root.clone());
+        task_turn_capture(
+            &source.store,
+            data_root.as_deref(),
+            runtime,
+            &batch.scope,
+            turn_id,
+            until - RPC_GRACE,
+        )
+        .await
     } else {
         None
     };
@@ -964,6 +936,43 @@ async fn put_task_events(
     })?;
     source.bus.publish(&change.events);
     batch_ack(change.value, digest)
+}
+
+/// F for one exact admitted turn of the current executor. The Store boundary
+/// is read before Git I/O, so the writer lock is never held across the bounded
+/// probe. Any unavailable or late capture is incomplete evidence.
+pub(crate) async fn task_turn_capture(
+    store: &StoreHandle,
+    data_root: Option<&std::path::Path>,
+    runtime: &eliot_core::CommandScope,
+    scope: &eliot_core::CommandScope,
+    turn_id: &str,
+    until: Instant,
+) -> Option<TaskTurnCapture> {
+    let (turn_op_id, path, project) = timeout_at(until, store.lock())
+        .await
+        .ok()?
+        .task_turn_capture_boundary(runtime, scope, turn_id)
+        .ok()
+        .flatten()?;
+    let projects = crate::config::load_project_registration_config(data_root?).ok()?;
+    let project_check_required = projects
+        .iter()
+        .find(|configured| configured.id == project)?
+        .policy
+        .as_ref()
+        .is_some_and(|policy| policy.check.is_some());
+    let probe = GitProbe::new().ok()?;
+    let fingerprint = timeout_at(until, probe.task_turn_fingerprint(&path))
+        .await
+        .ok()?
+        .ok()??;
+    Some(TaskTurnCapture {
+        turn_id: turn_id.to_owned(),
+        turn_op_id,
+        fingerprint,
+        project_check_required,
+    })
 }
 
 fn batch_ack(ack: eliot_core::BatchAck, digest: [u8; 32]) -> Result<Value> {
