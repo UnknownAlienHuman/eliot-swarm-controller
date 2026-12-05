@@ -3870,7 +3870,10 @@ bound. `stand down` and `stand prune` report the skipped count as
 After proving the stand daemon stopped, `stand down`, `stand prune`, and parent
 `cleanup` remove stand files owned by the stand, including its scratch
 repository, and remove stand-created clean worktrees in external repositories
-under the `#885` write fence. Detached stand-created branches in external
+under the `#885` write fence. Recorded chat workspaces under the stand's
+derived chats root are removed with a matching directory identity, and the
+chats root itself once empty; chats under an explicit `daemon.chats_root`
+and the Owner's chats root are never touched. Detached stand-created branches in external
 repositories are retired to local `refs/eliot/archive/<branch>` refs. A worktree
 or branch from the stand Store is touched
 only when the external creation record matches its repository common directory,

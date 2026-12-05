@@ -17,11 +17,11 @@ pub use crate::stand_cleanup::{
     LocatedRegistration, PinnedStandRoot, STAND_MARKER, StandBranchOutcome, StandEntry,
     StandExternalCleanupReport, StandMarker, StandRegistration, StandRegistryScan,
     StandWorktreeOutcome, UnusableStandRegistration, add_former_registrations,
-    bind_stand_owner_token, check_directory_chain, check_nested_roots, cleanup_stand_external_git,
-    ensure_registry_is_external, list_stand_registrations, locate_stand_registration,
-    parse_stand_ttl_ms, read_stand_registration, registry_name, remove_offline_stand_root,
-    remove_stand_registration, settle_former_registration, stand_base, stand_key_root,
-    stand_now_ms, stand_registry, verify_stand_marker, verify_stand_owner_binding,
+    bind_stand_owner_token, check_directory_chain, check_nested_roots, cleanup_stand_chats,
+    cleanup_stand_external_git, ensure_registry_is_external, list_stand_registrations,
+    locate_stand_registration, parse_stand_ttl_ms, read_stand_registration, registry_name,
+    remove_offline_stand_root, remove_stand_registration, settle_former_registration, stand_base,
+    stand_key_root, stand_now_ms, stand_registry, verify_stand_marker, verify_stand_owner_binding,
     write_stand_registration,
 };
 pub use crate::update_backup::{
