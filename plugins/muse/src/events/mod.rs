@@ -4403,9 +4403,14 @@ impl EventProcessor {
             if self.dropped_native_at.contains_key(native_id) {
                 return Ok(());
             }
-            return self
-                .record_gap("Muse approval resolution did not match a retained open")
-                .await;
+            // Terminal close for an approval this generation never retained:
+            // the native host may resolve approvals it decided itself without
+            // ever opening a request (observed live under the automatic
+            // posture). Nothing is retained, so nothing needs protection;
+            // remember the id so repeats stay silent instead of wedging input.
+            self.observe();
+            self.remember_resolved(native_id.to_owned());
+            return Ok(());
         };
         let Some(entry) = self.pending_requests.get(&request_id) else {
             return self
@@ -4525,12 +4530,21 @@ impl EventProcessor {
         let Some(request_id) = self.native_index.get(native_id).cloned() else {
             if self.resolved_native_ids.contains(native_id)
                 || self.expected_requests.contains(native_id)
+                || self.dropped_native_at.contains_key(native_id)
             {
                 return Ok(());
             }
-            return self
-                .record_gap("Muse approval update arrived without its retained open")
-                .await;
+            // The native host may narrate (reviewing/updated/resolved) an
+            // approval it decides itself without ever opening a request
+            // (observed live under the automatic posture). The update
+            // announces native-tracked pending state: expect its lifecycle
+            // instead of gapping. A late request still opens fresh and a
+            // resolution closes silently through the expected arm; nothing is
+            // committed and no owner decision is fabricated.
+            if !native_id.trim().is_empty() {
+                self.expected_requests.insert(native_id.to_owned());
+            }
+            return Ok(());
         };
         let observed = self.observe();
         let policy = SecretPolicy::new(self.secrets.iter().cloned());

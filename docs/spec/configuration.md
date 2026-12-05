@@ -358,14 +358,15 @@ explicit authority from the Owner for the task. Set
 Nonblank custom text supplies the complete shared instruction.
 `settings.read` shows the configured settings and their revision.
 A launch freezes the revision and SHA-256 of the effective text before native dispatch.
-The built-in rule stays frozen for that Agent until it is relaunched, even if
-`default_commit_only` later changes.
-Queued launches use the rules available when they start. A resume reuses the
-retained digest, and a legacy Agent can capture the current setting when explicitly
-reopened. The built-in rule remains available for Agents that froze it before an
+Each resumed generation freezes the current settings snapshot (revision and
+digest) at resume, replacing the retained receipt; an unchanged digest keeps
+its receipt and delivery state, and an explicit opt-out clears the slot so the
+resumed generation carries no rules.
+Queued launches use the rules available when they start. The built-in rule
+remains available for delivery within a generation that froze it before an
 opt-out or a custom rules change. Delivery resolves custom text by its digest
-from settings. If the custom text changes before delivery or native reopen, the
-operation reports that the retained rules are unavailable. Settings saves reject values detected by the secret policy, redaction
+from settings. If the custom text changes before a same-generation delivery,
+the operation reports that the retained rules are unavailable. Settings saves reject values detected by the secret policy, redaction
 markers, and common credential forms such as bearer tokens and private keys. The
 same validation applies to text read for delivery.
 

@@ -149,6 +149,10 @@ pub struct ApprovalChoice {
     /// is authoritative; the request-level aggregate is only a summary.
     #[serde(default)]
     pub feedback_allowed: bool,
+    /// Native scope when the harness reports it: one-shot, session, or
+    /// policy. Absent for older rows and harnesses without scoped offers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
 }
 
 /// Universal public details of an approval request.
