@@ -12,12 +12,13 @@ use eliot_core::api::{
 use eliot_daemon::operator::{
     PinnedStandRoot, STAND_MARKER, StandExternalCleanupReport, StandMarker, StandRegistration,
     StandRegistryScan, UnusableStandRegistration, add_former_registrations, check_directory_chain,
-    check_nested_roots, cleanup_stand_external_git, create_stand_root, data_dirs_match,
-    ensure_registry_is_external, inherited_agent_parent_data_dir, list_stand_registrations,
-    locate_stand_registration, lock_stand_removal, lock_transition, parse_stand_ttl_ms,
-    read_stand_registration, registry_name, remove_offline_stand_root, remove_stand_registration,
-    settle_former_registration, stand_base, stand_now_ms, stand_registry, verify_stand_marker,
-    verify_stand_target, verify_unpublished_stand, write_stand_registration,
+    check_nested_roots, cleanup_stand_chats, cleanup_stand_external_git, create_stand_root,
+    data_dirs_match, ensure_registry_is_external, inherited_agent_parent_data_dir,
+    list_stand_registrations, locate_stand_registration, lock_stand_removal, lock_transition,
+    parse_stand_ttl_ms, read_stand_registration, registry_name, remove_offline_stand_root,
+    remove_stand_registration, settle_former_registration, stand_base, stand_now_ms,
+    stand_registry, verify_stand_marker, verify_stand_target, verify_unpublished_stand,
+    write_stand_registration,
 };
 use serde_json::{Value, json};
 use std::fs::{self, File};
@@ -520,14 +521,16 @@ async fn down_inner(path: &Path, pruner: Option<&StandPruneAgent>) -> Result<Dow
     let cleanup = if read_only_copy {
         StandExternalCleanupReport::default()
     } else {
-        Box::pin(cleanup_stand_external_git(
+        let report = Box::pin(cleanup_stand_external_git(
             &root,
             &registry,
             &reg_name,
             &mut record,
         ))
         .await
-        .map_err(Failure::for_mutation)?
+        .map_err(Failure::for_mutation)?;
+        cleanup_stand_chats(&root).map_err(Failure::for_mutation)?;
+        report
     };
     let state = if cleanup.has_retained_or_unknown() {
         "retained"

@@ -21,6 +21,9 @@ const ACTIVE_ARTIFACT_LIMIT: i64 = 4_096;
 const DAEMON_CUSTODY_LIMIT_PER_GENERATION: i64 = 512;
 const ARTIFACT_TOMBSTONE_BATCH: i64 = 128;
 const CLEANUP_SWEEP_DECISIONS: &str = "cleanup.sweep.decisions";
+/// Chat directories removed by one offline stand teardown. Matches the
+/// stand workspace cleanup bound.
+const MAX_STAND_CHAT_ARTIFACTS: usize = 256;
 
 pub(super) fn latest_cleanup_sweep_decisions(db: &Connection) -> Result<Option<(i64, i64, Value)>> {
     let latest = db
@@ -252,6 +255,73 @@ impl Store {
                 .map_err(|_| Error::new(ErrorCode::SourceIntegrity, "invalid artifact"))
         })
         .transpose()
+    }
+
+    /// Read recorded Swarm chat directories as (path, identity) pairs without
+    /// opening the Store writer, for offline stand teardown. A missing
+    /// database means no chats ran; anything else unreadable fails closed.
+    pub fn list_chat_directory_artifacts_readonly(db_path: &Path) -> Result<Vec<(String, String)>> {
+        match std::fs::symlink_metadata(db_path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(Vec::new());
+            }
+            Err(error) => {
+                return Err(Error::new(
+                    ErrorCode::Unavailable,
+                    format!("inspect stand database: {error}"),
+                ));
+            }
+            Ok(metadata) => {
+                // Removal-time identity and containment checks stay
+                // authoritative; this only refuses the trivial alias.
+                if !metadata.is_file() || metadata.file_type().is_symlink() {
+                    return Err(Error::new(
+                        ErrorCode::NotAllowed,
+                        "stand database must be a regular file",
+                    ));
+                }
+            }
+        }
+        let connection = Connection::open_with_flags(
+            db_path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .map_err(sql_error!())?;
+        connection
+            .busy_timeout(std::time::Duration::from_secs(5))
+            .map_err(sql_error!())?;
+        let table_exists: bool = connection
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='artifacts')",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(sql_error!())?;
+        if !table_exists {
+            return Ok(Vec::new());
+        }
+        let mut statement = connection
+            .prepare("SELECT path, body FROM artifacts")
+            .map_err(sql_error!())?;
+        let mut rows = statement.query([]).map_err(sql_error!())?;
+        let mut records = Vec::new();
+        while let Some(row) = rows.next().map_err(sql_error!())? {
+            let path: String = row.get(0).map_err(sql_error!())?;
+            let body: String = row.get(1).map_err(sql_error!())?;
+            let artifact: ArtifactView = serde_json::from_str(&body)
+                .map_err(|_| Error::new(ErrorCode::SourceIntegrity, "invalid artifact"))?;
+            if artifact.purpose != "Swarm chat directory" {
+                continue;
+            }
+            if records.len() >= MAX_STAND_CHAT_ARTIFACTS {
+                return Err(Error::new(
+                    ErrorCode::Unavailable,
+                    "stand chat count exceeds cleanup bound",
+                ));
+            }
+            records.push((path, artifact.identity));
+        }
+        Ok(records)
     }
 
     /// Whether a dispatched or unresolved stop still targets this exact
