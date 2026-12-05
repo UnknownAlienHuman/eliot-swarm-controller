@@ -49,17 +49,21 @@ struct Declaration {
     hash: String,
 }
 
-/// The Stop command runs this Swarm executable's hook entry point, so Codex
-/// cmd.exe receives `"<swarm>" plugin codex-stop-hook`. Without a usable
-/// executable path the declaration stays continue-only.
+/// The Stop command runs this Swarm executable's hook entry point. Codex runs
+/// a command hook through the turn shell, which on Windows is PowerShell
+/// `-NoProfile -Command`, so the path is a literal behind the call operator:
+/// `& '<swarm>' plugin codex-stop-hook`. A path PowerShell cannot quote as a
+/// literal leaves the declaration continue-only.
+/// [shell](https://github.com/openai/codex/blob/rust-v0.174.0/codex-rs/core/src/session/mod.rs#L6574-L6582),
+/// [PowerShell on Windows](https://github.com/openai/codex/blob/rust-v0.174.0/codex-rs/shell-command/src/shell_detect.rs#L363-L366)
 fn declarations() -> [Declaration; 2] {
     let stop = std::env::current_exe()
         .ok()
         .and_then(|path| path.to_str().map(str::to_owned))
-        .filter(|path| !path.contains('"'))
+        .filter(|path| !path.contains(['\'', '\u{2018}', '\u{2019}', '\u{201A}', '\u{201B}']))
         .map_or_else(
             || CONTINUE_COMMAND.to_owned(),
-            |path| format!("\"{path}\" plugin codex-stop-hook"),
+            |path| format!("& '{path}' plugin codex-stop-hook"),
         );
     let declare = |hook: &Hook, command: String| Declaration {
         hash: hook_hash(hook.key_event, &command),

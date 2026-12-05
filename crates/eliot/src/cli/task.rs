@@ -21,9 +21,10 @@ use std::time::Duration;
 use tokio::io::AsyncReadExt;
 use tokio::time::{Instant, timeout_at};
 
-/// Codex gives the managed Stop hook a two-second deadline. The daemon call,
-/// including the turn fingerprint, must finish well inside it.
-const STOP_HOOK_BUDGET: Duration = Duration::from_millis(1_500);
+/// Codex gives the managed Stop hook a two-second deadline, and PowerShell
+/// startup before this process spends part of it. The daemon call, including
+/// the turn fingerprint, must finish well inside the rest.
+const STOP_HOOK_BUDGET: Duration = Duration::from_millis(1_000);
 const STOP_HOOK_RETRY: Duration = Duration::from_millis(100);
 const STOP_HOOK_INPUT_LIMIT: u64 = 1024 * 1024;
 
@@ -79,20 +80,36 @@ pub(crate) async fn run_codex_stop_hook(data_dir: &Path) -> Result<u8, Failure> 
                 if let Ok(TaskStopCallbackResponse::Block { reason, .. }) =
                     serde_json::from_value(value)
                 {
+                    // PowerShell re-encodes native output with its console
+                    // code page, so the reply carries only ASCII.
                     let block = serde_json::json!({"decision": "block", "reason": reason});
+                    let mut line = String::new();
+                    for unit in block.to_string().encode_utf16() {
+                        match u8::try_from(unit) {
+                            Ok(byte) if byte.is_ascii() => line.push(char::from(byte)),
+                            _ => {
+                                use std::fmt::Write as _;
+                                let _ = write!(line, "\\u{unit:04x}");
+                            }
+                        }
+                    }
                     use std::io::Write as _;
                     let mut stdout = std::io::stdout().lock();
-                    let _ = writeln!(stdout, "{block}");
+                    let _ = writeln!(stdout, "{line}");
                     let _ = stdout.flush();
                 }
                 return Ok(0);
             }
-            // The same ID retries a lost transport or a restarting daemon; the
-            // Store returns the retained decision or continues once late.
+            // A lost reply (`unknown` outcome), a refused connection or a
+            // restarting daemon retries under the same ID; the Store returns
+            // the retained decision, or continue once the deadline has passed.
             Ok(Err(error))
                 if matches!(
                     error.code,
-                    ErrorCode::Unavailable | ErrorCode::Busy | ErrorCode::PlatformIo
+                    ErrorCode::Unknown
+                        | ErrorCode::Unavailable
+                        | ErrorCode::Busy
+                        | ErrorCode::PlatformIo
                 ) && Instant::now() + STOP_HOOK_RETRY < until =>
             {
                 #[expect(
