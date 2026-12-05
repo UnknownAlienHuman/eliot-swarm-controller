@@ -147,6 +147,8 @@ fn unsafe_cleanup_root() -> Error {
 
 #[cfg(unix)]
 const STAGED_FILE: &str = "data";
+#[cfg(target_os = "linux")]
+const STAGED_CLEANUP_DIRECTORY: &str = "directory";
 
 struct StagedFile {
     #[cfg(unix)]
@@ -170,6 +172,15 @@ impl Directory {
 
     #[cfg(windows)]
     pub(crate) fn remove_empty(self) -> Result<()> {
+        if self.try_remove_empty()? {
+            Ok(())
+        } else {
+            Err(Error::new(ErrorCode::Unknown, "directory is not empty"))
+        }
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn try_remove_empty(self) -> Result<bool> {
         let expected = eliot_plugin::file_identity(self.handle()).map_err(io)?;
         let (parent, path) = self.into_parent()?;
         let name = path.file_name().ok_or_else(refused)?;
@@ -182,12 +193,14 @@ impl Directory {
             ));
         }
         // Directory disposition fails if any entry is still present.
-        native::delete_handle(&file).map_err(|error| {
-            Error::new(
+        match native::delete_handle(&file) {
+            Ok(()) => Ok(true),
+            Err(error) if error.kind() == std::io::ErrorKind::DirectoryNotEmpty => Ok(false),
+            Err(error) => Err(Error::new(
                 ErrorCode::Unknown,
                 format!("remove empty directory: {error}"),
-            )
-        })
+            )),
+        }
     }
 
     #[cfg(windows)]
@@ -239,6 +252,102 @@ impl Directory {
         {
             Ok(self.path.join(name))
         }
+    }
+
+    /// POSIX cannot unlink a directory by inode. Move the public name into
+    /// private staging, then verify the captured directory before removal.
+    /// The stage name is stable so offline cleanup can resume after a crash.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn cleanup_staged_directory(
+        &self,
+        name: &std::ffi::OsStr,
+        expected: &str,
+        remove: impl FnOnce(&Self, &Path) -> std::io::Result<bool>,
+    ) -> Result<()> {
+        let stage_name = cleanup_stage_name(name);
+        let stage = match self.open_cleanup_stage(&stage_name, false)? {
+            Some(stage) => stage,
+            None if !self.cleanup_child_matches(name, expected)? => return Ok(()),
+            None => self
+                .open_cleanup_stage(&stage_name, true)?
+                .ok_or_else(refused)?,
+        };
+        let entry = std::ffi::OsStr::new(STAGED_CLEANUP_DIRECTORY);
+        let path = stage.path.join(entry);
+        match std::fs::symlink_metadata(stage.direct_child_path(&path).map_err(io)?) {
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                match native::move_cleanup_entry(self.handle(), name, stage.handle(), entry) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                        native::remove_stage_dir(self.handle(), stage.handle(), &stage_name);
+                        return Ok(());
+                    }
+                    Err(error) => return Err(io(error)),
+                }
+            }
+            Err(error) => return Err(io(error)),
+        }
+        if !stage.cleanup_child_matches(entry, expected)? || !remove(&stage, &path).map_err(io)? {
+            native::move_cleanup_entry(stage.handle(), entry, self.handle(), name).map_err(io)?;
+        }
+        native::remove_stage_dir(self.handle(), stage.handle(), &stage_name);
+        Ok(())
+    }
+
+    /// Restore an interrupted empty-root removal before reading chat records.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn restore_staged_cleanup(&self, name: &std::ffi::OsStr) -> Result<()> {
+        let stage_name = cleanup_stage_name(name);
+        if let Some(stage) = self.open_cleanup_stage(&stage_name, false)? {
+            let entry = std::ffi::OsStr::new(STAGED_CLEANUP_DIRECTORY);
+            match native::move_cleanup_entry(stage.handle(), entry, self.handle(), name) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(io(error)),
+            }
+            native::remove_stage_dir(self.handle(), stage.handle(), &stage_name);
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    fn open_cleanup_stage(&self, name: &str, create: bool) -> Result<Option<Self>> {
+        let stage = match native::open(self.handle(), name.as_ref(), true, create) {
+            Ok(stage) => stage,
+            Err(error) if create && error.kind() == std::io::ErrorKind::AlreadyExists => {
+                native::open(self.handle(), name.as_ref(), true, false).map_err(io)?
+            }
+            Err(error) if !create && error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(None);
+            }
+            Err(error) => return Err(io(error)),
+        };
+        if !native::stage_is_private(&stage).map_err(io)? {
+            return Err(refused());
+        }
+        Ok(Some(Self {
+            chain: vec![stage],
+            path: self.path.join(name),
+        }))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn cleanup_child_matches(&self, name: &std::ffi::OsStr, expected: &str) -> Result<bool> {
+        let child = match native::open(self.handle(), name, true, false) {
+            Ok(child) => child,
+            Err(error)
+                if matches!(
+                    error.raw_os_error(),
+                    Some(libc::ENOENT | libc::ENOTDIR | libc::ELOOP)
+                ) =>
+            {
+                return Ok(false);
+            }
+            Err(error) => return Err(io(error)),
+        };
+        let identity = eliot_plugin::file_identity(&child).map_err(io)?;
+        Ok(serde_json::to_string(&identity).map_err(|_| refused())? == expected)
     }
 
     pub(crate) fn open(path: &Path) -> Result<Self> {
@@ -752,6 +861,12 @@ impl Directory {
         }
         Ok(true)
     }
+}
+
+#[cfg(target_os = "linux")]
+fn cleanup_stage_name(name: &std::ffi::OsStr) -> String {
+    let hash = eliot_core::api::inference::sha256_hex(name.as_encoded_bytes());
+    format!(".eliot-stand-cleanup-{hash}")
 }
 
 fn conflict() -> Error {
@@ -1715,6 +1830,31 @@ mod native {
         let a = a.metadata()?;
         let b = b.metadata()?;
         Ok((a.dev(), a.ino()) == (b.dev(), b.ino()))
+    }
+    #[cfg(target_os = "linux")]
+    pub(super) fn move_cleanup_entry(
+        source: &File,
+        source_name: &OsStr,
+        target: &File,
+        target_name: &OsStr,
+    ) -> io::Result<()> {
+        let source_name = name(source_name)?;
+        let target_name = name(target_name)?;
+        // Both descriptors and names stay live for the syscall. A concurrent
+        // entry at the destination must survive even during restoration.
+        if unsafe {
+            libc::renameat2(
+                source.as_raw_fd(),
+                source_name.as_ptr(),
+                target.as_raw_fd(),
+                target_name.as_ptr(),
+                libc::RENAME_NOREPLACE,
+            )
+        } != 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
     }
     /// Rename a staged replacement out of its private staging directory into
     /// the parent. Both directories live on the same filesystem (the stage

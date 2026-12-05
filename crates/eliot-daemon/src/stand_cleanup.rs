@@ -2133,113 +2133,155 @@ pub(crate) async fn plan_external_git(
     Ok(())
 }
 
-/// Remove this stand's recorded chat workspaces and its derived chats root
-/// when empty. A record is removed only under the sibling or namespaced
-/// root recomputed for this data dir, as a direct child, with a matching
-/// directory identity. The Owner's chats root is never a candidate; chats
-/// under an explicit daemon.chats_root are operator-placed and kept.
-/// Ownership-uncertain entries are kept; transient IO failures propagate
-/// for retry. Returns removed chat directories.
-pub fn cleanup_stand_chats(stand_root: &Path) -> Result<usize> {
-    let data_root = stand_root;
-    let mut candidates = Vec::new();
-    if let Some(sibling) = crate::config::sibling_chats_root(data_root) {
-        candidates.push(sibling);
-    }
-    if let Ok(namespaced) = crate::config::home_namespaced_chats_root(data_root) {
-        candidates.push(namespaced);
+/// Remove recorded chat workspaces only after external worktree cleanup permits
+/// stand removal. An explicit chats root belongs to the operator.
+#[cfg(any(windows, target_os = "linux"))]
+pub fn cleanup_stand_chats(stand_root: &Path) -> Result<()> {
+    if !matches!(crate::config::load_daemon_config(stand_root), Ok(config) if config.chats_root.is_none())
+    {
+        return Ok(());
     }
     let owner = crate::config::owner_chats_root()
         .ok()
         .and_then(|owner| resolve_existing_prefix(&owner).ok())
         .map(|owner| path_comparison_key(&owner));
+    let candidates = [
+        crate::config::sibling_chats_root(stand_root),
+        crate::config::home_namespaced_chats_root(stand_root).ok(),
+    ];
     let mut roots = Vec::new();
-    for candidate in &candidates {
-        let Ok(resolved) = resolve_existing_prefix(candidate) else {
+    for candidate in candidates.into_iter().flatten() {
+        let Ok(resolved) = eliot_client::data_dir::resolve_chat_directory(&candidate) else {
             continue;
         };
         let key = path_comparison_key(&resolved);
-        if candidate.file_name().is_none_or(|name| name == "chats")
-            || owner.as_ref().is_some_and(|owner| owner == &key)
-        {
+        if owner.as_ref() == Some(&key) {
             continue;
         }
-        roots.push((resolved, key));
+        #[cfg(target_os = "linux")]
+        if let Some((parent, name)) = resolved.parent().zip(resolved.file_name())
+            && let Ok(parent) = Directory::open(parent)
+        {
+            parent.restore_staged_cleanup(name)?;
+        }
+        if let Ok(directory) = Directory::open(&resolved) {
+            roots.push((std::sync::Arc::new(directory), key));
+        }
     }
     if roots.is_empty() {
-        return Ok(0);
+        return Ok(());
     }
-    let records = Store::list_chat_directory_artifacts_readonly(&stand_root.join("eliot.db"))?;
-    let mut removed = 0;
-    for (path, identity) in &records {
-        let path = Path::new(path);
-        let canonical = match fs::canonicalize(path) {
-            Ok(canonical) => canonical,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(error) => {
-                return Err(Error::new(
-                    ErrorCode::PlatformIo,
-                    format!("inspect stand chat directory; retry stand down: {error}"),
-                ));
-            }
+
+    let db_path = stand_root.join("eliot.db");
+    let mut after_id = String::new();
+    loop {
+        let page = Store::list_chat_directory_artifacts_readonly(&db_path, &after_id)?;
+        let Some((last_id, _, _)) = page.last() else {
+            break;
         };
-        let key = path_comparison_key(&canonical);
-        let Some(root) = roots.iter().find_map(|(root, root_key)| {
-            (key.strip_prefix(root_key).ok()?.components().count() == 1).then_some(root)
-        }) else {
-            continue;
-        };
-        if directory_identity(&canonical).as_deref() != Ok(identity.as_str()) {
-            continue;
-        }
-        let Ok(parent) = Directory::open(root) else {
-            continue;
-        };
-        match crate::router::remove_dir_all(&parent, &canonical) {
-            Ok(()) => removed += 1,
-            // Uncertain ownership or a locked tree keeps the directory;
-            // anything else is transient and worth a retry.
-            Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => continue,
-            Err(error) => {
-                return Err(Error::new(
-                    ErrorCode::PlatformIo,
-                    format!("remove stand chat directory; retry stand down: {error}"),
-                ));
+        after_id.clone_from(last_id);
+        for (_, path, identity) in &page {
+            let path = Path::new(path);
+            let Some((parent, name)) = path.parent().zip(path.file_name()) else {
+                continue;
+            };
+            let parent_key = path_comparison_key(parent);
+            if let Some((root, _)) = roots.iter().find(|(_, key)| *key == parent_key) {
+                remove_recorded_stand_chat(root, name, identity)?;
             }
         }
     }
-    for (root, _) in &roots {
-        let mut entries = match fs::read_dir(root) {
-            Ok(entries) => entries,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(error) => {
-                return Err(Error::new(
-                    ErrorCode::PlatformIo,
-                    format!("inspect stand chats root; retry stand down: {error}"),
-                ));
-            }
-        };
-        if entries.next().is_some() {
-            continue;
-        }
-        let Some(parent_path) = root.parent() else {
-            continue;
-        };
-        let Ok(parent) = Directory::open(parent_path) else {
-            continue;
-        };
-        match crate::router::remove_dir_all(&parent, root) {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => continue,
-            Err(error) => {
-                return Err(Error::new(
-                    ErrorCode::PlatformIo,
-                    format!("remove stand chats root; retry stand down: {error}"),
-                ));
-            }
+    for (root, _) in roots {
+        if let Some(root) = std::sync::Arc::into_inner(root) {
+            remove_empty_chats_root(root)?;
         }
     }
-    Ok(removed)
+    Ok(())
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+pub fn cleanup_stand_chats(_stand_root: &Path) -> Result<()> {
+    Ok(())
+}
+
+#[cfg(windows)]
+fn remove_recorded_stand_chat(
+    root: &std::sync::Arc<Directory>,
+    name: &std::ffi::OsStr,
+    identity: &str,
+) -> Result<()> {
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    let path = root.path.join(name);
+    match CleanupTree::open(std::sync::Arc::clone(root), &path, deadline, false) {
+        Ok(tree) if tree.identity == identity => {
+            tree.remove(|| false).map_err(|error| {
+                Error::new(
+                    ErrorCode::PlatformIo,
+                    format!(
+                        "remove stand chat directory; retry stand down: {}",
+                        error.message
+                    ),
+                )
+            })?;
+        }
+        Err(error) if error.code == ErrorCode::Busy => return Err(error),
+        _ => {}
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn remove_recorded_stand_chat(
+    root: &Directory,
+    name: &std::ffi::OsStr,
+    identity: &str,
+) -> Result<()> {
+    root.cleanup_staged_directory(name, identity, |stage, path| {
+        crate::router::remove_dir_all(stage, path)?;
+        Ok(true)
+    })
+}
+
+#[cfg(windows)]
+fn remove_empty_chats_root(root: Directory) -> Result<()> {
+    match root.try_remove_empty() {
+        Ok(_) => Ok(()),
+        Err(error)
+            if matches!(
+                error.code,
+                ErrorCode::IdentityChanged | ErrorCode::NotAllowed
+            ) =>
+        {
+            Ok(())
+        }
+        Err(error) => Err(error),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn remove_empty_chats_root(root: Directory) -> Result<()> {
+    if root.entries().map_err(chat_cleanup_io)?.next().is_some() {
+        return Ok(());
+    }
+    let Some((parent, name)) = root.path.parent().zip(root.path.file_name()) else {
+        return Ok(());
+    };
+    let parent = Directory::open(parent)?;
+    parent.cleanup_staged_directory(name, &root.identity()?, |stage, path| match fs::remove_dir(
+        stage.direct_child_path(path)?,
+    ) {
+        Ok(()) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::DirectoryNotEmpty => Ok(false),
+        Err(error) => Err(error),
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn chat_cleanup_io(error: std::io::Error) -> Error {
+    Error::new(
+        ErrorCode::PlatformIo,
+        format!("inspect stand chats root: {error}"),
+    )
 }
 
 pub async fn cleanup_stand_external_git(
@@ -3270,7 +3312,6 @@ pub(crate) async fn apply_stand_artifact(
         true,
     ))
     .await?;
-    cleanup_stand_chats(stand_root)?;
     if report.has_retained_or_unknown() {
         let (code, detail) = report.first_blocker_reason();
         return Err(Error::new(code, detail));
@@ -3290,6 +3331,7 @@ pub(crate) async fn apply_stand_artifact(
     tokio::task::spawn_blocking(move || {
         let _transition = transition;
         let _removal = removal;
+        cleanup_stand_chats(&pinned.root)?;
         remove_pinned_offline_stand_root(pinned, offline, scratch_identity.as_deref())?;
         remove_stand_registration(&registry, &reg_name)
     })

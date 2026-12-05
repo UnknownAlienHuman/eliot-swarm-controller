@@ -521,22 +521,23 @@ async fn down_inner(path: &Path, pruner: Option<&StandPruneAgent>) -> Result<Dow
     let cleanup = if read_only_copy {
         StandExternalCleanupReport::default()
     } else {
-        let report = Box::pin(cleanup_stand_external_git(
+        Box::pin(cleanup_stand_external_git(
             &root,
             &registry,
             &reg_name,
             &mut record,
         ))
         .await
-        .map_err(Failure::for_mutation)?;
-        cleanup_stand_chats(&root).map_err(Failure::for_mutation)?;
-        report
+        .map_err(Failure::for_mutation)?
     };
     let state = if cleanup.has_retained_or_unknown() {
         "retained"
     } else {
         record.removing_pid = Some(daemon_pid.unwrap_or_default());
         write_stand_registration(&registry, &reg_name, &record).map_err(Failure::for_read)?;
+        if !read_only_copy && !unpublished {
+            cleanup_stand_chats(&root).map_err(Failure::for_mutation)?;
+        }
         remove_offline_stand_root(&root, offline).map_err(Failure::for_read)?;
         remove_stand_registration(&registry, &reg_name).map_err(Failure::for_read)?;
         "removed"
