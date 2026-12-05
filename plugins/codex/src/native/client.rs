@@ -5,8 +5,9 @@
 //! labels, the Codex response-error mapping (every native request error proves
 //! non-admission), and the stderr regression test.
 
+use super::WORKSPACE_ROUTING_TIMEOUT_LOCATION;
 use eliot_core::ErrorCode;
-use eliot_core::{Error, Result};
+use eliot_core::{Error, FailureOrigin, Result};
 use eliot_plugin::native_stdio::{
     NativeJsonRpcErrorBody, NativeStdioConfig, StdioClient, StdioProcess,
 };
@@ -39,6 +40,12 @@ impl NativeStdioConfig for CodexStdioConfig {
     ];
 
     fn map_response_error(error: NativeJsonRpcErrorBody) -> Result<Value> {
+        if error.code == -32603 && error.message == "workspace routing discovery timed out" {
+            return Err(Error::new(ErrorCode::NativeRejected, error.message)
+                .with_received_rpc_code(error.code)
+                .with_where(WORKSPACE_ROUTING_TIMEOUT_LOCATION)
+                .with_origin(FailureOrigin::Provider, "Codex JSON-RPC -32603"));
+        }
         let location = if error.code == -32601 {
             "plugin.codex.native.response.method_not_found"
         } else {

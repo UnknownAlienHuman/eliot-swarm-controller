@@ -84,13 +84,30 @@ pub(super) async fn persist_report_event(router: &Router, delivery: &FrozenRepor
     }
 }
 
-pub(super) async fn persist_and_notify(router: &Router, delivery: &FrozenReport) -> Result<()> {
+pub(super) enum NoticeDelivery {
+    Settled,
+    Skipped,
+}
+
+pub(super) async fn persist_and_notify(
+    router: &Router,
+    delivery: &FrozenReport,
+) -> Result<NoticeDelivery> {
     persist_report_event(router, delivery).await?;
+    if delivery.report.reason == "children_unattended" {
+        return send_child_notice(
+            router,
+            &delivery.report,
+            &delivery.supervisor_mail_id,
+            &delivery.owner_notify_id,
+        )
+        .await;
+    }
     if matches!(
         delivery.report.reason.as_str(),
         "no_progress" | "no_code_progress"
     ) {
-        return Ok(());
+        return Ok(NoticeDelivery::Settled);
     }
     send_notice(
         router,
@@ -98,7 +115,8 @@ pub(super) async fn persist_and_notify(router: &Router, delivery: &FrozenReport)
         &delivery.supervisor_mail_id,
         &delivery.owner_notify_id,
     )
-    .await
+    .await?;
+    Ok(NoticeDelivery::Settled)
 }
 /// Persist one frozen loss-evidence delivery. The deterministic mutation ids
 /// replay the retained emit when this loss was already reported (a retained
@@ -277,9 +295,6 @@ pub(super) async fn send_notice(
     mail_id: &str,
     owner_id: &str,
 ) -> Result<()> {
-    if report.reason == "children_unattended" {
-        return send_child_notice(router, report, mail_id, owner_id).await;
-    }
     let title = match report.phase {
         ReportPhase::Incident => "Agent attention",
         ReportPhase::Recovery => "Agent attention recovered",
@@ -301,23 +316,23 @@ async fn send_child_notice(
     report: &AttentionReport,
     mail_id: &str,
     owner_id: &str,
-) -> Result<()> {
+) -> Result<NoticeDelivery> {
     let (Some(suspicion_ms), ReportPhase::Incident) = (report.suspicion_window_ms, report.phase)
     else {
-        return Ok(());
+        return Ok(NoticeDelivery::Skipped);
     };
     let mut store = router.inner.store.lock().await;
     let thread = attention_thread(&report.incident_id);
     if store.swarm_mail_receipt_matches_thread(mail_id, &thread)?
         || store.attention_owner_notice_exists(&report.incident_id)?
     {
-        return Ok(());
+        return Ok(NoticeDelivery::Settled);
     }
     let Some(parent) = store.get_agent(&report.agent_id)? else {
-        return Ok(());
+        return Ok(NoticeDelivery::Skipped);
     };
     if parent.generation != report.generation {
-        return Ok(());
+        return Ok(NoticeDelivery::Skipped);
     }
     let now = super::now_ms();
     let mut checks = Vec::new();
@@ -348,7 +363,7 @@ async fn send_child_notice(
         }
     }
     if checks.is_empty() {
-        return Ok(());
+        return Ok(NoticeDelivery::Skipped);
     }
     let text = format!(
         "Check {}'s native child turns.\n{}",
@@ -362,7 +377,7 @@ async fn send_child_notice(
         )
     {
         drop(store);
-        return route_notice(
+        route_notice(
             router,
             None,
             mail_id,
@@ -371,7 +386,8 @@ async fn send_child_notice(
             "Agent attention",
             text,
         )
-        .await;
+        .await?;
+        return Ok(NoticeDelivery::Settled);
     }
     let request = MailSendRequest {
         wake: true,
@@ -392,7 +408,7 @@ async fn send_child_notice(
     )?;
     drop(store);
     router.mail_send_finish(&request, change).await?;
-    Ok(())
+    Ok(NoticeDelivery::Settled)
 }
 
 async fn route_notice(

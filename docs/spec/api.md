@@ -2304,6 +2304,10 @@ Changed evidence returns `conflict`. Retrying the same write id and review
 returns the stored result. Settlement records the proven outcome without
 replaying the external effect.
 
+`restart_custody_seq` identifies the exact restart custody receipt for the Stop
+generation. It lets the daemon settle the Stop in the background or on apply
+while retaining the native turn result for separate readback.
+
 A proven stop entry may also carry `interrupt_fallback` for its exact linked
 Owner interrupt. It is eligible only when the retained `interrupt_stop` link
 binds the same Agent, generation and exact turn (including an empty binding),

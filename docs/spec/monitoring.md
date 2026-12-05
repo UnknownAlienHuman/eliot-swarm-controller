@@ -1202,7 +1202,9 @@ responsible for that cohort. Other reports go to the subject's live manager.
 The Owner receives the notice when no such manager can act. Before admitting
 child mail, the daemon rechecks the current generation, direct registration,
 and stalled or lost activity under the Store guard. A notice names the
-remaining children and includes the `swarm result` command. The implementation uses
+remaining children and includes the `swarm result` command. If the recheck
+finds no actionable child, it retires the undelivered incident so a later
+stall on the same turn can open a new incident. The implementation uses
 [native registrations](../../crates/eliot-store/src/native_children.rs), the
 [read authorizer](../../crates/eliot-daemon/src/router/hierarchy.rs), and the
 [notice delivery path](../../crates/eliot-daemon/src/router/attention/delivery.rs).
