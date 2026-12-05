@@ -8,6 +8,16 @@ use super::tasks::{
 };
 use super::*;
 
+pub(crate) const REMOTE_IMPORT_WORK: &str = "
+    FROM tasks t JOIN task_attempts a ON a.attempt_id=t.current_attempt_id
+    JOIN task_remote_runtimes rr ON rr.swarm_task_id=t.id
+    WHERE (t.status='running' OR (t.status='held' AND t.held_reason='infra:cloud_import'))
+      AND t.result IS NULL
+      AND rr.terminal_id IS NOT NULL AND rr.state_class='terminal_ok' AND rr.orphan=0
+      AND rr.result_branch IS NOT NULL AND rr.result_oid IS NOT NULL
+      AND t.rev=rr.rev AND t.gen=rr.gen AND t.current_attempt_id=rr.attempt_id
+      AND a.status='stopped' AND a.role='executor' AND a.native_work='observed'";
+
 mod admission_gate;
 mod analysis;
 pub(crate) use analysis::accepted_code_review_on;
@@ -3999,6 +4009,8 @@ pub(super) mod runtime {
                           AND task_id NOT IN (SELECT value FROM json_each(?2))
                         UNION ALL SELECT task_id,deadline FROM local_infra_retries
                           WHERE task_id NOT IN (SELECT value FROM json_each(?2))
+                        UNION ALL SELECT t.id,rr.next_poll_at_ms {REMOTE_IMPORT_WORK} AND ?4
+                          AND t.id NOT IN (SELECT value FROM json_each(?2))
                         UNION ALL SELECT task_id,CASE WHEN state='planned' THEN updated_at ELSE updated_at+30000 END
                           FROM task_detector_steers WHERE ?4 AND state IN ('planned','sending','unknown')
                         UNION ALL SELECT task_id,deadline FROM ({TASK_WORKSPACE_CLEANUPS}) WHERE ?4

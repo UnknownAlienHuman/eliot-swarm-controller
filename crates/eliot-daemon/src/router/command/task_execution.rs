@@ -229,7 +229,7 @@ impl Router {
                         (TaskDispatch::Steer(steer),Ok(())) => queue.push(steer.scope.task),
                         (TaskDispatch::InfraProbe(_),Ok(())) => {}
                         (TaskDispatch::Runtime(scope) | TaskDispatch::CloudPoll(scope),Ok(())) => {
-                            if self.inner.store.lock().await.has_task_result_work(&scope.task)? {
+                            if self.inner.store.lock().await.has_task_result_work(&scope.task, now_ms())? {
                                 queue.push(scope.task);
                             }
                         }
@@ -268,7 +268,7 @@ impl Router {
         for key in store.task_aggregate_work_keys()? {
             queue.push(key);
         }
-        for key in store.task_result_work_keys()? {
+        for key in store.task_result_work_keys(now_ms())? {
             queue.push(key);
         }
         for runtime in store.due_remote_task_runtimes(now_ms(), BATCH)? {
@@ -335,7 +335,7 @@ impl Router {
             if let Some(runtime) = store.next_remote_task_runtime(task_id, now_ms())? {
                 return Ok(Some(TaskDispatch::CloudPoll(runtime.scope)));
             }
-            if store.has_task_result_work(task_id)? {
+            if store.has_task_result_work(task_id, now_ms())? {
                 return Ok(Some(TaskDispatch::Result(task_id.to_owned())));
             }
             if store.task_analysis_subject(task_id)?.is_some() {

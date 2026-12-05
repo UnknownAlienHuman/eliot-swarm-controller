@@ -18,6 +18,35 @@ pub(crate) struct TaskWorkspaceResult {
 }
 
 impl WorkspaceManager {
+    /// Read the dedicated cloud Task pin. The presence of the object alone is
+    /// not evidence that this generation pinned it.
+    pub(crate) async fn cloud_task_result_is_pinned(
+        &self,
+        scope: &CommandScope,
+        input: &WorkspacePreparationInput,
+        oid: &str,
+    ) -> Result<bool> {
+        if !eliot_core::api::is_git_oid(oid) {
+            return Err(problem(
+                ErrorCode::SourceIntegrity,
+                "Cloud result has an invalid pinned OID",
+            ));
+        }
+        scope.validate()?;
+        let reference = cloud_task_result_ref(scope);
+        let root = Path::new(&input.repo_path);
+        let git = GitProbe::new()?;
+        let existing = read_cloud_task_result_pin(&git, root, &reference).await?;
+        match existing {
+            None => Ok(false),
+            Some(existing) if existing == oid => Ok(true),
+            Some(_) => Err(problem(
+                ErrorCode::Conflict,
+                "Cloud result ref is already pinned to a different OID",
+            )),
+        }
+    }
+
     /// Pin an authenticated cloud result into the registered Project's shared
     /// object database without checking it out into an executor Workspace.
     pub(crate) async fn pin_cloud_task_result(
@@ -33,7 +62,7 @@ impl WorkspaceManager {
             ));
         }
         scope.validate()?;
-        let reference = format!("refs/swarm/cloud/{}-g{}", scope.task, scope.r#gen);
+        let reference = cloud_task_result_ref(scope);
         let root = Path::new(&input.repo_path);
         let git = GitProbe::new()?;
         let deadline = Instant::now() + CLEANUP_TIME;
@@ -50,15 +79,9 @@ impl WorkspaceManager {
                 "Pinned cloud result commit is unavailable in the registered Project",
             ));
         }
-        let existing = git
-            .workspace_command(
-                root,
-                &["rev-parse", "--verify", &format!("{reference}^{{commit}}")],
-                deadline,
-            )
-            .await?;
-        if existing.code == 0 {
-            if String::from_utf8_lossy(&existing.stdout).trim() != oid {
+        let existing = read_cloud_task_result_pin(&git, root, &reference).await?;
+        if let Some(existing) = existing {
+            if existing != oid {
                 return Err(problem(
                     ErrorCode::Conflict,
                     "Cloud result ref is already pinned to a different OID",
@@ -68,20 +91,16 @@ impl WorkspaceManager {
             let created = git
                 .workspace_command(root, &["update-ref", &reference, oid, ""], deadline)
                 .await?;
-            if created.code != 0 {
-                let reread = git
-                    .workspace_command(
-                        root,
-                        &["rev-parse", "--verify", &format!("{reference}^{{commit}}")],
-                        deadline,
-                    )
-                    .await?;
-                if reread.code != 0 || String::from_utf8_lossy(&reread.stdout).trim() != oid {
-                    return Err(problem(
-                        ErrorCode::Conflict,
-                        "Cloud result ref could not be safely pinned",
-                    ));
-                }
+            if created.code != 0
+                && read_cloud_task_result_pin(&git, root, &reference)
+                    .await?
+                    .as_deref()
+                    != Some(oid)
+            {
+                return Err(problem(
+                    ErrorCode::Conflict,
+                    "Cloud result ref could not be safely pinned",
+                ));
             }
         }
         let tree_ref = format!("{oid}^{{tree}}");
@@ -761,6 +780,41 @@ impl WorkspaceManager {
             }
         }
     }
+}
+
+fn cloud_task_result_ref(scope: &CommandScope) -> String {
+    format!("refs/swarm/cloud/{}-g{}", scope.task, scope.r#gen)
+}
+
+async fn read_cloud_task_result_pin(
+    git: &GitProbe,
+    root: &Path,
+    reference: &str,
+) -> Result<Option<String>> {
+    let pin = git
+        .workspace_command(
+            root,
+            &["rev-parse", "--verify", "--quiet", reference],
+            Instant::now() + CLEANUP_TIME,
+        )
+        .await?;
+    if pin.code == 1 {
+        return Ok(None);
+    }
+    if pin.code != 0 {
+        return Err(problem(
+            ErrorCode::Unavailable,
+            "Cloud result pin could not be read",
+        ));
+    }
+    let oid = String::from_utf8_lossy(&pin.stdout).trim().to_owned();
+    if !eliot_core::api::is_git_oid(&oid) {
+        return Err(problem(
+            ErrorCode::SourceIntegrity,
+            "Cloud result pin does not resolve to an object",
+        ));
+    }
+    Ok(Some(oid))
 }
 
 fn wip_identity_changed() -> Error {
