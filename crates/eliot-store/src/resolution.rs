@@ -21,6 +21,7 @@
 mod evidence;
 use eliot_core::ErrorCode;
 pub use evidence::RemovalEvidence;
+pub(super) use evidence::settle_proven_owner_stop_tx;
 
 use super::{
     Change, CommandRecord, Error, MAX_EVENT_BYTES, Result, Store, canonical, command_binding,
