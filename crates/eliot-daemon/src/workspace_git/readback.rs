@@ -433,13 +433,6 @@ pub(crate) struct CheckoutReadStamp {
     index: Option<[u8; 32]>,
 }
 
-#[cfg(windows)]
-impl CheckoutReadStamp {
-    pub(super) fn has_index(&self) -> bool {
-        self.index.is_some()
-    }
-}
-
 impl DiffCheckout {
     pub(crate) fn open(workspace: &str, expected_common: Option<&str>) -> Result<Self> {
         let rejected = || {
@@ -484,6 +477,14 @@ impl DiffCheckout {
             git_dir: &self.git_dir.path,
             common_dir: &self.common_dir.path,
         }
+    }
+
+    #[cfg(windows)]
+    pub(super) fn pin_cache_index(&self) -> Result<(eliot_plugin::FileIdentity, fs::File)> {
+        let index = self.git_dir.pinned_file("index")?;
+        let identity = eliot_plugin::file_identity(&index)
+            .map_err(|_| problem(ErrorCode::Unavailable, "cannot identify the Git index"))?;
+        Ok((identity, index))
     }
 
     #[cfg(windows)]

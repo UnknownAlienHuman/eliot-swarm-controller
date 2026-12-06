@@ -456,6 +456,15 @@ impl Directory {
         Ok(file)
     }
 
+    /// Open a regular file for reading while denying writes and replacement.
+    #[cfg(windows)]
+    pub(crate) fn pinned_file(&self, name: &str) -> Result<File> {
+        plain(name)?;
+        let file = native::open_pinned_file(self.handle(), name.as_ref()).map_err(io)?;
+        check(&file, false)?;
+        Ok(file)
+    }
+
     #[cfg(windows)]
     pub(crate) fn shared_file(&self, name: &str) -> Result<File> {
         plain(name)?;
@@ -1656,6 +1665,17 @@ mod native {
 
     pub(super) fn open_measure(parent: &File, name: &OsStr, directory: bool) -> io::Result<File> {
         open_mode(parent, name, directory, false, false, true)
+    }
+
+    pub(super) fn open_pinned_file(parent: &File, name: &OsStr) -> io::Result<File> {
+        open_relative(
+            parent,
+            name,
+            GENERIC_READ | SYNCHRONIZE,
+            FILE_SHARE_READ,
+            FILE_OPEN,
+            FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT,
+        )
     }
 
     pub(super) fn open_measure_file(parent: &File, name: &OsStr) -> io::Result<File> {

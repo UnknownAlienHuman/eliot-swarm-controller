@@ -256,6 +256,7 @@ pub(crate) struct ScratchReclaimScan {
 pub(crate) struct CacheGitCheck {
     checkout: DiffCheckout,
     stamp: CheckoutReadStamp,
+    index_identity: eliot_plugin::FileIdentity,
 }
 
 #[cfg(windows)]
@@ -270,24 +271,28 @@ impl CacheGitCheck {
         Ok(())
     }
 
-    pub(crate) fn lock_for_removal(&self) -> Result<Vec<DirectoryLock>> {
+    pub(crate) fn lock_for_removal(&self) -> Result<(Vec<DirectoryLock>, fs::File)> {
         let locks = self.checkout.lock_cache_metadata(&self.stamp)?;
-        self.confirm()?;
-        Ok(locks)
+        Ok((locks, self.confirm_with_index_pin()?))
     }
 
     pub(crate) fn confirm(&self) -> Result<()> {
+        self.confirm_with_index_pin().map(drop)
+    }
+
+    fn confirm_with_index_pin(&self) -> Result<fs::File> {
         let checkout = DiffCheckout::open(
             &path_text(&self.checkout.root.path)?,
             Some(&path_text(self.checkout.binding().common_dir)?),
         )?;
-        if checkout.read_stamp()? != self.stamp {
+        let (index_identity, index_pin) = checkout.pin_cache_index()?;
+        if index_identity != self.index_identity || checkout.read_stamp()? != self.stamp {
             return Err(problem(
                 ErrorCode::IdentityChanged,
                 "Git checkout changed before cache reclaim",
             ));
         }
-        Ok(())
+        Ok(index_pin)
     }
 }
 
@@ -1559,21 +1564,20 @@ impl WorkspaceGit {
         deadline: Instant,
     ) -> Result<CacheGitCheck> {
         let checkout = DiffCheckout::open(&path_text(root)?, Some(common_dir))?;
+        // Git lists a missing index as empty. Keep the stamped index in place
+        // while Git lists its paths, including staged-only files.
+        let (index_identity, _index_pin) = checkout.pin_cache_index()?;
         let stamp = checkout.read_stamp()?;
-        // Git treats an absent index as empty. Cleanup cannot distinguish
-        // that from a temporarily missing index with staged paths.
-        if !stamp.has_index() {
-            return Err(problem(
-                ErrorCode::Unavailable,
-                "Git index is missing before cache reclaim",
-            ));
-        }
         let tracked = self
             .git
             .tracked_workspace_paths(root, checkout.binding(), &stamp.head, deadline)
             .await?;
         exclude_tracked_directories(root, directories, &tracked, deadline)?;
-        let check = CacheGitCheck { checkout, stamp };
+        let check = CacheGitCheck {
+            checkout,
+            stamp,
+            index_identity,
+        };
         check.confirm()?;
         Ok(check)
     }
