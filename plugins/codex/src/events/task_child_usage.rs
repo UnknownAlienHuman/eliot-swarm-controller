@@ -7,8 +7,11 @@ use super::*;
 pub(crate) struct TaskChildUsageTracker {
     root_thread: String,
     confirmed: HashMap<String, (eliot_core::CommandScope, String)>,
-    pending: HashMap<String, Vec<(String, Value)>>,
+    pending: HashMap<String, Vec<(String, Value, usize)>>,
     pending_bytes: usize,
+    pending_frames: usize,
+    pending_delta_bytes: usize,
+    pending_delta_frames: usize,
     turns: BTreeMap<(String, String), TaskChildTurnUsage>,
 }
 
@@ -29,6 +32,10 @@ impl TaskChildUsageTracker {
     const MAX_THREADS: usize = 256;
     const MAX_PENDING_FRAMES: usize = 128;
     const MAX_PENDING_BYTES: usize = 256 * 1024;
+    // Reconstructable usage/model updates must not crowd out spawn structure
+    // or terminal evidence while the child's parent binding is still unknown.
+    const MAX_PENDING_DELTA_FRAMES: usize = 64;
+    const MAX_PENDING_DELTA_BYTES: usize = 64 * 1024;
     const MAX_TURNS: usize = 1024;
 
     pub(crate) fn new(root_thread: String) -> Self {
@@ -37,6 +44,9 @@ impl TaskChildUsageTracker {
             confirmed: HashMap::new(),
             pending: HashMap::new(),
             pending_bytes: 0,
+            pending_frames: 0,
+            pending_delta_bytes: 0,
+            pending_delta_frames: 0,
             turns: BTreeMap::new(),
         }
     }
@@ -83,13 +93,17 @@ impl TaskChildUsageTracker {
             self.confirmed
                 .insert(receiver.clone(), (origin.0.clone(), origin.1.to_owned()));
             if let Some(frames) = self.pending.remove(&receiver) {
-                for frame in frames {
-                    let size = serde_json::to_vec(&frame.1).map_or(0, |bytes| bytes.len());
-                    self.pending_bytes = self.pending_bytes.saturating_sub(size);
+                for (method, params, size) in frames {
+                    self.pending_bytes -= size;
+                    self.pending_frames -= 1;
+                    if !is_structural_frame(&method) {
+                        self.pending_delta_bytes -= size;
+                        self.pending_delta_frames -= 1;
+                    }
                     released.push(TaskChildFrame {
                         thread: receiver.clone(),
-                        method: frame.0,
-                        params: frame.1,
+                        method,
+                        params,
                     });
                 }
             }
@@ -133,15 +147,40 @@ impl TaskChildUsageTracker {
         }
         if !self.confirmed.contains_key(thread) {
             let bytes = serde_json::to_vec(&params).map_or(Self::MAX_PENDING_BYTES, |b| b.len());
-            let count: usize = self.pending.values().map(Vec::len).sum();
-            if count < Self::MAX_PENDING_FRAMES
+            let structural = is_structural_frame(method);
+            if structural {
+                while (self.pending_frames >= Self::MAX_PENDING_FRAMES
+                    || self.pending_bytes.saturating_add(bytes) > Self::MAX_PENDING_BYTES)
+                    && self.evict_pending_delta()
+                {}
+                if self.pending_frames >= Self::MAX_PENDING_FRAMES
+                    || self.pending_bytes.saturating_add(bytes) > Self::MAX_PENDING_BYTES
+                {
+                    return Err(Error::new(
+                        ErrorCode::SourceIntegrity,
+                        "Codex child structural facts exceeded the pre-bind buffer",
+                    ));
+                }
+            }
+            let delta_room = structural
+                || (self.pending_delta_frames < Self::MAX_PENDING_DELTA_FRAMES
+                    && self.pending_delta_bytes.saturating_add(bytes)
+                        <= Self::MAX_PENDING_DELTA_BYTES);
+            if delta_room
+                && self.pending_frames < Self::MAX_PENDING_FRAMES
                 && self.pending_bytes.saturating_add(bytes) <= Self::MAX_PENDING_BYTES
             {
                 self.pending_bytes += bytes;
-                self.pending
-                    .entry(thread.to_owned())
-                    .or_default()
-                    .push((method.to_owned(), params));
+                self.pending_frames += 1;
+                if !structural {
+                    self.pending_delta_bytes += bytes;
+                    self.pending_delta_frames += 1;
+                }
+                self.pending.entry(thread.to_owned()).or_default().push((
+                    method.to_owned(),
+                    params,
+                    bytes,
+                ));
             }
             return Ok(None);
         }
@@ -261,6 +300,29 @@ impl TaskChildUsageTracker {
         self.snapshot(&key).map(Some)
     }
 
+    fn evict_pending_delta(&mut self) -> bool {
+        self.evict_pending_where(|method| !is_structural_frame(method))
+    }
+
+    fn evict_pending_where(&mut self, should_evict: impl Fn(&str) -> bool) -> bool {
+        for frames in self.pending.values_mut() {
+            if let Some(index) = frames
+                .iter()
+                .position(|(method, _, _)| should_evict(method))
+            {
+                let (method, _, bytes) = frames.remove(index);
+                self.pending_bytes -= bytes;
+                self.pending_frames -= 1;
+                if !is_structural_frame(&method) {
+                    self.pending_delta_bytes -= bytes;
+                    self.pending_delta_frames -= 1;
+                }
+                return true;
+            }
+        }
+        false
+    }
+
     pub(crate) fn set_model_readback(
         &mut self,
         thread: &str,
@@ -317,6 +379,13 @@ impl TaskChildUsageTracker {
             ts: None,
         })
     }
+}
+
+pub(crate) fn is_structural_frame(method: &str) -> bool {
+    matches!(
+        method,
+        "item/started" | "item/completed" | "turn/started" | "turn/completed" | "error"
+    )
 }
 
 fn valid_identity(value: &str) -> bool {

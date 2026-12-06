@@ -44,6 +44,7 @@ use eliot_plugin::{
     DiscoverParams, InitializeParams, MAX_EVENT_BYTES, MAX_TEXT_BYTES, ObserverAttachParams,
     ObserverDetachParams, ObserverSnapshotParams, Peer, PeerClient, PluginManifest, RpcRequest,
     native_transport::NATIVE_QUEUE_OVERFLOW_AT_EOF,
+    native_transport::NativeFrameReceiver,
     protocol::{
         AgentStartBlocker, ArchivedResumeBinding, NativeArchiveParams, NativeTurnEvidenceRequest,
         ProfileStoreParams, stream_sources,
@@ -1101,7 +1102,7 @@ async fn retire_agent_runtime(session: &mut AgentSession) -> Result<()> {
 }
 
 async fn serve_task_facts(
-    frames: mpsc::Receiver<NativeFrame>,
+    frames: NativeFrameReceiver<NativeFrame>,
     stream: watch::Receiver<StreamState>,
     native: NativeClient,
     thread_id: String,
@@ -1120,7 +1121,7 @@ async fn serve_task_facts(
 }
 
 async fn observe_task_facts(
-    mut frames: mpsc::Receiver<NativeFrame>,
+    mut frames: NativeFrameReceiver<NativeFrame>,
     mut stream: watch::Receiver<StreamState>,
     native: NativeClient,
     thread_id: String,
@@ -1134,7 +1135,9 @@ async fn observe_task_facts(
     // A notification may precede the turn/start response. Hold it while the
     // exact turn ID is unknown and release it only after binding succeeds.
     let mut pending: VecDeque<(String, Value, Option<events::TaskClock>)> = VecDeque::new();
-    let mut pending_bytes = 0;
+    let mut pending_bytes = 0_usize;
+    let mut pending_delta_bytes = 0_usize;
+    let mut pending_delta_frames = 0;
     let mut fact_state: Option<events::TaskFactState> = None;
     let mut bound_turn: Option<(CommandScope, String)> = None;
     let mut previous_terminal = None;
@@ -1208,10 +1211,14 @@ async fn observe_task_facts(
                 }
             }
             pending_bytes = 0;
+            pending_delta_bytes = 0;
+            pending_delta_frames = 0;
             turn_readback |= std::mem::take(&mut prebind_gap);
         } else if matches!(&turn, TaskEventTurn::Idle) {
             pending.clear();
             pending_bytes = 0;
+            pending_delta_bytes = 0;
+            pending_delta_frames = 0;
             prebind_gap = false;
         }
         let now = events::task_clock_now()?;
@@ -1436,11 +1443,32 @@ async fn observe_task_facts(
                         )
                     })?
                     .len();
-                prebind_gap |= pending.len() >= 64
-                    || pending_bytes + bytes > eliot_core::limits::MAX_SOURCE_BATCH_BYTES;
-                if !prebind_gap {
+                let structural = events::is_structural_frame(&method);
+                let fits_global = pending.len() < 128
+                    && pending_bytes.saturating_add(bytes)
+                        <= eliot_core::limits::MAX_SOURCE_BATCH_BYTES;
+                if structural {
+                    if !fits_global {
+                        return Err(Error::new(
+                            ErrorCode::SourceIntegrity,
+                            "Task native structural facts exceeded the pre-bind buffer",
+                        ));
+                    }
                     pending_bytes += bytes;
                     pending.push_back((method, params, observed_at));
+                } else if !prebind_gap
+                    && pending_delta_frames < 64
+                    && pending_delta_bytes.saturating_add(bytes) <= 64 * 1024
+                    && fits_global
+                {
+                    pending_bytes += bytes;
+                    pending_delta_bytes += bytes;
+                    pending_delta_frames += 1;
+                    pending.push_back((method, params, observed_at));
+                } else {
+                    // Reconstructable deltas can be recovered after binding;
+                    // preserve structural facts and force native terminal readback.
+                    prebind_gap = true;
                 }
             }
             TaskEventTurn::Bound {

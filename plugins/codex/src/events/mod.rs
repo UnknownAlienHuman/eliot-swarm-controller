@@ -1,6 +1,6 @@
 mod children;
 mod task_child_usage;
-pub(crate) use task_child_usage::{TaskChildFrame, TaskChildUsageTracker};
+pub(crate) use task_child_usage::{TaskChildFrame, TaskChildUsageTracker, is_structural_frame};
 mod warnings;
 use self::children::{
     ChildReadback, ChildState, ChildThreads, UnavailableChild, spawned_item_id,
@@ -23,6 +23,7 @@ use eliot_plugin::{
     event_actor::{EventActor, StopDrain, StopRequest},
     event_buffer::{BufferedRpcFrame as BufferedNativeFrame, EarlyEventBuffer},
     native_data::{UNCLASSIFIED_NATIVE_EVENT, unclassified},
+    native_transport::NativeFrameReceiver,
     protocol::MAX_COMMAND_ID_BYTES,
     session::{
         EVENT_DEADLINE, MessageCommit, StreamSource, attach_final_text,
@@ -348,7 +349,7 @@ enum Control {
     },
     ReplaceTransport {
         native: NativeClient,
-        frames: mpsc::Receiver<NativeFrame>,
+        frames: Box<NativeFrameReceiver<NativeFrame>>,
         stream: watch::Receiver<StreamState>,
         reply: oneshot::Sender<Result<()>>,
     },
@@ -465,7 +466,7 @@ struct EventProcessor {
 }
 
 pub(crate) fn spawn(
-    frames: mpsc::Receiver<NativeFrame>,
+    frames: NativeFrameReceiver<NativeFrame>,
     stream: watch::Receiver<StreamState>,
     native: NativeClient,
     host: PeerClient,
@@ -616,12 +617,12 @@ impl EventHandle {
     pub(crate) async fn replace_transport(
         &self,
         native: NativeClient,
-        frames: mpsc::Receiver<NativeFrame>,
+        frames: NativeFrameReceiver<NativeFrame>,
         stream: watch::Receiver<StreamState>,
     ) -> Result<()> {
         self.send(|reply| Control::ReplaceTransport {
             native,
-            frames,
+            frames: Box::new(frames),
             stream,
             reply,
         })
@@ -3281,7 +3282,7 @@ fn has_non_user_items(items: &[NativeThreadItem]) -> bool {
 }
 
 async fn run(
-    mut frames: mpsc::Receiver<NativeFrame>,
+    mut frames: NativeFrameReceiver<NativeFrame>,
     mut stream: watch::Receiver<StreamState>,
     mut processor: EventProcessor,
     mut controls: mpsc::Receiver<Control>,
@@ -3307,7 +3308,7 @@ async fn run(
                             Err(Error::new(ErrorCode::Unknown, "Codex old event stream has not drained"))
                         };
                         if result.is_ok() {
-                            frames = replacement;
+                            frames = *replacement;
                             stream = replacement_stream;
                             processor.native = native;
                             processor.stop_drain = StopDrain::default();

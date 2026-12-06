@@ -753,7 +753,7 @@ impl Router {
                 Some(proof.clone())
             } else {
                 #[cfg(any(windows, target_os = "linux"))]
-                if adopt {
+                if adopt && !intent.initial_turn_proven_unsent() {
                     match self
                         .inner
                         .plugin_host
@@ -921,7 +921,9 @@ impl Router {
             return self.finish_local_task_stop(&intent, proof, shutdown).await;
         }
         match intent.intent_kind {
-            TaskIntentKind::Start if intent.recovery_deferred => {
+            TaskIntentKind::Start
+                if intent.recovery_deferred || intent.initial_turn_proven_unsent() =>
+            {
                 if let Err(error) = self.reconcile_task_start(&intent, true).await {
                     return self
                         .defer_task_intent(
@@ -1266,9 +1268,10 @@ impl Router {
                     )?;
                     self.publish_locked(&change.events);
                     if store.task_runtime_intent(&scope)?.is_some_and(|start| {
-                        start.continuation.is_some()
-                            && start.process_identity.is_some()
-                            && start.initial_turn_op_id.is_none()
+                        start.process_identity.is_some()
+                            && (start.initial_turn_proven_unsent()
+                                || (start.continuation.is_some()
+                                    && start.initial_turn_op_id.is_none()))
                     }) {
                         TaskIntentWork::RecoverStart
                     } else {
@@ -1637,7 +1640,7 @@ impl Router {
             );
             store.begin_task_initial_turn(scope, &turn_op_id, text, now_ms())?
         };
-        let Some(input) = input else {
+        let Some((turn_op_id, input)) = input else {
             return Ok(());
         };
         let turn_id = match self
@@ -1650,11 +1653,21 @@ impl Router {
             Err(error) if eliot_core::api::harness::is_codex_account_fence(&error) => return Ok(()),
             Err(error) => {
                 self.inner.store.lock().await.note_task_turn_send_failure(
-                    scope,
+                    &input,
                     &turn_op_id,
                     error.code == ErrorCode::NativeNotDispatched,
                     now_ms(),
                 )?;
+                if error.code == ErrorCode::NativeNotDispatched {
+                    return self
+                        .defer_task_intent(
+                            scope,
+                            TaskIntentWork::Dispatch,
+                            "task.revision_turn_deferred",
+                            &error,
+                        )
+                        .await;
+                }
                 crate::logging::record(
                     &self.secret_policy_snapshot(),
                     "task.revision_turn_unconfirmed",

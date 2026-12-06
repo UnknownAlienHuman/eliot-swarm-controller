@@ -1194,6 +1194,17 @@ fn prove_runtime_command(
     };
     if command.method == "task.initial_send" {
         if let Some(rev) = command.rev
+            && store.prove_task_initial_turn_retry(
+                start,
+                &command.op_id,
+                rev,
+                command.digest(),
+                terminal,
+            )?
+        {
+            return Ok(true);
+        }
+        if let Some(rev) = command.rev
             && let Some(proven) = store.prove_task_correction_dispatch(
                 start,
                 &command.op_id,

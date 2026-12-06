@@ -985,6 +985,79 @@ pub enum PumpAction<Frame> {
     Skip,
 }
 
+/// The event task's single ordered view over ordinary frames and server
+/// requests. Server requests use their own unbounded queue: native peers bound
+/// the number of outstanding requests by waiting for each response. Sequence
+/// numbers preserve their wire order relative to bounded notifications.
+pub struct NativeFrameReceiver<Frame> {
+    frames: mpsc::Receiver<(u64, Frame)>,
+    requests: mpsc::UnboundedReceiver<(u64, Frame)>,
+    frame_pending: Option<(u64, Frame)>,
+    request_pending: Option<(u64, Frame)>,
+}
+
+impl<Frame> NativeFrameReceiver<Frame> {
+    pub fn try_recv(&mut self) -> Option<Frame> {
+        if self.frame_pending.is_none() {
+            self.frame_pending = self.frames.try_recv().ok();
+        }
+        if self.request_pending.is_none() {
+            self.request_pending = self.requests.try_recv().ok();
+        }
+        // A request can arrive after the first frame probe. Its earlier
+        // notifications have already been queued by the same pump.
+        if self.frame_pending.is_none() && self.request_pending.is_some() {
+            self.frame_pending = self.frames.try_recv().ok();
+        }
+        let take_request = match (self.frame_pending.as_ref(), self.request_pending.as_ref()) {
+            (Some((frame_seq, _)), Some((request_seq, _))) => request_seq < frame_seq,
+            (None, Some(_)) => true,
+            _ => false,
+        };
+        if take_request {
+            self.request_pending.take().map(|(_, frame)| frame)
+        } else {
+            self.frame_pending.take().map(|(_, frame)| frame)
+        }
+    }
+
+    pub async fn recv(&mut self) -> Option<Frame> {
+        loop {
+            if let Some(frame) = self.try_recv() {
+                return Some(frame);
+            }
+            let frame_open = !self.frames.is_closed() || !self.frames.is_empty();
+            let requests_open = !self.requests.is_closed() || !self.requests.is_empty();
+            if !frame_open && !requests_open {
+                return None;
+            }
+            tokio::select! {
+                item = self.frames.recv(), if frame_open => {
+                    self.frame_pending = item;
+                }
+                item = self.requests.recv(), if requests_open => {
+                    self.request_pending = item;
+                }
+            }
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.frame_pending.is_none()
+            && self.request_pending.is_none()
+            && self.frames.is_empty()
+            && self.requests.is_empty()
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.frames.is_closed() && self.requests.is_closed()
+    }
+
+    pub fn notification_capacity(&self) -> usize {
+        self.frames.max_capacity()
+    }
+}
+
 /// How the pump delivers emitted frames when the bounded queue is full.
 /// A lossless consumer keeps draining independently of correlated replies.
 /// A consumer that may wait for a reply while holding up delivery must select
@@ -1732,11 +1805,6 @@ impl Drop for PendingGuard {
     }
 }
 
-/// Bounded native event queue between the stdout pump and the event task.
-fn native_frame_channel<Frame>() -> (mpsc::Sender<Frame>, mpsc::Receiver<Frame>) {
-    mpsc::channel(NATIVE_EVENT_QUEUE)
-}
-
 /// Outbound JSON-RPC envelopes shared by every native stdio client (the
 /// JSON-RPC host and the Antigravity ACP client write the same frames).
 #[derive(Serialize)]
@@ -1824,7 +1892,7 @@ pub async fn spawn_pumped<Frame, Classify>(
 ) -> Result<(
     NativeChild,
     PendingCalls,
-    mpsc::Receiver<Frame>,
+    NativeFrameReceiver<Frame>,
     watch::Receiver<StreamState>,
 )>
 where
@@ -1834,11 +1902,13 @@ where
     let (mut transport, stdout) = NativeChild::spawn(launch, policy, labels).await?;
     let process_exit = transport.process_exit_signal();
     let pending = PendingCalls::new(id_prefix, labels, transport.writer().reader_closed_flag());
-    let (frame_tx, frame_rx) = native_frame_channel();
+    let (frame_tx, frame_rx) = mpsc::channel(NATIVE_EVENT_QUEUE);
+    let (request_tx, request_rx) = mpsc::unbounded_channel();
     let (stream_tx, stream_rx) = watch::channel(StreamState::Open);
     let output_reader = tokio::spawn(pump_framed_lines(
         stdout,
         frame_tx,
+        request_tx,
         stream_tx,
         pending.clone(),
         transport.writer(),
@@ -1850,7 +1920,17 @@ where
         oversized_notification,
     ));
     transport.set_output_reader(output_reader);
-    Ok((transport, pending, frame_rx, stream_rx))
+    Ok((
+        transport,
+        pending,
+        NativeFrameReceiver {
+            frames: frame_rx,
+            requests: request_rx,
+            frame_pending: None,
+            request_pending: None,
+        },
+        stream_rx,
+    ))
 }
 
 fn finish_exit_drain_deadline(
@@ -2149,15 +2229,6 @@ async fn next_native_line(
     reader.next().await
 }
 
-/// Deliver a server request off the read loop: a consumer awaiting a
-/// correlated reply must not stall reply routing behind a full queue.
-fn forward_request<Frame: Send + 'static>(frames: &mpsc::Sender<Frame>, frame: Frame) {
-    let frames = frames.clone();
-    tokio::spawn(async move {
-        let _ = frames.send(frame).await;
-    });
-}
-
 /// Bounded stdout line pump: length-checked NDJSON lines, protocol
 /// classification of each parsed record, one overflow gap, and a bounded
 /// post-exit drain before any loss conclusion. The classifier owns every
@@ -2168,7 +2239,8 @@ fn forward_request<Frame: Send + 'static>(frames: &mpsc::Sender<Frame>, frame: F
 )]
 async fn pump_framed_lines<Frame, Classify>(
     stdout: ChildStdout,
-    frames: mpsc::Sender<Frame>,
+    frames: mpsc::Sender<(u64, Frame)>,
+    requests: mpsc::UnboundedSender<(u64, Frame)>,
     stream: watch::Sender<StreamState>,
     pending: PendingCalls,
     writer: NativeWriter,
@@ -2201,6 +2273,7 @@ where
         exit_deadline = Some(Instant::now() + NATIVE_EXIT_DRAIN);
     }
     let mut post_deadline_ready_lines = 0;
+    let mut sequence = 0_u64;
     let mut recorded_fault = false;
     loop {
         let line = match exit_deadline {
@@ -2270,11 +2343,12 @@ where
             Ok(BoundedLineItem::Oversized(detail)) => {
                 if let Some((_, make_frame)) = oversized_notification
                     && !overflowed
-                    && frames.try_send(make_frame(detail)).is_err()
+                    && frames.try_send((sequence, make_frame(detail))).is_err()
                 {
                     overflowed = true;
                     stream.send_replace(StreamState::Overflow);
                 }
+                sequence = sequence.saturating_add(1);
                 continue;
             }
             Err(BoundedLineError::Oversized(detail)) => {
@@ -2300,6 +2374,8 @@ where
                 ));
             }
         };
+        let line_sequence = sequence;
+        sequence = sequence.saturating_add(1);
         let value: Value = match serde_json::from_str(&line) {
             Ok(value) => value,
             Err(_) => {
@@ -2311,6 +2387,7 @@ where
                     ordered_fault,
                     NativeStreamFault::Json,
                     overflowed,
+                    line_sequence,
                 );
                 record_stream_fault(
                     &stream,
@@ -2333,9 +2410,8 @@ where
         let frame_envelope = crate::debug::envelope_ids(&value);
         let frame_bytes = line.len();
         let action = classify(value);
-        let request = matches!(action, PumpAction::Request(_));
         match action {
-            PumpAction::Emit(frame) | PumpAction::Request(frame) => {
+            PumpAction::Request(frame) => {
                 {
                     let mut refs: Vec<(&str, &str)> = Vec::with_capacity(3 + frame_envelope.len());
                     refs.push(("method", frame_method.as_deref().unwrap_or("event")));
@@ -2349,31 +2425,45 @@ where
                         &[("frame_bytes", frame_bytes.min(u64::MAX as usize) as u64)],
                     );
                 }
-                if overflowed {
-                    if request && mode == PumpMode::LossyOverflow {
-                        forward_request(&frames, frame);
-                    }
-                    continue;
+                if requests.send((line_sequence, frame)).is_err() {
+                    receiver_closed = true;
                 }
-                match mode {
-                    PumpMode::LossyOverflow => {
-                        if let Err(error) = frames.try_send(frame) {
-                            overflowed = true;
-                            stream.send_replace(StreamState::Overflow);
-                            if request
-                                && let tokio::sync::mpsc::error::TrySendError::Full(frame) = error
-                            {
-                                forward_request(&frames, frame);
+            }
+            PumpAction::Emit(frame) => {
+                {
+                    let mut refs: Vec<(&str, &str)> = Vec::with_capacity(3 + frame_envelope.len());
+                    refs.push(("method", frame_method.as_deref().unwrap_or("event")));
+                    refs.push(("direction", "in"));
+                    for (name, id) in &frame_envelope {
+                        refs.push((*name, id.as_str()));
+                    }
+                    crate::debug::record(
+                        "plugin.frame",
+                        &refs,
+                        &[("frame_bytes", frame_bytes.min(u64::MAX as usize) as u64)],
+                    );
+                }
+                if !overflowed {
+                    match mode {
+                        PumpMode::LossyOverflow => {
+                            if frames.try_send((line_sequence, frame)).is_err() {
+                                overflowed = true;
+                                stream.send_replace(StreamState::Overflow);
                             }
                         }
-                    }
-                    PumpMode::LosslessBackpressure => {
-                        match send_held_frame(&frames, frame, &mut exit_deadline, &mut process_exit)
+                        PumpMode::LosslessBackpressure => {
+                            match send_held_frame(
+                                &frames,
+                                (line_sequence, frame),
+                                &mut exit_deadline,
+                                &mut process_exit,
+                            )
                             .await
-                        {
-                            HeldSend::Sent => {}
-                            HeldSend::Closed => receiver_closed = true,
-                            HeldSend::DeadlineOverflow => overflowed = true,
+                            {
+                                HeldSend::Sent => {}
+                                HeldSend::Closed => receiver_closed = true,
+                                HeldSend::DeadlineOverflow => overflowed = true,
+                            }
                         }
                     }
                 }
@@ -2383,7 +2473,9 @@ where
                 // Preview pressure must never fence the native stream.
                 best_effort_gap = overflowed
                     || frames.capacity() <= frames.max_capacity() / 2
-                    || frames.try_send(frame(best_effort_gap)).is_err();
+                    || frames
+                        .try_send((line_sequence, frame(best_effort_gap)))
+                        .is_err();
             }
             PumpAction::Route { key, result } => {
                 pending.route(&key, result, line.len());
@@ -2397,6 +2489,7 @@ where
                     ordered_fault,
                     NativeStreamFault::Envelope,
                     overflowed,
+                    line_sequence,
                 );
                 record_stream_fault(&stream, &pending, NativeStreamFault::Envelope, &message);
                 recorded_fault = true;
@@ -2441,12 +2534,13 @@ where
 /// so the consumer never applies a later fault to an earlier terminal. If the
 /// marker cannot fit, preserve the queued prefix and suppress subsequent emits.
 fn queue_ordered_fault<Frame>(
-    frames: &mpsc::Sender<Frame>,
+    frames: &mpsc::Sender<(u64, Frame)>,
     make_frame: Option<fn(NativeStreamFault) -> Frame>,
     fault: NativeStreamFault,
     overflowed: bool,
+    sequence: u64,
 ) -> bool {
-    overflowed || make_frame.is_some_and(|make| frames.try_send(make(fault)).is_err())
+    overflowed || make_frame.is_some_and(|make| frames.try_send((sequence, make(fault))).is_err())
 }
 
 fn native_codec_fault(error: std::io::Error) -> NativeStreamFault {

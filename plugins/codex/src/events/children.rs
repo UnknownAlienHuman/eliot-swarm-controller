@@ -603,7 +603,10 @@ impl EventProcessor {
         }
     }
 
-    pub(super) fn reconcile_unannounced_children(&mut self, frames: &mpsc::Receiver<NativeFrame>) {
+    pub(super) fn reconcile_unannounced_children(
+        &mut self,
+        frames: &NativeFrameReceiver<NativeFrame>,
+    ) {
         if self.children.settlement == ChildSettlement::Open || self.children.has_pending() {
             return;
         }
