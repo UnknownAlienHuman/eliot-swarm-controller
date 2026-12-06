@@ -2179,13 +2179,13 @@ pub(crate) struct ProviderClearHoldArgs {
 
 #[derive(Subcommand)]
 pub(crate) enum GoalCommand {
-    /// Set (or replace) the Agent's Eliot-mode Goal with an explicit check command.
+    /// Replay an accepted legacy Agent Goal set. Use `task create` for new managed work.
     Set(Box<GoalSetArgs>),
     /// Show the Goal definition, counters, budgets and limits.
     Show(GoalShowArgs),
     /// Pause the Goal; a paused Goal takes no rounds.
     Pause(GoalPauseArgs),
-    /// Clear the Goal; only `set` revives a cleared Goal.
+    /// Clear a retained Agent Goal.
     Clear(GoalClearArgs),
     /// Resume a paused Goal on its bound generation.
     Resume(GoalResumeArgs),

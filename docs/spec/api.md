@@ -554,7 +554,8 @@ command id frozen at claim. The settled event's persisted `kind` is exactly
 | `project.discover` | owner-only opened Git checkout registration through the settings writer; non-Git paths return no project |
 | `routing.preview` | owner-only advisory `RoutingDecision` for a role, computed like admission without admitting, freezing or reserving; see configuration |
 | `timer.get/run` | owner-only timer read and idempotent manual firing |
-| `goal.set/get/pause/clear/resume/round` | owner-only Eliot-mode Goal with explicit and automatic idle rounds plus explicit cadence slot rounds; automatic driving needs `max_turns` or `max_rounds`; native mode is `unsupported`; `max_cost` needs the Agent's native session cost in its unit |
+| `goal.set` | Replay an accepted Owner Agent Goal write with the original request. Create or edit a Task for new managed work. |
+| `goal.get/pause/clear/resume/round` | Owner controls and readback for retained Eliot-mode Agent Goals and their rounds. |
 | `provider.holds/clear_hold` | owner-only provider hold readback and constrained correction |
 | `events.bounds/read/subscribe` | journal bounds, persisted replay and bounded live delivery |
 | `agent.discover` | owner-only native metadata discovery, without creating Agents |

@@ -71,6 +71,10 @@ admission. A queued plain launch stays plain if Project policy changes while
 it waits. Previously accepted launches and rounds keep their existing IDs,
 execution path and receipts.
 
+`goal.set` reads back accepted Agent Goal writes by their original ID and
+definition. New managed work uses Task admission. Existing Agent Goals can
+finish their retained rounds while the legacy driver drains.
+
 ### Запуск Task
 
 1. Прочитать профиль и Git без нативных эффектов; эти данные — предварительные, условия перепроверяются транзакционно.

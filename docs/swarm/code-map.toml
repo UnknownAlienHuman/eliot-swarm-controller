@@ -591,7 +591,7 @@ target = "task-controller.md"
 why = "Move managed Git Goal admission and audit to Task evidence while preserving ordinary chat diagnostics."
 src = "checked"
 edits = [
-  { stage = 7, what = "Move managed Git Goal edits and launch to Task admission with an accepted Task id.", refs = ["apps/swarm-desktop/src/ui/goal_ui.rs:172", "apps/swarm-desktop/src/ui/goal_ui.rs:421", "apps/swarm-desktop/src/ui/goal_ui.rs:494"] },
+  { stage = 7, what = "Author new Goals in the Task launch draft. Retain Goal status and drain controls in existing Agent conversations.", symbols = ["launch_goal_checked", "goal_dialog", "launch_goal_dialog"] },
 ]
 
 [[entry]]
@@ -4077,6 +4077,7 @@ why = "The legacy Agent Goal driver, assignment retirement guard, launch configu
 src = "checked"
 take = "Reuse Goal check, continuation, evidence and exact replay patterns on the Task path."
 edits = [
+  { stage = 7, what = "Retain exact goal.set receipt readback after removing its standalone Agent Goal writer. The launch writers and existing rounds remain during drain.", symbols = ["goal_set_replay"] },
   { stage = 4, what = "Move new folder completion/continuation to the Task reducer and Store. Retain legacy installation/readback, round reconciliation and drain for existing Agents. Agent Goal reconciliation, folder retirement, launch admission and switch/resume still use these paths.", refs = ["crates/eliot-store/src/goals.rs:925", "crates/eliot-store/src/goals.rs:980", "crates/eliot-store/src/goals.rs:1559", "crates/eliot-store/src/goals.rs:1670", "crates/eliot-store/src/goals.rs:1762", "crates/eliot-store/src/goals.rs:4953"], symbols = ["continue_stop_paused_goal_tx", "advance_resume_tx", "launch_goal_definition", "goal_reconcile_candidates", "goal_round_probe", "install_assignment_goal_tx", "assignment_goal_open"] },
   { stage = 4, what = "Move new folder completion/continuation to the Task reducer and Store. Retain legacy installation/readback, round reconciliation and drain for existing Agents. Agent Goal reconciliation, folder retirement, launch admission and switch/resume still use these paths.", refs = ["crates/eliot-store/src/goals.rs:925", "crates/eliot-store/src/goals.rs:980", "crates/eliot-store/src/goals.rs:1559", "crates/eliot-store/src/goals.rs:1670", "crates/eliot-store/src/goals.rs:1762", "crates/eliot-store/src/goals.rs:4953"], symbols = ["continue_stop_paused_goal_tx", "advance_resume_tx", "launch_goal_definition", "goal_reconcile_candidates", "goal_round_probe", "install_assignment_goal_tx", "assignment_goal_open"] },
   { stage = 7, what = "Retire final Goal pass as publication authority with the Agent rule cutover; preserve retained outcome and review provenance.", refs = ["crates/eliot-store/src/goals.rs:3526", "crates/eliot-store/src/goals.rs:3622", "crates/eliot-store/src/goals.rs:3668"], symbols = ["ProjectCheckPassed", "project_check_passed_event"] },

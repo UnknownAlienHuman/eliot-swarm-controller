@@ -982,7 +982,7 @@ macro_rules! swarm_methods {
                 "Record corrective evidence and clear a provider hold.", {"id":$crate::api::discovery::EXAMPLE_ID,"scope":"profile:codex","corrective_evidence":"owner_verified","expected_probe_command":null};
             GoalSet: "goal.set", $crate::api::GoalSetRequest => $crate::api::GoalView,
                 true, [Owner], false, 30, direct goal_set(request, principal),
-                "Set a bounded Eliot Goal; native mode is unsupported and max_cost needs the Agent's native session cost in its unit.", {"id":$crate::api::discovery::EXAMPLE_ID,"agent":"a1","definition":{"text":"Complete the assigned task.","check":["git","diff","--exit-code"],"max_rounds":1}};
+                "Replay an accepted Agent Goal set with its original ID and definition. Use task.create or task.edit for managed work.", {"id":$crate::api::discovery::EXAMPLE_ID,"agent":"a1","definition":{"text":"Complete the assigned task.","check":["git","diff","--exit-code"],"max_rounds":1}};
             GoalGet: "goal.get", $crate::api::GoalGetRequest => Option<$crate::api::GoalView>,
                 false, [Owner], false, 30, direct goal_get(request, principal),
                 "Read the Eliot Goal for one Agent; null when it has none.", {"agent":"a1"};

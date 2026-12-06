@@ -1995,16 +1995,6 @@ pub async fn mail_inbox(
     Ok(reply)
 }
 
-/// `goal.set`: the Agent's Eliot Goal replaced by the request's definition
-/// (the Goal dialog's Save, which checked the request first); the Goal as
-/// the daemon left it. A retry carries the same id.
-pub async fn goal_set(
-    data_dir: &Path,
-    request: &eliot_core::api::GoalSetRequest,
-) -> Result<eliot_core::api::GoalView> {
-    call(data_dir, request).await
-}
-
 /// A Goal control from the Goal dialog.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GoalControl {
