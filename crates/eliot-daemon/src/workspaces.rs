@@ -9,7 +9,7 @@ use crate::{
     platform::{CustodyObserver, OwnedChild, worktree_guard::WorktreeWriteGuard},
     router::SecretSet,
     setup,
-    workspace_git::{MissingWorktreeRemoval, RemovalBranch, WorkspaceGit},
+    workspace_git::{MissingWorktreeRemoval, RemovalBranch, WorkspaceGit, WorktreeRetirement},
 };
 use eliot_core::ErrorCode;
 use eliot_core::api::{CommandResolveRequest, CommandResolveResponse};
@@ -39,7 +39,7 @@ use std::{
 )]
 use tokio::process::Command;
 use tokio::{
-    io::{AsyncRead, AsyncReadExt},
+    io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
     sync::{Mutex as AsyncMutex, OwnedMutexGuard, watch},
     time::{Instant, sleep_until, timeout_at},
 };
@@ -156,6 +156,12 @@ struct RunResult {
     // Empty known owned scope, not a universal descendant-exit proof on Unix.
     quiescent: bool,
     code: &'static str,
+}
+
+enum WorkspaceRun<'a> {
+    Ordinary,
+    Retirement(&'a str),
+    Removal(&'a WorkspacePreparation, &'a str),
 }
 
 struct State {
@@ -662,6 +668,7 @@ impl WorkspaceManager {
                                                     "workspace_create",
                                                     None,
                                                 ),
+                                                WorkspaceRun::Ordinary,
                                             )
                                             .await;
                                         let outcome = self
@@ -837,6 +844,7 @@ impl WorkspaceManager {
                                 "setup",
                                 Some(current.setup_index),
                             ),
+                            WorkspaceRun::Ordinary,
                         )
                         .await;
                     let _gate = slot.gate.clone().lock_owned().await;
@@ -1075,6 +1083,7 @@ impl WorkspaceManager {
                     "workspace_rollback",
                     None,
                 ),
+                WorkspaceRun::Ordinary,
             )
             .await;
         if !result.quiescent {
@@ -1535,18 +1544,7 @@ impl WorkspaceManager {
         } else {
             profile
         };
-        let automatic = matches!(
-            command.args["cleanup_mode"].as_str(),
-            Some("automatic" | "automatic_early")
-        );
-        let verified_tip = if automatic {
-            let Some(tip) = expected_tip else {
-                return removal_refused(
-                    "source_integrity",
-                    "automatic worktree plan has no tip",
-                    "git_prepare",
-                );
-            };
+        let verified_tip = if let Some(tip) = cleanup_plan_tip(command) {
             tip.to_owned()
         } else {
             let preflight = match timeout_at(
@@ -1637,29 +1635,14 @@ impl WorkspaceManager {
             {
                 return removal_preflight_error(&error, "merge_proof");
             }
-        } else if (automatic || manager_removing_present)
+        } else if manager_removing_present
+            && cleanup_plan_tip(command).is_none()
             && let Err(error) = git
                 .require_automatic_removal_merge(preparation, expected_tip, deadline)
                 .await
         {
             return removal_preflight_error(&error, "merge_proof");
         }
-        let mutator = if let Some(mutator) = missing_mutator {
-            mutator
-        } else {
-            // Read the actual checkout under the removal gate before reserving
-            // the write. Git still performs ordinary non-force removal.
-            match timeout_at(
-                deadline,
-                git.prepare_remove(preparation, expected_tip, deadline),
-            )
-            .await
-            {
-                Ok(Ok(mutator)) => mutator,
-                Ok(Err(error)) => return removal_preflight_error(&error, "git_prepare"),
-                Err(_) => return removal_unknown("workspace_remove_deadline"),
-            }
-        };
         if automatic {
             match crate::config::load_automation_config(&self.inner.data_root) {
                 Ok(config)
@@ -1675,37 +1658,49 @@ impl WorkspaceManager {
                 Err(error) => return removal_preflight_error(&error, "owner_read"),
             }
         }
-        let reservation = self.inner.store.lock().await.begin_workspace_git_effect(
-            &command.id,
-            preparation,
-            Some(expected_tip),
-            now_ms(),
-        );
-        match reservation {
-            Err(error) => return removal_preflight_error(&error, "git_reservation"),
-            Ok(WorkspaceGitReservation::Deferred) => {
-                return slot.refuse_removal(
-                    &command.id,
-                    preparation,
-                    "repository_busy",
-                    "another Git operation holds the repository write fence",
-                    "git_reservation",
-                );
+        let present = missing_mutator.is_none();
+        let (mutator, launch_tip) = if let Some(mutator) = missing_mutator {
+            (mutator, expected_tip.to_owned())
+        } else if cleanup_plan_tip(command).is_some() {
+            let prepared = match git
+                .prepare_terminal_cleanup(preparation, expected_tip, deadline)
+                .await
+            {
+                Ok(prepared) => prepared,
+                Err(error) => return removal_preflight_error(&error, "content_proof"),
+            };
+            #[cfg(windows)]
+            if let Some(caches) = prepared.caches
+                && let Err(error) = Self::remove_terminal_tagged_caches(caches, deadline).await
+            {
+                return removal_preflight_error(&error, "tagged_caches");
             }
-            Ok(WorkspaceGitReservation::MayHaveBegun) => {
-                return removal_unknown("workspace_removal_may_have_begun");
+            (prepared.command, prepared.launch_tip)
+        } else {
+            // Git still performs ordinary non-force removal under the gate.
+            match timeout_at(
+                deadline,
+                git.prepare_remove(preparation, expected_tip, deadline),
+            )
+            .await
+            {
+                Ok(Ok(mutator)) => (mutator, expected_tip.to_owned()),
+                Ok(Err(error)) => return removal_preflight_error(&error, "git_prepare"),
+                Err(_) => return removal_unknown("workspace_remove_deadline"),
             }
-            Ok(WorkspaceGitReservation::Reserved) => {}
-        }
+        };
+        // Dispatch already reserves the repository. Only starting native
+        // removal needs the crash marker. Ref transactions are additive and
+        // can be repeated after a restart without changing the checkout.
         if early_reclaim {
             match git
-                .early_reclaim_archive_matches(preparation, expected_tip, deadline)
+                .early_reclaim_archive_matches(preparation, &launch_tip, deadline)
                 .await
             {
                 Ok(true) => {}
                 Ok(false) => {
                     let archive = match git
-                        .prepare_early_reclaim_archive(preparation, expected_tip, deadline)
+                        .prepare_early_reclaim_archive(preparation, &launch_tip, deadline)
                         .await
                     {
                         Ok(archive) => archive,
@@ -1723,6 +1718,7 @@ impl WorkspaceManager {
                                 "workspace_archive",
                                 None,
                             ),
+                            WorkspaceRun::Ordinary,
                         )
                         .await;
                     if !result.quiescent {
@@ -1733,7 +1729,7 @@ impl WorkspaceManager {
                         return removal_unknown("workspace_removal_marker_changed");
                     }
                     match git
-                        .early_reclaim_archive_matches(preparation, expected_tip, deadline)
+                        .early_reclaim_archive_matches(preparation, &launch_tip, deadline)
                         .await
                     {
                         Ok(true) => {}
@@ -1750,6 +1746,66 @@ impl WorkspaceManager {
                 Err(error) => return removal_preflight_error(&error, "archive_ref"),
             }
         }
+        if present {
+            let WorktreeRetirement {
+                command: retire,
+                input,
+                commits,
+            } = match git
+                .prepare_retirement(preparation, expected_tip, deadline)
+                .await
+            {
+                Ok(retirement) => retirement,
+                Err(error) => return removal_preflight_error(&error, "retirement_refs"),
+            };
+            let result = self
+                .run_owned(
+                    slot,
+                    retire,
+                    deadline,
+                    gate,
+                    WorkspaceProcessContext::new(
+                        preparation,
+                        &command.id,
+                        "workspace_archive",
+                        None,
+                    ),
+                    WorkspaceRun::Retirement(&input),
+                )
+                .await;
+            if !result.quiescent {
+                return removal_unknown(result.code);
+            }
+            if !matches!(result.state, RunState::Exited(0)) {
+                return removal_refused(
+                    "archive_ref_unwritten",
+                    "Git did not confirm the worktree retirement refs",
+                    "retirement_refs",
+                );
+            }
+            gate = slot.gate.clone().lock_owned().await;
+            if self.require_removing(preparation, command).await.is_err() {
+                return removal_unknown("workspace_removal_marker_changed");
+            }
+            if cleanup_plan_tip(command).is_some()
+                && let Err(error) = git
+                    .confirm_reserved_terminal_cleanup(
+                        preparation,
+                        expected_tip,
+                        &launch_tip,
+                        deadline,
+                    )
+                    .await
+            {
+                return removal_preflight_error(&error, "reserved_content_proof");
+            }
+            if let Err(error) = git
+                .confirm_retired_history(preparation, expected_tip, &commits, deadline)
+                .await
+            {
+                return removal_preflight_error(&error, "retirement_refs");
+            }
+        }
         let result = self
             .run_owned(
                 slot,
@@ -1757,6 +1813,7 @@ impl WorkspaceManager {
                 deadline,
                 gate,
                 WorkspaceProcessContext::new(preparation, &command.id, "workspace_remove", None),
+                WorkspaceRun::Removal(preparation, &launch_tip),
             )
             .await;
         if result.code == "workspace_process_not_started" {
@@ -1768,6 +1825,16 @@ impl WorkspaceManager {
                 "git_spawn",
             );
         }
+        if result.code == "workspace_remove_repository_busy" {
+            return removal_refused(
+                "repository_busy",
+                "another Git operation holds the repository write fence",
+                "git_reservation",
+            );
+        }
+        if result.code == "workspace_removal_marker_changed" {
+            return removal_unknown(result.code);
+        }
         if !result.quiescent {
             return removal_unknown(result.code);
         }
@@ -1775,7 +1842,7 @@ impl WorkspaceManager {
         // absence and retained-branch readback can establish successful removal.
         timeout_at(
             deadline,
-            git.inspect_removal(preparation, RemovalBranch::At(expected_tip)),
+            git.inspect_removal(preparation, RemovalBranch::At(&launch_tip)),
         )
         .await
         .unwrap_or_else(|_| removal_unknown("workspace_removal_unconfirmed"))
@@ -1821,6 +1888,41 @@ impl WorkspaceManager {
             }
         }
         Ok(())
+    }
+
+    /// Only nonignored caches need a separate removal before Git's ordinary
+    /// cleanliness check. The workspace write guard and slot gate are held
+    /// through this operation, as are the index protections used by cache GC.
+    #[cfg(windows)]
+    async fn remove_terminal_tagged_caches(
+        caches: crate::workspace_git::TerminalCleanupCaches,
+        deadline: Instant,
+    ) -> Result<()> {
+        use crate::platform::script_file::{CleanupTree, Directory};
+        tokio::task::spawn_blocking(move || {
+            let _locks = caches.git.lock_for_removal()?;
+            for (directory, identity) in caches.directories {
+                let (parent, path) = Directory::open(&directory)?.into_parent()?;
+                let tree =
+                    CleanupTree::open_guarded_cache(Arc::new(parent), &path, deadline.into_std())?;
+                if tree.identity != identity || tree.contains_daemon_lock {
+                    return Err(problem(
+                        ErrorCode::IdentityChanged,
+                        "tagged cache changed or contains protected custody",
+                    ));
+                }
+                tree.remove_cache(|| Instant::now() >= deadline)
+                    .map_err(|(error, _)| *error)?;
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|_| {
+            problem(
+                ErrorCode::Unavailable,
+                "tagged cache cleanup did not settle",
+            )
+        })?
     }
 
     async fn wait_git_sources_closed(
@@ -2143,6 +2245,24 @@ impl WorkspaceManager {
                             .lock()
                             .await
                             .set_workspace_removal_write_guard(preparation, id, None)?;
+                    }
+                    if preparation.outcome.as_ref().is_some_and(|outcome| {
+                        outcome["reason"] == "daemon_restart"
+                            && outcome["native_git_write_dispatched"].as_bool() == Some(false)
+                    }) {
+                        let _gate = slot.gate.clone().lock_owned().await;
+                        let change = self.inner.store.lock().await.settle_workspace_removal(
+                            id,
+                            preparation.target_generation,
+                            removal_refused(
+                                "workspace_git_not_dispatched",
+                                "The daemon restarted before Git worktree removal started.",
+                                "restart_readback",
+                            ),
+                            now_ms(),
+                        )?;
+                        self.publish(&change.events);
+                        return Ok(None);
                     }
                     let branch = preparation
                         .outcome
@@ -2736,6 +2856,7 @@ impl WorkspaceManager {
         deadline: Instant,
         gate: OwnedMutexGuard<()>,
         context: WorkspaceProcessContext,
+        run: WorkspaceRun<'_>,
     ) -> RunResult {
         // Pair the close flag with cleanup's gate, rather than checking once
         // before an await. Hold through observation preparation and active
@@ -2769,12 +2890,47 @@ impl WorkspaceManager {
             drop(gate);
             return result;
         }
+        let input = match run {
+            WorkspaceRun::Retirement(input) => Some(input),
+            _ => None,
+        };
         command
-            .stdin(Stdio::null())
+            .stdin(if input.is_some() {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
-        if context.role == "workspace_remove" {
+        if let WorkspaceRun::Removal(preparation, launch_tip) = run {
+            let reservation = self.inner.store.lock().await.begin_workspace_git_effect(
+                &context.command_id,
+                preparation,
+                Some(launch_tip),
+                now_ms(),
+            );
+            let code = match reservation {
+                Ok(WorkspaceGitReservation::Reserved) => None,
+                Ok(WorkspaceGitReservation::Deferred) => Some("workspace_remove_repository_busy"),
+                Ok(WorkspaceGitReservation::MayHaveBegun) | Err(_) => {
+                    Some("workspace_removal_marker_changed")
+                }
+            };
+            if let Some(code) = code {
+                let _ = self
+                    .inner
+                    .monitoring
+                    .workspace_process_unavailable(&context)
+                    .await;
+                let result = RunResult {
+                    state: RunState::Interrupted,
+                    quiescent: true,
+                    code,
+                };
+                *slot.last.lock_recover() = Some(result);
+                return result;
+            }
             slot.note_removal_effect(&context.command_id);
         }
         let mut child = match OwnedChild::spawn(command) {
@@ -2800,6 +2956,7 @@ impl WorkspaceManager {
         let observer = child.observer().ok();
         let stdout = child.take_stdout();
         let stderr = child.take_stderr();
+        let stdin = child.take_stdin();
         let (cancel, mut cancellation) = watch::channel(false);
         let (done, done_rx) = watch::channel(None);
         *slot.active.lock_recover() = Some(ActiveRun {
@@ -2826,8 +2983,23 @@ impl WorkspaceManager {
         }
         let result = if let (Some(stdout), Some(stderr)) = (stdout, stderr) {
             let capture = async {
-                let (_, _, status) =
-                    tokio::try_join!(drain_bounded(stdout), drain_bounded(stderr), child.wait(),)?;
+                let write = async {
+                    if let Some(input) = input {
+                        let mut stdin = stdin.ok_or_else(|| {
+                            problem(ErrorCode::Unavailable, "workspace Git stdin is unavailable")
+                        })?;
+                        stdin.write_all(input.as_bytes()).await.map_err(|_| {
+                            problem(ErrorCode::Unavailable, "workspace Git stdin failed")
+                        })?;
+                    }
+                    Ok::<_, Error>(())
+                };
+                let (_, _, (), status) = tokio::try_join!(
+                    drain_bounded(stdout),
+                    drain_bounded(stderr),
+                    write,
+                    child.wait(),
+                )?;
                 Ok::<_, Error>(status)
             };
             let captured = tokio::select! {
@@ -3141,6 +3313,15 @@ fn removal_preflight_error(error: &Error, location: &str) -> WorkspaceRemovalOut
             )),
         }
     }
+}
+
+fn cleanup_plan_tip(command: &CoreCommand) -> Option<&str> {
+    // Manual and automatic plans both pin a checkout tip. Launch-refusal
+    // cleanup also pins a tip but must keep its frozen creation check.
+    if command.args.get("refused_launch_command").is_some() {
+        return None;
+    }
+    command.args["expected_tip"].as_str()
 }
 
 fn creation_rollback_failed(

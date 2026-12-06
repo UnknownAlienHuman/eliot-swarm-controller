@@ -11,19 +11,15 @@ use super::support::{
     Failure, command_value, mutate_and_print, mutation_id, print_value, print_value_or_human,
     read_and_print, sleep_before_deadline, validate_limit, wait_deadline,
 };
-use eliot_core::Command as CoreCommand;
 use eliot_core::api::discovery::{IdentityRequest, IdentityResponse};
 use eliot_core::api::{
-    ClaimListRequest, ClaimListResponse, ClaimReleaseRequest, ClaimReleaseResponse,
-    ClaimSetRequest, ClaimSetResponse, CommandChildrenRequest, CommandChildrenResponse,
-    CommandGetRequest, CommandResolution, CommandResolveRequest, CommandResolveResponse,
-    MAX_BULK_OWNER_DECISIONS, MAX_VAR_VALUE_BYTES, MailAckRequest, MailAckResponse, MailDelivery,
-    MailInboxRequest, MailInboxResponse, MailMode, MailReadRequest, MailSendRequest,
-    MailSendResponse, OwnerBulkDecideRequest, OwnerBulkDecideResponse, OwnerDecideRequest,
-    OwnerDecideResponse, OwnerInboxItemRef, OwnerInboxKind, OwnerInboxRequest, OwnerInboxResponse,
-    SettleStoppedRequest, SettleStoppedResponse, TurnResolveRequest, TurnResolveResponse,
-    TurnResolveStatus, VarGetRequest, VarGetResponse, VarListRequest, VarListResponse,
-    VarSetRequest, VarSetResponse, WhoRequest, WhoResponse,
+    ClaimListRequest, ClaimReleaseRequest, ClaimSetRequest, CommandChildrenRequest,
+    CommandGetRequest, CommandResolution, CommandResolveRequest, MAX_BULK_OWNER_DECISIONS,
+    MAX_VAR_VALUE_BYTES, MailAckRequest, MailInboxRequest, MailInboxResponse, MailMode,
+    MailReadRequest, MailSendRequest, OwnerBulkDecideRequest, OwnerBulkDecideResponse,
+    OwnerDecideRequest, OwnerDecideResponse, OwnerInboxItemRef, OwnerInboxKind, OwnerInboxRequest,
+    OwnerInboxResponse, SettleStoppedRequest, SettleStoppedResponse, TurnResolveRequest,
+    TurnResolveStatus, VarGetRequest, VarGetResponse, VarListRequest, VarSetRequest, WhoRequest,
 };
 use serde_json::Value;
 use std::{
@@ -179,14 +175,7 @@ pub(crate) async fn run_cmd(
         }
         CmdCommand::Show(CmdShowArgs { command_id }) => {
             let params = CommandGetRequest::new(command_id);
-            params.validate().map_err(Failure::for_read)?;
-            let response: CoreCommand =
-                crate::cli::support::call_typed(&data_dir, "command.get", &params)
-                    .await
-                    .map_err(Failure::for_read)?;
-            params
-                .validate_response(&response)
-                .map_err(Failure::invalid_response)?;
+            let response = super::support::read_checked(&data_dir, &params).await?;
             let result = command_value(response.clone())?;
             print_value_or_human(&result, json_output, || {
                 outln!(
@@ -225,13 +214,7 @@ pub(crate) async fn run_cmd(
                 after,
                 limit,
             };
-            read_and_print!(
-                &data_dir,
-                json_output,
-                "command.children",
-                request,
-                CommandChildrenResponse
-            )
+            read_and_print!(&data_dir, json_output, request)
         }
         CmdCommand::Resolve(CmdResolveArgs {
             command_id,
@@ -262,13 +245,7 @@ pub(crate) async fn run_cmd(
                 resolution,
                 reason,
             };
-            mutate_and_print!(
-                &data_dir,
-                json_output,
-                "command.resolve",
-                request,
-                CommandResolveResponse
-            )
+            mutate_and_print!(&data_dir, json_output, request)
         }
     }
 }
@@ -298,13 +275,7 @@ pub(crate) async fn run_turn(
                 status,
                 reason,
             };
-            mutate_and_print!(
-                &data_dir,
-                json_output,
-                "turn.resolve",
-                request,
-                TurnResolveResponse
-            )
+            mutate_and_print!(&data_dir, json_output, request)
         }
     }
 }
@@ -337,13 +308,7 @@ pub(crate) async fn run_msg(
                 thread,
                 reply_to_delivery: reply_to,
             };
-            mutate_and_print!(
-                &data_dir,
-                json_output,
-                "mail.send",
-                request,
-                MailSendResponse
-            )
+            mutate_and_print!(&data_dir, json_output, request)
         }
         MsgCommand::Show(MsgShowArgs {
             delivery,
@@ -357,7 +322,7 @@ pub(crate) async fn run_msg(
                 agent: resolve_agent_target(agent_positional, legacy_agent)?,
                 delivery_id: delivery,
             };
-            read_and_print!(&data_dir, json_output, "mail.read", request, MailDelivery)
+            read_and_print!(&data_dir, json_output, request)
         }
         MsgCommand::Ack(MsgAckArgs {
             delivery,
@@ -373,7 +338,7 @@ pub(crate) async fn run_msg(
                 agent,
                 deliveries: delivery,
             };
-            mutate_and_print!(&data_dir, json_output, "mail.ack", request, MailAckResponse)
+            mutate_and_print!(&data_dir, json_output, request)
         }
     }
 }
@@ -980,7 +945,7 @@ pub(crate) async fn run_var(
                 expect_version,
                 note,
             };
-            mutate_and_print!(&data_dir, json_output, "var.set", request, VarSetResponse)
+            mutate_and_print!(&data_dir, json_output, request)
         }
         VarCommand::List(VarListArgs {
             scope,
@@ -999,7 +964,7 @@ pub(crate) async fn run_var(
                 limit,
                 cursor,
             };
-            read_and_print!(&data_dir, json_output, "var.list", request, VarListResponse)
+            read_and_print!(&data_dir, json_output, request)
         }
         VarCommand::Get(VarGetArgs {
             key,
@@ -1133,7 +1098,7 @@ pub(crate) async fn run_who_command(
         project,
         history: Some(history),
     };
-    read_and_print!(data_dir, json_output, "who", request, WhoResponse)
+    read_and_print!(data_dir, json_output, request)
 }
 
 pub(crate) async fn run_claim_command(
@@ -1161,13 +1126,7 @@ pub(crate) async fn run_claim_command(
                 note,
                 ttl_secs,
             };
-            mutate_and_print!(
-                data_dir,
-                json_output,
-                "claim.set",
-                request,
-                ClaimSetResponse
-            )
+            mutate_and_print!(data_dir, json_output, request)
         }
         ClaimCommand::List(ClaimListArgs {
             project,
@@ -1179,13 +1138,7 @@ pub(crate) async fn run_claim_command(
         }) => {
             let agent = resolve_agent_target(agent_positional, legacy_agent)?;
             let request = ClaimListRequest { project, agent };
-            read_and_print!(
-                data_dir,
-                json_output,
-                "claim.list",
-                request,
-                ClaimListResponse
-            )
+            read_and_print!(data_dir, json_output, request)
         }
         ClaimCommand::Release(ClaimReleaseArgs {
             glob,
@@ -1201,13 +1154,7 @@ pub(crate) async fn run_claim_command(
                 agent,
                 glob,
             };
-            mutate_and_print!(
-                data_dir,
-                json_output,
-                "claim.release",
-                request,
-                ClaimReleaseResponse
-            )
+            mutate_and_print!(data_dir, json_output, request)
         }
     }
 }

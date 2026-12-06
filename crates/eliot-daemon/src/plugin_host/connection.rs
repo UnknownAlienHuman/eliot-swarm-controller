@@ -325,12 +325,7 @@ impl PluginClient {
         deadline: Instant,
     ) -> Result<()> {
         let response = match result {
-            Ok(result) => RpcResponse {
-                jsonrpc: "2.0".to_owned(),
-                id,
-                result: Some(result),
-                error: None,
-            },
+            Ok(result) => RpcResponse::success(id, result),
             Err(error) => {
                 let mut data = json!({"code": error.code});
                 if let Ok(value) = serde_json::to_value(&error) {
@@ -350,16 +345,14 @@ impl PluginClient {
                         }
                     }
                 }
-                RpcResponse {
-                    jsonrpc: "2.0".to_owned(),
+                RpcResponse::failure(
                     id,
-                    result: None,
-                    error: Some(RpcError {
+                    RpcError {
                         code: -32000,
                         message: *error.message,
                         data: Some(data),
-                    }),
-                }
+                    },
+                )
             }
         };
         self.send_frame(encode_frame(&response)?, deadline).await
@@ -483,16 +476,7 @@ impl PendingCall {
             }
         };
 
-        if let Some(error) = response.error {
-            return Err(error_from_reply(error));
-        }
-
-        response.result.ok_or_else(|| {
-            Error::new(
-                ErrorCode::Unknown,
-                "plugin outcome unknown: plugin_response_missing_result",
-            )
-        })
+        response.into_result().map_err(error_from_reply)
     }
 
     async fn remove_pending(&mut self) {
@@ -812,9 +796,6 @@ fn decode_frame(line: &str) -> Result<Incoming> {
                 "plugin request requires an id and object params"
             }
             DecodeErrorKind::InvalidResponse => "plugin response is malformed",
-            DecodeErrorKind::InvalidResponseShape => {
-                "plugin response requires exactly one result or error"
-            }
         };
         Error::new(ErrorCode::Invalid, message)
     })

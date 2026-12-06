@@ -211,7 +211,6 @@ impl Router {
                 let tip = self
                     .worktree_cleanup_preflight(
                         &artifact,
-                        true,
                         false,
                         Instant::now() + CLEANUP_PLAN_MAX_PREFLIGHT,
                     )
@@ -219,8 +218,6 @@ impl Router {
                     .ok_or_else(|| {
                         Error::new(ErrorCode::MergeProofUnavailable, "no current worktree tip")
                     })?;
-                self.automatic_cleanup_worktree_merged(&artifact, &tip, false)
-                    .await?;
                 if let Some(git) = artifact.git.as_mut() {
                     git.planned_tip = Some(tip);
                 }
@@ -232,6 +229,7 @@ impl Router {
                         bytes: None,
                         verdict: "safe".to_owned(),
                         reason: "clean_worktree".to_owned(),
+                        detail: None,
                     }],
                     worktree_caches: Vec::new(),
                     inventory_issues: Vec::new(),

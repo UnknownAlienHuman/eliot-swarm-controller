@@ -200,6 +200,17 @@ impl MutationLedger {
     pub fn complete(&mut self, key: &str) {
         self.ids.remove(key);
     }
+
+    pub fn contains(&self, key: &str) -> bool {
+        self.ids.contains_key(key)
+    }
+
+    /// Keep the id when retrying must reconcile an uncertain submission.
+    pub fn settle<T>(&mut self, key: &str, result: &eliot_core::Result<T>) {
+        if !result.as_ref().is_err_and(uncertain) {
+            self.complete(key);
+        }
+    }
 }
 
 /// Whether a failed submission left its outcome uncertain (lost reply,
