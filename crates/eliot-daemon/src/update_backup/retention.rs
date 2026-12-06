@@ -222,7 +222,11 @@ fn runtime_temp_is_closed(store: &Store, binding: &Binding, name: &str) -> Resul
     } = &binding.scope
     {
         use eliot_core::CommandState;
-        if !store.workspace_start_temp_quiescent(agent_id, *generation)? {
+        if !store
+            .get_agent(agent_id)?
+            .is_some_and(|agent| agent.state.is_terminal())
+            || !store.workspace_start_temp_quiescent(agent_id, *generation)?
+        {
             return Ok(false);
         }
         if let Some(start) = store.get_command(&binding.start_op_id)? {
@@ -243,8 +247,18 @@ fn runtime_temp_is_closed(store: &Store, binding: &Binding, name: &str) -> Resul
             }
         }
     }
-    let (_, closed) = restore_runtime_binding(store, binding, name)?;
-    Ok(closed)
+    let (start, closed) = restore_runtime_binding(store, binding, name)?;
+    if !closed {
+        return Ok(false);
+    }
+    // Restore also accepts a parked or lost Attempt with closed custody. Temp
+    // reclamation waits for Stopped because either can resume the same Attempt.
+    match start {
+        Some(scope) => Ok(store
+            .task_runtime_intent(&scope)?
+            .is_some_and(|intent| intent.attempt.status == AttemptStatus::Stopped)),
+        None => Ok(true),
+    }
 }
 
 fn settle_journal_retention(

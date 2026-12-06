@@ -72,11 +72,15 @@ On Windows, frozen Agent setup and newly spawned Agent and Task Attempt
 Runtimes receive their own `TEMP`, `TMP` and `TMPDIR` under the managed data
 root, outside the checkout. The Owner and daemon keep their own environment.
 The automatic Runtime retention pass reclaims this scratch independently of
-journal backup coverage once the exact start has closed process custody and
-any workspace setup has settled. It requires the recorded directory identity
-and the existing Windows cleanup checks. A running Runtime keeps its original
-environment when a daemon reconnects. Legacy directories in the system temp
-location have no recorded ownership and remain outside this pass.
+journal backup coverage, after the owning Agent is terminal or the exact Task
+Attempt is stopped. The exact start must have closed process custody, and any
+workspace setup must have settled. This keeps scratch for older starts while
+an Agent is live and for parked Attempts. These receipts cover known Runtime
+and setup processes. A worker launched outside that custody can outlive Stop.
+The pass also requires the recorded directory identity and the existing Windows
+cleanup checks. A running Runtime keeps its original environment when a daemon
+reconnects. Legacy directories in system temp have no recorded ownership and
+remain outside this pass.
 
 On Windows, the cleanup owner also sweeps rebuildable caches in retained managed worktrees.
 A child directory with a regular `CACHEDIR.TAG` bearing the
