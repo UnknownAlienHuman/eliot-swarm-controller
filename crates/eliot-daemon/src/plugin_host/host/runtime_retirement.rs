@@ -190,6 +190,10 @@ impl PluginHost {
             &key.id,
             key.generation,
             &retirement.identity,
+            #[cfg(windows)]
+            &key.execution_scope(),
+            #[cfg(windows)]
+            None,
         )
         .await
     }

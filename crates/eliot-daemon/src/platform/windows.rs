@@ -1062,14 +1062,18 @@ fn open_named_job_for_query(name: &str) -> Result<Option<HANDLE>> {
     Ok(Some(handle))
 }
 
-fn process_in_named_job(name: &str, process: &ProcessHandle) -> Result<bool> {
+fn process_in_named_job(name: &str, process: &ProcessHandle) -> Result<Option<bool>> {
     let Some(handle) = open_named_job_for_query(name)? else {
-        return Ok(false);
+        return Ok(None);
     };
     let member = process_in_job(process, handle);
     // SAFETY: this query owns the handle and does not share it.
     unsafe { CloseHandle(handle) };
-    member
+    member.map(Some)
+}
+
+pub(crate) fn named_job_exists(name: &str) -> Result<bool> {
+    Ok(open_named_job_for_query(name)?.map(QueryHandle).is_some())
 }
 
 fn process_in_job(process: &ProcessHandle, job: HANDLE) -> Result<bool> {

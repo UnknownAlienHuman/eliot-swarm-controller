@@ -792,6 +792,9 @@ impl PluginHost {
                                 &request.scope,
                                 &intent.custody_namespace,
                                 &identity,
+                                #[cfg(windows)]
+                                self.detached_runtime_enabled(harness)
+                                    .then_some(&request.scope),
                             )
                             .await?;
                         self.recover_task_pending_source(
@@ -1302,8 +1305,21 @@ impl PluginHost {
                 if !intent.custody_namespace.trim().is_empty() {
                     self.request_task_shutdown(&scope, identity).await?;
                 }
+                #[cfg(windows)]
+                let original_start =
+                    if self.detached_runtime_enabled(&intent.attempt.route_binding.harness) {
+                        self.state.store.lock().await.task_source_runtime(&scope)?
+                    } else {
+                        None
+                    };
                 let exit_code = self
-                    .prove_task_plugin_exit(&scope, &intent.custody_namespace, identity)
+                    .prove_task_plugin_exit(
+                        &scope,
+                        &intent.custody_namespace,
+                        identity,
+                        #[cfg(windows)]
+                        original_start.as_ref(),
+                    )
                     .await?;
                 let runtime = self.state.store.lock().await.task_source_runtime(&scope)?;
                 self.recover_task_pending_source(&scope, runtime.as_ref(), identity)
@@ -1572,7 +1588,7 @@ impl PluginHost {
             return Ok(None);
         }
         #[cfg(windows)]
-        let stream = bootstrap.attach(&identity, false).await?;
+        let (stream, process) = bootstrap.attach(&identity, false).await?;
         #[cfg(target_os = "linux")]
         let stream = super::runtime_platform::attach(&bootstrap, &identity, false).await?;
         let (reader, writer) = tokio::io::split(stream);
@@ -1595,6 +1611,9 @@ impl PluginHost {
         })?;
         let instance_dir = self.canonical_plugin_instance_dir(std::path::Path::new(instance))?;
         let credential = bootstrap.source_credential();
+        #[cfg(windows)]
+        let command = crate::platform::OwnedChild::detached_runtime(process, bootstrap.job_name);
+        #[cfg(target_os = "linux")]
         let command =
             crate::platform::OwnedChild::detached_runtime(identity.clone(), bootstrap.job_name)?;
         let command = self
@@ -1662,7 +1681,14 @@ impl PluginHost {
         };
         let recovered = async {
             receipt.exit_code = self
-                .prove_task_plugin_exit(&intent.scope, &intent.custody_namespace, identity)
+                .prove_task_plugin_exit(
+                    &intent.scope,
+                    &intent.custody_namespace,
+                    identity,
+                    #[cfg(windows)]
+                    self.detached_runtime_enabled(&intent.attempt.route_binding.harness)
+                        .then_some(original_start),
+                )
                 .await?;
             receipt.native_session = task_native_session(&intent.native_scope, &intent.native_ref)?;
             self.recover_task_pending_source(&intent.scope, Some(original_start), identity)
@@ -1835,6 +1861,7 @@ impl PluginHost {
         scope: &CommandScope,
         namespace: &str,
         identity: &ProcessIdentity,
+        #[cfg(windows)] original_start: Option<&CommandScope>,
     ) -> Result<Option<i32>> {
         #[cfg(windows)]
         self.require_local_task_custody(namespace).await?;
@@ -1917,6 +1944,19 @@ impl PluginHost {
         if detached {
             return Ok(None);
         }
+        #[cfg(windows)]
+        if let Some(original_start) = original_start {
+            self.terminate_detached_runtime(
+                &owner,
+                namespace,
+                &task_scope_key(scope),
+                scope.r#gen,
+                identity,
+                Some(original_start),
+            )
+            .await?;
+            return Ok(None);
+        }
         let scope_key = task_scope_key(scope);
         let generation = scope.r#gen;
         let namespace = namespace.to_owned();
@@ -1956,6 +1996,7 @@ impl PluginHost {
             &task_scope_key(&intent.scope),
             intent.scope.r#gen,
             identity,
+            Some(&intent.scope),
         )
         .await?;
         Ok(true)

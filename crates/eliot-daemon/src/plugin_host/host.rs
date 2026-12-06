@@ -532,8 +532,8 @@ impl StartingPlugin {
                 write_plugin_crash_nonce(&mut stdin, crash_nonce).await;
                 bootstrap.send(&mut stdin).await?;
                 drop(stdin);
-                let stream = bootstrap.attach(&identity, true).await?;
-                let owned = OwnedChild::detached_runtime(identity, bootstrap.job_name)?;
+                let (stream, process) = bootstrap.attach(&identity, true).await?;
+                let owned = OwnedChild::detached_runtime(process, bootstrap.job_name);
                 let owned = custodies
                     .register(custody_key, owned)
                     .map_err(AgentSpawnError::into_error)?;
@@ -1153,9 +1153,19 @@ impl PluginHost {
         key: &str,
         generation: i64,
         identity: &ProcessIdentity,
+        #[cfg(windows)] original_task_start: Option<&eliot_core::CommandScope>,
     ) -> Result<()> {
         let result = self
-            .stop_retained_runtime(namespace, key, generation, identity)
+            .stop_retained_runtime(
+                namespace,
+                key,
+                generation,
+                identity,
+                #[cfg(windows)]
+                scope,
+                #[cfg(windows)]
+                original_task_start,
+            )
             .await;
         if let Err(error) = &result {
             self.report_runtime_custody(scope, identity, error).await?;
@@ -1170,6 +1180,8 @@ impl PluginHost {
         key: &str,
         generation: i64,
         identity: &ProcessIdentity,
+        #[cfg(windows)] scope: &ExecutionScope,
+        #[cfg(windows)] original_task_start: Option<&eliot_core::CommandScope>,
     ) -> Result<()> {
         {
             let store = self.state.store.lock().await;
@@ -1177,10 +1189,53 @@ impl PluginHost {
         }
         #[cfg(windows)]
         {
+            use eliot_plugin::peer::journal::Binding;
+
             let job = crate::platform::custody::agent_custody_name(namespace, key, generation);
+            let attached = self.state.agent_custodies.detached_runtime(&job, identity);
+            let legacy_bootstrap = async {
+                let binding = match scope {
+                    ExecutionScope::AgentGeneration {
+                        agent_id,
+                        generation,
+                    } => self
+                        .state
+                        .store
+                        .lock()
+                        .await
+                        .generation_start_command(agent_id, *generation)?
+                        .map(|start| Binding {
+                            scope: scope.clone(),
+                            start_op_id: start.id,
+                            start_rev: None,
+                        }),
+                    ExecutionScope::TaskAttempt { .. } => original_task_start.map(Binding::from),
+                }
+                .ok_or_else(|| {
+                    Error::new(
+                        ErrorCode::ProcessCustodyUnrecorded,
+                        "Legacy Runtime stop requires its original start binding",
+                    )
+                })?;
+                if binding.scope != *scope {
+                    return Err(Error::new(
+                        ErrorCode::ScopeMismatch,
+                        "Legacy Runtime stop named another execution scope",
+                    ));
+                }
+                self.runtime_bootstrap(
+                    binding,
+                    namespace,
+                    key,
+                    generation,
+                    identity.host_boot_id.clone(),
+                )
+            };
             runtime_platform::terminate_retained(
                 identity,
                 &job,
+                attached,
+                legacy_bootstrap,
                 Instant::now() + STOP_GRACE + STOP_GRACE,
             )
             .await
@@ -1434,6 +1489,7 @@ impl PluginHost {
             &key.id,
             key.generation,
             &identity,
+            None,
         )
         .await?;
         Ok(Some(identity))
@@ -1546,7 +1602,7 @@ impl PluginHost {
             return Err(missing());
         }
         #[cfg(windows)]
-        let stream = bootstrap.attach(&identity, false).await?;
+        let (stream, process) = bootstrap.attach(&identity, false).await?;
         #[cfg(target_os = "linux")]
         let stream = runtime_platform::attach(&bootstrap, &identity, false).await?;
         let (reader, writer) = tokio::io::split(stream);
@@ -1597,6 +1653,9 @@ impl PluginHost {
             ],
         );
         let command_guard_policy = CommandGuardPolicy::from_profile(&agent.profile_snapshot)?;
+        #[cfg(windows)]
+        let child = OwnedChild::detached_runtime(process, bootstrap.job_name);
+        #[cfg(target_os = "linux")]
         let child = OwnedChild::detached_runtime(identity, bootstrap.job_name)?;
         Ok(AdoptableAgent {
             agent: agent.clone(),
@@ -2983,6 +3042,7 @@ impl PluginHost {
                 &key.id,
                 key.generation,
                 &identity,
+                None,
             )
             .await?;
         }
@@ -3738,6 +3798,7 @@ impl PluginHost {
                     &agent.id,
                     agent.generation,
                     &identity,
+                    None,
                 )
                 .await?;
             } else {

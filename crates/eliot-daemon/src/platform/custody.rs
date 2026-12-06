@@ -81,6 +81,8 @@ type Membership = ();
 struct LiveAgentCustody {
     agent: String,
     membership: Membership,
+    #[cfg(windows)]
+    runtime: Option<(String, super::windows::runtime::DetachedProcess)>,
     #[cfg(target_os = "linux")]
     detached_runtime: bool,
 }
@@ -112,6 +114,23 @@ impl Drop for CustodyStart<'_> {
 }
 
 impl AgentCustodies {
+    #[cfg(windows)]
+    pub(crate) fn detached_runtime(
+        &self,
+        job_name: &str,
+        identity: &eliot_core::ProcessIdentity,
+    ) -> Option<super::windows::runtime::DetachedProcess> {
+        self.state
+            .lock_recover()
+            .agents
+            .iter()
+            .filter_map(Weak::upgrade)
+            .find_map(|custody| {
+                let (name, process) = custody.runtime.as_ref()?;
+                (name == job_name && process.identity() == identity).then(|| process.clone())
+            })
+    }
+
     #[cfg(target_os = "linux")]
     pub(crate) fn restart_groups(&self) -> Vec<super::unix::ProcessGroupIdentity> {
         self.state
@@ -170,6 +189,13 @@ impl AgentCustodies {
         let custody = Arc::new(LiveAgentCustody {
             agent: agent.to_owned(),
             membership,
+            #[cfg(windows)]
+            runtime: match &child.windows {
+                WindowsChild::Runtime { job_name, process } => {
+                    Some((job_name.clone(), process.clone()))
+                }
+                WindowsChild::Owned { .. } => None,
+            },
             #[cfg(target_os = "linux")]
             detached_runtime: child.detached_runtime,
         });
@@ -327,16 +353,14 @@ impl OwnedChild {
 
     #[cfg(windows)]
     pub(crate) fn detached_runtime(
-        identity: eliot_core::ProcessIdentity,
+        process: super::windows::runtime::DetachedProcess,
         job_name: String,
-    ) -> Result<Self> {
-        let process = super::windows::runtime::DetachedProcess::open(identity)?;
-        process.require_named_job(&job_name)?;
-        Ok(Self {
+    ) -> Self {
+        Self {
             windows: WindowsChild::Runtime { job_name, process },
             observation: std::sync::Mutex::new(None),
             local_custody: None,
-        })
+        }
     }
 
     pub(crate) fn is_detached_runtime(&self) -> bool {
@@ -1205,7 +1229,7 @@ pub(crate) fn check_failed_exit_assertion(
         let namespace = generation.custody_namespace.as_deref().ok_or_else(|| {
             Error::new(ErrorCode::ProcessCustodyUnproven, "No recorded Windows Job")
         })?;
-        !super::windows::named_job_closed(&agent_custody_name(
+        super::windows::named_job_exists(&agent_custody_name(
             namespace,
             &generation.agent,
             generation.generation,
@@ -1290,7 +1314,7 @@ pub fn restart_custody(generation: &eliot_store::RetainedGeneration) -> Result<R
             });
         };
         let name = agent_custody_name(namespace, &generation.agent, generation.generation);
-        if !super::windows::named_job_closed(&name)? {
+        if super::windows::named_job_exists(&name)? {
             return Ok(RestartCustody::Retained {
                 missing: "windows_job_live",
             });
