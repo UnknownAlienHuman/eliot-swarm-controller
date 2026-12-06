@@ -66,7 +66,10 @@ fn edit_distance(left: &str, right: &str) -> usize {
 fn visible(method: &Method, principal: &Principal) -> bool {
     matches!(
         principal,
-        Principal::Owner | Principal::Agent { .. } | Principal::RemoteAccess(..)
+        Principal::Owner
+            | Principal::Agent { .. }
+            | Principal::Attempt(..)
+            | Principal::RemoteAccess(..)
     ) && super::auth::authorize_rpc_method(principal, method.name, Some(method)).is_ok()
 }
 
