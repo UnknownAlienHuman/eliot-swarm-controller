@@ -1132,10 +1132,8 @@ async fn observe_task_facts(
     let mut daemon_expired = false;
     // A notification may precede the turn/start response. Hold it while the
     // exact turn ID is unknown and release it only after binding succeeds.
-    let mut pending: VecDeque<(String, Value, Option<events::TaskClock>)> = VecDeque::new();
+    let mut pending: VecDeque<(TaskNotification, usize)> = VecDeque::new();
     let mut pending_bytes = 0_usize;
-    let mut pending_delta_bytes = 0_usize;
-    let mut pending_delta_frames = 0;
     let mut fact_state: Option<events::TaskFactState> = None;
     let mut bound_turn: Option<(CommandScope, String)> = None;
     let mut previous_terminal = None;
@@ -1145,6 +1143,7 @@ async fn observe_task_facts(
     // A full pre-bind buffer drops later facts; the bound turn's terminal
     // then comes from native readback, as after a transport overflow.
     let mut prebind_gap = false;
+    let mut prebind_usage_incomplete = false;
     let mut turn_readback = false;
     let mut next_terminal_probe = Instant::now();
     loop {
@@ -1177,7 +1176,12 @@ async fn observe_task_facts(
                     started_retained: false,
                 });
             }
-            while let Some(frame) = pending.pop_front() {
+            let facts = fact_state.as_mut().expect("task fact state initialized");
+            if !facts.terminal {
+                facts.usage_incomplete |= overflowed || prebind_usage_incomplete;
+            }
+            prebind_usage_incomplete = false;
+            while let Some((frame, _)) = pending.pop_front() {
                 let (pending_method, pending_params, _) = &frame;
                 pulse_task_progress(
                     source,
@@ -1191,7 +1195,7 @@ async fn observe_task_facts(
                     source,
                     scope,
                     (&thread_id, turn_id),
-                    fact_state.as_mut().expect("task fact state initialized"),
+                    facts,
                     hooks.as_mut(),
                     frame.clone(),
                 )
@@ -1209,15 +1213,12 @@ async fn observe_task_facts(
                 }
             }
             pending_bytes = 0;
-            pending_delta_bytes = 0;
-            pending_delta_frames = 0;
             turn_readback |= std::mem::take(&mut prebind_gap);
         } else if matches!(&turn, TaskEventTurn::Idle) {
             pending.clear();
             pending_bytes = 0;
-            pending_delta_bytes = 0;
-            pending_delta_frames = 0;
             prebind_gap = false;
+            prebind_usage_incomplete = false;
         }
         let now = events::task_clock_now()?;
         let connected = daemon.borrow_and_update().is_some();
@@ -1442,31 +1443,29 @@ async fn observe_task_facts(
                     })?
                     .len();
                 let structural = events::is_structural_frame(&method);
-                let fits_global = pending.len() < 128
-                    && pending_bytes.saturating_add(bytes)
-                        <= eliot_core::limits::MAX_SOURCE_BATCH_BYTES;
                 if structural {
-                    if !fits_global {
-                        return Err(Error::new(
-                            ErrorCode::SourceIntegrity,
-                            "Task native structural facts exceeded the pre-bind buffer",
-                        ));
+                    while !task_prebind_has_room(pending.len(), pending_bytes, bytes) {
+                        let Some(index) = pending
+                            .iter()
+                            .position(|((method, _, _), _)| !events::is_structural_frame(method))
+                        else {
+                            return Err(Error::new(
+                                ErrorCode::SourceIntegrity,
+                                "Task native structural facts exceeded the pre-bind buffer",
+                            ));
+                        };
+                        let ((dropped, _, _), size) = pending.remove(index).expect("pending index");
+                        pending_bytes -= size;
+                        prebind_gap = true;
+                        prebind_usage_incomplete |= dropped == "thread/tokenUsage/updated";
                     }
+                }
+                if task_prebind_has_room(pending.len(), pending_bytes, bytes) {
                     pending_bytes += bytes;
-                    pending.push_back((method, params, observed_at));
-                } else if !prebind_gap
-                    && pending_delta_frames < 64
-                    && pending_delta_bytes.saturating_add(bytes) <= 64 * 1024
-                    && fits_global
-                {
-                    pending_bytes += bytes;
-                    pending_delta_bytes += bytes;
-                    pending_delta_frames += 1;
-                    pending.push_back((method, params, observed_at));
+                    pending.push_back(((method, params, observed_at), bytes));
                 } else {
-                    // Reconstructable deltas can be recovered after binding;
-                    // preserve structural facts and force native terminal readback.
                     prebind_gap = true;
+                    prebind_usage_incomplete |= method == "thread/tokenUsage/updated";
                 }
             }
             TaskEventTurn::Bound {
@@ -1499,6 +1498,12 @@ async fn observe_task_facts(
             }
         }
     }
+}
+
+type TaskNotification = (String, Value, Option<events::TaskClock>);
+
+fn task_prebind_has_room(frames: usize, bytes: usize, incoming: usize) -> bool {
+    frames < 128 && bytes.saturating_add(incoming) <= eliot_core::limits::MAX_SOURCE_BATCH_BYTES
 }
 
 fn pulse_task_progress(
@@ -1629,7 +1634,7 @@ async fn retain_task_notification(
     binding: (&str, &str),
     fact_state: &mut events::TaskFactState,
     mut hooks: Option<&mut TaskHooks>,
-    frame: (String, Value, Option<events::TaskClock>),
+    frame: TaskNotification,
 ) -> Result<()> {
     let (thread_id, turn_id) = binding;
     let (method, params, observed_at) = frame;

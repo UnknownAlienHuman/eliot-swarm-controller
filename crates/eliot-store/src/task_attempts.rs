@@ -507,7 +507,7 @@ impl Store {
                         "Task Attempt usage has a negative wall charge",
                     )
                 })?;
-            let (totals, turns, turns_truncated) = task_attempt_usage_turns(
+            let (mut totals, turns, turns_truncated) = task_attempt_usage_turns(
                 conn,
                 task_id,
                 generation,
@@ -515,8 +515,9 @@ impl Store {
                 &route,
                 active_turn.as_deref(),
             )?;
-            let (native_child_turns, native_child_turns_truncated) =
+            let (native_child_turns, native_child_turns_truncated, child_usage_incomplete) =
                 task_native_child_turns(conn, task_id, generation, &attempt_id, active)?;
+            totals.usd_complete &= !child_usage_incomplete;
             attempts.push(AttemptUsage {
                 attempt_id,
                 generation,
@@ -809,12 +810,19 @@ fn task_attempt_usage_turns(
             "turn.started" if active_turn == Some(turn_id.as_str()) => TurnState::Running,
             _ => TurnState::Unknown,
         };
-        let mut usage: Option<TurnUsage> = serde_json::from_value(data["usage"].clone()).ok();
-        if let (Some(runtime_id), Some(source_revision), Some(op_id)) = (
-            db!(row.get::<_, Option<String>>(4)),
-            db!(row.get::<_, Option<i64>>(5)),
-            db!(row.get::<_, Option<String>>(6)),
-        ) {
+        let usage_incomplete = data["usage_incomplete"] == true;
+        let mut usage: Option<TurnUsage> = if usage_incomplete {
+            None
+        } else {
+            serde_json::from_value(data["usage"].clone()).ok()
+        };
+        if !usage_incomplete
+            && let (Some(runtime_id), Some(source_revision), Some(op_id)) = (
+                db!(row.get::<_, Option<String>>(4)),
+                db!(row.get::<_, Option<i64>>(5)),
+                db!(row.get::<_, Option<String>>(6)),
+            )
+        {
             let terminal: i64 = db!(row.get(3));
             let mut reports = db!(conn.prepare_cached(
                 "SELECT json_extract(data,'$.usage') FROM events INDEXED BY events_task_turn_progress
@@ -911,19 +919,20 @@ fn task_native_child_turns(
     generation: i64,
     attempt: &str,
     active: bool,
-) -> Result<(Vec<core::api::NativeChildUsageTurn>, bool)> {
+) -> Result<(Vec<core::api::NativeChildUsageTurn>, bool, bool)> {
     use eliot_core::{TurnState, api::MAX_ATTEMPT_USAGE_TURNS};
 
     let mut query = db!(conn.prepare_cached(
         "WITH snapshots AS (
-             SELECT data,seq,ROW_NUMBER() OVER (
-                 PARTITION BY json_extract(data,'$.child_session_id'),json_extract(data,'$.child_turn_id')
-                 ORDER BY seq DESC
-             ) AS rank
+             SELECT data,seq,ROW_NUMBER() OVER (child_turn ORDER BY seq DESC) AS rank,
+               MAX(json_type(data,'$.usage_incomplete') IS 'true') OVER child_turn AS incomplete
              FROM events WHERE task_id=?1 AND task_gen=?2 AND attempt_id=?3
                AND source='runtime' AND family='turn' AND kind='turn.native_child_usage'
+             WINDOW child_turn AS (PARTITION BY
+               json_extract(data,'$.child_session_id'),json_extract(data,'$.child_turn_id'))
          )
-         SELECT data FROM snapshots WHERE rank=1 ORDER BY seq DESC LIMIT ?4"
+         SELECT data,incomplete,MAX(incomplete) OVER ()
+         FROM snapshots WHERE rank=1 ORDER BY seq DESC LIMIT ?4"
     ));
     let mut rows = db!(query.query(params![
         task,
@@ -932,18 +941,23 @@ fn task_native_child_turns(
         (MAX_ATTEMPT_USAGE_TURNS + 1) as i64
     ]));
     let mut turns = Vec::new();
+    let mut usage_incomplete = false;
     while let Some(row) = db!(rows.next()) {
         if turns.len() == MAX_ATTEMPT_USAGE_TURNS {
-            return Ok((turns, true));
+            return Ok((turns, true, usage_incomplete));
         }
-        let data = runtime::decode_runtime_json(&db!(row.get::<_, String>(0)))?;
+        let mut data: Value = runtime::decode_runtime_json(&db!(row.get::<_, String>(0)))?;
+        if db!(row.get::<_, bool>(1)) {
+            data["usage_incomplete"] = Value::Bool(true);
+        }
+        usage_incomplete = db!(row.get(2));
         let mut child = native_child_usage_turn(&data)?;
         if !active && child.turn.state == TurnState::Running {
             child.turn.state = TurnState::Unknown;
         }
         turns.push(child);
     }
-    Ok((turns, false))
+    Ok((turns, false, usage_incomplete))
 }
 
 pub(super) fn native_child_usage_turn(data: &Value) -> Result<core::api::NativeChildUsageTurn> {
@@ -974,6 +988,7 @@ pub(super) fn native_child_usage_turn(data: &Value) -> Result<core::api::NativeC
     }
     let usage = serde_json::from_value::<Option<TurnUsage>>(data["usage"].clone())
         .map_err(|_| invalid())?;
+    let usage = usage.as_ref().filter(|_| data["usage_incomplete"] != true);
     let model = text("effective_model");
     if model.is_none() && !data["effective_model"].is_null() {
         return Err(invalid());
@@ -986,8 +1001,8 @@ pub(super) fn native_child_usage_turn(data: &Value) -> Result<core::api::NativeC
             state,
             outcome,
             model,
-            tokens: TurnCounterTotals::from_reported(usage.as_ref()),
-            cost: UsageCost::from_reported(usage.as_ref()),
+            tokens: TurnCounterTotals::from_reported(usage),
+            cost: UsageCost::from_reported(usage),
         },
     })
 }

@@ -83,6 +83,7 @@ pub(crate) fn task_active_elapsed_ms(started_at: TaskClock, observed_at: TaskClo
 pub(crate) struct TaskFactState {
     started_at: TaskClock,
     turn_usage: Option<TurnUsageSnapshots>,
+    pub(crate) usage_incomplete: bool,
     pub(crate) terminal: bool,
     tools: BTreeSet<String>,
 }
@@ -195,6 +196,7 @@ impl TaskFactState {
         Self {
             started_at,
             turn_usage: None,
+            usage_incomplete: false,
             terminal: false,
             tools: BTreeSet::new(),
         }
@@ -3228,8 +3230,12 @@ pub(crate) fn task_native_fact(
                 "usage": state
                     .turn_usage
                     .as_ref()
+                    .filter(|_| !state.usage_incomplete)
                     .and_then(TurnUsageSnapshots::expenditure),
             });
+            if state.usage_incomplete {
+                data["usage_incomplete"] = json!(true);
+            }
             if notification.turn.status == NativeTurnStatus::Failed
                 && let Some(error) = notification.turn.error.as_ref()
             {
@@ -3349,7 +3355,9 @@ pub(crate) fn task_native_fact(
             if !exact(&notification.thread_id, &notification.turn_id) {
                 return Ok(None);
             }
-            let changed = observe_turn_usage(&mut state.turn_usage, &notification.token_usage);
+            // A later cumulative total cannot recover a missing first-call baseline.
+            let changed = !state.usage_incomplete
+                && observe_turn_usage(&mut state.turn_usage, &notification.token_usage);
             if state.terminal
                 && changed
                 && let Some(usage) = state
