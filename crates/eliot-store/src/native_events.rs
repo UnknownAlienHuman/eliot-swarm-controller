@@ -346,17 +346,8 @@ impl Store {
                     json!({"command_id":id, "turn_id":turn_id}),
                 )?);
             }
-            if let Some(turn) = load_turn(&tx, agent, generation, turn_id)?
-                && turn.state == TurnState::Completed
-                && turn.resolution_source != Some(core::TurnResolutionSource::Owner)
-            {
-                let event = settle_acknowledged_interrupt_tx(
-                    &tx,
-                    id,
-                    turn_id,
-                    turn.outcome.unwrap_or(TurnOutcome::Unknown),
-                    now,
-                )?;
+            if let Some(outcome) = interrupt_ack_terminal_on(&tx, agent, generation, turn_id)? {
+                let event = settle_acknowledged_interrupt_tx(&tx, id, turn_id, outcome, now)?;
                 events.push(event.commit(&tx, agent, generation, now)?);
             }
             commit_transaction(tx, &self.write_faulted)?;
@@ -365,6 +356,44 @@ impl Store {
         self.fault_on_persistence_error(&result);
         result
     }
+}
+
+fn interrupt_ack_terminal_on(
+    tx: &Transaction<'_>,
+    agent: i64,
+    generation: i64,
+    turn_id: &str,
+) -> Result<Option<TurnOutcome>> {
+    let Some(turn) = load_turn(tx, agent, generation, turn_id)?
+        .filter(|turn| turn.state == TurnState::Completed)
+    else {
+        return Ok(None);
+    };
+    if turn.resolution_source.is_none() {
+        return Ok(Some(turn.outcome.unwrap_or(TurnOutcome::Unknown)));
+    }
+    if turn.resolution_source != Some(core::TurnResolutionSource::Owner)
+        || turn.status.as_deref() != Some("interrupted_by_owner")
+        || turn.outcome != Some(TurnOutcome::Interrupted)
+    {
+        return Ok(None);
+    }
+
+    // Owner attribution can relabel a native terminal or record an Owner
+    // assertion. Only the native evidence settles a concurrent interrupt.
+    if turn.native_status.as_deref() == Some("interrupted") {
+        return Ok(Some(TurnOutcome::Interrupted));
+    }
+    let native: bool = db!(tx.query_row(
+        "SELECT EXISTS (SELECT 1 FROM events WHERE agent=?1 AND generation=?2
+           AND json_extract(data,'$.turn_id')=?3 AND json_extract(data,'$.outcome')='interrupted'
+           AND ((kind='turn.completed' AND source='stream' AND native_id IS NOT NULL)
+                OR (kind='turn.resolved' AND source='daemon'
+                    AND json_extract(data,'$.resolution_source')='native')))",
+        params![agent, generation, turn_id],
+        |row| row.get(0),
+    ));
+    Ok(native.then_some(TurnOutcome::Interrupted))
 }
 
 fn settle_acknowledged_interrupt_tx(
