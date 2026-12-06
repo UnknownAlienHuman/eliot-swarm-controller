@@ -62,9 +62,16 @@ reserve again on retry. Stop, cancel, and readback can still reconcile custody.
 the logical size of the daemon's artifact, worktree, and plugin directories.
 The latest complete cleanup sweep separately reports measured bytes of remaining
 registered candidates, bytes eligible for removal, and held bytes and counts by
-reason. Held directories with matching custody are measured without authorizing
-removal. Missing measurements are counted explicitly. These are logical sizes
-of the scanned paths, and unregistered external directories are outside the report.
+reason. Automatic cleanup measures held directories independently of the sweep.
+Pending or unavailable measurements count as unmeasured. Completed sizes are
+published in cleanup events when the artifact still matches its registration.
+Later sweep summaries can use those results. A stuck filesystem read occupies
+a measurement slot while cleanup continues. These are logical sizes of the
+scanned paths, and unregistered external directories are outside the report.
+
+On Linux, a concurrent replacement of an intermediate component with a
+symlink can make advisory measurement read metadata outside the artifact.
+The measurement performs no deletions and supplies no removal authority.
 
 On Windows, a bounded sweep reclaims frozen-profile scratch in a managed
 worktree after the Agent generation is terminal and its custody is closed.

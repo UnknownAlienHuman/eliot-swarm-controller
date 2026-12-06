@@ -28,8 +28,8 @@ const CLEANUP_BACKFILL_LIMIT: usize = 1_024;
 const CLEANUP_BACKFILL_BUDGET: Duration = Duration::from_secs(8);
 const CLEANUP_ABSENCE_OBSERVATION_BUDGET: Duration = Duration::from_secs(25);
 const CLEANUP_PLAN_MAX_PREFLIGHT: Duration = Duration::from_secs(15);
-const CLEANUP_PAGE_MEASUREMENT: Duration = Duration::from_secs(3);
-const CLEANUP_ITEM_MEASUREMENT: Duration = Duration::from_millis(500);
+const MAX_DIRECTORY_MEASUREMENTS: usize = 4;
+const DIRECTORY_MEASUREMENT_REFRESH: Duration = Duration::from_secs(5 * 60);
 const PREFLIGHT_UNMEASURED: &str = "preflight_unmeasured";
 const MAX_REPORTED_CLEANUP_OBSERVATIONS: usize = 4096;
 const TRANSIENT_SCRATCH_RETRIES: u32 = 1;
@@ -168,6 +168,8 @@ pub(crate) fn prune_check_cargo_target(parent: Directory, path: &Path, cap: u64)
 #[derive(Default)]
 pub(super) struct AutomaticCleanupState {
     reported_observations: HashMap<String, ([u8; 32], Instant)>,
+    directory_measurements: HashMap<String, (ArtifactView, Option<(String, Value)>)>,
+    directory_sizes: HashMap<String, (ArtifactView, Option<u64>, Instant)>,
     owner_decision_worktrees: usize,
     first_sweep_complete: bool,
     active_sweep: Option<AutomaticCleanupProgress>,
@@ -181,6 +183,26 @@ pub(super) struct AutomaticCleanupState {
     terminal_scratch_after: Option<String>,
     terminal_scratch_done: HashSet<(String, i64)>,
     terminal_scratch_refusals: HashMap<(String, i64), TerminalScratchRefusal>,
+}
+
+fn same_measured_directory(left: &ArtifactView, right: &ArtifactView) -> bool {
+    left.id == right.id
+        && left.identity == right.identity
+        && left.path == right.path
+        && left.agent == right.agent
+        && left.generation == right.generation
+}
+
+fn measure_cleanup_directory(artifact: &ArtifactView) -> bool {
+    artifact.state == "registered"
+        && matches!(
+            artifact.kind,
+            ArtifactKind::Build
+                | ArtifactKind::Temp
+                | ArtifactKind::DataDir
+                | ArtifactKind::Other
+                | ArtifactKind::Worktree
+        )
 }
 
 impl AutomaticCleanupState {
@@ -409,9 +431,11 @@ impl Router {
             ..Default::default()
         };
         let mut disk_usage = CleanupDiskUsage::default();
-        let measurement_deadline = std::time::Instant::now() + CLEANUP_PAGE_MEASUREMENT;
         let policy = self.secret_policy_snapshot();
+        let mut store = self.inner.store.lock().await;
+        let mut state = self.inner.automatic_cleanup.lock_recover();
         let mut observations = Vec::new();
+        let mut measurement_updates = Vec::new();
         for item in &plan.items {
             if matches!(
                 item.artifact.kind,
@@ -443,13 +467,19 @@ impl Router {
             } else {
                 ("unknown", "missing_cleanup_outcome", 0)
             };
-            let measured = match item.bytes {
-                None if outcome != "removed" => {
-                    self.measure_held_directory(&item.artifact, measurement_deadline)
-                        .await
-                }
-                bytes => bytes,
-            };
+            let wants_measurement = item.bytes.is_none()
+                && outcome != "removed"
+                && measure_cleanup_directory(&item.artifact);
+            let sample = wants_measurement
+                .then(|| state.directory_sizes.get(&item.artifact.id))
+                .flatten()
+                .filter(|(artifact, _, at)| {
+                    same_measured_directory(artifact, &item.artifact)
+                        && at.elapsed() < DIRECTORY_MEASUREMENT_REFRESH
+                });
+            let measured = item
+                .bytes
+                .or_else(|| sample.and_then(|(_, bytes, _)| *bytes));
             if outcome != "removed" {
                 let bytes = measured.unwrap_or(0);
                 let unmeasured = usize::from(measured.is_none());
@@ -503,6 +533,11 @@ impl Router {
                 "bytes": measured,
                 "bytes_reclaimed": reclaimed,
             });
+            let needs_measurement = wants_measurement && sample.is_none();
+            if needs_measurement || state.directory_measurements.contains_key(&item.artifact.id) {
+                let pending = needs_measurement.then(|| (plan.plan_id.clone(), data.clone()));
+                measurement_updates.push((item.artifact.clone(), pending));
+            }
             let digest = (settled.is_none() && matches!(outcome, "kept" | "would_remove"))
                 .then(|| eliot_core::canonical_json_sha256(&data))
                 .transpose()
@@ -518,8 +553,6 @@ impl Router {
         if observations.is_empty() {
             return Ok(sweep);
         }
-        let mut store = self.inner.store.lock().await;
-        let mut state = self.inner.automatic_cleanup.lock_recover();
         let mut changed = Vec::new();
         let mut cache_updates = Vec::new();
         for (id, data, digest) in observations {
@@ -541,42 +574,116 @@ impl Router {
             self.publish_locked(&[event]);
         }
         state.refresh_observations(cache_updates);
+        let mut requests = Vec::new();
+        for (artifact, pending) in measurement_updates {
+            if let Some((running, observation)) = state.directory_measurements.get_mut(&artifact.id)
+            {
+                *observation = if same_measured_directory(running, &artifact) {
+                    pending
+                } else {
+                    None
+                };
+            } else if pending.is_some()
+                && state.directory_measurements.len() < MAX_DIRECTORY_MEASUREMENTS
+            {
+                requests.push(artifact.clone());
+                state
+                    .directory_measurements
+                    .insert(artifact.id.clone(), (artifact, pending));
+            }
+        }
+        drop(state);
+        drop(store);
+        for artifact in requests {
+            self.start_directory_measurement(artifact);
+        }
         Ok(sweep)
     }
 
-    /// Held artifacts skip removal preflight. Measure them independently of
-    /// removal eligibility, using the retained directory identity and the
-    /// same ownership check. Registration roots can contain other candidates.
-    async fn measure_held_directory(
-        &self,
-        artifact: &ArtifactView,
-        page_deadline: std::time::Instant,
-    ) -> Option<u64> {
-        let now = std::time::Instant::now();
-        if now >= page_deadline
-            || artifact.state != "registered"
-            || !matches!(
-                artifact.kind,
-                ArtifactKind::Build
-                    | ArtifactKind::Temp
-                    | ArtifactKind::DataDir
-                    | ArtifactKind::Other
-            )
+    /// An advisory read may remain blocked in the filesystem. Give it a
+    /// reserved slot and a separate thread so it cannot hold up cleanup,
+    /// exhaust Tokio's blocking pool, or hold up runtime shutdown.
+    fn start_directory_measurement(&self, artifact: ArtifactView) {
+        let id = artifact.id.clone();
+        let router = self.clone();
+        let runtime = tokio::runtime::Handle::current();
+        if std::thread::Builder::new()
+            .name("cleanup-measurement".to_owned())
+            .spawn(move || {
+                let bytes = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let path = runtime
+                        .block_on(router.cleanup_measurement_path(&artifact))
+                        .ok()??;
+                    super::disk_usage::advisory_directory_bytes(path.path(), &artifact.identity)
+                        .ok()
+                }))
+                .ok()
+                .flatten();
+                runtime.spawn(async move {
+                    if let Err(error) = router.publish_directory_measurement(artifact, bytes).await
+                    {
+                        crate::logging::record(
+                            &router.secret_policy_snapshot(),
+                            "daemon.cleanup_measurement_failed",
+                            &[],
+                            Some(&error),
+                        );
+                    }
+                });
+            })
+            .is_err()
         {
-            return None;
+            self.inner
+                .automatic_cleanup
+                .lock_recover()
+                .directory_measurements
+                .remove(&id);
         }
-        let deadline = page_deadline.min(now + CLEANUP_ITEM_MEASUREMENT);
-        let path = timeout_at(deadline.into(), self.require_cleanup_ownership(artifact))
-            .await
-            .ok()?
-            .ok()??;
-        let identity = artifact.identity.clone();
-        tokio::task::spawn_blocking(move || {
-            super::disk_usage::disk_directory_bytes(path.path(), &identity, deadline).ok()
-        })
-        .await
-        .ok()
-        .flatten()
+    }
+
+    async fn publish_directory_measurement(
+        &self,
+        artifact: ArtifactView,
+        bytes: Option<u64>,
+    ) -> Result<()> {
+        let mut store = self.inner.store.lock().await;
+        let mut state = self.inner.automatic_cleanup.lock_recover();
+        let Some((_, Some((plan_id, mut observation)))) =
+            state.directory_measurements.remove(&artifact.id)
+        else {
+            return Ok(());
+        };
+        if !store.cleanup_artifact_matches_registration(&artifact)? {
+            return Ok(());
+        }
+        if state.directory_sizes.len() >= MAX_REPORTED_CLEANUP_OBSERVATIONS
+            && let Some(id) = state
+                .directory_sizes
+                .iter()
+                .min_by_key(|(_, (_, _, at))| *at)
+                .map(|(id, _)| id.clone())
+        {
+            state.directory_sizes.remove(&id);
+        }
+        if let Some(bytes) = bytes {
+            observation["bytes"] = json!(bytes);
+            let digest = eliot_core::canonical_json_sha256(&observation).map_err(|_| {
+                Error::new(
+                    ErrorCode::Internal,
+                    "automatic cleanup observation could not be hashed",
+                )
+            })?;
+            let event = store.record_automatic_cleanup(
+                json!({"plan_id": plan_id, "items": [observation]}),
+                now_ms(),
+            )?;
+            self.publish_locked(&[event]);
+            state.refresh_observations(vec![(artifact.id.clone(), Some(digest))]);
+        }
+        state
+            .directory_sizes
+            .insert(artifact.id.clone(), (artifact, bytes, Instant::now()));
+        Ok(())
     }
 
     fn owner_decision_worktree_page(
@@ -2125,7 +2232,6 @@ impl Router {
                     {
                         candidate.verdict = "keep".to_owned();
                         candidate.reason = reason.as_str().to_owned();
-                        candidate.bytes = self.cleanup_worktree_bytes(&candidate.artifact).await;
                     }
                 } else if candidate.artifact.kind == ArtifactKind::Branch {
                     let Some(git) = candidate.artifact.git.clone() else {
@@ -2478,6 +2584,7 @@ impl Router {
         deadline: Instant,
     ) {
         let require_merged = automatic || manager;
+        let measure_bytes = measure && !automatic;
         if candidate.artifact.state != "registered" {
             candidate.reason = candidate.artifact.state.clone();
             return;
@@ -2498,7 +2605,7 @@ impl Router {
                         .await
                 {
                     candidate.reason = error.code.as_str().to_owned();
-                    if measure {
+                    if measure_bytes {
                         candidate.bytes = self.cleanup_worktree_bytes(&candidate.artifact).await;
                     }
                     return;
@@ -2513,7 +2620,7 @@ impl Router {
                     "clean_worktree"
                 }
                 .to_owned();
-                if measure {
+                if measure_bytes {
                     candidate.bytes = self.cleanup_worktree_bytes(&candidate.artifact).await;
                 }
             }
@@ -2533,7 +2640,7 @@ impl Router {
                 } else {
                     error.code.as_str().to_owned()
                 };
-                if measure {
+                if measure_bytes {
                     candidate.bytes = self.cleanup_worktree_bytes(&candidate.artifact).await;
                 }
             }
