@@ -88,6 +88,9 @@ pub(crate) fn record_stand_chat_ownership(
     directory: &Directory,
     parent_identity: Option<String>,
 ) -> Result<()> {
+    let Some(identity) = directory.stand_chat_identity()? else {
+        return Ok(());
+    };
     let records = stand_root.join(STAND_CHAT_OWNERSHIP_DIR);
     if !records.exists()
         && let Err(error) = create_stand_root(&records)
@@ -98,7 +101,7 @@ pub(crate) fn record_stand_chat_ownership(
     let record = StandChatOwnership {
         stand_identity: directory_identity(stand_root)?,
         path: directory.path.clone(),
-        identity: directory.identity()?,
+        identity,
         parent_identity,
     };
     let name = format!(
@@ -2326,20 +2329,24 @@ fn cleanup_derived_stand_chats(
                 "invalid recorded stand chat path",
             ));
         };
-        if let Some(parent) = open_recorded_chat_root(parent, parent_identity)? {
+        if let Some(parent) = open_chat_directory(parent)?
+            && parent.identity()? == *parent_identity
+        {
             remove_recorded_stand_chat(parent, name, &record.identity, journal)?;
         }
     }
     for root in roots {
-        if let Some(directory) = open_recorded_chat_root(&root.path, &root.identity)? {
-            remove_empty_chats_root(directory, journal)?;
+        if let Some(directory) = open_chat_directory(&root.path)?
+            && directory.stand_chat_identity()?.as_deref() == Some(root.identity.as_str())
+        {
+            remove_empty_chats_root(directory, &root.identity, journal)?;
         }
     }
     Ok(())
 }
 
 #[cfg(any(windows, target_os = "linux"))]
-fn open_recorded_chat_root(path: &Path, expected: &str) -> Result<Option<Directory>> {
+fn open_chat_directory(path: &Path) -> Result<Option<Directory>> {
     match fs::symlink_metadata(path) {
         Ok(metadata)
             if !metadata.is_dir()
@@ -2352,8 +2359,7 @@ fn open_recorded_chat_root(path: &Path, expected: &str) -> Result<Option<Directo
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(chat_cleanup_io(error)),
     }
-    let directory = Directory::open(path)?;
-    Ok((directory.identity()? == expected).then_some(directory))
+    Directory::open(path).map(Some)
 }
 
 type ChatCleanupJournal<'a> =
@@ -2405,7 +2411,11 @@ fn remove_recorded_stand_chat(
 }
 
 #[cfg(windows)]
-fn remove_empty_chats_root(root: Directory, _journal: &mut ChatCleanupJournal<'_>) -> Result<()> {
+fn remove_empty_chats_root(
+    root: Directory,
+    _identity: &str,
+    _journal: &mut ChatCleanupJournal<'_>,
+) -> Result<()> {
     match root.try_remove_empty() {
         Ok(_) => Ok(()),
         Err(error) if error.code == ErrorCode::IdentityChanged => Ok(()),
@@ -2414,7 +2424,11 @@ fn remove_empty_chats_root(root: Directory, _journal: &mut ChatCleanupJournal<'_
 }
 
 #[cfg(target_os = "linux")]
-fn remove_empty_chats_root(root: Directory, journal: &mut ChatCleanupJournal<'_>) -> Result<()> {
+fn remove_empty_chats_root(
+    root: Directory,
+    identity: &str,
+    journal: &mut ChatCleanupJournal<'_>,
+) -> Result<()> {
     if root.entries().map_err(chat_cleanup_io)?.next().is_some() {
         return Ok(());
     }
@@ -2422,11 +2436,10 @@ fn remove_empty_chats_root(root: Directory, journal: &mut ChatCleanupJournal<'_>
         return Ok(());
     };
     let parent = Directory::open(parent)?;
-    let identity = root.identity()?;
     parent.cleanup_staged_directory(
         name,
-        &identity,
-        |parent, name, stage| journal(parent, name, stage, Some(&identity)),
+        identity,
+        |parent, name, stage| journal(parent, name, stage, Some(identity)),
         |stage, path| match fs::remove_dir(stage.direct_child_path(path)?) {
             Ok(()) => Ok(true),
             Err(error) if error.kind() == std::io::ErrorKind::DirectoryNotEmpty => Ok(false),

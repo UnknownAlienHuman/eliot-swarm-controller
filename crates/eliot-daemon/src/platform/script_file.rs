@@ -29,6 +29,18 @@ fn io(error: std::io::Error) -> Error {
     Error::new(ErrorCode::Unavailable, format!("script file I/O: {error}"))
 }
 
+#[cfg(target_os = "linux")]
+fn stand_chat_cleanup_identity(file: &File) -> Result<Option<String>> {
+    let Some(token) = native::chat_creation_token(file).map_err(io)? else {
+        return Ok(None);
+    };
+    let identity = serde_json::to_string(&eliot_plugin::file_identity(file).map_err(io)?)
+        .map_err(|_| refused())?;
+    // Keep the existing record shape. Bare inode identities from older
+    // records cannot match a stamped identity.
+    Ok(Some(format!("stand-chat-v1:{token}:{identity}")))
+}
+
 pub(crate) struct Directory {
     // Retain every ancestor, including the root. Windows denies directory
     // delete sharing, preventing ancestor rename/removal while held.
@@ -385,8 +397,7 @@ impl Directory {
             }
             Err(error) => return Err(io(error)),
         };
-        let identity = eliot_plugin::file_identity(&child).map_err(io)?;
-        Ok(serde_json::to_string(&identity).map_err(|_| refused())? == expected)
+        Ok(stand_chat_cleanup_identity(&child)?.as_deref() == Some(expected))
     }
 
     pub(crate) fn open(path: &Path) -> Result<Self> {
@@ -612,6 +623,10 @@ impl Directory {
             // Only the staged child's handle can supply ownership evidence.
             let entry = std::ffi::OsStr::new("chat");
             let created = native::open(&stage, entry, true, true).map_err(io)?;
+            if let Err(error) = native::stamp_chat_creation(&created) {
+                native::remove_stage_dir(&stage, &created, "chat");
+                return Err(io(error));
+            }
             match native::move_cleanup_entry(&stage, entry, self.handle(), name.as_ref()) {
                 Ok(()) => {}
                 Err(error) => {
@@ -659,6 +674,17 @@ impl Directory {
     pub(crate) fn identity(&self) -> Result<String> {
         serde_json::to_string(&eliot_plugin::file_identity(self.handle()).map_err(io)?)
             .map_err(|_| refused())
+    }
+
+    pub(crate) fn stand_chat_identity(&self) -> Result<Option<String>> {
+        #[cfg(target_os = "linux")]
+        {
+            stand_chat_cleanup_identity(self.handle())
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            self.identity().map(Some)
+        }
     }
 
     fn stage_file(&self) -> Result<StagedFile> {
@@ -1994,6 +2020,61 @@ mod native {
         let b = b.metadata()?;
         Ok((a.dev(), a.ino()) == (b.dev(), b.ino()))
     }
+
+    #[cfg(target_os = "linux")]
+    const CHAT_CREATION_ATTRIBUTE: &std::ffi::CStr = c"user.eliot.stand_chat_creation";
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn stamp_chat_creation(directory: &File) -> io::Result<()> {
+        let token = ulid::Ulid::generate().to_string();
+        // SAFETY: the directory handle, attribute name and token remain live.
+        let result = unsafe {
+            libc::fsetxattr(
+                directory.as_raw_fd(),
+                CHAT_CREATION_ATTRIBUTE.as_ptr(),
+                token.as_ptr().cast(),
+                token.len(),
+                libc::XATTR_CREATE,
+            )
+        };
+        if result == 0 {
+            return sync(directory);
+        }
+        let error = io::Error::last_os_error();
+        if error.raw_os_error() == Some(libc::EOPNOTSUPP) {
+            // A chat can still launch here. Teardown needs a readable stamp.
+            return Ok(());
+        }
+        Err(error)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn chat_creation_token(directory: &File) -> io::Result<Option<String>> {
+        let mut token = [0; 26];
+        // SAFETY: fgetxattr is bounded by the size of the writable buffer.
+        let result = unsafe {
+            libc::fgetxattr(
+                directory.as_raw_fd(),
+                CHAT_CREATION_ATTRIBUTE.as_ptr(),
+                token.as_mut_ptr().cast(),
+                token.len(),
+            )
+        };
+        if result < 0 {
+            let error = io::Error::last_os_error();
+            if matches!(
+                error.raw_os_error(),
+                Some(libc::ENODATA | libc::EOPNOTSUPP | libc::ERANGE)
+            ) {
+                return Ok(None);
+            }
+            return Err(error);
+        }
+        Ok((result as usize == token.len())
+            .then(|| String::from_utf8(token.to_vec()).ok())
+            .flatten())
+    }
+
     #[cfg(target_os = "linux")]
     pub(super) fn move_cleanup_entry(
         source: &File,
