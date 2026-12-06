@@ -398,22 +398,14 @@ impl Router {
             Ok(())
         };
         match method {
-            // Discovery reads the registry. An unfiltered task.list scopes
-            // each row in its Store query.
-            "api.methods" | "api.help" => Ok(()),
+            // Discovery reads the registry. Mail checks every recipient in
+            // its Store transaction after validating the request.
+            "api.methods" | "api.help" | "mail.send" => Ok(()),
+            // An unfiltered task.list scopes each row in its Store query.
             "task.list" => match text("project_id") {
                 Some(project_id) => project(Some(project_id)),
                 None => Ok(()),
             },
-            "mail.send" => {
-                let request: eliot_core::api::MailSendRequest =
-                    eliot_core::api::discovery::decode_params(params.clone())?;
-                request.validate()?;
-                for recipient in &request.to {
-                    agent(Some(recipient))?;
-                }
-                Ok(())
-            }
             // A malformed definition gets its field error, not a scope refusal.
             "task.create" => {
                 let request: eliot_core::api::TaskCreateRequest =
