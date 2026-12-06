@@ -3227,7 +3227,9 @@ fn project_task_owner_wait(
     let state = row.dispatch_state.as_ref().and_then(task_wait_label);
     let outcome_unknown = state.as_deref() == Some("unknown");
     let (mut wait, delivery, since) = if let Some(ref current) = row.state_wait {
-        let mut wait = if row.status == TaskStatus::Held || current.hold_probe_active {
+        let mut wait = if (row.status == TaskStatus::Held && current.reason != "gate:claim")
+            || current.hold_probe_active
+        {
             let mut wait = super::tasks::task_owner_wait_on(db, &row.task_id, &current.reason)?;
             wait.next_at_ms = current.hold_due_ms.or(wait.next_at_ms);
             wait
