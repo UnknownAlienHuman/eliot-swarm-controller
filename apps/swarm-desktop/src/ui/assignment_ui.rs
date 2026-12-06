@@ -122,8 +122,7 @@ pub(super) struct AssignState {
     read: HashMap<String, Fallible<ProjectAssignment>>,
     reading: HashSet<String>,
     pub(super) dialog: Option<Dialog>,
-    /// One mutation id per action, kept after an uncertain outcome.
-    ids: HashMap<String, String>,
+    ledger: MutationLedger,
     /// Actions running (their ledger keys).
     running: HashSet<String>,
     /// The last assignment or transfer outcome by project (words, error).
@@ -341,9 +340,9 @@ impl DesktopApp {
             }
             AssignMsg::Settled(id, key, words, result) => {
                 self.assignment.running.remove(&key);
+                self.assignment.ledger.settle(&key, &result);
                 let outcome = match *result {
                     Ok(reply) => {
-                        self.assignment.ids.remove(&key);
                         self.assignment
                             .read
                             .insert(id.clone(), Ok(reply.assignment.clone()));
@@ -356,10 +355,7 @@ impl DesktopApp {
                         ),
                         true,
                     ),
-                    Err(error) => {
-                        self.assignment.ids.remove(&key);
-                        (format!("{words}: {}", error.user_message()), true)
-                    }
+                    Err(error) => (format!("{words}: {}", error.user_message()), true),
                 };
                 self.assignment.outcomes.insert(id, outcome);
                 self.reread_assignment(context);
@@ -385,9 +381,9 @@ impl DesktopApp {
             AssignMsg::Transfer(step) => self.run_transfer(step, context),
             AssignMsg::TransferSettled(id, key, step, result) => {
                 self.assignment.running.remove(&key);
+                self.assignment.ledger.settle(&key, &result);
                 let outcome = match *result {
                     Ok(reply) => {
-                        self.assignment.ids.remove(&key);
                         let words = stage_words(&reply, |agent| self.agent_title(agent));
                         self.assignment
                             .read
@@ -403,10 +399,7 @@ impl DesktopApp {
                         ),
                         true,
                     ),
-                    Err(error) => {
-                        self.assignment.ids.remove(&key);
-                        (format!("{}: {}", step.words(), error.user_message()), true)
-                    }
+                    Err(error) => (format!("{}: {}", step.words(), error.user_message()), true),
                 };
                 self.assignment.outcomes.insert(id, outcome);
                 self.reread_assignment(context);
@@ -439,12 +432,7 @@ impl DesktopApp {
                 if !self.assignment.running.insert(key.clone()) {
                     return;
                 }
-                let id = self
-                    .assignment
-                    .ids
-                    .entry(key.clone())
-                    .or_insert_with(client::new_mutation_id)
-                    .clone();
+                let id = self.assignment.ledger.id_for(&key);
                 self.assignment.notes.remove(&project);
                 let _task = context.spawn_background(move |_| {
                     let request = ProjectBroadcastRequest {
@@ -462,19 +450,14 @@ impl DesktopApp {
             }
             AssignMsg::NoteSent(id, key, result) => {
                 self.assignment.running.remove(&key);
+                self.assignment.ledger.settle(&key, &result);
                 let note = match *result {
-                    Ok(reply) => {
-                        self.assignment.ids.remove(&key);
-                        Ok(reply)
-                    }
+                    Ok(reply) => Ok(reply),
                     Err(error) if crate::state::uncertain(&error) => Err(format!(
                         "Not confirmed ({}). Sending it again retries the same note.",
                         error.user_message()
                     )),
-                    Err(error) => {
-                        self.assignment.ids.remove(&key);
-                        Err(error.user_message())
-                    }
+                    Err(error) => Err(error.user_message()),
                 };
                 self.assignment.notes.insert(id, note);
             }
@@ -640,12 +623,7 @@ impl DesktopApp {
         }
         let project = self.project.id.clone();
         self.assignment.outcomes.remove(&project);
-        let id = self
-            .assignment
-            .ids
-            .entry(key.clone())
-            .or_insert_with(client::new_mutation_id)
-            .clone();
+        let id = self.assignment.ledger.id_for(&key);
         let change = request(id);
         let _task = context.spawn_background(move |_| {
             let result = client::block_on(client::assignment_change(&data_dir, &change));
@@ -735,12 +713,7 @@ impl DesktopApp {
             return;
         }
         self.assignment.outcomes.remove(&project);
-        let id = self
-            .assignment
-            .ids
-            .entry(key.clone())
-            .or_insert_with(client::new_mutation_id)
-            .clone();
+        let id = self.assignment.ledger.id_for(&key);
         let request = ProjectTransferRequest {
             id,
             project: project.clone(),

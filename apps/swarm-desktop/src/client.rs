@@ -245,36 +245,6 @@ pub async fn list_agents(data_dir: &Path, params: &AgentListRequest) -> Result<A
     Ok(reply)
 }
 
-/// Per-row chat and archived flags of one `agent.list` page.
-pub type ListFlags = std::collections::HashMap<String, (bool, bool)>;
-
-/// One validated `agent.list` page plus each row's `chat` and `archived`
-/// flags, under the `archived` filter (`exclude` default, `include`, `only`).
-pub async fn list_agents_flagged(
-    data_dir: &Path,
-    params: &AgentListRequest,
-    archived: Option<&str>,
-) -> Result<(AgentListResponse, ListFlags)> {
-    let mut params = params.clone();
-    params.archived = match archived {
-        Some("only") => ArchivedFilter::Only,
-        Some("include") => ArchivedFilter::Include,
-        _ => ArchivedFilter::Exclude,
-    };
-    let reply = list_agents(data_dir, &params).await?;
-    let flags = reply
-        .agents
-        .iter()
-        .map(|row| {
-            (
-                row.summary.id.clone(),
-                (row.summary.chat, row.summary.archived),
-            )
-        })
-        .collect();
-    Ok((reply, flags))
-}
-
 /// The `agent.list` error, worded for the sidebar's Show archived toggle.
 pub fn archived_filter_error(error: &Error) -> String {
     error.user_message()
