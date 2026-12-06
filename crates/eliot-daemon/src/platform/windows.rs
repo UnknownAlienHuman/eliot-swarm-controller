@@ -36,10 +36,14 @@ use std::ptr::{null, null_mut};
 use std::slice;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
+use windows_sys::Wdk::System::SystemInformation::{
+    NtQuerySystemInformation, SystemProcessInformation,
+};
 use windows_sys::Win32::Foundation::{
     CloseHandle, DuplicateHandle, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND,
     ERROR_MORE_DATA, ERROR_SHARING_VIOLATION, GetLastError, HANDLE, HLOCAL, INVALID_HANDLE_VALUE,
-    STILL_ACTIVE, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    STATUS_BUFFER_TOO_SMALL, STATUS_INFO_LENGTH_MISMATCH, STILL_ACTIVE, UNICODE_STRING,
+    WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Security::Authorization::{
     ConvertStringSecurityDescriptorToSecurityDescriptorW, SE_FILE_OBJECT, SetSecurityInfo,
@@ -1128,6 +1132,122 @@ pub(crate) fn process_start_time(pid: u32) -> Result<u64> {
     Ok(sample.record.identity.start_time)
 }
 
+/// Checks the exact process birth from a system snapshot when opening an
+/// individual process handle is denied. The snapshot is observation-only: it
+/// never grants authority to signal or otherwise control the process.
+pub(crate) fn recorded_process_alive_with_snapshot(pid: u32, start_time: u64) -> Result<bool> {
+    match recorded_process_alive(pid, start_time) {
+        Ok(alive) => Ok(alive),
+        Err(_) => process_snapshot_contains_identity(pid, start_time),
+    }
+}
+
+fn process_snapshot_contains_identity(pid: u32, start_time: u64) -> Result<bool> {
+    const MAX_BYTES: usize = 64 * 1024 * 1024;
+    let mut capacity: usize = 64 * 1024;
+    while capacity <= MAX_BYTES {
+        let mut storage = vec![0u64; capacity.div_ceil(size_of::<u64>())];
+        let buffer_len = storage.len() * size_of::<u64>();
+        let mut returned = 0u32;
+        // SAFETY: storage is aligned and writable for the bounded length.
+        let status = unsafe {
+            NtQuerySystemInformation(
+                SystemProcessInformation,
+                storage.as_mut_ptr().cast(),
+                buffer_len as u32,
+                &mut returned,
+            )
+        };
+        match status {
+            0 if returned as usize <= buffer_len => {
+                // SAFETY: the initialized allocation covers the returned length.
+                let bytes = unsafe {
+                    slice::from_raw_parts(storage.as_ptr().cast::<u8>(), returned as usize)
+                };
+                return parse_process_snapshot(bytes, pid, start_time);
+            }
+            STATUS_INFO_LENGTH_MISMATCH | STATUS_BUFFER_TOO_SMALL => {
+                capacity = (returned as usize).max(buffer_len * 2);
+            }
+            _ => {
+                return Err(process_snapshot_error(format!(
+                    "NtQuerySystemInformation returned {status:#010x}, length {returned}"
+                )));
+            }
+        }
+    }
+    Err(process_snapshot_error(
+        "process snapshot exceeded its bounded capacity",
+    ))
+}
+
+fn parse_process_snapshot(mut entries: &[u8], pid: u32, start_time: u64) -> Result<bool> {
+    // SYSTEM_PROCESS_INFORMATION through UniqueProcessId. Winternl.h leaves
+    // the three times in Reserved1; the process creation FILETIME is at 0x20.
+    #[repr(C)]
+    struct ProcessInformationPrefix {
+        next_entry_offset: u32,
+        _thread_count: u32,
+        _reserved: [u8; 24],
+        create_time: i64,
+        _cpu_times: [u8; 16],
+        _image_name: UNICODE_STRING,
+        _base_priority: i32,
+        process_id: usize,
+    }
+
+    // Check this process against the handle-based reading before using the
+    // snapshot as exit evidence. A layout mismatch leaves custody unknown.
+    let self_pid = std::process::id();
+    let self_birth = process_start_time(self_pid)?;
+    let mut self_matches = false;
+    let mut recorded_alive = false;
+    loop {
+        if entries.len() < size_of::<ProcessInformationPrefix>() {
+            return Err(process_snapshot_error("truncated process snapshot entry"));
+        }
+        // SAFETY: the prefix fits in the slice. Its fields admit arbitrary bits,
+        // and the image name pointer is never dereferenced.
+        let entry = unsafe {
+            entries
+                .as_ptr()
+                .cast::<ProcessInformationPrefix>()
+                .read_unaligned()
+        };
+        if entry.process_id == self_pid as usize {
+            self_matches = entry.create_time as u64 == self_birth;
+        }
+        if entry.process_id == pid as usize {
+            if entry.create_time <= 0 {
+                return Err(process_snapshot_error(
+                    "process snapshot contains an invalid CreateTime",
+                ));
+            }
+            recorded_alive |= entry.create_time as u64 == start_time;
+        }
+        let next = entry.next_entry_offset as usize;
+        if next == 0 {
+            return if self_matches {
+                Ok(recorded_alive)
+            } else {
+                Err(process_snapshot_error(
+                    "process snapshot birth layout did not match",
+                ))
+            };
+        }
+        if next < size_of::<ProcessInformationPrefix>() || next >= entries.len() {
+            return Err(process_snapshot_error(
+                "invalid process snapshot entry offset",
+            ));
+        }
+        entries = &entries[next..];
+    }
+}
+
+fn process_snapshot_error(message: impl Into<String>) -> Error {
+    Error::new(ErrorCode::ProcessObservation, message)
+}
+
 pub(crate) fn recorded_process_argv(pid: u32, start_time: u64) -> Result<Vec<String>> {
     let process = verified_process(pid, start_time, 0)?;
     let command_line = process_command_line(process.raw()).ok_or_else(|| {
@@ -1986,6 +2106,125 @@ pub(crate) fn check_executable_image(path: &Path) -> std::io::Result<()> {
             std::io::ErrorKind::InvalidData,
             "Windows did not identify a 32-bit or 64-bit executable image",
         ));
+    }
+    Ok(())
+}
+
+/// `ExecutionRequired` keeps the process running on Modern Standby hosts and
+/// acts as `SystemRequired` on S3 hosts, so both are held together.
+const POWER_REQUESTS: [windows_sys::Win32::System::Power::POWER_REQUEST_TYPE; 2] = [
+    windows_sys::Win32::System::Power::PowerRequestSystemRequired,
+    windows_sys::Win32::System::Power::PowerRequestExecutionRequired,
+];
+
+/// One power request object and the requests it actually set. Dropping it
+/// clears exactly those requests, then closes the object.
+struct PowerRequest {
+    handle: OwnedHandle,
+    set: [bool; 2],
+}
+
+impl PowerRequest {
+    /// Create a fresh object holding both requests. A partial failure drops
+    /// the object, which releases whatever it did set.
+    fn assert() -> Result<Self> {
+        use windows_sys::Win32::System::Threading::{
+            POWER_REQUEST_CONTEXT_SIMPLE_STRING, REASON_CONTEXT, REASON_CONTEXT_0,
+        };
+        let mut text: Vec<u16> = OsStr::new("Eliot Swarm: an Agent turn is running")
+            .encode_wide()
+            .chain(Some(0))
+            .collect();
+        let context = REASON_CONTEXT {
+            Version: windows_sys::Win32::System::SystemServices::POWER_REQUEST_CONTEXT_VERSION,
+            Flags: POWER_REQUEST_CONTEXT_SIMPLE_STRING,
+            Reason: REASON_CONTEXT_0 {
+                SimpleReasonString: text.as_mut_ptr(),
+            },
+        };
+        // SAFETY: the context and its NUL-terminated reason outlive the call.
+        let handle = unsafe { windows_sys::Win32::System::Power::PowerCreateRequest(&context) };
+        if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+            return Err(io_error(
+                "create the system power request",
+                std::io::Error::last_os_error(),
+            ));
+        }
+        let mut request = Self {
+            // SAFETY: PowerCreateRequest returned a new handle that only this object owns.
+            handle: unsafe { OwnedHandle::from_raw_handle(handle) },
+            set: [false; 2],
+        };
+        let raw = request.handle.as_raw_handle();
+        for (index, kind) in POWER_REQUESTS.into_iter().enumerate() {
+            // SAFETY: `raw` is the live power request handle owned by `request`.
+            if unsafe { windows_sys::Win32::System::Power::PowerSetRequest(raw, kind) } == 0 {
+                return Err(io_error(
+                    "set the system power request",
+                    std::io::Error::last_os_error(),
+                ));
+            }
+            request.set[index] = true;
+        }
+        Ok(request)
+    }
+}
+
+impl Drop for PowerRequest {
+    fn drop(&mut self) {
+        let raw = self.handle.as_raw_handle();
+        for (index, kind) in POWER_REQUESTS.into_iter().enumerate() {
+            if self.set[index] {
+                // SAFETY: `raw` is still open; it closes when `handle` drops after this.
+                unsafe { windows_sys::Win32::System::Power::PowerClearRequest(raw, kind) };
+            }
+        }
+    }
+}
+
+/// The daemon's hold against idle sleep while a turn runs. `asserts` counts
+/// turn-start assertions so a poll that read an idle Store before a turn
+/// started does not release that turn's request.
+struct TurnPower {
+    current: Option<PowerRequest>,
+    asserts: u64,
+}
+
+static TURN_POWER: Mutex<TurnPower> = Mutex::new(TurnPower {
+    current: None,
+    asserts: 0,
+});
+
+/// Replace the held object with a freshly asserted one. Windows cancels
+/// requests on a user-initiated sleep, so every assertion makes new requests
+/// instead of trusting a cached state; the previous object is released only
+/// after the new one holds.
+fn reassert_turn_power(power: &mut TurnPower) -> Result<()> {
+    power.current = Some(PowerRequest::assert()?);
+    Ok(())
+}
+
+/// Hold the host awake as a turn starts, before the next poll.
+pub(crate) fn assert_turn_power() -> Result<()> {
+    let mut power = TURN_POWER.lock_recover();
+    power.asserts = power.asserts.wrapping_add(1);
+    reassert_turn_power(&mut power)
+}
+
+/// The assertion count to pass back to [`refresh_turn_power`].
+pub(crate) fn turn_power_asserts() -> u64 {
+    TURN_POWER.lock_recover().asserts
+}
+
+/// Re-assert while work is in flight; release when the Store read idle and no
+/// turn started since `seen` was taken.
+pub(crate) fn refresh_turn_power(active: bool, seen: u64) -> Result<()> {
+    let mut power = TURN_POWER.lock_recover();
+    if active {
+        return reassert_turn_power(&mut power);
+    }
+    if power.asserts == seen {
+        power.current = None;
     }
     Ok(())
 }

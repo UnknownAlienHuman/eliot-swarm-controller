@@ -225,17 +225,27 @@ impl Router {
         self.signal_progress();
     }
 
-    pub(super) async fn execute_user_event_command(&self, id: &str, verb: &str) {
-        let committed = {
-            let mut store = self.inner.store.lock().await;
-            let result =
-                store.commit_user_event(id, |data| self.redact_native_value(data), now_ms());
-            if let Ok(UserEventDispatch::Applied(events)) = &result
-                && !events.is_empty()
-            {
-                self.publish_locked(events);
+    pub(super) async fn execute_user_event_command(
+        &self,
+        id: &str,
+        verb: &str,
+        settled: Option<Result<UserEventDispatch>>,
+    ) {
+        // A grouped dispatch threads its already-known outcome through;
+        // the fast path commits the effect here, exactly like before.
+        let committed = match settled {
+            Some(outcome) => outcome,
+            None => {
+                let mut store = self.inner.store.lock().await;
+                let result =
+                    store.commit_user_event(id, |data| self.redact_native_value(data), now_ms());
+                if let Ok(UserEventDispatch::Applied(events)) = &result
+                    && !events.is_empty()
+                {
+                    self.publish_locked(events);
+                }
+                result
             }
-            result
         };
         match committed {
             Ok(UserEventDispatch::Applied(_)) => {}

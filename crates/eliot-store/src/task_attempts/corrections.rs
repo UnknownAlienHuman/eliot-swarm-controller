@@ -216,6 +216,41 @@ pub(super) fn pick_task_corrections_tx(
     Ok(request)
 }
 
+pub(super) fn release_unsent_task_corrections_tx(
+    tx: &Transaction<'_>,
+    scope: &CommandScope,
+    operation_id: &str,
+) -> Result<()> {
+    let still_authorized: bool = db!(tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM tasks t
+         JOIN task_attempts a ON a.attempt_id=t.current_attempt_id
+         WHERE t.id=?1 AND t.gen=?2 AND a.attempt_id=?3 AND t.rev=?4
+           AND a.authorized_rev=t.rev AND t.status NOT IN ('done','cancelled'))",
+        params![scope.task, scope.r#gen, scope.attempt_id, scope.rev],
+        |row| row.get(0),
+    ));
+    for (id, mut reason) in outboxes_on(tx, &scope.execution_scope())? {
+        let mut changed = false;
+        for delivery in &mut reason.corrections {
+            if let DeliveryState::Sending { input } = &delivery.state
+                && input.scope == *scope
+                && input.operation_id == operation_id
+            {
+                delivery.state = if still_authorized {
+                    DeliveryState::Stored
+                } else {
+                    DeliveryState::Superseded
+                };
+                changed = true;
+            }
+        }
+        if changed {
+            write_task_intent_reason_tx(tx, &id, &reason)?;
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn settle_task_input_corrections(
     tx: &Transaction<'_>,
     runtime: &CommandScope,

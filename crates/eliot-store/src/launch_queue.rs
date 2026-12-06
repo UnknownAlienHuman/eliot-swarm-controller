@@ -73,7 +73,7 @@ fn insert_receipt(
 ) -> Result<()> {
     validate_id_age(id, now)?;
     let result_json = encode_json(result)?;
-    insert_write_tx(tx, id, principal, method, digest, &result_json, now).map_err(sql_error!())
+    insert_write_tx(tx, id, principal, method, digest, &result_json, now)
 }
 
 impl Store {

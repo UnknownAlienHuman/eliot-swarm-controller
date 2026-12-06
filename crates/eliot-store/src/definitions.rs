@@ -130,8 +130,7 @@ impl Store {
             &digest,
             "null",
             now,
-        )
-        .map_err(sql_error!())?;
+        )?;
         tx.execute(
             "INSERT INTO route_qualifications(request_id, route_id, task_id, target) VALUES (?1, ?2, ?3, ?4)",
             params![request.id, request.route_id, task_id, qualification_json(target)?],
@@ -433,8 +432,7 @@ impl Store {
         let next = next_revision(current)?;
         validate(&tx, next, definition)?;
         insert_definition(&tx, kind, next, definition)?;
-        insert_write_tx(&tx, id, "owner", &method, &digest, &next.to_string(), now)
-            .map_err(sql_error!())?;
+        insert_write_tx(&tx, id, "owner", &method, &digest, &next.to_string(), now)?;
         commit_transaction(tx, &self.write_faulted)?;
         Ok(next)
     }
@@ -1101,6 +1099,19 @@ pub(super) fn resolve_route(
             .iter()
             .find(|route| route.id == original.route_id)
         {
+            // An isolated provider probe can carry the qualified Task route
+            // identity. Ordinary Agent bindings use their own profile digest.
+            if agent.is_automatic_provider_probe()
+                && original.harness == agent.harness
+                && original.process_profile_id == agent.profile
+                && model == Some(original.model.as_str())
+                && let Some(record) = latest_qualification(conn, &route.id)?
+                && record.refusal.is_none()
+                && record.binding.target.matches_route(route)
+                && record.binding.accepted_route(original.routes_rev).as_ref() == Some(&original)
+            {
+                return Ok(original);
+            }
             if original.scope()? != bind(route).scope()? {
                 return Err(Error::new(
                     ErrorCode::Conflict,

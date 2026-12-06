@@ -266,7 +266,7 @@ fn hold_from_raw(raw: RawHold) -> Result<ProviderHold> {
         automatic_probes,
         probe_outcome_unknown,
     };
-    hold.validate()
+    hold.validate_retained()
         .map_err(|_| Error::new(ErrorCode::Internal, "provider hold row is invalid"))?;
     Ok(hold)
 }

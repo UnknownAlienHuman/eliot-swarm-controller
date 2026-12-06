@@ -1,5 +1,7 @@
 use super::native_events::{persist_effects, verified_native_event_cause_tx};
 use super::*;
+
+pub const CLOSED_SOURCE_BATCH_LOCATION: &str = "store.source_batch.closed";
 use eliot_core::ErrorCode;
 use eliot_core::limits::{
     MAX_TOOL_BATCHES_PER_GROUP, MAX_TOOL_EVENTS_PER_BATCH, MAX_TOOL_GROUP_BYTES,
@@ -2379,7 +2381,8 @@ impl Store {
             ));
         }
         if source.state != "open" {
-            return Err(Error::new(ErrorCode::SourceIntegrity, "source is closed"));
+            return Err(Error::new(ErrorCode::SourceIntegrity, "source is closed")
+                .with_where(CLOSED_SOURCE_BATCH_LOCATION));
         }
         if projection.is_terminal() {
             return Err(Error::new(

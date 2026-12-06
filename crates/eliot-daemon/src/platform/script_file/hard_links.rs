@@ -31,10 +31,11 @@ pub(super) struct Scan<'a> {
     volume_path: PathBuf,
     buffer: Vec<u16>,
     pending: HashSet<PathBuf>,
+    measure: bool,
 }
 
 impl<'a> Scan<'a> {
-    pub(super) fn new(root: &'a File, disk_path: &'a Path) -> Result<Self> {
+    pub(super) fn new(root: &'a File, disk_path: &'a Path, measure: bool) -> Result<Self> {
         let mut buffer = vec![0; WIDE_PATH_CAPACITY];
         // SAFETY: root and the writable buffer live through the call.
         let len = unsafe {
@@ -60,6 +61,7 @@ impl<'a> Scan<'a> {
             volume_path,
             buffer,
             pending: HashSet::new(),
+            measure,
         })
     }
 
@@ -102,8 +104,12 @@ impl<'a> Scan<'a> {
             if Instant::now() >= deadline || !self.pending.insert(name.clone()) {
                 return Err(unverified());
             }
-            let alias = native::open_cleanup_alias(self.root, name.as_os_str())
-                .map_err(cleanup_open_error)?;
+            let alias = if self.measure {
+                native::open_measure_alias(self.root, name.as_os_str())
+            } else {
+                native::open_cleanup_alias(self.root, name.as_os_str())
+            }
+            .map_err(cleanup_open_error)?;
             cleanup_file_size(&alias)?;
             if eliot_plugin::file_identity(&alias).map_err(|_| unverified())? != identity {
                 return Err(unverified());

@@ -2520,4 +2520,7 @@ pub(crate) enum PluginCommand {
     /// Internal Antigravity command-hook entry point (hidden).
     #[command(name = "antigravity-hook", hide = true)]
     AntigravityHook,
+    /// Internal Codex Task Stop command-hook entry point (hidden).
+    #[command(name = "codex-stop-hook", hide = true)]
+    CodexStopHook,
 }

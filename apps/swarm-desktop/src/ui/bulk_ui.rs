@@ -448,6 +448,7 @@ fn plan_missing_project(
             project: Some(project.to_owned()),
             older_than: None,
             retire_native_store: None,
+            worktree_cache_boot: None,
             continuation: None,
         };
         let matches = |item: &eliot_core::api::CleanupCandidate| {

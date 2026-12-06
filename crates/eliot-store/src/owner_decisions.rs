@@ -151,7 +151,9 @@ fn count_inbox_item(
 }
 
 fn is_snoozed(item: &OwnerInboxItem, snoozed: &HashSet<(OwnerInboxKind, &str, &str)>) -> bool {
-    !item.has_unknown_outcome()
+    // A Project check can be marked reviewed without changing its outcome.
+    // Its explicit review choice is the only writer of this exact revision.
+    (!item.has_unknown_outcome() || item.kind == OwnerInboxKind::ProjectCheck)
         && snoozed.contains(&(item.kind, item.subject.as_str(), item.revision.as_str()))
 }
 
@@ -553,6 +555,8 @@ impl Store {
         if !is_reportable(&item, now, confirmed) {
             return Err(stale_item());
         }
+        let mark_project_check_reviewed = item.kind == OwnerInboxKind::ProjectCheck
+            && request.choice == super::owner_inbox::PROJECT_CHECK_MARK_REVIEWED;
         let admission = if request.choice == "acknowledge" {
             if request.args.is_some() {
                 return Err(Error::new(
@@ -567,14 +571,18 @@ impl Store {
             OwnerDecisionAdmission::Acknowledged {
                 delivery_id: envelope.id,
             }
-        } else if request.choice == "snooze" {
+        } else if request.choice == "snooze" || mark_project_check_reviewed {
             if request.args.is_some() {
                 return Err(Error::new(
                     ErrorCode::Invalid,
-                    "snooze accepts no arguments",
+                    if mark_project_check_reviewed {
+                        "mark_reviewed accepts no arguments"
+                    } else {
+                        "snooze accepts no arguments"
+                    },
                 ));
             }
-            if item.has_unknown_outcome() {
+            if item.has_unknown_outcome() && !mark_project_check_reviewed {
                 return Err(Error::new(
                     ErrorCode::BadState,
                     "an unknown outcome remains visible until resolved",
@@ -612,8 +620,7 @@ impl Store {
                 "owner choice exceeds 64 KiB",
             ));
         }
-        insert_write_tx(&tx, &request.id, "owner", METHOD, &digest, &result, now)
-            .map_err(sql_error!())?;
+        insert_write_tx(&tx, &request.id, "owner", METHOD, &digest, &result, now)?;
         commit_transaction(tx, &self.write_faulted)?;
         Ok(admission)
     }
@@ -977,8 +984,7 @@ impl Store {
                 &canonical::digest(&json!(request))?,
                 &result.to_string(),
                 now,
-            )
-            .map_err(sql_error!())?;
+            )?;
             commit_transaction(tx, &self.write_faulted)?;
             Ok(result)
         })();

@@ -24,6 +24,8 @@ pub(super) struct LaunchRouting<'a> {
     pub(super) switch_allows_other_profiles: bool,
     // Applies only while settling a retained growth switch.
     pub(super) growth_switch: bool,
+    // Applies only while settling a listed provider-failover switch.
+    pub(super) provider_failover: bool,
     pub(super) preview: bool,
     pub(super) harness_check_candidate: Option<&'a eliot_core::api::HarnessCandidate>,
     pub(super) audit_source: Option<&'a Agent>,
@@ -154,8 +156,8 @@ struct RoutePreflight {
     provider_switch: bool,
     offer_due_probe: bool,
     provider_authority: Option<[u8; 32]>,
-    provider_source: Option<Value>,
-    handoff_source: Option<Value>,
+    provider_source: Option<Agent>,
+    handoff_source: Option<Agent>,
     audit_source: Option<Agent>,
     withheld_provider_routes: HashSet<String>,
     withheld_fresh_session: bool,
@@ -493,7 +495,7 @@ impl Router {
             provider_switch: true,
             automatic: true,
             provider_authority: Some(authority),
-            provider_source: Some(source.profile_snapshot.clone()),
+            provider_source: Some(source.clone()),
             withheld_provider_routes: self
                 .inner
                 .store
@@ -813,7 +815,7 @@ impl Router {
         let preflight = RoutePreflight {
             provider_switch: true,
             automatic: true,
-            handoff_source: Some(source.profile_snapshot.clone()),
+            handoff_source: Some(source.clone()),
             withheld_provider_routes,
             withheld_fresh_session: route.withheld_fresh_session,
             handoff_allowed: route.allowed.clone(),
@@ -987,11 +989,11 @@ impl Router {
             return Ok(Err(RouteSkipReason::Unauthorized));
         }
         let configured_pin = crate::adhoc::explicit_profile_command(&snapshot, &harness).is_some();
-        let command_source = preflight.provider_source.as_ref().or_else(|| {
-            parent
-                .filter(|parent| parent.harness == harness)
-                .map(|parent| &parent.profile_snapshot)
-        });
+        let command_source = preflight
+            .provider_source
+            .as_ref()
+            .or_else(|| parent.filter(|parent| parent.harness == harness))
+            .map(|source| &source.profile_snapshot);
         let command_bound = inherited_snapshot || command_source.is_some();
         if !inherited_snapshot
             && let Some(source) = command_source
@@ -1008,17 +1010,22 @@ impl Router {
                 return Ok(Err(RouteSkipReason::Unauthorized));
             }
         }
-        if let Some(authority) = preflight.provider_authority
-            && eliot_core::provider_switch_authority(&snapshot)? != authority
-        {
-            return Ok(Err(RouteSkipReason::Unauthorized));
+        if let Some(authority) = preflight.provider_authority {
+            let matches = match &preflight.provider_source {
+                Some(source) => eliot_core::provider_failover_authority_matches(
+                    &source.profile_snapshot,
+                    &snapshot,
+                )?,
+                None => eliot_core::provider_switch_authority(&snapshot)? == authority,
+            };
+            if !matches {
+                return Ok(Err(RouteSkipReason::Unauthorized));
+            }
         }
         if preflight.withheld_fresh_session {
-            if !preflight
-                .handoff_source
-                .as_ref()
-                .is_some_and(|source| eliot_core::withheld_fresh_session_matches(source, &snapshot))
-            {
+            if !preflight.handoff_source.as_ref().is_some_and(|source| {
+                eliot_core::withheld_fresh_session_matches(&source.profile_snapshot, &snapshot)
+            }) {
                 return Ok(Err(RouteSkipReason::InvalidProfile));
             }
         } else if !preflight.withheld_provider_routes.is_empty() {
@@ -1032,7 +1039,7 @@ impl Router {
             }
         }
         if let Some(source) = &preflight.handoff_source
-            && eliot_core::handoff_authority_refusal(source, &snapshot).is_some()
+            && eliot_core::handoff_authority_refusal(&source.profile_snapshot, &snapshot).is_some()
         {
             return Ok(Err(RouteSkipReason::WiderAuthority));
         }
@@ -1112,6 +1119,10 @@ impl Router {
                 &snapshot,
                 probe_at,
                 !preflight.automatic,
+                preflight
+                    .provider_source
+                    .as_ref()
+                    .or(preflight.handoff_source.as_ref()),
             )? {
                 return Ok(Err(preflight.record(error)));
             }

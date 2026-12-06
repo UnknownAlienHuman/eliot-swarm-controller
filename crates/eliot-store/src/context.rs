@@ -1388,8 +1388,7 @@ impl Store {
             &payload_digest,
             &marker_json,
             now,
-        )
-        .map_err(sql_error!())?;
+        )?;
         commit_transaction(tx, &self.write_faulted)?;
         Ok(Change {
             value: selected,
@@ -1733,7 +1732,8 @@ pub(super) fn settle_ended_turn_context_tx(
         let args = decode_inject_args(&record.command.args)?;
         let expired = args.expires_at_ms.is_some_and(|expires| expires <= now);
         if can_move && !expired && allows_next_input_fallback(tx, &record, &args)? {
-            let outcome = move_context_to_next_input(tx, &command_id, now)?;
+            let outcome =
+                move_context_to_next_input(tx, &command_id, now, record.command.outcome.as_ref())?;
             events.push(super::native_events::PendingCommandEvent {
                 command_id: command_id.clone(),
                 state: CommandState::Accepted,
@@ -1765,6 +1765,8 @@ pub(super) fn settle_ended_turn_context_tx(
             }),
         });
     }
+    // Unknown outcomes stay unknown at turn end. Rejected fallbacks move in
+    // command settlement after the adapter proves non-delivery.
     let pending_steers = if safe_point_steers {
         pending_turn_command_ids(tx, PENDING_TURN_STEERS, agent_num, generation, turn_id)?
     } else {
@@ -1823,8 +1825,19 @@ pub(super) fn move_context_to_next_input(
     tx: &Transaction<'_>,
     id: &str,
     now: i64,
+    prior: Option<&Value>,
 ) -> Result<Value> {
-    let outcome = json!({"delivery": "moved", "application_point": "next_input"});
+    let mut outcome = json!({"delivery": "moved", "application_point": "next_input"});
+    // A moved steer keeps its bounded native evidence so production stays
+    // diagnosable after the move replaces the outcome.
+    if let Some(shape) = prior.and_then(|value| value.get("native_steer")) {
+        outcome["prior_steer"] = json!({
+            "state": prior.and_then(|value| value.get("state")),
+            "absorbed": prior.and_then(|value| value.get("absorbed")),
+            "readback": prior.and_then(|value| value.get("readback")),
+            "native_steer": shape,
+        });
+    }
     // The original request digest and captured request turn still govern replay.
     db!(tx.execute(
         "UPDATE commands SET args = json_set(args, '$.point', 'next_input'),

@@ -2249,6 +2249,7 @@ fn admit_start_postlude_tx(
     events: &mut Vec<Event>,
     policy: Option<&capacity::PolicyLoader>,
     interactive_owner_launch: bool,
+    replacement: Option<(i64, i64)>,
 ) -> Result<(Command, Option<Command>)> {
     if is_start_verb(request.verb.as_str()) {
         workspace::admit_workspace_preparation(tx, request, preparation.as_ref(), now, events)?;
@@ -2280,9 +2281,14 @@ fn admit_start_postlude_tx(
                 .checked_add(1)
                 .ok_or_else(|| Error::new(ErrorCode::BadState, "generation overflow"))?
         };
-        if let Some(warning) =
-            capacity::reserve_tx(tx, &agent, generation, policy, interactive_owner_launch)?
-        {
+        if let Some(warning) = capacity::reserve_tx(
+            tx,
+            &agent,
+            generation,
+            policy,
+            interactive_owner_launch,
+            replacement,
+        )? {
             events.push(insert_daemon_command_event(
                 tx,
                 now,
@@ -2320,8 +2326,7 @@ pub(super) fn submit_tx(
         derived_rule,
         limits,
         policy,
-        false,
-        false,
+        StartAdmission::Ordinary,
     )
 }
 
@@ -2331,13 +2336,12 @@ pub(super) fn submit_tx(
 )]
 pub(super) fn submit_switch_launch_tx(
     tx: &Transaction<'_>,
-    principal: &str,
     request: SubmitCommand,
     preparation: Option<WorkspacePreparationInput>,
     now: i64,
-    derived_rule: bool,
     limits: core::api::HierarchyLimits,
     policy: Option<&capacity::PolicyLoader>,
+    replacement: Option<(i64, i64)>,
 ) -> Result<Admission> {
     if request.verb != "launch" {
         return Err(Error::new(
@@ -2347,15 +2351,14 @@ pub(super) fn submit_switch_launch_tx(
     }
     submit_tx_mode(
         tx,
-        principal,
+        "owner",
         request.into(),
         preparation,
         now,
-        derived_rule,
+        false,
         limits,
         policy,
-        false,
-        true,
+        StartAdmission::SwitchLaunch { replacement },
     )
 }
 
@@ -2377,13 +2380,18 @@ pub(super) fn submit_restart_resume_tx(
         false,
         limits,
         policy,
-        true,
-        false,
+        StartAdmission::RestartResume,
     )?;
     if admission.is_new {
         super::result_page::record_restart_resume_intent_tx(tx, &command_id, continuation_brief)?;
     }
     Ok(admission)
+}
+
+enum StartAdmission {
+    Ordinary,
+    RestartResume,
+    SwitchLaunch { replacement: Option<(i64, i64)> },
 }
 
 #[allow(
@@ -2399,14 +2407,15 @@ fn submit_tx_mode(
     derived_rule: bool,
     limits: core::api::HierarchyLimits,
     policy: Option<&capacity::PolicyLoader>,
-    restart_resume: bool,
-    linked_switch_launch: bool,
+    start: StartAdmission,
 ) -> Result<Admission> {
     let CommandSubmission {
         mut request,
         event,
         continuation_text,
     } = submission;
+    let restart_resume = matches!(start, StartAdmission::RestartResume);
+    let linked_switch_launch = matches!(start, StartAdmission::SwitchLaunch { .. });
     if linked_switch_launch && request.verb != "launch" {
         return Err(Error::new(
             ErrorCode::BadState,
@@ -2673,6 +2682,10 @@ fn submit_tx_mode(
         &mut events,
         policy,
         interactive_owner_launch,
+        match start {
+            StartAdmission::SwitchLaunch { replacement } => replacement,
+            _ => None,
+        },
     )
     .map_err(|error| {
         if implicit_resume {

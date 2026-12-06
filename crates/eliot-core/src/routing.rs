@@ -45,6 +45,14 @@ impl AcceptedRouteBinding {
     pub fn account_scope(account: &str) -> String {
         format!("account-id:{account}")
     }
+
+    /// True when both bindings name sessions owned by the same harness and
+    /// account. Model, verified version, profile revision and route identity
+    /// drift under routine requalification; none of it changes which
+    /// harness and account own an adopted native session.
+    pub fn same_session_owner(&self, other: &Self) -> bool {
+        self.harness == other.harness && self.account_id == other.account_id
+    }
 }
 
 /// The routing choice frozen at launch admission. `profile` is absent when
@@ -178,6 +186,71 @@ pub fn growth_switch_authority_matches(source: &Value, candidate: &Value) -> Res
     Ok(switch_authority(source, false)? == switch_authority(candidate, false)?)
 }
 
+const SWITCH_AUTHORITY_FIELDS: [&str; 30] = [
+    "harness",
+    "access",
+    "permissions",
+    "approval_policy",
+    "approval",
+    "permission_mode",
+    "dangerously_skip_permissions",
+    "mode",
+    "sandbox",
+    "native_subagents",
+    "control",
+    "child_profiles",
+    "mcp",
+    "mcp_allow",
+    "mcp_cloud_hostname",
+    "account",
+    "proxy",
+    "route_binding",
+    "auth_integration",
+    "native_route_identity",
+    "api_key_env",
+    "pass_env",
+    "pass_env_values",
+    "literal_env",
+    "cmd",
+    "setup",
+    "collaboration_mode",
+    "workspace_mode",
+    "inherit_env",
+    "secret_env_names",
+];
+
+/// Routing and credential selectors bound to the candidate's own account.
+/// A listed failover route may differ in exactly these; the harness and
+/// every field deciding what the session may do stay exact.
+const PROVIDER_FAILOVER_EXCLUDED: [&str; 7] = [
+    "account",
+    "proxy",
+    "route_binding",
+    "auth_integration",
+    "native_route_identity",
+    "api_key_env",
+    "pass_env_values",
+];
+
+/// Whether a listed failover candidate may take over from the source
+/// snapshot: identical security posture with its own account selectors.
+pub fn provider_failover_authority_matches(source: &Value, candidate: &Value) -> Result<bool> {
+    if !source.is_object()
+        || !candidate.is_object()
+        || source["harness"].as_str().is_none()
+        || candidate["harness"].as_str().is_none()
+    {
+        return Err(Error::new(
+            ErrorCode::SourceIntegrity,
+            "provider switch has no frozen profile authority",
+        ));
+    }
+    Ok(SWITCH_AUTHORITY_FIELDS
+        .iter()
+        .filter(|key| !PROVIDER_FAILOVER_EXCLUDED.contains(key))
+        .all(|key| source.get(key) == candidate.get(key)))
+}
+
 fn switch_authority(snapshot: &Value, include_account: bool) -> Result<[u8; 32]> {
     if !snapshot.is_object() || snapshot["harness"].as_str().is_none() {
         return Err(Error::new(
@@ -185,40 +258,8 @@ fn switch_authority(snapshot: &Value, include_account: bool) -> Result<[u8; 32]>
             "provider switch has no frozen profile authority",
         ));
     }
-    let fields = [
-        "harness",
-        "access",
-        "permissions",
-        "approval_policy",
-        "approval",
-        "permission_mode",
-        "dangerously_skip_permissions",
-        "mode",
-        "sandbox",
-        "native_subagents",
-        "control",
-        "child_profiles",
-        "mcp",
-        "mcp_allow",
-        "mcp_cloud_hostname",
-        "account",
-        "proxy",
-        "route_binding",
-        "auth_integration",
-        "native_route_identity",
-        "api_key_env",
-        "pass_env",
-        "pass_env_values",
-        "literal_env",
-        "cmd",
-        "setup",
-        "collaboration_mode",
-        "workspace_mode",
-        "inherit_env",
-        "secret_env_names",
-    ];
     let authority = Value::Object(
-        fields
+        SWITCH_AUTHORITY_FIELDS
             .into_iter()
             .filter(|key| include_account || *key != "account")
             .filter_map(|key| {
@@ -648,6 +689,12 @@ impl ProviderHold {
 
     pub fn validate(&self) -> Result<()> {
         super::validate_provider_scope(&self.scope, crate::api::is_supported_harness)?;
+        self.validate_retained()
+    }
+
+    /// Validate a committed Hold whose original scope may predate current routing rules.
+    pub fn validate_retained(&self) -> Result<()> {
+        super::validate_retained_provider_scope(&self.scope)?;
         let mismatch = self
             .source
             .as_ref()

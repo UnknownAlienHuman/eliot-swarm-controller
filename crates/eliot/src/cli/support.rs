@@ -354,8 +354,9 @@ pub(crate) use read_and_print_or_human;
 pub(crate) fn mutation_id(supplied_id: Option<String>) -> Result<String, Failure> {
     let id = match supplied_id {
         Some(id) => {
-            Ulid::from_string(&id).map_err(|_| Failure::new(2, "--id must be a valid ULID"))?;
-            id.to_ascii_uppercase()
+            Ulid::from_string(&id)
+                .map_err(|_| Failure::for_mutation(CoreError::invalid_mutation_id()))?;
+            id
         }
         None => Ulid::generate().to_string(),
     };
@@ -465,6 +466,19 @@ async fn read_mutation(
     params: &Value,
     deadline: Instant,
 ) -> eliot_core::Result<Option<Value>> {
+    if name == "command.submit"
+        && ((params["verb"] == "launch" && params["args"]["task_intake"] == true)
+            || (params["verb"] == "configure" && params["args"].get("scope").is_some()))
+    {
+        match read_receipt(data_dir, "task.admission.get", params.clone(), deadline).await {
+            Ok(receipt) if !receipt.is_null() => return Ok(Some(receipt)),
+            // An ordinary launch has a command row. Older daemons and Agent
+            // callers use the ordinary command readback path.
+            Ok(_) => {}
+            Err(error) if matches!(error.code, ErrorCode::Unsupported | ErrorCode::NotAllowed) => {}
+            Err(error) => return Err(error),
+        }
+    }
     match name {
         "launch.enqueue" => {
             let value =
@@ -530,7 +544,7 @@ async fn read_mutation(
                     .and_then(Value::as_str)
                     .is_some_and(|value| !value.trim().is_empty())
             {
-                let query = CommandChildrenRequest::new(id);
+                let query = CommandChildrenRequest::new(&command.id);
                 let children =
                     read_receipt(data_dir, "command.children", json!(query), deadline).await?;
                 let children: CommandChildrenResponse =
@@ -538,10 +552,11 @@ async fn read_mutation(
                         CoreError::new(ErrorCode::Unknown, "invalid linked command readback")
                     })?;
                 query.validate_response(&children)?;
+                let expected = format!("{}/send", command.id);
                 children
                     .children
                     .into_iter()
-                    .find(|child| child.verb == "send" && child.id == format!("{id}/send"))
+                    .find(|child| child.verb == "send" && child.id == expected)
                     .map(|child| child.id)
             } else {
                 None

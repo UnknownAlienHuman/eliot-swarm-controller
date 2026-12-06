@@ -673,15 +673,18 @@ endpoints stay `unsupported`. See the
 Every profile selects a worker MCP policy in `mcp`: `minimal` (the default
 where the harness maps it) or `inherit` (explicit opt-in, and the default for
 Muse, which has no minimal mapping), plus an optional `mcp_allow` list of native
-server names. Antigravity, Claude, and OpenCode scan MCP configuration as a
+server names. Antigravity, Claude, Codex, and OpenCode scan MCP configuration as a
 best-effort guard for direct Owner entries. The daemon enforces the
 [local Owner process boundary](api.md#transport-and-principal-identity) using
 its own Agent custody. Windows checks exact Job membership and Linux uses
 degraded process-group and ancestry checks. The shared scan checks the
 executable of a direct invocation for `swarm`, `swarm.exe`, or the active
-controller binary, then
-matches the `mcp` subcommand without `--require-agent`. Shell scripts, command
-wrappers, and variable expansion are outside the scan.
+controller binary. Direct `mcp` entries need an explicit `--require-agent` or
+`--require-attempt` flag. The scan treats option values as data and excludes
+ambiguous argument lists. All four scanners treat the executable as one native
+argument, including paths containing spaces, and check the separate argument
+vector for the scope flag.
+Shell scripts, command wrappers, and variable expansion are outside the scan.
 HTTP matches the configured `cloud_mcp` hostname exactly, ignoring case and
 trailing dots. With no configured hostname, it matches a parsed host
 containing an exact DNS label `swarm`, `eliot-swarm`, or `eliot_swarm`.
@@ -1747,8 +1750,10 @@ launch in a project freezes the configured `handoff_fallback` names. The daemon 
 the original launch input after a structured quota, rate-limit or access refusal
 when the adapter proves that no native work began for that exact turn. A stream
 gap, uncertain delivery, tool or output activity, an explicit profile or a later
-SEND leaves the ordinary outcome in place. An automatic successor must match the original frozen launch authority, including
-the harness, access, permissions, approval, account and credential selectors.
+SEND leaves the ordinary outcome in place. An automatic successor must match the original frozen launch posture exactly:
+same harness, access, permissions, approval, sandbox, environment and setup. A route named in the frozen fallback list
+carries its own account: the successor may differ only in account and credential selectors (account, proxy, route
+binding, auth integration, native route identity, API key and passed environment values).
 An original launch with explicit overrides does not enter automatic failover.
 The Codex adapter supplies this evidence for structured upstream refusals.
 The daemon reuses the [switch and handoff](coordination.md#agent-switch-implemented)

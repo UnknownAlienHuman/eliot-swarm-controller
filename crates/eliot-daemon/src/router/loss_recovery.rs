@@ -3,7 +3,9 @@ use eliot_core::AttentionStep;
 
 impl Router {
     /// A proven process exit can reopen the same retained native session
-    /// once. Nothing from the lost generation is submitted as new input.
+    /// once. Nothing from the lost generation is submitted as new input. The
+    /// attention step is claimed in the admission transaction, so a refused or
+    /// failed admission leaves no claim and a later pass retries.
     pub(super) async fn resume_after_process_loss(
         &self,
         agent: &str,
@@ -19,40 +21,44 @@ impl Router {
         let mut request = SubmitCommand::new(ulid::Ulid::generate().to_string(), "resume");
         request.target = Some(agent.to_owned());
         request.expected_generation = Some(generation);
-        let prepared = self.prepare_submission(request, &Principal::Owner).await;
+        let PreparedSubmission { request, workspace } =
+            self.prepare_submission(request, &Principal::Owner).await?;
         let admission = {
             let mut store = self.inner.store.lock().await;
             if !store.process_loss_resume_evidence(agent, generation, event_seq)? {
                 return Ok(());
             }
+            let preflight = self.preflight_command_submission(
+                &store,
+                "owner",
+                &request,
+                SubmissionContext::default(),
+            )?;
+            if preflight.retained.is_some() {
+                return Ok(());
+            }
             let reaction = AttentionStep {
                 incident_id: incident_id.to_owned(),
                 step: "resume_after_process_loss".to_owned(),
-                outcome: prepared.as_ref().err().map_or_else(
-                    || "unknown".to_owned(),
-                    |error| eliot_core::bound_chars(error.code.as_str(), 64),
-                ),
-                command_id: prepared
-                    .as_ref()
-                    .ok()
-                    .map(|prepared| prepared.request.id.clone()),
+                outcome: "unknown".to_owned(),
+                command_id: Some(request.id.clone()),
                 turn_id: None,
             };
-            let Some(event) = store.claim_attention_step(agent, generation, &reaction, now_ms())?
+            let Some((admission, event)) = store.submit_claimed_attention_command(
+                "owner",
+                request,
+                workspace,
+                preflight.restart_send.as_deref(),
+                agent,
+                generation,
+                &reaction,
+                now_ms(),
+            )?
             else {
                 return Ok(());
             };
-            self.publish_locked(&[event]);
-            let Ok(prepared) = prepared else {
-                return Ok(());
-            };
-            let admission = self.admit_prepared_submission(
-                &mut store,
-                "owner",
-                prepared,
-                SubmissionContext::default(),
-            )?;
             self.publish_locked(&admission.events);
+            self.publish_locked(&[event]);
             admission
         };
         if admission.is_new && command_needs_worker(&admission.command) {

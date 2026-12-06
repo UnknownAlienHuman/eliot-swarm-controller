@@ -318,32 +318,40 @@ pub(crate) async fn fetch_cloud_result_branch(
     expected_oid: &str,
     shutdown: watch::Receiver<bool>,
 ) -> Result<String> {
-    if !is_git_oid(expected_oid)
-        || branch.is_empty()
-        || branch.len() > 240
-        || branch.starts_with('-')
-        || branch.contains("..")
-        || branch.chars().any(char::is_whitespace)
-        || branch.contains('\\')
-    {
+    if !is_git_oid(expected_oid) || branch.is_empty() || branch.len() > 240 {
         return Err(not_allowed("Cloud result branch or OID is invalid"));
     }
     let full_ref = format!("refs/heads/{branch}");
-    let id = format!(
-        "cloud-{}",
-        sha256_hex(format!("{branch}:{expected_oid}").as_bytes())
-    );
+    let validator = GitProbe::new()?;
+    let valid_ref = validator
+        .workspace_command(
+            root,
+            &["check-ref-format", &full_ref],
+            Instant::now() + GIT_CLEANUP_TIME,
+        )
+        .await?;
+    if valid_ref.code != 0 {
+        return Err(not_allowed("Cloud result branch or OID is invalid"));
+    }
+    // Each observation owns its private view and readback namespace, so an
+    // earlier attempt cannot satisfy or interfere with this fetch.
+    let id = Ulid::generate().to_string();
     // Keep the frozen policy binding on main. Hardened repository policy is
     // main-only, while the private readback itself may fetch the exact agent
     // branch with the same repository-scoped read credential.
     let frozen = freeze_origin(registration, expected_oid).await?;
-    let readback = format!(
-        "refs/eliot/cloud-readback/{}",
-        &sha256_hex(full_ref.as_bytes())[..24]
-    );
+    let readback = format!("refs/eliot/cloud-readback/{}", Ulid::generate());
     frozen.validate()?;
     let deadline = operation_deadline(frozen.timeout_ms)?;
-    let git = PublicationGit::open_transport(root, &id, &frozen, deadline, shutdown).await?;
+    let git = match PublicationGit::open_transport(root, &id, &frozen, deadline, shutdown).await {
+        Ok(git) => git,
+        Err(error) => {
+            if error.code != ErrorCode::Unknown {
+                cleanup(root, &id);
+            }
+            return Err(error);
+        }
+    };
     let (tip, quiescent) = git
         .fetch_ref_tip_until(&full_ref, &readback, deadline)
         .await;

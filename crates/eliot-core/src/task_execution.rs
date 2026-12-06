@@ -180,6 +180,63 @@ impl TaskFactRequest {
     }
 }
 
+/// One native Stop execution, as the Swarm hook command received it. The
+/// command mints `id` once per hook process and reuses it for every retry of
+/// this call; the authenticated Attempt supplies the Runtime and scope.
+#[derive(Clone, Debug, PartialEq, Eq, JsonSchema, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TaskStopCallbackRequest {
+    pub id: String,
+    pub session_id: String,
+    pub turn_id: String,
+    /// Unix milliseconds by which the native reply must be applied.
+    pub deadline_ms: i64,
+    /// The Runtime's Stop hook secret. The Attempt credential alone also
+    /// reaches agent tools, so it cannot prove a native Stop execution.
+    pub stop_secret: String,
+}
+
+/// The Runtime's Stop hook secret is a lowercase hex HMAC-SHA256.
+pub fn is_task_stop_secret(value: &str) -> bool {
+    crate::is_lowercase_hex(value, 64)
+}
+
+impl TaskStopCallbackRequest {
+    pub fn validate(&self) -> Result<()> {
+        crate::validate_command_id(&self.id)?;
+        if !is_task_stop_secret(&self.stop_secret) {
+            return Err(Error::invalid_field(
+                "stop_secret",
+                "Runtime Stop hook secret",
+            ));
+        }
+        for (field, value) in [("session_id", &self.session_id), ("turn_id", &self.turn_id)] {
+            if value.trim().is_empty() || value.len() > 256 || value.chars().any(char::is_control) {
+                return Err(Error::invalid_field(field, "bounded native identity"));
+            }
+        }
+        if self.deadline_ms <= 0 {
+            return Err(Error::invalid_field(
+                "deadline_ms",
+                "positive Unix milliseconds",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// The native reply for one Stop execution. `Continue` is also the reply for
+/// a late, stale or unavailable decision.
+#[derive(Clone, Debug, PartialEq, Eq, JsonSchema, Serialize, Deserialize)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+pub enum TaskStopCallbackResponse {
+    Continue,
+    Block {
+        check_run_id: String,
+        reason: String,
+    },
+}
+
 /// A native batch from an owned Task runtime. Transport custody supplies the
 /// runtime identity. The submitted scope is the frozen revision of the turn.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -427,6 +484,18 @@ pub struct TaskExecutionState {
 }
 
 impl TaskExecutionState {
+    pub fn accepts_remote_result(&self) -> bool {
+        (self.status == TaskStatus::Running
+            || self.status == TaskStatus::Held
+                && self.held_reason.as_deref() == Some("infra:cloud_import"))
+            && !self.pending_cancel
+            && self.current_attempt.as_ref().is_some_and(|attempt| {
+                attempt.role == AttemptRole::Executor
+                    && attempt.status == AttemptStatus::Stopped
+                    && attempt.native_work == NativeWorkEvidence::Observed
+            })
+    }
+
     pub fn held_edit_can_resume(&self, legacy_scope_repaired: bool) -> bool {
         self.status == TaskStatus::Held
             && (matches!(
@@ -515,6 +584,10 @@ pub enum TaskExecutionEvent {
     /// Admit a pinned change from a settled remote executor without reopening its Attempt.
     RemoteResultSubmitted {
         scope: CommandScope,
+    },
+    RemoteResultUnavailable {
+        scope: CommandScope,
+        secret_found: bool,
     },
     ResultParked {
         scope: CommandScope,
@@ -931,6 +1004,9 @@ lifecycle_rules! {
         CLAIM_TTL_RETRY: [Claimed] "claim_ttl" ["below_limit"] => Some(TaskStatus::Ready);
         CLAIM_TTL_LIMIT: [Claimed] "claim_ttl" ["at_limit"] => Some(TaskStatus::Held), "infra";
         RESULT_CHANGE: [Running] "result_change" ["committed_diff"] => Some(TaskStatus::Checking);
+        REMOTE_RESULT_CHANGE: [Running, Held] "cloud_import" ["import_ready"] => Some(TaskStatus::Checking);
+        REMOTE_IMPORT_UNAVAILABLE: [Running, Held] "cloud_import" ["import_unavailable"] => Some(TaskStatus::Held), "infra:cloud_import";
+        REMOTE_IMPORT_SECRET_FOUND: [Running, Held] "cloud_import" ["import_secret_found"] => Some(TaskStatus::Held), "blocked:secret_scan";
         REMOTE_TERMINAL_FAILURE_ANALYSIS: [Running] "cloud_terminal_failed" ["terminal_fail_or_cancel_analysis"] => Some(TaskStatus::Held), "analysis";
         RESULT_MISSING: [Running] "result_change" ["false_done_below_limit"] => None;
         RESULT_MISSING_ANALYSIS: [Running] "result_change" ["false_done_analysis"] => Some(TaskStatus::Held), "analysis";
@@ -1306,17 +1382,31 @@ pub fn reduce_task_execution(
             ATTEMPT_REMOTE_ORPHAN.apply(&mut attempt.status)?;
         }
         TaskExecutionEvent::RemoteResultSubmitted { scope } => {
-            let attempt = validate_current_attempt(&state, scope)?;
-            if state.status != TaskStatus::Running
-                || attempt.role != AttemptRole::Executor
-                || attempt.status != AttemptStatus::Stopped
-                || attempt.native_work != NativeWorkEvidence::Observed
-            {
+            validate_current_attempt(&state, scope)?;
+            if !state.accepts_remote_result() {
                 return Err(invalid_transition(
                     "remote result requires the current stopped executor Attempt",
                 ));
             }
-            RESULT_CHANGE.apply_task(&mut state)?;
+            REMOTE_RESULT_CHANGE.apply_task(&mut state)?;
+            state.held_reason = None;
+        }
+        TaskExecutionEvent::RemoteResultUnavailable {
+            scope,
+            secret_found,
+        } => {
+            validate_current_attempt(&state, scope)?;
+            if !state.accepts_remote_result() {
+                return Err(invalid_transition(
+                    "remote import failure requires the current stopped executor Attempt",
+                ));
+            }
+            let rule = if *secret_found {
+                REMOTE_IMPORT_SECRET_FOUND
+            } else {
+                REMOTE_IMPORT_UNAVAILABLE
+            };
+            rule.apply_task(&mut state)?;
         }
         TaskExecutionEvent::RemoteTerminalFailure { scope } => {
             let attempt = validate_current_attempt(&state, scope)?;
@@ -2055,9 +2145,14 @@ pub fn reduce_task_execution(
                 return Err(invalid_transition("Task is not awaiting analysis"));
             }
             let attempt = current_attempt_mut(&mut state, scope)?;
-            if attempt.role != AttemptRole::Analyst || attempt.status != AttemptStatus::Starting {
+            if attempt.role != AttemptRole::Analyst
+                || !matches!(
+                    attempt.status,
+                    AttemptStatus::Starting | AttemptStatus::Running
+                )
+            {
                 return Err(invalid_transition(
-                    "Analysis claim TTL requires the starting analyst",
+                    "Analysis TTL requires the live analyst assignment",
                 ));
             }
             ATTEMPT_STOP.apply(&mut attempt.status)?;

@@ -10,7 +10,7 @@
 
 use super::{
     Event, Store, canonical, command_binding, commit_transaction, encode_json, load_agent_by_num,
-    validate_id_age, write_binding,
+    validate_id_age, validate_mutation_admission, write_binding,
 };
 use eliot_core::ErrorCode;
 use eliot_core::{
@@ -495,6 +495,7 @@ impl Store {
                 format!("Agent {} was not found", request.to),
             ));
         }
+        validate_mutation_admission(&tx, &request.id)?;
         let turns: Vec<DigestTurn> = request
             .turns
             .iter()

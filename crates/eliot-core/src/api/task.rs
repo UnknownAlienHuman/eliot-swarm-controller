@@ -180,6 +180,7 @@ pub enum TaskAdoptionState {
     #[default]
     Admitted,
     Refused,
+    Cancelled,
 }
 
 #[derive(Clone, Debug, JsonSchema, Deserialize, Serialize)]
@@ -191,6 +192,10 @@ pub struct TaskAdoptResponse {
     pub attempt_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub start_id: Option<String>,
+    /// Always serialized: the admitted encoding must stay identical to the
+    /// one current main writes, so control-log replay matches in both
+    /// directions. Pre-upgrade records without the field still decode via
+    /// the default; replay compares those by decoded outcome.
     #[serde(default)]
     pub state: TaskAdoptionState,
 }
@@ -1354,7 +1359,9 @@ impl TaskAdoptRequest {
             return Err(invalid_reply());
         }
         let bound = match reply.state {
-            TaskAdoptionState::Pending => reply.attempt_id.is_none() && reply.start_id.is_none(),
+            TaskAdoptionState::Pending | TaskAdoptionState::Cancelled => {
+                reply.attempt_id.is_none() && reply.start_id.is_none()
+            }
             TaskAdoptionState::Admitted | TaskAdoptionState::Refused => {
                 reply
                     .attempt_id
@@ -1631,8 +1638,9 @@ pub fn task_plan_section(section: &str) -> Option<TaskPlanSection<'_>> {
         return Some(TaskPlanSection::Proposals { after: None });
     }
     let selector = section.strip_prefix("plan:")?;
+    // This is a read selector. Validate the alphabet and keep the stored key's spelling.
     if let Some(after) = selector.strip_prefix("after:") {
-        validate_ulid(after).ok()?;
+        validate_ulid(&after.to_ascii_uppercase()).ok()?;
         return Some(TaskPlanSection::Proposals { after: Some(after) });
     }
     let (id, after) = if let Some((id, after)) = selector.split_once(':') {
@@ -1640,7 +1648,7 @@ pub fn task_plan_section(section: &str) -> Option<TaskPlanSection<'_>> {
     } else {
         (selector, 0)
     };
-    validate_ulid(id).ok()?;
+    validate_ulid(&id.to_ascii_uppercase()).ok()?;
     (after >= 0).then_some(TaskPlanSection::Proposal { id, after })
 }
 
