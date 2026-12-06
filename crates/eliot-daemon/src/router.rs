@@ -3975,6 +3975,33 @@ impl Router {
         Ok(identity.is_ok_and(|(root, _)| root == workspace))
     }
 
+    async fn resolve_launch_project(
+        &self,
+        principal: &Principal,
+        workspace: &std::path::Path,
+    ) -> Result<Option<eliot_core::api::ProjectRegistrationView>> {
+        if matches!(principal, Principal::Owner) {
+            return Ok(crate::bootstrap::discover_project(
+                &self.inner.data_root,
+                &self.inner.store,
+                workspace,
+                &self.secret_policy_snapshot(),
+            )
+            .await?
+            .project);
+        }
+        let Some(project) =
+            crate::bootstrap::resolve_registered_project(&self.inner.data_root, workspace).await?
+        else {
+            return Ok(None);
+        };
+        self.inner
+            .store
+            .lock()
+            .await
+            .get_project_registration("owner", &project)
+    }
+
     async fn freeze_launch_admission(
         &self,
         principal: &Principal,
@@ -4030,26 +4057,7 @@ impl Router {
                 launch.workspace.as_deref(),
                 "workspace",
             )?);
-            let registration = if matches!(principal, Principal::Owner) {
-                crate::bootstrap::discover_project(
-                    &self.inner.data_root,
-                    &self.inner.store,
-                    workspace,
-                    &self.secret_policy_snapshot(),
-                )
-                .await?
-                .project
-            } else {
-                match crate::bootstrap::resolve_registered_project(&self.inner.data_root, workspace)
-                    .await?
-                {
-                    Some(project) => {
-                        let store = self.inner.store.lock().await;
-                        store.get_project_registration("owner", &project)?
-                    }
-                    None => None,
-                }
-            };
+            let registration = self.resolve_launch_project(principal, workspace).await?;
             if let Some(project) = registration {
                 request.args["registered_project"] = json!(project.id);
                 registered_checkout = Some(project.checkout);

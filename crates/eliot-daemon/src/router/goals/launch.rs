@@ -78,6 +78,12 @@ async fn resolve_launch_goal(
             .lock()
             .await
             .get_project_registration("owner", project_id)?;
+        if target == GoalTarget::Task && registration.is_none() {
+            return Err(Error::new(
+                ErrorCode::NotAllowed,
+                "Project registration is unavailable for managed launch classification",
+            ));
+        }
         if let Some(registration) = registration {
             let config = crate::config::load_project_registration_config(&router.inner.data_root)?
                 .into_iter()
