@@ -1,20 +1,9 @@
-//! Observe-only command lifecycle. Native history stays private to the reader.
+//! Retained observation bindings and logical detach.
 use super::*;
 use eliot_core::ErrorCode;
 use eliot_core::SecretPolicy;
 
 const SOURCE: &str = "observe";
-
-fn observed_families(harness: &str) -> Result<&'static [&'static str]> {
-    let families = eliot_core::api::HarnessCapabilities::of(harness).observed_families;
-    if families.is_empty() {
-        return Err(Error::new(
-            ErrorCode::Unsupported,
-            "harness has no implemented observer reader",
-        ));
-    }
-    Ok(families)
-}
 
 pub(super) fn require_controlled(agent: &Agent) -> Result<()> {
     if agent.observe_only || agent.state == AgentState::Unknown {
@@ -115,92 +104,6 @@ fn source_open(connection: &Connection, agent: i64, generation: i64) -> Result<b
         .is_some_and(|source| source.state == "open"))
 }
 
-fn any_source_open(connection: &Connection, agent: i64) -> Result<bool> {
-    connection.query_row(
-        "SELECT EXISTS(SELECT 1 FROM source_state WHERE agent = ?1 AND source NOT IN ('daemon','os','git','workspace_process') AND state = 'open')",
-        [agent], |row| row.get(0),
-    ).map_err(sql_error!())
-}
-
-pub(super) fn require_reader_source(
-    connection: &Connection,
-    agent: &Agent,
-    generation: i64,
-) -> Result<()> {
-    require_observer(agent, generation)?;
-    let id = parse_agent_id(&agent.id)?;
-    if !source_open(connection, id, generation)? || detach_fenced(connection, id, generation)? {
-        return Err(Error::new(
-            ErrorCode::NotAllowed,
-            "reader custody requires a committed active observation source",
-        ));
-    }
-    Ok(())
-}
-
-pub(super) fn live_families(harness: &str) -> Result<&'static [&'static str]> {
-    let families = eliot_core::api::HarnessCapabilities::of(harness).observed_live_families;
-    if families.is_empty() {
-        return Err(Error::new(
-            ErrorCode::Unsupported,
-            "harness has no observed live-fact grant",
-        ));
-    }
-    Ok(families)
-}
-
-/// This is committed attach readiness, never native activity or completion.
-pub(super) fn live_ready(connection: &Connection, agent: &Agent, generation: i64) -> Result<bool> {
-    if generation <= 0
-        || require_observer(agent, generation).is_err()
-        || agent.state != AgentState::Unknown
-        || agent.native_scope.is_none()
-        || agent.native_ref.is_none()
-    {
-        return Ok(false);
-    }
-    let id = parse_agent_id(&agent.id)?;
-    if !source_open(connection, id, generation)? || detach_fenced(connection, id, generation)? {
-        return Ok(false);
-    }
-    connection
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM commands c JOIN agents a ON a.id = c.target
-         WHERE c.target = ?1 AND c.generation = ?2 AND c.verb = 'attach' AND c.state = 'applied'
-           AND a.generation = ?2 AND a.token IS NULL
-           AND json_extract(c.args, '$.native_scope') = a.native_scope
-           AND json_extract(c.args, '$.native_ref') = a.native_ref)",
-            params![id, generation],
-            |row| row.get(0),
-        )
-        .map_err(sql_error!())
-}
-
-pub(super) fn require_live_subject(
-    connection: &Connection,
-    agent: &Agent,
-    generation: i64,
-    subject: (&str, &str),
-) -> Result<()> {
-    require_reader_source(connection, agent, generation)?;
-    if agent.native_scope.as_deref() != Some(subject.0)
-        || agent.native_ref.as_deref() != Some(subject.1)
-    {
-        return Err(Error::new(
-            ErrorCode::SourceIntegrity,
-            "observed live subject does not match its captured binding",
-        ));
-    }
-    if !live_ready(connection, agent, generation)? {
-        return Err(Error::new(
-            ErrorCode::NotAllowed,
-            "observer attachment has not settled",
-        ));
-    }
-    live_families(&agent.harness)?;
-    Ok(())
-}
-
 pub(super) fn admit(
     tx: &Transaction<'_>,
     principal: &str,
@@ -221,170 +124,43 @@ pub(super) fn admit(
             "observer command exceeds frame bound",
         ));
     }
-    let agent = if request.verb == "attach" {
-        if request.target.is_some() {
-            return Err(Error::new(
-                ErrorCode::Invalid,
-                "observe attach selects an exact native subject, not an Agent target",
-            ));
-        }
-        check_keys(
-            &request.args,
-            &[
-                "profile",
-                "harness",
-                "native_scope",
-                "native_ref",
-                "mode",
-                "profile_snapshot",
-                "project",
-            ],
-        )?;
-        if required_string(&request.args, "mode")? != "observe" {
-            return Err(Error::new(
-                ErrorCode::Unsupported,
-                "only observe attachment is implemented",
-            ));
-        }
-        let harness = required_string(&request.args, "harness")?;
-        observed_families(&harness)?;
-        let profile = required_string(&request.args, "profile")?;
-        let scope = required_string(&request.args, "native_scope")?;
-        let native_ref = required_string(&request.args, "native_ref")?;
-        if scope.chars().any(char::is_control) || native_ref.chars().any(char::is_control) {
-            return Err(Error::new(
-                ErrorCode::Invalid,
-                "native subject contains control characters",
-            ));
-        }
-        let snapshot = request
-            .args
-            .get("profile_snapshot")
-            .filter(|value| value.is_object())
-            .ok_or_else(|| {
-                Error::new(
-                    ErrorCode::Invalid,
-                    "observe attach requires a frozen reader profile",
-                )
-            })?;
-        if encode_json(snapshot)?.len() > MAX_PAGE_BYTES {
-            return Err(Error::new(
-                ErrorCode::FrameTooLarge,
-                "observer profile exceeds its bound",
-            ));
-        }
-        check_nonsecret(tx, snapshot)?;
-        let project =
-            optional_string(&request.args, "project")?.unwrap_or_else(|| "external".to_owned());
-        require_nonempty(&project, "observer project")?;
-        let existing: Option<i64> = tx
-            .query_row(
-                "SELECT id FROM agents WHERE native_scope = ?1 AND native_ref = ?2",
-                params![scope, native_ref],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(sql_error!())?;
-        if let Some(id) = existing {
-            let agent = load_agent_by_num(tx, id)?.ok_or_else(|| {
-                Error::new(ErrorCode::Internal, "canonical native subject disappeared")
-            })?;
-            if !agent.observe_only {
-                return Err(Error::new(
-                    ErrorCode::Busy,
-                    "native subject already belongs to a controlled Agent",
-                ));
-            }
-            require_observer(&agent, agent.generation)?;
-            if agent.harness != harness {
-                return Err(Error::new(
-                    ErrorCode::SourceIntegrity,
-                    "canonical subject belongs to another harness",
-                ));
-            }
-            let pending: bool = tx
-                .query_row(
-                    "SELECT EXISTS(SELECT 1 FROM commands WHERE target = ?1 AND generation = ?2
-                 AND verb = 'attach' AND state IN ('accepted','queued','dispatched'))",
-                    params![id, agent.generation],
-                    |row| row.get(0),
-                )
-                .map_err(sql_error!())?;
-            if pending || any_source_open(tx, id)? || pending_detach(tx, id, agent.generation)? {
-                return Err(Error::new(
-                    ErrorCode::Busy,
-                    "observer or observation transition is still active",
-                ));
-            }
-            if request
-                .expected_generation
-                .is_some_and(|expected| expected != agent.generation)
-            {
-                return Err(Error::new(
-                    ErrorCode::StaleGeneration,
-                    "observer attach generation changed",
-                ));
-            }
-            agent
-        } else {
-            if request
-                .expected_generation
-                .is_some_and(|expected| expected != 0)
-            {
-                return Err(Error::new(
-                    ErrorCode::StaleGeneration,
-                    "new observer starts from generation zero",
-                ));
-            }
-            db!(tx.execute(
-                "INSERT INTO agents(generation,project,harness,profile,profile_snapshot,native_scope,native_ref,state,origin,observe_only,depth,control,created_at,updated_at)
-                 VALUES (0,?1,?2,?3,?4,?5,?6,'unknown','external',1,0,'self',?7,?7)",
-                params![project, harness, profile, encode_json(snapshot)?, scope, native_ref, now],
-            ));
-            let id = tx.last_insert_rowid();
-            db!(tx.execute("UPDATE agents SET root = ?1 WHERE id = ?1", [id],));
-            events.push(insert_daemon_event(tx, now, "agent.created", "agent", Some(id), Some(0),
-                json!({"agent_id": format_agent_id(id), "origin": "external", "observe_only": true, "own_identity": false}))?);
-            load_agent_by_num(tx, id)?
-                .ok_or_else(|| Error::new(ErrorCode::Internal, "new observer disappeared"))?
-        }
-    } else {
-        check_keys(&request.args, &["mode"])?;
-        if request
-            .args
-            .get("mode")
-            .is_some_and(|mode| mode.as_str() != Some("observe"))
-        {
-            return Err(Error::new(
-                ErrorCode::Unsupported,
-                "detach only closes an observer reader",
-            ));
-        }
-        let target = request
-            .target
-            .as_deref()
-            .ok_or_else(|| Error::new(ErrorCode::Invalid, "detach requires an Agent target"))?;
-        let id = parse_agent_id(target)?;
-        let agent = load_agent_by_num(tx, id)?
-            .ok_or_else(|| Error::new(ErrorCode::NotFound, "observer was not found"))?;
-        require_observer(&agent, agent.generation)?;
-        if request
-            .expected_generation
-            .is_some_and(|expected| expected != agent.generation)
-        {
-            return Err(Error::new(
-                ErrorCode::StaleGeneration,
-                "observer detach generation changed",
-            ));
-        }
-        if pending_detach(tx, id, agent.generation)? {
-            return Err(Error::new(
-                ErrorCode::Busy,
-                "an observation detach is unresolved",
-            ));
-        }
-        agent
-    };
+    if request.verb == "attach" {
+        return Err(retired_attach());
+    }
+    check_keys(&request.args, &["mode"])?;
+    if request
+        .args
+        .get("mode")
+        .is_some_and(|mode| mode.as_str() != Some("observe"))
+    {
+        return Err(Error::new(
+            ErrorCode::Unsupported,
+            "detach only closes an observer reader",
+        ));
+    }
+    let target = request
+        .target
+        .as_deref()
+        .ok_or_else(|| Error::new(ErrorCode::Invalid, "detach requires an Agent target"))?;
+    let id = parse_agent_id(target)?;
+    let agent = load_agent_by_num(tx, id)?
+        .ok_or_else(|| Error::new(ErrorCode::NotFound, "observer was not found"))?;
+    require_observer(&agent, agent.generation)?;
+    if request
+        .expected_generation
+        .is_some_and(|expected| expected != agent.generation)
+    {
+        return Err(Error::new(
+            ErrorCode::StaleGeneration,
+            "observer detach generation changed",
+        ));
+    }
+    if pending_detach(tx, id, agent.generation)? {
+        return Err(Error::new(
+            ErrorCode::Busy,
+            "an observation detach is unresolved",
+        ));
+    }
     let agent_num = parse_agent_id(&agent.id)?;
     events.push(admit_command(
         tx,
@@ -402,6 +178,13 @@ pub(super) fn admit(
         json!({"command_id": request.id, "verb": request.verb, "mode": "observe"}),
     )?);
     Ok(())
+}
+
+fn retired_attach() -> Error {
+    Error::new(
+        ErrorCode::Unsupported,
+        "Live Agent attachment has retired. Use external session inventory or Task adoption",
+    )
 }
 
 pub(super) fn dispatch(
@@ -429,124 +212,66 @@ pub(super) fn dispatch(
         ));
     }
     let id = parse_agent_id(&agent.id)?;
-    let generation = if command.command.verb == "attach" {
-        if any_source_open(tx, id)? || pending_detach(tx, id, agent.generation)? {
-            return Err(Error::new(
-                ErrorCode::Busy,
-                "observer source or detach fence is active",
-            ));
-        }
-        if agent.native_scope.as_deref()
-            != command
-                .command
-                .args
-                .get("native_scope")
-                .and_then(Value::as_str)
-            || agent.native_ref.as_deref()
-                != command
-                    .command
-                    .args
-                    .get("native_ref")
-                    .and_then(Value::as_str)
-        {
-            return Err(Error::new(
-                ErrorCode::SourceIntegrity,
-                "claimed native subject changed",
-            ));
-        }
-        let next = agent
-            .generation
-            .checked_add(1)
-            .ok_or_else(|| Error::new(ErrorCode::BadState, "observer generation overflow"))?;
-        let profile = required_string(&command.command.args, "profile")?;
-        let snapshot = command
-            .command
-            .args
-            .get("profile_snapshot")
-            .ok_or_else(|| Error::new(ErrorCode::Invalid, "frozen observer profile is missing"))?;
-        db!(tx.execute(
-            "UPDATE agents SET generation = ?1, profile = ?2, profile_snapshot = ?3, state = 'unknown',
-             token = NULL, active_turn = NULL, pending = '[]', archived = 0, updated_at = ?4
-             WHERE id = ?5 AND generation = ?6 AND observe_only = 1",
-            params![next, profile, encode_json(snapshot)?, now, id, agent.generation],
-        ));
-        for family in observed_families(&agent.harness)? {
-            db!(tx.execute(
-                "INSERT INTO source_owners(agent,generation,family,source,mechanism) VALUES (?1,?2,?3,'observe','native_read')",
-                params![id, next, family],
-            ));
-        }
-        db!(tx.execute(
-            "INSERT INTO source_state(agent,generation,source,state,health,updated_at) VALUES (?1,?2,'observe','open','ok',?3)",
-            params![id, next, now],
-        ));
-        events.push(insert_daemon_event(tx, now, "source.opened", "source", Some(id), Some(next),
-            json!({"source": SOURCE, "mechanism": "native_read", "families": observed_families(&agent.harness)?}))?);
-        next
-    } else {
-        // This fence stops both new attachment and a late attach-result acknowledgement.
-        let mut statement = tx
-            .prepare(
-                "SELECT id FROM commands WHERE target = ?1 AND generation = ?2 AND verb = 'attach'
-             AND state IN ('accepted','queued')",
-            )
-            .map_err(sql_error!())?;
-        let ids = statement
-            .query_map(params![id, agent.generation], |row| row.get::<_, String>(0))
-            .map_err(sql_error!())?
-            .collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(sql_error!())?;
-        drop(statement);
-        for pending in ids {
-            update_command_state(
-                tx,
-                &pending,
-                CommandState::Cancelled,
-                Some(&json!({"reason": "observer_detach_before_dispatch"})),
-                None,
-                now,
-            )?;
-            events.push(insert_daemon_event(
-                tx,
-                now,
-                "command.cancelled",
-                "command",
-                Some(id),
-                Some(agent.generation),
-                json!({"command_id": pending}),
-            )?);
-        }
-        unavailable_commands(
+    if command.command.verb == "attach" {
+        return Err(retired_attach());
+    }
+    // This fence stops both new attachment and a late attach-result acknowledgement.
+    let mut statement = tx
+        .prepare(
+            "SELECT id FROM commands WHERE target = ?1 AND generation = ?2 AND verb = 'attach'
+         AND state IN ('accepted','queued')",
+        )
+        .map_err(sql_error!())?;
+    let ids = statement
+        .query_map(params![id, agent.generation], |row| row.get::<_, String>(0))
+        .map_err(sql_error!())?
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(sql_error!())?;
+    drop(statement);
+    for pending in ids {
+        update_command_state(
             tx,
-            id,
-            agent.generation,
-            "observer_detach_fence",
+            &pending,
+            CommandState::Cancelled,
+            Some(&json!({"reason": "observer_detach_before_dispatch"})),
             None,
             now,
-            events,
         )?;
-        db!(tx.execute("UPDATE source_state SET health = 'stale', updated_at = ?1 WHERE agent = ?2 AND generation = ?3 AND source NOT IN ('daemon','os','git','workspace_process') AND state = 'open'",
-            params![now, id, agent.generation]));
-        let next = agent
-            .generation
-            .checked_add(1)
-            .ok_or_else(|| Error::new(ErrorCode::BadState, "observer generation overflow"))?;
-        db!(tx.execute(
-            "UPDATE agents SET generation = ?1, state = 'unknown', token = NULL, updated_at = ?2
-            WHERE id = ?3 AND generation = ?4 AND observe_only = 1",
-            params![next, now, id, agent.generation]
-        ));
-        next
-    };
+        events.push(insert_daemon_event(
+            tx,
+            now,
+            "command.cancelled",
+            "command",
+            Some(id),
+            Some(agent.generation),
+            json!({"command_id": pending}),
+        )?);
+    }
+    unavailable_commands(
+        tx,
+        id,
+        agent.generation,
+        "observer_detach_fence",
+        None,
+        now,
+        events,
+    )?;
+    db!(tx.execute("UPDATE source_state SET health = 'stale', updated_at = ?1 WHERE agent = ?2 AND generation = ?3 AND source NOT IN ('daemon','os','git','workspace_process') AND state = 'open'",
+        params![now, id, agent.generation]));
+    let generation = agent
+        .generation
+        .checked_add(1)
+        .ok_or_else(|| Error::new(ErrorCode::BadState, "observer generation overflow"))?;
+    db!(tx.execute(
+        "UPDATE agents SET generation = ?1, state = 'unknown', token = NULL, updated_at = ?2
+        WHERE id = ?3 AND generation = ?4 AND observe_only = 1",
+        params![generation, now, id, agent.generation]
+    ));
     super::result_page::record_generation_reason_tx(
         tx,
         id,
         generation,
-        if command.command.verb == "attach" {
-            eliot_core::api::GenerationReason::Attach
-        } else {
-            eliot_core::api::GenerationReason::Detach
-        },
+        eliot_core::api::GenerationReason::Detach,
     )?;
     update_command_state(
         tx,
@@ -573,7 +298,6 @@ fn check_result(
     result: &Value,
     command: &Command,
     agent: &Agent,
-    state: &str,
 ) -> Result<()> {
     if encode_json(result)?.len() > MAX_EVENT_BYTES {
         return Err(Error::new(
@@ -600,7 +324,7 @@ fn check_result(
         || result.get("command_id").and_then(Value::as_str) != Some(command.id.as_str())
         || result.get("native_scope").and_then(Value::as_str) != agent.native_scope.as_deref()
         || result.get("native_ref").and_then(Value::as_str) != agent.native_ref.as_deref()
-        || result.get("state").and_then(Value::as_str) != Some(state)
+        || result.get("state").and_then(Value::as_str) != Some("detached")
         || result.get("observation_state").and_then(Value::as_str) != Some("unknown")
     {
         return Err(Error::new(
@@ -609,9 +333,7 @@ fn check_result(
         ));
     }
     for field in ["metadata", "coverage"] {
-        if (state == "attached" || result.get(field).is_some())
-            && result.get(field).is_none_or(|value| !value.is_object())
-        {
+        if result.get(field).is_some_and(|value| !value.is_object()) {
             return Err(Error::new(
                 ErrorCode::Invalid,
                 "observer metadata and coverage must be objects",
@@ -694,23 +416,6 @@ pub(super) fn settle_failure(
 }
 
 impl Store {
-    pub fn observer_ready(
-        &self,
-        agent: &str,
-        generation: i64,
-        expected_subject: (&str, &str),
-    ) -> Result<bool> {
-        let id = parse_agent_id(agent)?;
-        let current = load_agent_by_num(&self.connection, id)?
-            .ok_or_else(|| Error::new(ErrorCode::NotFound, "observer was not found"))?;
-        if current.native_scope.as_deref() != Some(expected_subject.0)
-            || current.native_ref.as_deref() != Some(expected_subject.1)
-        {
-            return Ok(false);
-        }
-        live_ready(&self.connection, &current, generation)
-    }
-
     pub fn observer_active(&self, agent: &str, generation: i64) -> Result<bool> {
         let id = parse_agent_id(agent)?;
         let current = load_agent_by_num(&self.connection, id)?
@@ -770,29 +475,10 @@ impl Store {
         }
     }
 
-    pub fn settle_observe_attach(
-        &mut self,
-        command_id: &str,
-        snapshot: Value,
-        now: i64,
-    ) -> Result<Change<Command>> {
-        self.settle_observer(command_id, snapshot, true, now)
-    }
-
     pub fn settle_observe_detach(
         &mut self,
         command_id: &str,
-        outcome: Value,
-        now: i64,
-    ) -> Result<Change<Command>> {
-        self.settle_observer(command_id, outcome, false, now)
-    }
-
-    fn settle_observer(
-        &mut self,
-        command_id: &str,
         result: Value,
-        attaching: bool,
         now: i64,
     ) -> Result<Change<Command>> {
         self.ensure_writer_healthy()?;
@@ -803,7 +489,7 @@ impl Store {
                 .map_err(sql_error!())?;
             let record = load_command_record(&tx, command_id)?
                 .ok_or_else(|| Error::new(ErrorCode::NotFound, "observer command was not found"))?;
-            if record.command.verb != if attaching { "attach" } else { "detach" } {
+            if record.command.verb != "detach" {
                 return Err(Error::new(
                     ErrorCode::Invalid,
                     "wrong observer settlement API",
@@ -820,13 +506,7 @@ impl Store {
                     Error::new(ErrorCode::Invalid, "observer generation is missing")
                 })?,
             )?;
-            check_result(
-                &tx,
-                &result,
-                &record.command,
-                &agent,
-                if attaching { "attached" } else { "detached" },
-            )?;
+            check_result(&tx, &result, &record.command, &agent)?;
             if record.state == CommandState::Applied {
                 if record.command.outcome.as_ref() != Some(&result) {
                     return Err(Error::new(
@@ -849,48 +529,31 @@ impl Store {
                     "observer command was not dispatched",
                 ));
             }
-            if attaching
-                && (!source_open(&tx, id, agent.generation)?
-                    || detach_fenced(&tx, id, agent.generation)?)
-            {
-                return Err(Error::new(
-                    ErrorCode::BadState,
-                    "observer is closed or detaching",
-                ));
-            }
             let mut events = Vec::new();
-            if attaching {
-                db!(tx.execute(
-                    "UPDATE source_state SET health = 'ok', updated_at = ?1
-                    WHERE agent = ?2 AND generation = ?3 AND source = 'observe' AND state = 'open'",
-                    params![now, id, agent.generation]
-                ));
-            } else {
-                let mut statement = tx.prepare("SELECT DISTINCT generation FROM source_state
-                    WHERE agent = ?1 AND generation = ?2 AND source NOT IN ('daemon','os','git','workspace_process') AND state = 'open' ORDER BY generation")
-                    .map_err(sql_error!())?;
-                let generations = statement
-                    .query_map(params![id, agent.generation.saturating_sub(1)], |row| {
-                        row.get::<_, i64>(0)
-                    })
-                    .map_err(sql_error!())?
-                    .collect::<rusqlite::Result<Vec<_>>>()
-                    .map_err(sql_error!())?;
-                drop(statement);
-                for generation in generations {
-                    unavailable_commands(
-                        &tx,
-                        id,
-                        generation,
-                        "observer_detached",
-                        None,
-                        now,
-                        &mut events,
-                    )?;
-                    events.extend(source_handoff::native_unavailable_tx(
-                        &tx, id, generation, true, now,
-                    )?);
-                }
+            let mut statement = tx.prepare("SELECT DISTINCT generation FROM source_state
+                WHERE agent = ?1 AND generation = ?2 AND source NOT IN ('daemon','os','git','workspace_process') AND state = 'open' ORDER BY generation")
+                .map_err(sql_error!())?;
+            let generations = statement
+                .query_map(params![id, agent.generation.saturating_sub(1)], |row| {
+                    row.get::<_, i64>(0)
+                })
+                .map_err(sql_error!())?
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .map_err(sql_error!())?;
+            drop(statement);
+            for generation in generations {
+                unavailable_commands(
+                    &tx,
+                    id,
+                    generation,
+                    "observer_detached",
+                    None,
+                    now,
+                    &mut events,
+                )?;
+                events.extend(source_handoff::native_unavailable_tx(
+                    &tx, id, generation, true, now,
+                )?);
             }
             db!(tx.execute("UPDATE agents SET state = 'unknown', updated_at = ?1 WHERE id = ?2 AND generation = ?3 AND observe_only = 1",
                 params![now, id, agent.generation]));
@@ -905,11 +568,7 @@ impl Store {
             events.push(insert_daemon_event(
                 &tx,
                 now,
-                if attaching {
-                    "observer.attached"
-                } else {
-                    "observer.detached"
-                },
+                "observer.detached",
                 "agent",
                 Some(id),
                 Some(agent.generation),
@@ -933,45 +592,54 @@ impl Store {
         change
     }
 
-    pub fn mark_observer_unavailable(
-        &mut self,
-        agent: &str,
-        generation: i64,
-        reason: &str,
-        closed: bool,
-        now: i64,
-    ) -> Result<Vec<Event>> {
+    /// Close the retired reader journals during startup. This is a logical
+    /// source fence and carries no claim about the external native process.
+    pub fn retire_observer_sources(&mut self, now: i64) -> Result<Vec<Event>> {
         self.ensure_writer_healthy()?;
         let change = (|| {
-            require_nonempty(reason, "observer unavailable reason")?;
             let tx = self
                 .connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(sql_error!())?;
-            let id = parse_agent_id(agent)?;
-            let current = load_agent_by_num(&tx, id)?
-                .ok_or_else(|| Error::new(ErrorCode::NotFound, "observer was not found"))?;
-            require_observer(&current, current.generation)?;
-            if generation <= 0
-                || generation > current.generation
-                || load_source_state(&tx, id, generation, SOURCE)?.is_none()
-            {
-                return Err(Error::new(
-                    ErrorCode::StaleGeneration,
-                    "unavailable reader has no retained observation binding",
-                ));
-            }
+            let mut statement = tx
+                .prepare(
+                    "SELECT s.agent, s.generation
+                 FROM source_state s JOIN agents a ON a.id = s.agent
+                 WHERE s.source = 'observe' AND s.state = 'open'
+                   AND a.observe_only = 1 AND a.origin = 'external'
+                   AND s.generation <= a.generation ORDER BY s.agent, s.generation",
+                )
+                .map_err(sql_error!())?;
+            let bindings = statement
+                .query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)))
+                .map_err(sql_error!())?
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .map_err(sql_error!())?;
+            drop(statement);
             let mut events = Vec::new();
-            unavailable_commands(&tx, id, generation, reason, None, now, &mut events)?;
-            if generation == current.generation {
-                db!(tx.execute("UPDATE agents SET state = 'unknown', updated_at = ?1 WHERE id = ?2 AND generation = ?3 AND observe_only = 1", params![now,id,generation]));
-            }
-            events.extend(source_handoff::native_unavailable_tx(
-                &tx, id, generation, closed, now,
-            )?);
-            if !events.is_empty() {
-                events.push(insert_daemon_event(&tx, now, "observer.unavailable", "agent", Some(id), Some(generation),
-                    json!({"source": SOURCE, "reason": reason, "closed": closed, "observation_state": "unknown"}))?);
+            for (agent, generation) in bindings {
+                unavailable_commands(
+                    &tx,
+                    agent,
+                    generation,
+                    "observer_retired",
+                    None,
+                    now,
+                    &mut events,
+                )?;
+                events.extend(source_handoff::native_unavailable_tx(
+                    &tx, agent, generation, true, now,
+                )?);
+                events.push(insert_daemon_event(
+                    &tx,
+                    now,
+                    "observer.unavailable",
+                    "agent",
+                    Some(agent),
+                    Some(generation),
+                    json!({"source": SOURCE, "reason": "observer_retired", "closed": true,
+                        "logical_only": true, "observation_state": "unknown"}),
+                )?);
             }
             commit_transaction(tx, &self.write_faulted)?;
             Ok(events)

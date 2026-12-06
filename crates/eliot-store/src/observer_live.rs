@@ -4,56 +4,6 @@ use super::*;
 use eliot_core::ErrorCode;
 use eliot_core::SourceHealthUpdate;
 
-pub(super) fn require_transcript_families(
-    connection: &Connection,
-    agent: &Agent,
-    source: &str,
-    families: &[String],
-) -> Result<()> {
-    if source != "transcript" || families.is_empty() {
-        return Err(Error::new(
-            ErrorCode::NotAllowed,
-            "observer facts require the granted transcript source",
-        ));
-    }
-    let supported = observer::live_families(&agent.harness)?;
-    let id = parse_agent_id(&agent.id)?;
-    let state = load_source_state(connection, id, agent.generation, source)?.ok_or_else(|| {
-        Error::new(
-            ErrorCode::SourceIntegrity,
-            "observer successor has no committed source state",
-        )
-    })?;
-    if state.state != "open" {
-        return Err(Error::new(
-            ErrorCode::SourceIntegrity,
-            "observer successor is closed",
-        ));
-    }
-    for family in families {
-        if !supported.contains(&family.as_str()) {
-            return Err(Error::new(
-                ErrorCode::NotAllowed,
-                "family is outside the observed live-fact grant",
-            ));
-        }
-        let owner: Option<(String,String)> = connection.query_row(
-            "SELECT source, mechanism FROM source_owners WHERE agent = ?1 AND generation = ?2 AND family = ?3",
-            params![id,agent.generation,family], |row| Ok((row.get(0)?,row.get(1)?)),
-        ).optional().map_err(sql_error!())?;
-        if owner
-            .as_ref()
-            .is_none_or(|(owner, mechanism)| owner != source || mechanism != "rollout_tail")
-        {
-            return Err(Error::new(
-                ErrorCode::SourceIntegrity,
-                "observer family has not been handed to the live transcript",
-            ));
-        }
-    }
-    Ok(())
-}
-
 fn optional_text<'a>(data: &'a Value, field: &str) -> Result<Option<&'a str>> {
     match data.get(field) {
         None | Some(Value::Null) => Ok(None),
@@ -265,29 +215,14 @@ pub(super) fn persist_turn_fact(
 }
 
 impl Store {
-    pub fn set_native_source_health(
-        &mut self,
-        update: SourceHealthUpdate,
-        expected_subject: (&str, &str),
-        now: i64,
-    ) -> Result<Change<SourceHealthUpdate>> {
-        self.ensure_writer_healthy()?;
-        let result = self.set_source_health_inner(update, Some(expected_subject), now);
-        self.fault_on_persistence_error(&result);
-        result
-    }
-
-    /// Controlled health for the credential-bound Agent/generation. It rejects
-    /// monitor sources, stale generations, closed rows, and observer
-    /// escalation, with the same commit semantics as the observed path:
-    /// unchanged health is a no-op with no event.
+    /// Commit health for the credential-bound Agent generation. Unchanged health is a no-op.
     pub fn set_source_health(
         &mut self,
         update: SourceHealthUpdate,
         now: i64,
     ) -> Result<Change<SourceHealthUpdate>> {
         self.ensure_writer_healthy()?;
-        let result = self.set_source_health_inner(update, None, now);
+        let result = self.set_source_health_inner(update, now);
         self.fault_on_persistence_error(&result);
         result
     }
@@ -295,7 +230,6 @@ impl Store {
     fn set_source_health_inner(
         &mut self,
         update: SourceHealthUpdate,
-        expected_subject: Option<(&str, &str)>,
         now: i64,
     ) -> Result<Change<SourceHealthUpdate>> {
         update.validate()?;
@@ -303,16 +237,10 @@ impl Store {
             update.source.as_str(),
             "daemon" | "os" | "git" | "workspace_process"
         ) {
-            return Err(match expected_subject {
-                Some(_) => Error::new(
-                    ErrorCode::NotAllowed,
-                    "observer health cannot change monitor sources",
-                ),
-                None => Error::new(
-                    ErrorCode::NotAllowed,
-                    "controlled health cannot change monitor sources",
-                ),
-            });
+            return Err(Error::new(
+                ErrorCode::NotAllowed,
+                "controlled health cannot change monitor sources",
+            ));
         }
         let id = parse_agent_id(&update.agent_id)?;
         let tx = self
@@ -321,28 +249,13 @@ impl Store {
             .map_err(sql_error!())?;
         let agent = load_agent_by_num(&tx, id)?
             .ok_or_else(|| Error::new(ErrorCode::NotFound, "health Agent was not found"))?;
-        match expected_subject {
-            Some(subject) => {
-                observer::require_live_subject(&tx, &agent, update.generation, subject)?;
-                if update.source != "observe" {
-                    let families = source_handoff::owner_bindings(&tx, id, update.generation)?
-                        .into_iter()
-                        .filter(|owner| owner.source == update.source)
-                        .map(|owner| owner.family)
-                        .collect::<Vec<_>>();
-                    require_transcript_families(&tx, &agent, &update.source, &families)?;
-                }
-            }
-            None => {
-                if update.generation <= 0 || update.generation != agent.generation {
-                    return Err(Error::new(
-                        ErrorCode::StaleGeneration,
-                        "health requires the current admitted generation",
-                    ));
-                }
-                observer::require_controlled(&agent)?;
-            }
+        if update.generation <= 0 || update.generation != agent.generation {
+            return Err(Error::new(
+                ErrorCode::StaleGeneration,
+                "health requires the current admitted generation",
+            ));
         }
+        observer::require_controlled(&agent)?;
         let state =
             load_source_state(&tx, id, update.generation, &update.source)?.ok_or_else(|| {
                 Error::new(
@@ -356,8 +269,7 @@ impl Store {
                 "health cannot reopen a closed source",
             ));
         }
-        let input_gate = expected_subject.is_none()
-            && update.source == "stream"
+        let input_gate = update.source == "stream"
             && core::api::HarnessCapabilities::of(&agent.harness).stream_failure_closes_input;
         // This adapter must start another generation to reopen input.
         if input_gate && state.health == "error" && update.health != "error" {

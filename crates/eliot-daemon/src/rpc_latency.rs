@@ -134,11 +134,16 @@ pub(crate) fn record_owner_ack() {
 
 pub(crate) type StoreHandle = Arc<StoreLock>;
 
+mod user_events;
+pub(crate) use user_events::UserEventDispatchContext;
+pub(crate) mod variable_writes;
+
 pub(crate) struct StoreLock {
     writer: AsyncMutex<Store>,
     ordinary_waiter: Semaphore,
     owner_gate_waiters: Semaphore,
     holds: Option<Mutex<BTreeMap<&'static Location<'static>, WriterHolds>>>,
+    user_events: user_events::UserEventQueue,
 }
 
 #[derive(Default)]
@@ -189,6 +194,7 @@ impl StoreLock {
             holds: std::env::var_os("SWARM_STORE_HOLD_TIMING")
                 .filter(|value| value == "1")
                 .map(|_| Mutex::default()),
+            user_events: user_events::UserEventQueue::default(),
         }
     }
 
@@ -285,6 +291,8 @@ impl StoreLock {
         crate::logging::record_writer_holds(policy, report);
     }
 }
+
+pub(crate) mod command_submissions;
 
 struct StoreWait(Instant);
 

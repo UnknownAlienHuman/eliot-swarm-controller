@@ -3,7 +3,14 @@ use eliot_core::{
     Error, MAX_STDERR_DIAGNOSTIC_BYTES, SecretPolicy, StderrDiagnostic, StderrSnapshot,
     StderrSource, bound_stderr_diagnostics,
 };
+use eliot_plugin::sync::LockExt;
 use serde_json::{Value, json};
+use std::{collections::HashSet, sync::Mutex};
+
+pub(crate) fn redact_registered_outcome(value: &mut Value, secrets: &Mutex<HashSet<String>>) {
+    let secrets = secrets.lock_recover().iter().cloned().collect::<Vec<_>>();
+    redact_outcome(value, &secrets);
+}
 
 pub(crate) fn redact_value(value: &mut Value, secrets: &[String]) -> bool {
     SecretPolicy::new(secrets).redact_values(value)

@@ -20,7 +20,6 @@ use crate::{
             NativeUserInput, ThreadReadback, ThreadStartReadback,
         },
     },
-    observe::{self, ObserverSession},
     route::CodexRoute,
     task_hooks::{HookConfig, TaskHooks},
 };
@@ -39,8 +38,8 @@ use eliot_core::{
 };
 use eliot_plugin::{
     AgentCommandParams, AgentCommandVerb, AgentSnapshotParams, AgentStartParams, AgentStopParams,
-    DiscoverParams, InitializeParams, MAX_EVENT_BYTES, MAX_TEXT_BYTES, ObserverAttachParams,
-    ObserverDetachParams, ObserverSnapshotParams, Peer, PeerClient, PluginManifest, RpcRequest,
+    DiscoverParams, InitializeParams, MAX_EVENT_BYTES, MAX_TEXT_BYTES, Peer, PeerClient,
+    PluginManifest, RpcRequest,
     native_transport::NATIVE_QUEUE_OVERFLOW_AT_EOF,
     native_transport::NativeFrameReceiver,
     protocol::{
@@ -71,7 +70,7 @@ use std::{
 use tokio::{
     sync::{mpsc, watch},
     task::JoinHandle,
-    time::{Instant, MissedTickBehavior, interval, timeout_at},
+    time::{Instant, timeout_at},
 };
 
 const RPC_TIMEOUT: Duration = Duration::from_secs(30);
@@ -81,8 +80,6 @@ const AGENT_RESTART_BUDGET: Duration = Duration::from_secs(20);
 const AGENT_RESTART_SEND_BUDGET: Duration = Duration::from_secs(25);
 const TASK_RESTART_BUDGET: Duration = Duration::from_secs(55);
 const COMPACTION_TIMEOUT: Duration = Duration::from_secs(120);
-const LIVE_POLL_INTERVAL: Duration = Duration::from_secs(1);
-const LIVE_POLL_DEADLINE: Duration = Duration::from_secs(2);
 const TURN_PAGE_SIZE: u32 = 1000;
 const MAX_TURN_PAGES: usize = 16;
 const ITEM_PAGE_SIZE: u32 = 1000;
@@ -100,8 +97,6 @@ struct CodexPlugin {
     session: Option<AgentSession>,
     pending_resume: Option<Box<PreparedThread>>,
     failed_start: Option<FailedStart>,
-    failed_attach: Option<FailedAttach>,
-    observer: Option<ObserverSession>,
     task_session: Option<TaskSession>,
     daemon_peer: Option<watch::Receiver<Option<PeerClient>>>,
     detached: bool,
@@ -343,21 +338,6 @@ struct Initialized {
 /// One start already settled failed: the daemon retires this plugin process
 /// and never re-sends agent.start.
 struct FailedStart;
-
-/// One observer attach already settled failed: the daemon opens a fresh
-/// reader for any later attach.
-struct FailedAttach;
-
-fn is_proven_observer_start_failure(error: &Error) -> bool {
-    error.code == ErrorCode::NativeStartFailed
-}
-
-/// A scope refusal is raised before any pinned reader spawns or thread is
-/// read, after only the read-only store probe ran and was cleaned up, so it
-/// proves the refused attach had no native effect.
-fn is_proven_scope_refusal(error: &Error) -> bool {
-    error.code == ErrorCode::ScopeMismatch
-}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SessionPhase {
@@ -1998,8 +1978,6 @@ pub(crate) async fn run_attached(
     let mut completed_shutdown = false;
     let mut native_endpoint_retired = false;
     let mut native_retirement = Ok(());
-    let mut live_ticks = interval(LIVE_POLL_INTERVAL);
-    live_ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut pending_request = None;
     let mut original_start = None;
     let initial_start_deadline = detached.then(|| Instant::now() + Duration::from_secs(60));
@@ -2062,24 +2040,6 @@ pub(crate) async fn run_attached(
                 request = requests.recv() => request,
                 () = eliot_plugin::retry::wait_until(initial_start_deadline), if detached && original_start.is_none() => {
                     break;
-                }
-                _ = live_ticks.tick(), if plugin.observer.as_ref().is_some_and(ObserverSession::live_poll_enabled) => {
-                    let initialized = plugin
-                        .initialized
-                        .as_ref()
-                        .ok_or_else(|| not_initialized("Codex"))?;
-                    let observer = plugin
-                        .observer
-                        .as_mut()
-                        .ok_or_else(|| not_initialized("Codex"))?;
-                    let until = Instant::now() + LIVE_POLL_DEADLINE;
-                    // Each operation uses this deadline. Finish any publication
-                    // before dispatching another command on the same observer.
-                    let attached = daemon_peer.borrow().clone();
-                    if let Some(client) = attached {
-                        let _ = observer.poll_live(&client, &initialized.credential, until).await;
-                    }
-                    continue;
                 }
             }
         };
@@ -2341,8 +2301,6 @@ impl CodexPlugin {
             "native.turn_evidence" => crate::history::read(&request.params).await,
             "task.turn_evidence" => self.task_turn_evidence(&request.params).await,
             "task.hooks.qualify" => self.task_hooks_qualify(&request.params).await,
-            "agent.attach" => self.attach(&request.params).await,
-            "agent.detach" => self.detach(&request.params).await,
             "agent.validate_start" => self.validate_start(&request.params),
             "agent.start" => Box::pin(self.start(&request.params, client)).await,
             "task.start" => Box::pin(self.task_start(&request.params, client)).await,
@@ -2378,11 +2336,7 @@ impl CodexPlugin {
 
     async fn task_turn_evidence(&self, raw: &Value) -> Result<Value> {
         ensure_dedicated_reader(
-            self.session.is_some()
-                || self.task_session.is_some()
-                || self.failed_start.is_some()
-                || self.failed_attach.is_some()
-                || self.observer.is_some(),
+            self.session.is_some() || self.task_session.is_some() || self.failed_start.is_some(),
             "Codex",
             "task.turn_evidence",
         )?;
@@ -2395,11 +2349,7 @@ impl CodexPlugin {
 
     async fn task_hooks_qualify(&self, raw: &Value) -> Result<Value> {
         ensure_dedicated_reader(
-            self.session.is_some()
-                || self.task_session.is_some()
-                || self.failed_start.is_some()
-                || self.failed_attach.is_some()
-                || self.observer.is_some(),
+            self.session.is_some() || self.task_session.is_some() || self.failed_start.is_some(),
             "Codex",
             "task.hooks.qualify",
         )?;
@@ -2486,12 +2436,7 @@ impl CodexPlugin {
                 "Codex discovery initialize requires a private instance directory and no credential",
             ));
         }
-        if self.session.is_some()
-            || self.task_session.is_some()
-            || self.observer.is_some()
-            || self.failed_start.is_some()
-            || self.failed_attach.is_some()
-        {
+        if self.session.is_some() || self.task_session.is_some() || self.failed_start.is_some() {
             return Err(Error::new(
                 ErrorCode::BadState,
                 "Codex discovery initialize is unavailable after session setup",
@@ -2546,10 +2491,7 @@ impl CodexPlugin {
             ));
         }
         ensure_dedicated_reader(
-            self.session.is_some()
-                || self.failed_start.is_some()
-                || self.failed_attach.is_some()
-                || self.observer.is_some(),
+            self.session.is_some() || self.failed_start.is_some(),
             "Codex",
             "discovery",
         )?;
@@ -2563,8 +2505,7 @@ impl CodexPlugin {
     /// reader plugin instance pages `model/list` with no thread, no input
     /// and no inference; the default entry is the native `isDefault`.
     async fn model_list(&self, raw: &Value) -> Result<Value> {
-        let occupied =
-            self.session.is_some() || self.failed_start.is_some() || self.observer.is_some();
+        let occupied = self.session.is_some() || self.failed_start.is_some();
         let snapshot =
             eliot_plugin::session::model_catalogue_profile(raw, occupied, "codex", "Codex", false)?;
         let route = CodexRoute::from_profile(snapshot)?;
@@ -2617,7 +2558,7 @@ impl CodexPlugin {
     /// identity (including any email) is never read or returned.
     async fn quota_read(&self, raw: &Value) -> Result<Value> {
         ensure_dedicated_reader(
-            self.session.is_some() || self.failed_start.is_some() || self.observer.is_some(),
+            self.session.is_some() || self.failed_start.is_some(),
             "Codex",
             "quota.read",
         )?;
@@ -2644,7 +2585,7 @@ impl CodexPlugin {
     /// sessions.
     async fn native_archive(&self, raw: &Value) -> Result<Value> {
         ensure_dedicated_reader(
-            self.session.is_some() || self.failed_start.is_some() || self.observer.is_some(),
+            self.session.is_some() || self.failed_start.is_some(),
             "Codex",
             "native.archive",
         )?;
@@ -2747,11 +2688,7 @@ impl CodexPlugin {
     }
 
     async fn profile_store(&mut self, raw: &Value) -> Result<Value> {
-        if self.session.is_some()
-            || self.failed_start.is_some()
-            || self.failed_attach.is_some()
-            || self.observer.is_some()
-        {
+        if self.session.is_some() || self.failed_start.is_some() {
             return Err(Error::new(
                 ErrorCode::BadState,
                 "Codex profile.store requires a dedicated metadata instance",
@@ -2804,92 +2741,6 @@ impl CodexPlugin {
                 "Codex native store binding could not be encoded",
             )
         })
-    }
-
-    async fn attach(&mut self, raw: &Value) -> Result<Value> {
-        let params: ObserverAttachParams = decode(raw, "Codex observer attach params are invalid")?;
-        validate_identity(
-            &params.agent_id,
-            params.generation,
-            &params.command_id,
-            "Codex",
-        )?;
-        if self.session.is_some() || self.failed_start.is_some() {
-            return Err(Error::new(
-                ErrorCode::BadState,
-                "Codex observation requires a dedicated plugin instance",
-            ));
-        }
-        // The daemon calls agent.attach once per freshly spawned reader.
-        if self.observer.is_some() || self.failed_attach.is_some() {
-            return Err(Error::new(
-                ErrorCode::BadState,
-                "Codex plugin already received agent.attach",
-            ));
-        }
-        observe::validate_attach_binding(&params)?;
-        let (launch, secrets, metadata_secrets) =
-            match self.reader_launch(&params.profile, &params.target_environment) {
-                Ok(launch) => launch,
-                Err(_) => {
-                    self.failed_attach = Some(FailedAttach);
-                    return Ok(observe::failed_attach_result(
-                        &params,
-                        "observer_preparation_failed",
-                    ));
-                }
-            };
-        if let Err(error) = observe::validate_attach_preparation(&params, &secrets) {
-            if error.code == ErrorCode::FrameTooLarge {
-                self.failed_attach = Some(FailedAttach);
-                return Ok(observe::failed_attach_result(
-                    &params,
-                    "observer_preparation_failed",
-                ));
-            }
-            return Err(error);
-        }
-        let failure = observe::failed_attach_result(&params, "native_start_failed");
-        // A scope refusal proves no native effect: only the read-only store
-        // probe ran.
-        let scope_failure = observe::failed_attach_result(&params, "observer_preparation_failed");
-        let attach = ObserverSession::attach(
-            params,
-            launch,
-            secrets,
-            metadata_secrets,
-            Instant::now() + crate::discovery::READ_TIMEOUT,
-        )
-        .await;
-        match attach {
-            Ok((observer, result)) => {
-                self.observer = Some(observer);
-                Ok(result)
-            }
-            Err(error) if is_proven_observer_start_failure(&error) => {
-                self.failed_attach = Some(FailedAttach);
-                Ok(failure)
-            }
-            Err(error) if is_proven_scope_refusal(&error) => {
-                self.failed_attach = Some(FailedAttach);
-                Ok(scope_failure)
-            }
-            Err(error) => Err(error),
-        }
-    }
-
-    async fn detach(&mut self, raw: &Value) -> Result<Value> {
-        let params: ObserverDetachParams = decode(raw, "Codex observer detach params are invalid")?;
-        self.observer
-            .as_mut()
-            .ok_or_else(|| {
-                Error::new(
-                    ErrorCode::Unsupported,
-                    "Codex plugin has no observation attachment",
-                )
-            })?
-            .detach(&params, Instant::now() + crate::discovery::READ_TIMEOUT)
-            .await
     }
 
     fn validate_start(&self, raw: &Value) -> Result<Value> {
@@ -4392,12 +4243,6 @@ impl CodexPlugin {
     }
 
     async fn start(&mut self, raw: &Value, peer: &PeerClient) -> Result<Value> {
-        if self.observer.is_some() || self.failed_attach.is_some() {
-            return Err(Error::new(
-                ErrorCode::Unsupported,
-                "an observer cannot start a controlled session",
-            ));
-        }
         let params: AgentStartParams = decode(raw, "Codex agent.start params are invalid")?;
         params.validate()?;
         validate_identity(
@@ -5650,12 +5495,6 @@ impl CodexPlugin {
     }
 
     async fn command(&mut self, raw: &Value, peer: &PeerClient) -> Result<Value> {
-        if self.observer.is_some() || self.failed_attach.is_some() {
-            return Err(Error::new(
-                ErrorCode::Unsupported,
-                "an observer cannot issue native control commands",
-            ));
-        }
         let params: AgentCommandParams = decode(raw, "Codex agent.command params are invalid")?;
         validate_identity(
             &params.agent_id,
@@ -6822,19 +6661,6 @@ impl CodexPlugin {
     }
 
     async fn snapshot(&mut self, raw: &Value) -> Result<Value> {
-        if let Some(observer) = self.observer.as_mut() {
-            let params: ObserverSnapshotParams =
-                decode(raw, "Codex observer snapshot params are invalid")?;
-            return observer
-                .snapshot(&params, Instant::now() + crate::discovery::READ_TIMEOUT)
-                .await;
-        }
-        if raw.get("observation").is_some() {
-            return Err(Error::new(
-                ErrorCode::NotAllowed,
-                "an observation snapshot requires the exact retained observer attachment",
-            ));
-        }
         let params: AgentSnapshotParams = decode(raw, "Codex agent.snapshot params are invalid")?;
         validate_identity(
             &params.agent_id,
@@ -6969,12 +6795,6 @@ impl CodexPlugin {
     }
 
     async fn stop(&mut self, raw: &Value) -> Result<Value> {
-        if self.observer.is_some() || self.failed_attach.is_some() {
-            return Err(Error::new(
-                ErrorCode::Unsupported,
-                "an observer cannot stop the native subject",
-            ));
-        }
         let params: AgentStopParams = decode(raw, "Codex agent.stop params are invalid")?;
         validate_identity(
             &params.agent_id,
@@ -7032,15 +6852,6 @@ impl CodexPlugin {
         stop: Option<&CommandScope>,
         best_effort: bool,
     ) -> Result<Value> {
-        if let Some(observer) = self.observer.as_mut() {
-            let result = observer
-                .shutdown(Instant::now() + crate::discovery::READ_TIMEOUT)
-                .await;
-            if !best_effort {
-                result?;
-            }
-        }
-        self.observer = None;
         if let Some(mut session) = self.task_session.take() {
             if let Some(stop) = stop {
                 session.settle_turn_for_shutdown(stop).await?;
@@ -7886,12 +7697,6 @@ pub(crate) fn native_scope(codex_home: &str) -> String {
 }
 
 fn codex_manifest() -> PluginManifest {
-    let observed = BTreeMap::from([
-        ("message".to_owned(), "native_read".to_owned()),
-        ("session".to_owned(), "native_read".to_owned()),
-        ("tool".to_owned(), "native_read".to_owned()),
-        ("turn".to_owned(), "native_read".to_owned()),
-    ]);
     PluginManifest::per_agent(
         "codex",
         env!("CARGO_PKG_VERSION"),
@@ -7910,17 +7715,14 @@ fn codex_manifest() -> PluginManifest {
         ],
         eliot_plugin::protocol::ManifestFeatures {
             discover: true,
-            observe: true,
+            observe: false,
             start_requires_input: false,
             native_children: true,
         },
-        BTreeMap::from([
-            (
-                "controlled".to_owned(),
-                stream_sources(&["message", "request", "session", "tool", "turn"]),
-            ),
-            ("observed".to_owned(), observed),
-        ]),
+        BTreeMap::from([(
+            "controlled".to_owned(),
+            stream_sources(&["message", "request", "session", "tool", "turn"]),
+        )]),
         "responses",
     )
 }

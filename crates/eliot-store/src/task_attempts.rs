@@ -1335,6 +1335,7 @@ pub(super) mod runtime {
     const TASK_RUNTIME_DISPATCH: &str = "
         WITH dispatch AS (
           SELECT i.scope_json, i.task_id, i.op_id, i.created_at,
+                 NOT (i.kind='start' AND i.state='planned') AS control,
                  COALESCE(CASE WHEN json_valid(i.reason)
                      THEN json_extract(i.reason,'$.wait.retry_at_ms') END, CASE
                     WHEN i.kind='revision_changed' AND i.state<>'applied'
@@ -1352,7 +1353,7 @@ pub(super) mod runtime {
           JOIN task_attempts a ON a.task_id=i.task_id AND a.gen=i.gen AND a.attempt_id=i.attempt_id
           JOIN task_attempt_custody c ON c.task_id=i.task_id AND c.gen=i.gen AND c.attempt_id=i.attempt_id
           WHERE (?3 IS NULL OR i.task_id=?3)
-          AND i.task_id NOT IN (SELECT value FROM json_each(?2))
+           AND i.task_id NOT IN (SELECT key FROM json_each(?2) WHERE value)
           AND NOT EXISTS (
             SELECT 1 FROM tasks held_gate
             WHERE held_gate.id=i.task_id
@@ -1765,20 +1766,21 @@ pub(super) mod runtime {
             &self,
             task_id: &str,
             now: i64,
-        ) -> Result<Option<CommandScope>> {
+        ) -> Result<Option<(CommandScope, bool)>> {
             self.ensure_committed_reads()?;
-            let scope: Option<String> = self
-                .connection
-                .prepare_cached(&format!(
-                    "{TASK_RUNTIME_DISPATCH}
-                 SELECT scope_json FROM dispatch WHERE deadline<=?1
-                 ORDER BY priority,deadline,created_at,op_id LIMIT 1",
-                ))
-                .map_err(sql_error!())?
-                .query_row(params![now, "[]", task_id], |row| row.get(0))
-                .optional()
-                .map_err(sql_error!())?;
-            scope.as_deref().map(decode_runtime_json).transpose()
+            let mut query = db!(self.connection.prepare_cached(&format!(
+                "{TASK_RUNTIME_DISPATCH}
+                 SELECT scope_json,control FROM dispatch WHERE deadline<=?1
+                 ORDER BY control DESC,priority,deadline,created_at,op_id LIMIT 1",
+            )));
+            let dispatch = db!(query
+                .query_row(params![now, "{}", task_id], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?))
+                })
+                .optional());
+            dispatch
+                .map(|(scope, control)| Ok((decode_runtime_json(&scope)?, control)))
+                .transpose()
         }
 
         /// Commit a revision.changed dispatch only while the current Attempt
@@ -4293,9 +4295,10 @@ pub(super) mod runtime {
         pub fn next_task_controller_deadline(
             &self,
             now: i64,
-            in_flight: &std::collections::HashSet<String>,
+            in_flight: &std::collections::HashMap<String, bool>,
             queued_or_deferred: &std::collections::HashSet<String>,
-            dispatch_capacity: bool,
+            work_capacity: bool,
+            control_capacity: bool,
         ) -> Result<Option<(String, i64)>> {
             self.ensure_committed_reads()?;
             self.connection.prepare_cached(
@@ -4310,6 +4313,7 @@ pub(super) mod runtime {
                         JOIN json_each(r.receipt,'$.claim_blockers') b
                         WHERE (t.status='ready' OR t.held_reason='gate:claim') AND t.mode='direct'
                           AND json_extract(r.receipt,'$.task.rev')=t.rev
+                             AND ?4 AND t.id NOT IN (SELECT key FROM json_each(?2))
                     ),
                     deadlines AS (
                         SELECT task_id,deadline FROM ({TASK_CLAIM_EXPIRATIONS})
@@ -4321,24 +4325,25 @@ pub(super) mod runtime {
                           JOIN provider_holds h ON h.scope=ids.value
                           WHERE json_extract(w.blocker,'$.reason')='hold' AND h.state='held'
                             AND COALESCE(h.retry_after,h.next_probe_at)>w.created_at
-                        UNION ALL SELECT task_id,deadline FROM dispatch WHERE ?4
+                         UNION ALL SELECT task_id,deadline FROM dispatch WHERE
+                           CASE WHEN control THEN ?6 ELSE ?4 AND task_id NOT IN (SELECT key FROM json_each(?2)) END
                         UNION ALL SELECT task_id,deadline FROM infra_probes WHERE ?4 AND closed AND deadline IS NOT NULL
-                          AND task_id NOT IN (SELECT value FROM json_each(?2))
+                           AND task_id NOT IN (SELECT key FROM json_each(?2))
                         UNION ALL SELECT task_id,deadline FROM local_infra_retries
-                          WHERE task_id NOT IN (SELECT value FROM json_each(?2))
+                           WHERE task_id NOT IN (SELECT key FROM json_each(?2))
                         UNION ALL SELECT t.id,rr.next_poll_at_ms {REMOTE_IMPORT_WORK} AND ?4
-                          AND t.id NOT IN (SELECT value FROM json_each(?2))
-                        UNION ALL SELECT task_id,CASE WHEN state='planned' THEN updated_at ELSE updated_at+30000 END
-                          FROM task_detector_steers WHERE ?4 AND state IN ('planned','sending','unknown')
+                           AND t.id NOT IN (SELECT key FROM json_each(?2))
+                        UNION ALL SELECT task_id,deadline FROM ({}) WHERE ?6
+                             AND task_id NOT IN (SELECT key FROM json_each(?2) WHERE value)
                         UNION ALL SELECT task_id,deadline FROM ({TASK_WORKSPACE_CLEANUPS}) WHERE ?4
-                          AND task_id NOT IN (SELECT value FROM json_each(?2))
+                           AND task_id NOT IN (SELECT key FROM json_each(?2))
                     )
                     SELECT task_id,deadline FROM deadlines
                     WHERE task_id NOT IN (SELECT value FROM json_each(?5))
-                    ORDER BY deadline,task_id LIMIT 1")
+                    ORDER BY deadline,task_id LIMIT 1", detector::task_detector_steer_dispatch_sql())
             ).map_err(sql_error!())?.query_row(
-                params![now, encode_runtime_json(in_flight)?, Option::<&str>::None,
-                    dispatch_capacity, encode_runtime_json(queued_or_deferred)?],
+                 params![now, encode_runtime_json(in_flight)?, Option::<&str>::None,
+                     work_capacity, encode_runtime_json(queued_or_deferred)?, control_capacity],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             ).optional().map_err(sql_error!())
         }
