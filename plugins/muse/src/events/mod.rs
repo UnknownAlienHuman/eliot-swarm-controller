@@ -1,7 +1,5 @@
-mod provider;
+mod model;
 pub(crate) mod task;
-#[path = "../workflow_child.rs"]
-mod workflow_child;
 
 use eliot_core::ErrorCode;
 use eliot_core::{
@@ -12,9 +10,7 @@ use eliot_plugin::{
     CommitSink, MAX_EVENT_BYTES, PeerClient,
     event_actor::{EventActor, StopDrain, StopRequest},
     event_buffer::{BufferedRpcFrame as BufferedNativeFrame, EarlyEventBuffer},
-    native_child::{ChildAction, binding_from_ack, is_admission_rejection, register_child},
     native_data::{UNCLASSIFIED_NATIVE_EVENT, unclassified},
-    native_lifecycle::{cancellation_deadline, stop_after_cancel, wait_for_containment_stop},
     native_transport::NativeFrameReceiver,
     protocol::{MAX_COMMAND_ID_BYTES, MAX_TEXT_BYTES},
     session::{
@@ -34,11 +30,7 @@ use tokio::{
     time::{Instant, timeout_at},
 };
 
-use self::workflow_child::{
-    MAX_WORKFLOW_CHILDREN, WORKFLOW_CHILD_FAMILIES, WorkflowChildKey, WorkflowChildState,
-    child_event_id, complete_event_data, is_workflow_item_frame, muse_child_key,
-    should_bypass_parent_buffer, start_event_data,
-};
+use self::model::model_terminal;
 use crate::native::{
     NativeClient, NativeFrame, StreamState, native_error_code,
     requests::{
@@ -56,7 +48,7 @@ use crate::native::{
         NativeTurnModelAttemptStartedNotification, NativeTurnStartedNotification,
         NativeTurnTerminal, NativeTurnUnqueuedNotification, NativeUserInputAnswerResult,
         NativeUserInputCancelResult, NativeUserInputSettledNotification, NativeViewHealth,
-        NativeWorkflowChild, NativeWorkflowItemNotification, session_usage_from_context_usage,
+        NativeWorkflowItemNotification, session_usage_from_context_usage,
         session_usage_from_token_usage, turn_usage, turn_usage_from_native,
     },
 };
@@ -156,7 +148,7 @@ pub(crate) struct EventStatus {
     pub last_manual_compaction: Option<ManualCompaction>,
     pub provider_model_turn: Option<String>,
     pub model_mismatch: Option<(String, String)>,
-    model_stop_at: Option<Instant>,
+    contain_runtime: bool,
     /// Confirmed native endpoint exit observed after the last event drain:
     /// exit code plus bounded stderr tail. Endpoint-scoped, never a turn
     /// verdict: an unknown turn next to a recorded exit names the crash
@@ -507,7 +499,7 @@ fn native_notification_turn_id(params: &Value) -> Option<&str> {
         .get("turnId")
         .and_then(Value::as_str)
         .or_else(|| params.pointer("/item/turnId").and_then(Value::as_str))
-        .or_else(|| provider::signal(params).map(|signal| signal.turn_id))
+        .or_else(|| model::signal(params).map(|signal| signal.turn_id))
 }
 
 /// The retained generation's `unknown` turn, when a resume continues it:
@@ -634,17 +626,6 @@ struct EventProcessor {
     expected_requests: HashSet<String>,
     /// Pulled snapshot entries waiting for a live turn to bind to.
     stashed_entries: Vec<StashedPending>,
-    /// Native scope bound at readiness: workflow-child registration needs the
-    /// exact scope the parent session committed.
-    native_scope: Option<String>,
-    /// Workflow-child tracking by canonical key K. Children outlive the
-    /// parent turn: parent completion never clears this map.
-    workflow_children: HashMap<WorkflowChildKey, WorkflowChildState>,
-    /// Bounded unknown markers for children whose observation was lost
-    /// (overflow, rejected registration, stream end). Repeats stay silent;
-    /// eviction only re-gaps, never re-hides a proven tracked child.
-    workflow_unknown: HashSet<WorkflowChildKey>,
-    workflow_unknown_order: VecDeque<WorkflowChildKey>,
     /// Active decide qualification while `pump_decide_proof` pumps frames.
     /// Owning paths (`resolve_approval`, `refresh_approval`,
     /// `process_request`) set the frame proof/diag fields below only after
@@ -797,8 +778,15 @@ impl EventHandle {
         source.retain(kind, native_id, data).await
     }
 
-    pub async fn wait_for_model_stop(&self) {
-        wait_for_containment_stop(self.actor.watch().clone(), |status| status.model_stop_at).await;
+    pub async fn wait_for_containment(&self) {
+        let mut status = self.actor.watch().clone();
+        if status
+            .wait_for(|state| state.contain_runtime)
+            .await
+            .is_err()
+        {
+            std::future::pending::<()>().await;
+        }
     }
 
     pub async fn view_readback(
@@ -1098,10 +1086,6 @@ impl EventProcessor {
             dropped_native_order: VecDeque::new(),
             expected_requests: HashSet::new(),
             stashed_entries: Vec::new(),
-            native_scope: None,
-            workflow_children: HashMap::new(),
-            workflow_unknown: HashSet::new(),
-            workflow_unknown_order: VecDeque::new(),
             active_decide: None,
             active_decide_admission: false,
             frame_decide_proof: false,
@@ -1398,18 +1382,10 @@ impl EventProcessor {
                 }
             }
             Some(NativeFrame::Notification { method, params }) => {
-                if method == "log/record" && provider::signal(&params).is_none() {
+                if method == "log/record" && model::signal(&params).is_none() {
                     return true;
                 }
-                // Workflow children ride the parent stream but outlive the
-                // parent turn: route them before active-parent-turn buffering.
-                let bypass_buffer = should_bypass_parent_buffer(
-                    self.status.ready,
-                    self.status.session_id.is_some(),
-                    &method,
-                    &params,
-                );
-                if !bypass_buffer && self.should_buffer(&method, &params) {
+                if self.should_buffer(&method, &params) {
                     self.buffer.push(
                         BufferedNativeFrame::Notification { method, params },
                         &mut self.loss_reason,
@@ -1451,7 +1427,6 @@ impl EventProcessor {
                 if !self.stop_drain.is_planned() {
                     self.transport_loss = true;
                 }
-                self.settle_workflow_children().await;
                 self.report_gap_if_queue_empty(true).await;
                 if let Some(receipt) = self.stop_drain.take_ready() {
                     receipt.finish(self.finish_stop().await);
@@ -1658,7 +1633,6 @@ impl EventProcessor {
             ));
         }
         self.status.session_id = Some(session_id.clone());
-        self.native_scope = Some(native_scope.clone());
         self.flush_buffered_health().await?;
         if self.status.view_unavailable {
             return Err(Error::new(
@@ -1668,7 +1642,7 @@ impl EventProcessor {
         }
         self.provider_subscription = Some(
             self.inbox
-                .await_reply(provider::subscribe(
+                .await_reply(model::subscribe(
                     &self.native,
                     &session_id,
                     Instant::now() + Duration::from_secs(5),
@@ -1857,17 +1831,7 @@ impl EventProcessor {
         let native_id = event_id(&session_id, &turn_id, &turn_id, "turn.started")?;
         if self.task.is_some() {
             // A native wake has no authorized Task input binding.
-            let deadline = cancellation_deadline();
-            let proof = self
-                .inbox
-                .await_reply(provider::cancel(
-                    &self.native,
-                    &session_id,
-                    &turn_id,
-                    deadline,
-                ))
-                .await;
-            self.status.model_stop_at = Some(stop_after_cancel(deadline, proof));
+            self.status.contain_runtime = true;
             return self
                 .record_gap("Muse started a native turn without Task input authority")
                 .await;
@@ -1878,17 +1842,7 @@ impl EventProcessor {
             .await?;
         self.messages = TurnMessages::default();
         if cancellation.is_some() {
-            let deadline = cancellation_deadline();
-            let proof = self
-                .inbox
-                .await_reply(provider::cancel(
-                    &self.native,
-                    &session_id,
-                    &turn_id,
-                    deadline,
-                ))
-                .await;
-            self.status.model_stop_at = Some(stop_after_cancel(deadline, proof));
+            self.status.contain_runtime = true;
             return Ok(());
         }
         self.apply_stashed_entries().await?;
@@ -1909,12 +1863,7 @@ impl EventProcessor {
         while let Some(frame) = self.buffer.front() {
             let should_buffer = match frame {
                 BufferedNativeFrame::Notification { method, params } => {
-                    !should_bypass_parent_buffer(
-                        self.status.ready,
-                        self.status.session_id.is_some(),
-                        method,
-                        params,
-                    ) && self.should_buffer(method, params)
+                    self.should_buffer(method, params)
                 }
                 BufferedNativeFrame::Request { .. } => {
                     !self.status.ready || self.status.active_turn_id.is_none()
@@ -2998,8 +2947,12 @@ impl EventProcessor {
             // not be rebound to the currently active parent turn.
             return Ok(());
         }
-        if is_workflow_item_frame(&method, &params) {
-            return self.observe_workflow_item(params).await;
+        if matches!(
+            method.as_str(),
+            "item/started" | "item/updated" | "item/completed"
+        ) && params.pointer("/item/kind").and_then(Value::as_str) == Some("workflow")
+        {
+            return self.observe_workflow_item(&method, params).await;
         }
         match method.as_str() {
             "log/record" => self.observe_provider_model(&params).await?,
@@ -3009,19 +2962,7 @@ impl EventProcessor {
             {
                 let reason = "Muse live provider model observation lost coverage";
                 self.status.failure = Some(reason.to_owned());
-                if let (Some(session), Some(turn)) = (
-                    self.status.session_id.clone(),
-                    self.status.active_turn_id.clone(),
-                ) {
-                    self.inbox
-                        .await_reply(provider::cancel(
-                            &self.native,
-                            &session,
-                            &turn,
-                            Instant::now() + Duration::from_secs(5),
-                        ))
-                        .await;
-                }
+                self.status.contain_runtime = true;
                 self.record_gap(reason).await?;
             }
             "session/viewHealthChanged" => {
@@ -3693,7 +3634,7 @@ impl EventProcessor {
     }
 
     async fn observe_provider_model(&mut self, params: &Value) -> Result<()> {
-        let Some(signal) = provider::signal(params) else {
+        let Some(signal) = model::signal(params) else {
             return Ok(());
         };
         if Some(signal.subscription_id) != self.provider_subscription
@@ -3704,18 +3645,16 @@ impl EventProcessor {
             return Ok(());
         }
         let actual = match signal.fact {
-            provider::Fact::ForegroundTask(task) => {
+            model::Fact::ForegroundTask(task) => {
                 self.turn_model.tasks.insert(task.to_owned());
                 return Ok(());
             }
-            provider::Fact::TaskEnded(task) => {
+            model::Fact::TaskEnded(task) => {
                 self.turn_model.tasks.remove(task);
                 return Ok(());
             }
-            provider::Fact::Response { task, model } if self.turn_model.tasks.contains(task) => {
-                model
-            }
-            provider::Fact::Response { .. } => return Ok(()),
+            model::Fact::Response { task, model } if self.turn_model.tasks.contains(task) => model,
+            model::Fact::Response { .. } => return Ok(()),
         };
         let native_id = event_id(
             signal.session_id,
@@ -3727,8 +3666,8 @@ impl EventProcessor {
             self.turn_model
                 .expected
                 .as_deref()
-                .map(provider::observed_model),
-            actual.map(provider::observed_model),
+                .map(model::observed_model),
+            actual.map(model::observed_model),
         );
         let policy = SecretPolicy::new(self.secrets.iter().cloned());
         match model {
@@ -3770,29 +3709,14 @@ impl EventProcessor {
                 self.status.provider_model_turn = None;
                 self.messages = TurnMessages::default();
 
-                // The hold and the exact native cancellation are independent.
-                let native = self.native.clone();
-                let deadline = cancellation_deadline();
-                let cancel = provider::cancel(&native, signal.session_id, signal.turn_id, deadline);
-                tokio::pin!(cancel);
-                let (committed, proof) = {
-                    let commit = self.commit_event(
+                self.status.contain_runtime = true;
+                return self
+                    .commit_event(
                         "turn.model_observed",
                         native_id,
                         json!({ "turn_id": signal.turn_id, "model_mismatch": mismatch }),
-                    );
-                    tokio::pin!(commit);
-                    tokio::select! {
-                        committed = &mut commit => (committed, None),
-                        proof = &mut cancel => (commit.await, Some(proof)),
-                    }
-                };
-                let proof = match proof {
-                    Some(proof) => proof,
-                    None => self.inbox.await_reply(cancel).await,
-                };
-                self.status.model_stop_at = Some(stop_after_cancel(deadline, proof));
-                return committed;
+                    )
+                    .await;
             }
         }
         self.flush_observed_messages(signal.turn_id).await
@@ -4333,9 +4257,6 @@ impl EventProcessor {
         });
         self.status.active_turn_id = None;
         self.status.active_command_id = None;
-        if committed {
-            self.status.model_stop_at = None;
-        }
         self.active_native_command_id = None;
         self.turn_completion_usage = None;
         self.messages = TurnMessages::default();
@@ -4772,446 +4693,82 @@ impl EventProcessor {
         Ok(())
     }
 
-    /// Fold one workflow-item revision: every `children[]` entry drives its
-    /// canonical key K independently. One malformed entry gaps the parent
-    /// source; proven siblings still fold.
-    async fn observe_workflow_item(&mut self, params: Value) -> Result<()> {
+    /// Retain each child as an observation on its original parent turn. A
+    /// workflow may still emit revisions after that turn has completed.
+    async fn observe_workflow_item(&mut self, method: &str, params: Value) -> Result<()> {
         let notification: NativeWorkflowItemNotification =
             serde_json::from_value(params).map_err(|_| {
                 Error::new(
                     ErrorCode::NativeProtocol,
-                    "Muse workflow item did not match the installed schema",
+                    "Muse workflow item schema is invalid",
                 )
             })?;
-        if self.status.session_id.as_deref() != Some(notification.session_id.as_str()) {
+        let session = &notification.session_id;
+        if self.status.session_id.as_ref() != Some(session) {
             return self
                 .record_gap("Muse workflow update named another native session")
                 .await;
         }
-        for child in &notification.item.children {
-            if let Err(error) = self.observe_workflow_child(&notification, child).await {
-                self.status.source_unknown = true;
-                if !self.gap_reported
-                    && !self.writes_blocked
-                    && error.failure_where.as_deref() != Some("plugin.events.put")
-                {
-                    let _ = self
-                        .record_gap("Muse workflow child entry could not be normalized")
-                        .await;
-                }
-                if self.status.failure.is_none() {
-                    self.status.failure = Some(*error.message);
-                }
-            }
-        }
-        Ok(())
-    }
-
-    /// Drive one child entry to its plan. Child-scoped failures become child
-    /// gaps; only a malformed binding errors to the parent gap above.
-    async fn observe_workflow_child(
-        &mut self,
-        notification: &NativeWorkflowItemNotification,
-        child: &NativeWorkflowChild,
-    ) -> Result<()> {
-        let key = muse_child_key(
-            &notification.session_id,
-            &notification.item.workflow_run_id,
-            &child.child_id,
-            child.attempt,
-        )?;
-        if self.workflow_unknown.contains(&key) {
+        let item = &notification.item;
+        if item.children.is_empty() {
             return Ok(());
         }
-        if !self.workflow_children.contains_key(&key) {
-            if self.workflow_children.len() >= MAX_WORKFLOW_CHILDREN {
-                // Detailed tracking is full, but this proven child must stay
-                // visible: persist it through one idempotent registration
-                // plus an honest observation-unavailable child gap. No state
-                // retained, no replay, no eviction, no turn facts.
-                self.persist_overflow_child(&key).await;
-                self.remember_workflow_unknown(key);
-                return Ok(());
-            }
-            self.workflow_children
-                .insert(key.clone(), WorkflowChildState::new());
-        }
-        if let Some(state) = self.workflow_children.get_mut(&key) {
-            state.observe_rev(
-                notification.item.revision,
-                &notification.item.status,
-                notification.source_range.clone(),
-            );
-        }
-        loop {
-            let planned = self
-                .workflow_children
-                .get(&key)
-                .map(|state| state.plan(&child.status, child.terminal.as_deref()))
-                .unwrap_or(ChildAction::Ignore);
-            match planned {
-                ChildAction::Ignore => return Ok(()),
-                ChildAction::ConflictingTerminal => {
-                    let host = self.host.clone();
-                    let credential = self.credential.clone();
-                    let sink = &mut self.sink;
-                    if let Some(state) = self.workflow_children.get_mut(&key) {
-                        let _ = state
-                            .record_gap(
-                                sink,
-                                &host,
-                                &credential,
-                                "Muse workflow child terminal changed after completion",
-                            )
-                            .await;
-                    }
-                    return Ok(());
-                }
-                ChildAction::UnknownTerminal => {
-                    if let Some(native_tag) = child.terminal.as_deref()
-                        && NativeTurnTerminal::parse_workflow_terminal(native_tag)
-                            == NativeTurnTerminal::Other
-                    {
-                        self.record_unclassified_native("muse.workflow.child.terminal", native_tag)
-                            .await?;
-                    }
-                    let host = self.host.clone();
-                    let credential = self.credential.clone();
-                    let sink = &mut self.sink;
-                    if let Some(state) = self.workflow_children.get_mut(&key)
-                        && state.lifecycle.observation_lost()
-                    {
-                        let _ = state
-                            .record_gap(
-                                sink,
-                                &host,
-                                &credential,
-                                "Muse workflow child terminal is unknown",
-                            )
-                            .await;
-                    }
-                    return Ok(());
-                }
-                ChildAction::Register => {
-                    if !self.register_workflow_child(&key).await {
-                        return Ok(());
-                    }
-                }
-                ChildAction::Start => {
-                    self.start_workflow_child_turn(&key).await;
-                    return Ok(());
-                }
-                ChildAction::Complete { status, native } => {
-                    self.complete_workflow_child_turn(
-                        &key,
-                        status,
-                        native,
-                        notification.item.revision,
-                    )
-                    .await;
-                    return Ok(());
-                }
-            }
-        }
-    }
-
-    /// Persist one proven over-limit child without detailed tracking: a
-    /// single idempotent registration makes the Agent row visible with
-    /// Unknown state, and one child-scoped gap marks turn observation
-    /// unavailable. No turn facts are committed, no state is retained, and
-    /// an uncertain outcome is never replayed — the unknown marker stops
-    /// later revisions, and idempotent re-registration stays safe if the
-    /// bounded marker ever expires. Only registration failure falls back to
-    /// a parent gap, mirroring the tracked-key rejection path.
-    async fn persist_overflow_child(&mut self, key: &WorkflowChildKey) {
-        let Some(native_scope) = self.native_scope.clone() else {
-            let _ = self
-                .record_gap("Muse workflow child registration lacks its native scope")
+        let Some(turn) = item.turn_id.as_deref().filter(|id| !id.trim().is_empty()) else {
+            return self
+                .record_unclassified_native("muse.workflow.parent", "missing")
                 .await;
-            return;
         };
-        let registration =
-            match key.build_registration(&self.agent_id, self.generation, &native_scope) {
-                Ok(registration) => registration,
-                Err(_) => {
-                    let _ = self
-                        .record_gap("Muse workflow child registration could not be built")
-                        .await;
-                    return;
-                }
-            };
-        let ack = match register_child(
-            &self.host,
-            &self.credential,
-            registration.clone(),
-            "muse",
-            &WORKFLOW_CHILD_FAMILIES,
-        )
-        .await
+        if self.status.active_turn_id.as_deref() != Some(turn)
+            && !self.proves_terminal_item_turn(session, turn).await
         {
-            Ok(ack) => ack,
-            Err(error) if is_admission_rejection(&error) => {
-                let _ = self
-                    .record_gap("Muse workflow child registration was rejected")
-                    .await;
-                return;
-            }
-            Err(_) => {
-                let _ = self
-                    .record_gap("Muse workflow child registration outcome is unknown")
-                    .await;
-                return;
-            }
-        };
-        let mut ephemeral = WorkflowChildState::new();
-        ephemeral.binding = Some(binding_from_ack(registration, &ack));
-        let host = self.host.clone();
-        let credential = self.credential.clone();
-        let sink = &mut self.sink;
-        // Best-effort explicit unavailability: even if this RPC is lost, the
-        // visible Unknown row with no turns stays honest (nothing claimed),
-        // while a parent gap here would misattribute parent-source loss.
-        let _ = ephemeral
-            .record_gap(
-                sink,
-                &host,
-                &credential,
-                "Muse workflow-child observation unavailable: tracking exceeded its bound",
-            )
-            .await;
-    }
-
-    /// Register one workflow child, retrying the retained identical
-    /// registration after a lost ACK. Returns true when the caller should
-    /// re-plan the same revision against the new binding.
-    async fn register_workflow_child(&mut self, key: &WorkflowChildKey) -> bool {
-        let Some(native_scope) = self.native_scope.clone() else {
-            // Readiness always binds the scope before workflow routing; a
-            // missing scope retries on the next revision, never unknowns.
-            let _ = self
-                .record_gap("Muse workflow child registration lacks its native scope")
+            return self
+                .record_gap("Muse workflow update has no proven parent turn")
                 .await;
-            return false;
-        };
-        let retained = self
-            .workflow_children
-            .get(key)
-            .and_then(|state| state.pending_registration.clone());
-        let registration = match retained {
-            Some(registration) => registration,
-            None => match key.build_registration(&self.agent_id, self.generation, &native_scope) {
-                Ok(registration) => registration,
-                Err(_) => {
-                    if let Some(state) = self.workflow_children.get_mut(key) {
-                        state.lifecycle.observation_lost();
-                    }
-                    let _ = self
-                        .record_gap("Muse workflow child registration could not be built")
-                        .await;
-                    return false;
-                }
-            },
-        };
-        if let Some(state) = self.workflow_children.get_mut(key) {
-            state.pending_registration = Some(registration.clone());
         }
-        match register_child(
-            &self.host,
-            &self.credential,
-            registration.clone(),
-            "muse",
-            &WORKFLOW_CHILD_FAMILIES,
-        )
-        .await
-        {
-            Ok(ack) => {
-                let binding = binding_from_ack(registration, &ack);
-                if let Some(state) = self.workflow_children.get_mut(key) {
-                    state.pending_registration = None;
-                    state.binding = Some(binding);
-                }
-                true
-            }
-            Err(error) if is_admission_rejection(&error) => {
-                if let Some(state) = self.workflow_children.get_mut(key) {
-                    state.pending_registration = None;
-                    state.lifecycle.observation_lost();
-                }
-                let _ = self
-                    .record_gap("Muse workflow child registration was rejected")
-                    .await;
-                false
-            }
-            // Retain the exact registration ID and payload. A later revision
-            // retries that same id, never a new external registration.
-            Err(_) => false,
-        }
-    }
 
-    async fn start_workflow_child_turn(&mut self, key: &WorkflowChildKey) {
-        let native_id = match child_event_id(key, "turn.started") {
-            Ok(native_id) => native_id,
-            Err(_) => {
-                let host = self.host.clone();
-                let credential = self.credential.clone();
-                let sink = &mut self.sink;
-                if let Some(state) = self.workflow_children.get_mut(key)
-                    && state.lifecycle.observation_lost()
-                {
-                    let _ = state
-                        .record_gap(
-                            sink,
-                            &host,
-                            &credential,
-                            "Muse workflow child turn identity exceeded its bound",
-                        )
-                        .await;
-                }
-                return;
-            }
-        };
-        let data = start_event_data(key);
-        let host = self.host.clone();
-        let credential = self.credential.clone();
-        let sink = &mut self.sink;
-        let committed = match self.workflow_children.get_mut(key) {
-            Some(state) => state
-                .commit_event(sink, &host, &credential, "turn.started", native_id, data)
-                .await
-                .is_ok(),
-            None => return,
-        };
-        if let Some(state) = self.workflow_children.get_mut(key) {
-            if committed {
-                state.lifecycle.started(&key.turn_id());
-            } else {
-                state.lifecycle.observation_lost();
-            }
-        }
-    }
-
-    async fn complete_workflow_child_turn(
-        &mut self,
-        key: &WorkflowChildKey,
-        status: &'static str,
-        native: &'static str,
-        revision: i64,
-    ) {
-        if self
-            .workflow_children
-            .get(key)
-            .is_some_and(|state| state.lifecycle.active_turn.is_none())
-        {
-            self.start_workflow_child_turn(key).await;
-            if self
-                .workflow_children
-                .get(key)
-                .is_some_and(|state| state.lifecycle.active_turn.is_none())
-            {
-                return;
-            }
-        }
-        let native_id = match child_event_id(key, "turn.completed") {
-            Ok(native_id) => native_id,
-            Err(_) => {
-                let host = self.host.clone();
-                let credential = self.credential.clone();
-                let sink = &mut self.sink;
-                if let Some(state) = self.workflow_children.get_mut(key)
-                    && state.lifecycle.observation_lost()
-                {
-                    let _ = state
-                        .record_gap(
-                            sink,
-                            &host,
-                            &credential,
-                            "Muse workflow child turn identity exceeded its bound",
-                        )
-                        .await;
-                }
-                return;
-            }
-        };
-        let data = complete_event_data(key, status, native);
-        let host = self.host.clone();
-        let credential = self.credential.clone();
-        let sink = &mut self.sink;
-        let committed = match self.workflow_children.get_mut(key) {
-            Some(state) => state
-                .commit_event(sink, &host, &credential, "turn.completed", native_id, data)
-                .await
-                .is_ok(),
-            None => return,
-        };
-        if let Some(state) = self.workflow_children.get_mut(key) {
-            if committed {
-                state.lifecycle.completed(Some(status));
-                state.completed_revision = Some(revision);
-            } else {
-                state.lifecycle.observation_lost();
-            }
-        }
-    }
-
-    async fn settle_workflow_children(&mut self) {
-        let open: Vec<WorkflowChildKey> = self
-            .workflow_children
-            .iter()
-            .filter(|entry| entry.1.lifecycle.terminal.is_none() && !entry.1.lifecycle.unknown)
-            .map(|entry| entry.0.clone())
-            .collect();
-        if open.is_empty() {
-            return;
-        }
-        let mut pending_lost = false;
-        for key in &open {
-            if let Some(state) = self.workflow_children.get_mut(key) {
-                if state.pending_registration.is_some() {
-                    state.pending_registration = None;
-                    pending_lost = true;
-                }
-                state.lifecycle.observation_lost();
-            }
-        }
-        for key in &open {
-            let running = self.workflow_children.get(key).is_some_and(|state| {
-                state.lifecycle.active_turn.is_some()
-                    && state.lifecycle.terminal.is_none()
-                    && state.binding.is_some()
+        let mut invalid_child = false;
+        for child in &item.children {
+            let mut data = json!({
+                "session_id": session,
+                "turn_id": turn,
+                "workflow_run_id": item.workflow_run_id,
+                "item_id": item.item_id,
+                "revision": item.revision,
+                "child_id": child.child_id,
+                "attempt": child.attempt,
+                "status": child.status,
             });
-            if !running {
+            if let Some(terminal) = child.terminal.as_deref() {
+                data["terminal"] = json!(terminal);
+            }
+            if eliot_core::workflow_child_parent(&data).is_err() {
+                invalid_child = true;
                 continue;
             }
-            let host = self.host.clone();
-            let credential = self.credential.clone();
-            let sink = &mut self.sink;
-            if let Some(state) = self.workflow_children.get_mut(key) {
-                let _ = state
-                    .record_gap(
-                        sink,
-                        &host,
-                        &credential,
-                        "Muse workflow child observation ended before its terminal",
-                    )
-                    .await;
-            }
+            let identity = json!([
+                method,
+                notification.view_cursor,
+                session,
+                turn,
+                item.item_id,
+                item.revision,
+                item.workflow_run_id,
+                child.child_id,
+                child.attempt,
+            ]);
+            let native_id = format!(
+                "muse-workflow:{}",
+                eliot_core::task_revision_digest(identity.to_string().as_bytes()),
+            );
+            self.commit_event(eliot_core::WORKFLOW_CHILD_EVENT, native_id, data)
+                .await?;
         }
-        if pending_lost {
-            let _ = self
-                .record_gap("Muse workflow child registration acknowledgement is unresolved")
+        if invalid_child {
+            return self
+                .record_gap("Muse workflow child identity is invalid")
                 .await;
         }
-    }
-
-    fn remember_workflow_unknown(&mut self, key: WorkflowChildKey) {
-        if self.workflow_unknown.insert(key.clone()) {
-            self.workflow_unknown_order.push_back(key);
-            while self.workflow_unknown_order.len() > MAX_WORKFLOW_CHILDREN {
-                if let Some(expired) = self.workflow_unknown_order.pop_front() {
-                    self.workflow_unknown.remove(&expired);
-                }
-            }
-        }
+        Ok(())
     }
 
     async fn record_unclassified_native(

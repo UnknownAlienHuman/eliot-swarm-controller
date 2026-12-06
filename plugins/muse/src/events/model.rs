@@ -2,15 +2,12 @@
 
 use eliot_core::ErrorCode;
 use eliot_core::{Error, Result};
-use eliot_plugin::{native_lifecycle::CancellationProof, settle::ObservedModel};
+use eliot_plugin::settle::ObservedModel;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::time::Instant;
 
-use crate::native::{
-    NativeClient,
-    types::{NativeTurnCancelParams, NativeTurnCancelResult},
-};
+use crate::native::NativeClient;
 
 #[derive(Serialize, Deserialize)]
 struct StreamRef<'a> {
@@ -169,29 +166,29 @@ fn canonical_model(id: &str) -> &str {
     id
 }
 
-pub(super) async fn cancel(
-    native: &NativeClient,
-    session: &str,
-    turn: &str,
-    deadline: Instant,
-) -> CancellationProof {
-    let command_id = crate::host::new_command_id();
-    let params = NativeTurnCancelParams {
-        command_id: command_id.clone(),
-        session_id: session.to_owned(),
-        turn_id: Some(turn.to_owned()),
-    };
-    let Ok(params) = serde_json::to_value(params) else {
-        return CancellationProof::Unconfirmed;
-    };
-    let Ok(reply) = native.call("turn/cancel", params, deadline).await else {
-        return CancellationProof::Unconfirmed;
-    };
-    if serde_json::from_value::<NativeTurnCancelResult>(reply).is_ok_and(|ack| {
-        ack.command_id == command_id && ack.turn_id == turn && ack.status == "accepted"
-    }) {
-        CancellationProof::Accepted
+pub(super) struct ContainedTerminal<'a> {
+    pub(super) status: &'a str,
+    pub(super) outcome: &'a str,
+    pub(super) mismatch: Option<&'a str>,
+}
+
+/// A contained turn retains its native lifecycle proof and settles failed.
+pub(super) fn model_terminal<'a>(
+    status: &'a str,
+    outcome: &'a str,
+    mismatch: Option<&'a str>,
+) -> ContainedTerminal<'a> {
+    if mismatch.is_some() {
+        ContainedTerminal {
+            status: "failed",
+            outcome: "failure",
+            mismatch,
+        }
     } else {
-        CancellationProof::Unconfirmed
+        ContainedTerminal {
+            status,
+            outcome,
+            mismatch,
+        }
     }
 }

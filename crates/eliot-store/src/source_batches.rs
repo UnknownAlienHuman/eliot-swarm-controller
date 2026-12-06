@@ -654,6 +654,7 @@ fn is_late_task_fact(event: &NativeEvent) -> bool {
             | "turn.completed"
             | "turn.usage"
             | "turn.native_child_usage"
+            | core::WORKFLOW_CHILD_EVENT
             | "tool.completed"
             | "session.usage"
     ) || (event.kind == "turn.notice"
@@ -1079,20 +1080,32 @@ impl Store {
                     ));
                 }
             }
-            if event.kind == "turn.native_child_usage" && refused.binary_search(&index).is_err() {
-                let child = task_attempts::native_child_usage_turn(&event.data)?;
+            if matches!(
+                event.kind.as_str(),
+                "turn.native_child_usage" | core::WORKFLOW_CHILD_EVENT
+            ) && refused.binary_search(&index).is_err()
+            {
+                let (session, turn) = if event.kind == core::WORKFLOW_CHILD_EVENT {
+                    let (session, turn) = core::workflow_child_parent(&event.data)?;
+                    (Some(session), std::borrow::Cow::Borrowed(turn))
+                } else {
+                    let child = task_attempts::native_child_usage_turn(&event.data)?;
+                    (None, std::borrow::Cow::Owned(child.parent_turn_id))
+                };
                 let parent: bool = db!(tx.query_row(
                     "SELECT EXISTS(SELECT 1 FROM events WHERE task_id=?1 AND task_gen=?2
                          AND attempt_id=?3 AND runtime_id=?4 AND task_rev=?5 AND native_id IS NOT NULL
                          AND source='runtime' AND family='turn' AND kind IN ('turn.started','turn.completed')
-                         AND json_extract(data,'$.scope.op_id')=?6 AND json_extract(data,'$.turn_id')=?7)",
-                    params![scope.task,scope.r#gen,scope.attempt_id,runtime.op_id,scope.rev,scope.op_id,child.parent_turn_id],
+                         AND json_extract(data,'$.scope.op_id')=?6 AND json_extract(data,'$.turn_id')=?7)
+                     AND (?8 IS NULL OR EXISTS(SELECT 1 FROM task_attempt_custody
+                       WHERE task_id=?1 AND gen=?2 AND attempt_id=?3 AND native_ref=?8))",
+                    params![scope.task,scope.r#gen,scope.attempt_id,runtime.op_id,scope.rev,scope.op_id,turn.as_ref(),session],
                     |row| row.get(0)
                 ));
                 if !parent {
                     return Err(Error::new(
                         ErrorCode::SourceIntegrity,
-                        "Native child usage has no parent turn under the original Runtime scope",
+                        "Native child fact has no parent turn under the original Runtime scope",
                     ));
                 }
             }
@@ -2490,6 +2503,15 @@ impl Store {
                     batch.generation,
                     native_event,
                 )?;
+            if native_event.kind == core::WORKFLOW_CHILD_EVENT {
+                let (_, turn) = core::workflow_child_parent(&native_event.data)?;
+                if load_turn(tx, agent_num, batch.generation, turn)?.is_none() {
+                    return Err(Error::new(
+                        ErrorCode::SourceIntegrity,
+                        "Native workflow child has no parent turn under the original Agent generation",
+                    ));
+                }
+            }
             let (mut next, effects) = if observed {
                 observer_live::persist_turn_fact(tx, &projection, native_event, now)?;
                 (projection.clone(), Vec::new())

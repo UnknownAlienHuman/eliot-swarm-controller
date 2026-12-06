@@ -65,14 +65,13 @@ method and the error code (`Muse {method} notification could not be normalized
 ({code})`, buffered frames likewise), so the rejection diagnostics and the retained
 failure snapshot name the failing frame instead of an empty snapshot.
 
-On live events, unknown `health`, `noneReason`, `turn/completed.terminal`, and
-workflow-child terminal values decode as `Other` and produce the same neutral diagnostic
-with the native schema tag. An unknown health value does not change source health.
+On live events, unknown `health`, `noneReason` and `turn/completed.terminal`
+values decode as `Other` and produce a neutral diagnostic with the native
+schema tag. An unknown health value does not change source health.
 `health="unavailable"` still marks the exact session unavailable, including when its
 reason is `Other`. A healthy live `turn/completed` bound to the exact active turn
 establishes terminal lifecycle even when the terminal value is `Other`. Its outcome
-is `unknown`. An unavailable view still requires command-plane proof. A workflow-child
-status or readback value of `Other` carries no terminal or healthy-view evidence.
+is `unknown`. An unavailable view still requires command-plane proof.
 
 The manifest reports the adapter package version. Owned sessions require the
 `rawLog` capability for model observation.
@@ -244,9 +243,8 @@ explicit readbacks and do not gate session launch.
 An explicit mismatch clears the effective model, suppresses that turn's
 response and records a durable [profile model hold](../spec/monitoring.md#provider-holds)
 with both IDs.
-The adapter translates the exact `turn/cancel` acknowledgement and the
-native terminal. Shared containment owns the wait for settlement and invokes
-the existing owned-host stop path if cancellation stays unconfirmed. The Owner inbox shows one item for the
+The adapter requests the ordinary owned Runtime shutdown and retains any
+exact native terminal drained during shutdown. The Owner inbox shows one item for the
 profile hold. `swarm why` retains the turn diagnosis.
 
 Before `turn/steer` (including `inject active_turn`), the adapter makes a bounded,
@@ -845,45 +843,19 @@ only, and no `serve` isolation flag for MCP sources was observed, so no
 
 ## Workflow children (native, observe-only)
 
-The Muse plugin observes actual `workflow` item revisions through the existing
-[`NativeWorkflowItemNotification` and `NativeWorkflowChild` DTOs](../../plugins/muse/src/native/types.rs)
-and tracks each child with [`WorkflowChildKey`](../../plugins/muse/src/workflow_child.rs)
-under `K(parentSessionId, workflowRunId, childId, attempt)`. The key retains
-`attempt` as the exact signed SDK wire integer. One native `host.agent` child
-is one Eliot Agent per canonical key — the key builds the collision-free
-canonical opaque `native_ref`, registration id, and turn key (stable across
-revisions; the shared core carries only the harness-generic registration
-RPC). The wire carries no session or turn id on the child itself, so the ONE
-normalized Eliot turn key is synthesized and is explicitly NOT an MSP turn id.
+Muse emits workflow item revisions on its parent session. Swarm records each
+child revision as `turn.workflow_child` on the parent source, with the exact
+session, turn, workflow run, item revision, child ID, native status and signed
+attempt number. The fact identity incorporates the MSP method and view cursor.
+An explicit native terminal is recorded when present. A late revision can
+observe an already completed parent turn. It does not settle a new turn or
+start another Agent. Existing observe-only Agent records remain readable.
 
-Turn-only coverage (`turn` family): `scheduled` registers the observe-only
-tokenless child (Agent `Unknown`, no principal, no control verbs) through the
-shared `ChildRegistration` RPC; the first live actual-wire state (`started`,
-`usage`, `completed` without terminal) commits exactly one `turn.started`;
-`completed` WITHOUT an explicit `terminal` never completes; an explicit
-terminal commits exactly one `turn.completed` with the existing Muse status
-mapping (`completed`/`failed`/`cancelled` to
-`completed`/`failed`/`interrupted`, unknown terminals gap instead); a repeated
-terminal revision dedups. Never `session.ready`/`session.ended` or
-`message.completed`: there is no child session to fake (`childSessionId` is
-null on the wire), and `resultRef`/`message` history composites are
-unsupported — no fact is ever synthesized from them, and public history
-composites stay with the shared-boundary owner for dispatch.
-
-Workflow child revisions route independently of active-parent-turn buffering,
-and child tracking continues after the parent turn completes. Each key
-preserves its ParentSession/run/child/attempt binding plus the latest actual
-wire revision/status/sourceRange.
-Terminal stream loss unknowns open children (with a child gap when a turn
-started) and keeps already-completed ones; transient view gaps self-heal
-because every revision re-emits the full child list, so tracking continues.
-Detailed tracking is bounded (256 keys plus 256 unknown markers), but the
-bound never hides a proven child: an over-limit newcomer is still persisted
-through one idempotent registration plus an observation-unavailable child
-gap (visible Agent row, Unknown state, no turn facts, no replay), then marked
-unknown — never evicting a proven tracked child. Final text, usage
-provenance/transitive attribution, and timing stay unknown: no totals, and no
-timestamp is invented from `durationMs`. No new wire fields are introduced.
+The wire supplies no independent child session or turn ID. If a frame omits its
+parent turn, the adapter records an unclassified observation. Children have no
+control verbs and stop with the owning Runtime. Swarm keeps lifecycle metadata
+only. It excludes transcript composites, result references and child usage from
+these facts.
 
 ## Route and final checks
 
