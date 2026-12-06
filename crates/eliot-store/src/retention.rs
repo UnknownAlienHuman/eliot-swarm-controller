@@ -1072,8 +1072,10 @@ fn event_prune_end(
         |row| row.get(0),
     ));
     if has_task_checks {
+        // A pause can park the Attempt while its accepted result still awaits verification.
         let sql = format!(
-            "SELECT MIN(e.seq) {} AND t.status IN ('claimed','running','held')
+            "SELECT MIN(e.seq) {}
+             AND NOT (a.status='stopped' OR (a.status='lost' AND a.native_work='confirmed_absent'))
              AND e.seq>?1 AND e.seq<=?2",
             super::tasks::PENDING_TASK_DONE
         );

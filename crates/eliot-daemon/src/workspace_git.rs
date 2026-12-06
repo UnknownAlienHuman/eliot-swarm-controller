@@ -46,6 +46,9 @@ const IGNORED_ARGS: &[&str] = &[
 const ORIGIN_READ_TIME: Duration = Duration::from_secs(3);
 const METADATA_BYTES: u64 = 64 * 1024;
 const CLEANUP_REFLOG_BYTES: u64 = 256 * 1024;
+const RETIREMENT_REF_PREFIX: &str = "refs/eliot/retired/commits/";
+// Bound the argument list even with 64-digit OIDs on Windows.
+const RETIREMENT_REF_BATCH: usize = 256;
 const ABSENCE_GRACE: Duration = Duration::from_secs(15);
 
 #[derive(Clone, Debug)]
@@ -2073,48 +2076,52 @@ impl WorkspaceGit {
     ) -> Result<WorktreeRetirement> {
         let subject = self.subject_inner(preparation, deadline, true).await?;
         let commits = Self::retirement_commits(&subject, expected_tip)?;
-        let prefix = format!(
-            "refs/eliot/retired/{}-{}/",
-            preparation.agent, preparation.target_generation,
-        );
+        let refs: Vec<_> = commits
+            .iter()
+            .map(|oid| format!("{RETIREMENT_REF_PREFIX}{oid}"))
+            .collect();
         let binding = GitBinding {
             git_dir: &subject.source.git_dir,
             common_dir: &subject.source.common_dir,
         };
-        let existing = self
-            .git
-            .workspace_command_bound(
-                &subject.source.root,
-                &[
-                    "for-each-ref",
-                    "--format=%(refname)%09%(objectname)%09%(symref)",
-                    &prefix,
-                ],
-                binding,
-                deadline,
-            )
-            .await?;
         let invalid = || {
             problem(
                 ErrorCode::ArchiveCollision,
                 "worktree retirement refs are invalid",
             )
         };
-        if existing.code != 0 {
-            return Err(invalid());
-        }
         let mut verified = BTreeSet::new();
-        for entry in std::str::from_utf8(&existing.stdout)
-            .map_err(|_| invalid())?
-            .lines()
-        {
-            let (name, value) = entry.split_once('\t').ok_or_else(invalid)?;
-            let oid = name.strip_prefix(&prefix).ok_or_else(invalid)?;
-            let (target, symbolic) = value.split_once('\t').ok_or_else(invalid)?;
-            if target != oid || !symbolic.is_empty() || !is_git_oid(oid) {
+        // Read only pins this checkout needs. The common namespace can grow
+        // independently of the bounded worktree HEAD reflog.
+        for batch in refs.chunks(RETIREMENT_REF_BATCH) {
+            let args: Vec<_> = [
+                "for-each-ref",
+                "--format=%(refname)%09%(objectname)%09%(symref)",
+            ]
+            .into_iter()
+            .chain(batch.iter().map(String::as_str))
+            .collect();
+            let existing = self
+                .git
+                .workspace_command_bound(&subject.source.root, &args, binding, deadline)
+                .await?;
+            if existing.code != 0 {
                 return Err(invalid());
             }
-            verified.insert(oid);
+            for entry in std::str::from_utf8(&existing.stdout)
+                .map_err(|_| invalid())?
+                .lines()
+            {
+                let (name, value) = entry.split_once('\t').ok_or_else(invalid)?;
+                let oid = name
+                    .strip_prefix(RETIREMENT_REF_PREFIX)
+                    .ok_or_else(invalid)?;
+                let (target, symbolic) = value.split_once('\t').ok_or_else(invalid)?;
+                if target != oid || !symbolic.is_empty() || !commits.contains(oid) {
+                    return Err(invalid());
+                }
+                verified.insert(oid.to_owned());
+            }
         }
         // One transaction handles retries and refuses collisions without
         // replacing any ref. A successful exit proves all pins were installed.
@@ -2125,8 +2132,11 @@ impl WorkspaceGit {
             } else {
                 "create"
             };
-            writeln!(input, "option no-deref\n{action} {prefix}{oid} {oid}")
-                .expect("writing to a String is infallible");
+            writeln!(
+                input,
+                "option no-deref\n{action} {RETIREMENT_REF_PREFIX}{oid} {oid}"
+            )
+            .expect("writing to a String is infallible");
         }
         let command = self
             .git

@@ -104,9 +104,11 @@ remain outside this pass.
 Whole-worktree cleanup of a terminal Agent keeps tracked changes and any
 untracked or ignored files outside verified tagged caches.
 Cleanup pins the current HEAD and both commit IDs in every retained HEAD
-reflog record under `refs/eliot/retired/` before removing the checkout.
-Those refs preserve the commits across pruning of ordinary tracking refs.
-The recorded launch branch identifies the removal receipt.
+reflog record before removing the checkout. Worktrees in the same common Git
+directory share one immutable `refs/eliot/retired/commits/<oid>` pin per
+commit. The pins survive pruning of ordinary tracking refs. Older per-Agent
+retirement refs remain in place. The recorded launch branch identifies the
+removal receipt.
 
 Cleanup clears verified tagged caches with the guarded cache remover. It
 rechecks the checkout's content and pinned history under the repository write
