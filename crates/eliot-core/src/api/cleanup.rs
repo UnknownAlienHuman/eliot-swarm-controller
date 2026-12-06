@@ -261,7 +261,7 @@ pub struct CleanupInventoryKey {
     pub created_at: Option<i64>,
 }
 
-/// Retry the same first-page request when legacy discovery reaches its barrier.
+/// Inventory issue indicating that a fresh listing may include more artifacts.
 pub const CLEANUP_DISCOVERY_PENDING: &str = "cleanup.plan.discovery_pending";
 
 /// Explicit paging state for one `cleanup.plan` listing, serialized as an
