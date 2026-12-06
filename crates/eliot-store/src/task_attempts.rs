@@ -6150,6 +6150,7 @@ pub(super) fn apply_dependency_gate_tx(
     {
         return Err(stale());
     }
+    let rejecting = decision.reject.is_some();
     if let Some(fence) = fence {
         let payload = serde_json::to_value(&edit).map_err(|_| {
             Error::new(
@@ -6162,9 +6163,13 @@ pub(super) fn apply_dependency_gate_tx(
             super::tasks::TASK_GATE_DECIDE,
             super::tasks::RemoteScope::Task(&payload),
         )?;
-        verified.require_fresh_tx(tx)?;
+        if rejecting {
+            verified.require_no_pending_transfer_tx(tx)?;
+        } else {
+            verified.require_fresh_tx(tx)?;
+        }
     }
-    let receipt = if decision.reject.is_some() {
+    let receipt = if rejecting {
         let summary = task_summary(tx, task)?;
         if summary.rev != edit.expected_rev {
             return Err(stale());

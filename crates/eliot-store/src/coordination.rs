@@ -839,13 +839,15 @@ impl Store {
         };
         self.ensure_committed_reads()?;
         let prepared = self.prepare_mail_send(sender, request)?;
-        if command_binding(&self.connection, &request.id)?.is_some() {
+        // Remote writes check their Grant and recipient scope in the transaction before ID bindings.
+        let local = self.remote_fence.is_none();
+        if local && command_binding(&self.connection, &request.id)?.is_some() {
             return Err(Error::new(
                 ErrorCode::IdConflict,
                 "mail write id is already used by a command",
             ));
         }
-        if !allow_digest_id && digest_id_bound(&self.connection, &request.id)? {
+        if local && !allow_digest_id && digest_id_bound(&self.connection, &request.id)? {
             return Err(Error::new(
                 ErrorCode::IdConflict,
                 "mail write id is already used by a completion digest",
@@ -858,13 +860,13 @@ impl Store {
         // thread). A legacy receipt whose payload happens to match but
         // whose delivery thread differs would otherwise replay here and
         // the driver would advance the delivered mark off it.
-        if allow_digest_id && !digest_id_bound(&self.connection, &request.id)? {
+        if local && allow_digest_id && !digest_id_bound(&self.connection, &request.id)? {
             return Err(Error::new(
                 ErrorCode::IdConflict,
                 "completion digest registration is required",
             ));
         }
-        if self.remote_fence.is_none()
+        if local
             && !allow_digest_id
             && let Some(retained) = retained_write_binding(
                 &self.connection,
@@ -1797,12 +1799,6 @@ impl Store {
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sql_error!())?;
-        if command_binding(&tx, &request.id)?.is_some() {
-            return Err(Error::new(
-                ErrorCode::IdConflict,
-                "mail write id is already used by a command",
-            ));
-        }
         let remote_project = remote
             .as_ref()
             .map(|fence| {
@@ -1815,6 +1811,12 @@ impl Store {
                 )
             })
             .transpose()?;
+        if command_binding(&tx, &request.id)?.is_some() {
+            return Err(Error::new(
+                ErrorCode::IdConflict,
+                "mail write id is already used by a command",
+            ));
+        }
         if remote.is_some() && digest_id_bound(&tx, &request.id)? {
             return Err(Error::new(
                 ErrorCode::IdConflict,

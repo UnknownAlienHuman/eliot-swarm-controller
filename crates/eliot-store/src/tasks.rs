@@ -709,6 +709,10 @@ impl VerifiedRemoteScope {
                 "A remote manager must preserve the workflow review requirement",
             ));
         }
+        self.require_no_pending_transfer_tx(tx)
+    }
+
+    pub(super) fn require_no_pending_transfer_tx(&self, tx: &Transaction<'_>) -> Result<()> {
         for project in &self.projects {
             project_transfer::require_no_intent(tx, project)?;
         }
@@ -851,7 +855,7 @@ impl RemoteFence {
                 .optional()
                 .map_err(sql_error!())?;
             match source {
-                Some((sender, recipient)) => {
+                Some((sender, recipient)) if recipient > 0 => {
                     participants.push(super::format_agent_id(recipient));
                     if sender != "owner" && sender != core::api::SWARM_MAIL_SENDER {
                         participants.push(sender);
@@ -861,7 +865,7 @@ impl RemoteFence {
                 // readback of its committed reply is scoped by its recipients;
                 // a new reply cannot be scoped and is refused.
                 None if self.holds_write_tx(tx, id, method, digest)? => {}
-                None => return Err(remote_scope_refusal()),
+                _ => return Err(remote_scope_refusal()),
             }
         }
         self.verify_tx(tx, method, RemoteScope::Agents(&participants))
@@ -932,10 +936,12 @@ impl RemoteFence {
             }
             RemoteScope::Agents(agents) => {
                 for agent in agents {
+                    let agent_id =
+                        core::parse_agent_id(agent).map_err(|_| remote_scope_refusal())?;
                     let project: Option<String> = db!(tx
                         .query_row(
                             "SELECT project FROM agents WHERE id=?1",
-                            [core::parse_agent_id(agent)?],
+                            [agent_id],
                             |row| row.get(0),
                         )
                         .optional());
