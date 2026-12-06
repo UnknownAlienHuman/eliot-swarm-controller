@@ -680,6 +680,7 @@ impl MusePlugin {
             "task.start" => Box::pin(self.task_start(&request.params, client)).await,
             "task.external_probe" => self.task_external_probe(&request.params).await,
             "task.start_readback"
+            | "task.input_ready"
             | "task.initial_send"
             | "task.initial_readback"
             | "task.turn_control" => {

@@ -1581,6 +1581,34 @@ impl Router {
         {
             return self.defer_task_disk_reserve(scope, detail).await;
         }
+        if card.is_some() {
+            match self.inner.plugin_host.task_input_ready(scope).await {
+                Ok(true) => {}
+                Ok(false) => {
+                    return self
+                        .defer_task_intent(
+                            scope,
+                            TaskIntentWork::Dispatch,
+                            "task.revision_input_preflight_pending",
+                            &Error::new(
+                                ErrorCode::Busy,
+                                "Waiting for Muse to prove the exact idle Task session",
+                            ),
+                        )
+                        .await;
+                }
+                Err(error) => {
+                    return self
+                        .defer_task_intent(
+                            scope,
+                            TaskIntentWork::Dispatch,
+                            "task.revision_input_preflight_deferred",
+                            &error,
+                        )
+                        .await;
+                }
+            }
+        }
         let turn_op_id = format!("task-turn-{}", scope.op_id);
         let input = {
             let mut store = self.inner.store.lock().await;
