@@ -5854,7 +5854,6 @@ impl Router {
         let request: AgentListRequest = params.decode()?;
         request.validate()?;
         let agent_caller = match principal {
-            // A remote manager's `project` filter was checked before dispatch.
             Principal::Owner | Principal::RemoteAccess(..) => None,
             Principal::Agent { id, .. } => Some(id.clone()),
             Principal::MemoryInference { .. } | Principal::Attempt(..) | Principal::Swarm(_) => {
@@ -5879,6 +5878,23 @@ impl Router {
         let limit = request.limit;
         let observations = request.observations;
         let after = request.after.clone();
+        let remote_scope = matches!(principal, Principal::RemoteAccess(..))
+            .then(|| Arc::new((principal.clone(), params.as_value().clone())));
+        let router = self.clone();
+        let page_scope = remote_scope.clone();
+        let read_page = move |store: &eliot_store::Store| {
+            if let Some((principal, params)) = page_scope.as_deref() {
+                router.reauthorize_remote_on(store, principal, "agent.list", params)?;
+            }
+            Self::read_agent_list_page_from_store(
+                store,
+                agent_caller.as_deref(),
+                &filter,
+                after.as_deref(),
+                limit,
+                now_ms(),
+            )
+        };
         let page = if !observations {
             let permit = self
                 .inner
@@ -5888,32 +5904,15 @@ impl Router {
                 .await
                 .map_err(|_| Error::new(ErrorCode::Unavailable, "agent list readers are closed"))?;
             let readers = Arc::clone(&self.inner.projection_readers);
-            let filter_clone = filter.clone();
             tokio::task::spawn_blocking(move || {
                 let _permit = permit;
-                readers.read(|store| {
-                    Self::read_agent_list_page_from_store(
-                        store,
-                        agent_caller.as_deref(),
-                        &filter_clone,
-                        after.as_deref(),
-                        limit,
-                        now_ms(),
-                    )
-                })
+                readers.read(read_page)
             })
             .await
             .map_err(|_| Error::new(ErrorCode::Internal, "agent list reader failed"))??
         } else {
             let store = self.inner.store.lock().await;
-            Self::read_agent_list_page_from_store(
-                &store,
-                agent_caller.as_deref(),
-                &filter,
-                after.as_deref(),
-                limit,
-                now_ms(),
-            )?
+            read_page(&store)?
         };
         if !observations {
             return RpcReply::encode(AgentListResponse {
@@ -5953,6 +5952,7 @@ impl Router {
                 request.order,
                 page.truncated,
                 cached,
+                remote_scope,
             )
             .await?;
         if let Some(revision) = revision {
@@ -5971,6 +5971,7 @@ impl Router {
                         request.order,
                         page.truncated,
                         Arc::default(),
+                        None,
                     )
                     .await?;
             }
@@ -5996,6 +5997,7 @@ impl Router {
         order: eliot_core::api::AgentListOrder,
         truncated: bool,
         cached: Arc<FleetObservationFacts>,
+        remote_scope: Option<Arc<(Principal, Value)>>,
     ) -> Result<ObservedFleetPage> {
         use futures_util::{StreamExt, stream};
 
@@ -6007,6 +6009,7 @@ impl Router {
         let reads = stream::iter(batches)
             .map(|batch| {
                 let cached = Arc::clone(&cached);
+                let remote_scope = remote_scope.clone();
                 async move {
                     let permit = self
                         .inner
@@ -6019,13 +6022,14 @@ impl Router {
                         })?;
                     let readers = Arc::clone(&self.inner.projection_readers);
                     let monitoring = self.inner.monitoring.clone();
+                    let router = self.clone();
                     let mut read = tokio::task::JoinSet::new();
                     read.spawn_blocking(move || {
                         let _permit = permit;
                         let all_cached = batch
                             .iter()
                             .all(|summary| fleet_observation(&cached, summary).is_some());
-                        if all_cached {
+                        if remote_scope.is_none() && all_cached {
                             Ok(Self::render_fleet_batch(
                                 &monitoring,
                                 None,
@@ -6035,6 +6039,26 @@ impl Router {
                             ))
                         } else {
                             readers.read(|store| {
+                                if let Some((principal, params)) = remote_scope.as_deref() {
+                                    router.reauthorize_remote_on(
+                                        store,
+                                        principal,
+                                        "agent.list",
+                                        params,
+                                    )?;
+                                    // A Project transfer can preserve the generation between reads.
+                                    for summary in &batch {
+                                        if store
+                                            .get_agent(&summary.id)?
+                                            .is_some_and(|agent| agent.project != summary.project)
+                                        {
+                                            return Err(Error::new(
+                                                ErrorCode::NotAllowed,
+                                                "Agent Project changed during read",
+                                            ));
+                                        }
+                                    }
+                                }
                                 Ok(Self::render_fleet_batch(
                                     &monitoring,
                                     Some(store),
