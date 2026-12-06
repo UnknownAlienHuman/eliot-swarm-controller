@@ -70,6 +70,11 @@ use ulid::Ulid;
 pub(crate) use source_intake::task_turn_capture;
 pub(crate) use task_runtime::{TaskAttemptRuntime, TaskRuntimeState};
 
+#[cfg(target_os = "linux")]
+fn is_retained_runtime(identity: &ProcessIdentity) -> Result<bool> {
+    Ok(runtime_platform::is_retained_runtime(identity))
+}
+
 const RPC_DEADLINE: Duration = Duration::from_secs(30);
 pub(crate) const OWNER_INTERRUPT_TIMEOUT: Duration = Duration::from_secs(10);
 const COMPACT_RPC_DEADLINE: Duration = Duration::from_secs(180);
@@ -527,8 +532,8 @@ impl StartingPlugin {
                 write_plugin_crash_nonce(&mut stdin, crash_nonce).await;
                 bootstrap.send(&mut stdin).await?;
                 drop(stdin);
-                let stream = bootstrap.attach(&identity, true).await?;
-                let owned = OwnedChild::detached_runtime(identity, bootstrap.job_name)?;
+                let (stream, process) = bootstrap.attach(&identity, true).await?;
+                let owned = OwnedChild::detached_runtime(process, bootstrap.job_name);
                 let owned = custodies
                     .register(custody_key, owned)
                     .map_err(AgentSpawnError::into_error)?;
@@ -1084,16 +1089,21 @@ impl PluginHost {
         namespace: &str,
         key: &str,
         generation: i64,
+        #[cfg(windows)] boot_id: String,
     ) -> Result<Bootstrap> {
         #[cfg(windows)]
         let name = crate::platform::custody::agent_custody_name(namespace, key, generation);
         #[cfg(target_os = "linux")]
-        let name = format!("{namespace}/{key}/{generation}");
-        runtime_platform::new_bootstrap(
+        let (name, boot_id) = (
+            format!("{namespace}/{key}/{generation}"),
+            runtime_platform::identity(std::process::id())?.host_boot_id,
+        );
+        Bootstrap::new(
             binding,
             name,
             eliot_client::identity_data_scope(&self.state.data_root),
             &self.state.owner_token,
+            boot_id,
         )
     }
 
@@ -1126,7 +1136,7 @@ impl PluginHost {
                 next_step: "Swarm keeps the old custody reserved and blocks replacement until it can prove exit and drain the retained source.".to_owned(),
                 next_at_ms: None,
                 owner_action: Some(match error.code {
-                    ErrorCode::ProcessIdentity => "The recorded boot and process birth could not be verified. Verify the original Runtime and preserve its journal.",
+                    ErrorCode::ProcessIdentity => "The recorded process identity could not be verified. Verify the original Runtime and preserve its journal.",
                     ErrorCode::ProcessCustodyForeign => "This Runtime belongs to another data directory. Check it from the original data directory and preserve its journal.",
                     _ => "Verify whether the original Runtime and its harness have stopped, and preserve the source journal for readback.",
                 }.to_owned()),
@@ -1143,9 +1153,19 @@ impl PluginHost {
         key: &str,
         generation: i64,
         identity: &ProcessIdentity,
+        #[cfg(windows)] original_task_start: Option<&eliot_core::CommandScope>,
     ) -> Result<()> {
         let result = self
-            .stop_retained_runtime(namespace, key, generation, identity)
+            .stop_retained_runtime(
+                namespace,
+                key,
+                generation,
+                identity,
+                #[cfg(windows)]
+                scope,
+                #[cfg(windows)]
+                original_task_start,
+            )
             .await;
         if let Err(error) = &result {
             self.report_runtime_custody(scope, identity, error).await?;
@@ -1160,23 +1180,89 @@ impl PluginHost {
         key: &str,
         generation: i64,
         identity: &ProcessIdentity,
+        #[cfg(windows)] scope: &ExecutionScope,
+        #[cfg(windows)] original_task_start: Option<&eliot_core::CommandScope>,
     ) -> Result<()> {
-        let local_namespace = self.state.store.lock().await.custody_namespace()?;
-        if namespace != local_namespace {
-            return Err(Error::new(
-                ErrorCode::ProcessCustodyForeign,
-                "Retained Runtime custody belongs to another data-directory binding",
-            ));
+        {
+            let store = self.state.store.lock().await;
+            crate::platform::custody::require_local_namespace(&store, Some(namespace))?;
         }
         #[cfg(windows)]
         {
+            use eliot_plugin::peer::journal::Binding;
+
             let job = crate::platform::custody::agent_custody_name(namespace, key, generation);
+            let attached = self.state.agent_custodies.detached_runtime(&job, identity);
+            let legacy_bootstrap = async {
+                let binding = match scope {
+                    ExecutionScope::AgentGeneration {
+                        agent_id,
+                        generation,
+                    } => self
+                        .state
+                        .store
+                        .lock()
+                        .await
+                        .generation_start_command(agent_id, *generation)?
+                        .map(|start| Binding {
+                            scope: scope.clone(),
+                            start_op_id: start.id,
+                            start_rev: None,
+                        }),
+                    ExecutionScope::TaskAttempt { .. } => original_task_start.map(Binding::from),
+                }
+                .ok_or_else(|| {
+                    Error::new(
+                        ErrorCode::ProcessCustodyUnrecorded,
+                        "Legacy Runtime stop requires its original start binding",
+                    )
+                })?;
+                if binding.scope != *scope {
+                    return Err(Error::new(
+                        ErrorCode::ScopeMismatch,
+                        "Legacy Runtime stop named another execution scope",
+                    ));
+                }
+                self.runtime_bootstrap(
+                    binding,
+                    namespace,
+                    key,
+                    generation,
+                    identity.host_boot_id.clone(),
+                )
+            };
             runtime_platform::terminate_retained(
                 identity,
                 &job,
+                attached,
+                legacy_bootstrap,
                 Instant::now() + STOP_GRACE + STOP_GRACE,
             )
-            .await
+            .await?;
+            if let ExecutionScope::AgentGeneration { agent_id, .. } = scope {
+                let (processes, processes_truncated) = self
+                    .state
+                    .store
+                    .lock()
+                    .await
+                    .recorded_custody_processes(agent_id, generation)?;
+                let retained = eliot_store::RetainedGeneration {
+                    agent: agent_id.clone(),
+                    generation,
+                    custody_namespace: Some(namespace.to_owned()),
+                    processes,
+                    processes_truncated,
+                };
+                if let crate::platform::RestartCustody::Retained { missing } =
+                    crate::platform::restart_custody(&retained)?
+                {
+                    return Err(Error::new(
+                        ErrorCode::ProcessCustodyUnproven,
+                        format!("Windows Runtime family exit is unproven ({missing})"),
+                    ));
+                }
+            }
+            Ok(())
         }
         #[cfg(target_os = "linux")]
         {
@@ -1213,13 +1299,14 @@ impl PluginHost {
     ) -> std::result::Result<StartingPlugin, AgentSpawnError> {
         #[cfg(windows)]
         if self.detached_runtime_enabled(harness) {
+            let boot_id =
+                runtime_platform::legacy_boot_id().map_err(AgentSpawnError::NotSpawned)?;
             let bootstrap = self
-                .runtime_bootstrap(binding, namespace, custody_key, generation)
+                .runtime_bootstrap(binding, namespace, custody_key, generation, boot_id)
                 .map_err(AgentSpawnError::NotSpawned)?;
             let mut command = command;
             command.arg("--detached-runtime");
-            let (child, identity) =
-                crate::platform::windows::runtime::spawn_detached(command, &bootstrap.boot_id)?;
+            let (child, identity) = runtime_platform::spawn_detached(command, &bootstrap.boot_id)?;
             return Ok(StartingPlugin::Detached {
                 child: Box::new(child),
                 identity,
@@ -1353,7 +1440,7 @@ impl PluginHost {
                                     "The retained start has no matching Runtime journal"
                                 }
                                 ErrorCode::ProcessIdentity | ErrorCode::ScopeMismatch => {
-                                    "The Runtime connection did not prove its original start, boot and process birth"
+                                    "The Runtime connection did not prove its original start and process identity"
                                 }
                                 ErrorCode::NativeReadback => {
                                     "The original native session could not be read back"
@@ -1400,29 +1487,33 @@ impl PluginHost {
 
     #[cfg(windows)]
     async fn stop_recorded_agent_runtime(&self, agent: &Agent) -> Result<Option<ProcessIdentity>> {
+        if !self.detached_runtime_enabled(&agent.harness) {
+            return Ok(None);
+        }
+        let namespace = {
+            let store = self.state.store.lock().await;
+            let Some(namespace) =
+                store.generation_custody_namespace(&agent.id, agent.generation)?
+            else {
+                return Ok(None);
+            };
+            crate::platform::custody::require_local_namespace(&store, Some(&namespace))?;
+            namespace
+        };
         let Some(identity) = self.agent_plugin_identity(agent).await? else {
             return Ok(None);
         };
-        if !runtime_platform::is_retained_runtime(&identity) {
-            return Ok(None);
-        }
         let key = AgentKey {
             id: agent.id.clone(),
             generation: agent.generation,
         };
-        let namespace = self
-            .state
-            .store
-            .lock()
-            .await
-            .generation_custody_namespace(&key.id, key.generation)?
-            .unwrap_or_default();
         self.terminate_detached_runtime(
             &key.execution_scope(),
             &namespace,
             &key.id,
             key.generation,
             &identity,
+            None,
         )
         .await?;
         Ok(Some(identity))
@@ -1444,15 +1535,21 @@ impl PluginHost {
                 if record.role == "plugin"
                     && record.state != eliot_core::ProcessState::Exited
                     && let Some(previous) = process.replace(record.identity.clone())
+                    && previous != record.identity
                 {
                     let error = Error::new(
                         ErrorCode::ProcessIdentity,
                         "Retained Agent has more than one plugin root",
                     );
-                    if let Some(identity) = [&previous, &record.identity]
+                    #[cfg(windows)]
+                    let runtime = self
+                        .detached_runtime_enabled(&agent.harness)
+                        .then_some(&previous);
+                    #[cfg(target_os = "linux")]
+                    let runtime = [&previous, &record.identity]
                         .into_iter()
-                        .find(|item| runtime_platform::is_retained_runtime(item))
-                    {
+                        .find(|item| !matches!(is_retained_runtime(item), Ok(false)));
+                    if let Some(identity) = runtime {
                         let scope = ExecutionScope::AgentGeneration {
                             agent_id: agent.id.clone(),
                             generation: agent.generation,
@@ -1488,6 +1585,8 @@ impl PluginHost {
             let namespace = store
                 .generation_custody_namespace(&agent.id, generation)?
                 .ok_or_else(missing)?;
+            #[cfg(windows)]
+            crate::platform::custody::require_local_namespace(&store, Some(&namespace))?;
             let token = store
                 .get_agent_token(&agent.id, generation)?
                 .ok_or_else(missing)?;
@@ -1514,13 +1613,20 @@ impl PluginHost {
                     "No journal for the retained Agent start",
                 )
             })?;
-        let bootstrap =
-            self.runtime_bootstrap(binding.clone(), &namespace, &agent.id, generation)?;
-        if !runtime_platform::is_retained_runtime(&identity) {
+        let bootstrap = self.runtime_bootstrap(
+            binding.clone(),
+            &namespace,
+            &agent.id,
+            generation,
+            #[cfg(windows)]
+            identity.host_boot_id.clone(),
+        )?;
+        #[cfg(target_os = "linux")]
+        if !is_retained_runtime(&identity)? {
             return Err(missing());
         }
         #[cfg(windows)]
-        let stream = bootstrap.attach(&identity, false).await?;
+        let (stream, process) = bootstrap.attach(&identity, false).await?;
         #[cfg(target_os = "linux")]
         let stream = runtime_platform::attach(&bootstrap, &identity, false).await?;
         let (reader, writer) = tokio::io::split(stream);
@@ -1571,6 +1677,9 @@ impl PluginHost {
             ],
         );
         let command_guard_policy = CommandGuardPolicy::from_profile(&agent.profile_snapshot)?;
+        #[cfg(windows)]
+        let child = OwnedChild::detached_runtime(process, bootstrap.job_name);
+        #[cfg(target_os = "linux")]
         let child = OwnedChild::detached_runtime(identity, bootstrap.job_name)?;
         Ok(AdoptableAgent {
             agent: agent.clone(),
@@ -2878,12 +2987,18 @@ impl PluginHost {
                         "the daemon still controls this generation; stop it first",
                     ));
                 }
-                store.failed_generation_exit_snapshot(
+                let snapshot = store.failed_generation_exit_snapshot(
                     &request.agent,
                     request.generation,
                     #[cfg(target_os = "linux")]
                     &boot_id,
-                )?
+                )?;
+                #[cfg(windows)]
+                crate::platform::custody::require_local_namespace(
+                    &store,
+                    snapshot.retained.custody_namespace.as_deref(),
+                )?;
+                snapshot
             };
             let snapshot = tokio::task::spawn_blocking(move || {
                 crate::platform::custody::check_failed_exit_assertion(&snapshot)?;
@@ -2927,18 +3042,14 @@ impl PluginHost {
         let snapshot = {
             let store = self.state.store.lock().await;
             let snapshot = store.failed_generation_exit_snapshot(&agent.id, agent.generation)?;
-            if snapshot.retained.custody_namespace.as_deref()
-                != Some(store.custody_namespace()?.as_str())
-            {
-                return Err(Error::new(
-                    ErrorCode::ProcessCustodyForeign,
-                    "no local named Job binding for failed generation",
-                ));
-            }
+            crate::platform::custody::require_local_namespace(
+                &store,
+                snapshot.retained.custody_namespace.as_deref(),
+            )?;
             snapshot
         };
-        if let Some(identity) = self.agent_plugin_identity(agent).await?
-            && crate::platform::windows::runtime::is_retained_runtime(&identity)
+        if self.detached_runtime_enabled(&agent.harness)
+            && let Some(identity) = self.agent_plugin_identity(agent).await?
         {
             let key = AgentKey {
                 id: agent.id.clone(),
@@ -2955,6 +3066,7 @@ impl PluginHost {
                 &key.id,
                 key.generation,
                 &identity,
+                None,
             )
             .await?;
         }
@@ -3683,12 +3795,7 @@ impl PluginHost {
                         "generation custody namespace was not recorded",
                     )
                 })?;
-            if namespace != store.custody_namespace()? {
-                return Err(Error::new(
-                    ErrorCode::ProcessCustodyForeign,
-                    "generation custody belongs to another data-directory binding; its Job was left untouched",
-                ));
-            }
+            crate::platform::custody::require_local_namespace(&store, Some(&namespace))?;
             let guard = ForceStopGuard::new(
                 &self.state,
                 key,
@@ -3702,8 +3809,8 @@ impl PluginHost {
             .close_drained_generation_job(agent)
             .await?
         {
-            if let Some(identity) = self.agent_plugin_identity(agent).await?
-                && crate::platform::windows::runtime::is_retained_runtime(&identity)
+            if self.detached_runtime_enabled(&agent.harness)
+                && let Some(identity) = self.agent_plugin_identity(agent).await?
             {
                 let scope = ExecutionScope::AgentGeneration {
                     agent_id: agent.id.clone(),
@@ -3715,6 +3822,7 @@ impl PluginHost {
                     &agent.id,
                     agent.generation,
                     &identity,
+                    None,
                 )
                 .await?;
             } else {

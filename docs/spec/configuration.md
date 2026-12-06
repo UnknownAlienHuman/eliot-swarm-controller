@@ -2115,7 +2115,7 @@ never proves custody closed or a turn complete. Release does not change any comm
 turn: uncertain launch/send and unknown turns stay unknown and are never replayed.
 
 Closure follows the [platform custody rules](monitoring.md#process-identity-and-custody).
-A PID being absent and the estimated Windows boot marker are insufficient. On Windows the
+On Windows the
 named Job must be gone or open with no member, and every recorded process identity,
 matched by PID and exact creation time, must have exited (`windows_job_closed`). The
 name disappears when the last handle closes, which for this kill-on-close Job without

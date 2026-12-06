@@ -63,7 +63,7 @@ impl Scratch {
 pub(crate) fn boot_id() -> Result<String> {
     #[cfg(windows)]
     {
-        crate::platform::windows::host_boot_id()
+        Ok(crate::platform::windows::legacy_host_boot_id().to_owned())
     }
     #[cfg(unix)]
     {
@@ -113,7 +113,7 @@ pub(crate) fn sender_closed(
             return Ok(false);
         }
         if let Some(process) = process {
-            return eliot_client::platform::windows::recorded_process_alive(
+            return crate::platform::windows::recorded_process_alive_with_snapshot(
                 process.pid,
                 process.start_time,
             )

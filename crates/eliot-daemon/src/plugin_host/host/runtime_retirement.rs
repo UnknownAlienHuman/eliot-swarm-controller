@@ -1,6 +1,8 @@
 //! Retire a refused detached Runtime by its retained process and generation.
 
-use super::{AgentKey, PluginHost, replay_agent_source, runtime_platform};
+#[cfg(target_os = "linux")]
+use super::is_retained_runtime;
+use super::{AgentKey, PluginHost, replay_agent_source};
 use crate::{
     common::now_ms,
     logging,
@@ -72,9 +74,20 @@ impl PluginHost {
             id: agent.id.clone(),
             generation: agent.generation,
         };
+        let namespace = {
+            let store = self.state.store.lock().await;
+            let namespace = store.generation_custody_namespace(&key.id, key.generation)?;
+            #[cfg(windows)]
+            if namespace.as_deref() != Some(store.custody_namespace()?.as_str()) {
+                return Ok(());
+            }
+            namespace.unwrap_or_default()
+        };
         let identity = match self.agent_plugin_identity(agent).await {
-            Ok(Some(identity)) if runtime_platform::is_retained_runtime(&identity) => identity,
-            Ok(_) => return Ok(()),
+            #[cfg(target_os = "linux")]
+            Ok(Some(identity)) if !is_retained_runtime(&identity)? => return Ok(()),
+            Ok(Some(identity)) => identity,
+            Ok(None) => return Ok(()),
             Err(error) => {
                 logging::record(
                     &SecretPolicy::default(),
@@ -85,13 +98,6 @@ impl PluginHost {
                 return Ok(());
             }
         };
-        let namespace = self
-            .state
-            .store
-            .lock()
-            .await
-            .generation_custody_namespace(&key.id, key.generation)?
-            .unwrap_or_default();
         let mut retirement = Retirement {
             identity,
             namespace,
@@ -184,6 +190,10 @@ impl PluginHost {
             &key.id,
             key.generation,
             &retirement.identity,
+            #[cfg(windows)]
+            &key.execution_scope(),
+            #[cfg(windows)]
+            None,
         )
         .await
     }

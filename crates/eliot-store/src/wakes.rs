@@ -349,23 +349,22 @@ impl Store {
             .map_err(|_| Error::new(ErrorCode::Invalid, "process start time is out of range"))?;
         let direct_owner = format!("agent:{agent}#{generation}");
         let workspace_owner = format!("workspace:{agent}#{generation}");
-        self.connection
-            .query_row(
-                "SELECT host_boot_id, pid, start_time, owner, role, state, exit_code, updated_at
-                 FROM processes
-                 WHERE host_boot_id = ?1 AND pid = ?2 AND start_time = ?3
-                   AND owner IN (?4, ?5)",
-                params![
-                    identity.host_boot_id,
-                    identity.pid,
-                    start_time,
-                    direct_owner,
-                    workspace_owner
-                ],
-                process_record_from_row,
-            )
-            .optional()
-            .map_err(sql_error!())
+        let boot = (!cfg!(windows)).then_some(identity.host_boot_id.as_str());
+        let process = self.connection.query_row(
+            "SELECT host_boot_id, pid, start_time, owner, role, state, exit_code, updated_at
+             FROM processes WHERE owner IN (?1, ?2) AND pid = ?3 AND start_time = ?4
+               AND (?5 IS NULL OR host_boot_id = ?5)
+             ORDER BY updated_at DESC, host_boot_id LIMIT 1",
+            params![
+                direct_owner,
+                workspace_owner,
+                identity.pid,
+                start_time,
+                boot
+            ],
+            process_record_from_row,
+        );
+        process.optional().map_err(sql_error!())
     }
 
     /// Read the retained result of one already-authorized Run command.
@@ -763,20 +762,13 @@ fn validate_condition_scope(
             })?;
             let agent_owner = format!("agent:{}#{generation}", agent.id);
             let workspace_owner = format!("workspace:{}#{generation}", agent.id);
+            let boot = (!cfg!(windows)).then_some(identity.host_boot_id.as_str());
             let found: bool = tx
                 .query_row(
-                    "SELECT EXISTS(
-                         SELECT 1 FROM processes
-                         WHERE host_boot_id = ?1 AND pid = ?2 AND start_time = ?3
-                           AND owner IN (?4, ?5)
-                     )",
-                    params![
-                        identity.host_boot_id,
-                        identity.pid,
-                        start_time,
-                        agent_owner,
-                        workspace_owner,
-                    ],
+                    "SELECT EXISTS(SELECT 1 FROM processes
+                 WHERE owner IN (?1, ?2) AND pid = ?3 AND start_time = ?4
+                   AND (?5 IS NULL OR host_boot_id = ?5))",
+                    params![agent_owner, workspace_owner, identity.pid, start_time, boot],
                     |row| row.get(0),
                 )
                 .map_err(sql_error!())?;
