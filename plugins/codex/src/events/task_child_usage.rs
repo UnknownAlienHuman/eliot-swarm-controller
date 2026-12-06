@@ -286,11 +286,15 @@ impl TaskChildUsageTracker {
                 let from_model = params.get("fromModel").and_then(Value::as_str);
                 let reason = params.get("reason").and_then(Value::as_str);
                 if let (Some(from_model), Some(model)) = (
-                    from_model.filter(|value| crate::observe::valid_model_evidence(value, &[])),
+                    from_model.filter(|value| {
+                        crate::native::turn_model::valid_model_evidence(value, &[])
+                    }),
                     params
                         .get("toModel")
                         .and_then(Value::as_str)
-                        .filter(|value| crate::observe::valid_model_evidence(value, &[])),
+                        .filter(|value| {
+                            crate::native::turn_model::valid_model_evidence(value, &[])
+                        }),
                 ) && reason == Some("highRiskCyberActivity")
                     && !from_model.is_empty()
                     && let Some(child) = self.turns.get_mut(&key)

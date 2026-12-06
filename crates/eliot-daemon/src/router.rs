@@ -30,7 +30,6 @@ mod insertion_facts;
 mod instructions;
 pub(crate) mod launch_queue;
 mod launch_refusal;
-mod legacy_reset_settlement;
 mod loss_recovery;
 mod organization;
 mod overview;
@@ -151,23 +150,19 @@ struct BootResumeWorker {
     target: Option<(String, i64)>,
 }
 
-use crate::rpc_latency::StoreHandle;
+use crate::rpc_latency::{
+    StoreHandle,
+    command_submissions::{
+        CommandBatchContext, CommandSubmissionPreflight, CommandSubmissionQueue, MODE_DRAIN,
+        MODE_FORCE, MODE_OPEN, MODE_QUIESCE, MODE_RESTART, PendingCommandSubmission, RestartLease,
+        check_command_admission_mode, lossless_quiescing, preflight_command_submission,
+        update_launch_refusal,
+    },
+};
 
-const MODE_OPEN: u8 = 0;
-const MODE_QUIESCE: u8 = 1;
-const MODE_RESTART: u8 = 2;
-const MODE_DRAIN: u8 = 3;
-const MODE_FORCE: u8 = 4;
 const RESTART_LEASE: Duration = Duration::from_secs(120);
 const RESTART_SEAL_GRACE: Duration = Duration::from_secs(10);
 const RESTART_WRITES_BUSY: &str = "an admitted mutation is still running";
-
-struct RestartLease {
-    id: String,
-    lossless: bool,
-    expires: tokio::time::Instant,
-    deadline: tokio::time::Instant,
-}
 
 impl RestartLease {
     fn new(id: String, drain_seconds: Option<u64>) -> Self {
@@ -191,13 +186,6 @@ impl RestartLease {
             self.expires = (now + RESTART_LEASE).min(self.deadline);
         }
     }
-}
-
-fn update_launch_refusal() -> Error {
-    Error::new(
-        ErrorCode::DaemonUpdateInProgress,
-        "daemon update in progress, retry after the update finishes",
-    )
 }
 
 /// Build an error from a code read back from retained or peer supplied data.
@@ -276,32 +264,6 @@ struct PendingOwnerSubmission {
     reply: oneshot::Sender<(Result<()>, std::time::Instant)>,
 }
 
-/// Already-prepared command submissions waiting for one grouped admission.
-/// One live RPC leads each group; no spawned worker, so shutdown needs no
-/// join: a cancelled leader leaves its ready FIFO for the next waiter.
-#[derive(Default)]
-struct CommandSubmissionQueue {
-    pending: Mutex<VecDeque<PendingCommandSubmission>>,
-    flush: AsyncMutex<()>,
-}
-
-struct PendingCommandSubmission {
-    item: eliot_store::CommandSubmitGroupItem,
-    queued_at: Option<std::time::Instant>,
-    reply: oneshot::Sender<Result<CommandSubmitReceipt>>,
-}
-
-struct CommandSubmitReceipt {
-    admission: Admission,
-    commit: Option<(std::time::Instant, std::time::Duration)>,
-    writer_wait: std::time::Duration,
-}
-
-struct CommandSubmissionPreflight {
-    retained: Option<Admission>,
-    restart_send: Option<String>,
-}
-
 struct RouterInner {
     rpc_latencies: crate::rpc_latency::RpcLatencies,
     update_boot: Mutex<update_health::BootHealth>,
@@ -327,7 +289,7 @@ struct RouterInner {
     secrets: SecretSet,
     agent_credentials: AgentCredentials,
     unknown_commands: UnknownCommands,
-    unknown_causes: Mutex<HashMap<String, String>>,
+    unknown_causes: Arc<Mutex<HashMap<String, String>>>,
     assignment_observations: Mutex<crate::automation::assignment::Observations>,
     catalog_cache: Mutex<catalog::CatalogCache>,
     allowance_reads: Mutex<quota::AllowanceReads>,
@@ -336,8 +298,7 @@ struct RouterInner {
     catalog_updates: tokio::sync::watch::Sender<catalog::AggregateUpdate>,
     owner_submissions: OwnerSubmissionQueue,
     command_submits: CommandSubmissionQueue,
-    dispatch_queue: command::DispatchQueue,
-    var_writes: Mutex<coordination::VarWriteQueue>,
+    var_writes: Arc<Mutex<crate::rpc_latency::variable_writes::VarWriteQueue>>,
     var_worker: AsyncMutex<Option<tokio::task::JoinHandle<()>>>,
     plugin_host: PluginHost,
     monitoring: Monitoring,
@@ -351,15 +312,13 @@ struct RouterInner {
     worker_registration_missing_logged: Mutex<HashSet<String>>,
     turn_history_unsupported: Mutex<TurnHistoryUnsupported>,
     automatic_cleanup: Mutex<cleanup::AutomaticCleanupState>,
-    cleanup_inventory_ready: tokio::sync::Notify,
     cleanup_worker: Mutex<Option<String>>,
-    mode: AtomicU8,
-    restart_lease: Mutex<Option<RestartLease>>,
+    mode: Arc<AtomicU8>,
+    restart_lease: Arc<Mutex<Option<RestartLease>>>,
     restart_writes: RwLock<()>,
     shutdown_ready: AtomicBool,
     progress: watch::Sender<u64>,
     operation_cancellation: watch::Sender<bool>,
-    workspace_check_locks: Mutex<HashMap<PathBuf, std::sync::Weak<AsyncMutex<()>>>>,
     inference_ops: AsyncMutex<()>,
     inference_runner: AsyncMutex<()>,
     inference_workers: Mutex<HashMap<String, tokio::task::JoinHandle<()>>>,
@@ -798,24 +757,6 @@ macro_rules! dispatch_rpc {
 }
 
 impl Router {
-    fn workspace_check_lock(&self, workspace: &str) -> Arc<AsyncMutex<()>> {
-        let path = eliot_core::display_path(workspace);
-        let key = if cfg!(windows) {
-            path.replace('/', "\\").to_ascii_lowercase()
-        } else {
-            path.to_string()
-        };
-        let key = eliot_client::normalize_identity_data_dir(std::path::Path::new(&key));
-        let mut locks = self.inner.workspace_check_locks.lock_recover();
-        if let Some(lock) = locks.get(&key).and_then(std::sync::Weak::upgrade) {
-            return lock;
-        }
-        locks.retain(|_, lock| lock.strong_count() > 0);
-        let lock = Arc::new(AsyncMutex::new(()));
-        locks.insert(key, Arc::downgrade(&lock));
-        lock
-    }
-
     /// Build the Router with the Owner settings captured at daemon startup.
     pub(crate) fn new(
         data_root: std::path::PathBuf,
@@ -825,7 +766,7 @@ impl Router {
         mail: crate::config::MailConfig,
         config: &crate::config::DaemonConfig,
         agent_mcp_url: Option<String>,
-    ) -> Result<Self> {
+    ) -> Result<(Self, WorkspaceManager)> {
         let stand_store_root = crate::config::stand_store_root(&data_root)?;
         let secrets: SecretSet = Arc::new(Mutex::new(HashSet::from([owner_token.clone()])));
         let agent_credentials: AgentCredentials = Arc::new(Mutex::new(Default::default()));
@@ -862,7 +803,7 @@ impl Router {
             Arc::clone(&acl_notices),
         );
         let catalog_cache = Mutex::new(catalog::CatalogCache::new(&data_root));
-        Ok(Self {
+        let router = Self {
             inner: Arc::new(RouterInner {
                 projection_readers: Arc::new(eliot_store::ProjectionReaders::new(
                     data_root.join("eliot.db"),
@@ -889,7 +830,7 @@ impl Router {
                 secrets,
                 agent_credentials,
                 unknown_commands,
-                unknown_causes: Mutex::new(HashMap::new()),
+                unknown_causes: Arc::default(),
                 assignment_observations: Mutex::default(),
                 catalog_cache,
                 allowance_reads: Mutex::new(quota::AllowanceReads::default()),
@@ -898,12 +839,11 @@ impl Router {
                 catalog_updates: tokio::sync::watch::channel(None).0,
                 owner_submissions: OwnerSubmissionQueue::default(),
                 command_submits: CommandSubmissionQueue::default(),
-                dispatch_queue: command::DispatchQueue::default(),
-                var_writes: Mutex::new(coordination::VarWriteQueue::default()),
+                var_writes: Arc::default(),
                 var_worker: AsyncMutex::new(None),
                 plugin_host,
                 monitoring,
-                workspaces,
+                workspaces: workspaces.clone(),
                 workspace_recovery_error: Mutex::new(None),
                 plugin_crashes: Mutex::new(PluginCrashStatus::default()),
                 previous_crash: Mutex::new(None),
@@ -923,15 +863,13 @@ impl Router {
                 worker_registration_missing_logged: Mutex::new(HashSet::new()),
                 turn_history_unsupported: Mutex::new(TurnHistoryUnsupported::default()),
                 automatic_cleanup: Mutex::new(cleanup::AutomaticCleanupState::default()),
-                cleanup_inventory_ready: tokio::sync::Notify::new(),
                 cleanup_worker: Mutex::new(None),
-                mode: AtomicU8::new(MODE_OPEN),
-                restart_lease: Mutex::new(None),
+                mode: Arc::new(AtomicU8::new(MODE_OPEN)),
+                restart_lease: Arc::default(),
                 restart_writes: RwLock::new(()),
                 shutdown_ready: AtomicBool::new(false),
                 progress,
                 operation_cancellation,
-                workspace_check_locks: Mutex::new(HashMap::new()),
                 inference_ops: AsyncMutex::new(()),
                 inference_runner: AsyncMutex::new(()),
                 inference_workers: Mutex::new(HashMap::new()),
@@ -945,7 +883,8 @@ impl Router {
                 usage_summary_cache: Mutex::new(UsageSummaryCache::default()),
                 recent_patch_reads: Default::default(),
             }),
-        })
+        };
+        Ok((router, workspaces))
     }
 
     async fn handle(
@@ -2440,8 +2379,10 @@ impl Router {
             }
             Err(error) => return Err(error),
         }
-        if task_intake
-            && let Some(receipt) = self.admit_managed_goal_launch(&replay_request).await?
+        if request.verb == "launch"
+            && let Some(receipt) = self
+                .admit_managed_goal_launch(&replay_request, principal, task_intake)
+                .await?
         {
             return Ok(task_launch_submit_result(receipt));
         }
@@ -2486,6 +2427,7 @@ impl Router {
                     .await?;
                 Ok((CommandSubmission::resume_continuation(request, text)?, None))
             } else {
+                let plain_agent_launch = request.verb == "launch";
                 let PreparedSubmission { request, workspace } = self
                     .prepare_submission_with_routing(
                         request,
@@ -2497,7 +2439,7 @@ impl Router {
                             SubmissionScope::Verified
                         },
                         routing::LaunchRouting::default(),
-                        false,
+                        plain_agent_launch,
                     )
                     .await?;
                 Ok((request.into(), workspace))
@@ -2606,10 +2548,6 @@ impl Router {
         })
     }
 
-    /// Run every check that precedes the admission transaction: retained
-    /// readback, owner binding, the restart lease and shutdown gate, and the
-    /// answer-target read. Single and grouped admission share it so both
-    /// refuse the same submissions before any COMMIT.
     fn preflight_command_submission(
         &self,
         store: &eliot_store::Store,
@@ -2617,64 +2555,16 @@ impl Router {
         request: &SubmitCommand,
         context: SubmissionContext<'_>,
     ) -> Result<CommandSubmissionPreflight> {
-        if let Some(admission) =
-            store.replay_command_submission(principal, request, context.remote)?
-        {
-            return Ok(CommandSubmissionPreflight {
-                retained: Some(admission),
-                restart_send: None,
-            });
-        }
-        owner_inbox::check_binding(store)?;
-        // The direct RPC exemption must survive asynchronous preparation.
-        // The writer keeps the selected lease fixed through admission.
-        let restart_send = context
-            .direct_command_rpc
-            .then(|| self.restart_send_preparation(&request.verb))
-            .flatten();
-        if restart_send.is_none() {
-            self.check_command_admission_mode(&request.verb)?;
-        }
-        if let Some(preparation) = request.args.get(eliot_core::UPDATE_STOP_PREPARATION_ARG)
-            && !(context.direct_command_rpc
-                && principal == "owner"
-                && context.remote.is_none()
-                && request.verb == "stop"
-                && request.args["force"] == false
-                && request.args[eliot_core::UPDATE_STOP_RESUME_ARG]
-                    .as_str()
-                    .is_some_and(|id| {
-                        id != request.id
-                            && ulid::Ulid::from_string(id)
-                                .is_ok_and(|parsed| parsed.to_string() == id)
-                    })
-                && request.target.is_some()
-                && request.expected_generation.is_some()
-                && request.expected_turn_id.is_some()
-                && self.inner.mode.load(Ordering::SeqCst) == MODE_QUIESCE
-                && self
-                    .inner
-                    .restart_lease
-                    .lock_recover()
-                    .as_ref()
-                    .is_some_and(|lease| {
-                        preparation.as_str() == Some(lease.id.as_str())
-                            && lease.lossless
-                            && lease.expires > Instant::now()
-                    }))
-        {
-            return Err(Error::new(
-                ErrorCode::NotAllowed,
-                "an update Stop requires the Owner's open preparation and an exact Agent and turn",
-            ));
-        }
-        if request.verb == "answer" {
-            validate_answer_request(store, request)?;
-        }
-        Ok(CommandSubmissionPreflight {
-            retained: None,
-            restart_send,
-        })
+        let binding = owner_inbox::current_binding();
+        preflight_command_submission(
+            store,
+            principal,
+            request,
+            context,
+            &self.inner.mode,
+            &self.inner.restart_lease,
+            binding.as_ref(),
+        )
     }
 
     /// Admit one prepared submission, grouping it with already-ready
@@ -2718,6 +2608,8 @@ impl Router {
             return Ok(admission);
         }
         let queued_at = std::time::Instant::now();
+        // The elected leader may belong to a different RPC.
+        let owner_decision = owner_inbox::current_binding();
         let (reply, mut received) = oneshot::channel();
         {
             let mut pending = queue.pending.lock_recover();
@@ -2739,6 +2631,7 @@ impl Router {
                     direct_command_rpc: context.direct_command_rpc,
                     restart_send: None,
                 },
+                owner_decision,
                 queued_at: crate::rpc_latency::observes_admission().then_some(queued_at),
                 reply,
             });
@@ -2774,174 +2667,44 @@ impl Router {
         }
     }
 
-    /// Drain one ready FIFO of command submissions into a single COMMIT.
-    /// Call with the queue flush held; every outcome is delivered to its own
-    /// caller only. Preflight refusals keep their own error, retained retries
-    /// keep their retained admission, and an unconfirmed COMMIT resolves every
-    /// item by its original id through the caller's existing readback.
     async fn flush_command_submissions(&self) {
-        use eliot_store::MAX_COMMAND_SUBMIT_GROUP;
-
-        // Group acquisition on behalf of the batch: outside the leader's
-        // own timing scope, since every item reports its own wait.
-        let mut store = self.inner.store.lock_for_group().await;
-        let acquired_at = std::time::Instant::now();
-        let mut batch: Vec<PendingCommandSubmission> = {
-            let mut pending = self.inner.command_submits.pending.lock_recover();
-            let count = pending.len().min(MAX_COMMAND_SUBMIT_GROUP);
-            pending.drain(..count).collect()
-        };
-        if batch.is_empty() {
+        let deliveries = self
+            .inner
+            .store
+            .flush_command_submissions(
+                Arc::clone(&self.inner.command_submits.pending),
+                CommandBatchContext {
+                    mode: Arc::clone(&self.inner.mode),
+                    restart_lease: Arc::clone(&self.inner.restart_lease),
+                    bus: self.inner.bus.clone(),
+                    unknown_commands: Arc::clone(&self.inner.unknown_commands),
+                    unknown_causes: Arc::clone(&self.inner.unknown_causes),
+                },
+            )
+            .await;
+        if deliveries.is_empty() {
             return;
         }
-        // Preflight every item under the same guard, mirroring the single
-        // admission order: retained readback first, then the shared checks.
-        let mut replies: Vec<Option<Result<CommandSubmitReceipt>>> =
-            Vec::with_capacity(batch.len());
-        let mut admittable = Vec::with_capacity(batch.len());
-        for pending in batch.iter_mut() {
-            let context = SubmissionContext {
-                remote: pending.item.remote.as_ref(),
-                owner_process: pending.item.owner_process.as_ref(),
-                owner_automation: pending.item.owner_automation,
-                direct_launch: None,
-                direct_command_rpc: pending.item.direct_command_rpc,
-                restart_send: None,
-            };
-            let writer_wait = pending
-                .queued_at
-                .map_or(std::time::Duration::ZERO, |queued| {
-                    acquired_at.saturating_duration_since(queued)
-                });
-            match self.preflight_command_submission(
-                &store,
-                &pending.item.principal,
-                pending.item.submission.request(),
-                context,
-            ) {
-                Ok(preflight) => {
-                    if let Some(retained) = preflight.retained {
-                        replies.push(Some(Ok(CommandSubmitReceipt {
-                            admission: retained,
-                            commit: None,
-                            writer_wait,
-                        })));
-                        admittable.push(false);
-                    } else {
-                        pending.item.restart_send = preflight.restart_send;
-                        replies.push(None);
-                        admittable.push(true);
-                    }
-                }
-                Err(error) => {
-                    replies.push(Some(Err(error)));
-                    admittable.push(false);
-                }
-            }
-        }
-        let mut group = Vec::new();
-        let mut positions = Vec::new();
-        let mut senders = Vec::with_capacity(batch.len());
-        let mut queued = Vec::with_capacity(batch.len());
-        for (position, pending) in batch.into_iter().enumerate() {
-            queued.push(pending.queued_at);
-            senders.push(pending.reply);
-            if admittable[position] {
-                positions.push(position);
-                group.push(pending.item);
-            }
-        }
-        if !group.is_empty() {
-            let measured = positions.iter().any(|position| queued[*position].is_some());
-            let (results, commit) = if measured {
-                eliot_store::observe_commit(|| store.submit_command_group(group, now_ms()))
-            } else {
-                (store.submit_command_group(group, now_ms()), None)
-            };
-            for (position, result) in positions.into_iter().zip(results) {
-                replies[position] = Some(result.map(|admission| {
-                    let commit = commit.filter(|_| queued[position].is_some() && admission.is_new);
-                    CommandSubmitReceipt {
-                        admission,
-                        commit,
-                        writer_wait: queued[position]
-                            .map_or(std::time::Duration::ZERO, |queued_at| {
-                                acquired_at.saturating_duration_since(queued_at)
-                            }),
-                    }
-                }));
-            }
-        }
-        // Publish all committed rows in Store order before another writer can
-        // publish a later sequence, then deliver each caller's own outcome.
-        for reply in replies.iter().flatten() {
-            if let Ok(receipt) = reply
-                && !receipt.admission.events.is_empty()
-            {
-                self.publish_locked(&receipt.admission.events);
-            }
-        }
-        drop(store);
         self.signal_progress();
-        for receipt in replies.iter().flatten().flatten() {
-            self.note_unknown_command(&receipt.admission.command);
-            if receipt.admission.is_new && command_needs_worker(&receipt.admission.command) {
-                self.schedule_admission(&receipt.admission);
+        for delivery in &deliveries {
+            if let Ok(receipt) = &delivery.outcome {
+                self.note_unknown_command(&receipt.admission.command);
+                if receipt.admission.is_new && command_needs_worker(&receipt.admission.command) {
+                    self.schedule_admission(&receipt.admission);
+                }
             }
         }
-        for (reply, outcome) in senders.into_iter().zip(replies) {
-            let _ = reply.send(outcome.expect("every grouped submission has an outcome"));
+        for delivery in deliveries {
+            let _ = delivery.reply.send(delivery.outcome);
         }
     }
 
     fn check_command_admission_mode(&self, verb: &str) -> Result<()> {
-        let mode = self.inner.mode.load(Ordering::SeqCst);
-        if verb == "launch" && matches!(mode, MODE_QUIESCE | MODE_RESTART) {
-            return Err(update_launch_refusal());
-        }
-        if matches!(mode, MODE_FORCE | MODE_RESTART) {
-            return Err(Error::new(
-                ErrorCode::Unavailable,
-                "daemon is shutting down",
-            ));
-        }
-        if self.lossless_quiescing()
-            && !matches!(verb, "stop" | "interrupt" | "approve" | "deny" | "answer")
-        {
-            return Err(Error::new(
-                ErrorCode::DaemonUpdateInProgress,
-                "daemon is waiting for admitted work to finish before update",
-            ));
-        }
-        if matches!(verb, "launch" | "resume" | "send" | "attach") && mode != MODE_OPEN {
-            return Err(Error::new(
-                ErrorCode::Unavailable,
-                "daemon is draining and rejects new launch, resume, send, or attach commands",
-            ));
-        }
-        Ok(())
+        check_command_admission_mode(&self.inner.mode, &self.inner.restart_lease, verb)
     }
 
     fn lossless_quiescing(&self) -> bool {
-        self.inner.mode.load(Ordering::SeqCst) == MODE_QUIESCE
-            && self
-                .inner
-                .restart_lease
-                .lock_recover()
-                .as_ref()
-                .is_some_and(|lease| lease.lossless)
-    }
-
-    fn restart_send_preparation(&self, verb: &str) -> Option<String> {
-        if verb != "send" || self.inner.mode.load(Ordering::SeqCst) != MODE_QUIESCE {
-            return None;
-        }
-        self.inner
-            .restart_lease
-            .lock_recover()
-            .as_ref()
-            .filter(|lease| lease.lossless)
-            .map(|lease| lease.id.clone())
+        lossless_quiescing(&self.inner.mode, &self.inner.restart_lease)
     }
 
     async fn replay_command_submission(
@@ -3724,20 +3487,10 @@ impl Router {
                 };
             }
         } else if request.verb == "attach" {
-            normalize_attach(&request)?;
-            if !self.hydrate_retained_attach(&mut request).await?
-                && let Err(error) = freeze_attach_profile(
-                    &self.inner.profile_cache,
-                    &self.inner.data_root,
-                    self.inner.stand_store_root.as_deref(),
-                    &self.inner.store,
-                    &mut request,
-                )
-                .await
-                && !self.hydrate_retained_attach(&mut request).await?
-            {
-                return Err(error);
-            }
+            return Err(Error::new(
+                ErrorCode::Unsupported,
+                "Live Agent attachment has retired. Use swarm discover for inventory or swarm task adopt for controlled work",
+            ));
         } else if request.verb == "resume" {
             normalize_resume(&mut request)?;
         } else if matches!(
@@ -3886,12 +3639,6 @@ impl Router {
         Ok(false)
     }
 
-    async fn hydrate_retained_attach(&self, request: &mut SubmitCommand) -> Result<bool> {
-        let store = self.inner.store.lock().await;
-        store.ensure_committed_reads()?;
-        install_retained_attach_profile(&store, request)
-    }
-
     async fn hydrate_detach_generation(&self, request: &mut SubmitCommand) -> Result<()> {
         let store = self.inner.store.lock().await;
         store.ensure_committed_reads()?;
@@ -3973,6 +3720,33 @@ impl Router {
         Ok(identity.is_ok_and(|(root, _)| root == workspace))
     }
 
+    async fn resolve_launch_project(
+        &self,
+        principal: &Principal,
+        workspace: &std::path::Path,
+    ) -> Result<Option<eliot_core::api::ProjectRegistrationView>> {
+        if matches!(principal, Principal::Owner) {
+            return Ok(crate::bootstrap::discover_project(
+                &self.inner.data_root,
+                &self.inner.store,
+                workspace,
+                &self.secret_policy_snapshot(),
+            )
+            .await?
+            .project);
+        }
+        let Some(project) =
+            crate::bootstrap::resolve_registered_project(&self.inner.data_root, workspace).await?
+        else {
+            return Ok(None);
+        };
+        self.inner
+            .store
+            .lock()
+            .await
+            .get_project_registration("owner", &project)
+    }
+
     async fn freeze_launch_admission(
         &self,
         principal: &Principal,
@@ -4028,26 +3802,7 @@ impl Router {
                 launch.workspace.as_deref(),
                 "workspace",
             )?);
-            let registration = if matches!(principal, Principal::Owner) {
-                crate::bootstrap::discover_project(
-                    &self.inner.data_root,
-                    &self.inner.store,
-                    workspace,
-                    &self.secret_policy_snapshot(),
-                )
-                .await?
-                .project
-            } else {
-                match crate::bootstrap::resolve_registered_project(&self.inner.data_root, workspace)
-                    .await?
-                {
-                    Some(project) => {
-                        let store = self.inner.store.lock().await;
-                        store.get_project_registration("owner", &project)?
-                    }
-                    None => None,
-                }
-            };
+            let registration = self.resolve_launch_project(principal, workspace).await?;
             if let Some(project) = registration {
                 request.args["registered_project"] = json!(project.id);
                 registered_checkout = Some(project.checkout);
@@ -5443,42 +5198,25 @@ impl Router {
             return Err(Error::new(ErrorCode::Unsupported, message));
         }
 
-        // This is a private native read. It is deliberately not reduced, stored,
-        // published, or used to settle a command or input acknowledgement.
-        //
-        // The native subject projection was already read at attach and is
-        // retained with the applied attach outcome. When the live observer
-        // reader has lapsed, `source=native, view=subject` is still served from
-        // that retained metadata; turns/items keep requiring the live reader,
-        // and a later detach still fences every read.
-        let raw = match self
-            .inner
-            .plugin_host
-            .snapshot_observer(
-                &agent,
-                serde_json::to_value(&query).map_err(|_| {
-                    Error::new(
-                        ErrorCode::Internal,
-                        "observation query could not be encoded",
-                    )
-                })?,
-            )
-            .await
+        if query.source != "native"
+            || query.view != "subject"
+            || query.cursor.is_some()
+            || query.turn_id.is_some()
         {
-            Ok(raw) => raw,
-            Err(error)
-                if query.source == "native"
-                    && query.view == "subject"
-                    && query.cursor.is_none()
-                    && query.turn_id.is_none() =>
-            {
-                match self.retained_observe_subject_page(&agent).await? {
-                    Some(raw) => raw,
-                    None => return Err(error),
-                }
-            }
-            Err(error) => return Err(error),
-        };
+            return Err(Error::new(
+                ErrorCode::Unsupported,
+                "Live external history has retired. Use agent.result for retained records",
+            ));
+        }
+        let raw = self
+            .retained_observe_subject_page(&agent)
+            .await?
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorCode::NotFound,
+                    "No retained observer subject for this generation",
+                )
+            })?;
         let object = raw.as_object().ok_or_else(|| {
             Error::new(
                 ErrorCode::SourceIntegrity,
@@ -5550,8 +5288,7 @@ impl Router {
     /// Native subject page from the retained applied attach outcome.
     ///
     /// Returns `None` when the current generation has no applied attach with
-    /// subject metadata (including after a later detach), so the caller keeps
-    /// the original live-reader error and the detach fence stands.
+    /// subject metadata (including after a later detach).
     async fn retained_observe_subject_page(&self, agent: &Agent) -> Result<Option<Value>> {
         let subject = {
             let store = self.inner.store.lock().await;
@@ -5593,7 +5330,6 @@ impl Router {
         let (
             agent,
             source_states,
-            observer_active,
             provider_hold,
             native_notice,
             instruction_delivery,
@@ -5654,14 +5390,11 @@ impl Router {
             {
                 source_states.extend(store.list_source_states(id, workspace.target_generation)?);
             }
-            let observer_active =
-                agent.observe_only && store.observer_active(&agent.id, agent.generation)?;
             let mut agent = agent;
             agent.state = store.agent_input_state(&agent)?;
             (
                 agent,
                 source_states,
-                observer_active,
                 provider_hold,
                 native_notice,
                 instruction_delivery,
@@ -5672,21 +5405,16 @@ impl Router {
                 default_goal_objective,
             )
         };
-        let live_presence = if agent.observe_only {
-            self.inner
-                .plugin_host
-                .observes_generation(&agent.id, agent.generation)
-        } else {
-            self.inner
-                .plugin_host
-                .controls_generation(&agent.id, agent.generation)
-        };
-        let state_requires_presence =
-            matches!(
+        if !agent.observe_only
+            && matches!(
                 agent.state,
                 AgentState::Idle | AgentState::Busy | AgentState::Waiting
-            ) || (agent.observe_only && agent.state == AgentState::Unknown && observer_active);
-        if state_requires_presence && !live_presence {
+            )
+            && !self
+                .inner
+                .plugin_host
+                .controls_generation(&agent.id, agent.generation)
+        {
             return Err(Error::new(
                 ErrorCode::Unknown,
                 "persisted Agent state has no live source owner",
@@ -7974,14 +7702,7 @@ impl Router {
     }
 
     fn redact_native_value(&self, value: &mut Value) {
-        let secrets = self
-            .inner
-            .secrets
-            .lock_recover()
-            .iter()
-            .cloned()
-            .collect::<Vec<_>>();
-        crate::redaction::redact_outcome(value, &secrets);
+        crate::redaction::redact_registered_outcome(value, &self.inner.secrets);
     }
 
     pub(crate) async fn settle(
@@ -8135,26 +7856,11 @@ impl Router {
     }
 
     pub(crate) fn note_unknown(&self, events: &[Event]) {
-        let mut unknown = self.inner.unknown_commands.lock_recover();
-        let mut causes = self.inner.unknown_causes.lock_recover();
-        for event in events {
-            let Some(id) = event.data.get("command_id").and_then(Value::as_str) else {
-                continue;
-            };
-            if event.kind == "command.unknown" {
-                unknown.insert(id.to_owned());
-            } else if matches!(
-                event.kind.as_str(),
-                "command.applied"
-                    | "command.failed"
-                    | "command.rejected"
-                    | "command.cancelled"
-                    | "command.resolved"
-            ) {
-                unknown.remove(id);
-                causes.remove(id);
-            }
-        }
+        crate::bus::note_unknown_commands(
+            events,
+            &self.inner.unknown_commands,
+            &self.inner.unknown_causes,
+        );
     }
 
     fn note_unknown_id(&self, id: &str, cause: &str) {
@@ -8356,40 +8062,6 @@ impl Router {
             name,
         )
     }
-}
-
-async fn freeze_attach_profile(
-    cache: &Mutex<crate::config::ProfileCache>,
-    data_root: &std::path::Path,
-    stand_store_root: Option<&std::path::Path>,
-    store: &crate::rpc_latency::StoreLock,
-    request: &mut SubmitCommand,
-) -> Result<()> {
-    let profile_name = required_text(&request.args, "profile")?;
-    let harness = required_text(&request.args, "harness")?.to_owned();
-    let mut snapshot = crate::config::resolve_profile_cached(cache, data_root, profile_name)?;
-    if snapshot.get("harness").and_then(Value::as_str) != Some(harness.as_str()) {
-        return Err(Error::new(
-            ErrorCode::Invalid,
-            "attach harness does not match the selected profile",
-        ));
-    }
-    let command = snapshot.get("cmd").and_then(Value::as_str);
-    let candidate = if crate::adhoc::uses_qualified_executable(&harness) {
-        crate::adhoc::resolve_qualified_executable(
-            store,
-            Some(profile_name),
-            &harness,
-            command,
-            std::time::Instant::now() + crate::adhoc::DISCOVERY_BUDGET,
-        )
-        .await?
-    } else {
-        crate::adhoc::resolve_profile_command(profile_name, &harness, command).await?
-    };
-    crate::adhoc::write_profile_command_snapshot(&mut snapshot, candidate)?;
-    crate::config::capture_native_store_inputs(&mut snapshot, stand_store_root)?;
-    install_frozen_profile(request, &harness, snapshot, true)
 }
 
 fn command_needs_worker(command: &Command) -> bool {
@@ -9077,59 +8749,6 @@ fn doctor_mismatch_text(data: &Value) -> Option<String> {
     Some(compact.chars().take(256).collect())
 }
 
-fn validate_answer_request(store: &eliot_store::Store, request: &SubmitCommand) -> Result<()> {
-    if store.get_command(&request.id)?.is_some() {
-        // Store enforces the retained principal/payload binding on this retry.
-        return Ok(());
-    }
-    let Some(target) = request.target.as_deref() else {
-        return Ok(());
-    };
-    let agent = match store.get_agent(target) {
-        Ok(Some(agent)) => agent,
-        Ok(None) => return Ok(()),
-        Err(error) if matches!(error.code.as_str(), "invalid" | "not_found") => return Ok(()),
-        Err(_) => {
-            return Err(Error::new(
-                ErrorCode::Unavailable,
-                "pending request details are unavailable before answer admission",
-            ));
-        }
-    };
-    if request
-        .expected_generation
-        .is_some_and(|expected| expected != agent.generation)
-    {
-        return Ok(());
-    }
-    let pending = match request.request_id.as_deref() {
-        Some(request_id) => agent
-            .pending
-            .iter()
-            .find(|pending| pending.id == request_id)
-            .cloned(),
-        None if agent.pending.len() == 1 => agent.pending.first().cloned(),
-        None => None,
-    };
-    let Some(pending) = pending else {
-        return Ok(());
-    };
-    if request
-        .expected_turn_id
-        .as_deref()
-        .is_some_and(|turn_id| turn_id != pending.turn_id)
-    {
-        return Ok(());
-    }
-    if contains_secret_question(&pending.details) {
-        return Err(Error::new(
-            ErrorCode::Unsupported,
-            "secret native request answers are not supported",
-        ));
-    }
-    Ok(())
-}
-
 struct RetainedLaunchProfile {
     harness: String,
     snapshot: Value,
@@ -9501,6 +9120,7 @@ fn reject_launch_derived_keys(args: &Value) -> Result<()> {
         eliot_core::PROJECT_POLICY_APPLIED_ARG,
         "admission_mode",
         "auto_worktree",
+        launch_queue::PLAIN_AGENT_LAUNCH,
         "project_assignment_launch",
         "project_transfer_launch",
         "profile_choice",
@@ -9699,18 +9319,6 @@ fn authorize_event_filter(raw: EventsFilter, principal: &Principal) -> Result<Ev
         filter.agents.insert(id.clone());
     }
     Ok(filter)
-}
-
-fn contains_secret_question(value: &Value) -> bool {
-    match value {
-        Value::Array(items) => items.iter().any(contains_secret_question),
-        Value::Object(object) => {
-            object.get("is_secret").and_then(Value::as_bool) == Some(true)
-                || object.get("isSecret").and_then(Value::as_bool) == Some(true)
-                || object.values().any(contains_secret_question)
-        }
-        _ => false,
-    }
 }
 
 fn contains_known_secret(value: &Value, secrets: &SecretSet) -> bool {

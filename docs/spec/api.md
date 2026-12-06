@@ -554,11 +554,12 @@ command id frozen at claim. The settled event's persisted `kind` is exactly
 | `project.discover` | owner-only opened Git checkout registration through the settings writer; non-Git paths return no project |
 | `routing.preview` | owner-only advisory `RoutingDecision` for a role, computed like admission without admitting, freezing or reserving; see configuration |
 | `timer.get/run` | owner-only timer read and idempotent manual firing |
-| `goal.set/get/pause/clear/resume/round` | owner-only Eliot-mode Goal with explicit and automatic idle rounds plus explicit cadence slot rounds; automatic driving needs `max_turns` or `max_rounds`; native mode is `unsupported`; `max_cost` needs the Agent's native session cost in its unit |
+| `goal.set` | Replay an accepted Owner Agent Goal write with the original request. Create or edit a Task for new managed work. |
+| `goal.get/pause/clear/resume/round` | Owner controls and readback for retained Eliot-mode Agent Goals and their rounds. |
 | `provider.holds/clear_hold` | owner-only provider hold readback and constrained correction |
 | `events.bounds/read/subscribe` | journal bounds, persisted replay and bounded live delivery |
 | `agent.discover` | owner-only native metadata discovery, without creating Agents |
-| `agent.history` | owner-only bounded history of an exact observed subject |
+| `agent.history` | Owner-only retained observer subject for the exact generation |
 | `mail.send/inbox/read/ack`, `var.set/get/list` | addressed queued mail with separate acknowledgement, shared variables with CAS and one-scope key paging |
 | `binding.list/get` | scoped, revision-bound reads of retained Git work records |
 | `swarm.reparent` | Owner-only atomic subtree or all-children manager change; generation-bound, no native effect |
@@ -1296,8 +1297,7 @@ Unarchive applies the same state, turn, request and command guards and skips
 the custody check. The flag is durable. An explicit Owner Resume, or admission of
 steer or inject, atomically unarchives its target, including selector members,
 so new activity appears in the default list. Send and other Resume paths require
-an unarchived target. Reattaching an archived observer opens a new `observe` source and
-clears the flag, so a live reader is never hidden.
+an unarchived target.
 `agent.list` accepts `archived:"exclude"` (default), `"only"` or `"include"`;
 totals and cursors use the same filter. The default also lists an archived ended
 (stopped, failed or lost) Agent while its custody is unresolved, as when an archived
@@ -1572,14 +1572,15 @@ process statistics nor model progress.
 
 ## Command admission
 
-A direct Owner CLI or Fluent launch with a compatible registered Git Project
-Goal returns the admitted Task receipt, including its `task_id`. Read and
-control it with `swarm task` or open its Fluent Task detail. The
-`command.submit` launch opts into this response with `args.task_intake` and
-returns the retained receipt in `outcome.task`. The same Owner opt-in on
-`launch.enqueue` admits the Goal to the Task scheduler and returns an admitted
-intent with `task_id`. `launch.intent.get` recovers that receipt by the original
-launch ID. Previously queued Agent launches retain their exact command receipts.
+A new direct or queued launch with an explicit or inherited managed Goal
+requires a compatible registered Git Project and an Owner caller that accepts
+Task receipts. `command.submit` declares this with `args.task_intake` and
+returns the retained receipt in `outcome.task`. The same opt-in on
+`launch.enqueue` returns an admitted intent with `task_id`. Read and control
+the result with `swarm task` or open its Fluent Task detail. Unsupported
+mappings return `unsupported` before Agent admission. `launch.intent.get`
+recovers the receipt by the original launch ID. Previously accepted Agent
+launches retain their exact receipts.
 
 `swarm launch --queue` calls `launch.enqueue` with a mutation ID and ordinary launch
 arguments. `args.goal`, when present, is a partial Goal object. The Owner may
@@ -1591,8 +1592,9 @@ execution project or policy. A same-project switch retains the opt-out reason.
 Ordinary launch arguments reach direct and queued admission. Executable check
 overrides and escalation require Owner authority. A queued intent has no Agent or command until
 admitted. Exact retry
-returns the current intent. When admission succeeds, the receipt gives the
-ordinary launch command ID. Use `swarm launch-queue [INTENT]` for exact readback or
+returns the current intent. When admission succeeds, a plain launch receipt
+gives the Agent launch command ID and a managed receipt gives the Task ID.
+Use `swarm launch-queue [INTENT]` for exact readback or
 the pending page. The queue reports the wait code, scope and actor who can
 change that scope. `project.overview` reports live harnesses, active turns, queued
 work and retained unknown reservations as distinct counts.
@@ -3035,69 +3037,18 @@ resume or input operation.
 Owned readers finish cleanup after a client disconnect; drain waits for them and force
 cancels their own custody. New discovery rejects during shutdown.
 
-The first observation mutations use the existing command pipeline:
+Local Owner clients use external inventory to inspect native sessions and Task
+adoption to request control. Submitting a new `attach` returns `unsupported`.
+Retry a retained attach with its original mutation ID and request. A changed
+binding conflicts. Existing observe-only Agents retain their command receipts
+and committed results. Native control verbs still refuse observe-only Agents.
 
-```text
-command.submit {id, verb:"attach", expected_generation?,
-  args:{profile,harness,native_scope,native_ref,mode:"observe",project?}}
-command.submit {id, target:AGENT, verb:"detach", expected_generation?, args:{}}
-```
-
-Require an explicit profile. Resolve the same mutation id before rereading mutable
-configuration; retained retries keep their original subject/profile. Attachment reuses
-the canonical scope/reference row. The requested `native_scope` is the discovery
-page's store scope, never a subject `source` label: the proven store refuses any
-other scope before native I/O, settling the attach `failed` (never `unknown`).
-A controlled row or an active observer returns
-`busy`; this increment does not convert control or grant a second identity. Attach
-commits its generation/source fence before reader I/O and installs no Agent token.
-All native control verbs reject observe-only targets, including an owner-issued
-targeted stop; only a tree `stop` expansion skips them and reports them as skipped.
-`mode:"control"` is unsupported. The vendor plugin method is `agent.attach`; it is not
-a second public mutation method.
-
-A reader may return a bound `failed` attach result only when preparation refused before
-native startup or Codex reported `native_start_failed` under its proven no-effect startup
-contract. The Router verifies the exact Agent generation, command, and native subject, and
-accepts `failed` only after the owned reader is confirmed closed. Same-command retries replay
-the retained failure; a changed binding conflicts. An uncertain startup or cleanup remains
-`unknown`.
-
-`agent.history` is a separate owner-only read. `source` is required and must be
-`native` or `rollout`; `view` is required and must be `subject`, `turns` or `items`.
-Omitting either required field, supplying `null`, or using a wrong type is `invalid`;
-other source/view values are `invalid`, while unsupported source capabilities retain
-their existing explicit error behavior. Optional `generation`, `turn_id` and `cursor`
-may be omitted or `null` to mean absent; other wrong types are `invalid`. A supplied
-generation must be a nonnegative integer (`invalid` otherwise) and equal the current
-observer generation (`stale_generation` otherwise). `items` requires a nonempty `turn_id`;
-`subject` and `turns` forbid it. The read targets an existing observe-only Agent with no
-control identity and is bound to its current generation. The CLI defaults `--source` to
-`native` and sends that value explicitly. Absent optional request members are omitted
-when serialized, never sent as `null`.
-
-Successful reader attachment can leave the Agent `unknown`. History pages are private
-views: they neither replay lifecycle into the event bus nor acknowledge input, command
-or request delivery, or write observation pages to Store. Bind every page/cursor to
-Agent/generation, exact native subject, source/view, turn filter, ordering and selected
-store. Items require an exact turn id. A supplied history `turn_id` is limited to 16 KiB
-and rejects control characters. The `ObservationQuery` cursor bound is nonempty and at
-most 16 KiB; it has no additional control-character rule. Pages contain at most 1,000
-entries and are at most 900 KiB encoded. `entries` and `coverage` are opaque JSON values;
-the wrapper does not reinterpret native/vendor records or coverage fields.
-
-The Router rejects a non-null `next_cursor` equal to the request cursor, regardless of
-source coverage. An absent cursor does not let a wrapper infer complete history: preserve
-the opaque coverage object and do not synthesize completeness.
-Unsupported source/paging stays explicit. Observation never resumes a thread to obtain
-history. See the neutral
-`ObservationPage` bounds in [plugin protocol](plugin-protocol.md#host-requests).
-The native subject projection read at attach is retained with the applied attach
-outcome: when the live observer reader has lapsed, `source=native, view=subject` is
-served from that retained metadata bound to the current generation. Turns/items views
-still require the live reader, and a later detach still fences every read.
-Observe detach fences new reads, closes only its reader and records source closure
-after cleanup. It retains unknown native state and never reports native session end.
+`agent.history` serves the retained subject of an applied attach with `source`
+set to `native` and `view` set to `subject`, without a turn or cursor filter.
+The Owner read binds to the current observer generation, and a supplied stale
+generation is refused. Other history views return `unsupported`. Use
+`agent.result` for committed turn records. A logical `detach` uses the existing
+generation fence, retires the observer binding and leaves the native session alone.
 
 Controlled detach applies only to independently living sessions/services and remains
 unsupported until that native path exists: revoke control and become observe-only on

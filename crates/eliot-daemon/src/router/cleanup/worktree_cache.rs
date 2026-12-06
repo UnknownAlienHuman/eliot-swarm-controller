@@ -59,12 +59,23 @@ impl Workspace {
     }
 }
 
-struct CacheScan {
+struct CacheWorkspace {
     workspace: Workspace,
     root: PathBuf,
     identity: String,
     creation_identity: String,
+}
+
+struct CacheScan {
+    binding: Arc<CacheWorkspace>,
     walk: WorktreeCacheWalk,
+}
+
+struct RankedCache {
+    bytes: u64,
+    binding: Arc<CacheWorkspace>,
+    cache: TaggedWorktreeCache,
+    git: Arc<CacheGitCheck>,
 }
 
 #[derive(Default)]
@@ -243,6 +254,169 @@ impl Router {
             self.inner.automatic_cleanup.lock_recover().cache_pass = pass;
         }
         let (items, _) = result?;
+        self.record_cache_reclaim(items).await
+    }
+
+    pub(in crate::router) async fn reclaim_caches_for_disk_reserve(
+        &self,
+        volume: u64,
+        reserve: u64,
+    ) -> Result<()> {
+        let pressure = Arc::clone(&self.inner.automatic_cleanup.lock_recover().cache_pressure);
+        let _pass = pressure.lock().await;
+        let root = self.inner.data_root.join("worktrees");
+        if self.inner.mode.load(Ordering::SeqCst) != MODE_OPEN
+            || crate::platform::windows::disk_volume_serial(&root).ok() != Some(volume)
+            || crate::platform::disk_space(&root)?.0 >= reserve
+        {
+            return Ok(());
+        }
+        let deadline = Instant::now() + SCAN_BUDGET;
+        let mut candidates = Vec::new();
+        let mut after = None;
+        while Instant::now() < deadline {
+            let (rows, _, more) = self
+                .inner
+                .store
+                .lock()
+                .await
+                .list_managed_workspaces(after.as_deref(), WORKSPACES_PER_SLICE)?;
+            if rows.is_empty() {
+                break;
+            }
+            after = rows.last().map(|row| row.agent.clone());
+            for row in rows {
+                if Instant::now() >= deadline {
+                    break;
+                }
+                if !self
+                    .inner
+                    .store
+                    .lock()
+                    .await
+                    .agent_cache_workspace_quiescent(&row)?
+                {
+                    continue;
+                }
+                let Some(scan) = self
+                    .start_cache_scan(Workspace::Agent(Box::new(row)))
+                    .await?
+                else {
+                    continue;
+                };
+                if crate::platform::windows::disk_volume_serial(&scan.binding.root).ok()
+                    != Some(volume)
+                {
+                    continue;
+                }
+                self.rank_cache_scan(scan, deadline, &mut candidates)
+                    .await?;
+            }
+            if !more {
+                break;
+            }
+        }
+        candidates.sort_unstable_by(|a, b| {
+            b.bytes
+                .cmp(&a.bytes)
+                .then_with(|| a.cache.path.cmp(&b.cache.path))
+        });
+        let policy = self.secret_policy_snapshot();
+        let deadline = Instant::now() + RETENTION_BUDGET;
+        let mut items = Vec::new();
+        for candidate in candidates {
+            if Instant::now() >= deadline
+                || !crate::platform::disk_space(&root).is_ok_and(|(free, _)| free < reserve)
+            {
+                break;
+            }
+            let path = policy.redact_bounded(&candidate.cache.path.to_string_lossy(), 4096);
+            let (bytes, error) = match self
+                .reclaim_cache(
+                    &candidate.binding,
+                    candidate.cache,
+                    candidate.git,
+                    deadline,
+                    Some(reserve),
+                )
+                .await
+            {
+                Ok(Some(result)) => result,
+                Ok(None) => continue,
+                Err(error) => (0, Some(error)),
+            };
+            if let Some(error) = error {
+                crate::logging::record(
+                    &policy,
+                    "daemon.worktree_cache_cleanup_failed",
+                    &[("cache", &path)],
+                    Some(&error),
+                );
+                if bytes == 0 {
+                    continue;
+                }
+            }
+            items.push(CleanupWorktreeCache {
+                owner: candidate.binding.workspace.scope(),
+                worktree: policy.redact_bounded(&candidate.binding.root.to_string_lossy(), 4096),
+                path,
+                bytes: Some(bytes),
+            });
+        }
+        self.record_cache_reclaim(items).await
+    }
+
+    async fn rank_cache_scan(
+        &self,
+        mut scan: CacheScan,
+        deadline: Instant,
+        candidates: &mut Vec<RankedCache>,
+    ) -> Result<()> {
+        while Instant::now() < deadline {
+            let Some((updated, caches, finished)) = advance_cache_scan(scan, deadline).await?
+            else {
+                break;
+            };
+            scan = updated;
+            if let Some((caches, git)) = self
+                .screen_cache_targets(&scan.binding, caches, deadline)
+                .await
+            {
+                let binding = Arc::clone(&scan.binding);
+                let measured = tokio::task::spawn_blocking(move || {
+                    caches
+                        .into_iter()
+                        .filter_map(|cache| {
+                            let bytes = measure_tagged_cache(
+                                &binding.root,
+                                &binding.identity,
+                                &cache,
+                                deadline,
+                            )
+                            .ok()?;
+                            Some(RankedCache {
+                                bytes,
+                                binding: Arc::clone(&binding),
+                                cache,
+                                git: Arc::clone(&git),
+                            })
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .await
+                .map_err(|_| {
+                    Error::new(ErrorCode::Internal, "worktree cache size did not settle")
+                })?;
+                candidates.extend(measured);
+            }
+            if finished {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    async fn record_cache_reclaim(&self, items: Vec<CleanupWorktreeCache>) -> Result<()> {
         if !items.is_empty() {
             let mut store = self.inner.store.lock().await;
             let event = store.record_automatic_cleanup(
@@ -259,6 +433,50 @@ impl Router {
         Ok(())
     }
 
+    async fn start_cache_scan(&self, workspace: Workspace) -> Result<Option<CacheScan>> {
+        let Some(source) = workspace.path() else {
+            return Ok(None);
+        };
+        let scope = workspace.scope();
+        let Some(creation_identity) = self
+            .inner
+            .store
+            .lock()
+            .await
+            .worktree_cache_identity(&scope, source)?
+        else {
+            return Ok(None);
+        };
+        let Ok(binding) = CleanupPath::open(Path::new(source)) else {
+            return Ok(None);
+        };
+        if !matches!(
+            binding.creation_identity(),
+            Ok(ref current) if current == &creation_identity
+        ) || !matches!(
+            binding.in_root(&self.inner.data_root.join("worktrees")),
+            Ok(true)
+        ) {
+            return Ok(None);
+        }
+        let root = binding.path().to_path_buf();
+        let Ok(identity) = directory_identity(&root) else {
+            return Ok(None);
+        };
+        if binding.require_identity(&identity).is_err() {
+            return Ok(None);
+        }
+        Ok(Some(CacheScan {
+            walk: WorktreeCacheWalk::new(root.clone()),
+            binding: Arc::new(CacheWorkspace {
+                workspace,
+                root,
+                identity,
+                creation_identity,
+            }),
+        }))
+    }
+
     async fn run_cache_slice(
         &self,
         pass: &mut CachePass,
@@ -270,7 +488,7 @@ impl Router {
             if Instant::now() >= deadline {
                 break;
             }
-            let mut scan = match pass.active.take() {
+            let scan = match pass.active.take() {
                 Some(scan) => scan,
                 None => {
                     let workspace = {
@@ -285,61 +503,24 @@ impl Router {
                     {
                         continue;
                     }
-                    let Some(source) = workspace.path() else {
+                    let Some(scan) = self.start_cache_scan(workspace).await? else {
                         continue;
                     };
-                    let scope = workspace.scope();
-                    let creation_identity = {
-                        let store = self.inner.store.lock().await;
-                        let Some(identity) = store.worktree_cache_identity(&scope, source)? else {
-                            continue;
-                        };
-                        identity
-                    };
-                    let Ok(binding) = CleanupPath::open(Path::new(source)) else {
-                        continue;
-                    };
-                    if !matches!(
-                        binding.creation_identity(),
-                        Ok(ref current) if current == &creation_identity
-                    ) {
-                        continue;
-                    }
-                    if !matches!(
-                        binding.in_root(&self.inner.data_root.join("worktrees")),
-                        Ok(true)
-                    ) {
-                        continue;
-                    }
-                    let root = binding.path().to_path_buf();
-                    let Ok(identity) = directory_identity(&root) else {
-                        continue;
-                    };
-                    if binding.require_identity(&identity).is_err() {
-                        continue;
-                    }
-                    CacheScan {
-                        workspace,
-                        root: root.clone(),
-                        identity,
-                        creation_identity,
-                        walk: WorktreeCacheWalk::new(root),
-                    }
+                    scan
                 }
             };
-            if !scan.workspace.quiescent(&*self.inner.store.lock().await)? {
+            if !scan
+                .binding
+                .workspace
+                .quiescent(&*self.inner.store.lock().await)?
+            {
                 continue;
             }
-            let (updated, result) = tokio::task::spawn_blocking(move || {
-                let result = scan.walk.advance(&scan.identity, deadline);
-                (scan, result)
-            })
-            .await
-            .map_err(|_| Error::new(ErrorCode::Internal, "worktree cache scan did not settle"))?;
-            let Ok((caches, finished)) = result else {
+            let Some((updated, caches, finished)) = advance_cache_scan(scan, deadline).await?
+            else {
                 continue;
             };
-            let items = self.cache_items(&updated, caches, reclaim).await?;
+            let items = self.cache_items(&updated.binding, caches, reclaim).await?;
             if !finished {
                 pass.active = Some(updated);
             }
@@ -350,58 +531,71 @@ impl Router {
         Ok((Vec::new(), false))
     }
 
+    async fn screen_cache_targets(
+        &self,
+        workspace: &CacheWorkspace,
+        caches: Vec<TaggedWorktreeCache>,
+        deadline: Instant,
+    ) -> Option<(Vec<TaggedWorktreeCache>, Arc<CacheGitCheck>)> {
+        if caches.is_empty() {
+            return None;
+        }
+        let mut eligible = caches
+            .iter()
+            .map(|cache| cache.path.clone())
+            .collect::<BTreeSet<_>>();
+        let common_dir = workspace.workspace.common_dir()?;
+        let git_check = async {
+            WorkspaceGit::new()?
+                .screen_cache_directories(&workspace.root, common_dir, &mut eligible, deadline)
+                .await
+        };
+        match git_check.await {
+            Ok(check) => Some((
+                caches
+                    .into_iter()
+                    .filter(|cache| eligible.contains(&cache.path))
+                    .collect(),
+                Arc::new(check),
+            )),
+            Err(error) => {
+                crate::logging::record(
+                    &self.secret_policy_snapshot(),
+                    "daemon.worktree_cache_git_unverified",
+                    &[],
+                    Some(&error),
+                );
+                None
+            }
+        }
+    }
+
     async fn cache_items(
         &self,
-        scan: &CacheScan,
+        scan: &CacheWorkspace,
         caches: Vec<TaggedWorktreeCache>,
         reclaim: bool,
     ) -> Result<Vec<CleanupWorktreeCache>> {
-        if caches.is_empty() {
-            return Ok(Vec::new());
-        }
         let deadline = Instant::now()
             + if reclaim {
                 RETENTION_BUDGET
             } else {
                 SCAN_BUDGET
             };
-        let policy = self.secret_policy_snapshot();
-        let mut eligible = caches
-            .iter()
-            .map(|cache| cache.path.clone())
-            .collect::<BTreeSet<_>>();
-        let Some(common_dir) = scan.workspace.common_dir() else {
+        let Some((caches, git_check)) = self.screen_cache_targets(scan, caches, deadline).await
+        else {
             return Ok(Vec::new());
         };
-        let git_check = async {
-            WorkspaceGit::new()?
-                .screen_cache_directories(&scan.root, common_dir, &mut eligible, deadline)
-                .await
-        };
-        let git_check = match git_check.await {
-            Ok(check) => Arc::new(check),
-            Err(error) => {
-                crate::logging::record(
-                    &policy,
-                    "daemon.worktree_cache_git_unverified",
-                    &[],
-                    Some(&error),
-                );
-                return Ok(Vec::new());
-            }
-        };
+        let policy = self.secret_policy_snapshot();
         let mut items = Vec::new();
-        for cache in caches
-            .into_iter()
-            .filter(|cache| eligible.contains(&cache.path))
-        {
+        for cache in caches {
             let path = cache.path.to_string_lossy().into_owned();
             let bytes = if reclaim {
                 if Instant::now() >= deadline {
                     break;
                 }
                 let (bytes, error) = match self
-                    .reclaim_cache(scan, cache, Arc::clone(&git_check), deadline)
+                    .reclaim_cache(scan, cache, Arc::clone(&git_check), deadline, None)
                     .await
                 {
                     Ok(Some(result)) => result,
@@ -446,10 +640,11 @@ impl Router {
 
     async fn reclaim_cache(
         &self,
-        scan: &CacheScan,
+        scan: &CacheWorkspace,
         cache: TaggedWorktreeCache,
         git_check: Arc<CacheGitCheck>,
         deadline: Instant,
+        reserve: Option<u64>,
     ) -> Result<Option<(u64, Option<Error>)>> {
         let Some(path) = scan.workspace.path() else {
             return Ok(None);
@@ -484,19 +679,39 @@ impl Router {
         let creation_identity = scan.creation_identity.clone();
         let router = self.clone();
         tokio::task::spawn_blocking(move || {
-            let _reservation = reservation;
-            router.check_cleanup_worker_shutdown()?;
-            git_check.require_creation_identity(&creation_identity)?;
-            let prepared = prepare_tagged_cache(&root, &identity, &cache, deadline)?;
-            let _git_locks = git_check.lock_for_removal()?;
-            router.check_cleanup_worker_shutdown()?;
-            let removed = prepared.remove();
-            Ok(Some(match removed {
-                Ok(bytes) => (bytes, None),
-                Err((error, bytes)) => (bytes, Some(*error)),
-            }))
+            let result = (|| {
+                router.check_cleanup_worker_shutdown()?;
+                git_check.require_creation_identity(&creation_identity)?;
+                let prepared = prepare_tagged_cache(&root, &identity, &cache, deadline)?;
+                let _git_locks = git_check.lock_for_removal()?;
+                router.check_cleanup_worker_shutdown()?;
+                if let Some(reserve) = reserve
+                    && crate::platform::disk_space(&root)?.0 >= reserve
+                {
+                    return Ok(None);
+                }
+                Ok(Some(match prepared.remove() {
+                    Ok(bytes) => (bytes, None),
+                    Err((error, bytes)) => (bytes, Some(*error)),
+                }))
+            })();
+            drop(reservation);
+            router.signal_progress();
+            result
         })
         .await
         .map_err(|_| Error::new(ErrorCode::Internal, "worktree cache removal did not settle"))?
     }
+}
+
+async fn advance_cache_scan(
+    mut scan: CacheScan,
+    deadline: Instant,
+) -> Result<Option<(CacheScan, Vec<TaggedWorktreeCache>, bool)>> {
+    tokio::task::spawn_blocking(move || {
+        let (caches, finished) = scan.walk.advance(&scan.binding.identity, deadline).ok()?;
+        Some((scan, caches, finished))
+    })
+    .await
+    .map_err(|_| Error::new(ErrorCode::Internal, "worktree cache scan did not settle"))
 }

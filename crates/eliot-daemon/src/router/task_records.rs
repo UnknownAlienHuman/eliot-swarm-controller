@@ -64,10 +64,13 @@ impl Router {
     pub(super) async fn task_gate_get(
         &self,
         params: RpcParams<'_, TaskGateGetRequest>,
+        principal: &Principal,
     ) -> Result<RpcReply<TaskGateGetResponse>> {
         let request = params.decode()?;
         request.validate()?;
-        task_reply(self.inner.store.lock().await.task_gate(&request)?)
+        let store = self.inner.store.lock().await;
+        self.reauthorize_remote_on(&store, principal, "task.gate.get", params.as_value())?;
+        task_reply(store.task_gate(&request)?)
     }
 
     pub(super) async fn task_gate_decide(
@@ -248,75 +251,102 @@ impl Router {
             .map(RpcReply::into_value)
     }
 
-    /// Move a compatible registered-project launch onto the existing Task admission.
+    /// A new managed launch either admits a Task or returns a refusal. Only a
+    /// launch with no Goal can proceed to Agent admission.
     pub(super) async fn admit_managed_goal_launch(
         &self,
         launch: &SubmitCommand,
+        principal: &Principal,
+        task_intake: bool,
     ) -> Result<Option<TaskMutationResponse>> {
-        use eliot_core::api::{TaskDefinition, TaskMode};
+        use eliot_core::api::{LaunchCommandArgs, TaskDefinition, TaskMode};
 
-        if let Some(receipt) = self.inner.store.lock().await.launch_task_receipt(launch)? {
+        if task_intake
+            && let Some(receipt) = self.inner.store.lock().await.launch_task_receipt(launch)?
+        {
             return Ok(Some(receipt));
         }
-        let Some(workspace) = launch.args["workspace"].as_str() else {
-            return Ok(None);
-        };
-        if launch.args.get("parent").is_some()
-            || launch.args.get("assignment").is_some()
-            || launch.args["chat"] == true
-        {
-            return Ok(None);
+        reject_launch_derived_keys(&launch.args)?;
+        self.check_command_admission_mode("launch")?;
+        self.reject_secret_command_args(launch)?;
+        let mut candidate = launch.clone();
+        if candidate.args["chat"] != true {
+            if candidate.args.get("parent").is_some() {
+                let store = self.inner.store.lock().await;
+                hierarchy::default_child_workspace(&store, &mut candidate)?;
+                hierarchy::inherit_launch_project_scope(&store, &mut candidate)?;
+            } else {
+                let workspace = required_text(&candidate.args, "workspace")?;
+                let registration = self
+                    .resolve_launch_project(principal, std::path::Path::new(workspace))
+                    .await?
+                    .ok_or_else(|| {
+                        Error::new(
+                            ErrorCode::WorkspaceUnavailable,
+                            "Could not resolve a Project for this checkout. Use chat for work without a Project.",
+                        )
+                    })?;
+                candidate.args["registered_project"] = json!(registration.id);
+            }
         }
-        let Some(project) = crate::bootstrap::resolve_registered_project(
-            &self.inner.data_root,
-            std::path::Path::new(workspace),
-        )
-        .await?
+        let Some(goal) =
+            super::goals::launch::resolve_task_launch_goal(self, &candidate.args, principal)
+                .await?
         else {
             return Ok(None);
         };
-        reject_launch_derived_keys(&launch.args)?;
-        let mut args = launch.args.clone();
-        args["registered_project"] = json!(&project);
-        let Some(goal) = super::goals::launch::resolve_task_launch_goal(self, &args).await? else {
-            return Ok(None);
-        };
-        launch.validate_no_agent_bindings("Task launch omits Agent, turn and request bindings")?;
-        let explicit_goal = launch.args.get("goal").is_some();
         let unmapped_goal = |detail: &str| {
-            if !explicit_goal {
-                // The native launch freezes the inherited project check with
-                // the caller's checkout and route.
-                return Ok(None);
-            }
             Err(Error::new(
                 ErrorCode::Unsupported,
                 format!(
-                    "Managed Git Goal cannot launch as a Task: {detail}. Use swarm task create with an approved definition."
+                    "Managed launch cannot admit a Task: {detail}. Use swarm task create with an approved definition."
                 ),
             ))
         };
+        if launch.args["chat"] == true {
+            return unmapped_goal("a private chat cannot run a managed Goal");
+        }
+        let Some(project) = candidate.args["registered_project"]
+            .as_str()
+            .filter(|project| !project.is_empty())
+            .map(str::to_owned)
+        else {
+            return unmapped_goal("the checkout has no registered Git Project");
+        };
+        if launch.args.get("parent").is_some() || launch.args.get("assignment").is_some() {
+            return unmapped_goal("the launch is bound to an Agent parent or assignment");
+        }
+        if !task_intake {
+            return unmapped_goal("the caller has not opted in to Task launch receipts");
+        }
+        launch.validate_no_agent_bindings("Task launch omits Agent, turn and request bindings")?;
+        let selection = LaunchCommandArgs::read(&launch.args)?;
         if [
             "profile",
             "role",
             "harness",
-            "model",
             "effort",
             "auth",
             "access",
             "cmd",
-            "base",
             "owner_override",
         ]
         .iter()
         .any(|key| launch.args.get(key).is_some())
-            || launch.args["worktree"]
-                .as_str()
+            || selection.selected_model().is_some()
+        {
+            return unmapped_goal("the Task cannot preserve the explicit native route");
+        }
+        if selection.base.is_some()
+            || selection
+                .worktree
+                .as_deref()
                 .is_some_and(|name| !name.is_empty())
         {
-            return unmapped_goal("the launch selects a native route or checkout");
+            return unmapped_goal("the Task cannot preserve the requested base or worktree name");
         }
         if let Some((field, _)) = [
+            ("max_rounds", goal.max_rounds),
             ("max_turns", goal.max_turns),
             ("max_without_progress", goal.max_without_progress),
         ]
@@ -348,7 +378,8 @@ impl Router {
                 (Some((name, check)), None)
                     if goal
                         .check_timeout_ms
-                        .is_none_or(|timeout| timeout == check.fixed_deadline_ms()) =>
+                        .unwrap_or(eliot_core::api::DEFAULT_GOAL_CHECK_TIMEOUT_MS)
+                        == check.fixed_deadline_ms() =>
                 {
                     name
                 }
@@ -359,6 +390,21 @@ impl Router {
             (policy, check)
         };
         let registration = self.verify_folder_task_project(&project).await?;
+        let workspace =
+            LaunchCommandArgs::required_text(selection.workspace.as_deref(), "workspace")?;
+        let requested_checkout = std::fs::canonicalize(workspace).map_err(|_| {
+            Error::new(
+                ErrorCode::WorkspaceUnavailable,
+                "launch checkout is unavailable",
+            )
+        })?;
+        if eliot_core::workspace_path_key(&requested_checkout.to_string_lossy())
+            != eliot_core::workspace_path_key(&registration.checkout)
+        {
+            return unmapped_goal(
+                "the requested checkout differs from the registered Task checkout",
+            );
+        }
         let definition = TaskDefinition {
             project_id: project.clone(),
             source_request: launch.args["text"]
@@ -370,7 +416,7 @@ impl Router {
             criteria: vec![format!("check: {check}")],
             scope: goal.scope,
             constraints: Vec::new(),
-            required_sources: eliot_core::api::LaunchCommandArgs::read(&launch.args)?.sources,
+            required_sources: selection.sources,
             checks: vec![check],
             kind: TaskKind::Change,
             mode: TaskMode::Direct,
@@ -609,40 +655,51 @@ impl Router {
                 Some(&error),
             );
         }
-        task_reply(self.read_task_turn_control(&change.value).await?)
+        task_reply(self.read_task_turn_control(&change.value, None).await?)
     }
 
     pub(super) async fn task_turn_control_get(
         &self,
         params: RpcParams<'_, TaskTurnControlGetRequest>,
+        principal: &Principal,
     ) -> Result<RpcReply<TaskTurnControlReceipt>> {
         let request = params.decode()?;
         request.validate()?;
-        let admission = self
-            .inner
-            .store
-            .lock()
-            .await
-            .task_turn_admission(&request.task_id, &request.op_id)?
-            .ok_or_else(|| {
-                Error::new(
-                    ErrorCode::NotFound,
-                    "Task turn control operation was not admitted",
-                )
-            })?;
-        task_reply(self.read_task_turn_control(&admission).await?)
+        let admission = {
+            let store = self.inner.store.lock().await;
+            self.reauthorize_remote_on(
+                &store,
+                principal,
+                "task.turn_control.get",
+                params.as_value(),
+            )?;
+            store
+                .task_turn_admission(&request.task_id, &request.op_id)?
+                .ok_or_else(|| {
+                    Error::new(
+                        ErrorCode::NotFound,
+                        "Task turn control operation was not admitted",
+                    )
+                })?
+        };
+        task_reply(
+            self.read_task_turn_control(&admission, Some((principal, params.as_value())))
+                .await?,
+        )
     }
 
     async fn read_task_turn_control(
         &self,
         admission: &TaskTurnAdmission,
+        read_caller: Option<(&Principal, &Value)>,
     ) -> Result<TaskTurnControlReceipt> {
-        let committed = self
-            .inner
-            .store
-            .lock()
-            .await
-            .task_turn_control_receipt(admission, None)?;
+        let read = |store: &Store, pending| {
+            if let Some((principal, params)) = read_caller {
+                self.reauthorize_remote_on(store, principal, "task.turn_control.get", params)?;
+            }
+            store.task_turn_control_receipt(admission, pending)
+        };
+        let committed = read(&*self.inner.store.lock().await, None)?;
         if committed.state != TaskTurnControlState::Unknown {
             return Ok(committed);
         }
@@ -652,11 +709,7 @@ impl Router {
             .read_task_turn_journal(admission)
             .await?;
         // Intake can move a journal receipt to the Store during the read.
-        self.inner
-            .store
-            .lock()
-            .await
-            .task_turn_control_receipt(admission, pending)
+        read(&*self.inner.store.lock().await, pending)
     }
 
     pub(super) async fn task_infra_fixed(
@@ -722,20 +775,11 @@ impl Router {
         principal: &Principal,
     ) -> Result<RpcReply<TaskListResponse>> {
         let request = params.decode()?;
-        if let Principal::RemoteAccess(grant, _) = principal
-            && request
-                .project_id
-                .as_deref()
-                .is_some_and(|project| !grant.allows_project(project))
-        {
-            return Err(Error::new(
-                ErrorCode::NotAllowed,
-                "project is outside the remote Grant",
-            ));
-        }
         let policy = self.secret_policy_snapshot();
         let store = self.inner.store.lock().await;
-        let page = if let Principal::RemoteAccess(grant, _) = principal {
+        let page = if let Some(grant) =
+            self.reauthorize_remote_on(&store, principal, "task.list", params.as_value())?
+        {
             store.list_tasks_scoped(&request, &policy, Some(&grant.projects))?
         } else {
             store.list_tasks(&request, &policy)?
@@ -773,8 +817,17 @@ impl Router {
             ));
         }
         let is_detail = request.section == "detail";
+        let remote = matches!(principal, Principal::RemoteAccess(..)).then(|| {
+            (
+                self.clone(),
+                principal.clone(),
+                json!({"task_id": request.task_id}),
+            )
+        });
         let project = move |store: &Store| {
-            // A remote manager's Task scope was checked before dispatch.
+            if let Some((router, principal, scope)) = &remote {
+                router.reauthorize_remote_on(store, principal, "task.get", scope)?;
+            }
             let (task, definition) = store.task_definition(&request.task_id)?;
             let (attempt, claim_blocker) = store.task_execution_projection(&request.task_id)?;
             let section_value = if let Some(section) = task_plan_section(&request.section) {
@@ -1285,7 +1338,7 @@ impl Router {
     ) -> Result<Option<TaskSecretScan>> {
         // Serialize receipt lookup and scanner execution in the repository's
         // existing check lane so simultaneous Tasks can reuse the receipt.
-        let scan_lock = self.workspace_check_lock(&input.repo_common_dir);
+        let scan_lock = self.inner.workspaces.check_lock(&input.repo_common_dir);
         let _scan = scan_lock.lock().await;
         let prepared = match crate::git_integration::prepare_secret_scan(
             &input.worktree_path,

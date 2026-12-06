@@ -1,5 +1,5 @@
 use super::*;
-use eliot_core::api::ArtifactKind;
+use eliot_core::api::{ArtifactKind, CLEANUP_DISCOVERY_PENDING};
 
 impl DesktopApp {
     /// The cleanup review under its row: the plan by kind (a checkbox per
@@ -80,6 +80,16 @@ impl DesktopApp {
             ));
         }
         if let Some(plan) = &state.cleanup_plan {
+            if let Some(issue) = plan
+                .inventory_issues
+                .iter()
+                .find(|issue| issue.reason == CLEANUP_DISCOVERY_PENDING)
+            {
+                parts.push(KeyedView::new(
+                    "discovery-pending",
+                    controls::secondary(issue.detail.clone()).text_wrapping(TextWrapping::Wrap),
+                ));
+            }
             let groups = crate::worktrees::cleanup_groups(plan);
             if groups.is_empty() {
                 parts.push(KeyedView::new(

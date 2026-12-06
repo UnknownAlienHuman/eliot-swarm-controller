@@ -11,7 +11,7 @@
 use super::{
     Principal, Router, RpcParams, RpcReply, contains_known_secret_including_keys, principal_name,
 };
-use crate::common::now_ms;
+use crate::{common::now_ms, rpc_latency::variable_writes::PendingVarWrite};
 use eliot_core::ErrorCode;
 use eliot_core::{
     AgentState, Error, Event, Result,
@@ -22,10 +22,10 @@ use eliot_core::{
     },
 };
 use eliot_plugin::sync::LockExt;
-use eliot_store::{MailSendOutcome, MailSendResult, OwnerProcess};
+use eliot_store::{GroupedVarSet, MailSendOutcome, MailSendResult, OwnerProcess};
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
-use std::time::Instant;
+use std::{sync::Arc, time::Instant};
 use tokio::{
     sync::{oneshot, watch},
     time::{Duration, MissedTickBehavior, interval},
@@ -36,27 +36,6 @@ pub(super) fn changed_var(event: &Event) -> Option<VarSetResponse> {
         return None;
     }
     VarSetResponse::deserialize(&event.data).ok()
-}
-
-pub(super) struct PendingVarWrite {
-    principal: String,
-    request: VarSetRequest,
-    audit: Option<eliot_store::VarSetAudit>,
-    queued_at: Option<Instant>,
-    reply: oneshot::Sender<Result<VarWriteReceipt>>,
-}
-
-struct VarWriteReceipt {
-    value: VarSetResponse,
-    commit: Option<(Instant, Duration)>,
-    writer_wait: Duration,
-}
-
-#[derive(Default)]
-pub(super) struct VarWriteQueue {
-    pending: std::collections::VecDeque<PendingVarWrite>,
-    active: bool,
-    closed: bool,
 }
 
 struct VarWorkerGuard {
@@ -367,9 +346,11 @@ impl Router {
                 ))
             } else {
                 pending.pending.push_back(PendingVarWrite {
-                    principal: name,
-                    request: request.clone(),
-                    audit,
+                    write: GroupedVarSet {
+                        principal: name,
+                        request: request.clone(),
+                        audit,
+                    },
                     queued_at: crate::rpc_latency::observes_admission().then(Instant::now),
                     reply,
                 });
@@ -456,56 +437,18 @@ impl Router {
             armed: true,
         };
         loop {
-            let mut store = self.inner.store.lock().await;
-            let acquired_at = Instant::now();
-            let pending: Vec<_> = {
-                let mut queue = self.inner.var_writes.lock_recover();
-                if queue.pending.is_empty() {
-                    queue.active = false;
-                    failure.armed = false;
-                    return;
-                }
-                let count = queue.pending.len().min(eliot_store::MAX_VAR_WRITE_GROUP);
-                queue.pending.drain(..count).collect()
+            let Some(deliveries) = self
+                .inner
+                .store
+                .commit_var_write_batch(Arc::clone(&self.inner.var_writes), self.inner.bus.clone())
+                .await
+            else {
+                failure.armed = false;
+                return;
             };
-            let writes: Vec<_> = pending
-                .iter()
-                .map(|write| eliot_store::GroupedVarSet {
-                    principal: write.principal.clone(),
-                    request: write.request.clone(),
-                    audit: write.audit.clone(),
-                })
-                .collect();
-            let (results, commit) = if pending.iter().any(|write| write.queued_at.is_some()) {
-                eliot_store::observe_commit(|| store.var_set_group(&writes, now_ms()))
-            } else {
-                (store.var_set_group(&writes, now_ms()), None)
-            };
-            // Publish all committed rows in Store order before another writer can
-            // publish a later sequence, then deliver each caller's own outcome.
-            // Each audit precedes its own write, matching the commit order.
-            for outcome in results.iter() {
-                if let Some(event) = &outcome.audit {
-                    self.publish_locked(std::slice::from_ref(event));
-                }
-                if let Ok(change) = &outcome.result {
-                    self.publish_locked(&change.events);
-                }
-            }
-            drop(store);
             self.signal_progress();
-            for (write, outcome) in pending.into_iter().zip(results) {
-                let _ = write.reply.send(outcome.result.map(|change| {
-                    let commit =
-                        commit.filter(|_| write.queued_at.is_some() && !change.events.is_empty());
-                    VarWriteReceipt {
-                        value: change.value,
-                        commit,
-                        writer_wait: write.queued_at.map_or(Duration::ZERO, |queued| {
-                            acquired_at.saturating_duration_since(queued)
-                        }),
-                    }
-                }));
+            for delivery in deliveries {
+                let _ = delivery.reply.send(delivery.outcome);
             }
         }
     }

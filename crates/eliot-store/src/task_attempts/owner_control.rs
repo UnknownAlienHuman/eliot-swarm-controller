@@ -499,6 +499,8 @@ fn current_pause_admission_on(
     // Resolve missing stamps for the whole Task in one event scan. Resumes
     // do not carry a receipt stamp, so a correlated lookup rescans retained
     // events for each earlier resume while holding the writer.
+    // Lead the event join with a zero-or-one-row guard so stamped-only Tasks
+    // never enter the events scan.
     type Order = (Option<i64>, Option<i64>, i64);
     let mut statement = db!(conn.prepare(
         "WITH controls AS MATERIALIZED (
@@ -512,7 +514,8 @@ fn current_pause_admission_on(
               AND (principal='owner' OR principal GLOB 'remote_access:*')
          ), event_order AS (
             SELECT json_extract(data,'$.id') AS id, MIN(seq) AS seq
-            FROM events
+            FROM (SELECT 1 WHERE EXISTS (SELECT 1 FROM controls WHERE admission_seq IS NULL))
+            CROSS JOIN events
             WHERE kind IN ('task.paused','task.owner_resumed','task.pause_withdrawn','task.resume_unchanged')
               AND json_extract(data,'$.id') IN (SELECT id FROM controls WHERE admission_seq IS NULL)
             GROUP BY json_extract(data,'$.id')

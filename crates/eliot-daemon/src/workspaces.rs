@@ -28,7 +28,7 @@ use std::{
     path::{Component, Path, PathBuf},
     process::Stdio,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, Weak,
         atomic::{AtomicBool, Ordering},
     },
     time::Duration,
@@ -45,6 +45,7 @@ use tokio::{
 };
 use ulid::Ulid;
 
+mod legacy_reset_settlement;
 mod task;
 
 const OUTPUT_BYTES: usize = 128 * 1024;
@@ -173,6 +174,7 @@ struct State {
     progress: watch::Sender<u64>,
     monitoring: Monitoring,
     slots: Mutex<HashMap<Key, Arc<Slot>>>,
+    check_locks: Mutex<HashMap<PathBuf, Weak<AsyncMutex<()>>>>,
     startup_gate: AsyncMutex<()>,
     startup_closed: AtomicBool,
 }
@@ -218,10 +220,29 @@ impl WorkspaceManager {
                 progress,
                 monitoring,
                 slots: Mutex::new(HashMap::new()),
+                check_locks: Mutex::default(),
                 startup_gate: AsyncMutex::new(()),
                 startup_closed: AtomicBool::new(false),
             }),
         }
+    }
+
+    pub(crate) fn check_lock(&self, workspace: &str) -> Arc<AsyncMutex<()>> {
+        let path = eliot_core::display_path(workspace);
+        let key = if cfg!(windows) {
+            path.replace('/', "\\").to_ascii_lowercase()
+        } else {
+            path.to_string()
+        };
+        let key = eliot_client::normalize_identity_data_dir(Path::new(&key));
+        let mut locks = self.inner.check_locks.lock_recover();
+        if let Some(lock) = locks.get(&key).and_then(Weak::upgrade) {
+            return lock;
+        }
+        locks.retain(|_, lock| lock.strong_count() > 0);
+        let lock = Arc::new(AsyncMutex::new(()));
+        locks.insert(key, Arc::downgrade(&lock));
+        lock
     }
 
     /// Freeze a standard managed worktree. The Store finalizes the directory
@@ -2663,9 +2684,13 @@ impl WorkspaceManager {
 
     fn publish(&self, events: &[eliot_core::Event]) {
         self.inner.bus.publish(events);
-        self.inner.progress.send_modify(|value| {
-            *value = value.wrapping_add(1);
-        });
+        self.signal_progress();
+    }
+
+    fn signal_progress(&self) {
+        self.inner
+            .progress
+            .send_modify(|value| *value = value.wrapping_add(1));
     }
 
     fn redact_removal(&self, mut outcome: WorkspaceRemovalOutcome) -> WorkspaceRemovalOutcome {

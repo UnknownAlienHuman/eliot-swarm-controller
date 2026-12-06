@@ -1,11 +1,24 @@
 //! Freezes detector evidence with the native completion and owns its outbox.
 
 use super::{runtime::require_native_key, *};
+use crate::tasks::{PENDING_TASK_DONE, TASK_DONE_DISPATCHABLE};
 use eliot_core::{TaskDetectorAction, TaskDetectorCounters, TaskTurnSnapshot};
 use std::path::PathBuf;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 pub(super) const MISSING_SUBMISSION_STOP: &str = "missing-submission-stop-";
+
+pub(super) fn task_detector_steer_dispatch_sql() -> String {
+    format!(
+        "SELECT s.*, CASE WHEN s.state='planned' AND NOT EXISTS (
+           SELECT 1 FROM messages m WHERE m.recipient=0 AND m.thread='task-steer:' || s.op_id
+             AND m.owner_wait_closed_at IS NULL
+         ) THEN s.updated_at ELSE s.updated_at+30000 END AS deadline
+         FROM task_detector_steers s WHERE s.state IN ('planned','sending','unknown')
+           AND NOT EXISTS(SELECT 1 {PENDING_TASK_DONE} {TASK_DONE_DISPATCHABLE}
+                          AND t.id=s.task_id AND a.attempt_id=s.attempt_id)"
+    )
+}
 
 /// F is supplied by the daemon's Git port for an exact admitted turn.
 pub struct TaskTurnCapture {
@@ -266,28 +279,48 @@ impl Store {
         now: i64,
     ) -> Result<Option<TaskDetectorSteer>> {
         self.ensure_committed_reads()?;
-        self.connection.query_row(
+        let sql = format!(
             "SELECT s.scope,s.op_id,o.native_turn_id,s.state,i.scope_json
-             FROM task_detector_steers s JOIN task_counter_observations o ON o.source_seq=s.source_seq
+             FROM ({}) s JOIN task_counter_observations o ON o.source_seq=s.source_seq
              LEFT JOIN task_runtime_intents i ON i.op_id=o.runtime_id AND i.kind='start'
                AND i.attempt_id=s.attempt_id
-             WHERE s.task_id=?1 AND (s.state='planned' OR
-               (s.state IN ('sending','unknown') AND s.updated_at+30000<=?2))
+             WHERE s.task_id=?1 AND s.deadline<=?2
              ORDER BY s.source_seq LIMIT 1",
-            params![task,now],
-            |row| Ok((row.get::<_, String>(0)?,row.get(1)?,row.get(2)?,read_task_enum(row,3)?,row.get::<_,Option<String>>(4)?)),
-        ).optional().map_err(sql_error!())?.map(|(raw,op_id,previous_turn_id,state,runtime)| {
-            let scope = serde_json::from_str(&raw)
-                .map_err(|_| Error::new(ErrorCode::SourceIntegrity, "Stored steer scope is invalid"))?;
-            let runtime = runtime.as_deref().map(super::runtime::decode_runtime_json).transpose()?;
-            Ok(TaskDetectorSteer {scope,op_id,previous_turn_id,state,runtime})
-        }).transpose()
+            task_detector_steer_dispatch_sql()
+        );
+        let mut query = db!(self.connection.prepare_cached(&sql));
+        let steer = db!(query
+            .query_row(params![task, now], |row| Ok((
+                row.get::<_, String>(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                read_task_enum(row, 3)?,
+                row.get::<_, Option<String>>(4)?,
+            )))
+            .optional());
+        let Some((raw, op_id, previous_turn_id, state, runtime)) = steer else {
+            return Ok(None);
+        };
+        let scope = serde_json::from_str(&raw)
+            .map_err(|_| Error::new(ErrorCode::SourceIntegrity, "Stored steer scope is invalid"))?;
+        let runtime = runtime
+            .as_deref()
+            .map(super::runtime::decode_runtime_json)
+            .transpose()?;
+        Ok(Some(TaskDetectorSteer {
+            scope,
+            op_id,
+            previous_turn_id,
+            state,
+            runtime,
+        }))
     }
 
     pub fn begin_task_detector_steer(
         &mut self,
         steer: &TaskDetectorSteer,
         text: Result<String>,
+        disk_blocker: Option<String>,
         now: i64,
     ) -> Result<Change<Option<core::TaskAttemptInitialSendParams>>> {
         self.ensure_task_control_durable()?;
@@ -326,6 +359,26 @@ impl Store {
                     )?,
                 });
             }
+            let pending_done = format!("SELECT EXISTS(SELECT 1 {PENDING_TASK_DONE} AND t.id=?1)");
+            if db!(tx.query_row(&pending_done, [&steer.scope.task], |row| row.get::<_, bool>(0))) {
+                return Ok(Change { value: None, events: Vec::new() });
+            }
+            let wait_thread = format!("task-steer:{}", steer.op_id);
+            if let Some(detail) = disk_blocker {
+                let changed = db!(tx.execute(
+                    "UPDATE task_detector_steers SET updated_at=?2 WHERE op_id=?1 AND scope=?3 AND state='planned'",
+                    params![steer.op_id, now, scope_json],
+                ));
+                if changed == 1 {
+                    super::super::coordination::sync_owner_wait_tx(tx, &wait_thread, Some(&core::api::OwnerWait {
+                        reason: "detector_steer_disk_reserve".into(),
+                        next_step: "Swarm will recheck disk space before retrying this steer.".into(),
+                        next_at_ms: None,
+                        owner_action: Some(format!("{detail} Free space or revise the accepted workflow disk reserve.")),
+                    }), now)?;
+                }
+                return Ok(Change { value: None, events: Vec::new() });
+            }
             let config = super::super::config_overlay::task_send_config(tx, &steer.scope)?;
             let changed = db!(tx.execute(
                 "UPDATE task_detector_steers SET state='sending',updated_at=?2,config_revision=?4
@@ -338,6 +391,7 @@ impl Store {
                     events: Vec::new(),
                 });
             }
+            super::super::coordination::sync_owner_wait_tx(tx, &wait_thread, None, now)?;
             let input = corrections::freeze_task_corrections_tx(
                 tx,
                 &steer.scope,
@@ -913,10 +967,7 @@ pub(super) fn settle_missing_submission_tx(
         params![scope.attempt_id, turn_id],
         |row| row.get(0),
     ));
-    let pending_done_sql = format!(
-        "SELECT EXISTS(SELECT 1 {} AND t.id=?1)",
-        super::super::tasks::PENDING_TASK_DONE
-    );
+    let pending_done_sql = format!("SELECT EXISTS(SELECT 1 {PENDING_TASK_DONE} AND t.id=?1)");
     if !exact_boundary || db!(tx.query_row(&pending_done_sql, [&scope.task], |row| row.get(0))) {
         return Ok(Vec::new());
     }

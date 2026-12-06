@@ -328,11 +328,12 @@ impl Router {
             )?;
             return Ok(());
         }
-        match self.inner.store.lock().await.agent_wake_turn_readiness(
+        let readiness = self.inner.store.lock().await.agent_wake_turn_readiness(
             &wake.agent,
             wake.generation,
             &wake.turn_id,
-        )? {
+        )?;
+        match readiness {
             AgentWakeTurnReadiness::Waiting => {
                 if now >= wake.expires_at {
                     let _ = self.inner.store.lock().await.agent_wake_expire(

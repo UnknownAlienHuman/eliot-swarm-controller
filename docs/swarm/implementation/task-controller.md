@@ -19,7 +19,7 @@
 - Расход хранится под исходным Attempt. Без подтверждённой стоимости сохраняется unknown.
 - Задачи с пересекающимися областями записи не идут одновременно.
 - Исполнитель паркуется, пока Task в review, queued или integrating: процессы остановлены, сессия и worktree сохранены (automata.md, Attempt).
-- Остановка не бывает молчаливой. Вход в held той же транзакцией создаёт Envelope владельцу: причина, что система сделает сама и когда, что нужно от владельца. Пока причина действует, Task видна в списке ожидающих (`swarm inbox`); повторного напоминания нет. Ожидание человека — только там, где действие может сделать лишь он: новый вход, деньги сверх автопродлений, его собственный stop или вопрос к нему.
+- Ожидание показывает причину и следующий автоматический шаг. При отказе провайдера контроллер сначала ищет разрешённый квалифицированный маршрут. Если маршруты исчерпаны, `swarm inbox` показывает один Owner Envelope с причиной, следующим шагом и действием владельца.
 
 **Зависит от.** [automata.md](automata.md) (полная таблица переходов — обязательна), [store.md](store.md), [daemon.md](daemon.md) (захват, поколения, сверка), [integrator.md](integrator.md) (очередь), [config.md](config.md) (workflow.toml: gate, сроки).
 
@@ -64,15 +64,27 @@ evidence comes from publication readback. Workspace retirement uses verified
 Attempt exit. Finish legacy Agent work with its existing completion and custody
 path before cutover. The durable folder fence preserves prior admissions.
 
-An Owner's direct or queued CLI or Fluent launch with a managed Git Goal can
-admit a Task in its registered Project when the workflow preserves the Goal's
-constraints. The required workflow check must match the Goal check. A queued
-Goal waits in the Task scheduler, and the original launch intent reads back the
-admitted Task id. Previously queued Agent launches keep their original receipts.
-A launch that inherits its Goal from Project policy uses the Agent path with
-that check when Task admission cannot preserve the requested route, named
-worktree, or check. An explicit launch Goal requires a compatible Task mapping
-in a registered Git Project.
+A new direct or queued managed Goal, including one inherited from Project
+policy, admits a Task or returns an explicit refusal. The launch bridge
+requires an Owner request that accepts Task receipts. Task admission binds the
+registered checkout, uses the Project's Task route and owned worktree, and
+requires an exact approved workflow check. An Owner workspace launch resolves
+and registers the Project from settings before reading inherited policy. A
+workspace launch without a verified Project returns a refusal. Private chat
+does not require Project resolution. Explicit native route, different
+checkout, named worktree, base and Goal policy overrides require an exact
+Task mapping before admission. A queued Goal waits in the Task scheduler, and
+the original intent reads back the Task ID. Plain launches keep Agent
+admission. A queued plain launch stays plain if Project policy changes while
+it waits. Previously accepted launches and rounds keep their existing IDs,
+execution path and receipts.
+
+`goal.set` reads back accepted Agent Goal writes by their original ID and
+definition. New managed work uses Task admission. Existing Agent Goals can
+finish their retained rounds while the legacy driver drains.
+Provider quota governs admission. Goal usage is accounting only. Legacy cost
+caps and missing cost evidence do not gate rounds. The Owner can resume a Goal
+blocked by old cost accounting while retaining its definition and usage history.
 
 ### Запуск Task
 
