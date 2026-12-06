@@ -3358,7 +3358,9 @@ fn project_task_owner_wait(
             row.cloud_orphan_admitted_at_ms.unwrap_or(row.changed_at_ms),
         )
     } else if let Some(ref current) = row.state_wait {
-        let mut wait = if row.status == TaskStatus::Held || current.hold_probe_active {
+        let mut wait = if (row.status == TaskStatus::Held && current.reason != "gate:claim")
+            || current.hold_probe_active
+        {
             let mut wait = super::tasks::task_owner_wait_on(db, &row.task_id, &current.reason)?;
             wait.next_at_ms = current.hold_due_ms.or(wait.next_at_ms);
             wait

@@ -8187,6 +8187,7 @@ impl Store {
                     &value,
                     std::slice::from_ref(&event),
                     now,
+                    None,
                 )?;
                 let events = std::iter::once(event)
                     .chain(audit(&value, true)?)
@@ -8244,6 +8245,7 @@ impl Store {
                 &value,
                 &events,
                 now,
+                None,
             )?;
             events.extend(audit(&value, false)?);
             Ok(Change { value, events })
@@ -8540,7 +8542,7 @@ impl Store {
             scope_admission,
             secrets,
             now,
-            false,
+            None,
         )
     }
 
@@ -8557,7 +8559,7 @@ impl Store {
         scope_admission: Result<()>,
         secrets: &core::SecretPolicy,
         now: i64,
-        restoring: bool,
+        replay_adopt_outcome: Option<&str>,
     ) -> Result<Change<TaskAdoptResponse>> {
         if principal != "owner" {
             return Err(Error::new(
@@ -8585,6 +8587,10 @@ impl Store {
         self.ensure_committed_reads()?;
         let admission =
             TaskAdmission::prepare(principal, &request.id, "task.adopt", request, secrets, now)?;
+        let admission = match replay_adopt_outcome {
+            Some(outcome) => admission.with_replay_adopt_outcome(outcome),
+            None => admission,
+        };
         let request_digest = canonical::digest_serializable(request)?;
         let claim_digest = canonical::digest_serializable(claim)?;
         self.task_write(|tx| {
@@ -8749,7 +8755,7 @@ impl Store {
                 })
                 })?
             };
-            if restoring && change.value.state != TaskAdoptionState::Pending {
+            if replay_adopt_outcome.is_some() && change.value.state != TaskAdoptionState::Pending {
                 let (Some(start_id), Some(attempt_id)) =
                     (change.value.start_id.as_deref(), change.value.attempt_id.as_deref())
                 else {
@@ -8786,6 +8792,7 @@ impl Store {
         claim: &TaskClaimInput,
         secrets: &core::SecretPolicy,
         now: i64,
+        replay_adopt_outcome: &str,
     ) -> Result<()> {
         request.validate()?;
         self.ensure_committed_reads()?;
@@ -8802,7 +8809,7 @@ impl Store {
             Ok(()),
             secrets,
             now,
-            true,
+            Some(replay_adopt_outcome),
         )?;
         Ok(())
     }
@@ -9020,7 +9027,24 @@ impl Store {
                 "stored Task definition is invalid",
             )
         })?;
-        let mut blockers = input.external_blockers.clone();
+        let mismatched_adoption_route = if let Some(binding) = input.route_binding.as_ref() {
+            Self::pending_adoption_claim_on(tx, &input.task_id)?
+                .filter(|retained| Self::adoption_route_mismatch(retained, binding))
+                .map(|_| &binding.route_id)
+        } else {
+            None
+        };
+        let mut blockers = Vec::new();
+        if let Some(route) = mismatched_adoption_route {
+            push_blocker(
+                &mut blockers,
+                ClaimBlockerReason::RouteQualification,
+                vec![route.clone()],
+                "The adopted session belongs to a different harness or account than the selected route.",
+                None,
+            );
+        }
+        blockers.extend_from_slice(&input.external_blockers);
         let adoption_not_owned: bool = tx
             .query_row(
                 "SELECT EXISTS(
@@ -9326,7 +9350,7 @@ impl Store {
             TaskExecutionFact::ClaimRefused { blockers } => blockers.first().cloned(),
             _ => None,
         });
-        let prior = latest_claim_blocker(tx, &input.task_id)?;
+        let prior = latest_claim_blocker(tx, &transition.state)?;
         let changed_blocker = primary
             .as_ref()
             .is_some_and(|blocker| !same_blocker(prior.as_ref(), blocker));
@@ -9351,8 +9375,17 @@ impl Store {
                 } else {
                     prior.as_ref().map(|v| v.changed_at_ms).unwrap_or(now)
                 },
-                next_step: blocker_next_step(blocker),
-                owner_action: blocker_owner_action(blocker.reason),
+                next_step: if mismatched_adoption_route.is_some() {
+                    "Swarm needs a route that can resume the adopted session before claiming."
+                        .into()
+                } else {
+                    blocker_next_step(blocker)
+                },
+                owner_action: if mismatched_adoption_route.is_some() {
+                    Some("Restore a route for the original harness and account, or cancel the Task and adopt again.".into())
+                } else {
+                    blocker_owner_action(blocker.reason)
+                },
             })
         } else {
             None
@@ -9419,7 +9452,15 @@ impl Store {
         )?;
         if let Some(blocker) = value.claim_blocker.as_ref() {
             events.clear();
-            let key = format!("task-claim:{}", input.task_id);
+            // The refusal replaces the automatic-claim wait after Gate approval.
+            let key = if gate
+                .as_ref()
+                .is_some_and(|gate| gate.view.state == core::api::TaskGateState::Approved)
+            {
+                format!("task:{}", input.task_id)
+            } else {
+                format!("task-claim:{}", input.task_id)
+            };
             if changed_blocker {
                 events.push(insert_daemon_event(
                     tx,
@@ -9450,9 +9491,49 @@ impl Store {
         Ok(Change { value, events })
     }
 
+    /// Retained adoption claim for a gate-waiting Task, if any.
+    fn pending_adoption_claim_on(
+        tx: &Transaction<'_>,
+        task: &str,
+    ) -> Result<Option<TaskClaimInput>> {
+        let raw: Option<String> = tx
+            .query_row(
+                "SELECT claim_input_json FROM task_adoption_pending WHERE task_id=?1",
+                [task],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(sql_error!())?;
+        raw.map(|raw| {
+            serde_json::from_str(&raw).map_err(|_| {
+                Error::new(
+                    ErrorCode::SourceIntegrity,
+                    "Stored Task adoption claim input is invalid",
+                )
+            })
+        })
+        .transpose()
+    }
+
+    /// True when a retained adoption claim names a session owned by a
+    /// different harness or account than the given binding. Routine route
+    /// drift (model, verified version, profile revision, route id) keeps the
+    /// same session owner and still binds. Missing bindings never match:
+    /// binding a session adopted for one harness to another is refused, and
+    /// cancel plus re-adopt is the only way out of a true cross-harness
+    /// mismatch. No re-bind exists because the session itself cannot move.
+    fn adoption_route_mismatch(claim: &TaskClaimInput, binding: &AcceptedRouteBinding) -> bool {
+        let Some(retained) = claim.route_binding.as_ref() else {
+            return true;
+        };
+        !retained.same_session_owner(binding)
+    }
+
     /// Bind a gate-waiting adoption when its approval-time claim admits an
     /// Attempt: move the pending row into the admitted receipts with the
     /// real Attempt and start ids. No pending row means no adoption waits.
+    /// Claim admission has already checked the retained session owner in
+    /// this transaction.
     fn admit_pending_task_adoption_tx(
         tx: &Transaction<'_>,
         input: &TaskClaimInput,
@@ -10349,13 +10430,13 @@ fn push_blocker(
 
 fn latest_claim_blocker(
     conn: &Connection,
-    task_id: &str,
+    state: &TaskExecutionState,
 ) -> Result<Option<TaskClaimBlockerTransition>> {
     let receipt: Option<String> = conn
         .query_row(
             "SELECT receipt FROM task_admissions WHERE task_id=?1 AND method='task.claim'
          ORDER BY created_at DESC,id DESC LIMIT 1",
-            [task_id],
+            [&state.task_id],
             |row| row.get(0),
         )
         .optional()
@@ -10369,17 +10450,10 @@ fn latest_claim_blocker(
             "stored Task claim receipt is invalid",
         )
     })?;
-    let current: Option<(i64, String)> = conn
-        .query_row(
-            "SELECT rev,status FROM tasks WHERE id=?1",
-            [task_id],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .optional()
-        .map_err(sql_error!())?;
-    if current.as_ref().is_none_or(|(rev, status)| {
-        *rev != outcome.task.rev || *status != "ready" || outcome.task.status != TaskStatus::Ready
-    }) {
+    if state.rev != outcome.task.rev
+        || state.status != outcome.task.status
+        || state.held_reason != outcome.task.held_reason
+    {
         return Ok(None);
     }
     Ok(outcome.blocker_transition)

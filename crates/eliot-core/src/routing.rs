@@ -45,6 +45,14 @@ impl AcceptedRouteBinding {
     pub fn account_scope(account: &str) -> String {
         format!("account-id:{account}")
     }
+
+    /// True when both bindings name sessions owned by the same harness and
+    /// account. Model, verified version, profile revision and route identity
+    /// drift under routine requalification; none of it changes which
+    /// harness and account own an adopted native session.
+    pub fn same_session_owner(&self, other: &Self) -> bool {
+        self.harness == other.harness && self.account_id == other.account_id
+    }
 }
 
 /// The routing choice frozen at launch admission. `profile` is absent when
