@@ -4658,7 +4658,7 @@ target = "store.md"
 why = "Retire superseded Task projections after admitted source and command outcomes drain. Keep upgrade DDL and retained evidence."
 src = "checked"
 edits = [
-  { stage = 3, what = "Migrate the wall balance to milliseconds and bind reservations and settlement to runtime intents.", symbols = ["TASK_BUDGET_VERSION"] },
+  { stage = 3, what = "Retire legacy Task budget waits and extension Gates. Preserve Attempt usage and admitted receipts.", symbols = ["TASK_COUNTER_BUDGET_REMOVAL_VERSION"] },
   { stage = 1, what = "снять только имена live tables из final schema в store-owners.toml; historical migration DDL/data movement и tests не становятся production writers, и на этапе 1 нет schema rewrite", refs = ["crates/eliot-store/src/schema.rs:445-557", "crates/eliot-store/src/schema.rs:1923-1932"] },
   { stage = 2, what = "Append the route qualification migration after accepted definitions, independently of Task admission.", symbols = ["ROUTE_QUALIFICATION_VERSION"] },
   { stage = 2, what = "Stage 2 migrations add committed Task definitions, admissions, export intents, Attempt execution and runtime intents alongside accepted Account/Hold identities.", refs = ["crates/eliot-store/src/schema.rs:4", "crates/eliot-store/src/schema.rs:2949-3013", "crates/eliot-store/src/schema.rs:3030-3129"] },
