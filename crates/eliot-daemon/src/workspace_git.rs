@@ -1543,20 +1543,27 @@ impl WorkspaceGit {
         self.require_tracked_clean(&subject, deadline).await?;
         let mut untracked_args = UNTRACKED_ARGS.to_vec();
         untracked_args.extend(["--directory", "--no-empty-directory"]);
-        let untracked = self
+        let untracked = !self
             .read(&subject.target.root, &untracked_args, deadline)
-            .await?;
+            .await?
+            .is_empty();
+        let mut ignored_args = IGNORED_ARGS.to_vec();
+        ignored_args.extend(["--directory", "--no-empty-directory"]);
+        let ignored = !self
+            .read(&subject.target.root, &ignored_args, deadline)
+            .await?
+            .is_empty();
         #[cfg(windows)]
-        let caches = if untracked.is_empty() {
-            None
-        } else {
+        let caches = if untracked || ignored {
             Some(
                 self.terminal_cleanup_caches(&subject, &untracked_args, deadline)
                     .await?,
             )
+        } else {
+            None
         };
         #[cfg(not(windows))]
-        if !untracked.is_empty() {
+        if untracked || ignored {
             return Err(terminal_untracked());
         }
         let launch_tip = self
@@ -1628,9 +1635,17 @@ impl WorkspaceGit {
             CACHE_TAG_NAME, protected_cleanup_name, valid_cache_tag,
         };
         let root = &subject.target.root;
-        let tags = self
+        let mut tags = self
             .scratch_listing(root, crate::git_monitor::WORKTREE_CACHE_TAG_ARGS, deadline)
             .await?;
+        tags.extend(
+            self.scratch_listing(
+                root,
+                crate::git_monitor::WORKTREE_IGNORED_CACHE_TAG_ARGS,
+                deadline,
+            )
+            .await?,
+        );
         let mut directories = BTreeSet::new();
         let mut identities = std::collections::BTreeMap::new();
         for tag in tags {
@@ -1690,6 +1705,17 @@ impl WorkspaceGit {
             .collect();
         if !self.read(root, &args, deadline).await?.is_empty() {
             return Err(terminal_untracked());
+        }
+        // Adding an exclude pattern would classify more paths as ignored.
+        // Check the actual ignored files against the verified directories.
+        for path in self.scratch_listing(root, IGNORED_ARGS, deadline).await? {
+            let path = root.join(path);
+            if !directories
+                .iter()
+                .any(|directory| path.starts_with(directory))
+            {
+                return Err(terminal_untracked());
+            }
         }
         let directories = identities
             .into_iter()
@@ -2111,6 +2137,34 @@ impl WorkspaceGit {
             #[cfg(windows)]
             caches: cleanup.caches,
         })
+    }
+
+    /// The caller owns the repository write reservation and has cleared any
+    /// verified caches. Recheck before either the archive or removal can run.
+    pub(crate) async fn confirm_reserved_terminal_cleanup(
+        &self,
+        preparation: &WorkspacePreparation,
+        expected_tip: &str,
+        launch_tip: &str,
+        deadline: Instant,
+    ) -> Result<()> {
+        let cleanup = self
+            .terminal_cleanup_subject(preparation, Some(expected_tip), deadline)
+            .await?;
+        if cleanup.launch_tip != launch_tip {
+            return Err(problem(
+                ErrorCode::IdentityChanged,
+                "launch branch moved before the removal reservation",
+            ));
+        }
+        #[cfg(windows)]
+        if cleanup.caches.is_some() {
+            return Err(problem(
+                ErrorCode::Dirty,
+                "tagged cache contents changed before removal",
+            ));
+        }
+        Ok(())
     }
 
     #[expect(
@@ -3547,6 +3601,6 @@ fn problem(code: ErrorCode, message: &str) -> Error {
 fn terminal_untracked() -> Error {
     problem(
         ErrorCode::Dirty,
-        "worktree contains untracked files outside verified tagged caches",
+        "worktree contains untracked or ignored files outside verified tagged caches",
     )
 }

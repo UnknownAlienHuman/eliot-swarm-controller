@@ -55,6 +55,15 @@ pub(crate) const WORKTREE_CACHE_TAG_ARGS: &[&str] = &[
     "--",
     ":(glob)**/CACHEDIR.TAG",
 ];
+pub(crate) const WORKTREE_IGNORED_CACHE_TAG_ARGS: &[&str] = &[
+    "ls-files",
+    "--others",
+    "--ignored",
+    "--exclude-standard",
+    "-z",
+    "--",
+    ":(glob)**/CACHEDIR.TAG",
+];
 
 /// These exact built-ins inspect refs or repository metadata. They cannot use
 /// worktree filters, executable aliases or merge drivers.
@@ -1984,7 +1993,10 @@ impl GitProbe {
         // pathspec magic. env_clear above also removes inherited pathspec flags.
         // The cache probe uses a fixed built-in glob. All caller-supplied
         // paths still use literal pathspecs.
-        if args.first() != Some(&"check-ignore") && args != WORKTREE_CACHE_TAG_ARGS {
+        if args.first() != Some(&"check-ignore")
+            && args != WORKTREE_CACHE_TAG_ARGS
+            && args != WORKTREE_IGNORED_CACHE_TAG_ARGS
+        {
             command
                 .arg("--literal-pathspecs")
                 .env("GIT_LITERAL_PATHSPECS", "1");

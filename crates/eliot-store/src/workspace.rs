@@ -1462,6 +1462,29 @@ pub(super) fn preserve_native_git_write_marker(previous: Option<&Value>, outcome
     }
 }
 
+fn set_workspace_git_effect_marker(
+    workspace: &mut WorkspacePreparation,
+    removal_tip: Option<&str>,
+    now: i64,
+) -> Result<()> {
+    let marker = workspace
+        .outcome
+        .as_mut()
+        .and_then(Value::as_object_mut)
+        .ok_or_else(|| {
+            Error::new(
+                ErrorCode::SourceIntegrity,
+                "workspace outcome is not an object",
+            )
+        })?;
+    marker.insert("native_git_write_dispatched".to_owned(), Value::Bool(true));
+    if let Some(tip) = removal_tip {
+        marker.insert("branch_tip_before_remove".to_owned(), json!(tip));
+    }
+    workspace.updated_at = now;
+    Ok(())
+}
+
 fn preserve_worktree_creation_identity(previous: Option<&Value>, outcome: &mut Value) {
     let prior = previous
         .and_then(|value| value.get("worktree_identity"))
@@ -2869,26 +2892,56 @@ impl Store {
             return Ok(WorkspaceGitReservation::Deferred);
         }
 
-        let old = workspace.clone();
-        let mut workspace = workspace;
-        let marker = workspace
-            .outcome
-            .as_mut()
-            .and_then(Value::as_object_mut)
-            .ok_or_else(|| {
-                Error::new(
-                    ErrorCode::SourceIntegrity,
-                    "workspace outcome is not an object",
-                )
-            })?;
-        marker.insert("native_git_write_dispatched".to_owned(), Value::Bool(true));
-        if let Some(tip) = removal_tip {
-            marker.insert("branch_tip_before_remove".to_owned(), json!(tip));
-        }
-        workspace.updated_at = now;
-        persist_workspace(&tx, &old, &workspace)?;
+        let mut reserved = workspace.clone();
+        set_workspace_git_effect_marker(&mut reserved, removal_tip, now)?;
+        persist_workspace(&tx, &workspace, &reserved)?;
         commit_transaction(tx, &self.write_faulted)?;
         Ok(WorkspaceGitReservation::Reserved)
+    }
+
+    /// The caller holds the removal gate and has tried no native Git write.
+    /// Restore only the exact reservation acquired for the refused proof.
+    pub fn release_workspace_removal_before_spawn(
+        &mut self,
+        command_id: &str,
+        expected: &WorkspacePreparation,
+        removal_tip: &str,
+        reserved_at: i64,
+    ) -> Result<()> {
+        self.ensure_writer_healthy()?;
+        let result = (|| {
+            let tx = self
+                .connection
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(sql_error!())?;
+            let workspace =
+                load_workspace(&tx, parse_agent_id(&expected.agent)?)?.ok_or_else(|| {
+                    Error::new(ErrorCode::NotFound, "workspace preparation was not found")
+                })?;
+            let mut reserved = expected.clone();
+            set_workspace_git_effect_marker(&mut reserved, Some(removal_tip), reserved_at)?;
+            let outcome = expected.outcome.as_ref();
+            if workspace != reserved
+                || expected.phase != WorkspacePhase::Removing
+                || outcome.and_then(|value| value["stage"].as_str()) != Some("removal")
+                || outcome.and_then(|value| value["command_id"].as_str()) != Some(command_id)
+                || outcome.and_then(|value| value["native_git_write_dispatched"].as_bool())
+                    != Some(false)
+                || !load_command_record(&tx, command_id)?
+                    .is_some_and(|command| command.state == CommandState::Dispatched)
+            {
+                return Err(Error::new(
+                    ErrorCode::BadState,
+                    "workspace removal reservation changed",
+                ));
+            }
+            let mut released = expected.clone();
+            released.updated_at = reserved_at;
+            persist_workspace(&tx, &workspace, &released)?;
+            commit_transaction(tx, &self.write_faulted)
+        })();
+        self.fault_on_persistence_error(&result);
+        result
     }
 
     pub fn settle_workspace_creation(

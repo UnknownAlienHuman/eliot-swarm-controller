@@ -1647,23 +1647,11 @@ impl WorkspaceManager {
                 Err(error) => return removal_preflight_error(&error, "content_proof"),
             };
             #[cfg(windows)]
-            let prepared = {
-                let mut prepared = prepared;
-                if let Some(caches) = prepared.caches.take() {
-                    if let Err(error) = Self::remove_terminal_tagged_caches(caches, deadline).await
-                    {
-                        return removal_preflight_error(&error, "tagged_caches");
-                    }
-                    prepared = match git
-                        .prepare_terminal_cleanup(preparation, expected_tip, deadline)
-                        .await
-                    {
-                        Ok(checked) => checked,
-                        Err(error) => return removal_preflight_error(&error, "content_proof"),
-                    };
-                }
-                prepared
-            };
+            if let Some(caches) = prepared.caches
+                && let Err(error) = Self::remove_terminal_tagged_caches(caches, deadline).await
+            {
+                return removal_preflight_error(&error, "tagged_caches");
+            }
             (prepared.command, prepared.launch_tip)
         } else {
             // Git still performs ordinary non-force removal under the gate.
@@ -1678,11 +1666,12 @@ impl WorkspaceManager {
                 Err(_) => return removal_unknown("workspace_remove_deadline"),
             }
         };
+        let reserved_at = now_ms();
         let reservation = self.inner.store.lock().await.begin_workspace_git_effect(
             &command.id,
             preparation,
             Some(&launch_tip),
-            now_ms(),
+            reserved_at,
         );
         match reservation {
             Err(error) => return removal_preflight_error(&error, "git_reservation"),
@@ -1699,6 +1688,32 @@ impl WorkspaceManager {
                 return removal_unknown("workspace_removal_may_have_begun");
             }
             Ok(WorkspaceGitReservation::Reserved) => {}
+        }
+        if cleanup_plan_tip(command).is_some()
+            && let Err(error) = git
+                .confirm_reserved_terminal_cleanup(preparation, expected_tip, &launch_tip, deadline)
+                .await
+        {
+            if self
+                .inner
+                .store
+                .lock()
+                .await
+                .release_workspace_removal_before_spawn(
+                    &command.id,
+                    preparation,
+                    &launch_tip,
+                    reserved_at,
+                )
+                .is_err()
+            {
+                return removal_unknown("workspace_removal_marker_changed");
+            }
+            return removal_refused(
+                error.code.as_str(),
+                &error.message,
+                "reserved_content_proof",
+            );
         }
         if early_reclaim {
             match git
