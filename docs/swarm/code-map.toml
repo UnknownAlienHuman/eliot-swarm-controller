@@ -2083,9 +2083,8 @@ edits = [{ stage = 6, what = "Carry exact root-exit, scoped command dispatch, re
 path = "crates/eliot-daemon/src/plugin_host/host/discovery.rs"
 fate = "delete"
 stage = 12
-why = "Файл обслуживает discover, adopt и чтение каталога/квот, которые живут до этапа 12 (operations.md «Наблюдение и атрибуция», «Владеет: discover и swarm adopt»); вызывающие остаются в keep-файлах: router/catalog.rs:638,996 (этап 3), router/command.rs:1223, router/update_probe.rs:25, router/resolution.rs:190 (этап 7), router/cleanup.rs:2897. Удаление на этапе 6 нарушает «старое не удаляется раньше замены» (migration.md). Причина в исходной записи «чтение чужого хранилища 1705-1880» неверна: эти строки относятся к plugins/codex/src/discovery.rs, а не к host discovery.rs (1454 строки)."
+why = "Legacy host module retired. Live inventory, adoption, metadata and exact native evidence queries use host/native_queries.rs."
 src = "checked"
-edits = [{ stage = 9, what = "Validate retained starts from committed Store evidence.", refs = ["crates/eliot-daemon/src/plugin_host/host/discovery.rs:319"], symbols = ["validate_retained_start"] }]
 
 [[entry]]
 path = "crates/eliot-daemon/src/plugin_host/host/mcp_sources.rs"
@@ -2111,15 +2110,14 @@ edits = [{ stage = 6, what = "Keep the authenticated native-child observation pa
 path = "crates/eliot-daemon/src/plugin_host/host/observation.rs"
 fate = "delete"
 stage = 12
-why = "Читатели exact-subject наблюдения нужны только для наблюдения нативных сессий и adopt, которые по operations.md возвращаются на этапе 12 («вторая волна»; archive/INVENTORY.md:50). Удаление на этапе 6 стоит раньше замены (migration.md, «старое не удаляется раньше замены»)."
+why = "Live observer attachment and callbacks retired. Store retains exact command replay, committed history and logical detach."
 src = "checked"
-edits = [{ stage = 9, what = "Use committed bindings for observer reads and the Store writer for observer status and callback outcomes.", refs = ["crates/eliot-daemon/src/plugin_host/host/observation.rs:3", "crates/eliot-daemon/src/plugin_host/host/observation.rs:290", "crates/eliot-daemon/src/plugin_host/host/observation.rs:531-532", "crates/eliot-daemon/src/plugin_host/host/observation.rs:566", "crates/eliot-daemon/src/plugin_host/host/observation.rs:638", "crates/eliot-daemon/src/plugin_host/host/observation.rs:642", "crates/eliot-daemon/src/plugin_host/host/observation.rs:710", "crates/eliot-daemon/src/plugin_host/host/observation.rs:764", "crates/eliot-daemon/src/plugin_host/host/observation.rs:776"], symbols = ["check_observer_command", "run_observer", "observer_unavailable", "check_binding", "callback_error"] }]
 
 [[entry]]
 path = "crates/eliot-daemon/src/plugin_host/host/reader.rs"
 fate = "delete"
 stage = 12
-why = "Файл — транспорт читателей; его шапка (reader.rs:1-2) говорит, что он общий для no-Agent discovery и observation. Оба живут до этапа 12, значит и транспорт держим до той же стадии (иначе discovery.rs из-за него не удалить)."
+why = "Observer transport retired. The shared native_reader.rs implements the remaining bounded, owned metadata, inventory and terminal-evidence readers."
 src = "checked"
 
 [[entry]]
@@ -5534,7 +5532,7 @@ path = "plugins/codex/src/live_recovery.rs"
 fate = "donor"
 stage = 12
 target = "operations.md"
-take = "публикация нормализованных фактов rollout и границ файла; донор наблюдения сессий этапа 12. Квитанции source_state в events.put остаются вне этого модуля"
+take = "Managed Agent and Task sources already commit normalized facts and source receipts through scoped intake. The legacy external observer publisher is retired."
 why = "модуль используется только наблюдателем (observe.rs:12 RecoveryPublisher, LiveCommitOutcome); наблюдение сессий возвращается на этапе 12, а источниковые квитанции спецификация сохраняет (migration.md, «Инварианты»)"
 src = "checked"
 
@@ -5542,7 +5540,7 @@ src = "checked"
 path = "plugins/codex/src/native/store_policy.rs"
 fate = "delete"
 stage = 12
-why = "единственный вызов идёт из discovery.rs (переписывается на этапе 12); уходит вместе с ним"
+why = "Standalone module retired. Store pin policy is checked in the shared Codex discovery path before selecting or querying the store."
 src = "checked"
 
 [[entry]]
@@ -5550,21 +5548,16 @@ path = "plugins/codex/src/observe.rs"
 fate = "donor"
 stage = 12
 target = "operations.md"
-take = "Reuse exact session binding and attach preflight for read-only inventory. Move the live polling and attach callers before retiring this donor."
+take = "The shared inventory keeps exact native-store and subject binding. The observer attach RPC and live polling are retired."
 why = "observe.rs — «Exact-subject, read-only Codex observation», то есть наблюдение нативных сессий, которое по спецификации возвращается только на этапе 12 (operations.md:27, список удалений в migration.md)"
 src = "checked"
-edits = [
-  { stage = 12, what = "Retire the legacy live-recovery publisher when Codex observations use scoped source batches and retained receipts.", refs = ["plugins/codex/src/observe.rs:7", "plugins/codex/src/observe.rs:386", "plugins/codex/src/observe.rs:509", "plugins/codex/src/observe.rs:517", "plugins/codex/src/observe.rs:592"], symbols = ["crate::live_recovery::LiveCommitOutcome", "crate::live_recovery::RecoveryPublisher", "crate::live_recovery::RecoveryPublisher::new", "crate::live_recovery::LiveCommitOutcome::Acknowledged", "crate::live_recovery::LiveCommitOutcome::Suppressed", "health"] },
-  { stage = 12, what = "Use bounded read-only rollout projection for the exact native session and preserve cursor binding in normalized observations.", refs = ["plugins/codex/src/observe.rs:11", "plugins/codex/src/observe.rs:455", "plugins/codex/src/observe.rs:658"], symbols = ["observe::rollout", "read_page", "baseline_cursor"] },
-  { stage = 12, what = "Move the bounded child-model reader with its exact-session path and header validation.", refs = ["plugins/codex/src/observe.rs:10"], symbols = ["rollout::read_turn_model", "rollout::valid_model_evidence"] },
-]
 
 [[entry]]
 path = "plugins/codex/src/rollout.rs"
 fate = "donor"
 stage = 12
 target = "operations.md"
-take = "Reuse verified rollout path, session header and bounded reads for native inventory and exact-turn model evidence."
+take = "Verified rollout path, session header and bounded reads for exact-turn model evidence now live in native/turn_model.rs. Inventory uses bounded native metadata queries."
 why = "модуль подключён только из observe.rs (observe.rs:5 #[path]) и опирается на discovery::fingerprint; относится к наблюдению сессий, удаляемому до этапа 12"
 src = "checked"
 
@@ -6857,4 +6850,31 @@ stage = 11
 target = "plugins/cloud-agents.md"
 take = "Dispatch the existing scoped Task start to the isolated provider process and reconcile the original Runtime binding."
 why = "Cloud dispatch shares the Task controller and pauses on an unknown external effect."
+src = "checked"
+
+[[entry]]
+path = "crates/eliot-daemon/src/plugin_host/host/native_queries.rs"
+fate = "keep"
+stage = 12
+target = "operations.md"
+take = "Existing PluginHost inventory, adoption and retained native evidence queries."
+why = "Used by the shared discovery, adoption and native metadata paths."
+src = "checked"
+
+[[entry]]
+path = "crates/eliot-daemon/src/plugin_host/host/native_reader.rs"
+fate = "keep"
+stage = 12
+target = "operations.md"
+take = "Bounded owned readers for inventory, metadata and Task terminal evidence."
+why = "Shared native queries still need owned process startup and verified cleanup."
+src = "checked"
+
+[[entry]]
+path = "plugins/codex/src/native/turn_model.rs"
+fate = "keep"
+stage = 12
+target = "operations.md"
+take = "Exact retained Codex turn-model evidence with checked path and bounded reads."
+why = "Native child attribution uses the exact retained turn's model evidence."
 src = "checked"

@@ -24,7 +24,7 @@ owner = "src/config_overlay.rs"
 legacy_writers = ["src/agent_lifecycle.rs", "src/dispatch.rs", "src/native_events.rs"]
 callers = [
     "src/plugin_host/host.rs",
-    "src/plugin_host/host/discovery.rs",
+    "src/plugin_host/host/native_queries.rs",
     "src/router.rs",
     "src/router/command_verbs.rs",
     "src/router/hierarchy.rs",
@@ -86,9 +86,8 @@ callers = [
     "src/monitor.rs",
     "src/plugin_host/host.rs",
     "src/plugin_host/host/actor.rs",
-    "src/plugin_host/host/discovery.rs",
+    "src/plugin_host/host/native_queries.rs",
     "src/plugin_host/host/native_children.rs",
-    "src/plugin_host/host/observation.rs",
     "src/plugin_host/host/source_intake.rs",
     "src/router.rs",
     "src/router/attention/delivery.rs",
@@ -274,7 +273,6 @@ callers = [
     "src/monitor.rs",
     "src/plugin_host/host.rs",
     "src/plugin_host/host/actor.rs",
-    "src/plugin_host/host/observation.rs",
     "src/router.rs",
     "src/router/attention/delivery.rs",
     "src/router/attention/steps.rs",
@@ -594,7 +592,6 @@ owner = "src/source_batches.rs"
 legacy_writers = []
 callers = [
     "src/monitor.rs",
-    "src/plugin_host/host/observation.rs",
     "src/plugin_host/host/source_intake.rs",
     "src/router.rs",
     "src/router/attention/observe.rs",
@@ -772,7 +769,6 @@ name = "source_owners"
 owner = "src/lib.rs"
 legacy_writers = [
     "src/agent_lifecycle.rs",
-    "src/observer.rs",
     "src/source_handoff.rs",
     "src/source_install.rs",
 ]
@@ -797,10 +793,10 @@ legacy_writers = [
     "src/source_install.rs",
 ]
 callers = [
+    "src/daemon.rs",
     "src/monitor.rs",
     "src/plugin_host/host.rs",
     "src/plugin_host/host/native_children.rs",
-    "src/plugin_host/host/observation.rs",
     "src/plugin_host/host/source_intake.rs",
     "src/router.rs",
     "src/router/attention/observe.rs",

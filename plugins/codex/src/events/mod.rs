@@ -162,7 +162,7 @@ pub(crate) async fn read_child_turn_model(
     tokio::time::timeout_at(
         deadline,
         tokio::task::spawn_blocking(move || {
-            crate::observe::read_turn_model(
+            crate::native::turn_model::read_turn_model(
                 &path,
                 &home,
                 &native_ref,

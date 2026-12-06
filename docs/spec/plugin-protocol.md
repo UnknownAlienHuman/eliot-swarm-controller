@@ -242,11 +242,9 @@ quota decisions, routing, and hold settlement.
 | `agent.start.continue` | the acknowledged archived Resume binding | open the already-prepared subject and return the normal readiness or failure result |
 | `agent.command` | agent/generation, command id, verb/args, exact turn/request where required | applied/rejected/failed/unknown, native mechanism and application point |
 | `agent.stop` | agent/generation, command id | gracefully close the bound controlled native session and drain its events |
-| `agent.snapshot` | controlled command/turn binding, or exact subject plus `observation` page query | bounded readback; private history never acknowledges controlled effects |
+| `agent.snapshot` | controlled command/turn binding | bounded readback of the controlled command |
 | `model.list` | [`ModelListParams`](../../crates/eliot-plugin/src/protocol.rs) | Read a dedicated reader's normalized `ModelCatalogue`. OpenCode can return optional metadata for the primary inventory from a second owned reader. |
 | `agent.models` | exact Agent and generation ([`AgentModelsParams`](../../crates/eliot-plugin/src/protocol.rs)) | Read the owned session's model catalogue. OpenCode advertises `models` and returns `AgentModelCatalogue` with the exact binding. A control request can preempt this bounded read. |
-| `agent.attach` | exact subject, generation, observe/control, profile/environment, source plan/cursors | attach only to that subject; otherwise not found/unsupported. A bound `failed` result is limited to a proven pre-native refusal or `native_start_failed` (no thread/session effect and confirmed native-helper cleanup); uncertain outcomes remain unknown. |
-| `agent.detach` | exact observed subject/generation and command id | close only its reader; never end the native session |
 | `discover` | frozen profile, target environment without Agent identity, optional exact scope/cursor, `archived` (default `false`), bounded limit | read-only native-subject metadata page |
 | `native.archive` | shared [`NativeArchiveParams`](../../crates/eliot-plugin/src/protocol.rs): frozen profile, exact native reference, retained store selectors for Codex, and the Agent id, retained native scope and workspace for OpenCode | archive or delete exactly one retained native session of a terminal Swarm-created Agent through the documented native call (Codex `thread/archive`, OpenCode `DELETE /api/session/{id}` on an owned reader server bound to the retained store). OpenCode returns `native_archive_refused` for a confirmed refusal and reports uncertainty if exact readback is unavailable after an ambiguous response. The daemon owns all cleanup policy and keeps raw store files out of cleanup. Other harnesses return `unsupported` |
 | `profile.store` (L3) | shared [`ProfileStoreParams`](../../crates/eliot-plugin/src/protocol.rs) | Return [`ProfileStoreResult`](../../crates/eliot-plugin/src/protocol.rs): the effective `NativeStoreBinding` and optional plugin-owned startup projection, using the caller's actual prepared workspace and one bounded, owned metadata reader. Store freezes both with the exact launch dispatch; success requires confirmed reader cleanup. It creates no model or thread, performs no native control and publishes no Agent events. This is outside the L1/L2 first-harness subset. |
@@ -584,25 +582,14 @@ emits no diagnostics.
 | Method | Fields / result |
 | --- | --- |
 | `events.put` | stable batch id, agent/generation/source, complete bounded normalized native-record batch, optional exclusive cursor; returns committed seq range/cursor |
-| `source.state` | private readback of source state, derived `observer_ready`, all current family owners, latest gap, batch acknowledgement, and latest handoff digest/ack |
+| `source.state` | private readback of source state, all current family owners, latest gap, batch acknowledgement, and latest handoff digest/ack |
 | `source.health` | [`SourceHealthUpdate`](../../crates/eliot-core/src/lib.rs) request; returns the same four-field update after commit |
 | `source.gap` | stable gap id, owned families, reason and optional from/to cursor; commits one gap boundary |
 | `source.handoff` | `SourceHandoff` request; atomically returns `SourceHandoffAck` after commit |
 | `process.put` | credential, agent_id, generation, pid, role; returns the OS-verified `ProcessRecord`, not plugin-authoritative process lifecycle |
 | `child` | `ChildParams { credential, registration }` with `ChildRegistration` (registration id, parent/generation, exact child subject); canonical child row/source plan |
 
-For an observe-only caller, an open `observe` row created during attach dispatch does
-not grant publication. Private `source.state` derives `observer_ready` only from an
-applied attach for the current generation and exact native scope/ref, the unknown
-observe-only Agent without a control token, an open observe source and no detach fence.
-`observer_active` or source-open alone is insufficient. Store recomputes this proof and
-the captured subject inside each handoff, observed-batch and health transaction; callers
-wait for settled readiness before handoff or health updates.
-
-An observed `events.put` is restricted to the granted live families and current
-transcript owner. Its records cannot contain `command_id`, `cause` or `request_id`, and
-do not enter controlled command/input settlement. Private `agent.history` pages never
-become `events.put` records.
+The retired `observer_ready` field remains false for compatibility. External session inventory never publishes source events.
 
 ### Commit acknowledgement
 
@@ -753,8 +740,7 @@ it never clears existing uncertainty or replays a missing fact.
 `source.health` changes only health and `updated_at` on an already-open current-generation
 native source; an unchanged value is a no-op with no event. It does not clear a gap,
 move a cursor, change ownership or reopen a closed row. A controlled caller binds
-`agent_id`/`generation` to its source credential; the observe-only caller keeps its
-settled exact-subject proof. The controlled path rejects reserved `daemon`, `os`,
+`agent_id`/`generation` to its source credential and rejects reserved `daemon`, `os`,
 `git` and `workspace_process` sources, stale generations, closed rows, and
 observer/child escalation. The committed health event and
 `source.state` readback carry lifecycle `state:"open"`; the four-field ACK does not.
@@ -832,8 +818,7 @@ reply fences later writes from that reader.
 
 Handoff is a single Store compare-and-swap. It verifies the current generation, an
 open predecessor and predecessor ownership of every named family. A controlled caller
-must have a controlled Agent; an observe-only caller must have the exact settled
-`observer_ready` subject proof.
+must have a controlled Agent.
 An absent successor row is created open in the same transaction; an existing successor
 must already be open. Closed rows never reopen. Transfer only the named family-owner
 rows. The predecessor lifecycle is unchanged, including when it owns zero families.
@@ -843,13 +828,6 @@ and predecessor `last_handoff_digest`/`last_handoff` acknowledgement in that tra
 Publish the committed events and return `SourceHandoffAck` only after commit. The
 connected native adapter waits for the committed handoff ACK before publishing
 successor facts. Private history cannot be handed off or published by this caller.
-The Codex observe-only live grant covers `turn`, `message`, `tool` and
-`session.native_unclassified` (the sole permitted `session` fact). It reads the exact
-subject's rollout file from its captured live edge and commits an explicit gap-backed
-handoff from `observe` to `transcript` using `rollout_tail` before publishing complete
-normalized records. It never publishes private history, control identity or
-input/command acknowledgement.
-
 The private authenticated `source.state` readback includes paired nullable
 `last_handoff_digest` (32-byte array) and `last_handoff` (ACK) fields, null before the
 first handoff, and all current generation owner/mechanism rows.

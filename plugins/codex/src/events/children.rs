@@ -1625,12 +1625,12 @@ impl EventProcessor {
                     && let (Some(turn_id), Some(model)) = (turn_id, model)
                     && let Some(from_model) = from_model
                     && reason == Some("highRiskCyberActivity")
-                    && crate::observe::valid_model_evidence(from_model, &self.secrets)
+                    && crate::native::turn_model::valid_model_evidence(from_model, &self.secrets)
                     && let Some(state) = self.child_states.get_mut(child_thread)
                     && state.lifecycle.active_turn.as_deref() == Some(turn_id)
                 {
                     state.effective_model =
-                        crate::observe::valid_model_evidence(model, &self.secrets)
+                        crate::native::turn_model::valid_model_evidence(model, &self.secrets)
                             .then(|| (turn_id.to_owned(), model.to_owned()));
                 }
             }
