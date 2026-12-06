@@ -359,9 +359,15 @@ Nonblank custom text supplies the complete shared instruction.
 `settings.read` shows the configured settings and their revision.
 A launch freezes the revision and SHA-256 of the effective text before native dispatch.
 Each resumed generation freezes the current settings snapshot (revision and
-digest) at resume, replacing the retained receipt; an unchanged digest keeps
-its receipt and delivery state, and an explicit opt-out clears the slot so the
-resumed generation carries no rules.
+digest) in the Store transaction that commits that generation, replacing the
+retained receipt; an unchanged digest keeps its receipt and delivery state, and
+an explicit opt-out clears the slot so the resumed generation carries no rules.
+The snapshot is read under the Store lock that settings saves also hold, in
+the same critical section as that commit, so a save made while a resume is
+being prepared is the one frozen and its digest stays resolvable. The Agent's
+Owner-rules receipt therefore always describes its current generation: a
+refused resume, or a daemon exit before the new generation commits, leaves the
+previous generation's receipt unchanged.
 Queued launches use the rules available when they start. The built-in rule
 remains available for delivery within a generation that froze it before an
 opt-out or a custom rules change. Delivery resolves custom text by its digest
