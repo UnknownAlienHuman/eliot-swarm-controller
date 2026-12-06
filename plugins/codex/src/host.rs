@@ -6076,8 +6076,13 @@ impl CodexPlugin {
         }
         if event_status.pending_late_item_readbacks != 0 {
             return Err(Error::new(
-                ErrorCode::Busy,
+                ErrorCode::NativeNotDispatched,
                 "Codex is verifying the turn binding of a late item",
+            )
+            .with_where("plugin.codex.command.send")
+            .with_origin(
+                eliot_core::FailureOrigin::Swarm,
+                "send gate refused: late-item turn binding is pending",
             ));
         }
         if event_status.active_turn_id.is_some() {

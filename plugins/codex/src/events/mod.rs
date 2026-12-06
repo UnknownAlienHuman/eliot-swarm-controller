@@ -813,15 +813,9 @@ impl EventProcessor {
                 let _ = reply.send(Ok(()));
                 true
             }
-            Control::BeginRestart { reply } => {
-                let result = self.require_idle_restart();
-                if result.is_ok() {
-                    self.stop_drain.begin();
-                }
-                let _ = reply.send(result);
-                true
+            Control::BeginRestart { .. } | Control::ReplaceTransport { .. } => {
+                unreachable!("handled by the transport loop")
             }
-            Control::ReplaceTransport { .. } => unreachable!("handled by the transport loop"),
             Control::EndStop { reply } => {
                 if let StopRequest::Ready(receipt) = self.stop_drain.request(
                     reply,
@@ -872,6 +866,23 @@ impl EventProcessor {
             ));
         }
         Ok(())
+    }
+
+    async fn qualify_restart_items(&mut self) -> Result<()> {
+        self.require_idle_restart()?;
+        // No turn/start is awaiting association at this boundary. Check the
+        // owned items before shutting down the transport that can prove them.
+        while let Some(BufferedNativeFrame::Notification { method, params }) =
+            self.buffer.take_first(|frame| {
+                matches!(frame, BufferedNativeFrame::Notification { method, params }
+                    if matches!(method.as_str(), "item/started" | "item/completed")
+                        && params["threadId"].as_str() == self.status.thread_id.as_deref())
+            })
+        {
+            self.normalize_owned_notification(&method, params).await;
+        }
+        // A lookup in flight leaves the old transport open for its receipt.
+        self.require_idle_restart()
     }
 
     async fn handle_stream_state(&mut self, current: StreamState) {
@@ -1013,7 +1024,13 @@ impl EventProcessor {
                 BufferedNativeFrame::Notification { method, params },
                 &mut self.loss_reason,
             );
-        } else if let Err(error) = self.process_notification(&method, params).await {
+        } else {
+            self.normalize_owned_notification(&method, params).await;
+        }
+    }
+
+    async fn normalize_owned_notification(&mut self, method: &str, params: Value) {
+        if let Err(error) = self.process_notification(method, params).await {
             // Method and error code only: no native payload text.
             let reason = format!(
                 "Codex {method} notification could not be normalized ({})",
@@ -3414,6 +3431,20 @@ async fn run(
             }
             control = controls.recv() => {
                 match control {
+                    Some(Control::BeginRestart { reply }) => {
+                        // Controls and native frames arrive on separate channels.
+                        // Give frames already queued on the old transport first claim.
+                        for _ in 0..frames.len() {
+                            if let Ok(frame) = frames.try_recv() {
+                                processor.handle_frame(Some(frame)).await;
+                            }
+                        }
+                        let result = processor.qualify_restart_items().await;
+                        let ready = result.is_ok();
+                        if reply.send(result).is_ok() && ready {
+                            processor.stop_drain.begin();
+                        }
+                    }
                     Some(Control::ReplaceTransport { native, frames: replacement, stream: replacement_stream, reply }) => {
                         let result = if processor.stop_drain.is_drained() {
                             processor.require_idle_restart()
