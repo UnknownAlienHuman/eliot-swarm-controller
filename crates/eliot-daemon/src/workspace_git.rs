@@ -213,6 +213,7 @@ struct WorktreeEntry {
     path: PathBuf,
     branch: Option<String>,
     head: Option<String>,
+    detached: bool,
     incomplete: bool,
     prunable: bool,
     locked: bool,
@@ -240,6 +241,30 @@ struct Subject {
     target: Repository,
     branch: Option<String>,
     head: String,
+}
+
+struct TerminalCleanup {
+    subject: Subject,
+    launch_tip: String,
+    #[cfg(windows)]
+    caches: Option<TerminalCleanupCaches>,
+}
+
+#[cfg(windows)]
+pub(crate) struct TerminalCleanupCaches {
+    pub(crate) git: CacheGitCheck,
+    pub(crate) directories: Vec<(PathBuf, String)>,
+}
+
+pub(crate) struct TerminalCleanupCommand {
+    pub(crate) launch_tip: String,
+    #[expect(
+        clippy::disallowed_types,
+        reason = "The workspace owner dispatches the checked Git cleanup command."
+    )]
+    pub(crate) command: Command,
+    #[cfg(windows)]
+    pub(crate) caches: Option<TerminalCleanupCaches>,
 }
 
 /// Stop-time WIP coverage for Task worktree removal: the checkout keeps the
@@ -958,7 +983,7 @@ impl WorkspaceGit {
             let deadline = Instant::now() + READ_TIME;
             let subject = self.subject_inner(preparation, deadline, true).await?;
             let branch = subject.branch.as_deref().ok_or_else(|| {
-                problem(ErrorCode::Unavailable, "Git symbolic-ref exited with code 1")
+                problem(ErrorCode::SourceIntegrity, "workspace HEAD is not a local branch")
             })?;
             let observed = branch
                 .strip_prefix("refs/heads/")
@@ -1493,10 +1518,10 @@ impl WorkspaceGit {
         preparation: &WorkspacePreparation,
         deadline: Instant,
     ) -> Result<String> {
-        let (subject, _) = self
+        let cleanup = self
             .terminal_cleanup_subject(preparation, None, deadline)
             .await?;
-        Ok(subject.head)
+        Ok(cleanup.subject.head)
     }
 
     /// Screen the checkout under the same reciprocal Git registration checks
@@ -1507,7 +1532,7 @@ impl WorkspaceGit {
         preparation: &WorkspacePreparation,
         expected_tip: Option<&str>,
         deadline: Instant,
-    ) -> Result<(Subject, String)> {
+    ) -> Result<TerminalCleanup> {
         let subject = self.subject_inner(preparation, deadline, true).await?;
         if expected_tip.is_some_and(|tip| tip != subject.head) {
             return Err(problem(
@@ -1515,54 +1540,66 @@ impl WorkspaceGit {
                 "worktree tip moved since the cleanup plan",
             ));
         }
-        self.require_clean(&subject, deadline).await?;
-        let branches = self.cleanup_local_branches(&subject, deadline).await?;
-        let launch_ref = branch_ref(&preparation.requested_branch);
-        let launch_tip = branches
-            .iter()
-            .find(|(branch, _)| branch == &launch_ref)
-            .map(|(_, tip)| tip.clone())
+        self.require_tracked_clean(&subject, deadline).await?;
+        let mut untracked_args = UNTRACKED_ARGS.to_vec();
+        untracked_args.extend(["--directory", "--no-empty-directory"]);
+        let untracked = self
+            .read(&subject.target.root, &untracked_args, deadline)
+            .await?;
+        #[cfg(windows)]
+        let caches = if untracked.is_empty() {
+            None
+        } else {
+            Some(
+                self.terminal_cleanup_caches(&subject, &untracked_args, deadline)
+                    .await?,
+            )
+        };
+        #[cfg(not(windows))]
+        if !untracked.is_empty() {
+            return Err(terminal_untracked());
+        }
+        let launch_tip = self
+            .branch_oid(
+                &subject.source.root,
+                &preparation.requested_branch,
+                deadline,
+            )
+            .await?
             .ok_or_else(|| {
                 problem(
                     ErrorCode::SourceIntegrity,
                     "recorded launch branch is missing; cannot certify its removal receipt",
                 )
             })?;
-        let mut commits: BTreeSet<_> = branches.iter().map(|(_, oid)| oid.clone()).collect();
-        commits.insert(subject.head.clone());
         let reflog_commits = cleanup_head_reflog(&subject.target)?;
-        commits.extend(reflog_commits.iter().cloned());
-        let remote_tips = self.cleanup_remote_tips(&subject.source, deadline).await?;
-        if let Some(unpublished) = self
-            .unpublished_cleanup_commit(&subject, &commits, &remote_tips, deadline)
+        let mut commits = reflog_commits.clone();
+        commits.insert(subject.head.clone());
+        let surviving_refs = self
+            .cleanup_surviving_refs(&subject.source, deadline)
+            .await?;
+        if let Some(orphan) = self
+            .unretained_cleanup_commit(&subject, &commits, &surviving_refs, deadline)
             .await?
         {
-            let containing = self
-                .read(
+            return Err(problem(
+                ErrorCode::MergeProofUnavailable,
+                &format!("commit {orphan} in this worktree's HEAD history has no surviving ref"),
+            ));
+        }
+        if self
+            .cleanup_surviving_refs(&subject.source, deadline)
+            .await?
+            != surviving_refs
+            || self
+                .branch_oid(
                     &subject.source.root,
-                    &[
-                        "for-each-ref",
-                        "--count=1",
-                        "--format=%(refname:short)",
-                        "--contains",
-                        &unpublished,
-                        "refs/heads",
-                    ],
+                    &preparation.requested_branch,
                     deadline,
                 )
-                .await?;
-            let detail = if containing.is_empty() {
-                format!("unpushed commit {unpublished} in this worktree's HEAD history")
-            } else {
-                format!(
-                    "unpushed commit {unpublished} on branch {}",
-                    line(&containing)?
-                )
-            };
-            return Err(problem(ErrorCode::MergeProofUnavailable, &detail));
-        }
-        if self.cleanup_local_branches(&subject, deadline).await? != branches
-            || self.cleanup_remote_tips(&subject.source, deadline).await? != remote_tips
+                .await?
+                .as_deref()
+                != Some(launch_tip.as_str())
             || cleanup_head_reflog(&subject.target)? != reflog_commits
         {
             return Err(problem(
@@ -1572,51 +1609,107 @@ impl WorkspaceGit {
         }
         self.confirm_subject_mode(preparation, &subject, deadline, true)
             .await?;
-        Ok((subject, launch_tip))
+        Ok(TerminalCleanup {
+            subject,
+            launch_tip,
+            #[cfg(windows)]
+            caches,
+        })
     }
 
-    async fn cleanup_local_branches(
+    #[cfg(windows)]
+    async fn terminal_cleanup_caches(
         &self,
         subject: &Subject,
+        untracked_args: &[&str],
         deadline: Instant,
-    ) -> Result<Vec<(String, String)>> {
-        // Git has no per-worktree record for a branch created without a
-        // checkout. The shared local heads are the conservative inventory.
-        let output = self
-            .read(
-                &subject.source.root,
-                &[
-                    "for-each-ref",
-                    "--format=%(refname)%09%(objectname)",
-                    "refs/heads",
-                ],
+    ) -> Result<TerminalCleanupCaches> {
+        use crate::platform::script_file::{
+            CACHE_TAG_NAME, protected_cleanup_name, valid_cache_tag,
+        };
+        let root = &subject.target.root;
+        let tags = self
+            .scratch_listing(root, crate::git_monitor::WORKTREE_CACHE_TAG_ARGS, deadline)
+            .await?;
+        let mut directories = BTreeSet::new();
+        let mut identities = std::collections::BTreeMap::new();
+        for tag in tags {
+            let Some(relative) = tag.parent().filter(|path| !path.as_os_str().is_empty()) else {
+                continue;
+            };
+            if relative
+                .components()
+                .any(|part| protected_cleanup_name(&part.as_os_str().to_string_lossy()))
+            {
+                continue;
+            }
+            let path = root.join(relative);
+            if directories.iter().any(|parent| path.starts_with(parent)) {
+                continue;
+            }
+            let directory = Directory::open_shared(&path)?;
+            if directory
+                .shared_file(CACHE_TAG_NAME)
+                .is_ok_and(|mut file| valid_cache_tag(&mut file))
+            {
+                identities.insert(path.clone(), directory.identity()?);
+                directories.insert(path);
+            }
+        }
+        if directories.is_empty() {
+            return Err(terminal_untracked());
+        }
+        let git = self
+            .screen_cache_directories(
+                root,
+                &path_text(&subject.target.common_dir)?,
+                &mut directories,
                 deadline,
             )
             .await?;
-        let invalid = || {
-            problem(
-                ErrorCode::MergeProofUnavailable,
-                "local branch inventory is invalid",
-            )
-        };
-        let text = std::str::from_utf8(&output).map_err(|_| invalid())?;
-        text.lines()
-            .map(|entry| {
-                let (branch, tip) = entry.split_once('\t').ok_or_else(invalid)?;
-                if !branch.starts_with("refs/heads/") || !is_git_oid(tip) {
-                    return Err(invalid());
+        let excluded: Vec<String> = directories
+            .iter()
+            .map(|path| {
+                let relative = path.strip_prefix(root).map_err(|_| terminal_untracked())?;
+                let path = git_path_argument(relative)?;
+                let mut pattern = String::from("--exclude=/");
+                for ch in path.chars() {
+                    if matches!(ch, '\\' | '*' | '?' | '[') {
+                        pattern.push('\\');
+                    }
+                    pattern.push(ch);
                 }
-                Ok((branch.to_owned(), tip.to_owned()))
+                pattern.push('/');
+                Ok(pattern)
             })
-            .collect()
+            .collect::<Result<_>>()?;
+        let args: Vec<_> = untracked_args
+            .iter()
+            .copied()
+            .chain(excluded.iter().map(String::as_str))
+            .collect();
+        if !self.read(root, &args, deadline).await?.is_empty() {
+            return Err(terminal_untracked());
+        }
+        let directories = identities
+            .into_iter()
+            .filter(|(path, _)| directories.contains(path))
+            .collect();
+        Ok(TerminalCleanupCaches { git, directories })
     }
 
-    async fn cleanup_remote_tips(&self, source: &Repository, deadline: Instant) -> Result<Vec<u8>> {
+    async fn cleanup_surviving_refs(
+        &self,
+        source: &Repository,
+        deadline: Instant,
+    ) -> Result<Vec<u8>> {
         self.read(
             &source.root,
             &[
                 "for-each-ref",
                 "--format=%(objectname)%09%(symref)",
+                "refs/heads",
+                "refs/tags",
                 "refs/remotes",
             ],
             deadline,
@@ -1624,17 +1717,17 @@ impl WorkspaceGit {
         .await
     }
 
-    async fn unpublished_cleanup_commit(
+    async fn unretained_cleanup_commit(
         &self,
         subject: &Subject,
         commits: &BTreeSet<String>,
-        remote_tips: &[u8],
+        surviving_refs: &[u8],
         deadline: Instant,
     ) -> Result<Option<String>> {
         let unavailable = || {
             problem(
                 ErrorCode::MergeProofUnavailable,
-                "remote containment proof is unavailable",
+                "surviving-ref containment proof is unavailable",
             )
         };
         if subject
@@ -1651,8 +1744,8 @@ impl WorkspaceGit {
             revisions.push_str(commit);
             revisions.push('\n');
         }
-        let remote_text = std::str::from_utf8(remote_tips).map_err(|_| unavailable())?;
-        for line in remote_text.lines() {
+        let refs = std::str::from_utf8(surviving_refs).map_err(|_| unavailable())?;
+        for line in refs.lines() {
             let (oid, symbolic) = line.split_once('\t').ok_or_else(unavailable)?;
             if !is_git_oid(oid) {
                 return Err(unavailable());
@@ -1994,29 +2087,30 @@ impl WorkspaceGit {
 
     /// Recheck content under the Agent removal gate and return the exact launch
     /// branch tip for the retained receipt, independently of the checkout tip.
-    #[expect(
-        clippy::disallowed_types,
-        reason = "This prepares a non-force Agent worktree removal under the removal gate."
-    )]
     pub(crate) async fn prepare_terminal_cleanup(
         &self,
         preparation: &WorkspacePreparation,
         expected_tip: &str,
         deadline: Instant,
-    ) -> Result<(Command, String)> {
+    ) -> Result<TerminalCleanupCommand> {
         if preparation.phase != WorkspacePhase::Removing {
             return Err(problem(
                 ErrorCode::BadState,
                 "workspace remove requires its removing marker",
             ));
         }
-        let (subject, launch_tip) = self
+        let cleanup = self
             .terminal_cleanup_subject(preparation, Some(expected_tip), deadline)
             .await?;
         let command = self
-            .prepare_remove_command(&subject, false, deadline)
+            .prepare_remove_command(&cleanup.subject, false, deadline)
             .await?;
-        Ok((command, launch_tip))
+        Ok(TerminalCleanupCommand {
+            launch_tip: cleanup.launch_tip,
+            command,
+            #[cfg(windows)]
+            caches: cleanup.caches,
+        })
     }
 
     #[expect(
@@ -2686,7 +2780,7 @@ impl WorkspaceGit {
                 "workspace registration is absent or partial",
             )
         })?;
-        if matches.next().is_some() || entry.incomplete {
+        if matches.next().is_some() || entry.incomplete || (entry.detached && !allow_branch_drift) {
             return Err(problem(
                 ErrorCode::SourceIntegrity,
                 "workspace registration is duplicate, locked, prunable, or incomplete",
@@ -2737,7 +2831,7 @@ impl WorkspaceGit {
                 "workspace HEAD or registration head disagree",
             ));
         }
-        if registered_branch != branch.as_deref() {
+        if registered_branch != branch.as_deref() || entry.detached != branch.is_none() {
             return Err(problem(
                 ErrorCode::SourceIntegrity,
                 &format!(
@@ -2943,6 +3037,7 @@ impl WorkspaceGit {
                 path: destination_path(path)?,
                 branch: None,
                 head: None,
+                detached: false,
                 incomplete: false,
                 prunable: false,
                 locked: false,
@@ -2962,7 +3057,14 @@ impl WorkspaceGit {
                             "worktree registry HEAD is malformed",
                         ));
                     }
-                } else if matches!(field, "bare" | "detached" | "locked" | "prunable")
+                } else if field == "detached" {
+                    if std::mem::replace(&mut entry.detached, true) {
+                        return Err(problem(
+                            ErrorCode::SourceIntegrity,
+                            "worktree registry repeats detached HEAD",
+                        ));
+                    }
+                } else if matches!(field, "bare" | "locked" | "prunable")
                     || field.starts_with("locked ")
                     || field.starts_with("prunable ")
                 {
@@ -3440,4 +3542,11 @@ fn path_text(path: &Path) -> Result<String> {
 
 fn problem(code: ErrorCode, message: &str) -> Error {
     Error::new(code, message)
+}
+
+fn terminal_untracked() -> Error {
+    problem(
+        ErrorCode::Dirty,
+        "worktree contains untracked files outside verified tagged caches",
+    )
 }

@@ -47,6 +47,14 @@ const NUL_LISTING_RECORD_BYTES: usize = 32 * 1024;
 const NUL_LISTING_TOTAL_BYTES: usize = 16 * 1024 * 1024;
 pub(crate) const GIT_LISTING_LIMIT: &str = "git_listing_limit";
 const ATTRIBUTE_BATCH_BYTES: usize = OUTPUT_BYTES / 4;
+pub(crate) const WORKTREE_CACHE_TAG_ARGS: &[&str] = &[
+    "ls-files",
+    "--others",
+    "--exclude-standard",
+    "-z",
+    "--",
+    ":(glob)**/CACHEDIR.TAG",
+];
 
 /// These exact built-ins inspect refs or repository metadata. They cannot use
 /// worktree filters, executable aliases or merge drivers.
@@ -1974,7 +1982,9 @@ impl GitProbe {
         command.args(["--no-pager", "--no-optional-locks"]);
         // check-ignore --stdin -z consumes pathnames and rejects literal
         // pathspec magic. env_clear above also removes inherited pathspec flags.
-        if args.first() != Some(&"check-ignore") {
+        // The cache probe uses a fixed built-in glob. All caller-supplied
+        // paths still use literal pathspecs.
+        if args.first() != Some(&"check-ignore") && args != WORKTREE_CACHE_TAG_ARGS {
             command
                 .arg("--literal-pathspecs")
                 .env("GIT_LITERAL_PATHSPECS", "1");

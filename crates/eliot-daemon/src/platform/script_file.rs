@@ -882,10 +882,18 @@ pub(crate) struct CleanupTree {
     entries: Vec<CleanupEntry>,
     scanned: usize,
     cache: bool,
-    measure: bool,
+    access: CleanupTreeAccess,
     pub(crate) identity: String,
     pub(crate) bytes: u64,
     pub(crate) contains_daemon_lock: bool,
+}
+
+#[cfg(windows)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CleanupTreeAccess {
+    Exclusive,
+    Guarded,
+    Measure,
 }
 
 #[cfg(windows)]
@@ -920,7 +928,15 @@ impl CleanupTree {
         deadline: std::time::Instant,
         cargo_links: bool,
     ) -> Result<Self> {
-        Self::open_tree(parent, path, deadline, cargo_links, None, false, false)
+        Self::open_tree(
+            parent,
+            path,
+            deadline,
+            cargo_links,
+            None,
+            false,
+            CleanupTreeAccess::Exclusive,
+        )
     }
 
     pub(crate) fn open_cache(
@@ -928,7 +944,33 @@ impl CleanupTree {
         path: &Path,
         deadline: std::time::Instant,
     ) -> Result<Self> {
-        Self::open_tree(parent, path, deadline, true, None, true, false)
+        Self::open_tree(
+            parent,
+            path,
+            deadline,
+            true,
+            None,
+            true,
+            CleanupTreeAccess::Exclusive,
+        )
+    }
+
+    /// The caller holds a worktree write guard through removal. Its readers
+    /// deny writes but share DELETE so verified names can be unlinked.
+    pub(crate) fn open_guarded_cache(
+        parent: std::sync::Arc<Directory>,
+        path: &Path,
+        deadline: std::time::Instant,
+    ) -> Result<Self> {
+        Self::open_tree(
+            parent,
+            path,
+            deadline,
+            false,
+            None,
+            true,
+            CleanupTreeAccess::Guarded,
+        )
     }
 
     pub(crate) fn open_stand(
@@ -955,7 +997,7 @@ impl CleanupTree {
             false,
             Some(&mut stand),
             false,
-            false,
+            CleanupTreeAccess::Exclusive,
         )
     }
 
@@ -965,7 +1007,15 @@ impl CleanupTree {
         expected_identity: &str,
         deadline: std::time::Instant,
     ) -> Result<u64> {
-        let tree = Self::open_tree(parent, path, deadline, true, None, true, true)?;
+        let tree = Self::open_tree(
+            parent,
+            path,
+            deadline,
+            true,
+            None,
+            true,
+            CleanupTreeAccess::Measure,
+        )?;
         if tree.identity != expected_identity {
             return Err(Error::new(
                 ErrorCode::IdentityChanged,
@@ -988,7 +1038,7 @@ impl CleanupTree {
         cargo_links: bool,
         mut stand: Option<&mut StandTreeScan<'_>>,
         cache: bool,
-        measure: bool,
+        access: CleanupTreeAccess,
     ) -> Result<Self> {
         if stand.is_none()
             && let Some(name) = path.file_name().and_then(|name| name.to_str())
@@ -999,7 +1049,7 @@ impl CleanupTree {
             return Err(refused());
         }
         let name = path.file_name().ok_or_else(refused)?;
-        let root = open_tree_entry(parent.handle(), name, true, measure).map_err(|error| {
+        let root = open_tree_entry(parent.handle(), name, true, access).map_err(|error| {
             if stand.is_some() && error.kind() == std::io::ErrorKind::NotFound {
                 return stand_identity_changed();
             }
@@ -1015,10 +1065,10 @@ impl CleanupTree {
             return Err(stand_identity_changed());
         }
         let cache_tag = if cache {
-            let mut tag = if measure {
+            let mut tag = if access == CleanupTreeAccess::Measure {
                 native::open_measure_file(&root, std::ffi::OsStr::new(CACHE_TAG_NAME))
             } else {
-                native::open_cleanup(&root, std::ffi::OsStr::new(CACHE_TAG_NAME), false)
+                open_tree_entry(&root, std::ffi::OsStr::new(CACHE_TAG_NAME), false, access)
             }
             .map_err(cleanup_open_error)?;
             if !valid_cache_tag(&mut tag) {
@@ -1033,13 +1083,13 @@ impl CleanupTree {
             entries: Vec::new(),
             scanned: 1,
             cache,
-            measure,
+            access,
             identity,
             bytes: cache_tag.as_ref().map_or(0, |(bytes, _)| *bytes),
             contains_daemon_lock: false,
         };
         let mut links = cargo_links
-            .then(|| hard_links::Scan::new(&root, path, measure))
+            .then(|| hard_links::Scan::new(&root, path, access == CleanupTreeAccess::Measure))
             .transpose()?;
         tree.visit(
             &root,
@@ -1157,7 +1207,7 @@ impl CleanupTree {
             } else {
                 None
             };
-            let child = open_tree_entry(directory, &name, is_dir, self.measure)
+            let child = open_tree_entry(directory, &name, is_dir, self.access)
                 .map_err(cleanup_open_error)?;
             if let Some(stand) = stand.as_deref_mut() {
                 if child_relative.as_deref() == Some(Path::new("repo/.git"))
@@ -1247,6 +1297,11 @@ impl CleanupTree {
         success_bytes: Option<u64>,
     ) -> std::result::Result<u64, (Box<Error>, u64)> {
         let mut removed = 0u64;
+        let delete = if self.access == CleanupTreeAccess::Guarded {
+            native::delete_guarded_entry
+        } else {
+            native::delete_cleanup_entry
+        };
         for entry in &self.entries {
             if let CleanupEntry::CargoLinks(group, _) = entry
                 && let Err(error) = group.validate()
@@ -1286,7 +1341,7 @@ impl CleanupTree {
                     tag_bytes,
                     directory,
                 } => {
-                    if native::delete_cleanup_entry(&tag).is_err() {
+                    if delete(&tag).is_err() {
                         return Err((
                             Box::new(Error::new(
                                 ErrorCode::Unknown,
@@ -1306,7 +1361,7 @@ impl CleanupTree {
                             removed,
                         ));
                     }
-                    if let Err(error) = native::delete_cleanup_entry(&directory) {
+                    if let Err(error) = delete(&directory) {
                         return Err((
                             Box::new(Error::new(
                                 ErrorCode::Unknown,
@@ -1353,7 +1408,7 @@ impl CleanupTree {
                             ));
                         }
                     }
-                    if let Err(error) = native::delete_cleanup_entry(&file) {
+                    if let Err(error) = delete(&file) {
                         return Err((
                             Box::new(Error::new(
                                 ErrorCode::Unknown,
@@ -1379,12 +1434,12 @@ fn open_tree_entry(
     parent: &File,
     name: &std::ffi::OsStr,
     directory: bool,
-    measure: bool,
+    access: CleanupTreeAccess,
 ) -> std::io::Result<File> {
-    if measure {
-        native::open_measure(parent, name, directory)
-    } else {
-        native::open_cleanup(parent, name, directory)
+    match access {
+        CleanupTreeAccess::Measure => native::open_measure(parent, name, directory),
+        CleanupTreeAccess::Exclusive => native::open_cleanup(parent, name, directory),
+        CleanupTreeAccess::Guarded => native::open_guarded_tree_entry(parent, name, directory),
     }
 }
 
@@ -1647,6 +1702,27 @@ mod native {
 
     pub(super) fn open_cleanup(parent: &File, name: &OsStr, directory: bool) -> io::Result<File> {
         open_mode(parent, name, directory, false, true, false)
+    }
+
+    pub(super) fn open_guarded_tree_entry(
+        parent: &File,
+        name: &OsStr,
+        directory: bool,
+    ) -> io::Result<File> {
+        open_relative(
+            parent,
+            name,
+            GENERIC_READ | DELETE | SYNCHRONIZE,
+            FILE_SHARE_READ,
+            FILE_OPEN,
+            FILE_SYNCHRONOUS_IO_NONALERT
+                | FILE_OPEN_REPARSE_POINT
+                | if directory {
+                    FILE_DIRECTORY_FILE
+                } else {
+                    FILE_NON_DIRECTORY_FILE
+                },
+        )
     }
 
     pub(super) fn open_lock(parent: &File, name: &OsStr) -> io::Result<File> {
@@ -1946,6 +2022,15 @@ mod native {
         delete_with_flags(
             file,
             FILE_DISPOSITION_FLAG_DELETE | FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE,
+        )
+    }
+
+    pub(super) fn delete_guarded_entry(file: &File) -> io::Result<()> {
+        delete_with_flags(
+            file,
+            FILE_DISPOSITION_FLAG_DELETE
+                | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS
+                | FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE,
         )
     }
 

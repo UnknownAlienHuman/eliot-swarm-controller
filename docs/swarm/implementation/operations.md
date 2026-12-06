@@ -68,18 +68,16 @@ worktree, Git refs, tracked files, and changes outside the declared scratch
 stay available. Stand expiry uses the registered stand identity, expiry, and
 custody evidence.
 
-Whole-worktree cleanup of a terminal Agent requires a clean checkout and proof
-that its current HEAD, retained HEAD reflog commits and local branch tips are
-reachable from direct remote-tracking refs. The recorded launch branch still
-identifies the removal receipt. A checkout can qualify after switching branches
-or detaching HEAD. The proof runs in the plan and again under the removal gate
-before Git runs its regular non-force removal.
+Whole-worktree cleanup of a terminal Agent keeps tracked changes and untracked
+nonignored files outside verified tagged caches. It permits ignored output.
+Cleanup checks the current HEAD and both commit IDs in every retained HEAD
+reflog record. Each checked commit must be reachable from a surviving local
+branch, tag or remote-tracking ref. The plan reports an unretained commit by
+ID. The recorded launch branch identifies the removal receipt.
 
-Git shares local branch refs across worktrees and does not record the creating
-worktree for all branch operations. Cleanup includes every local branch in
-that repository as a conservative inventory. An unpublished branch elsewhere
-in the repository can therefore keep a clean worktree and is named in the
-refusal. The proof uses fetched refs and compares exact commit ancestry.
+Under the removal gate, cleanup repeats the proof and clears nonignored tagged
+caches with the existing guarded cache remover. Git then performs its normal
+non-force removal.
 
 On Windows, the cleanup owner also sweeps rebuildable caches in retained managed worktrees.
 A child directory with a regular `CACHEDIR.TAG` bearing the

@@ -1621,30 +1621,6 @@ impl WorkspaceManager {
         {
             return removal_preflight_error(&error, "merge_proof");
         }
-        let (mutator, launch_tip) = if let Some(mutator) = missing_mutator {
-            (mutator, expected_tip.to_owned())
-        } else if cleanup_plan_tip(command).is_some() {
-            match git
-                .prepare_terminal_cleanup(preparation, expected_tip, deadline)
-                .await
-            {
-                Ok(prepared) => prepared,
-                Err(error) => return removal_preflight_error(&error, "content_proof"),
-            }
-        } else {
-            // Read the actual checkout under the removal gate before reserving
-            // the write. Git still performs ordinary non-force removal.
-            match timeout_at(
-                deadline,
-                git.prepare_remove(preparation, expected_tip, deadline),
-            )
-            .await
-            {
-                Ok(Ok(mutator)) => (mutator, expected_tip.to_owned()),
-                Ok(Err(error)) => return removal_preflight_error(&error, "git_prepare"),
-                Err(_) => return removal_unknown("workspace_remove_deadline"),
-            }
-        };
         if automatic {
             match crate::config::load_automation_config(&self.inner.data_root) {
                 Ok(config)
@@ -1660,6 +1636,48 @@ impl WorkspaceManager {
                 Err(error) => return removal_preflight_error(&error, "owner_read"),
             }
         }
+        let (mutator, launch_tip) = if let Some(mutator) = missing_mutator {
+            (mutator, expected_tip.to_owned())
+        } else if cleanup_plan_tip(command).is_some() {
+            let prepared = match git
+                .prepare_terminal_cleanup(preparation, expected_tip, deadline)
+                .await
+            {
+                Ok(prepared) => prepared,
+                Err(error) => return removal_preflight_error(&error, "content_proof"),
+            };
+            #[cfg(windows)]
+            let prepared = {
+                let mut prepared = prepared;
+                if let Some(caches) = prepared.caches.take() {
+                    if let Err(error) = Self::remove_terminal_tagged_caches(caches, deadline).await
+                    {
+                        return removal_preflight_error(&error, "tagged_caches");
+                    }
+                    prepared = match git
+                        .prepare_terminal_cleanup(preparation, expected_tip, deadline)
+                        .await
+                    {
+                        Ok(checked) => checked,
+                        Err(error) => return removal_preflight_error(&error, "content_proof"),
+                    };
+                }
+                prepared
+            };
+            (prepared.command, prepared.launch_tip)
+        } else {
+            // Git still performs ordinary non-force removal under the gate.
+            match timeout_at(
+                deadline,
+                git.prepare_remove(preparation, expected_tip, deadline),
+            )
+            .await
+            {
+                Ok(Ok(mutator)) => (mutator, expected_tip.to_owned()),
+                Ok(Err(error)) => return removal_preflight_error(&error, "git_prepare"),
+                Err(_) => return removal_unknown("workspace_remove_deadline"),
+            }
+        };
         let reservation = self.inner.store.lock().await.begin_workspace_git_effect(
             &command.id,
             preparation,
@@ -1806,6 +1824,41 @@ impl WorkspaceManager {
             }
         }
         Ok(())
+    }
+
+    /// Only nonignored caches need a separate removal before Git's ordinary
+    /// cleanliness check. The workspace write guard and slot gate are held
+    /// through this operation, as are the index protections used by cache GC.
+    #[cfg(windows)]
+    async fn remove_terminal_tagged_caches(
+        caches: crate::workspace_git::TerminalCleanupCaches,
+        deadline: Instant,
+    ) -> Result<()> {
+        use crate::platform::script_file::{CleanupTree, Directory};
+        tokio::task::spawn_blocking(move || {
+            let _locks = caches.git.lock_for_removal()?;
+            for (directory, identity) in caches.directories {
+                let (parent, path) = Directory::open(&directory)?.into_parent()?;
+                let tree =
+                    CleanupTree::open_guarded_cache(Arc::new(parent), &path, deadline.into_std())?;
+                if tree.identity != identity || tree.contains_daemon_lock {
+                    return Err(problem(
+                        ErrorCode::IdentityChanged,
+                        "tagged cache changed or contains protected custody",
+                    ));
+                }
+                tree.remove_cache(|| Instant::now() >= deadline)
+                    .map_err(|(error, _)| *error)?;
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|_| {
+            problem(
+                ErrorCode::Unavailable,
+                "tagged cache cleanup did not settle",
+            )
+        })?
     }
 
     async fn wait_git_sources_closed(
