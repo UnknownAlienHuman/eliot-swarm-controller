@@ -98,6 +98,18 @@ The queue can still recover a launch intent accepted before the plain Agent
 decision was persisted. Its original admission and frozen successor launch
 remain under their existing IDs.
 
+Control journal compatibility version 2 accepts bound launch controls. The original Task
+admission owns the checkout, Git common directory, qualified executor route,
+base commit and requested worktree branch. Claim and Start enforce those
+bindings after restart and after an edit replaces an unsent Start. The
+Workspace still uses the generated path for its exact Attempt and verifies
+the requested branch at that path. A stopped predecessor can supply a
+verified handoff tip with the original comparison base.
+
+The launch writer may emit bound controls after the previous release can
+enforce them. Readers 0 and 1 reject the bound control method during rollback
+preflight. Existing launch controls retain their original encoding.
+
 ### Запуск Task
 
 1. Прочитать профиль и Git без нативных эффектов; эти данные — предварительные, условия перепроверяются транзакционно.
