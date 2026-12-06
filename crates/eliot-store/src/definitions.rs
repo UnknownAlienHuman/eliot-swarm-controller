@@ -1101,6 +1101,19 @@ pub(super) fn resolve_route(
             .iter()
             .find(|route| route.id == original.route_id)
         {
+            // An isolated provider probe can carry the qualified Task route
+            // identity. Ordinary Agent bindings use their own profile digest.
+            if agent.is_automatic_provider_probe()
+                && original.harness == agent.harness
+                && original.process_profile_id == agent.profile
+                && model == Some(original.model.as_str())
+                && let Some(record) = latest_qualification(conn, &route.id)?
+                && record.refusal.is_none()
+                && record.binding.target.matches_route(route)
+                && record.binding.accepted_route(original.routes_rev).as_ref() == Some(&original)
+            {
+                return Ok(original);
+            }
             if original.scope()? != bind(route).scope()? {
                 return Err(Error::new(
                     ErrorCode::Conflict,
