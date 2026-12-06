@@ -844,6 +844,8 @@ impl RemoteFence {
         reply_to_delivery: Option<&str>,
         (id, digest): (&str, &[u8]),
     ) -> Result<VerifiedRemoteScope> {
+        // A denied Grant must return before any delivery or receipt lookup.
+        let grant = self.verify_grant_tx(tx, method)?;
         let mut participants = agents.to_vec();
         if let Some(reply) = reply_to_delivery {
             let source: Option<(String, i64)> = tx
@@ -868,7 +870,7 @@ impl RemoteFence {
                 _ => return Err(remote_scope_refusal()),
             }
         }
-        self.verify_tx(tx, method, RemoteScope::Agents(&participants))
+        Self::verify_scope_tx(tx, method, RemoteScope::Agents(&participants), &grant)
     }
 
     /// Verify current Grant and scope inside the mutation transaction.
@@ -878,6 +880,15 @@ impl RemoteFence {
         method: &str,
         scope: RemoteScope<'_>,
     ) -> Result<VerifiedRemoteScope> {
+        let grant = self.verify_grant_tx(tx, method)?;
+        Self::verify_scope_tx(tx, method, scope, &grant)
+    }
+
+    fn verify_grant_tx(
+        &self,
+        tx: &Transaction<'_>,
+        method: &str,
+    ) -> Result<core::RemoteAccessGrant> {
         let grant = (self.load)(&self.identity)?;
         let method_decl = core::api::discovery::method(method).ok_or_else(|| {
             Error::new(
@@ -905,6 +916,15 @@ impl RemoteFence {
                 "remote access grant does not authorize this mutation",
             ));
         }
+        Ok(grant)
+    }
+
+    fn verify_scope_tx(
+        tx: &Transaction<'_>,
+        method: &str,
+        scope: RemoteScope<'_>,
+        grant: &core::RemoteAccessGrant,
+    ) -> Result<VerifiedRemoteScope> {
         let mut projects = Vec::new();
         let mut task_disables_review = false;
         match scope {
