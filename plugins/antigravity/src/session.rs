@@ -15,7 +15,7 @@ use eliot_plugin::{
         SessionResumeParams,
     },
     event_actor::wait_for_status,
-    native_transport::process_birth_boundary,
+    native_transport::{NativeFrameReceiver, process_birth_boundary},
     session::{
         ModelSelection, interrupt_settlement_outcome, native_no_write, register_native_process,
         unknown_snapshot, with_claimed_context, with_context_points,
@@ -25,7 +25,7 @@ use eliot_plugin::{
 };
 use serde_json::{Value, json};
 use tokio::{
-    sync::{Mutex, mpsc, oneshot, watch},
+    sync::{Mutex, oneshot, watch},
     task::JoinHandle,
     time::{Instant, timeout_at},
 };
@@ -216,7 +216,7 @@ pub(crate) struct Session {
     native: AgyProcess,
     client: AgyClient,
     state: Shared,
-    frames: Option<mpsc::Receiver<AgyFrame>>,
+    frames: Option<NativeFrameReceiver<AgyFrame>>,
     stream: watch::Receiver<StreamState>,
     task: Option<JoinHandle<()>>,
     hooks: Option<HookServer>,

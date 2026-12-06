@@ -13,7 +13,7 @@ use std::process::ExitStatus;
 
 use serde_json::Value;
 use tokio::{
-    sync::{mpsc, watch},
+    sync::watch,
     time::{Instant, timeout_at},
 };
 
@@ -21,8 +21,8 @@ use eliot_core::{Error, Result, SecretPolicy, StderrSnapshot};
 use eliot_plugin::{
     StderrView,
     native_transport::{
-        NativeChild, NativeLabels, NativeLaunch, NativeWriter, PendingCalls, PumpAction, PumpMode,
-        StreamState, encode_frame, spawn_pumped,
+        NativeChild, NativeFrameReceiver, NativeLabels, NativeLaunch, NativeWriter, PendingCalls,
+        PumpAction, PumpMode, StreamState, encode_frame, spawn_pumped,
     },
 };
 
@@ -60,7 +60,7 @@ pub(crate) struct ClaudeClient {
 pub(crate) struct ClaudeProcess {
     pub transport: NativeChild,
     client: ClaudeClient,
-    frames: Option<mpsc::Receiver<ClaudeFrame>>,
+    frames: Option<NativeFrameReceiver<ClaudeFrame>>,
     stream: watch::Receiver<StreamState>,
 }
 
@@ -104,7 +104,7 @@ impl ClaudeProcess {
         self.client.clone()
     }
 
-    pub fn take_frames(&mut self) -> Result<mpsc::Receiver<ClaudeFrame>> {
+    pub fn take_frames(&mut self) -> Result<NativeFrameReceiver<ClaudeFrame>> {
         self.frames.take().ok_or_else(|| {
             Error::new(
                 ErrorCode::BadState,
