@@ -286,6 +286,8 @@ impl StoreLock {
     }
 }
 
+pub(crate) mod variable_writes;
+
 struct StoreWait(Instant);
 
 impl Drop for StoreWait {
