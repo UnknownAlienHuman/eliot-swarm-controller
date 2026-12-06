@@ -423,7 +423,7 @@ ACP `compaction_update` and `compaction_summary_chunk` carry a session compactio
 ID, not a prompt or turn ID; transcript `SYSTEM/CHECKPOINT/DONE` rows also lack
 prompt identity. These updates and checkpoints therefore never establish a
 normalized compaction fact, including when they arrive during a pending prompt.
-Checkpoint scanning remains active for identity coverage and gap reporting.
+Swarm uses retained Runtime records for historical readback.
 Automatic compaction is not normalized without exact prompt/turn evidence. See
 the [ACP session compaction protocol](https://agentclientprotocol.com/rfds/session-compaction).
 `agy acp --help` exposes startup flags but no ACP update payload schema, so no

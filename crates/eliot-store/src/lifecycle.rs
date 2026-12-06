@@ -779,7 +779,13 @@ impl Store {
                     ),
                 ));
             }
-            if let Some(turn) = unproven_stop_turn_on(&tx, &record)? {
+            let runtime_already_exited = record.command.principal == "owner"
+                && record.command.args.get("update_stop_preparation").is_none()
+                && failed_basis.is_none()
+                && proof.is_complete()
+                && outcome.get("stop_basis").and_then(Value::as_str)
+                    == Some("runtime_already_exited");
+            if !runtime_already_exited && let Some(turn) = unproven_stop_turn_on(&tx, &record)? {
                 let mut events = Vec::new();
                 defer_stop_turn_tx(
                     &tx,
@@ -893,16 +899,28 @@ impl Store {
                 now,
                 &mut events,
             )?;
-            apply_settle_agent_transition(
-                &tx,
-                &record,
-                CommandState::Applied,
-                id,
-                false,
-                None,
-                now,
-                &mut events,
-            )?;
+            if runtime_already_exited {
+                stop_agent_tx(
+                    &tx,
+                    agent_num,
+                    generation,
+                    id,
+                    now,
+                    &mut events,
+                    StopSettlement::RuntimeAlreadyExited,
+                )?;
+            } else {
+                apply_settle_agent_transition(
+                    &tx,
+                    &record,
+                    CommandState::Applied,
+                    id,
+                    false,
+                    None,
+                    now,
+                    &mut events,
+                )?;
+            }
             let command = load_command(&tx, id)?.ok_or_else(|| {
                 Error::new(ErrorCode::SourceIntegrity, "settled stop disappeared")
             })?;
@@ -2287,6 +2305,7 @@ enum StopSettlement {
     Live,
     Historical,
     Restart,
+    RuntimeAlreadyExited,
 }
 
 fn settle_lost_stop_after_owned_exit_inner(
@@ -2363,20 +2382,56 @@ fn stop_agent_tx(
             "stop command disappeared during settlement",
         )
     })?;
-    if settlement != StopSettlement::Restart && unproven_stop_turn_on(tx, &stop)?.is_some() {
+    if settlement != StopSettlement::Restart
+        && settlement != StopSettlement::RuntimeAlreadyExited
+        && unproven_stop_turn_on(tx, &stop)?.is_some()
+    {
         return Err(Error::new(
             ErrorCode::Unknown,
             "Stop requires the captured turn's terminal outcome",
         ));
     }
-    let owner_stop = settlement == StopSettlement::Live && stop.command.principal == "owner";
+    let owner_stop = matches!(
+        settlement,
+        StopSettlement::Live | StopSettlement::RuntimeAlreadyExited
+    ) && stop.command.principal == "owner";
     let captured_turn = stop.expected_turn_id.as_deref().filter(|_| owner_stop);
+    if settlement == StopSettlement::RuntimeAlreadyExited {
+        let active_turn = agent.active_turn.as_deref();
+        let legacy_latest = if captured_turn.is_none() && active_turn.is_none() {
+            unproven_stop_turn_on(tx, &stop)?
+        } else {
+            None
+        };
+        let mut marked = std::collections::HashSet::new();
+        for turn_id in active_turn
+            .into_iter()
+            .chain(captured_turn)
+            .chain(legacy_latest.as_deref())
+        {
+            let has_terminal_result =
+                load_turn(tx, agent_num, generation, turn_id)?.is_some_and(|turn| {
+                    turn.state == core::TurnState::Completed
+                        && turn
+                            .outcome
+                            .and_then(core::TurnOutcome::terminal_status)
+                            .is_some()
+                });
+            if marked.insert(turn_id.to_owned()) && !has_terminal_result {
+                mark_stop_turn_unknown_tx(
+                    tx, agent_num, generation, command_id, turn_id, now, events,
+                )?;
+            }
+        }
+    }
     if let Some(turn_id) = agent.active_turn.as_deref() {
         super::native_events::settle_unfinished_tools_tx(
             tx, &agent, agent_num, turn_id, now, events,
         )?;
     }
-    if let Some(turn_id) = captured_turn {
+    if settlement != StopSettlement::RuntimeAlreadyExited
+        && let Some(turn_id) = captured_turn
+    {
         settle_owner_interrupted_turn_tx(
             tx,
             (agent_num, generation, turn_id),

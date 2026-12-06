@@ -64,7 +64,10 @@ impl WorkspaceManager {
         let expected_path = self.inner.data_root.join("worktrees").join(&branch);
         let expected_path = expected_path.to_str().ok_or_else(identity_changed)?;
         if input.project != workspace.project_id
-            || input.requested_branch != branch
+            || input.requested_branch
+                != self
+                    .task_workspace_branch(&workspace.scope, workspace.attempt.role)
+                    .await?
             || workspace_path_key(&input.worktree_path) != workspace_path_key(expected_path)
         {
             return Err(identity_changed());

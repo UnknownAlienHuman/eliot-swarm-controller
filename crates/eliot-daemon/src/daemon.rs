@@ -427,6 +427,7 @@ struct DaemonRuntime {
 /// shutdown drain. Task sets precede their shutdown senders so abort-on-drop
 /// preserves ownership if normal draining cannot complete.
 struct DaemonSupervision {
+    store: crate::rpc_latency::StoreHandle,
     connections: JoinSet<()>,
     overload_responders: JoinSet<()>,
     progress: watch::Receiver<u64>,
@@ -724,6 +725,7 @@ async fn spawn_workers(
         cloud_mcp_config,
         attention_config,
     } = runtime;
+    let bus = capacity.bus.clone();
     let listener = IpcListener::bind(data_dir, daemon_lock).await?;
     logging::record(&policy, "daemon.ipc_bound", &[], None);
     let info = {
@@ -886,6 +888,7 @@ async fn spawn_workers(
         },
     ));
     let task_controller_router = router.clone();
+    let task_events = bus.clone();
     workers.spawn(crate::daemon::workers::supervise(
         Router::TASK_CONTROLLER,
         worker_reporter.clone(),
@@ -893,9 +896,10 @@ async fn spawn_workers(
         move |shutdown: watch::Receiver<bool>| {
             let router = task_controller_router.clone();
             let workspaces = workspaces.clone();
+            let bus = task_events.clone();
             async move {
                 let result = router
-                    .run_task_controller(&workspaces, shutdown.clone())
+                    .run_task_controller(&workspaces, &bus, shutdown.clone())
                     .await;
                 crate::daemon::workers::from_result(result, &shutdown)
             }
@@ -1019,6 +1023,7 @@ async fn spawn_workers(
     });
     let operations_router = router.clone();
     let operations_root = data_dir.path().to_path_buf();
+    let operations_bus = bus.clone();
     workers.spawn(crate::daemon::workers::supervise(
         "project_operations",
         worker_reporter.clone(),
@@ -1026,9 +1031,11 @@ async fn spawn_workers(
         move |shutdown: watch::Receiver<bool>| {
             let router = operations_router.clone();
             let data_root = operations_root.clone();
+            let bus = operations_bus.clone();
             async move {
                 let result =
-                    automation::run_project_operations(router, data_root, shutdown.clone()).await;
+                    automation::run_project_operations(router, bus, data_root, shutdown.clone())
+                        .await;
                 crate::daemon::workers::from_result(result, &shutdown)
             }
         },
@@ -1077,7 +1084,7 @@ async fn spawn_workers(
         worker_stop.subscribe(),
         move |shutdown| {
             let router = switch_router.clone();
-            let events = router.subscribe_events();
+            let events = bus.subscribe();
             let reporter = switch_reporter.clone();
             async move {
                 reporter.running("provider_switch");
@@ -1131,6 +1138,7 @@ async fn spawn_workers(
     let progress = router.progress_receiver();
     let connections = JoinSet::new();
     Ok(DaemonSupervision {
+        store,
         connections,
         overload_responders: JoinSet::new(),
         progress,
@@ -1525,6 +1533,7 @@ async fn shutdown_supervision(
     outcome: Result<()>,
 ) -> Result<()> {
     let DaemonSupervision {
+        store,
         router,
         policy,
         workers,
@@ -1544,7 +1553,7 @@ async fn shutdown_supervision(
     if outcome.is_err() {
         router.request_force().await;
     }
-    router.finish_var_writes().await;
+    store.finish_var_writes().await;
     cloud_mcp_shutdown.cancel();
     while let Some(joined) = cloud_mcp_tasks.join_next().await {
         match joined {
@@ -1805,13 +1814,32 @@ async fn serve_connection_with_write_timeout(
                             // rate-limited, at the refusal site; a line per
                             // poll would bury the log.
                             if !crate::router::is_interactive_desktop_refusal(&error) {
+                                let mut ids = [
+                                    ("principal", context.principal.as_str()),
+                                    ("method", context.method.as_str()),
+                                    ("", ""),
+                                ];
+                                let id_count = if context.method == "command.get"
+                                    && context.principal != "unauthenticated"
+                                    && let Some(command_id) = request
+                                        .params
+                                        .pointer("/_payload/id")
+                                        .and_then(Value::as_str)
+                                        .filter(|id| {
+                                            ulid::Ulid::from_string(
+                                                id.strip_suffix("/send").unwrap_or(id),
+                                            )
+                                            .is_ok()
+                                        }) {
+                                    ids[2] = ("command_id", command_id);
+                                    3
+                                } else {
+                                    2
+                                };
                                 logging::record(
                                     &policy,
                                     "rpc.error",
-                                    &[
-                                        ("principal", context.principal.as_str()),
-                                        ("method", context.method.as_str()),
-                                    ],
+                                    &ids[..id_count],
                                     Some(&error),
                                 );
                             }

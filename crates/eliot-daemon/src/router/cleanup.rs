@@ -113,7 +113,65 @@ pub(crate) fn remove_dir_all(parent: &Directory, path: &Path) -> std::io::Result
     }
     // The standard recursive remover opens children without following links.
     // Its absolute ancestors are pinned on Windows, and Linux uses the directory fd.
+    #[cfg(target_os = "linux")]
+    refuse_mount_at_or_under(&path)?;
     std::fs::remove_dir_all(path)
+}
+
+/// The standard remover descends into mounted directories and empties them.
+/// Refuse a target that is or contains a mount point and leave it in place.
+/// A mount made between this read and the removal is outside this check.
+#[cfg(target_os = "linux")]
+fn refuse_mount_at_or_under(pinned: &Path) -> std::io::Result<()> {
+    use std::os::unix::ffi::OsStringExt;
+
+    let (Some(parent), Some(name)) = (pinned.parent(), pinned.file_name()) else {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    };
+    // The pinned parent's current location, in the namespace mountinfo uses.
+    let target = std::fs::read_link(parent)?.join(name);
+    for line in std::fs::read("/proc/self/mountinfo")?.split(|byte| *byte == b'\n') {
+        let Some(field) = line.split(|byte| *byte == b' ').nth(4) else {
+            continue;
+        };
+        let point = PathBuf::from(std::ffi::OsString::from_vec(unescape_mountinfo(field)));
+        if point.starts_with(&target) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::ResourceBusy,
+                format!(
+                    "{} is or contains the mount point {}; recursive removal refused",
+                    target.display(),
+                    point.display()
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Decode the kernel's octal escapes (`\040` for a space) in a mountinfo path.
+#[cfg(target_os = "linux")]
+fn unescape_mountinfo(field: &[u8]) -> Vec<u8> {
+    let mut decoded = Vec::with_capacity(field.len());
+    let mut index = 0;
+    while index < field.len() {
+        let octal = field
+            .get(index + 1..index + 4)
+            .filter(|_| field[index] == b'\\')
+            .and_then(|digits| std::str::from_utf8(digits).ok())
+            .and_then(|digits| u8::from_str_radix(digits, 8).ok());
+        match octal {
+            Some(byte) => {
+                decoded.push(byte);
+                index += 4;
+            }
+            None => {
+                decoded.push(field[index]);
+                index += 1;
+            }
+        }
+    }
+    decoded
 }
 
 /// Called under exclusive cache custody, with no unsettled CheckRun writer.
@@ -348,7 +406,82 @@ fn check_worktree_artifact(
     Ok(())
 }
 
-pub(super) fn private_chat_root(path: &Path) -> Result<PathBuf> {
+pub(super) fn prepare_chat_root(
+    data_root: &Path,
+    path: &Path,
+    derived: bool,
+) -> Result<(PathBuf, Option<String>)> {
+    use eliot_client::data_dir::{path_comparison_key, resolve_existing_prefix};
+
+    if !derived || crate::config::stand_store_root(data_root)?.is_none() {
+        return Ok((private_chat_root(path)?, None));
+    }
+    let owner = resolve_existing_prefix(&crate::config::owner_chats_root()?)
+        .map_err(|_| Error::new(ErrorCode::Unavailable, "Owner chat root unavailable"))?;
+    if path_comparison_key(path) == path_comparison_key(&owner) {
+        return Ok((private_chat_root(path)?, None));
+    }
+    let (parent, name) = path
+        .parent()
+        .zip(path.file_name().and_then(|name| name.to_str()))
+        .ok_or_else(|| Error::new(ErrorCode::Invalid, "stand chat root parent absent"))?;
+    if !parent.exists() {
+        private_chat_root(parent)?;
+    }
+    let parent = Directory::open(parent)?;
+    let stand = resolve_existing_prefix(data_root)
+        .map_err(|_| Error::new(ErrorCode::Unavailable, "stand root unavailable"))?;
+    let stand = path_comparison_key(&stand);
+    let chat = path_comparison_key(path);
+    if chat.starts_with(&stand) || stand.starts_with(&chat) {
+        return Err(Error::new(
+            ErrorCode::Invalid,
+            "stand chat root overlaps the daemon data directory",
+        ));
+    }
+    let directory =
+        match crate::stand_cleanup::prepare_stand_chat_directory(data_root, &parent, name, None)? {
+            // A recorded root still passes the same private-directory check.
+            Some(directory) => {
+                private_chat_root(&directory.path)?;
+                directory
+            }
+            None => Directory::open(&private_chat_root(path)?)?,
+        };
+    if directory.stand_chat_identity()?.is_none() {
+        return Err(Error::new(
+            ErrorCode::Unsupported,
+            "stand chat filesystem cannot identify directory incarnations; configure daemon.chats_root explicitly",
+        ));
+    }
+    Ok((directory.path.clone(), Some(directory.identity()?)))
+}
+
+fn create_chat_directory(path: &Path) -> Result<bool> {
+    #[cfg(windows)]
+    {
+        crate::platform::windows::create_private_directory(path)
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        match std::fs::DirBuilder::new().mode(0o700).create(path) {
+            Ok(()) => Ok(true),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+            Err(error) => Err(Error::new(
+                ErrorCode::PlatformIo,
+                format!("create chat directory: {error}"),
+            )),
+        }
+    }
+    #[cfg(not(any(windows, unix)))]
+    Err(Error::new(
+        ErrorCode::Unsupported,
+        "private chat directories are unsupported",
+    ))
+}
+
+fn private_chat_root(path: &Path) -> Result<PathBuf> {
     #[cfg(windows)]
     crate::platform::windows::ensure_private_root(path)?;
     #[cfg(unix)]
@@ -906,27 +1039,39 @@ impl Router {
             .parent()
             .ok_or_else(|| Error::new(ErrorCode::Invalid, "chat parent absent"))?;
         let parent = crate::platform::script_file::Directory::open(parent)?;
-        #[cfg(windows)]
-        if !crate::platform::windows::create_private_directory(path)? {
+        let stand_parent_identity = command
+            .args
+            .get(eliot_store::STAND_CHAT_PARENT_IDENTITY_ARG)
+            .and_then(Value::as_str);
+        if let Some(expected) = stand_parent_identity
+            && parent.identity()? != expected
+        {
             return Err(Error::new(
-                ErrorCode::Conflict,
-                "chat directory already exists",
+                ErrorCode::IdentityChanged,
+                "stand chat parent changed after admission",
             ));
         }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::DirBuilderExt;
-            std::fs::DirBuilder::new()
-                .mode(0o700)
-                .create(path)
-                .map_err(|_| {
-                    Error::new(
-                        ErrorCode::Conflict,
-                        "chat directory could not be exclusively created",
-                    )
-                })?;
-        }
-        let directory = crate::platform::script_file::Directory::open(&private_chat_root(path)?)?;
+        let already_exists = || Error::new(ErrorCode::Conflict, "chat directory already exists");
+        let directory = if let Some(expected) = stand_parent_identity {
+            let name = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .ok_or_else(|| Error::new(ErrorCode::Invalid, "chat directory name absent"))?;
+            let directory = crate::stand_cleanup::prepare_stand_chat_directory(
+                &self.inner.data_root,
+                &parent,
+                name,
+                Some(expected),
+            )?
+            .ok_or_else(already_exists)?;
+            private_chat_root(&directory.path)?;
+            directory
+        } else {
+            if !create_chat_directory(path)? {
+                return Err(already_exists());
+            }
+            Directory::open(&private_chat_root(path)?)?
+        };
         drop(parent);
         self.inner
             .store
@@ -2937,6 +3082,8 @@ impl Router {
                 &mut after,
                 retention_ms,
                 &policy,
+                #[cfg(windows)]
+                remove_runtime_temp,
             );
             (after, result)
         })
@@ -4737,6 +4884,31 @@ impl Router {
         }
         Ok(!heads.stdout.is_empty())
     }
+}
+
+#[cfg(windows)]
+fn remove_runtime_temp(parent: Arc<Directory>, name: &str, identity: &str) -> Result<()> {
+    let path = parent.path.join(name);
+    match std::fs::symlink_metadata(&path) {
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(_) => {
+            return Err(Error::new(
+                ErrorCode::Unavailable,
+                "Runtime temporary directory could not be inspected",
+            ));
+        }
+    }
+    let deadline = std::time::Instant::now() + CLEANUP_PLAN_MAX_PREFLIGHT;
+    let tree = CleanupTree::open(parent, &path, deadline, true)?;
+    if tree.creation_identity()? != identity || tree.contains_daemon_lock {
+        return Err(Error::new(
+            ErrorCode::IdentityChanged,
+            "Runtime temporary directory custody changed",
+        ));
+    }
+    tree.remove(|| std::time::Instant::now() >= deadline)?;
+    Ok(())
 }
 
 struct TerminalScratchRefusal {

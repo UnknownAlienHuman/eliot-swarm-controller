@@ -352,7 +352,7 @@ struct MusePlugin {
 enum HostLoopEvent {
     Request(Option<(RpcRequest, PeerClient)>),
     NativeExit,
-    ForceModelStop,
+    ContainRuntime,
     DaemonLost(Result<()>),
 }
 
@@ -461,11 +461,11 @@ pub(crate) async fn run_attached(
                 ) => HostLoopEvent::NativeExit,
                 () = async {
                     if let Some(events) = events {
-                        events.wait_for_model_stop().await;
+                        events.wait_for_containment().await;
                     } else {
                         std::future::pending::<()>().await;
                     }
-                } => HostLoopEvent::ForceModelStop,
+                } => HostLoopEvent::ContainRuntime,
                 request = requests.recv() => HostLoopEvent::Request(request),
             }
         };
@@ -481,12 +481,8 @@ pub(crate) async fn run_attached(
                 native_endpoint_retired = true;
                 break;
             }
-            HostLoopEvent::ForceModelStop => {
-                if let Some(session) = plugin.session.as_mut() {
-                    native_retirement =
-                        terminate_session(session, true, Instant::now() + RPC_TIMEOUT).await;
-                    session.events.close().await;
-                }
+            HostLoopEvent::ContainRuntime => {
+                native_retirement = plugin.shutdown_paths(false).await.map(|_| ());
                 native_endpoint_retired = true;
                 break;
             }
@@ -4685,7 +4681,7 @@ fn muse_manifest() -> PluginManifest {
             discover: false,
             observe: false,
             start_requires_input: false,
-            native_children: true,
+            native_children: false,
             task_live_edits: true,
         },
         BTreeMap::from([(

@@ -4,7 +4,7 @@ pub(crate) mod schedule;
 
 pub(crate) use schedule::parse_positive_duration_ms;
 
-use crate::{logging, router::Router};
+use crate::{bus::Bus, logging, router::Router};
 use eliot_core::{
     Error, ErrorCode, Result, SecretPolicy,
     api::{ProjectGitView, ProjectRegistrationView},
@@ -64,25 +64,7 @@ pub(crate) async fn check_legacy_automation_cutover(
         ));
     }
 
-    let automation_config = crate::config::load_automation_config(data_root)?;
-    if let Some((assignment, _)) = automation_config
-        .assignments
-        .iter()
-        .find(|(_, assignment)| assignment.enabled)
-    {
-        return Err(Error::new(
-            ErrorCode::Unsupported,
-            format!(
-                "legacy automation cutover is blocked by enabled assignment `{assignment}`. Move it to a supported accepted trigger before restarting"
-            ),
-        ));
-    }
-    if !automation_config.run.interpreters.is_empty() || !automation_config.run.run_env.is_empty() {
-        return Err(Error::new(
-            ErrorCode::Unsupported,
-            "legacy automation cutover is blocked by automation Run grants in config.toml",
-        ));
-    }
+    crate::config::load_automation_config(data_root)?;
 
     if let Some(file) = legacy_rule_file(&data_root.join("rules"), "owner")? {
         return Err(Error::new(
@@ -265,11 +247,12 @@ const PRIORITY_WAIT_LIMIT_MS: i64 = 30_000;
 
 pub(crate) async fn run_project_operations(
     router: Router,
+    bus: Bus,
     data_root: PathBuf,
     mut shutdown: watch::Receiver<bool>,
 ) -> Result<()> {
     let policy = router.secret_policy_snapshot();
-    let mut events = router.subscribe_events();
+    let mut events = bus.subscribe();
     let mut arbitration = router.launch_arbitration_receiver();
     let mut progress = router.progress_receiver();
     let mut reconcile = tokio::time::interval(PROJECT_OPERATIONS_INTERVAL);
@@ -343,7 +326,7 @@ pub(crate) async fn run_project_operations(
                     if matches!(event.kind.as_str(), "capacity.released" | "provider.hold_cleared" | "project.transferred") {
                         arbitration_requested = true;
                     }
-                    router.note_unknown(std::slice::from_ref(&event));
+                    bus.note_command_events(std::slice::from_ref(&event));
                     if let Err(error) = router.deliver_project_guard(&event).await {
                         logging::record(
                             &policy,

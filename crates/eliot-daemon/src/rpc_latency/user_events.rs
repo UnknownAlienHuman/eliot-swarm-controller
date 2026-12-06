@@ -1,11 +1,11 @@
 //! Store-owned FIFO dispatch for commands whose effect is a local event.
 use super::StoreLock;
 use crate::{bus::Bus, common::now_ms};
-use eliot_core::{Error, ErrorCode, Event};
+use eliot_core::{Error, ErrorCode};
 use eliot_plugin::sync::LockExt;
 use eliot_store::{GroupedUserEventOutcome, MAX_DISPATCH_GROUP, UserEventDispatch};
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{HashSet, VecDeque},
     sync::{
         Arc, Mutex,
         atomic::{AtomicU8, Ordering},
@@ -18,15 +18,6 @@ pub(crate) struct UserEventDispatchContext {
     pub force_mode: u8,
     pub secrets: Arc<Mutex<HashSet<String>>>,
     pub bus: Bus,
-    pub unknown_commands: Arc<Mutex<HashSet<String>>>,
-    pub unknown_causes: Arc<Mutex<HashMap<String, String>>>,
-}
-
-impl UserEventDispatchContext {
-    fn publish(&self, events: &[Event]) {
-        self.bus.publish(events);
-        crate::bus::note_unknown_commands(events, &self.unknown_commands, &self.unknown_causes);
-    }
 }
 
 /// One live waiter leads each group, so shutdown has no worker to join.
@@ -111,11 +102,11 @@ impl StoreLock {
         // writer can publish a later sequence.
         for outcome in &outcomes {
             if let Ok(change) = &outcome.dispatch {
-                context.publish(&change.events);
+                context.bus.publish_commands(&change.events);
                 if let Some(Ok(UserEventDispatch::Applied(events))) = &outcome.effect
                     && !events.is_empty()
                 {
-                    context.publish(events);
+                    context.bus.publish_commands(events);
                 }
             }
         }

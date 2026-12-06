@@ -7,9 +7,9 @@ use eliot_core::api::discovery::Checked;
 use eliot_core::api::{
     TaskAdoptRequest, TaskCancelRequest, TaskCreateRequest, TaskDefinition, TaskEditRequest,
     TaskGateDecisionRequest, TaskGateGetRequest, TaskGetRequest, TaskGetResponse,
-    TaskInfraFixedRequest, TaskInterruptRequest, TaskListRequest, TaskResumeRequest,
-    TaskSteerRequest, TaskStopRequest, TaskTurnControlGetRequest, TaskTurnControlReceipt,
-    TaskTurnControlState,
+    TaskInfraFixedRequest, TaskInterruptRequest, TaskListRequest, TaskManagerStartRequest,
+    TaskResumeRequest, TaskSteerRequest, TaskStopRequest, TaskTurnControlGetRequest,
+    TaskTurnControlReceipt, TaskTurnControlState,
 };
 use eliot_core::{
     ErrorCode, TaskFactKind, TaskFactReceipt, TaskFactRequest, TaskStopCallbackRequest,
@@ -352,6 +352,21 @@ async fn run_command(
                 return Err(Failure::new(2, "--id must match the adoption request ID"));
             }
             mutate_and_print!(&data_dir, json_output, request)
+        }
+        TaskCommand::ManagerStart {
+            task_id,
+            expected_rev,
+        } => {
+            let request = TaskManagerStartRequest {
+                id: mutation_id(supplied_id)?,
+                task_id,
+                expected_rev,
+            };
+            let response = super::support::mutate_checked(&data_dir, &request).await?;
+            let exit_code = if response.attempt.is_some() { 0 } else { 3 };
+            let result = super::support::encode_checked_reply(&request, &response)?;
+            print_value(&result, json_output);
+            Ok(exit_code)
         }
         TaskCommand::Edit {
             task_id,

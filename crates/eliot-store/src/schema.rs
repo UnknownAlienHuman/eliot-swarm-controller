@@ -1,7 +1,7 @@
 use super::*;
 use eliot_core::ErrorCode;
 
-pub(super) const CURRENT_SCHEMA_VERSION: i64 = CLEANUP_CORRUPT_ARTIFACT_INDEX_VERSION;
+pub(super) const CURRENT_SCHEMA_VERSION: i64 = LEGACY_JOURNAL_READBACK_VERSION;
 const HARNESS_CHECK_SCHEMA_VERSION: i64 = 112;
 const WORK_TRUTH_VERSION: i64 = 113;
 const WORK_TRUTH_INTENT_VERSION: i64 = 114;
@@ -95,6 +95,8 @@ const EVENT_COMPACTION_COVERAGE_VERSION: i64 = 202;
 const EVENT_COMPACTION_KIND_VERSION: i64 = 203;
 const CLEANUP_LISTING_INDEX_VERSION: i64 = 204;
 const CLEANUP_CORRUPT_ARTIFACT_INDEX_VERSION: i64 = 205;
+const AGENT_JOURNAL_CURSOR_VERSION: i64 = 206;
+const LEGACY_JOURNAL_READBACK_VERSION: i64 = 207;
 
 pub(super) fn validate_read_only_schema(connection: &Connection) -> Result<()> {
     let has_versions: bool = connection
@@ -4323,6 +4325,34 @@ impl Store {
                 "CREATE INDEX artifacts_cleanup_corrupt ON artifacts(seq)
                     WHERE NOT json_valid(body);",
                 Some(CLEANUP_CORRUPT_ARTIFACT_INDEX_VERSION),
+            )?;
+        }
+        if current < AGENT_JOURNAL_CURSOR_VERSION {
+            // Keep the legacy cutoff and both version markers in one transaction.
+            // A restart must never mistake a partial upgrade for an existing 206 Store.
+            self.migrate_sql(
+                &format!(
+                    "ALTER TABLE work_truth_cursor RENAME TO work_truth_cursor_legacy;
+                 CREATE TABLE work_truth_cursor (
+                     id INTEGER PRIMARY KEY,
+                     agent INTEGER UNIQUE REFERENCES agents(id) ON DELETE CASCADE,
+                     seq INTEGER NOT NULL,
+                     legacy_readback_through INTEGER,
+                     CHECK((id=1 AND agent IS NULL) OR (agent IS NOT NULL AND id=-agent))
+                 );
+                 INSERT INTO work_truth_cursor(id,seq,legacy_readback_through)
+                 SELECT id,seq,COALESCE((SELECT seq FROM sqlite_sequence WHERE name='events'),seq)
+                 FROM work_truth_cursor_legacy;
+                 DROP TABLE work_truth_cursor_legacy;
+                 ALTER TABLE git_checkpoints ADD COLUMN inherited_task_command TEXT;
+                 INSERT INTO schema_migrations(version) VALUES ({AGENT_JOURNAL_CURSOR_VERSION});"
+                ),
+                Some(LEGACY_JOURNAL_READBACK_VERSION),
+            )?;
+        } else if current < LEGACY_JOURNAL_READBACK_VERSION {
+            self.migrate_sql(
+                "ALTER TABLE work_truth_cursor ADD COLUMN legacy_readback_through INTEGER;",
+                Some(LEGACY_JOURNAL_READBACK_VERSION),
             )?;
         }
         Ok(())

@@ -32,6 +32,40 @@ pub fn permission_fallback<'a>(
     standing
 }
 
+/// Raw model evidence and its adapter-defined canonical identity.
+pub struct ObservedModel<'a> {
+    pub raw: &'a str,
+    pub canonical: &'a str,
+}
+
+pub enum ModelDisposition<'a> {
+    Unverified,
+    Verified(&'a str),
+    Contain {
+        requested: &'a str,
+        reported: &'a str,
+    },
+}
+
+/// Classify a provider response from a surface that can echo the selection
+/// when the actual model is absent. The adapter supplies canonical IDs.
+pub fn model_disposition<'a>(
+    requested: Option<ObservedModel<'a>>,
+    reported: Option<ObservedModel<'a>>,
+) -> ModelDisposition<'a> {
+    let Some(reported) = reported else {
+        return ModelDisposition::Unverified;
+    };
+    match requested {
+        Some(requested) if requested.raw == reported.raw => ModelDisposition::Unverified,
+        Some(requested) if requested.canonical != reported.canonical => ModelDisposition::Contain {
+            requested: requested.raw,
+            reported: reported.raw,
+        },
+        _ => ModelDisposition::Verified(reported.raw),
+    }
+}
+
 /// A turn can end normally after a definitive billing/quota refusal. The
 /// terminal reason still describes the native lifecycle; the task failed.
 pub fn terminal_outcome(

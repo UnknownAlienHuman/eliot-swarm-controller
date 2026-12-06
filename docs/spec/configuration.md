@@ -855,7 +855,6 @@ base movement notices have their own automation table.
 
 ```toml
 [automation]
-max_event_backlog = 100000
 auto_cleanup = true
 auto_cleanup_after = "7d"
 
@@ -863,9 +862,6 @@ auto_cleanup_after = "7d"
 enabled = true
 wake = true
 ```
-
-`max_event_backlog` is a positive signed 64-bit integer. It defaults to `100000`; zero,
-negative, wrong-type and unknown automation values are invalid.
 
 - Omitted `automation.auto_cleanup` enables guarded cleanup after the direct
   manager's graceful Stop of a completed child. The age-based sweep previews
@@ -2234,8 +2230,7 @@ streams disconnected.
 ### Agent archive
 
 The Owner can archive and unarchive Agents. Automatic retention acts on
-eligible Store records. Upgrades accept the former `[daemon.agent_retirement]`
-table for configuration compatibility.
+eligible Store records. Upgrades ignore the retired `[daemon.agent_retirement]` table.
 
 ### Agent restart policy
 

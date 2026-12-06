@@ -43,6 +43,10 @@ pub struct MethodsRequest {
     /// Include one-line method summaries.
     #[serde(default)]
     pub full: bool,
+    /// Include request and response JSON Schemas. Requires api.help authority.
+    /// The response byte bound may shorten the page and return a cursor.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub include_schemas: bool,
 }
 
 impl MethodsRequest {
@@ -149,6 +153,10 @@ pub struct MethodSummary {
     pub method: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub summary: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub request_schema: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub response_schema: Option<Value>,
 }
 
 #[derive(Clone, Debug, Serialize, JsonSchema)]
@@ -917,7 +925,7 @@ macro_rules! swarm_methods {
                 "Move one Agent subtree or all children to a controlled manager; Owner only.", {"id":$crate::api::discovery::EXAMPLE_ID,"agent":"a2","expected_generation":1,"parent":"a3","parent_generation":1};
             SwarmSwitch: "swarm.switch", $crate::api::SwitchRequest => $crate::api::SwitchResponse,
                 true, [Owner, Agent], false, 30, direct swarm_switch(request, principal, owner_process),
-                checked, "Move a task to a new session in its worktree; Owner anywhere, manager for a worker in scope; launch.project continues a chat in a project.", {"id":$crate::api::discovery::EXAMPLE_ID,"from":"a1","from_generation":1,"task_command":"retained-task","commands":[],"launch":{"harness":$crate::api::discovery::EXAMPLE_SWITCH_HARNESS,"model":"gemini-4-hydrogen-low"}};
+                checked, "Move Agent work to a new session; Owner anywhere, manager for a worker in scope. To start checked work in another Project, create a Task there.", {"id":$crate::api::discovery::EXAMPLE_ID,"from":"a1","from_generation":1,"task_command":"retained-task","commands":[],"launch":{"harness":$crate::api::discovery::EXAMPLE_SWITCH_HARNESS,"model":"gemini-4-hydrogen-low"}};
             SwarmHandoff: "swarm.handoff", $crate::api::HandoffRequest => $crate::api::HandoffResponse,
                 true, [Owner, Agent], false, 30, direct swarm_handoff(request, principal, owner_process),
                 checked, "Transfer caller-issued inputs only; Owner with children, manager in scope never moves them.", {"id":$crate::api::discovery::EXAMPLE_ID,"from":"a1","from_generation":1,"to":"a2","to_generation":1,"task_command":"retained-task","commands":[]};
@@ -938,7 +946,7 @@ macro_rules! swarm_methods {
                 "Bind an eligible local manager to a vacant project. Explicit Owner claims require the current assignment revision.", {"id":$crate::api::discovery::EXAMPLE_ID,"project":"project-1","manager":{"kind":"local","agent":"a1","generation":1},"expected_revision":0};
             ProjectAssignmentLaunch: "project.assignment.launch", $crate::api::ProjectAssignmentLaunchRequest => $crate::api::ProjectAssignmentResult,
                 true, [Owner], false, 30, direct project_assignment_launch(request, principal, owner_process),
-                "Reserve a free project and admit a manager launch in one transaction.", {"id":$crate::api::discovery::EXAMPLE_ID,"project":"project-1","profile":"chk-codex"};
+                "Reserve a free project and launch a plain project manager. Use task.create and task.manager.start for a managed Goal.", {"id":$crate::api::discovery::EXAMPLE_ID,"project":"project-1","profile":"chk-codex"};
             ProjectAssignmentRelease: "project.assignment.release", $crate::api::ProjectAssignmentReleaseRequest => $crate::api::ProjectAssignmentResult,
                 true, [Owner, Agent], false, 30, direct project_assignment_release(request, principal),
                 "Release the current manager by expected epoch.", {"id":$crate::api::discovery::EXAMPLE_ID,"project":"project-1","expected_epoch":1};
@@ -1011,6 +1019,9 @@ macro_rules! swarm_methods {
             GoalGet: "goal.get", $crate::api::GoalGetRequest => Option<$crate::api::GoalView>,
                 false, [Owner], false, 30, direct goal_get(request, principal),
                 checked, "Read the Eliot Goal for one Agent; null when it has none.", {"agent":"a1"};
+            GoalRetirementStatus: "goal.retirement_status", $crate::api::GoalRetirementStatusRequest => $crate::api::GoalRetirementStatus,
+                false, [Owner], false, 30, direct goal_retirement_status(request, principal),
+                checked, "Read the durable Agent Goal retirement gate; unknown or pending evidence keeps it undrained.", {};
             GoalPause: "goal.pause", $crate::api::GoalPauseRequest => $crate::api::GoalView,
                 true, [Owner], false, 30, direct goal_pause(request, principal),
                 checked, "Pause an Eliot Goal without replaying an uncertain round.", {"id":$crate::api::discovery::EXAMPLE_ID,"agent":"a1","reason":"Owner pause."};

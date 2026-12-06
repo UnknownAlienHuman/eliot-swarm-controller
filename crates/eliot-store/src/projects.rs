@@ -31,6 +31,22 @@ struct ProjectCommandBinding {
 }
 
 impl Store {
+    /// Registered project checkouts and their Git common directories in a
+    /// stopped daemon's Store, read without a writer.
+    pub fn list_project_checkouts_readonly(db_path: &Path) -> Result<Vec<(String, String)>> {
+        let Some(connection) = open_stopped_store_table(db_path, "project_registrations")? else {
+            return Ok(Vec::new());
+        };
+        let mut statement = connection
+            .prepare("SELECT checkout, repo_common_dir FROM project_registrations")
+            .map_err(sql_error!())?;
+        statement
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .map_err(sql_error!())?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(sql_error!())
+    }
+
     /// Add or replace one owner-approved project registration. A changed
     /// registration receives a fresh monotonic revision so admitted commands
     /// from the prior policy cannot cross dispatch.

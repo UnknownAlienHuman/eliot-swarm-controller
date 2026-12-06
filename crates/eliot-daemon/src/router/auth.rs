@@ -329,6 +329,16 @@ impl Router {
         let Principal::RemoteAccess(_, remote) = principal else {
             return Ok(None);
         };
+        let grant = self.current_remote_grant(remote, method)?;
+        Self::authorize_remote_scope_on(store, &grant, method, params)?;
+        Ok(Some(grant))
+    }
+
+    pub(super) fn current_remote_grant(
+        &self,
+        remote: &eliot_core::RemoteCallContext,
+        method: &str,
+    ) -> Result<RemoteAccessGrant> {
         let now = crate::common::now_ms();
         if remote.expires_at.saturating_mul(1_000) <= now.max(0) as u64 {
             return Err(Error::new(
@@ -339,8 +349,7 @@ impl Router {
         let grant =
             crate::config::active_cloud_access_grant(&self.inner.data_root, &remote.identity)?;
         authorize_remote_method(&grant, eliot_core::api::discovery::method(method), now)?;
-        Self::authorize_remote_scope_on(store, &grant, method, params)?;
-        Ok(Some(grant))
+        Ok(grant)
     }
 
     /// Check the Project scope of a remote manager call before its handler.

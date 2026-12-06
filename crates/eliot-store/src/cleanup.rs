@@ -513,6 +513,27 @@ impl Store {
             )?)
     }
 
+    /// Workspace helpers have a separate process owner from the Agent Runtime.
+    pub fn workspace_start_temp_quiescent(&self, agent: &str, generation: i64) -> Result<bool> {
+        self.ensure_committed_reads()?;
+        if self.get_workspace(agent)?.is_some_and(|workspace| {
+            workspace.target_generation == generation
+                && !matches!(
+                    workspace.phase,
+                    core::WorkspacePhase::Ready
+                        | core::WorkspacePhase::Failed
+                        | core::WorkspacePhase::Removed
+                )
+        }) {
+            return Ok(false);
+        }
+        self.connection.query_row(
+            "SELECT NOT EXISTS(SELECT 1 FROM processes WHERE owner = ?1 AND state IN ('running','unknown'))",
+            [format!("workspace:{agent}#{generation}")],
+            |row| row.get(0),
+        ).map_err(sql_error!())
+    }
+
     /// Identifies the narrow case where a retained unknown turn from an older
     /// generation is the only historical cleanup gate for a terminal worktree.
     pub fn cleanup_has_retained_unknown_turn(&self, artifact: &ArtifactView) -> Result<bool> {
@@ -607,6 +628,28 @@ impl Store {
         )?;
         commit_transaction(tx, &self.write_faulted)?;
         Ok(Some(event))
+    }
+
+    /// Artifact rows of a stopped daemon's Store, read without a writer.
+    pub fn list_artifacts_readonly(db_path: &Path) -> Result<Vec<ArtifactView>> {
+        let Some(connection) = open_stopped_store_table(db_path, "artifacts")? else {
+            return Ok(Vec::new());
+        };
+        let mut statement = connection
+            .prepare("SELECT body FROM artifacts")
+            .map_err(sql_error!())?;
+        let bodies = statement
+            .query_map([], |row| row.get::<_, String>(0))
+            .map_err(sql_error!())?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(sql_error!())?;
+        bodies
+            .iter()
+            .map(|body| {
+                serde_json::from_str(body)
+                    .map_err(|_| Error::new(ErrorCode::SourceIntegrity, "invalid artifact"))
+            })
+            .collect()
     }
 
     pub fn known_artifact_path(&self, path: &str) -> Result<Option<ArtifactView>> {
