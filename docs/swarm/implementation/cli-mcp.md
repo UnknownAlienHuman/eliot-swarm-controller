@@ -180,6 +180,8 @@ Launcher передаёт argv prefix и хвост после `--` отдель
 - `swarm_run(command, args)` — проверка схемы/полномочий и вызов того же диспетчера;
 - `swarm_read(command, args)` — только чтение через тот же диспетчер; мутация или неизвестный метод отклоняется структурированным `not_allowed` до вызова.
 
+`cleanup.plan` сохраняет план, `maintenance.run` применяет retention, а отладочный `daemon.panic_test` останавливает процесс. В реестре все три метода имеют `mutates=true`.
+
 Признак чтения выводится из реестра, отдельного списка нет: чтение — это запись METHODS с `mutates=false`. `task.list` и `task.get` объявлены чтением, как и `api.methods`/`api.help`, поэтому обнаружение работает и через `swarm_read`. Дескриптор `swarm_read` в списке инструментов несёт `readOnlyHint=true, destructiveHint=false, openWorldHint=false`; дескриптор `swarm_run` не менялся (`readOnlyHint=false`). Разрешённые чтения идут через тот же вызов диспетчера, что и `swarm_run`, поэтому principal, Grant, область проекта и аудит одинаковы для обоих инструментов.
 
 Это вызов зарегистрированных методов, не исполнение присланного JavaScript/Rust. Для remote_manager одновременно нужны principals, remote=true и действующий Grant для метода/проекта. SWARM_TASK, SWARM_GEN и SWARM_RUNTIME_SOCK — метки/адреса; полномочия выводятся из handshake с credential данного Attempt по [runtime.md](runtime.md), включая attempt_id. Одного peer UID или знания адреса недостаточно; агентский клиент не читает owner token.

@@ -3,6 +3,7 @@ use crate::data_dir::{DaemonInfo, DataDir};
 use crate::diagnostics::with_connect_hint;
 use crate::identity::{ClientIdentity, caller_identity_for_target};
 use eliot_core::ErrorCode;
+use eliot_core::api::discovery::is_mutation_id_method;
 use eliot_core::api::harness::HARNESS_UI_PROTOCOL_VERSION;
 use eliot_core::api::{
     CommandGetRequest, HarnessListRequest, HarnessListResponse, MAX_SWARM_WAIT_MS,
@@ -834,8 +835,10 @@ pub fn unreadable_daemon_result(method: &str) -> Error {
     let mut message = format!(
         "The daemon replied to {method} with a result this CLI cannot read. Use the CLI from the running daemon's release."
     );
-    if !is_read_only(method) {
+    if is_mutation_id_method(method) {
         message.push_str(" Read back the original mutation ID before retrying.");
+    } else if !is_read_only(method) {
+        message.push_str(" Verify the operation's outcome before retrying.");
     }
     Error::new(ErrorCode::Unknown, message).with_where("client.rpc.decode_result")
 }

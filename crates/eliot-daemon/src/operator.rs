@@ -10,7 +10,7 @@ use eliot_store::{AgentListFilter, Store};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-pub use crate::daemon::run_for_update_with_agent_mcp_url;
+pub use crate::daemon::{require_local_store_owner, run_for_update_with_agent_mcp_url};
 pub use crate::platform::binary_sha256;
 pub use crate::platform::data_dir::{DaemonLock, OperatorLock};
 pub use crate::stand_cleanup::{
@@ -391,6 +391,7 @@ pub fn select_stand_profiles(source: &[u8], names: &[String]) -> Result<Vec<u8>>
 }
 
 pub fn copy_stand_read_only(source: &Path, stand: &Path) -> Result<()> {
+    require_local_store_owner("stand copy")?;
     let target = stand.join(READ_ONLY_STAND_STORE);
     if read_only_stand_exists(stand)? {
         return Err(Error::new(
@@ -414,6 +415,7 @@ pub fn copy_stand_read_only(source: &Path, stand: &Path) -> Result<()> {
 }
 
 fn open_stand_copy(stand: &Path) -> Result<Store> {
+    require_local_store_owner("stand read")?;
     let data = DataDir::open_existing(stand)?;
     let path = data.path().join(READ_ONLY_STAND_STORE);
     validate_private_file(&path)?;

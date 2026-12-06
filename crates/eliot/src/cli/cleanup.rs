@@ -87,7 +87,7 @@ pub(crate) async fn run_cleanup(
                     serde_json::to_value(r)
                         .map_err(|_| eliot_core::Error::new(ErrorCode::Unknown, "invalid plan"))
                 })
-                .map_err(Failure::for_read)?
+                .map_err(Failure::for_mutation)?
         }
         CleanupCommand::ApplyAll {
             scope,

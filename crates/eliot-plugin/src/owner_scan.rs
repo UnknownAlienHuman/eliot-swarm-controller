@@ -169,10 +169,8 @@ pub fn project_command_value(value: Option<&Value>) -> (Option<String>, Option<V
     }
 }
 
-/// Owner-identity match over one entry transport: a stdio entry selecting
-/// `swarm mcp` without `--require-agent` (by file name or controller path)
-/// or an HTTP entry on the configured cloud hostname. The Agent-scoped
-/// shape (`--require-agent`) never matches.
+/// Owner-identity match over one entry transport. Direct Swarm stdio entries
+/// require an explicit Agent or Attempt scope. HTTP uses the cloud hostname.
 pub fn is_owner_transport(
     command: Option<&str>,
     args: Option<&[String]>,

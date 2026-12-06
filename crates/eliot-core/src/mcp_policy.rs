@@ -166,9 +166,8 @@ pub fn is_owner_swarm_server(
         || is_owner_swarm_http(url, cloud_mcp_hostname)
 }
 
-/// Whether a stdio server entry carries the owner Swarm identity: a Swarm
-/// executable command (file name or controller path) selecting `mcp`
-/// without `--require-agent`.
+/// Reject direct Swarm stdio entries that may fall back to the Owner.
+/// A recognized MCP invocation requires an explicit Agent or Attempt identity.
 pub fn is_owner_swarm_stdio(
     command: Option<&str>,
     args: Option<&[String]>,
@@ -183,20 +182,32 @@ pub fn is_owner_swarm_stdio(
     }
     let mut argv = std::iter::from_fn(|| next_command_word(&mut inline))
         .chain(args.into_iter().flatten().map(String::as_str));
-    // Recognize the subcommand after Swarm's global options. An option value
-    // named "mcp" is ordinary data.
+    let mut mcp = false;
+    let mut scoped = false;
     while let Some(word) = argv.next() {
-        match word {
-            "mcp" => return !argv.any(|arg| arg == "--require-agent"),
-            "--data-dir" | "--id" => {
-                argv.next();
+        let (option, value) = word
+            .split_once('=')
+            .map_or((word, None), |(name, value)| (name, Some(value)));
+        if matches!(option, "--data-dir" | "--id" | "--mutation-id" | "--color")
+            || (mcp && option == "--port")
+        {
+            if value.is_none() && argv.next().is_none() {
+                return true;
             }
-            "--json" => (),
-            word if word.starts_with("--data-dir=") || word.starts_with("--id=") => (),
-            _ => return false,
+            continue;
+        }
+        match option {
+            "--json" | "--no-input" if value.is_none() => (),
+            "mcp" if !mcp && value.is_none() => mcp = true,
+            "--require-agent" | "--require-attempt" if mcp && value.is_none() => {
+                scoped = true;
+            }
+            _ if !mcp && !word.starts_with('-') => return false,
+            // Unknown options must not make a direct Swarm entry inheritable.
+            _ => return true,
         }
     }
-    false
+    mcp && !scoped
 }
 
 /// Match the configured cloud host. With no hostname, reject hosts with a
