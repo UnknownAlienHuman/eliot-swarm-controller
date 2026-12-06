@@ -1191,6 +1191,26 @@ impl Router {
                 )
             })
         };
+        // The Attempt credential also reaches agent tools. Only the Runtime's
+        // native Stop hook holds the secret its start issued, so an executor
+        // cannot decide, or use up, its own Stop gate.
+        let (runtime, native_scope) = {
+            let store = self.inner.store.lock().await;
+            let Some(runtime) = store.task_source_runtime(scope)? else {
+                return encode(Reply::Continue);
+            };
+            let expected = crate::common::task_stop_secret(&self.inner.owner_token, &runtime)?;
+            if !crate::common::secure_eq(&expected, &request.stop_secret) {
+                return Err(Error::new(
+                    ErrorCode::NotAllowed,
+                    "Task Stop callback requires this Runtime's Stop hook secret",
+                ));
+            }
+            let native_scope = store
+                .task_runtime_intent(&runtime)?
+                .and_then(|intent| intent.native_scope);
+            (runtime, native_scope)
+        };
         // The native reply budget bounds the whole decision, including F.
         let remaining_ms = request.deadline_ms.saturating_sub(now_ms());
         let Some(remaining) = u64::try_from(remaining_ms)
@@ -1200,16 +1220,6 @@ impl Router {
             return encode(Reply::Continue);
         };
         let live_until = tokio::time::Instant::now() + Duration::from_millis(remaining);
-        let (runtime, native_scope) = {
-            let store = self.inner.store.lock().await;
-            let Some(runtime) = store.task_source_runtime(scope)? else {
-                return encode(Reply::Continue);
-            };
-            let native_scope = store
-                .task_runtime_intent(&runtime)?
-                .and_then(|intent| intent.native_scope);
-            (runtime, native_scope)
-        };
         let Some(native_scope) = native_scope else {
             return encode(Reply::Continue);
         };

@@ -191,11 +191,25 @@ pub struct TaskStopCallbackRequest {
     pub turn_id: String,
     /// Unix milliseconds by which the native reply must be applied.
     pub deadline_ms: i64,
+    /// The Runtime's Stop hook secret. The Attempt credential alone also
+    /// reaches agent tools, so it cannot prove a native Stop execution.
+    pub stop_secret: String,
+}
+
+/// The Runtime's Stop hook secret is a lowercase hex HMAC-SHA256.
+pub fn is_task_stop_secret(value: &str) -> bool {
+    crate::is_lowercase_hex(value, 64)
 }
 
 impl TaskStopCallbackRequest {
     pub fn validate(&self) -> Result<()> {
         crate::validate_command_id(&self.id)?;
+        if !is_task_stop_secret(&self.stop_secret) {
+            return Err(Error::invalid_field(
+                "stop_secret",
+                "Runtime Stop hook secret",
+            ));
+        }
         for (field, value) in [("session_id", &self.session_id), ("turn_id", &self.turn_id)] {
             if value.trim().is_empty() || value.len() > 256 || value.chars().any(char::is_control) {
                 return Err(Error::invalid_field(field, "bounded native identity"));

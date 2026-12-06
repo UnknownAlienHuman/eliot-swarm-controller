@@ -121,6 +121,7 @@ impl PluginEndpoint {
         let mut retained = params.clone();
         if let Some(object) = retained.as_object_mut() {
             object.remove("task_credential");
+            object.remove("task_stop_secret");
             object.remove("target_environment");
         }
         self.journal
@@ -430,6 +431,15 @@ impl PluginHost {
             .bind_task_credential(scope, &digest)?;
         self.state.secrets.lock_recover().insert(credential.clone());
         Ok(credential)
+    }
+
+    /// Issue the Runtime's Stop hook secret. The harness passes it only to
+    /// native hook processes; agent tools hold the Attempt credential but not
+    /// this secret, so they cannot decide a Stop execution.
+    fn issue_task_stop_secret(&self, scope: &CommandScope) -> Result<String> {
+        let secret = crate::common::task_stop_secret(&self.state.owner_token, scope)?;
+        self.state.secrets.lock_recover().insert(secret.clone());
+        Ok(secret)
     }
 
     /// Read back the native revision after an uncertain revision update.
@@ -882,6 +892,7 @@ impl PluginHost {
             None
         };
         let attempt_credential = self.issue_task_credential(&request.scope).await?;
+        let stop_secret = self.issue_task_stop_secret(&request.scope)?;
         let startup = self.state.startup_gate.lock().await;
         if self
             .state
@@ -986,6 +997,7 @@ impl PluginHost {
             workspace: request.workspace.to_string_lossy().into_owned(),
             target_environment: request.target_environment.clone(),
             task_credential: attempt_credential,
+            task_stop_secret: stop_secret,
             task_data_root: self.state.data_root.to_string_lossy().into_owned(),
             task_data_scope: eliot_client::identity_data_scope(&self.state.data_root),
             native_session: request.resume_session.clone(),

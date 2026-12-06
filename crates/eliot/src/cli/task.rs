@@ -32,8 +32,16 @@ const STOP_HOOK_INPUT_LIMIT: u64 = 1024 * 1024;
 /// process, and never retries a command hook. This process therefore mints
 /// the invocation ID once and reuses it for every retry of its daemon call.
 /// Any failure prints nothing and exits 0, which Codex applies as continue.
+/// The Runtime passes its Stop hook secret only to hook processes; agent
+/// tools see it masked, so without it there is nothing to decide.
 pub(crate) async fn run_codex_stop_hook(data_dir: &Path) -> Result<u8, Failure> {
     let until = Instant::now() + STOP_HOOK_BUDGET;
+    let Some(stop_secret) = std::env::var("ELIOT_TASK_STOP_SECRET")
+        .ok()
+        .filter(|secret| eliot_core::is_task_stop_secret(secret))
+    else {
+        return Ok(0);
+    };
     let id = ulid::Ulid::generate().to_string();
     let deadline_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -65,6 +73,7 @@ pub(crate) async fn run_codex_stop_hook(data_dir: &Path) -> Result<u8, Failure> 
         session_id: session_id.to_owned(),
         turn_id: turn_id.to_owned(),
         deadline_ms,
+        stop_secret,
     };
     let (true, Ok(params)) = (request.validate().is_ok(), serde_json::to_value(&request)) else {
         return Ok(0);

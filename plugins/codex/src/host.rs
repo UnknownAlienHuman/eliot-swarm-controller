@@ -2947,6 +2947,10 @@ impl CodexPlugin {
         secrets.push(params.task_credential.clone());
         metadata_secrets.push(initialized.credential.clone());
         metadata_secrets.push(params.task_credential.clone());
+        if !params.task_stop_secret.is_empty() {
+            secrets.push(params.task_stop_secret.clone());
+            metadata_secrets.push(params.task_stop_secret.clone());
+        }
         let base_args = route.args_with_native_subagents(fields.native_subagents.as_deref())?;
         let launch = NativeLaunch {
             program: program.clone(),
@@ -3052,6 +3056,18 @@ impl CodexPlugin {
             &format!("mcp_servers.{server}.tools.swarm_run.approval_mode"),
             "\"approve\"".to_owned(),
         );
+        // Hook processes inherit the app-server environment unfiltered, while
+        // agent tools get the shell policy's environment. Setting this one
+        // key masks the Stop hook secret from every agent tool and keeps the
+        // user's own exclude, set and include_only entries. The MCP server's
+        // env_vars allowlist above never names it.
+        // [hook env](https://github.com/openai/codex/blob/rust-v0.174.0/codex-rs/hooks/src/registry.rs#L84-L86),
+        // [tool env](https://github.com/openai/codex/blob/rust-v0.174.0/codex-rs/protocol/src/shell_environment.rs#L157-L162)
+        push_task_override(
+            &mut mcp,
+            "shell_environment_policy.set.ELIOT_TASK_STOP_SECRET",
+            "\"\"".to_owned(),
+        );
         let app_server = args
             .iter()
             .position(|arg| arg == OsStr::new("app-server"))
@@ -3061,6 +3077,7 @@ impl CodexPlugin {
         args.splice(app_server..app_server, mcp);
         for (name, value) in [
             ("ELIOT_TASK_CREDENTIAL", &params.task_credential),
+            ("ELIOT_TASK_STOP_SECRET", &params.task_stop_secret),
             ("ELIOT_TASK_DATA_SCOPE", &params.task_data_scope),
             ("ELIOT_HOME", &params.task_data_root),
         ] {
